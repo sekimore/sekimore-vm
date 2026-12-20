@@ -1,0 +1,6 @@
+#!/bin/sh
+# hdiutil makehybrid ... -o OUT DIR: record the seed dir, make a stand-in file
+[ "$1" = makehybrid ] || exit 1
+while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done
+for f in user-data meta-data network-config; do [ -f "$1/$f" ] || { echo "missing $1/$f" >&2; exit 1; }; done
+echo "fake iso of $1" > "$out"

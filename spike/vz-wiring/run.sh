@@ -1,0 +1,360 @@
+#!/bin/bash
+# sekimore-vm spike (Issue #3): a sekimore-gw gateway VM and two DinD app VMs under vz (vfkit),
+# wired by socketpair cables; Remote-SSH to the dev container over vsock. See README.md.
+#
+#   ./run.sh         run the spike, write results/<timestamp>/summary.md
+#   ./run.sh clean   stop the VMs and delete the work dir
+#
+# macOS bash 3.2. Only vfkit is installed (brew); everything else stays under $SPIKE_WORK.
+set -o pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+W=${SPIKE_WORK:-$HOME/sekimore-vm-spike}
+GW_IMAGE=${GW_IMAGE:-ghcr.io/amakata/sekimore-gw:0.3.2-beta.15}
+IMAGE_URL=${IMAGE_URL:-https://cloud.debian.org/images/cloud/trixie/latest}
+IMAGE_TAR=debian-13-genericcloud-arm64.tar.xz
+DISK_GB=${DISK_GB:-20}
+GW_TIMEOUT=${GW_TIMEOUT:-1200}
+APP_TIMEOUT=${APP_TIMEOUT:-2400}
+export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_MEM=${APP_MEM:-3072}
+MARK=.sekimore-vm-spike
+PY=${PYTHON:-python3}
+KIT=$HERE/kit.py
+
+die() { echo "run.sh: $*" >&2; exit 1; }
+note() { echo "== $*"; }
+
+# hres <step> <PASS|FAIL|INFO> <detail...>: a host-side row of the summary
+hres() {
+  _s=$1; _r=$2; shift 2
+  echo "$_s $_r $*" >> "$R/host-results.txt"
+  printf '%-5s %-28s %s\n' "$_r" "$_s" "$*"
+}
+
+alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+pid_of() { [ -f "$W/run/$1.pid" ] && cat "$W/run/$1.pid"; }
+# is_ours <pid> <pattern>: the pid is alive and its command line matches (guards against reuse)
+is_ours() { alive "$1" && ps -o command= -p "$1" 2>/dev/null | grep -q "$2"; }
+
+stop_vms() {
+  [ -d "$W/run" ] || return 0
+  lp=$(pid_of launcher)
+  if is_ours "$lp" kit.py; then
+    kill -TERM "$lp" 2>/dev/null
+    i=0; while alive "$lp" && [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
+  fi
+  for vm in $("$PY" "$KIT" vms 2>/dev/null || echo gw app-a app-b); do
+    p=$(pid_of "$vm")
+    if is_ours "$p" vfkit; then
+      kill -TERM "$p" 2>/dev/null; sleep 5
+      if alive "$p"; then kill -KILL "$p" 2>/dev/null; fi
+    fi
+  done
+  rm -f "$W/run/launcher.pid"
+}
+
+clean() {
+  stop_vms
+  if [ -d "$W" ]; then
+    [ -f "$W/$MARK" ] || die "$W has no $MARK file; not deleting it"
+    rm -rf "$W"
+    echo "removed $W"
+  fi
+}
+
+case "${1:-}" in
+  "") ;;
+  clean) clean; exit 0 ;;
+  *) echo "usage: $0 [clean]" >&2; exit 2 ;;
+esac
+
+case $W in
+  /*) ;;
+  *) die "SPIKE_WORK must be an absolute path: $W" ;;
+esac
+case $W in
+  *,*) die "SPIKE_WORK must not contain a comma (vfkit splits its options on commas): $W" ;;
+esac
+if [ -d "$W" ] && [ ! -f "$W/$MARK" ] && [ -n "$(ls -A "$W" 2>/dev/null)" ]; then
+  die "$W exists and is not a spike work dir; set SPIKE_WORK"
+fi
+if ! mkdir -p "$W" || ! touch "$W/$MARK"; then die "cannot create $W"; fi
+if is_ours "$(pid_of launcher)" kit.py; then die "a run is already going on; ./run.sh clean stops it"; fi
+
+TS=$(date +%Y%m%d-%H%M%S)
+R=$W/results/$TS
+mkdir -p "$R"
+# tee ignores Ctrl-C so that finish() can still print and write the summary
+exec > >(trap '' INT; exec tee -a "$R/run.log") 2>&1
+T0=$(date +%s)
+elapsed() { echo $(( $(date +%s) - T0 )); }
+
+# ---- results ---------------------------------------------------------------------------------
+
+collect() {
+  for vm in gw app-a app-b; do
+    [ -f "$W/vm/$vm/serial.log" ] && cp "$W/vm/$vm/serial.log" "$R/serial-$vm.log"
+    [ -f "$W/run/$vm.vfkit.log" ] && cp "$W/run/$vm.vfkit.log" "$R/vfkit-$vm.log"
+    [ -f "$W/run/$vm.cmd" ] && cp "$W/run/$vm.cmd" "$R/vfkit-$vm.cmd"
+  done
+  [ -f "$W/run/launcher.log" ] && cp "$W/run/launcher.log" "$R/launcher.log"
+  return 0
+}
+
+# rows: "step STATUS detail" lines -> markdown rows ("|" in a detail would break the table)
+rows() {
+  awk '{ st = $1; r = $2; $1 = ""; $2 = ""; d = substr($0, 3); gsub(/\|/, "/", d);
+         printf "| %s | %s | %s |\n", st, r, d }'
+}
+
+# guest_rows <serial log>: the "SPIKE RESULT" lines, once each, in order
+guest_rows() {
+  [ -f "$1" ] || return 0
+  tr -d '\r' < "$1" | grep -a 'SPIKE RESULT ' | sed 's/.*SPIKE RESULT //' | awk '!seen[$0]++' | rows
+}
+
+summary() {
+  collect
+  {
+    echo "# sekimore-vm spike: vz wiring (Issue #3)"
+    echo
+    echo "- run: $TS ($(elapsed)s)"
+    echo "- host: $(sysctl -n machdep.cpu.brand_string 2>/dev/null), $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GiB, macOS $(sw_vers -productVersion 2>/dev/null)"
+    echo "- gateway image: $GW_IMAGE"
+    echo "- VM image: $(cat "$W/image/image.txt" 2>/dev/null)"
+    echo
+    echo "| step | result | detail |"
+    echo "|---|---|---|"
+    [ -f "$R/host-results.txt" ] && rows < "$R/host-results.txt"
+    for vm in gw app-a app-b; do guest_rows "$W/vm/$vm/serial.log"; done
+  } > "$R/summary.md"
+  P=$(grep -c '^| [^|]* | PASS |' "$R/summary.md")
+  F=$(grep -c '^| [^|]* | FAIL |' "$R/summary.md")
+  I=$(grep -c '^| [^|]* | INFO |' "$R/summary.md")
+  printf '\n**%s PASS, %s FAIL, %s INFO**\n' "$P" "$F" "$I" >> "$R/summary.md"
+}
+
+finished=
+finish() {
+  rc=$?
+  trap - EXIT INT TERM
+  if [ -z "$finished" ]; then summary; fi
+  note "stopping the VMs"
+  stop_vms
+  collect
+  echo
+  echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
+  echo "Paste $R/summary.md into Issue #3."
+  exit $rc
+}
+trap finish EXIT
+trap 'echo; echo "interrupted"; exit 130' INT TERM
+
+# ---- 1. prerequisites ------------------------------------------------------------------------
+
+note "1. prerequisites"
+[ "$(uname -s)" = Darwin ] || die "macOS only"
+[ "$(uname -m)" = arm64 ] || die "Apple silicon only"
+osv=$(sw_vers -productVersion)
+[ "${osv%%.*}" -ge 13 ] 2>/dev/null || die "macOS 13 or newer is needed for the EFI boot loader (have $osv)"
+hres prereq.macos INFO "macOS $osv"
+if ! command -v vfkit >/dev/null 2>&1 && [ -z "${VFKIT:-}" ]; then
+  command -v brew >/dev/null 2>&1 || die "vfkit is missing: brew install vfkit, or put the binary from https://github.com/crc-org/vfkit/releases on PATH (or set VFKIT=)"
+  note "installing vfkit with brew"
+  brew install vfkit || die "brew install vfkit failed"
+fi
+VFKIT=${VFKIT:-$(command -v vfkit)}
+hres prereq.vfkit INFO "$("$VFKIT" --version 2>&1 | head -1)"
+"$PY" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
+  || die "python3 (3.8+) is missing: xcode-select --install, or set PYTHON="
+hres prereq.python INFO "$("$PY" --version 2>&1)"
+for c in hdiutil curl ssh ssh-keygen nc shasum tar; do
+  command -v $c >/dev/null 2>&1 || die "$c is missing"
+done
+need=$(( GW_MEM + 2 * APP_MEM ))
+have=$(( $(sysctl -n hw.memsize) / 1048576 ))
+hres prereq.memory INFO "VMs ${need} MiB of ${have} MiB"
+for vm in app-a app-b; do
+  for port in 22 2222; do
+    s="$W/run/$vm-$port.sock"
+    [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
+  done
+done
+
+# ---- 2. image --------------------------------------------------------------------------------
+
+note "2. Debian 13 genericcloud arm64 image"
+mkdir -p "$W/image"
+if [ ! -f "$W/image/base.raw" ]; then
+  t=$(date +%s)
+  curl -fsSL --retry 3 -o "$W/image/SHA512SUMS" "$IMAGE_URL/SHA512SUMS" || die "SHA512SUMS download failed"
+  curl -fL --retry 3 -o "$W/image/$IMAGE_TAR" "$IMAGE_URL/$IMAGE_TAR" || die "image download failed"
+  want=$(awk -v f="$IMAGE_TAR" '$2 == f { print $1 }' "$W/image/SHA512SUMS")
+  got=$(shasum -a 512 "$W/image/$IMAGE_TAR" | cut -d' ' -f1)
+  [ -n "$want" ] && [ "$want" = "$got" ] || die "sha512 mismatch for $IMAGE_TAR (latest may have moved; run again)"
+  rm -rf "$W/image/x" && mkdir -p "$W/image/x"
+  tar -xf "$W/image/$IMAGE_TAR" -C "$W/image/x" || die "extracting $IMAGE_TAR failed"
+  raw=$(find "$W/image/x" -name '*.raw' | head -1)
+  [ -n "$raw" ] || die "no .raw file in $IMAGE_TAR: $(find "$W/image/x" -type f | tr '\n' ' ')"
+  mv "$raw" "$W/image/base.raw"
+  echo "$IMAGE_TAR sha512 ${got%"${got#????????????????}"}... ($(basename "$raw"), $(date +%Y-%m-%d))" > "$W/image/image.txt"
+  rm -rf "$W/image/x" "$W/image/$IMAGE_TAR"
+  hres image.download PASS "$(cat "$W/image/image.txt") in $(( $(date +%s) - t ))s"
+else
+  hres image.download INFO "cached: $(cat "$W/image/image.txt" 2>/dev/null)"
+fi
+
+# ---- 3. disks, keys, gw seed -----------------------------------------------------------------
+
+note "3. disks, ssh key, gw seed"
+rm -rf "$W/vm" "$W/run"
+mkdir -p "$W/run" "$W/ssh"
+for vm in gw app-a app-b; do
+  mkdir -p "$W/vm/$vm"
+  # APFS clone: no copy, no space until the guest writes
+  cp -c "$W/image/base.raw" "$W/vm/$vm/disk.raw" 2>/dev/null || cp "$W/image/base.raw" "$W/vm/$vm/disk.raw" || die "disk copy failed"
+  "$PY" "$KIT" grow "$W/vm/$vm/disk.raw" "$DISK_GB" || die "disk grow failed"
+done
+[ -f "$W/ssh/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C sekimore-vm-spike -f "$W/ssh/id_ed25519" || die "ssh-keygen failed"
+
+# mkiso <vm>: the NoCloud seed (volume label cidata) from vm/<vm>/seed/
+mkiso() {
+  rm -f "$W/vm/$1/seed.iso"
+  hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o "$W/vm/$1/seed.iso" "$W/vm/$1/seed" \
+    || die "hdiutil makehybrid failed for $1"
+}
+"$PY" "$KIT" seed --work "$W" --vm gw --pubkey "$W/ssh/id_ed25519.pub" --gw-image "$GW_IMAGE" || die "gw seed failed"
+mkiso gw
+
+# ---- 4. gw VM --------------------------------------------------------------------------------
+
+note "4. starting the gw VM"
+"$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" > "$W/run/launcher.log" 2>&1 &
+echo $! > "$W/run/launcher.pid"
+
+# wait_serial <vm> <ok pattern> <fail pattern> <timeout>: 0 found, 1 failed/timeout, 2 VM gone
+wait_serial() {
+  f=$W/vm/$1/serial.log
+  end=$(( $(date +%s) + $4 ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    if [ -f "$f" ]; then
+      grep -aq "$2" "$f" && return 0
+      grep -aq "$3" "$f" && return 1
+    fi
+    p=$(pid_of "$1")
+    if [ -n "$p" ] && ! alive "$p"; then return 2; fi
+    if ! alive "$(pid_of launcher)"; then return 2; fi
+    sleep 2
+  done
+  return 1
+}
+serial_value() { tr -d '\r' < "$W/vm/$1/serial.log" | grep -a "SPIKE $2=" | tail -1 | sed "s/.*SPIKE $2=//"; }
+tail_serial() { echo "-- last lines of $1's serial log:"; tail -n 15 "$W/vm/$1/serial.log" 2>/dev/null | tr -d '\r'; tail -n 5 "$W/run/$1.vfkit.log" 2>/dev/null; }
+
+wait_serial gw 'SPIKE gw.ready=' 'SPIKE gw.failed' "$GW_TIMEOUT"
+case $? in
+  0) hres gw.ready PASS "$(elapsed)s after start (guest uptime $(serial_value gw gw.ready)s)" ;;
+  2) tail_serial gw; hres gw.ready FAIL "the gw VM or the launcher exited"; exit 1 ;;
+  *) tail_serial gw; hres gw.ready FAIL "no 'SPIKE gw.ready' within ${GW_TIMEOUT}s"; exit 1 ;;
+esac
+GW_IP=$(serial_value gw gw.wan_ip)
+GW_ROUTER=$(serial_value gw gw.wan_router)
+hres gw.wan INFO "gw VM $GW_IP, vz NAT host side $GW_ROUTER"
+
+# ---- 5. app VMs ------------------------------------------------------------------------------
+
+note "5. starting the app VMs"
+n=0
+for vm in app-a app-b; do
+  n=$((n + 1))
+  # The host as seen from the app: the Mac (vz NAT), the gw VM, the gw VM's docker bridge wan-<x>
+  "$PY" "$KIT" seed --work "$W" --vm "$vm" --pubkey "$W/ssh/id_ed25519.pub" \
+    --hosts "$GW_ROUTER $GW_IP 172.31.$n.1" || die "$vm seed failed"
+  mkiso "$vm"
+done
+touch "$W/run/start-apps"
+
+cat > "$W/ssh/config" <<EOF
+Host spike-gw
+  HostName $GW_IP
+  User debian
+Host spike-app-a
+  User debian
+  ProxyCommand nc -U "$W/run/app-a-22.sock"
+Host spike-app-b
+  User debian
+  ProxyCommand nc -U "$W/run/app-b-22.sock"
+Host spike-dev-a
+  User root
+  ProxyCommand nc -U "$W/run/app-a-2222.sock"
+Host spike-*
+  IdentityFile "$W/ssh/id_ed25519"
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  ConnectTimeout 10
+# ends the spike-* block, in case this file is Included at the top of ~/.ssh/config
+Host *
+EOF
+
+for vm in app-a app-b; do
+  wait_serial "$vm" "SPIKE $vm.done" 'SPIKE-NEVER' "$APP_TIMEOUT"
+  case $? in
+    0) st=$(tr -d '\r' < "$W/vm/$vm/serial.log" | grep -a "SPIKE $vm.done " | tail -1 | sed 's/.*status=//')
+       if [ "$st" = ok ]; then hres "$vm.done" PASS "$(elapsed)s after start"
+       else tail_serial "$vm"; hres "$vm.done" FAIL "setup stopped early (see its rows)"; fi ;;
+    2) tail_serial "$vm"; hres "$vm.done" FAIL "the VM or the launcher exited" ;;
+    *) tail_serial "$vm"; hres "$vm.done" FAIL "no 'SPIKE $vm.done' within ${APP_TIMEOUT}s" ;;
+  esac
+done
+
+# ---- 6. Remote-SSH path: host -> vsock -> app-a -> 127.0.0.1:2222 -> sshd in dev ---------------
+
+note "6. ssh to dev over vsock"
+ok=
+i=0
+while [ $i -lt 6 ]; do
+  if out=$(ssh -F "$W/ssh/config" -o BatchMode=yes spike-dev-a "docker info --format '{{.ServerVersion}}'" 2>&1); then ok=1; break; fi
+  i=$((i + 1)); sleep 5
+done
+if [ -n "$ok" ]; then hres remote-ssh.docker-info PASS "ssh spike-dev-a docker info: server $out"
+else hres remote-ssh.docker-info FAIL "$(echo "$out" | tail -1)"; fi
+
+# ---- 7. memory -------------------------------------------------------------------------------
+
+note "7. memory"
+for vm in gw app-a app-b; do
+  p=$(pid_of "$vm")
+  if alive "$p"; then hres "mem.vfkit.$vm" INFO "vfkit RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB (guest memory is in the VirtualMachine XPC process)"; fi
+done
+# The guest RAM lives in com.apple.Virtualization.VirtualMachine processes (one per VM, parent launchd).
+for p in $(pgrep -f com.apple.Virtualization.VirtualMachine); do
+  hres "mem.vz-xpc.$p" INFO "RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB"
+done
+for h in spike-gw spike-app-a spike-app-b; do
+  if u=$(ssh -F "$W/ssh/config" -o BatchMode=yes "$h" "free -m | awk '/^Mem:/ { print \"used \" \$3 \" MiB of \" \$2 }'" 2>/dev/null); then
+    hres "mem.guest.${h#spike-}" INFO "$u (at the end)"
+  fi
+done
+
+summary
+finished=1
+if [ "$F" != 0 ]; then
+  # which domains a gateway denied: a failed pull or apt shows up here
+  for x in a b; do
+    ssh -F "$W/ssh/config" -o BatchMode=yes spike-gw "sudo docker logs --tail 300 gw-$x" > "$R/gateway-gw-$x.log" 2>&1
+  done
+fi
+echo
+cat "$R/summary.md"
+cp "$W/ssh/config" "$R/ssh_config"
+echo
+echo "Remote-SSH: add this line at the top of ~/.ssh/config, then connect VS Code to spike-dev-a"
+echo "(set \"remote.SSH.localServerDownload\": \"always\"; the gateway does not allow the VS Code server download):"
+echo "  Include $W/ssh/config"
+if [ -t 0 ]; then
+  printf '\nThe VMs are still running. Press Enter to stop them. '
+  read -r _
+fi
+[ "$F" = 0 ]

@@ -1,0 +1,2 @@
+#!/bin/sh
+case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) /bin/uname "$@" ;; esac

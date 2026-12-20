@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Stands in for vfkit in dry-run.sh (Linux): checks the arguments and the cable fds, sends a
+frame over each cable, and writes canned SPIKE lines (CRLF, like a tty) to the serial log."""
+import os
+import signal
+import socket
+import stat
+import sys
+import time
+
+args = sys.argv[1:]
+if args and args[0] == "--version":
+    print("vfkit version: fake")
+    sys.exit(0)
+print("argv:", " ".join(args), flush=True)
+devs = [args[i + 1] for i, a in enumerate(args) if a == "--device"]
+serial = [d.split("logFilePath=", 1)[1] for d in devs if d.startswith("virtio-serial,")][0]
+vm = os.path.basename(os.path.dirname(serial))
+for a in ("--cpus", "--memory", "--bootloader"):
+    assert a in args, a
+assert any(d.startswith("virtio-rng") for d in devs)
+disks = [d for d in devs if d.startswith("virtio-blk,")]
+assert disks[0].endswith("/disk.raw") and disks[1].endswith("/seed.iso"), disks
+for d in disks:
+    assert os.path.exists(d.split("path=", 1)[1]), d
+cables = []
+for d in devs:
+    if d.startswith("virtio-net,"):
+        opts = dict(o.split("=", 1) if "=" in o else (o, "") for o in d.split(",")[1:])
+        assert "mac" in opts, d
+        if "fd" in opts:
+            fd = int(opts["fd"])
+            assert stat.S_ISSOCK(os.fstat(fd).st_mode), "fd %d is not a socket" % fd
+            s = socket.socket(fileno=fd)
+            assert s.type == socket.SOCK_DGRAM, s.type
+            cables.append((opts["mac"], s))
+            print("cable fd %d mac %s ok" % (fd, opts["mac"]), flush=True)
+        else:
+            assert "nat" in opts, d
+open_fds = []
+for f in os.listdir("/proc/self/fd"):
+    try:
+        if int(f) > 2 and not os.readlink("/proc/self/fd/" + f).startswith("/proc/"):
+            open_fds.append(int(f))
+    except OSError:
+        pass  # the fd listdir used, already closed
+open_fds.sort()
+print("open fds:", open_fds, flush=True)
+
+stop = []
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+
+def say(f, line):
+    f.write(("SPIKE " + line + "\r\n").encode())
+    f.flush()
+
+with open(serial, "ab") as f:
+    f.write(b"[    0.000000] Booting Linux (fake)\r\n")
+    for mac, s in cables:
+        s.send(("frame from %s %s" % (vm, mac)).encode())
+    if vm == "gw":
+        say(f, "gw.boot uptime=3.1")
+        say(f, "RESULT gw.modules PASS all loaded")
+        say(f, "gw.wan_ip=192.168.64.5")
+        say(f, "gw.wan_router=192.168.64.1")
+        say(f, "RESULT gw.seeded.a PASS gw-a: Allow list seeded after 4s")
+        say(f, "RESULT gw.mem.gw-a INFO 30MiB / 1.9GiB")
+        say(f, "RESULT gw.modules PASS all loaded")  # a duplicate: must appear once
+        say(f, "gw.ready=61.2")
+    else:
+        say(f, "%s.boot uptime=2.0" % vm)
+        say(f, "RESULT %s.cable PASS enp0s1 reaches the gateway" % vm)
+        say(f, "RESULT %s.wiring.deny.host.tcp22@192.168.64.1 PASS blocked: t nc | x" % vm)
+        if vm == "app-b":
+            say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
+        if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish
+            say(f, "%s.done uptime=300.0 status=%s" % (vm, "ok" if vm == "app-a" else "failed"))
+    for mac, s in cables:
+        s.settimeout(5)
+        try:
+            print("received on %s: %s" % (mac, s.recv(2048).decode()), flush=True)
+        except socket.timeout:
+            print("nothing received on %s" % mac, flush=True)
+while not stop:
+    time.sleep(0.2)
+print("stopped by SIGTERM", flush=True)

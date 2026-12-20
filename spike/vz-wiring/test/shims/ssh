@@ -1,0 +1,2 @@
+#!/bin/sh
+case "$*" in *"docker info"*) echo 26.1.5+dfsg1 ;; *free*) echo "used 512 MiB of 1987" ;; *) exit 255 ;; esac
