@@ -127,6 +127,8 @@ nfsd exports /srv/export/guarded = workfs view of /srv/work   (regular files and
 ```
 
 The VM gets no route to the Mac: the host connects to the VM's vsock, never the other way.
+(The virtio-fs directory below is the exception, for the timing comparison only: app-a can
+write to `vm/app-a/vfs` on the Mac for the whole run.)
 
 | Question | Rows in summary.md |
 |---|---|
@@ -151,7 +153,8 @@ Choices:
   `/plain`, grace and lease time 10 s (a fresh server refuses v4 opens during grace).
 - **workfs** (`guest/share/workfs.c`, libfuse 3, built in the VM) is the guarded view: only regular
   files and directories exist (lookup, getattr, readdir); 07000 bits cleared; symlink, link,
-  mknod and readlink refused; every path opened with `openat2(RESOLVE_BENEATH |
+  readlink and mknod of anything but a regular file refused; create opens an existing name only
+  if it is a regular file (not a hidden FIFO or device node); every path opened with `openat2(RESOLVE_BENEATH |
   RESOLVE_NO_SYMLINKS)`, so the daemon never follows a link either. It runs as uid 1000.
   nfsd exports it with `fsid=` and `noforget` (nfsd hands out handles for inodes the FUSE kernel
   has forgotten); it raises its fd limit (nfsd's file cache keeps files open: EMFILE at 1024).
@@ -162,7 +165,8 @@ Choices:
   NFS replies and drops links (not built).
 - **share.py fwd**: one per port, on 127.0.0.1:<random>, started by run.sh as you. It logs each
   connection's source port and the AUTH_SYS uids of the calls; with `run/fwd-enforce` present it
-  cuts off any call that is not your uid (tested once near the end, then off again). The kernel's
+  cuts off any call that is not your uid, and any record whose first fragment is not a whole call
+  header (tested once near the end, then off again). The kernel's
   NFS socket belongs to no process, so the forwarder cannot ask who is connecting: these rows
   show what it can tell instead.
 - **Mount options** (from memory, to be confirmed): `soft,intr,timeo=20,retrans=3` so a call fails
@@ -172,6 +176,9 @@ Choices:
   which never reads a pipe and gives up on a process stuck in an NFS call (listed in `share.stuck`).
   Mounts live in `~/sekimore-vm-spike/mnt/`; finish, Ctrl-C and `clean` unmount them first
   (`umount`, `umount -f`, `diskutil unmount force`) and `clean` deletes nothing while one is left.
+- **The checks never write through a link**: on the plain export the VM may plant one under any
+  name the check uses, so writes are `O_NOFOLLOW` (and `O_EXCL` for new files, one set of names
+  per mount); only the `follow.*` rows read through links, on purpose (their targets are the canary).
 - **No git on the Mac over the share**: `.git/config` (`core.fsmonitor`, hooks) would run commands
   on the Mac. The Mac's timing is `bench.py`, the same stat walk as in the VM.
 - **virtio-fs** (a Mac directory in app-a, `vm/app-a/vfs`) is there for the timing comparison only.
@@ -212,7 +219,7 @@ bash test/share-in-docker.sh                           # SHARE=1: the VM side an
 `resvport`, a refused `nosymfollow`, a busy `umount`, an `ls` that hangs after the VM stops).
 `share-in-docker.sh` runs the real `share-setup.sh` in one privileged container (nfsd + workfs,
 unix sockets instead of vsock, a local 5,000-file repository instead of git/git) and, in another,
-the forwarder as uid 501 and Linux's NFS client over v4 and v3: 51 checks, among them every link
+the forwarder as uid 501 and Linux's NFS client over v4 and v3: 53 checks, among them every link
 hidden on the guarded export and followed to the canary on the plain one, no stale handle after
 `drop_caches`, uid 0 cut off in enforce mode, and a soft mount failing in seconds and unmounting
 once the server is gone.

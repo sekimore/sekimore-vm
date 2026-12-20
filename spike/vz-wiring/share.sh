@@ -57,6 +57,7 @@ share_mounted() { sh_phys; mount | grep -qF " on ${SH_MNT%/mnt}/"; }
 # what worked (status 0) or why it is still mounted (status 1)
 sh_unmount() {
   sh_mounted "$1" || { echo "not mounted"; return 0; }
+  mkdir -p "$W/run" 2>/dev/null
   for _how in "umount" "umount -f" "diskutil unmount force"; do
     # shellcheck disable=SC2086 # _how is a command line
     tmo 30 "$W/run/umount.out" $_how "$1"
@@ -80,8 +81,8 @@ sh_fwd_stop() {
 share_cleanup() {
   sh_phys
   if [ -d "$SH_MNT" ]; then
+    # no test -d on the entries: a stat of a mount whose server is gone can hang
     for _m in "$SH_MNT"/*; do
-      [ -d "$_m" ] || continue
       sh_mounted "$_m" || continue
       if ! _r=$(sh_unmount "$_m"); then
         echo "WARNING: $_m is still mounted ($_r). Run: umount -f '$_m'   (or: sudo umount -f '$_m')"
@@ -115,12 +116,14 @@ sh_fwd_start() {
   done
   SH_P=$(cat "$W/run/fwd-2049.port" 2>/dev/null)
   SH_MP=$(cat "$W/run/fwd-20048.port" 2>/dev/null)
-  if [ -n "$SH_P" ] && [ -n "$SH_MP" ]; then
-    hres share.fwd INFO "127.0.0.1:$SH_P -> vsock 2049 (nfsd), 127.0.0.1:$SH_MP -> vsock 20048 (mountd)"
+  if [ -n "$SH_P" ]; then
+    hres share.fwd INFO "127.0.0.1:$SH_P -> vsock 2049 (nfsd), 127.0.0.1:${SH_MP:-(none)} -> vsock 20048 (mountd, v3 only)"
   else
-    hres share.fwd FAIL "the forwarders did not start: $(tail -n 1 "$W/run/fwd-2049.out" 2>/dev/null)"
+    hres share.fwd FAIL "the forwarder did not start: $(tail -n 1 "$W/run/fwd-2049.out" 2>/dev/null)"
     return 1
   fi
+  [ -n "$SH_MP" ] || hres share.fwd.mountd FAIL "the mountd forwarder did not start (no v3): $(tail -n 1 "$W/run/fwd-20048.out" 2>/dev/null)"
+  return 0
 }
 
 # sh_mount <name> <3|4> <export path> <FAIL|INFO when none works> [extra options]: mount
@@ -151,7 +154,8 @@ sh_mount() {
 
 # sh_check <name> <guarded|plain> [early|late]: share.py check on the mount; its lines as rows
 sh_check() {
-  tmo 300 "$W/run/check-$1.out" "$PY" "$HERE/share.py" check "$SH_MNT/$1" --mode "$2" --canary "$SH_CANARY" --phase "${3:-early}"
+  tmo 300 "$W/run/check-$1.out" "$PY" "$HERE/share.py" check "$SH_MNT/$1" --mode "$2" --canary "$SH_CANARY" \
+    --phase "${3:-early}" --tag "$1"
   _crc=$?
   while read -r _s _st _d; do
     case $_st in PASS|FAIL|INFO) hres "share.$1.$_s" "$_st" "$_d" ;; esac
@@ -159,14 +163,16 @@ sh_check() {
   [ $_crc = 0 ] || hres "share.$1.check-${3:-early}" FAIL "share.py check rc $_crc: $(tail -n 1 "$W/run/check-$1.out" | cut -c1-200)"
 }
 
-# sh_vm_view <name>: how the VM sees what the host just wrote
+# sh_vm_view <name>: how the VM sees what the host just wrote through that mount (share.py check
+# --tag <name> puts the name in its files and in vm-script.sh)
 sh_vm_view() {
-  if _out=$(rsh spike-app-a "stat -c '%n %u:%g %a' /srv/work/mac-created.txt /srv/work/mac-script.sh /srv/work/vm-script.sh" 2>&1); then
-    hres "share.$1.vm-view" INFO "in the VM: $(echo "$_out" | sed 's|/srv/work/||' | tr '\n' ';')"
-    if echo "$_out" | grep -q 'vm-script.sh [0-9:]* 755$'; then hres "share.$1.vm.edit-keeps-mode" PASS "vm-script.sh edited on the host is still 755"
-    else hres "share.$1.vm.edit-keeps-mode" FAIL "vm-script.sh: $(echo "$_out" | grep vm-script)"; fi
-    if echo "$_out" | grep -q 'mac-script.sh [0-9:]* 755$'; then hres "share.$1.vm.chmod" PASS "chmod 755 on the host is 755 in the VM"
-    else hres "share.$1.vm.chmod" FAIL "mac-script.sh: $(echo "$_out" | grep mac-script)"; fi
+  if _out=$(rsh spike-app-a "cd /srv/work && stat -c '%n %u:%g %a' mac-created-$1.txt mac-script-$1.sh vm-script.sh && grep -c 'edited on the host $1\$' vm-script.sh" 2>&1); then
+    hres "share.$1.vm-view" INFO "in the VM: $(echo "$_out" | sed '$d' | tr '\n' ';')"
+    if echo "$_out" | grep -q '^vm-script.sh [0-9:]* 755$' && [ "$(echo "$_out" | tail -n 1)" = 1 ]; then
+      hres "share.$1.vm.edit-keeps-mode" PASS "vm-script.sh holds this mount's edit and is still 755"
+    else hres "share.$1.vm.edit-keeps-mode" FAIL "vm-script.sh: $(echo "$_out" | grep '^vm-script') (edit seen: $(echo "$_out" | tail -n 1))"; fi
+    if echo "$_out" | grep -q "^mac-script-$1.sh [0-9:]* 755\$"; then hres "share.$1.vm.chmod" PASS "chmod 755 on the host is 755 in the VM"
+    else hres "share.$1.vm.chmod" FAIL "$(echo "$_out" | grep mac-script)"; fi
   else
     hres "share.$1.vm-view" INFO "ssh to app-a failed: $(echo "$_out" | tail -n 1)"
   fi
@@ -191,6 +197,9 @@ sh_probes() {
   hres share.client.man INFO "in man mount_nfs / mount:${_found:- none}; not there:${_missing:- none} (both saved next to the summary)"
 }
 
+# sh_rejected: how many connections the forwarders have cut off so far
+sh_rejected() { cat "$W/run/fwd-2049.log" "$W/run/fwd-20048.log" 2>/dev/null | grep -c 'rejected='; }
+
 # sh_multiuser: the forwarder's view of the kernel's connections, and its enforce mode
 sh_multiuser() {
   for _p in $SH_PORTS; do
@@ -208,20 +217,29 @@ sh_multiuser() {
 
   touch "$W/run/fwd-enforce"
   sleep 1
+  # the control first: this uid gets a reply, so a cut-off below is the forwarder's doing
+  tmo 20 "$W/run/probe-own.out" "$PY" "$HERE/share.py" rpcprobe --port "$SH_P" --uid "$(id -u)"
+  hres share.fwd.enforce.owner INFO "a user process claiming uid $(id -u): $(cat "$W/run/probe-own.out") (the uid alone cannot tell this user's kernel from another user's process)"
+  _r0=$(sh_rejected)
   tmo 20 "$W/run/probe.out" "$PY" "$HERE/share.py" rpcprobe --port "$SH_P" --uid 0
-  if grep -q '^closed' "$W/run/probe.out"; then hres share.fwd.enforce.uid0 PASS "a call claiming uid 0 is cut off: $(cat "$W/run/probe.out")"
-  else hres share.fwd.enforce.uid0 FAIL "a call claiming uid 0: $(cat "$W/run/probe.out")"; fi
-  tmo 20 "$W/run/probe.out" "$PY" "$HERE/share.py" rpcprobe --port "$SH_P" --uid "$(id -u)"
-  hres share.fwd.enforce.owner INFO "a user process claiming uid $(id -u): $(cat "$W/run/probe.out") (the uid alone cannot tell this user's kernel from another user's process)"
-  _before=$(grep -c 'rejected=' "$W/run/fwd-2049.log" "$W/run/fwd-20048.log" | awk -F: '{ s += $2 } END { print s }')
-  tmo 30 "$W/run/enforce-ls.out" ls -la "$SH_MNT/$1"
+  sleep 1   # the forwarder logs the rejection when it closes
+  if grep -q '^reply' "$W/run/probe-own.out" && grep -q '^closed' "$W/run/probe.out" \
+     && [ "$(grep -c 'rejected=prog_100003_proc_0_flavor_sys_uid_0' "$W/run/fwd-2049.log")" -gt 0 ] && [ "$(sh_rejected)" -gt "$_r0" ]; then
+    hres share.fwd.enforce.uid0 PASS "a call claiming uid 0 is cut off by the forwarder: $(cat "$W/run/probe.out")"
+  else
+    hres share.fwd.enforce.uid0 FAIL "own uid: $(cat "$W/run/probe-own.out"); uid 0: $(cat "$W/run/probe.out"); rejections logged: $(( $(sh_rejected) - _r0 ))"
+  fi
+  # a real round trip through the kernel's mount (ls could be answered from its cache)
+  _before=$(sh_rejected)
+  # shellcheck disable=SC2016 # $1 is for sh -c
+  tmo 30 "$W/run/enforce-rt.out" sh -c 'echo x > "$1/enforce-probe" && rm "$1/enforce-probe"' sh "$SH_MNT/$1"
   _erc=$?
   sleep 1
-  _after=$(grep -c 'rejected=' "$W/run/fwd-2049.log" "$W/run/fwd-20048.log" | awk -F: '{ s += $2 } END { print s }')
+  _after=$(sh_rejected)
   if [ $_erc = 0 ] && [ "$_after" = "$_before" ]; then
-    hres share.fwd.enforce.mount PASS "the mount still answers with only uid $(id -u) allowed"
+    hres share.fwd.enforce.mount PASS "create + delete on the mount still work with only uid $(id -u) allowed"
   else
-    hres share.fwd.enforce.mount FAIL "ls rc $_erc, $((_after - _before)) calls rejected: $(grep -h 'rejected=' "$W/run/fwd-2049.log" "$W/run/fwd-20048.log" | tail -n 1)"
+    hres share.fwd.enforce.mount FAIL "create + delete rc $_erc, $((_after - _before)) calls rejected: $(grep -h 'rejected=' "$W/run/fwd-2049.log" "$W/run/fwd-20048.log" 2>/dev/null | tail -n 1)"
   fi
   rm -f "$W/run/fwd-enforce"
 }
@@ -260,9 +278,13 @@ share_run() {
   fi
   sh_probes
   sh_fwd_start || return
+  # the fixtures must be there, or "not visible" on the guarded export proves nothing
+  _nl=$(rsh spike-app-a "sudo find /srv/work/hostile -type l | wc -l" 2>/dev/null | tr -d ' ')
+  if [ "${_nl:-0}" -ge 5 ]; then hres share.fixtures PASS "$_nl symlinks, setuid, device, FIFO and socket in the VM's hostile/"
+  else hres share.fixtures FAIL "only ${_nl:-no} symlinks in the VM's hostile/: the link rows below prove nothing"; fi
   _gs=
   sh_mount g4 4 /guarded FAIL && _gs="$_gs g4"
-  sh_mount g3 3 /srv/export/guarded FAIL && _gs="$_gs g3"
+  if [ -n "$SH_MP" ]; then sh_mount g3 3 /srv/export/guarded FAIL && _gs="$_gs g3"; fi
   if [ -z "$_gs" ]; then share_cleanup; return; fi
   # shellcheck disable=SC2086 # a list
   set -- $_gs

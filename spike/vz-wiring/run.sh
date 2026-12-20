@@ -249,6 +249,7 @@ fi
 
 note "3. disks, ssh key, gw seed"
 share_cleanup   # a mount or forwarder left from an earlier run
+! share_mounted || die "something under $W is still mounted (mount | grep '$W'); unmount it first"
 stop_vms   # a vfkit left from an earlier run could still be writing there
 rm -rf "$W/vm" "$W/run"
 mkdir -p "$W/run" "$W/ssh"

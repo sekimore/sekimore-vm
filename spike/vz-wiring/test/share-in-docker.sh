@@ -86,7 +86,7 @@ check "mount plain over v4" '[ -n "$p4" ]'
 
 for m in g4 g3 p4; do
   mode=guarded; [ $m = p4 ] && mode=plain
-  asme "timeout 120 python3 /kit/share.py check /w/mnt/$m --mode $mode --canary /w/canary" > "$tmp/check-$m.txt" 2>&1 || true
+  asme "timeout 120 python3 /kit/share.py check /w/mnt/$m --mode $mode --canary /w/canary --tag $m" > "$tmp/check-$m.txt" 2>&1 || true
 done
 for m in g4 g3; do
   check "$m: no FAIL row" '! grep -q " FAIL " "$tmp/check-$m.txt"'
@@ -102,16 +102,16 @@ check "plain (baseline): the host follows them to its canary" '[ $(grep -c "^fol
 check "plain (baseline): setuid bit visible" 'grep -q "^special.suid-sh INFO -rwsr-xr-x" "$tmp/check-p4.txt"'
 check "plain: rw rows all PASS" '[ $(grep -c "^rw\.[a-z-]* PASS" "$tmp/check-p4.txt") = 8 ]'
 
-invm 'stat -c "%n %u %a" /srv/work/mac-created.txt /srv/work/mac-script.sh /srv/work/vm-script.sh' > "$tmp/vmstat.txt"
-check "VM: host-created file owned by uid 1000" 'grep -q "mac-created.txt 1000 " "$tmp/vmstat.txt"'
-check "VM: chmod 755 from the host kept" 'grep -q "mac-script.sh 1000 755" "$tmp/vmstat.txt"'
-check "VM: edit in place keeps 755" 'grep -q "vm-script.sh 1000 755" "$tmp/vmstat.txt"'
+invm 'cd /srv/work && stat -c "%n %u %a" mac-created-g4.txt mac-script-g3.sh vm-script.sh && cat vm-script.sh' > "$tmp/vmstat.txt" || true
+check "VM: host-created file owned by uid 1000" 'grep -q "^mac-created-g4.txt 1000 " "$tmp/vmstat.txt"'
+check "VM: chmod 755 from the host kept" 'grep -q "^mac-script-g3.sh 1000 755" "$tmp/vmstat.txt"'
+check "VM: edit in place keeps 755 (the last edit, through plain)" 'grep -q "^vm-script.sh 1000 755" "$tmp/vmstat.txt" && grep -q "edited on the host p4" "$tmp/vmstat.txt"'
 
 invm 'bash /opt/spike/share/hostile.sh late'
 sleep 2   # the client's attribute cache
 for m in g4 g3 p4; do
   mode=guarded; [ $m = p4 ] && mode=plain
-  asme "timeout 60 python3 /kit/share.py check /w/mnt/$m --mode $mode --canary /w/canary --phase late" > "$tmp/late-$m.txt" 2>&1 || true
+  asme "timeout 60 python3 /kit/share.py check /w/mnt/$m --mode $mode --canary /w/canary --phase late --tag $m" > "$tmp/late-$m.txt" 2>&1 || true
 done
 check "late: a link made after mount and a swapped file stay hidden (v4)" '[ $(grep -c " PASS " "$tmp/late-g4.txt") = 4 ]'
 check "late: same over v3" '[ $(grep -c " PASS " "$tmp/late-g3.txt") = 4 ]'
@@ -164,6 +164,9 @@ check "enforce: a uid 0 probe is cut off ($out)" 'echo "$out" | grep -q "^closed
 out=$(asme "python3 /kit/share.py rpcprobe --port $P --vers 3 --uid 501")
 check "enforce: a uid 501 probe gets a reply ($out)" 'echo "$out" | grep -q "^reply"'
 check "enforce: the rejection is logged" 'onhost "grep -q rejected=prog_100003_proc_0_flavor_sys_uid_0 /w/run/fwd-2049.log"'
+out=$(asme "python3 /kit/share.py rpcprobe --port $P --vers 3 --uid 0 --split")
+check "enforce: a uid 0 call split after 8 bytes is cut off too ($out)" 'echo "$out" | grep -q "^closed" && onhost "grep -q rejected=record_without_a_call_header /w/run/fwd-2049.log"'
+check "enforce: the kernel's mount still works (create + delete as uid 501)" 'asme "timeout 30 sh -c \"echo x > /w/mnt/g3/enforce-probe && rm /w/mnt/g3/enforce-probe\""'
 out=$(asme "python3 /kit/share.py rpcprobe --port $P --uid 501 --src-port low")
 # Docker sets net.ipv4.ip_unprivileged_port_start=0 in a container: any user may bind port 600
 if [ "$(onhost 'cat /proc/sys/net/ipv4/ip_unprivileged_port_start')" -gt 600 ]; then

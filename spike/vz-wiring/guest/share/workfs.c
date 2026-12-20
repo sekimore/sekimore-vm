@@ -6,7 +6,9 @@
  * The app VM exports this view (not SRC itself) to the host over NFS, so the host never sees a
  * symlink, a device node, a FIFO or a socket, nor a setuid/setgid bit:
  *   - lookup / getattr / readdir: anything else is "no such file"; mode bits 07000 are cleared
- *   - symlink, link, mknod, readlink: refused
+ *   - symlink, link, readlink, and mknod of anything but a regular file: refused
+ *   - create never opens what is already there unless it is a regular file (a hidden FIFO or
+ *     device node under the same name is refused, not opened)
  *   - chmod: 07000 dropped; chown: ignored (the daemon's uid owns everything it creates)
  *   - every path is resolved with openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS), so the daemon
  *     itself never follows a link either, not even in a parent directory
@@ -33,7 +35,7 @@
 
 static int root_fd = -1;
 
-#define SPECIAL_BITS (S_ISUID | S_ISGID)
+#define SPECIAL_BITS (S_ISUID | S_ISGID | S_ISVTX)
 
 static int shown(mode_t m) { return S_ISREG(m) || S_ISDIR(m); }
 
@@ -203,8 +205,24 @@ static int wf_create(const char *path, mode_t mode, struct fuse_file_info *fi)
 	int dfd = parent(path, b, &name);
 	if (dfd < 0)
 		return dfd;
-	int fd = openat(dfd, name, fi->flags | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+	int fd = openat(dfd, name, fi->flags | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
 	int e = errno;
+	if (fd < 0 && e == EEXIST && !(fi->flags & O_EXCL)) {
+		/* there already: open it only if it is a regular file (lookup hides the rest, so the
+		 * kernel sends create for a hidden FIFO or device node too) */
+		struct stat st;
+		int pfd = openat(dfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+		if (pfd < 0) {
+			e = errno;
+		} else if (fstat(pfd, &st) < 0 || !S_ISREG(st.st_mode)) {
+			e = EACCES;
+			close(pfd);
+		} else {
+			fd = reopen(pfd, fi->flags);
+			e = fd < 0 ? -fd : 0;
+			close(pfd);
+		}
+	}
 	close(dfd);
 	if (fd < 0)
 		return -e;

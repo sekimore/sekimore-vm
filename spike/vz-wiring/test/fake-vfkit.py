@@ -50,6 +50,43 @@ print("open fds:", open_fds, flush=True)
 stop = []
 signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
 
+
+def rpc_server(path):
+    """the NFS ports' vsock sockets: answer every RPC call with an empty accepted reply"""
+    import struct
+    import threading
+
+    def serve(c):
+        try:
+            while True:
+                hdr = c.recv(4, socket.MSG_WAITALL)
+                if len(hdr) < 4:
+                    break
+                n = struct.unpack(">I", hdr)[0] & 0x7FFFFFFF
+                body = c.recv(n, socket.MSG_WAITALL)
+                rep = body[:4] + struct.pack(">IIIII", 1, 0, 0, 0, 0)
+                c.sendall(struct.pack(">I", 0x80000000 | len(rep)) + rep)
+        except OSError:
+            pass
+        c.close()
+
+    def loop(ls):
+        while True:
+            c, _ = ls.accept()
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    if os.path.exists(path):
+        os.unlink(path)
+    ls = socket.socket(socket.AF_UNIX)
+    ls.bind(path)
+    ls.listen(8)
+    threading.Thread(target=loop, args=(ls,), daemon=True).start()
+
+
+for d in devs:
+    if d.startswith("virtio-vsock,port=2049,") or d.startswith("virtio-vsock,port=20048,"):
+        rpc_server(d.split("socketURL=", 1)[1].split(",")[0])
+
 def say(f, line):
     f.write(("SPIKE " + line + "\r\n").encode())
     f.flush()

@@ -10,7 +10,6 @@ when asked for, then error=... (exit 1) if a step failed. walk: os.walk + lstat 
 """
 import argparse
 import os
-import shutil
 import sys
 import time
 
@@ -50,17 +49,27 @@ def run(a, out):
             out.append("%s=%.2f" % (label, time.time() - t))
         out.append("entries=%d" % n)
     if a.files:
+        # created and removed relative to the directory's fd, never through a link: on a plain
+        # export the VM could swap the directory for a link into the Mac's home
         d = os.path.join(a.dir, "bench-%d" % os.getpid())
         os.mkdir(d)
-        data = b"x" * 1024
-        t = time.time()
-        for i in range(a.files):
-            with open(os.path.join(d, "f%05d" % i), "wb") as f:
-                f.write(data)
-        out.append("create=%.2f" % (time.time() - t))
-        t = time.time()
-        shutil.rmtree(d)
-        out.append("delete=%.2f" % (time.time() - t))
+        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            data = b"x" * 1024
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            t = time.time()
+            for i in range(a.files):
+                fd = os.open("f%05d" % i, flags, 0o644, dir_fd=dfd)
+                os.write(fd, data)
+                os.close(fd)
+            out.append("create=%.2f" % (time.time() - t))
+            t = time.time()
+            for i in range(a.files):
+                os.unlink("f%05d" % i, dir_fd=dfd)
+            out.append("delete=%.2f" % (time.time() - t))
+        finally:
+            os.close(dfd)
+        os.rmdir(d)
 
 
 if __name__ == "__main__":

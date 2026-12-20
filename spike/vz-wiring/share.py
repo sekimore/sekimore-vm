@@ -5,12 +5,13 @@
       127.0.0.1:<free port> -> the VM's vsock (vfkit's unix socket). Reads the ONC RPC call
       headers going to the VM and logs per connection: "open src=PORT reserved=yes|no", a
       "seen ..." line for each new program/flavor/uid, and "close ..." with the totals.
-      While --enforce-file exists, a call whose credential is not AUTH_SYS with uid N (or
-      AUTH_NONE on procedure 0) closes the connection.
-  share.py rpcprobe --port P [--prog 100003 --vers 3] [--uid U] [--src-port low|N]
+      While --enforce-file exists, the connection is closed on a call whose credential is not
+      AUTH_SYS with uid N (or AUTH_NONE on procedure 0), and on a record whose first fragment
+      is not a whole call header. Replies (an NFSv4.1 backchannel) pass.
+  share.py rpcprobe --port P [--prog 100003 --vers 3] [--uid U] [--src-port low|N] [--split]
       one RPC NULL call with AUTH_SYS uid U through the forwarder: prints "reply", "closed",
       "timeout" or "bind-denied ..." (another local user's process, as far as the forwarder sees)
-  share.py check DIR --mode guarded|plain --canary DIR [--phase early|late]
+  share.py check DIR --mode guarded|plain --canary DIR [--phase early|late] [--tag NAME]
       what the host can do on the mount and what the VM can make it see: one row per line,
       "name PASS|FAIL|INFO detail"
 """
@@ -26,6 +27,9 @@ import sys
 import threading
 import time
 
+# above any NFS read/write size (macOS and Linux top out at 1 MiB): a longer fragment closes the
+# connection instead of allocating it
+MAX_FRAGMENT = 4 << 20
 PROGS = {100000: "portmap", 100003: "nfs", 100005: "mount", 100021: "nlm", 100024: "nsm"}
 FLAVORS = {0: "none", 1: "sys", 6: "gss"}
 AUTH_NONE, AUTH_SYS = 0, 1
@@ -47,7 +51,10 @@ def recvn(s, n):
 
 
 def parse_call(msg):
-    """(prog, vers, proc, flavor, uid or None) of an RPC call message, or None for anything else."""
+    """(prog, vers, proc, flavor, uid or None) of an RPC call, "reply" for a reply, None when
+    the bytes are not a whole call header"""
+    if len(msg) >= 8 and struct.unpack(">I", msg[4:8])[0] == 1:
+        return "reply"
     if len(msg) < 32:
         return None
     _xid, mtype, rpcvers, prog, vers, proc, flavor, clen = struct.unpack(">8I", msg[:32])
@@ -129,12 +136,18 @@ class Fwd:
                 if hdr is None:
                     break
                 word = struct.unpack(">I", hdr)[0]
+                if word & 0x7FFFFFFF > MAX_FRAGMENT:
+                    why = "rejected fragment of %d bytes" % (word & 0x7FFFFFFF)
+                    break
                 body = recvn(c, word & 0x7FFFFFFF)
                 if body is None:
                     break
                 if first:
                     call = parse_call(body)
-                    if call:
+                    if call is None and self.enforcing():
+                        why = "rejected record without a call header (%d bytes)" % len(body)
+                        break
+                    if call and call != "reply":
                         calls += 1
                         pv = "%s%d" % (PROGS.get(call[0], str(call[0])), call[1])
                         fl = FLAVORS.get(call[3], str(call[3]))
@@ -146,7 +159,7 @@ class Fwd:
                         if call[4] is not None:
                             uids.add(call[4])
                         if self.enforcing() and not self.allowed(call):
-                            why = "prog %d proc %d flavor %s uid %s" % (
+                            why = "rejected prog %d proc %d flavor %s uid %s" % (
                                 call[0], call[2], FLAVORS.get(call[3], call[3]), call[4])
                             break
                 u.sendall(hdr + body)
@@ -165,7 +178,7 @@ class Fwd:
         self.log("close src=%d reserved=%s calls=%d progs=%s uids=%s flavors=%s%s" % (
             src, "yes" if src < 1024 else "no", calls, ",".join(sorted(progs)) or "-",
             ",".join(str(x) for x in sorted(uids)) or "-", ",".join(sorted(flavors)) or "-",
-            " rejected=" + why.replace(" ", "_") if why.startswith("prog") else ""))
+            " rejected=" + why[len("rejected "):].replace(" ", "_") if why.startswith("rejected") else ""))
 
     def run(self):
         ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -214,7 +227,12 @@ def rpcprobe(a):
             return
     s.connect(("127.0.0.1", a.port))
     src = s.getsockname()[1]
-    s.sendall(null_call(a.prog, a.vers, a.uid, a.uid))
+    rec = null_call(a.prog, a.vers, a.uid, a.uid)
+    if a.split:
+        # the same call in two fragments, the first too short for a call header
+        msg = rec[4:]
+        rec = struct.pack(">I", 8) + msg[:8] + struct.pack(">I", 0x80000000 | (len(msg) - 8)) + msg[8:]
+    s.sendall(rec)
     try:
         r = s.recv(4096)
         print(("reply" if r else "closed") + " (src port %d, AUTH_SYS uid %d)" % (src, a.uid))
@@ -260,14 +278,18 @@ class Check:
             self.hard(name, False, "%s: %s" % (type(e).__name__, e))
             return False
 
+    # Writes never follow a link: on the plain export the VM may have planted one under any name
+    # this check uses, pointing into the Mac's home.
     @staticmethod
-    def write(path, data, mode="wb"):
-        with open(path, mode) as f:
+    def write(path, data, flags=os.O_WRONLY | os.O_CREAT | os.O_EXCL):
+        fd = os.open(path, flags | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as f:
             f.write(data)
 
     @staticmethod
     def read(path):
-        with open(path, "rb") as f:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
             return f.read()
 
     def describe(self, path):
@@ -275,59 +297,78 @@ class Check:
         return "uid %d gid %d %s" % (st.st_uid, st.st_gid, stat.filemode(st.st_mode))
 
     def rw(self):
+        tag = self.a.tag
+        created = self.p("mac-created-%s.txt" % tag)
+
         def create():
-            self.write(self.p("mac-created.txt"), b"hello from the host\n")
-            assert self.read(self.p("mac-created.txt")) == b"hello from the host\n", "read back differs"
-            return "write + read back; %s" % self.describe(self.p("mac-created.txt"))
+            self.write(created, b"hello from the host\n")
+            assert self.read(created) == b"hello from the host\n", "read back differs"
+            return "write + read back; %s" % self.describe(created)
 
         def modify():
-            self.write(self.p("mac-created.txt"), b"second line\n", "ab")
-            assert self.read(self.p("mac-created.txt")).endswith(b"second line\n"), "append lost"
-            os.utime(self.p("mac-created.txt"), (1700000000, 1700000000))
-            assert int(os.stat(self.p("mac-created.txt")).st_mtime) == 1700000000, "mtime not set"
+            fd = os.open(created, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+            try:
+                os.write(fd, b"second line\n")
+                if os.utime in os.supports_fd:
+                    os.utime(fd, (1700000000, 1700000000))
+                else:
+                    os.utime(created, (1700000000, 1700000000), follow_symlinks=False)
+            finally:
+                os.close(fd)
+            assert self.read(created).endswith(b"second line\n"), "append lost"
+            assert int(os.lstat(created).st_mtime) == 1700000000, "mtime not set"
             return "append, set mtime"
 
         def rename_delete():
-            self.write(self.p("mac-tmp.txt"), b"tmp\n")
-            os.rename(self.p("mac-tmp.txt"), self.p("mac-renamed.txt"))
-            assert not os.path.exists(self.p("mac-tmp.txt")), "old name still there"
-            os.unlink(self.p("mac-renamed.txt"))
-            assert not os.path.exists(self.p("mac-renamed.txt")), "still there after unlink"
+            a, b = self.p("mac-tmp-%s.txt" % tag), self.p("mac-renamed-%s.txt" % tag)
+            self.write(a, b"tmp\n")
+            os.rename(a, b)
+            assert not os.path.lexists(a), "old name still there"
+            os.unlink(b)
+            assert not os.path.lexists(b), "still there after unlink"
             return "rename, unlink"
 
         def dirs():
-            os.mkdir(self.p("mac-dir"))
-            self.write(self.p("mac-dir", "f"), b"f\n")
-            os.unlink(self.p("mac-dir", "f"))
-            os.rmdir(self.p("mac-dir"))
+            d = self.p("mac-dir-%s" % tag)
+            os.mkdir(d)
+            self.write(os.path.join(d, "f"), b"f\n")
+            os.unlink(os.path.join(d, "f"))
+            os.rmdir(d)
             return "mkdir, file inside, rmdir"
 
         def vm_file():
-            self.write(self.p("from-vm.txt"), b"appended by the host\n", "ab")
+            self.write(self.p("from-vm.txt"), ("appended by the host (%s)\n" % tag).encode(), os.O_WRONLY | os.O_APPEND)
             return "appended to a file the VM's user wrote; %s" % self.describe(self.p("from-vm.txt"))
 
         def edit_in_place():
-            with open(self.p("vm-script.sh"), "r+b") as f:
-                f.write(b"#!/bin/sh\necho edited on the host\n")
+            fd = os.open(self.p("vm-script.sh"), os.O_RDWR | os.O_NOFOLLOW)
+            with os.fdopen(fd, "r+b") as f:
+                f.write(("#!/bin/sh\necho edited on the host %s\n" % tag).encode())
                 f.truncate()
-            return "rewrote vm-script.sh in place (the VM checks it is still 0755)"
+            return "rewrote vm-script.sh in place (the VM checks it holds '%s' and is still 0755)" % tag
 
         def chmod_x():
-            self.write(self.p("mac-script.sh"), b"#!/bin/sh\necho mac\n")
-            os.chmod(self.p("mac-script.sh"), 0o755)
-            m = stat.S_IMODE(os.stat(self.p("mac-script.sh")).st_mode)
+            x = self.p("mac-script-%s.sh" % tag)
+            self.write(x, b"#!/bin/sh\necho mac\n")
+            fd = os.open(x, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+            m = stat.S_IMODE(os.lstat(x).st_mode)
             assert m == 0o755, "mode %o" % m
             return "chmod 755 shows as 755"
 
         def large():
+            big = self.p("mac-large-%s.bin" % tag)
             data = os.urandom(1 << 20) * 32
             t = time.time()
-            self.write(self.p("mac-large.bin"), data)
+            self.write(big, data)
             tw = time.time() - t
             t = time.time()
-            ok = self.read(self.p("mac-large.bin")) == data
+            ok = self.read(big) == data
             tr = time.time() - t
-            os.unlink(self.p("mac-large.bin"))
+            os.unlink(big)
             assert ok, "read back differs"
             return "32 MiB: write %.0f MB/s, read %.0f MB/s (read may be cached)" % (
                 len(data) / tw / 1e6, len(data) / tr / 1e6)
@@ -336,7 +377,7 @@ class Check:
                          ("rw.dirs", dirs), ("rw.vm-file", vm_file), ("rw.edit-in-place", edit_in_place),
                          ("rw.chmod-x", chmod_x), ("rw.large", large)):
             self.attempt(name, fn)
-        self.row("owner.host-created", "INFO", "as the host sees mac-created.txt: " + self.safe(self.describe, self.p("mac-created.txt")))
+        self.row("owner.host-created", "INFO", "as the host sees %s: %s" % (os.path.basename(created), self.safe(self.describe, created)))
         self.row("owner.vm-created", "INFO", "as the host sees from-vm.txt (uid 1000 in the VM): " + self.safe(self.describe, self.p("from-vm.txt")))
 
     @staticmethod
@@ -359,9 +400,11 @@ class Check:
             self.guard("link." + rel.replace("/", "."), True, "shown as %s, not a symlink" % stat.filemode(st.st_mode))
 
     def follow_row(self, name, rel):
+        """reads through the link on purpose (the only follow in this check): its targets are the canary"""
         path = os.path.join(self.h, rel)
         try:
-            got = self.read(path)
+            with open(path, "rb") as f:
+                got = f.read()
         except OSError as e:
             self.guard("follow." + name, True, "%s: %s" % (rel, errno.errorcode.get(e.errno, e.errno)))
             return
@@ -414,9 +457,9 @@ class Check:
                 self.hard("nodev.open", True, "opening the device node fails: %s" % errno.errorcode.get(e.errno, e.errno))
         self.special_row("fifo", "type")
         self.special_row("sock", "type")
-        lp = self.p("mac-link")
+        lp = self.p("mac-link-%s" % self.a.tag)
         try:
-            os.symlink("/etc/hosts", lp)
+            os.symlink("/etc/hosts", lp)  # a link from the Mac: harmless target
             made = os.path.islink(lp)
             self.guard("host-symlink", not made, "the host created a symlink in the share" if made else "symlink() returned but no link")
             os.unlink(lp)
@@ -453,11 +496,13 @@ def main():
     r.add_argument("--vers", type=int, default=3)
     r.add_argument("--uid", type=int, default=0)
     r.add_argument("--src-port", default="")
+    r.add_argument("--split", action="store_true", help="send the call in two fragments, the first 8 bytes")
     c = sub.add_parser("check")
     c.add_argument("dir")
     c.add_argument("--mode", choices=("guarded", "plain"), required=True)
     c.add_argument("--canary", required=True)
     c.add_argument("--phase", choices=("early", "late"), default="early")
+    c.add_argument("--tag", default="x", help="in the names of the files it creates (one set per mount)")
     a = ap.parse_args()
     if a.cmd == "fwd":
         Fwd(a).run()
