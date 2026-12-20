@@ -12,7 +12,7 @@ curl_dl() {
   case $rc in
     0) echo "$out" ;;
     28) echo "$out cut" ;;
-    *) echo "$out"; return "$rc" ;;
+    *) echo "curl exit $rc"; return "$rc" ;;
   esac
 }
 case $1 in
@@ -26,7 +26,7 @@ case $1 in
     exec timeout 150 docker exec dev docker run --rm -e "URL=$url" alpine sh -c '
       set -o pipefail
       s=$(cut -d" " -f1 /proc/uptime)
-      b=$(wget -q -T 30 -O - "$URL" | wc -c) || exit 1
+      b=$(timeout 140 wget -q -T 30 -O - "$URL" | wc -c) || exit 1
       e=$(cut -d" " -f1 /proc/uptime)
       awk -v b="$b" -v s="$s" -v e="$e" "BEGIN { if (b > 0 && e > s) printf \"%f %d\\n\", b / (e - s), b; else exit 1 }"' ;;
   *)

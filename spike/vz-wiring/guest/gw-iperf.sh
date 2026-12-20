@@ -31,7 +31,7 @@ case ${1:-} in
     stop >/dev/null
     pid=$(docker inspect -f '{{.State.Pid}}' "gw-$x") || { echo "no gw-$x"; exit 1; }
     ipt -I INPUT 1 "${spec[@]}" || { echo "iptables -I failed in gw-$x"; exit 1; }
-    setsid nsenter -t "$pid" -n timeout 120 iperf3 -s -B "$gw" > "/var/log/spike-iperf-$x.log" 2>&1 < /dev/null &
+    setsid nsenter -t "$pid" -n setpriv --reuid=nobody --regid=nogroup --clear-groups timeout 120 iperf3 -s -B "$gw" > "/var/log/spike-iperf-$x.log" 2>&1 < /dev/null &
     echo $! > "$pidfile"
     for _ in $(seq 20); do
       if nsenter -t "$pid" -n ss -Hltn "sport = :5201" | grep -q .; then

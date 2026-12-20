@@ -132,7 +132,7 @@ t=$(up)
 if head=$(timeout 180 docker exec dev sh -c 'rm -rf /opt/spike-compose/repo &&
      git clone -q --depth 1 "$1" /opt/spike-compose/repo && git -C /opt/spike-compose/repo rev-parse HEAD' sh "$CLONE_URL" 2>&1) \
    && echo "$head" | grep -Eq '^[0-9a-f]{40}$'; then
-  res dev.git.clone PASS "git clone $CLONE_URL (HEAD ${head%"${head#????????????}"}) in $(since "$t")s"
+  res dev.git.clone PASS "git clone $CLONE_URL (HEAD $(echo "$head" | grep -E '^[0-9a-f]{40}$' | cut -c1-12)) in $(since "$t")s"
 else
   res dev.git.clone FAIL "git clone $CLONE_URL: $(echo "$head" | tail -n 1 | cut -c1-200)"
 fi
@@ -145,7 +145,7 @@ if [ "${COMPOSE:-0}" = 1 ]; then
   if dc 300 up -d > "$clog" 2>&1; then
     res dev.compose.up PASS "web (nginx:alpine) + client (alpine) up in $(since "$t")s (pulls included)"
     t=$(up)
-    fetched() { dc 20 logs client 2>/dev/null | grep -q "fetched $sum"; }
+    fetched() { dc 5 logs client 2>/dev/null | grep -q "fetched $sum"; }
     if [ -n "$sum" ] && wait_for 60 fetched; then
       res dev.compose.fetch PASS "client got web's README by service name, sha256 matches the clone, in $(since "$t")s"
     else

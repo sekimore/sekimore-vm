@@ -403,7 +403,7 @@ if s=$(rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh start $xa" 2>&1); then
     rev=; [ $d = down ] && rev=-R
     out=$(rsh spike-app-a "timeout 40 iperf3 -c 10.100.$na.1 -t 10 -f m --connect-timeout 5000 $rev" 2>&1)
     v=$(echo "$out" | awk '/receiver/ { for (i = 1; i < NF; i++) if ($(i + 1) == "Mbits/sec") v = $i } END { print v }')
-    rt=$(echo "$out" | awk '/sender/ { for (i = 1; i < NF; i++) if ($i == "Mbits/sec") r = $(i + 1) } END { print r }')
+    rt=$(echo "$out" | awk '/sender/ { for (i = 1; i < NF; i++) if ($i == "Mbits/sec" && $(i + 1) ~ /^[0-9]+$/) r = $(i + 1) } END { print r }')
     case $d in up) what="app-a -> gw-a" ;; *) what="gw-a -> app-a" ;; esac
     if [ -n "$v" ]; then hres "net.iperf.$d" INFO "$v Mbit/s $what over the cable, 10s TCP, retransmits ${rt:-?}"
     else hres "net.iperf.$d" INFO "not measured ($what): $(echo "$out" | tail -n 1 | cut -c1-160)"; fi
@@ -438,7 +438,7 @@ footprint_of() {
     [ -n "$_f" ] || [ -n "$_err" ] || _err="vmmap: $(echo "$_o" | head -n 1)"
   fi
   if [ -z "$_f" ] && command -v top >/dev/null 2>&1; then
-    _o=$(top -l 1 -pid "$1" -stats mem 2>/dev/null | tail -n 1 | tr -d ' ')
+    _o=$(top -l 1 -pid "$1" -stats mem 2>/dev/null | awk 'NF { l = $0 } END { print l }' | tr -d ' ')
     case $_o in [0-9]*[KMGB]*) _f="top MEM $_o" ;; esac
   fi
   echo "${_f:-physical footprint n/a (${_err:-no footprint, vmmap or top})}" | cut -c1-160
