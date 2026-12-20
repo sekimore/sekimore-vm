@@ -1,6 +1,7 @@
 #!/bin/bash
-# sekimore-vm spike (Issue #3): a sekimore-gw gateway VM and two DinD app VMs under vz (vfkit),
-# wired by socketpair cables; Remote-SSH to the dev container over vsock. See README.md.
+# sekimore-vm spike (Issues #3, #7): a sekimore-gw gateway VM and three DinD app VMs under vz
+# (vfkit), wired by socketpair cables; Remote-SSH to the dev container over vsock; git clone and
+# docker compose in dev; throughput per hop. See README.md.
 #
 #   ./run.sh         run the spike, write results/<timestamp>/summary.md
 #   ./run.sh clean   stop the VMs and delete the work dir
@@ -15,14 +16,20 @@ IMAGE_URL=${IMAGE_URL:-https://cloud.debian.org/images/cloud/trixie/latest}
 IMAGE_TAR=debian-13-genericcloud-arm64.tar.xz
 DISK_GB=${DISK_GB:-20}
 BOOT_TIMEOUT=${BOOT_TIMEOUT:-300}
-# above the guest scripts' own worst cases (sum of their timeouts: gw ~2300s, app ~3000s)
-GW_TIMEOUT=${GW_TIMEOUT:-2400}
-APP_TIMEOUT=${APP_TIMEOUT:-3600}
+# above the guest scripts' own worst cases (sum of their timeouts: gw ~2700s, app ~3700s)
+GW_TIMEOUT=${GW_TIMEOUT:-3000}
+APP_TIMEOUT=${APP_TIMEOUT:-4200}
 LISTEN_PORT=18080
+# a large file on an allowed domain for the throughput rows (~38 MB; changes only at point releases)
+NET_URL=${NET_URL:-https://deb.debian.org/debian/dists/trixie/main/Contents-all.gz}
 export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_MEM=${APP_MEM:-3072}
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
+# the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
+VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
+WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
+APPS=${VMS#gw }
 
 die() { echo "run.sh: $*" >&2; exit 1; }
 note() { echo "== $*"; }
@@ -48,7 +55,7 @@ stop_vms() {
     kill -TERM "$lp" 2>/dev/null
     i=0; while alive "$lp" && [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
   fi
-  for vm in $("$PY" "$KIT" vms 2>/dev/null || echo gw app-a app-b); do
+  for vm in $VMS; do
     p=$(pid_of "$vm")
     if is_ours "$p" vfkit; then
       kill -TERM "$p" 2>/dev/null; sleep 5
@@ -97,7 +104,7 @@ elapsed() { echo $(( $(date +%s) - T0 )); }
 # ---- results ---------------------------------------------------------------------------------
 
 collect() {
-  for vm in gw app-a app-b; do
+  for vm in $VMS; do
     [ -f "$W/vm/$vm/serial.log" ] && cp "$W/vm/$vm/serial.log" "$R/serial-$vm.log"
     [ -f "$W/run/$vm.vfkit.log" ] && cp "$W/run/$vm.vfkit.log" "$R/vfkit-$vm.log"
     [ -f "$W/run/$vm.cmd" ] && cp "$W/run/$vm.cmd" "$R/vfkit-$vm.cmd"
@@ -124,7 +131,7 @@ guest_rows() {
 # fetch_spike_logs: each VM's /var/log/spike.log into $R (skipped once fetched, or without ssh config)
 fetch_spike_logs() {
   [ -f "$W/ssh/config" ] || return 0
-  for vm in gw app-a app-b; do
+  for vm in $VMS; do
     [ -s "$R/spike-$vm.log" ] && continue
     ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "sudo cat /var/log/spike.log" > "$R/spike-$vm.log" 2>/dev/null \
       || rm -f "$R/spike-$vm.log"
@@ -135,7 +142,7 @@ summary() {
   collect
   fetch_spike_logs
   {
-    echo "# sekimore-vm spike: vz wiring (Issue #3)"
+    echo "# sekimore-vm spike: vz wiring (Issues #3, #7)"
     echo
     echo "- run: $TS ($(elapsed)s)"
     echo "- host: $(sysctl -n machdep.cpu.brand_string 2>/dev/null), $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GiB, macOS $(sw_vers -productVersion 2>/dev/null)"
@@ -145,7 +152,7 @@ summary() {
     echo "| step | result | detail |"
     echo "|---|---|---|"
     [ -f "$R/host-results.txt" ] && rows < "$R/host-results.txt"
-    for vm in gw app-a app-b; do guest_rows "$vm"; done
+    for vm in $VMS; do guest_rows "$vm"; done
   } > "$R/summary.md"
   P=$(grep -c '^| [^|]* | PASS |' "$R/summary.md")
   F=$(grep -c '^| [^|]* | FAIL |' "$R/summary.md")
@@ -163,7 +170,7 @@ finish() {
   collect
   echo
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
-  echo "Paste $R/summary.md into Issue #3."
+  echo "Paste $R/summary.md into Issue #7."
   exit $rc
 }
 trap finish EXIT
@@ -190,10 +197,11 @@ hres prereq.python INFO "$("$PY" --version 2>&1)"
 for c in hdiutil curl ssh ssh-keygen nc shasum tar; do
   command -v $c >/dev/null 2>&1 || die "$c is missing"
 done
-need=$(( GW_MEM + 2 * APP_MEM ))
+napps=$(( $(echo "$APPS" | wc -w) ))   # BSD wc pads with spaces
+need=$(( GW_MEM + napps * APP_MEM ))
 have=$(( $(sysctl -n hw.memsize) / 1048576 ))
-hres prereq.memory INFO "VMs ${need} MiB of ${have} MiB"
-for vm in app-a app-b; do
+hres prereq.memory INFO "VMs ${need} MiB ($napps app VMs) of ${have} MiB"
+for vm in $APPS; do
   for port in 22 2222; do
     s="$W/run/$vm-$port.sock"
     [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
@@ -229,7 +237,7 @@ note "3. disks, ssh key, gw seed"
 stop_vms   # a vfkit left from an earlier run could still be writing there
 rm -rf "$W/vm" "$W/run"
 mkdir -p "$W/run" "$W/ssh"
-for vm in gw app-a app-b; do
+for vm in $VMS; do
   mkdir -p "$W/vm/$vm"
   # APFS clone: no copy, no space until the guest writes
   cp -c "$W/image/base.raw" "$W/vm/$vm/disk.raw" 2>/dev/null || cp "$W/image/base.raw" "$W/vm/$vm/disk.raw" || die "disk copy failed"
@@ -297,16 +305,12 @@ GW_IP=$(serial_value gw gw.wan_ip)
 GW_ROUTER=$(serial_value gw gw.wan_router)
 hres gw.wan INFO "gw VM $GW_IP, vz NAT host side $GW_ROUTER"
 
-cat > "$W/ssh/config" <<EOF
-Host spike-gw
-  HostName $GW_IP
-  User debian
-Host spike-app-a
-  User debian
-  ProxyCommand nc -U "$W/run/app-a-22.sock"
-Host spike-app-b
-  User debian
-  ProxyCommand nc -U "$W/run/app-b-22.sock"
+{
+  printf 'Host spike-gw\n  HostName %s\n  User debian\n' "$GW_IP"
+  for vm in $APPS; do
+    printf 'Host spike-%s\n  User debian\n  ProxyCommand nc -U "%s"\n' "$vm" "$W/run/$vm-22.sock"
+  done
+  cat <<EOF
 Host spike-dev-a
   User root
   ProxyCommand nc -U "$W/run/app-a-2222.sock"
@@ -320,6 +324,7 @@ Host spike-*
 # ends the spike-* block, in case this file is Included at the top of ~/.ssh/config
 Host *
 EOF
+} > "$W/ssh/config"
 
 # Positive control for the deny.host checks against the Mac: a listener bound only to the vz
 # NAT address. The gw VM must reach it; the app VMs must not (wiring.deny.host.tcp18080).
@@ -335,9 +340,8 @@ fi
 # ---- 5. app VMs ------------------------------------------------------------------------------
 
 note "5. starting the app VMs"
-n=0
-for vm in app-a app-b; do
-  n=$((n + 1))
+for wn in $WIRES; do
+  vm=app-${wn%%:*}; n=${wn#*:}
   # The host as seen from the app: the Mac (vz NAT), the gw VM, the gw VM's docker bridge wan-<x>
   "$PY" "$KIT" seed --work "$W" --vm "$vm" --pubkey "$W/ssh/id_ed25519.pub" \
     --hosts "$GW_ROUTER $GW_IP 172.31.$n.1" --listen-port "$LISTEN_PORT" || die "$vm seed failed"
@@ -346,7 +350,7 @@ done
 touch "$W/run/start-apps"
 
 
-for vm in app-a app-b; do
+for vm in $APPS; do
   wait_boot "$vm" || continue
   wait_serial "$vm" "SPIKE $vm.done" 'SPIKE-NEVER' "$APP_TIMEOUT"
   case $? in
@@ -370,21 +374,87 @@ done
 if [ -n "$ok" ]; then hres remote-ssh.docker-info PASS "ssh spike-dev-a docker info: server $out"
 else hres remote-ssh.docker-info FAIL "$(echo "$out" | tail -1)"; fi
 
-# ---- 7. memory -------------------------------------------------------------------------------
+# ---- 7. throughput per hop, measured one at a time while the app VMs are idle -----------------
 
-note "7. memory"
-for vm in gw app-a app-b; do
+note "7. network throughput"
+rsh() { _h=$1; shift; ssh -F "$W/ssh/config" -o BatchMode=yes "$_h" "$@"; }
+# dl <step> <host> <vm|dev|nested> <what>: one download of NET_URL (guest/net-download.sh)
+dl() {
+  if out=$(rsh "$2" "sudo sh /opt/spike/net-download.sh $3 '$NET_URL'" 2>&1) \
+     && echo "$out" | awk 'NF >= 2 && $1 > 0 { ok = 1 } END { exit !ok }'; then
+    hres "$1" INFO "$(echo "$out" | awk 'NF >= 2 && $1 > 0 { printf "%.0f Mbit/s (%.1f MB in %.1fs%s)", $1 * 8 / 1e6, $2 / 1e6, $2 / $1, ($3 == "cut" ? ", cut at the time limit" : ""); exit }'): $4"
+  else
+    hres "$1" INFO "not measured ($4): $(echo "$out" | tail -n 1 | cut -c1-160)"
+  fi
+}
+hres net.url INFO "$NET_URL"
+dl net.download.gw spike-gw vm "gw VM, vz NAT only"
+dl net.download.app-a spike-app-a vm "app-a VM, + cable + gw-a"
+dl net.download.dev-a spike-app-a dev "dev in app-a, + docker bridge"
+dl net.download.nested-a spike-app-a nested "container in dev, + inner docker bridge"
+dl net.download.gw.again spike-gw vm "gw VM again, CDN cache warm"
+
+# The cable alone: iperf3 between app-a and an iperf3 server on lan0 in gw-a's netns. gw-iperf.sh
+# inserts an ACCEPT for tcp 5201 from app-a only and deletes it on stop.
+wa=${WIRES%% *}; xa=${wa%%:*}; na=${wa#*:}
+if s=$(rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh start $xa" 2>&1); then
+  hres net.iperf.server INFO "$s"
+  for d in up down; do
+    rev=; [ $d = down ] && rev=-R
+    out=$(rsh spike-app-a "timeout 40 iperf3 -c 10.100.$na.1 -t 10 -f m --connect-timeout 5000 $rev" 2>&1)
+    v=$(echo "$out" | awk '/receiver/ { for (i = 1; i < NF; i++) if ($(i + 1) == "Mbits/sec") v = $i } END { print v }')
+    rt=$(echo "$out" | awk '/sender/ { for (i = 1; i < NF; i++) if ($i == "Mbits/sec" && $(i + 1) ~ /^[0-9]+$/) r = $(i + 1) } END { print r }')
+    case $d in up) what="app-a -> gw-a" ;; *) what="gw-a -> app-a" ;; esac
+    if [ -n "$v" ]; then hres "net.iperf.$d" INFO "$v Mbit/s $what over the cable, 10s TCP, retransmits ${rt:-?}"
+    else hres "net.iperf.$d" INFO "not measured ($what): $(echo "$out" | tail -n 1 | cut -c1-160)"; fi
+  done
+  if s=$(rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh stop $xa" 2>&1); then hres net.iperf.cleanup PASS "$s"
+  else hres net.iperf.cleanup FAIL "$s"; fi
+else
+  hres net.iperf.server INFO "not measured: $(echo "$s" | tail -n 1 | cut -c1-160)"
+  rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh stop $xa" >/dev/null 2>&1
+fi
+
+# ---- 8. memory -------------------------------------------------------------------------------
+
+note "8. memory"
+# footprint_of <pid>: macOS's physical footprint (Activity Monitor's Memory column), as the
+# tool prints it. Tries footprint (several argument forms), vmmap, then top's MEM column; when
+# all fail, the first error line.
+footprint_of() {
+  _f=; _err=
+  if command -v footprint >/dev/null 2>&1; then
+    for _a in --pid -p ""; do
+      # shellcheck disable=SC2086 # an empty $_a is no argument
+      _o=$(footprint $_a "$1" 2>&1)
+      _f=$(echo "$_o" | grep -io 'footprint: *[0-9.]* *[KMGT]i*B' | head -n 1)
+      [ -n "$_f" ] && break
+      [ -n "$_err" ] || _err="footprint: $(echo "$_o" | head -n 1)"
+    done
+  fi
+  if [ -z "$_f" ] && command -v vmmap >/dev/null 2>&1; then
+    _o=$(vmmap --summary "$1" 2>&1)
+    _f=$(echo "$_o" | grep -i '^Physical footprint:' | head -n 1 | tr -s ' ')
+    [ -n "$_f" ] || [ -n "$_err" ] || _err="vmmap: $(echo "$_o" | head -n 1)"
+  fi
+  if [ -z "$_f" ] && command -v top >/dev/null 2>&1; then
+    _o=$(top -l 1 -pid "$1" -stats mem 2>/dev/null | awk 'NF { l = $0 } END { print l }' | tr -d ' ')
+    case $_o in [0-9]*[KMGB]*) _f="top MEM $_o" ;; esac
+  fi
+  echo "${_f:-physical footprint n/a (${_err:-no footprint, vmmap or top})}" | cut -c1-160
+}
+for vm in $VMS; do
   p=$(pid_of "$vm")
   if alive "$p"; then hres "mem.vfkit.$vm" INFO "vfkit RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB (guest memory is in the VirtualMachine XPC process)"; fi
 done
 # The guest RAM lives in com.apple.Virtualization.VirtualMachine processes (one per VM, parent launchd).
 for p in $(pgrep -f com.apple.Virtualization.VirtualMachine); do
   case $VZ_BEFORE in *" $p "*) continue ;; esac
-  hres "mem.vz-xpc.$p" INFO "RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB (a VirtualMachine process started by this run)"
+  hres "mem.vz-xpc.$p" INFO "RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB, $(footprint_of "$p") (a VirtualMachine process started by this run)"
 done
-for h in spike-gw spike-app-a spike-app-b; do
-  if u=$(ssh -F "$W/ssh/config" -o BatchMode=yes "$h" "free -m | awk '/^Mem:/ { print \"used \" \$3 \" MiB of \" \$2 }'" 2>/dev/null); then
-    hres "mem.guest.${h#spike-}" INFO "$u (at the end)"
+for vm in $VMS; do
+  if u=$(rsh "spike-$vm" "free -m | awk '/^Mem:/ { print \"used \" \$3 \" MiB, buff/cache \" \$6 \" MiB, available \" \$7 \" MiB of \" \$2 }'" 2>/dev/null); then
+    hres "mem.guest.$vm" INFO "$u (at the end)"
   fi
 done
 
@@ -392,7 +462,8 @@ summary
 finished=1
 if [ "$F" != 0 ]; then
   # which domains a gateway denied: a failed pull or apt shows up here
-  for x in a b; do
+  for wn in $WIRES; do
+    x=${wn%%:*}
     ssh -F "$W/ssh/config" -o BatchMode=yes spike-gw "sudo docker logs --tail 300 gw-$x" > "$R/gateway-gw-$x.log" 2>&1
   done
 fi

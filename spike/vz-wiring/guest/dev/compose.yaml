@@ -1,0 +1,19 @@
+# A two-service project for app-setup.sh: web serves the repository cloned into ./repo, client
+# fetches its README by service name over the project network and prints the sha256.
+# alpine is in dev already (the nested test); nginx:alpine is one more Docker Hub pull.
+name: spike
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - ./repo:/usr/share/nginx/html:ro
+  client:
+    image: alpine
+    depends_on: [web]
+    command:
+      - sh
+      - -c
+      - |
+        for i in $$(seq 30); do wget -q -T 5 -O /tmp/got http://web/README && break; sleep 1; done
+        echo "fetched $$(sha256sum < /tmp/got)"
+        exec sleep 600

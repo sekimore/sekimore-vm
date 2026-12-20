@@ -18,7 +18,7 @@ bash harness.sh clean
 ```
 
 `wiring-test.sh` runs inside an app (container or VM) and prints one `PASS` / `FAIL` / `INFO`
-line per check. Env: `GW`, `OTHER_APP`, `OTHER_GW`, `HOST`, `ALLOWED`, `DENIED`; `PROXY=1` adds
-the Squid checks (Squid is off unless configured).
+line per check. Env: `GW`, `OTHER_APP`, `OTHER_GW` (space-separated lists; rows get `@<ip>`), `HOST`,
+`ALLOWED`, `DENIED`; `PROXY=1` adds the Squid checks (Squid is off unless configured).
 
 Known: the gateway's Web UI (8080) answers on every interface, so the app reaches it (`INFO gw.webui`).

@@ -77,7 +77,7 @@ with open(serial, "ab") as f:
         if vm == "app-b":
             say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
         if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish
-            say(f, "%s.done uptime=300.0 status=%s" % (vm, "ok" if vm == "app-a" else "failed"))
+            say(f, "%s.done uptime=300.0 status=%s" % (vm, "failed" if vm == "app-b" else "ok"))
     for mac, s in cables:
         s.settimeout(5)
         try:

@@ -39,8 +39,9 @@ say "gw.wan_router=$wan_router"
 res wan.dhcp PASS "$wan_if $wan_ip via $wan_router"
 
 t=$(up)
-apt_install docker.io docker-cli || fail apt "apt-get install docker.io failed"
-res apt PASS "docker.io installed in $(since "$t")s"
+# iperf3: the server end of run.sh's cable measurement (gw-iperf.sh)
+apt_install docker.io docker-cli iperf3 || fail apt "apt-get install docker.io iperf3 failed"
+res apt PASS "docker.io iperf3 installed in $(since "$t")s"
 wait_for 120 docker info || fail dockerd "dockerd did not answer"
 res time.dockerd INFO "dockerd ready at $(up)s since boot"
 
@@ -85,7 +86,7 @@ for x in $WIRES; do
   ip link set dev "$ifname" netns "$pid" || fail "wire.$x" "moving $ifname into gw-$x"
   nsenter -t "$pid" -n sh -ec "ip link set $ifname name lan0; ip addr add 10.100.$n.1/24 dev lan0; ip link set lan0 up" \
     || fail "wire.$x" "configuring lan0 in gw-$x"
-  res "wire.$x" PASS "$ifname ($mac) is lan0 10.100.$n.1/24 in gw-$x"
+  res "wire.$x" PASS "$ifname ($mac) is lan0 10.100.$n.1/24 in gw-$x, $(nsenter -t "$pid" -n ip -o link show lan0 | grep -o 'mtu [0-9]*')"
 done
 
 seeded() { docker logs "gw-$1" 2>&1 | grep -q 'Allow list seeded'; }
@@ -104,7 +105,7 @@ while read -r name usage; do
 done <<EOF
 $(docker stats --no-stream --format '{{.Name}} {{.MemUsage}}')
 EOF
-res mem.vm INFO "$(free -m | awk '/^Mem:/ { print "used " $3 " MiB of " $2 }')"
+res mem.vm INFO "$(free -m | awk '/^Mem:/ { print "used " $3 " MiB, buff/cache " $6 " MiB, available " $7 " MiB of " $2 }')"
 
 ready=1
 say "gw.ready=$(up)"
