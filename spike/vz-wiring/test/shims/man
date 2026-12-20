@@ -1,0 +1,3 @@
+#!/bin/sh
+# a few words the share probe looks for
+echo "resvport noresvport locallocks nobrowse deadtimeout"

@@ -19,6 +19,10 @@ case "$*" in
     set -- $*
     while [ $# -gt 2 ]; do shift; done
     python3 -c 'import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 3)' "$1" "$2" ;;
+  # SHARE=1: how the VM sees the host's writes, the late fixtures, AppleDouble counts
+  *"stat -c"*) printf '/srv/work/mac-created.txt 1000:1000 644\n/srv/work/mac-script.sh 1000:1000 755\n/srv/work/vm-script.sh 1000:1000 755\n' ;;
+  *"hostile.sh late"*) ;;
+  *"ls -a /srv/work"*) printf '1\n0\n' ;;
   *spike.log*)
     [ -n "${FAKE_NO_SPIKE_LOG:-}" ] && exit 255
     echo "SPIKE RESULT $host.from-spike-log PASS read from /var/log/spike.log" ;;

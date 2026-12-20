@@ -1,0 +1,5 @@
+#!/bin/sh
+# mount with no arguments: the stand-in mount table
+[ $# = 0 ] || exit 1
+cat "$SPIKE_WORK/fake-mounts" 2>/dev/null
+exit 0

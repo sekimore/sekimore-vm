@@ -1,0 +1,15 @@
+#!/bin/sh
+# mount_nfs -o OPTS SRC DIR: records the mount in $SPIKE_WORK/fake-mounts and fills DIR with a
+# stand-in tree (links to the canary on a plain export). Refuses like macOS might: resvport
+# (FAKE_RESVPORT_OK unset), nosymfollow, and vers=4 with FAKE_NO_V4.
+opts=$2 src=$3 mp=$4
+case ,$opts, in *,resvport,*) [ -n "${FAKE_RESVPORT_OK:-}" ] || { echo "mount_nfs: can't mount $src from 127.0.0.1 onto $mp: Permission denied (fake)"; exit 1; } ;; esac
+case ,$opts, in *,nosymfollow,*) echo "mount_nfs: illegal option -- nosymfollow (fake)"; exit 64 ;; esac
+case ,$opts, in *,vers=4,*) [ -z "${FAKE_NO_V4:-}" ] || { echo "mount_nfs: can't mount $src: Operation not permitted (fake)"; exit 1; } ;; esac
+echo "$src on $mp (nfs, nodev, nosuid, mounted by $(id -un))" >> "$SPIKE_WORK/fake-mounts"
+mkdir -p "$mp/hostile/sub" "$mp/repo/a"
+echo x > "$mp/repo/a/f"
+echo "written in the VM" > "$mp/from-vm.txt"
+printf '#!/bin/sh\n' > "$mp/vm-script.sh" && chmod 755 "$mp/vm-script.sh"
+echo "seen by the host before the swap" > "$mp/hostile/swap"
+case $src in *plain*) ln -s "$SPIKE_WORK/canary" "$mp/hostile/abs-dir" ;; esac

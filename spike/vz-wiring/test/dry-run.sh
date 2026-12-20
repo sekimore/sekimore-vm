@@ -106,6 +106,45 @@ check "no boot: fails within BOOT_TIMEOUT" '[ $rc5 = 1 ] && [ $(( $(date +%s) - 
 check "no boot: gw.boot FAIL with the SPIKE_GUI hint" 'grep -q "^| gw.boot | FAIL | .*SPIKE_GUI=1" "$S5"'
 check "no boot: no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
 
+# SHARE=1 (Issue #4), one app VM: the stand-in mount_nfs (test/shims) refuses resvport and
+# nosymfollow; plain umount is "busy" so the -f step is used; ls of <mount>/repo hangs after the VM stops
+set +e
+FAKE_NO_SPIKE_LOG=1 SHARE=1 SPIKE_WIRES=a SHARE_FILES=20 SHARE_HANG_TIMEOUT=3 FAKE_UMOUNT_STUCK=1 FAKE_LS_HANG=1 \
+  bash "$kit/run.sh" < /dev/null > "$tmp/out6.log" 2>&1
+rc6=$?
+set -e
+S6=$(find "$W/results" -name summary.md | sort | tail -1)
+R6=$(dirname "$S6")
+check "share: title names Issue #4" 'grep -q "^# .*work folder share (Issues #3, #7, #4)" "$S6"'
+check "share: paste line names Issue #4" 'grep -q "into Issue #4" "$tmp/out6.log"'
+check "share: one app VM (SPIKE_WIRES=a)" 'grep -q "^| prereq.memory | INFO | .*(1 app VMs)" "$S6" && [ ! -e "$R6/vfkit-app-b.cmd" ]'
+check "share: app-a has vsock 2049 + 20048 and the virtio-fs dir" 'grep -q "virtio-vsock,port=2049,socketURL=$W/run/app-a-2049.sock,connect" "$R6/vfkit-app-a.cmd" && grep -q "port=20048" "$R6/vfkit-app-a.cmd" && grep -q "virtio-fs,sharedDir=$W/vm/app-a/vfs,mountTag=spike-vfs" "$R6/vfkit-app-a.cmd"'
+check "share: gw has no share devices" '! grep -q "2049\|virtio-fs" "$R6/vfkit-gw.cmd"'
+check "share: app-a seed carries share/ and the canary" 'python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);f={x[\"path\"]:base64.b64decode(x[\"content\"]).decode() for x in d[\"write_files\"]};assert \"/opt/spike/share/workfs.c\" in f and \"/opt/spike/share/share-setup.sh\" in f;e=f[\"/etc/spike/env\"];assert \"SHARE=\x271\x27\" in e and \"SHARE_CANARY=\x27$W/canary\x27\" in e and \"SHARE_CANARY_REL=\x27../../../canary\x27\" in e and \"SHARE_FILES=\x2720\x27\" in e, e" "$W/vm/app-a/seed/user-data"'
+check "share: guest rows from app-a" 'grep -q "^| app-a.share.server | PASS |" "$S6"'
+check "share: resvport refused, then noresvport mounted (v4)" 'grep -q "^| share.mount.g4.resvport | INFO | rc 1: .*Permission denied" "$S6" && grep -q "^| share.mount.g4 | PASS | .*noresvport" "$S6"'
+check "share: v3 mounted with mountport" 'grep -q "^| share.mount.g3 | PASS | .*vers=3,tcp,port=[0-9]*,mountport=[0-9]*" "$S6"'
+check "share: nosymfollow refused is INFO, not FAIL" 'grep -q "^| share.mount.plain-nosymfollow | INFO |" "$S6"'
+check "share: guarded link row PASS, plain shows the link" 'grep -q "^| share.g4.link.abs-dir | PASS | not visible" "$S6" && grep -q "^| share.plain.link.abs-dir | INFO | a symlink on the host" "$S6"'
+check "share: plain follows to the canary (late phase too)" 'grep -q "^| share.plain.follow.abs-dir | INFO | .*canary" "$S6" && grep -q "^| share.g4.link.late-dir | PASS |" "$S6"'
+check "share: rw rows from share.py check" 'grep -q "^| share.g3.rw.create | PASS |" "$S6" && grep -q "^| share.g4.rw.large | PASS |" "$S6"'
+check "share: VM view rows" 'grep -q "^| share.g4.vm.edit-keeps-mode | PASS |" "$S6" && grep -q "^| share.g3.vm.chmod | PASS |" "$S6"'
+check "share: bench rows for each mount" 'grep -q "^| share.bench.mac-g4 | INFO | walk_cold=.*entries=.*create=" "$S6" && grep -q "^| share.bench.mac-plain | INFO |" "$S6"'
+check "share: man probe row" 'grep -q "^| share.client.man | INFO | in man mount_nfs / mount: resvport noresvport locallocks nobrowse deadtimeout; not there: nosymfollow quarantine" "$S6"'
+check "share: forwarder enforce cuts off uid 0" 'grep -q "^| share.fwd.enforce.uid0 | PASS |" "$S6"'
+check "share: forwarder rows" 'grep -q "^| share.fwd.2049.peers | INFO |" "$S6" && grep -q "^| share.fwd.lowport | INFO |" "$S6"'
+check "share: umount busy, umount -f worked" 'grep -q "^| share.umount.g3 | PASS | .*umount -f" "$S6"'
+check "share: ls hung after the VM stopped, bounded" 'grep -q "^| share.vmstop.ls | INFO | ls hung for 3s and was killed" "$S6"'
+check "share: unmounted after the VM stopped" 'grep -q "^| share.vmstop.umount | PASS |" "$S6"'
+check "share: nothing mounted afterwards" '[ ! -s "$W/fake-mounts" ]'
+check "share: no forwarder left" '! pgrep -f "share.py fwd .*$W" >/dev/null'
+# host-symlink FAILs: a local directory stands in for the mount and takes a symlink
+check "share: no other FAIL in the share rows" '! grep "^| share\.[^|]* | FAIL |" "$S6" | grep -qv "^| share.g[34].host-symlink |"'
+# a mount that will not go away: clean refuses to delete the work dir
+echo "127.0.0.1:/guarded on $W/mnt/g4 (nfs, mounted by me)" >> "$W/fake-mounts"
+set +e; FAKE_UMOUNT_STUCK=all bash "$kit/run.sh" clean > "$tmp/clean-stuck.log" 2>&1; set -e
+check "clean refuses while something is mounted" '[ -d "$W" ] && grep -q "still mounted" "$tmp/clean-stuck.log"'
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir" '[ ! -e "$W" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"

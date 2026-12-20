@@ -1,0 +1,4 @@
+#!/bin/sh
+# diskutil unmount force DIR
+[ "$1" = unmount ] && [ "$2" = force ] || exit 1
+exec "$(dirname "$0")/umount" -f "$3"

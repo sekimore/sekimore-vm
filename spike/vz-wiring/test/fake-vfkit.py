@@ -74,6 +74,11 @@ with open(serial, "ab") as f:
         say(f, "%s.boot uptime=2.0" % vm)
         say(f, "RESULT %s.cable PASS enp0s1 reaches the gateway" % vm)
         say(f, "RESULT %s.wiring.deny.host.tcp22@127.0.0.1 PASS blocked: t nc | x" % vm)
+        if os.environ.get("SHARE") == "1" and vm == "app-a":
+            assert any(d.startswith("virtio-fs,sharedDir=") and d.endswith(",mountTag=spike-vfs") for d in devs), devs
+            say(f, "RESULT app-a.share.server PASS nfsd v3+v4 (fake)")
+            say(f, "RESULT app-a.share.bench.vm-disk INFO walk_cold=0.10 walk_warm=0.02 entries=4700 create=0.05 delete=0.02 (fake)")
+            say(f, "app-a.share.ready status=ok")
         if vm == "app-b":
             say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
         if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish

@@ -1,0 +1,13 @@
+#!/bin/sh
+# umount [-f] DIR (also diskutil's stand-in): drops DIR from $SPIKE_WORK/fake-mounts and empties
+# it. FAKE_UMOUNT_STUCK=1: plain umount fails ("Resource busy"), -f works; =all: everything fails.
+f=; [ "$1" = -f ] && { f=1; shift; }
+mp=$1
+case ${FAKE_UMOUNT_STUCK:-} in
+  all) echo "umount: unmount($mp): Resource busy (fake)"; exit 1 ;;
+  1) [ -n "$f" ] || { echo "umount: unmount($mp): Resource busy (fake)"; exit 1; } ;;
+esac
+grep -qF " on $mp (" "$SPIKE_WORK/fake-mounts" 2>/dev/null || { echo "umount: $mp: not currently mounted"; exit 1; }
+grep -vF " on $mp (" "$SPIKE_WORK/fake-mounts" > "$SPIKE_WORK/fake-mounts.new"
+mv "$SPIKE_WORK/fake-mounts.new" "$SPIKE_WORK/fake-mounts"
+case $mp in "$SPIKE_WORK"/mnt/?*) rm -rf "${mp:?}"/* ;; esac

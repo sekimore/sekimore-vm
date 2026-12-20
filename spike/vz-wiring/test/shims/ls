@@ -1,0 +1,6 @@
+#!/bin/sh
+# FAKE_LS_HANG=1: ls of <mount>/repo hangs (a stopped VM under a mount that does not time out)
+if [ -n "${FAKE_LS_HANG:-}" ]; then
+  for a in "$@"; do case $a in */mnt/*/repo) exec sleep 1000 ;; esac; done
+fi
+exec /bin/ls "$@"

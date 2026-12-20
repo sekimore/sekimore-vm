@@ -11,6 +11,10 @@ Runs on the macOS system python3 (3.9), standard library only.
   kit.py vms      gw app-a app-b ...
   kit.py wires    a:1 b:2 ... (wire:N, LAN 10.100.N.0/24)
 
+SPIKE_WIRES="a" (env) keeps only those wires. SHARE=1 (env, Issue #4): app-a also gets the work
+folder share: vsock 2049 (nfsd) and 20048 (mountd), a virtio-fs dir (vm/app-a/vfs) for the timing
+comparison, guest/share/ and SHARE_* in its env.
+
 The launcher is the one parent of every vfkit. A cable is one socketpair(AF_UNIX, SOCK_DGRAM):
 one end goes to the gw VM's vfkit as virtio-net fd=, the other to the app VM's vfkit. It starts
 the gw VM at once and the app VMs when run.sh creates run/start-apps; until then it holds the
@@ -33,7 +37,14 @@ GUEST = os.path.join(HERE, "guest")
 WIRING_TEST = os.path.join(HERE, "..", "wiring", "wiring-test.sh")
 
 # Wire x: LAN 10.100.N.0/24, gateway 10.100.N.1 (lan0 in gw-x), app 10.100.N.2.
-WIRES = {"a": 1, "b": 2, "c": 3}
+ALL_WIRES = {"a": 1, "b": 2, "c": 3}
+_only = os.environ.get("SPIKE_WIRES", "").split()
+WIRES = {w: n for w, n in ALL_WIRES.items() if not _only or w in _only}
+SHARE = os.environ.get("SHARE") == "1"
+SHARE_VM = "app-a"
+SHARE_PORTS = [2049, 20048]
+# Mid-size, for the stat walk and git status timings (~4,700 entries at depth 1).
+SHARE_REPO_URL = os.environ.get("SHARE_REPO_URL", "https://github.com/git/git.git")
 # Locally administered, fixed, so each guest finds its NICs by MAC.
 MAC_WAN = "02:5e:c0:00:00:01"
 
@@ -79,7 +90,10 @@ def sock_path(work, vm, port):
 def vsock_ports(vm):
     if vm == "gw":
         return []
-    return [22, 2222] if vm == "app-a" else [22]
+    ports = [22, 2222] if vm == "app-a" else [22]
+    if SHARE and vm == SHARE_VM:
+        ports += SHARE_PORTS
+    return ports
 
 
 def shell_env(pairs):
@@ -157,6 +171,14 @@ def seed(args):
                # compose in app-a only: every VM pulls from Docker Hub through the Mac's one
                # address, and anonymous pulls are rate-limited per address
                ("COMPOSE", "1" if vm == "app-a" else "0")]
+        share = SHARE and vm == SHARE_VM
+        if share:
+            if not args.share_canary:
+                sys.exit("--share-canary is required with SHARE=1")
+            env += [("SHARE", "1"), ("SHARE_CANARY", args.share_canary),
+                    ("SHARE_CANARY_REL", args.share_canary_rel),
+                    ("SHARE_REPO_URL", SHARE_REPO_URL),
+                    ("SHARE_FILES", os.environ.get("SHARE_FILES", "2000"))]
         files = [common, netdl,
                  file_entry("/opt/spike/app-setup.sh", read(os.path.join(GUEST, "app-setup.sh")), "0755"),
                  file_entry("/opt/spike/wiring-test.sh", read(WIRING_TEST), "0755"),
@@ -165,6 +187,10 @@ def seed(args):
                  file_entry("/opt/spike/dev/compose.yaml", read(os.path.join(GUEST, "dev", "compose.yaml")), "0644"),
                  file_entry("/opt/spike/dev/authorized_keys", (pubkey + "\n").encode(), "0644"),
                  file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
+        if share:
+            for name, mode in (("share-setup.sh", "0755"), ("share-server.sh", "0755"), ("hostile.sh", "0755"),
+                               ("workfs.c", "0644"), ("bench.py", "0755")):
+                files.append(file_entry("/opt/spike/share/" + name, read(os.path.join(GUEST, "share", name)), mode))
         ud = user_data(vm, pubkey, files, "/opt/spike/app-setup.sh")
         net = {"version": 2, "ethernets": {
             "lan": {"match": {"macaddress": mac_app(w)},
@@ -219,6 +245,9 @@ def vfkit_argv(vfkit, work, vm, nic_fds):
     for port in vsock_ports(vm):
         # connect: the host connects to the unix socket, vfkit connects to the guest's port.
         argv += ["--device", "virtio-vsock,port=%d,socketURL=%s,connect" % (port, sock_path(work, vm, port))]
+    if SHARE and vm == SHARE_VM:
+        # only for the timing comparison: a Mac directory the VM mounts with virtio-fs
+        argv += ["--device", "virtio-fs,sharedDir=%s,mountTag=spike-vfs" % os.path.join(d, "vfs")]
     if os.environ.get("SPIKE_GUI") == "1":
         argv += ["--device", "virtio-gpu,width=1024,height=768",
                  "--device", "virtio-input,keyboard", "--gui"]
@@ -321,6 +350,8 @@ def main():
     s.add_argument("--gw-image", default="")
     s.add_argument("--hosts", default="")
     s.add_argument("--listen-port", default="18080")
+    s.add_argument("--share-canary", default="")
+    s.add_argument("--share-canary-rel", default="")
     g = sub.add_parser("grow")
     g.add_argument("file")
     g.add_argument("gib")
