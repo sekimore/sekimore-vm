@@ -1,0 +1,2 @@
+#!/bin/sh
+case "$2" in hw.memsize) echo 34359738368 ;; machdep.cpu.brand_string) echo "Apple M2 (fake)" ;; esac
