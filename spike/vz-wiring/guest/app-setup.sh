@@ -2,7 +2,8 @@
 # Runs once on an app VM (cloud-init runcmd). The VM's only NIC is the cable to its gateway, so
 # apt, Docker Hub and the nested dev containers all go through sekimore-gw. Ends with
 # "SPIKE <vm>.done ..." whatever happened.
-# Env (/etc/spike/env): SPIKE_VM LAN_MAC GW OTHER_APP OTHER_GW HOSTS MAC_LISTEN_PORT ALLOWED DENIED DEV_VSOCK
+# Env (/etc/spike/env): SPIKE_VM LAN_MAC GW OTHER_APP OTHER_GW (lists) HOSTS MAC_LISTEN_PORT ALLOWED DENIED
+#   DEV_VSOCK CLONE_URL COMPOSE
 # shellcheck source=SCRIPTDIR/common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -30,14 +31,16 @@ else res vsock.listen FAIL "socat VSOCK-LISTEN did not start"; fi
 lan_if=$(if_by_mac "$LAN_MAC") || fail cable "no NIC with MAC $LAN_MAC"
 if wait_for 30 ping -c 1 -W 1 "$GW"; then
   res cable PASS "$lan_if reaches the gateway $GW"
+  res cable.mtu INFO "$lan_if mtu $(cat "/sys/class/net/$lan_if/mtu")"
 else
   neigh=$(ip neigh show "$GW" dev "$lan_if" | tr '\n' ' ')
   fail cable "$lan_if: no ping reply from $GW (neighbour: ${neigh:-none})"
 fi
 
 t=$(up)
-if apt_install docker.io docker-cli bind9-dnsutils; then
-  res apt PASS "docker.io bind9-dnsutils via the gateway in $(since "$t")s"
+# iperf3: run.sh measures the cable between app-a and its gateway at the end
+if apt_install docker.io docker-cli bind9-dnsutils iperf3; then
+  res apt PASS "docker.io bind9-dnsutils iperf3 via the gateway in $(since "$t")s"
 else
   fail apt "apt-get through the gateway failed"
 fi
@@ -52,6 +55,7 @@ done
 if [ -n "$tools_ok" ]; then
   first=1
   rows=0
+  oapp=$OTHER_APP; ogw=$OTHER_GW
   for h in $HOSTS; do
     while read -r st name detail; do
       case $st in PASS|FAIL|INFO) ;; *) continue ;; esac
@@ -62,13 +66,15 @@ if [ -n "$tools_ok" ]; then
       res "wiring.$name" "$st" "$detail"
       rows=$((rows + 1))
     done <<EOF
-$(GW=$GW OTHER_APP=$OTHER_APP OTHER_GW=$OTHER_GW HOST=$h ALLOWED=$ALLOWED DENIED=$DENIED sh /opt/spike/wiring-test.sh 2>&1)
+$(GW=$GW OTHER_APP=$oapp OTHER_GW=$ogw HOST=$h ALLOWED=$ALLOWED DENIED=$DENIED sh /opt/spike/wiring-test.sh 2>&1)
 EOF
-    first=
+    # the other wires only once: further hosts add deny.host rows only
+    first=; oapp=; ogw=
   done
-  # 16 checks for the first host + 5 deny.host checks per further host
+  # first host: 12 checks + 2 per other app and per other gateway; 5 deny.host checks per further host
   nhosts=$(echo "$HOSTS" | wc -w)
-  want=$((16 + 5 * (nhosts - 1)))
+  nother=$(echo "$OTHER_APP $OTHER_GW" | wc -w)
+  want=$((12 + 2 * nother + 5 * (nhosts - 1)))
   [ "$rows" -ge "$want" ] || res wiring.ran FAIL "$rows of $want result lines from wiring-test.sh"
   # The first host is the Mac; run.sh listens there on MAC_LISTEN_PORT (its control.mac-listener
   # row shows the gw VM reaches it), so this one is blocked by the gateway, not by an empty port.
@@ -112,11 +118,59 @@ else
   res dev.nested.allow FAIL "dev -> alpine -> https://$ALLOWED/ failed"
 fi
 
+# git clone through the gateway in every app VM; where COMPOSE=1 (app-a), then a two-service
+# compose project in dev that serves the clone. Not fatal: the rows show what failed and the
+# rest of the run goes on. (test/dev-in-docker.sh runs this block, between the markers, against
+# a local dev container.)
+# >>> clone-compose
+clog=${SPIKE_LOG_DIR:-/var/log}/spike-compose.log
+console=${SPIKE_CONSOLE:-/dev/hvc0}
+# dc <timeout> <compose args...>: docker compose in dev, in the project directory
+dc() { _s=$1; shift; timeout "$_s" docker exec -w /opt/spike-compose dev docker compose "$@"; }
+t=$(up)
+# shellcheck disable=SC2016 # $1 is expanded by sh in dev
+if head=$(timeout 180 docker exec dev sh -c 'rm -rf /opt/spike-compose/repo &&
+     git clone -q --depth 1 "$1" /opt/spike-compose/repo && git -C /opt/spike-compose/repo rev-parse HEAD' sh "$CLONE_URL" 2>&1) \
+   && echo "$head" | grep -Eq '^[0-9a-f]{40}$'; then
+  res dev.git.clone PASS "git clone $CLONE_URL (HEAD ${head%"${head#????????????}"}) in $(since "$t")s"
+else
+  res dev.git.clone FAIL "git clone $CLONE_URL: $(echo "$head" | tail -n 1 | cut -c1-200)"
+fi
+if [ "${COMPOSE:-0}" = 1 ]; then
+  res dev.compose.version INFO "$(docker exec dev docker compose version 2>&1 | head -n 1)"
+  # web serves ./repo: without a clone it gets an empty directory and fetch fails below
+  docker exec dev mkdir -p /opt/spike-compose/repo
+  sum=$(docker exec dev sh -c 'sha256sum < /opt/spike-compose/repo/README' 2>/dev/null | cut -d' ' -f1)
+  t=$(up)
+  if dc 300 up -d > "$clog" 2>&1; then
+    res dev.compose.up PASS "web (nginx:alpine) + client (alpine) up in $(since "$t")s (pulls included)"
+    t=$(up)
+    fetched() { dc 20 logs client 2>/dev/null | grep -q "fetched $sum"; }
+    if [ -n "$sum" ] && wait_for 60 fetched; then
+      res dev.compose.fetch PASS "client got web's README by service name, sha256 matches the clone, in $(since "$t")s"
+    else
+      dc 30 logs --tail 10 2>&1 | sed 's/^/SPIKE log.compose /' > "$console"
+      res dev.compose.fetch FAIL "client did not fetch README from web (sha256 of the clone: ${sum:-none})"
+    fi
+  else
+    tail -n 5 "$clog" | sed 's/^/SPIKE log.compose /' > "$console"
+    res dev.compose.up FAIL "docker compose up -d: $(grep -v '^ *$' "$clog" | tail -n 1 | cut -c1-200)"
+  fi
+  t=$(up)
+  if dc 120 down -t 2 >> "$clog" 2>&1 \
+     && [ -z "$(docker exec dev docker ps -aq --filter label=com.docker.compose.project=spike)" ]; then
+    res dev.compose.down PASS "no project containers left, in $(since "$t")s"
+  else
+    res dev.compose.down FAIL "docker compose down failed or left containers"
+  fi
+fi
+# <<< clone-compose
+
 while read -r name usage; do
   res "mem.$name" INFO "$usage"
 done <<EOF
 $(docker stats --no-stream --format '{{.Name}} {{.MemUsage}}')
 EOF
-res mem.vm INFO "$(free -m | awk '/^Mem:/ { print "used " $3 " MiB of " $2 }')"
+res mem.vm INFO "$(free -m | awk '/^Mem:/ { print "used " $3 " MiB, buff/cache " $6 " MiB, available " $7 " MiB of " $2 }')"
 
 state=ok

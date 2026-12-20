@@ -4,7 +4,16 @@ host=
 for a in "$@"; do case $a in spike-*) host=${a#spike-} ;; esac; done
 case "$*" in
   *"docker info"*) echo 26.1.5+dfsg1 ;;
-  *free*) echo "used 512 MiB of 1987" ;;
+  *free*) echo "used 512 MiB, buff/cache 300 MiB, available 1400 MiB of 1987" ;;
+  # throughput: one download fails, to exercise the "not measured" rows
+  *"net-download.sh nested"*) echo "docker: Error response from daemon (fake)"; exit 1 ;;
+  *net-download.sh*) echo "12500000.000000 38216995" ;;
+  *"gw-iperf.sh start"*) echo "iperf3 server on 10.100.1.1:5201 in gw-a (fake)" ;;
+  *"gw-iperf.sh stop"*) echo "stopped; the spike-iperf rule is gone from gw-a (fake)" ;;
+  # iperf3 3.18 summary lines (shape from memory; the Mac run shows the real ones)
+  *"iperf3 -c"*)
+    echo "[  5]   0.00-10.00  sec  1.09 GBytes   935 Mbits/sec   12             sender"
+    echo "[  5]   0.00-10.00  sec  1.09 GBytes   934 Mbits/sec                  receiver" ;;
   *"nc -z"*)
     # shellcheck disable=SC2048,SC2086 # split the remote command into words
     set -- $*

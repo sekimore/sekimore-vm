@@ -1,4 +1,4 @@
-"""Builds the three seeds with kit.py and checks them: user-data and network-config parse as
+"""Builds every seed with kit.py and checks them: user-data and network-config parse as
 YAML, the embedded files are byte-identical to the sources, the env files source in sh.
 
   uv run -q --with pyyaml python test/check_seed.py
@@ -19,6 +19,9 @@ SRC = {
     "/opt/spike/app-setup.sh": "guest/app-setup.sh",
     "/opt/spike/dev/Dockerfile": "guest/dev/Dockerfile",
     "/opt/spike/dev/entry.sh": "guest/dev/entry.sh",
+    "/opt/spike/dev/compose.yaml": "guest/dev/compose.yaml",
+    "/opt/spike/gw-iperf.sh": "guest/gw-iperf.sh",
+    "/opt/spike/net-download.sh": "guest/net-download.sh",
     "/opt/spike/wiring-test.sh": "../wiring/wiring-test.sh",
 }
 py = sys.argv[1] if len(sys.argv) > 1 else sys.executable
@@ -29,10 +32,12 @@ with tempfile.TemporaryDirectory() as work:
         f.write("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyForTest spike\n")
     subprocess.check_call([py, KIT, "seed", "--work", work, "--vm", "gw", "--pubkey", key,
                            "--gw-image", "ghcr.io/amakata/sekimore-gw:0.3.2-beta.15"])
-    for vm in ("app-a", "app-b"):
+    vms = subprocess.check_output([py, KIT, "vms"]).decode().split()
+    assert vms == ["gw", "app-a", "app-b", "app-c"], vms
+    for vm in vms[1:]:
         subprocess.check_call([py, KIT, "seed", "--work", work, "--vm", vm, "--pubkey", key,
                                "--hosts", "192.168.64.1 192.168.64.5 172.31.1.1"])
-    for vm in ("gw", "app-a", "app-b"):
+    for vm in vms:
         d = os.path.join(work, "vm", vm, "seed")
         ud = open(os.path.join(d, "user-data")).read()
         assert ud.startswith("#cloud-config\n"), vm
@@ -47,10 +52,18 @@ with tempfile.TemporaryDirectory() as work:
                     assert f.read() == data, (vm, path)
         script = "/opt/spike/gw-setup.sh" if vm == "gw" else "/opt/spike/app-setup.sh"
         assert cfg["runcmd"][0][1] == script and script in files, vm
+        assert "/opt/spike/net-download.sh" in files, vm
         if vm != "gw":
             assert files["/opt/spike/dev/authorized_keys"].startswith(b"ssh-ed25519 ")
+            assert "/opt/spike/dev/compose.yaml" in files, vm
         env = files["/etc/spike/env"].decode()
         out = subprocess.check_output(["sh", "-c", 'set -e; eval "$1"; set', "sh", env]).decode()
+        if vm != "gw":
+            # every other app and gateway, never its own
+            n = vms.index(vm)
+            assert "OTHER_APP='%s'" % " ".join("10.100.%d.2" % i for i in range(1, len(vms)) if i != n) in env, env
+            assert "OTHER_GW='%s'" % " ".join("10.100.%d.1" % i for i in range(1, len(vms)) if i != n) in env, env
+            assert "CLONE_URL='https://github.com/" in env, env
         net = yaml.safe_load(open(os.path.join(d, "network-config")))
         meta = yaml.safe_load(open(os.path.join(d, "meta-data")))
         assert meta["local-hostname"] == "spike-" + vm and meta["instance-id"]
@@ -58,6 +71,6 @@ with tempfile.TemporaryDirectory() as work:
         eth = list(net["ethernets"].values())
         assert len(eth) == 1, vm
         print("%s: %d files, env %s, network %s" % (vm, len(files),
-              " ".join(l for l in env.splitlines() if l.split("=")[0] in ("SPIKE_VM", "GW", "HOSTS", "DEV_VSOCK", "WIRE_a_MAC")),
+              " ".join(l for l in env.splitlines() if l.split("=")[0] in ("SPIKE_VM", "GW", "OTHER_APP", "HOSTS", "DEV_VSOCK", "WIRE_c_MAC")),
               eth[0]))
 print("seed checks passed")

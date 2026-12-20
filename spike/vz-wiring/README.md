@@ -1,7 +1,8 @@
-# spike/vz-wiring: gateway and DinD dev in vz VMs (Issue #3)
+# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7)
 
 One run on an Apple-silicon Mac answers: does the [container wiring](../wiring/) work unchanged
-in VMs, and can VS Code Remote-SSH reach a dev container inside one?
+in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` and
+`docker compose` work in dev, and what does each hop cost in throughput?
 
 ```
             vz NAT (WAN)
@@ -10,6 +11,7 @@ in VMs, and can VS Code Remote-SSH reach a dev container inside one?
    | gw VM: docker            |          between two vfkit processes, no relay
    |   gw-a (lan0 10.100.1.1) |--cable a-- app-a VM 10.100.1.2: docker -> dev (DinD, sshd)
    |   gw-b (lan0 10.100.2.1) |--cable b-- app-b VM 10.100.2.2: docker -> dev (DinD, sshd)
+   |   gw-c (lan0 10.100.3.1) |--cable c-- app-c VM 10.100.3.2: docker -> dev (DinD, sshd)
    +--------------------------+
    Mac --vsock--> app-a 127.0.0.1:2222 --> sshd in dev   (Remote-SSH)
 ```
@@ -21,11 +23,14 @@ in VMs, and can VS Code Remote-SSH reach a dev container inside one?
 | A socketpair cable carries frames between two VMs | `app-*.cable` |
 | The gateway code runs unchanged in a VM, one container per wire, cable NIC moved in as `lan0` | `gw.wire.*`, `gw.seeded.*` |
 | An app VM's only way out is its gateway: apt and Docker Hub work, the rest is blocked | `app-*.apt`, `app-*.wiring.*` |
-| The Mac, the gw VM and the other wire are unreachable from an app | `wiring.deny.host.*@<ip>`, `wiring.deny.other.*` |
+| The Mac, the gw VM, every other app VM and every other gateway are unreachable from an app | `wiring.deny.host.*@<ip>`, `wiring.deny.other.*@<ip>` |
 | ... and that is the gateway, not an empty port: the gw VM reaches a listener on the Mac, the apps do not | `control.mac-listener`, `wiring.deny.host.tcp18080@<mac>` |
 | DinD inside the app VM works and nested containers also go through the gateway | `app-*.dev.*` |
 | Remote-SSH path: Mac → vsock → dev's sshd | `remote-ssh.docker-info` |
-| Time and memory | `*.time.*`, `mem.*` |
+| `git clone` over https from dev through each gateway | `app-*.dev.git.clone` |
+| `docker compose up -d` of a two-service project in dev, the client reaches the web service by name, `down` cleans up | `app-a.dev.compose.*` |
+| Throughput per hop (Mbit/s): vz NAT, + cable and gateway, + docker bridge, + nested bridge; the cable alone (iperf3); its MTU | `net.*`, `app-*.cable.mtu`, `gw.wire.*` |
+| Time and memory (RSS, macOS physical footprint, guest used and buff/cache) | `*.time.*`, `mem.*` |
 
 ## Run
 
@@ -34,8 +39,9 @@ in VMs, and can VS Code Remote-SSH reach a dev container inside one?
 ```
 
 - Needs macOS 13+ on Apple silicon, Homebrew (installs `vfkit` if missing), `python3`
-  (`xcode-select --install` if it asks), about 15 GB free and 8 GB of RAM for the VMs.
-- Takes about 20–30 minutes; the first run downloads the Debian image (~0.5 GB).
+  (`xcode-select --install` if it asks), about 20 GB free and 11 GB of RAM for the VMs
+  (gw 2 GiB + 3 app VMs × 3 GiB; `APP_MEM=2048` brings it to 8 GiB).
+- Takes about 25–35 minutes; the first run downloads the Debian image (~0.5 GB).
 - Everything goes under `~/sekimore-vm-spike` (`SPIKE_WORK=` to change). Nothing else is installed.
 - While the app VMs run, a listener on the Mac's vz NAT address (port 18080) serves as a positive
   control. If macOS asks whether python3 may accept connections, allow it.
@@ -47,10 +53,11 @@ in VMs, and can VS Code Remote-SSH reach a dev container inside one?
 ```
 
 Knobs: `GW_MEM` / `APP_MEM` (MiB, 2048 / 3072), `GW_CPUS` / `APP_CPUS` (2), `DISK_GB` (20),
-`BOOT_TIMEOUT` / `GW_TIMEOUT` / `APP_TIMEOUT` (s: 300 / 2400 / 3600), `GW_IMAGE`, `SPIKE_GUI=1`
-(a window per VM, to watch a boot that prints nothing: a `*.boot` FAIL row), `VFKIT=`, `PYTHON=`.
+`BOOT_TIMEOUT` / `GW_TIMEOUT` / `APP_TIMEOUT` (s: 300 / 3000 / 4200), `GW_IMAGE`, `NET_URL` (the
+file for the download rows), `SPIKE_GUI=1` (a window per VM, to watch a boot that prints nothing:
+a `*.boot` FAIL row), `VFKIT=`, `PYTHON=`.
 
-## Paste back into Issue #3
+## Paste back into Issue #7
 
 - `results/<timestamp>/summary.md` (the whole file)
 - When something FAILed: the `serial-*.log` of that VM (last 100 lines) and `vfkit-*.log`
@@ -63,7 +70,7 @@ Knobs: `GW_MEM` / `APP_MEM` (MiB, 2048 / 3072), `GW_CPUS` / `APP_CPUS` (2), `DIS
    (the gateway does not allow the VS Code server download from the VM)
 3. Remote-SSH: Connect to Host → `spike-dev-a`
 
-Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-gw` (or `spike-app-a`, `spike-app-b`);
+Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-gw` (or `spike-app-a`, `-b`, `-c`);
 then `sudo cat /var/log/spike.log /var/log/cloud-init-output.log`.
 
 ## Choices
@@ -78,7 +85,28 @@ then `sudo cat /var/log/spike.log /var/log/cloud-init-output.log`.
   generated as JSON (valid YAML) with the guest scripts embedded as base64.
 - **Gateway allow list** per wire: Debian mirrors, Docker Hub (`registry-1.docker.io`,
   `auth.docker.io`, `production.cloudflare.docker.com`, `production.cloudfront.docker.com`, its R2 bucket), `pypi.org`,
-  `.pythonhosted.org`. `cloud.debian.org` is the denied-but-reachable domain.
+  `.pythonhosted.org`, `github.com` (`git clone` over https uses only github.com, not
+  `codeload.github.com`). `cloud.debian.org` is the denied-but-reachable domain.
+- **Three app VMs**: each runs the wiring test against both other app VMs and both other
+  gateways (`deny.other.*@<ip>`), so isolation is shown between every pair of wires, not just one.
+- **Clone in every app VM, compose in app-a only**: the clone
+  ([octocat/Hello-World](https://github.com/octocat/Hello-World), tiny and stable) shows github.com
+  passes each gateway. The compose project (`guest/dev/compose.yaml`: `nginx:alpine` serving the
+  clone, an `alpine` client that fetches its README by service name and prints the sha256) adds a
+  Docker Hub pull, and all VMs pull through the Mac's one address, where anonymous pulls are
+  rate-limited. One VM answers whether compose works in dev. Debian trixie's `docker-compose`
+  package (2.26) installs the `docker compose` plugin; images only, so no buildx is needed.
+- **dev's inner dockerd** gets `--default-address-pool base=172.29.0.0/16,size=24`: otherwise its
+  first compose network could be 172.17.0.0/16, the outer docker0 that dev itself sits on.
+- **Throughput** is measured by `run.sh` at the end, one hop at a time while the app VMs are idle:
+  the same ~38 MB file (`NET_URL`, `Contents-all.gz` on deb.debian.org, an allowed domain) from
+  the gw VM (vz NAT only), app-a (+ cable + gw-a), dev and a container nested in dev, then the gw
+  VM again (CDN cache warm). Then iperf3 over the cable alone, 10 s each way, between app-a and a
+  server on lan0 in gw-a's netns. The gateway's INPUT policy is DROP, so `guest/gw-iperf.sh`
+  inserts a **temporary ACCEPT for tcp 5201 from 10.100.1.2 on lan0 only** (comment
+  `spike-iperf`, with the gateway container's own `iptables`) and deletes it right after; the
+  `net.iperf.cleanup` row says whether it is gone. Every step is bounded by a guest-side
+  `timeout`; a failed one gives an INFO "not measured" row.
 
 ## Files
 
@@ -87,8 +115,10 @@ then `sudo cat /var/log/spike.log /var/log/cloud-init-output.log`.
 | `run.sh` | the whole run on the Mac (bash 3.2) |
 | `kit.py` | topology (MACs, wires, allow list), seeds, disk growth, the vfkit launcher |
 | `guest/gw-setup.sh` | gw VM: modules, docker, one gateway per wire, cable NIC → `lan0` |
-| `guest/app-setup.sh` | app VM: vsock forwarders, apt via the gateway, wiring test, dev |
-| `guest/dev/` | the dev image: Debian + docker.io + openssh-server |
+| `guest/gw-iperf.sh` | gw VM: iperf3 server in a gateway's netns and its temporary ACCEPT rule |
+| `guest/net-download.sh` | gw / app VM: one timed download from the VM, dev or a nested container |
+| `guest/app-setup.sh` | app VM: vsock forwarders, apt via the gateway, wiring test, dev, clone, compose |
+| `guest/dev/` | the dev image: Debian + docker.io + docker-compose + git + openssh-server; the compose project |
 | `test/` | Linux checks that need no Mac (below) |
 
 ## Checked on Linux (no vz here)
@@ -97,11 +127,16 @@ then `sudo cat /var/log/spike.log /var/log/cloud-init-output.log`.
 bash test/dry-run.sh                                   # run.sh end to end with a fake vfkit
 uv run -q --with pyyaml python test/check_seed.py      # seeds parse, embedded files intact
 bash test/gw-setup-in-docker.sh                        # gw-setup.sh in a container stand-in
+bash test/dev-in-docker.sh                             # dev: app-setup.sh's clone + compose block
 ```
 
 `gw-setup-in-docker.sh` runs the real `gw-setup.sh` (except `modprobe`, which a container
-cannot do) and gets 16 PASS per host target plus `deb.debian.org` over https and http through
-the gateway. The module names were checked against the 6.12.117 `cloud-arm64` package; the
+cannot do) with three wires and gets 20 PASS per host target (12, plus 4 for the two other
+apps and 4 for the two other gateways), `deb.debian.org` over https and
+http through the gateway, a download through gw-a, and iperf3 both ways over the cable with
+`gw-iperf.sh` (5201 is blocked before `start` and after `stop`). `dev-in-docker.sh` builds dev,
+loads the host's alpine and nginx:alpine into it, runs the clone + compose block of
+`app-setup.sh` (cloning straight from GitHub) and checks the compose network is in 172.29.0.0/16. The module names were checked against the 6.12.117 `cloud-arm64` package; the
 image ships 6.12.122.
 
 Only the Mac run can tell:
@@ -111,7 +146,13 @@ Only the Mac run can tell:
 - frames over a socketpair between two vfkit processes; the vsock `connect` direction
 - `modprobe` of the gateway's modules on the cloud kernel
 - Docker Hub pulls through the gateway (not reachable through it here) and `docker build`
-  with Debian's docker.io without buildx (legacy builder)
-- timings and memory
+  with Debian's docker.io without buildx (legacy builder); whether 3 VMs' pulls hit Docker Hub's
+  anonymous rate limit
+- `git clone` from github.com through the gateway (here github.com resolves to a private relay
+  address, which the gateway refuses)
+- that the gateway leaves the `spike-iperf` ACCEPT rule alone while it is there, and iperf3's
+  summary lines as parsed by `run.sh` (the dry-run's are from memory; the stand-in's matched)
+- `footprint` / `vmmap` output for the VirtualMachine processes without sudo
+- timings, throughput and memory
 
 When a row FAILs, `run.sh` saves both gateways' logs as `gateway-gw-*.log` next to the summary.

@@ -8,7 +8,8 @@ Runs on the macOS system python3 (3.9), standard library only.
   kit.py grow FILE GIB
   kit.py listen ADDR PORT
   kit.py launch --work W --vfkit PATH
-  kit.py vms
+  kit.py vms      gw app-a app-b ...
+  kit.py wires    a:1 b:2 ... (wire:N, LAN 10.100.N.0/24)
 
 The launcher is the one parent of every vfkit. A cable is one socketpair(AF_UNIX, SOCK_DGRAM):
 one end goes to the gw VM's vfkit as virtio-net fd=, the other to the app VM's vfkit. It starts
@@ -32,7 +33,7 @@ GUEST = os.path.join(HERE, "guest")
 WIRING_TEST = os.path.join(HERE, "..", "wiring", "wiring-test.sh")
 
 # Wire x: LAN 10.100.N.0/24, gateway 10.100.N.1 (lan0 in gw-x), app 10.100.N.2.
-WIRES = {"a": 1, "b": 2}
+WIRES = {"a": 1, "b": 2, "c": 3}
 # Locally administered, fixed, so each guest finds its NICs by MAC.
 MAC_WAN = "02:5e:c0:00:00:01"
 
@@ -57,8 +58,13 @@ ALLOW_DOMAINS = [
     "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
     "pypi.org",
     ".pythonhosted.org",
+    # git clone over https (smart HTTP): github.com only, no codeload.github.com.
+    "github.com",
 ]
 ALLOWED = "pypi.org"
+# A small public repository that dev clones through the gateway (its README is served by the
+# compose project's web service).
+CLONE_URL = "https://github.com/octocat/Hello-World.git"
 DENIED = "cloud.debian.org"  # resolvable and reachable without the gateway
 
 
@@ -120,13 +126,15 @@ def seed(args):
     with open(args.pubkey) as f:
         pubkey = f.read().strip()
     common = file_entry("/opt/spike/common.sh", read(os.path.join(GUEST, "common.sh")), "0644")
+    netdl = file_entry("/opt/spike/net-download.sh", read(os.path.join(GUEST, "net-download.sh")), "0755")
     if vm == "gw":
         env = [("SPIKE_VM", "gw"), ("GW_IMAGE", args.gw_image), ("WAN_MAC", MAC_WAN),
                ("WIRES", " ".join(WIRES)), ("ALLOW_DOMAINS", " ".join(ALLOW_DOMAINS))]
         for w, n in WIRES.items():
             env += [("WIRE_%s_N" % w, n), ("WIRE_%s_MAC" % w, mac_gw(w))]
-        files = [common,
+        files = [common, netdl,
                  file_entry("/opt/spike/gw-setup.sh", read(os.path.join(GUEST, "gw-setup.sh")), "0755"),
+                 file_entry("/opt/spike/gw-iperf.sh", read(os.path.join(GUEST, "gw-iperf.sh")), "0755"),
                  file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
         ud = user_data(vm, pubkey, files, "/opt/spike/gw-setup.sh")
         net = {"version": 2, "ethernets": {
@@ -137,19 +145,24 @@ def seed(args):
             sys.exit("--hosts is required for app VMs")
         w = vm.split("-", 1)[1]
         n = WIRES[w]
-        other = [x for x in WIRES if x != w][0]
-        on = WIRES[other]
+        others = [WIRES[x] for x in WIRES if x != w]
         gw = "10.100.%d.1" % n
         env = [("SPIKE_VM", vm), ("LAN_MAC", mac_app(w)), ("GW", gw),
-               ("OTHER_APP", "10.100.%d.2" % on), ("OTHER_GW", "10.100.%d.1" % on),
+               ("OTHER_APP", " ".join("10.100.%d.2" % o for o in others)),
+               ("OTHER_GW", " ".join("10.100.%d.1" % o for o in others)),
+               ("CLONE_URL", CLONE_URL),
                ("HOSTS", args.hosts), ("MAC_LISTEN_PORT", args.listen_port),
                ("ALLOWED", ALLOWED), ("DENIED", DENIED),
-               ("DEV_VSOCK", "1" if 2222 in vsock_ports(vm) else "0")]
-        files = [common,
+               ("DEV_VSOCK", "1" if 2222 in vsock_ports(vm) else "0"),
+               # compose in app-a only: every VM pulls from Docker Hub through the Mac's one
+               # address, and anonymous pulls are rate-limited per address
+               ("COMPOSE", "1" if vm == "app-a" else "0")]
+        files = [common, netdl,
                  file_entry("/opt/spike/app-setup.sh", read(os.path.join(GUEST, "app-setup.sh")), "0755"),
                  file_entry("/opt/spike/wiring-test.sh", read(WIRING_TEST), "0755"),
                  file_entry("/opt/spike/dev/Dockerfile", read(os.path.join(GUEST, "dev", "Dockerfile")), "0644"),
                  file_entry("/opt/spike/dev/entry.sh", read(os.path.join(GUEST, "dev", "entry.sh")), "0755"),
+                 file_entry("/opt/spike/dev/compose.yaml", read(os.path.join(GUEST, "dev", "compose.yaml")), "0644"),
                  file_entry("/opt/spike/dev/authorized_keys", (pubkey + "\n").encode(), "0644"),
                  file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
         ud = user_data(vm, pubkey, files, "/opt/spike/app-setup.sh")
@@ -318,6 +331,7 @@ def main():
     li.add_argument("addr")
     li.add_argument("port")
     sub.add_parser("vms")
+    sub.add_parser("wires")
     args = ap.parse_args()
     if args.cmd == "seed":
         seed(args)
@@ -329,6 +343,8 @@ def main():
         listen(args)
     elif args.cmd == "vms":
         print(" ".join(vm_names()))
+    elif args.cmd == "wires":
+        print(" ".join("%s:%d" % (w, n) for w, n in WIRES.items()))
     else:
         ap.print_help()
         sys.exit(2)

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Wiring test, run inside an app (VM or container). Prints one line per check and exits 1 on any FAIL.
-# Env: GW (this app's gateway), OTHER_APP, OTHER_GW, HOST (an address of the host side),
+# Env: GW (this app's gateway), OTHER_APP / OTHER_GW (the other wires' apps and gateways,
+#      space-separated; the rows get an @<ip> suffix), HOST (an address of the host side),
 #      ALLOWED (a domain the gateway allows), DENIED (a domain it does not, reachable otherwise)
 fail=0
 ok()   { printf 'PASS  %-22s %s\n' "$1" "$2"; }
@@ -19,10 +20,14 @@ expect_fail deny.domain      t curl -sS -o /dev/null "https://$DENIED/"
 expect_fail deny.ip.tcp443   t curl -sS -o /dev/null -k https://1.1.1.1/
 expect_fail deny.ip.tcp53    t nc -z -w 3 8.8.8.8 53
 expect_fail deny.udp.dns     resolves 8.8.8.8 "$DENIED"
-expect_fail deny.other.app   t nc -z -w 3 "$OTHER_APP" 22
-expect_fail deny.other.app.icmp t ping -c 1 -W 2 "$OTHER_APP"
-expect_fail deny.other.gw    t nc -z -w 3 "$OTHER_GW" 3128
-expect_fail deny.other.gw.dns resolves "$OTHER_GW" "$ALLOWED"
+for o in $OTHER_APP; do
+  expect_fail "deny.other.app@$o"      t nc -z -w 3 "$o" 22
+  expect_fail "deny.other.app.icmp@$o" t ping -c 1 -W 2 "$o"
+done
+for o in $OTHER_GW; do
+  expect_fail "deny.other.gw@$o"     t nc -z -w 3 "$o" 3128
+  expect_fail "deny.other.gw.dns@$o" resolves "$o" "$ALLOWED"
+done
 expect_fail deny.host.icmp   t ping -c 1 -W 2 "$HOST"
 for p in 22 80 2375 8080; do expect_fail deny.host.tcp$p t nc -z -w 3 "$HOST" $p; done
 expect_fail deny.ipv6        t curl -6 -sS -o /dev/null "https://$ALLOWED/"
