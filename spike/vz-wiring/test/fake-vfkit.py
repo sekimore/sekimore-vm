@@ -56,13 +56,16 @@ def say(f, line):
 
 with open(serial, "ab") as f:
     f.write(b"[    0.000000] Booting Linux (fake)\r\n")
+    if os.environ.get("FAKE_NOBOOT"):  # boot or cloud-init failed: nothing on the console
+        cables = []
+        vm = "silent"
     for mac, s in cables:
         s.send(("frame from %s %s" % (vm, mac)).encode())
     if vm == "gw":
         say(f, "gw.boot uptime=3.1")
         say(f, "RESULT gw.modules PASS all loaded")
         say(f, "gw.wan_ip=192.168.64.5")
-        say(f, "gw.wan_router=192.168.64.1")
+        say(f, "gw.wan_router=127.0.0.1")
         say(f, "RESULT gw.seeded.a PASS gw-a: Allow list seeded after 4s")
         say(f, "RESULT gw.mem.gw-a INFO 30MiB / 1.9GiB")
         say(f, "RESULT gw.modules PASS all loaded")  # a duplicate: must appear once
@@ -70,7 +73,7 @@ with open(serial, "ab") as f:
     else:
         say(f, "%s.boot uptime=2.0" % vm)
         say(f, "RESULT %s.cable PASS enp0s1 reaches the gateway" % vm)
-        say(f, "RESULT %s.wiring.deny.host.tcp22@192.168.64.1 PASS blocked: t nc | x" % vm)
+        say(f, "RESULT %s.wiring.deny.host.tcp22@127.0.0.1 PASS blocked: t nc | x" % vm)
         if vm == "app-b":
             say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
         if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish

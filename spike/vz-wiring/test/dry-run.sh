@@ -20,7 +20,8 @@ tar -cJf "$tmp/dl/debian-13-genericcloud-arm64.tar.xz" -C "$tmp/dl/img" disk.raw
 export PATH="$here/shims:$PATH" FAKE_DL="$tmp/dl" SPIKE_WORK="$tmp/work"
 export DISK_GB=1 GW_TIMEOUT=30 APP_TIMEOUT=30
 set +e
-bash "$kit/run.sh" < /dev/null > "$tmp/out.log" 2>&1
+# first run: the guests' spike.log cannot be fetched, so the rows come from the serial logs
+FAKE_NO_SPIKE_LOG=1 bash "$kit/run.sh" < /dev/null > "$tmp/out.log" 2>&1
 rc=$?
 set -e
 W=$tmp/work
@@ -37,7 +38,7 @@ check "app-a.done PASS" 'grep -q "^| app-a.done | PASS |" "$S"'
 check "app-b.done FAIL (status=failed)" 'grep -q "^| app-b.done | FAIL |" "$S"'
 check "app-b guest FAIL row" 'grep -q "^| app-b.dev.nested.allow | FAIL |" "$S"'
 check "remote-ssh PASS" 'grep -q "^| remote-ssh.docker-info | PASS |" "$S"'
-check "hosts passed to app seeds" 'grep -q "HOSTS=.192.168.64.1 192.168.64.5 172.31.1.1." <(base64 -d <<<"$(python3 -c "import json,sys;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print([f for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/env\"][0][\"content\"])" "$W/vm/app-a/seed/user-data")")'
+check "hosts passed to app seeds" 'grep -q "HOSTS=.127.0.0.1 192.168.64.5 172.31.1.1." <(base64 -d <<<"$(python3 -c "import json,sys;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print([f for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/env\"][0][\"content\"])" "$W/vm/app-a/seed/user-data")")'
 check "totals line" 'grep -q "^\*\*[0-9]* PASS, [1-9][0-9]* FAIL, [0-9]* INFO\*\*" "$S"'
 check "one-line summary printed" 'grep -q "^SUMMARY: .* PASS, .* FAIL, .* INFO -- $S" "$tmp/out.log"'
 check "run.log kept" 'grep -q "1. prerequisites" "$R/run.log"'
@@ -54,6 +55,9 @@ check "vsock connect sockets for app-a" 'grep -q "virtio-vsock,port=2222,socketU
 check "no dev vsock on app-b" '! grep -q "port=2222" "$R/vfkit-app-b.cmd"'
 check "every VM stopped by SIGTERM" '[ $(cat "$R"/vfkit-*.log | grep -c "stopped by SIGTERM") = 3 ]'
 check "no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
+check "boot rows" 'grep -q "^| gw.boot | PASS |" "$S" && grep -q "^| app-b.boot | PASS |" "$S"'
+check "listener control PASS (real connect)" 'grep -q "^| control.mac-listener | PASS |" "$S"'
+check "listener stopped" '! pgrep -f "kit.py listen 127.0.0.1" >/dev/null'
 check "ssh config written" 'grep -q "ProxyCommand nc -U \"$W/run/app-a-2222.sock\"" "$W/ssh/config"'
 
 cp "$S" "$tmp/summary.md"
@@ -75,6 +79,19 @@ check "Ctrl-C: exit 130" '[ $rc3 = 130 ]'
 check "Ctrl-C: summary written" 'grep -q "^SUMMARY: " "$tmp/out3.log"'
 check "Ctrl-C: no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
 check "Ctrl-C: launcher gone" '! pgrep -f "kit.py launch --work $W" >/dev/null'
+
+# the guests' spike.log, when it can be fetched, replaces the serial rows
+set +e; bash "$kit/run.sh" < /dev/null > "$tmp/out4.log" 2>&1; set -e
+S4=$(find "$W/results" -name summary.md | sort | tail -1)
+check "spike.log preferred over serial" 'grep -q "^| app-a.from-spike-log | PASS |" "$S4" && ! grep -q "^| app-a.cable |" "$S4"'
+
+# nothing on the serial console: FAIL after BOOT_TIMEOUT with the SPIKE_GUI hint, not after GW_TIMEOUT
+t=$(date +%s)
+set +e; FAKE_NOBOOT=1 BOOT_TIMEOUT=6 GW_TIMEOUT=300 bash "$kit/run.sh" < /dev/null > "$tmp/out5.log" 2>&1; rc5=$?; set -e
+S5=$(find "$W/results" -name summary.md | sort | tail -1)
+check "no boot: fails within BOOT_TIMEOUT" '[ $rc5 = 1 ] && [ $(( $(date +%s) - t )) -lt 120 ]'
+check "no boot: gw.boot FAIL with the SPIKE_GUI hint" 'grep -q "^| gw.boot | FAIL | .*SPIKE_GUI=1" "$S5"'
+check "no boot: no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
 
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir" '[ ! -e "$W" ]'

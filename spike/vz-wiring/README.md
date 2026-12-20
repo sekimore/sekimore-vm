@@ -22,6 +22,7 @@ in VMs, and can VS Code Remote-SSH reach a dev container inside one?
 | The gateway code runs unchanged in a VM, one container per wire, cable NIC moved in as `lan0` | `gw.wire.*`, `gw.seeded.*` |
 | An app VM's only way out is its gateway: apt and Docker Hub work, the rest is blocked | `app-*.apt`, `app-*.wiring.*` |
 | The Mac, the gw VM and the other wire are unreachable from an app | `wiring.deny.host.*@<ip>`, `wiring.deny.other.*` |
+| ... and that is the gateway, not an empty port: the gw VM reaches a listener on the Mac, the apps do not | `control.mac-listener`, `wiring.deny.host.tcp18080@<mac>` |
 | DinD inside the app VM works and nested containers also go through the gateway | `app-*.dev.*` |
 | Remote-SSH path: Mac → vsock → dev's sshd | `remote-ssh.docker-info` |
 | Time and memory | `*.time.*`, `mem.*` |
@@ -36,6 +37,8 @@ in VMs, and can VS Code Remote-SSH reach a dev container inside one?
   (`xcode-select --install` if it asks), about 15 GB free and 8 GB of RAM for the VMs.
 - Takes about 20–30 minutes; the first run downloads the Debian image (~0.5 GB).
 - Everything goes under `~/sekimore-vm-spike` (`SPIKE_WORK=` to change). Nothing else is installed.
+- While the app VMs run, a listener on the Mac's vz NAT address (port 18080) serves as a positive
+  control. If macOS asks whether python3 may accept connections, allow it.
 - At the end it prints a one-line summary and keeps the VMs up until you press Enter.
   Ctrl-C stops the VMs at any time.
 
@@ -44,8 +47,8 @@ in VMs, and can VS Code Remote-SSH reach a dev container inside one?
 ```
 
 Knobs: `GW_MEM` / `APP_MEM` (MiB, 2048 / 3072), `GW_CPUS` / `APP_CPUS` (2), `DISK_GB` (20),
-`GW_TIMEOUT` / `APP_TIMEOUT` (s), `GW_IMAGE`, `SPIKE_GUI=1` (a window per VM, to watch a boot that
-prints nothing), `VFKIT=`, `PYTHON=`.
+`BOOT_TIMEOUT` / `GW_TIMEOUT` / `APP_TIMEOUT` (s: 300 / 2400 / 3600), `GW_IMAGE`, `SPIKE_GUI=1`
+(a window per VM, to watch a boot that prints nothing: a `*.boot` FAIL row), `VFKIT=`, `PYTHON=`.
 
 ## Paste back into Issue #3
 

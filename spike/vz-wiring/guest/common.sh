@@ -48,5 +48,5 @@ export DEBIAN_FRONTEND=noninteractive
 # apt_install <pkg...>: update + install, bounded in time (the image runs unattended-upgrades at first boot)
 apt_install() {
   # shellcheck disable=SC2086 # APT is a command line
-  timeout 900 $APT update && timeout 1200 $APT install -y --no-install-recommends "$@"
+  timeout 300 $APT update && timeout 900 $APT install -y --no-install-recommends "$@"
 }

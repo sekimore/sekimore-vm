@@ -2,7 +2,7 @@
 # Runs once on an app VM (cloud-init runcmd). The VM's only NIC is the cable to its gateway, so
 # apt, Docker Hub and the nested dev containers all go through sekimore-gw. Ends with
 # "SPIKE <vm>.done ..." whatever happened.
-# Env (/etc/spike/env): SPIKE_VM LAN_MAC GW OTHER_APP OTHER_GW HOSTS ALLOWED DENIED DEV_VSOCK
+# Env (/etc/spike/env): SPIKE_VM LAN_MAC GW OTHER_APP OTHER_GW HOSTS MAC_LISTEN_PORT ALLOWED DENIED DEV_VSOCK
 # shellcheck source=SCRIPTDIR/common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -66,13 +66,23 @@ $(GW=$GW OTHER_APP=$OTHER_APP OTHER_GW=$OTHER_GW HOST=$h ALLOWED=$ALLOWED DENIED
 EOF
     first=
   done
-  # 16 checks + 5 per extra host; fewer means wiring-test.sh stopped early
-  [ "$rows" -ge 16 ] || res wiring.ran FAIL "only $rows result lines from wiring-test.sh"
+  # 16 checks for the first host + 5 deny.host checks per further host
+  nhosts=$(echo "$HOSTS" | wc -w)
+  want=$((16 + 5 * (nhosts - 1)))
+  [ "$rows" -ge "$want" ] || res wiring.ran FAIL "$rows of $want result lines from wiring-test.sh"
+  # The first host is the Mac; run.sh listens there on MAC_LISTEN_PORT (its control.mac-listener
+  # row shows the gw VM reaches it), so this one is blocked by the gateway, not by an empty port.
+  mac=${HOSTS%% *}
+  if timeout 8 nc -z -w 3 "$mac" "$MAC_LISTEN_PORT" >/dev/null 2>&1; then
+    res "wiring.deny.host.tcp$MAC_LISTEN_PORT@$mac" FAIL "reached the Mac's listener $mac:$MAC_LISTEN_PORT"
+  else
+    res "wiring.deny.host.tcp$MAC_LISTEN_PORT@$mac" PASS "blocked: the Mac's listener $mac:$MAC_LISTEN_PORT"
+  fi
 fi
 
 # dev: one privileged container with its own dockerd (DinD) and sshd, published on 127.0.0.1:2222.
 t=$(up)
-if (cd /opt/spike/dev && timeout 1500 docker build -q -t spike-dev . >/dev/null); then
+if (cd /opt/spike/dev && timeout 900 docker build -q -t spike-dev . >/dev/null); then
   res dev.build PASS "debian + docker.io + openssh-server in $(since "$t")s"
 else
   fail dev.build "docker build failed"
@@ -90,7 +100,7 @@ if docker exec dev pgrep -x sshd >/dev/null; then res dev.sshd PASS "sshd runs i
 else res dev.sshd FAIL "sshd is not running in dev"; fi
 
 t=$(up)
-if timeout 600 docker exec dev docker run --rm alpine wget -q -T 15 -O - "https://$ALLOWED/" | grep -qi "$ALLOWED"; then
+if timeout 300 docker exec dev docker run --rm alpine wget -q -T 15 -O - "https://$ALLOWED/" | grep -qi "$ALLOWED"; then
   res dev.nested.allow PASS "dev -> alpine -> https://$ALLOWED/ in $(since "$t")s (pull included)"
   if timeout 60 docker exec dev docker run --rm alpine wget -q -T 8 -O /dev/null "https://$DENIED/" >/dev/null 2>&1; then
     res dev.nested.deny FAIL "reached https://$DENIED/ from a nested container"

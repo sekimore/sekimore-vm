@@ -14,8 +14,11 @@ GW_IMAGE=${GW_IMAGE:-ghcr.io/amakata/sekimore-gw:0.3.2-beta.15}
 IMAGE_URL=${IMAGE_URL:-https://cloud.debian.org/images/cloud/trixie/latest}
 IMAGE_TAR=debian-13-genericcloud-arm64.tar.xz
 DISK_GB=${DISK_GB:-20}
-GW_TIMEOUT=${GW_TIMEOUT:-1200}
-APP_TIMEOUT=${APP_TIMEOUT:-2400}
+BOOT_TIMEOUT=${BOOT_TIMEOUT:-300}
+# above the guest scripts' own worst cases (sum of their timeouts: gw ~2300s, app ~3000s)
+GW_TIMEOUT=${GW_TIMEOUT:-2400}
+APP_TIMEOUT=${APP_TIMEOUT:-3600}
+LISTEN_PORT=18080
 export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_MEM=${APP_MEM:-3072}
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
@@ -38,6 +41,8 @@ is_ours() { alive "$1" && ps -o command= -p "$1" 2>/dev/null | grep -q "$2"; }
 
 stop_vms() {
   [ -d "$W/run" ] || return 0
+  lsp=$(pid_of listener)
+  if is_ours "$lsp" "kit.py listen"; then kill -TERM "$lsp" 2>/dev/null; fi
   lp=$(pid_of launcher)
   if is_ours "$lp" kit.py; then
     kill -TERM "$lp" 2>/dev/null
@@ -107,14 +112,28 @@ rows() {
          printf "| %s | %s | %s |\n", st, r, d }'
 }
 
-# guest_rows <serial log>: the "SPIKE RESULT" lines, once each, in order
+# guest_rows <vm>: its "SPIKE RESULT" lines, once each, in order. Prefer the guest's own
+# /var/log/spike.log (fetched over ssh): on the serial console lines can interleave.
 guest_rows() {
-  [ -f "$1" ] || return 0
-  tr -d '\r' < "$1" | grep -a 'SPIKE RESULT ' | sed 's/.*SPIKE RESULT //' | awk '!seen[$0]++' | rows
+  f=$R/spike-$1.log
+  [ -s "$f" ] || f=$W/vm/$1/serial.log
+  [ -f "$f" ] || return 0
+  tr -d '\r' < "$f" | grep -a 'SPIKE RESULT ' | sed 's/.*SPIKE RESULT //' | awk '!seen[$0]++' | rows
+}
+
+# fetch_spike_logs: each VM's /var/log/spike.log into $R (skipped once fetched, or without ssh config)
+fetch_spike_logs() {
+  [ -f "$W/ssh/config" ] || return 0
+  for vm in gw app-a app-b; do
+    [ -s "$R/spike-$vm.log" ] && continue
+    ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "sudo cat /var/log/spike.log" > "$R/spike-$vm.log" 2>/dev/null \
+      || rm -f "$R/spike-$vm.log"
+  done
 }
 
 summary() {
   collect
+  fetch_spike_logs
   {
     echo "# sekimore-vm spike: vz wiring (Issue #3)"
     echo
@@ -126,7 +145,7 @@ summary() {
     echo "| step | result | detail |"
     echo "|---|---|---|"
     [ -f "$R/host-results.txt" ] && rows < "$R/host-results.txt"
-    for vm in gw app-a app-b; do guest_rows "$W/vm/$vm/serial.log"; done
+    for vm in gw app-a app-b; do guest_rows "$vm"; done
   } > "$R/summary.md"
   P=$(grep -c '^| [^|]* | PASS |' "$R/summary.md")
   F=$(grep -c '^| [^|]* | FAIL |' "$R/summary.md")
@@ -207,6 +226,7 @@ fi
 # ---- 3. disks, keys, gw seed -----------------------------------------------------------------
 
 note "3. disks, ssh key, gw seed"
+stop_vms   # a vfkit left from an earlier run could still be writing there
 rm -rf "$W/vm" "$W/run"
 mkdir -p "$W/run" "$W/ssh"
 for vm in gw app-a app-b; do
@@ -229,6 +249,8 @@ mkiso gw
 # ---- 4. gw VM --------------------------------------------------------------------------------
 
 note "4. starting the gw VM"
+# vz processes of other VMs (Docker Desktop, OrbStack, UTM, ...): not counted in mem.vz-xpc
+VZ_BEFORE=" $(pgrep -f com.apple.Virtualization.VirtualMachine | tr '\n' ' ')"
 "$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" > "$W/run/launcher.log" 2>&1 &
 echo $! > "$W/run/launcher.pid"
 
@@ -251,6 +273,20 @@ wait_serial() {
 serial_value() { tr -d '\r' < "$W/vm/$1/serial.log" | grep -a "SPIKE $2=" | tail -1 | sed "s/.*SPIKE $2=//"; }
 tail_serial() { echo "-- last lines of $1's serial log:"; tail -n 15 "$W/vm/$1/serial.log" 2>/dev/null | tr -d '\r'; tail -n 5 "$W/run/$1.vfkit.log" 2>/dev/null; }
 
+# wait_boot <vm>: the guest script's first line; nothing within BOOT_TIMEOUT means EFI, GRUB,
+# the kernel or cloud-init failed, which prints nothing on the serial console
+wait_boot() {
+  wait_serial "$1" "SPIKE $1.boot" 'SPIKE-NEVER' "$BOOT_TIMEOUT"
+  case $? in
+    0) hres "$1.boot" PASS "$(elapsed)s after start" ;;
+    2) tail_serial "$1"; hres "$1.boot" FAIL "the VM or the launcher exited; see vfkit-$1.log"; return 1 ;;
+    *) tail_serial "$1"
+       hres "$1.boot" FAIL "no 'SPIKE $1.boot' within ${BOOT_TIMEOUT}s: boot or cloud-init failed. See serial-$1.log; rerun with SPIKE_GUI=1 to watch the console"
+       return 1 ;;
+  esac
+}
+
+wait_boot gw || exit 1
 wait_serial gw 'SPIKE gw.ready=' 'SPIKE gw.failed' "$GW_TIMEOUT"
 case $? in
   0) hres gw.ready PASS "$(elapsed)s after start (guest uptime $(serial_value gw gw.ready)s)" ;;
@@ -260,19 +296,6 @@ esac
 GW_IP=$(serial_value gw gw.wan_ip)
 GW_ROUTER=$(serial_value gw gw.wan_router)
 hres gw.wan INFO "gw VM $GW_IP, vz NAT host side $GW_ROUTER"
-
-# ---- 5. app VMs ------------------------------------------------------------------------------
-
-note "5. starting the app VMs"
-n=0
-for vm in app-a app-b; do
-  n=$((n + 1))
-  # The host as seen from the app: the Mac (vz NAT), the gw VM, the gw VM's docker bridge wan-<x>
-  "$PY" "$KIT" seed --work "$W" --vm "$vm" --pubkey "$W/ssh/id_ed25519.pub" \
-    --hosts "$GW_ROUTER $GW_IP 172.31.$n.1" || die "$vm seed failed"
-  mkiso "$vm"
-done
-touch "$W/run/start-apps"
 
 cat > "$W/ssh/config" <<EOF
 Host spike-gw
@@ -298,7 +321,33 @@ Host spike-*
 Host *
 EOF
 
+# Positive control for the deny.host checks against the Mac: a listener bound only to the vz
+# NAT address. The gw VM must reach it; the app VMs must not (wiring.deny.host.tcp18080).
+"$PY" "$KIT" listen "$GW_ROUTER" "$LISTEN_PORT" > "$W/run/listener.log" 2>&1 &
+echo $! > "$W/run/listener.pid"
+sleep 1
+if ssh -F "$W/ssh/config" -o BatchMode=yes spike-gw "nc -z -w 5 $GW_ROUTER $LISTEN_PORT" >/dev/null 2>&1; then
+  hres control.mac-listener PASS "the gw VM reaches $GW_ROUTER:$LISTEN_PORT on the Mac"
+else
+  hres control.mac-listener FAIL "the gw VM cannot reach $GW_ROUTER:$LISTEN_PORT (macOS firewall?): the deny.host rows for $GW_ROUTER prove nothing"
+fi
+
+# ---- 5. app VMs ------------------------------------------------------------------------------
+
+note "5. starting the app VMs"
+n=0
 for vm in app-a app-b; do
+  n=$((n + 1))
+  # The host as seen from the app: the Mac (vz NAT), the gw VM, the gw VM's docker bridge wan-<x>
+  "$PY" "$KIT" seed --work "$W" --vm "$vm" --pubkey "$W/ssh/id_ed25519.pub" \
+    --hosts "$GW_ROUTER $GW_IP 172.31.$n.1" --listen-port "$LISTEN_PORT" || die "$vm seed failed"
+  mkiso "$vm"
+done
+touch "$W/run/start-apps"
+
+
+for vm in app-a app-b; do
+  wait_boot "$vm" || continue
   wait_serial "$vm" "SPIKE $vm.done" 'SPIKE-NEVER' "$APP_TIMEOUT"
   case $? in
     0) st=$(tr -d '\r' < "$W/vm/$vm/serial.log" | grep -a "SPIKE $vm.done " | tail -1 | sed 's/.*status=//')
@@ -330,7 +379,8 @@ for vm in gw app-a app-b; do
 done
 # The guest RAM lives in com.apple.Virtualization.VirtualMachine processes (one per VM, parent launchd).
 for p in $(pgrep -f com.apple.Virtualization.VirtualMachine); do
-  hres "mem.vz-xpc.$p" INFO "RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB"
+  case $VZ_BEFORE in *" $p "*) continue ;; esac
+  hres "mem.vz-xpc.$p" INFO "RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB (a VirtualMachine process started by this run)"
 done
 for h in spike-gw spike-app-a spike-app-b; do
   if u=$(ssh -F "$W/ssh/config" -o BatchMode=yes "$h" "free -m | awk '/^Mem:/ { print \"used \" \$3 \" MiB of \" \$2 }'" 2>/dev/null); then

@@ -45,7 +45,7 @@ wait_for 120 docker info || fail dockerd "dockerd did not answer"
 res time.dockerd INFO "dockerd ready at $(up)s since boot"
 
 t=$(up)
-timeout 900 docker pull -q "$GW_IMAGE" >/dev/null || fail pull "docker pull $GW_IMAGE failed"
+timeout 600 docker pull -q "$GW_IMAGE" >/dev/null || fail pull "docker pull $GW_IMAGE failed"
 res pull PASS "$GW_IMAGE in $(since "$t")s"
 
 # conf <wire> <n>: the gateway config for one wire (same shape as spike/wiring/harness.sh)

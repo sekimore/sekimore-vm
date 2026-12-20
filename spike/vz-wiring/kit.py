@@ -6,6 +6,7 @@ Runs on the macOS system python3 (3.9), standard library only.
   kit.py seed --work W --vm gw    --pubkey F --gw-image IMG
   kit.py seed --work W --vm app-a --pubkey F --hosts "IP IP ..."
   kit.py grow FILE GIB
+  kit.py listen ADDR PORT
   kit.py launch --work W --vfkit PATH
   kit.py vms
 
@@ -139,7 +140,8 @@ def seed(args):
         gw = "10.100.%d.1" % n
         env = [("SPIKE_VM", vm), ("LAN_MAC", mac_app(w)), ("GW", gw),
                ("OTHER_APP", "10.100.%d.2" % on), ("OTHER_GW", "10.100.%d.1" % on),
-               ("HOSTS", args.hosts), ("ALLOWED", ALLOWED), ("DENIED", DENIED),
+               ("HOSTS", args.hosts), ("MAC_LISTEN_PORT", args.listen_port),
+               ("ALLOWED", ALLOWED), ("DENIED", DENIED),
                ("DEV_VSOCK", "1" if 2222 in vsock_ports(vm) else "0")]
         files = [common,
                  file_entry("/opt/spike/app-setup.sh", read(os.path.join(GUEST, "app-setup.sh")), "0755"),
@@ -166,6 +168,20 @@ def grow(args):
     size = int(args.gib) * (1 << 30)
     if os.path.getsize(args.file) < size:
         os.truncate(args.file, size)
+
+
+def listen(args):
+    """Accepts and closes connections on ADDR:PORT until killed (run.sh's positive control)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((args.addr, int(args.port)))
+    s.listen(16)
+    log("listening on %s:%s" % (args.addr, args.port))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    while True:
+        c, peer = s.accept()
+        log("connection from %s:%d" % peer)
+        c.close()
 
 
 def vfkit_argv(vfkit, work, vm, nic_fds):
@@ -289,12 +305,16 @@ def main():
     s.add_argument("--pubkey", required=True)
     s.add_argument("--gw-image", default="")
     s.add_argument("--hosts", default="")
+    s.add_argument("--listen-port", default="18080")
     g = sub.add_parser("grow")
     g.add_argument("file")
     g.add_argument("gib")
     lp = sub.add_parser("launch")
     lp.add_argument("--work", required=True)
     lp.add_argument("--vfkit", required=True)
+    li = sub.add_parser("listen")
+    li.add_argument("addr")
+    li.add_argument("port")
     sub.add_parser("vms")
     args = ap.parse_args()
     if args.cmd == "seed":
@@ -303,6 +323,8 @@ def main():
         grow(args)
     elif args.cmd == "launch":
         launch(args)
+    elif args.cmd == "listen":
+        listen(args)
     elif args.cmd == "vms":
         print(" ".join(vm_names()))
     else:

@@ -1,2 +1,17 @@
 #!/bin/sh
-case "$*" in *"docker info"*) echo 26.1.5+dfsg1 ;; *free*) echo "used 512 MiB of 1987" ;; *) exit 255 ;; esac
+# Stand-in for ssh: canned answers; "nc -z ADDR PORT" really connects (the listener control).
+host=
+for a in "$@"; do case $a in spike-*) host=${a#spike-} ;; esac; done
+case "$*" in
+  *"docker info"*) echo 26.1.5+dfsg1 ;;
+  *free*) echo "used 512 MiB of 1987" ;;
+  *"nc -z"*)
+    # shellcheck disable=SC2048,SC2086 # split the remote command into words
+    set -- $*
+    while [ $# -gt 2 ]; do shift; done
+    python3 -c 'import socket,sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 3)' "$1" "$2" ;;
+  *spike.log*)
+    [ -n "${FAKE_NO_SPIKE_LOG:-}" ] && exit 255
+    echo "SPIKE RESULT $host.from-spike-log PASS read from /var/log/spike.log" ;;
+  *) exit 255 ;;
+esac
