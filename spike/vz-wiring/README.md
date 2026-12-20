@@ -134,7 +134,7 @@ bash test/dev-in-docker.sh                             # dev: app-setup.sh's clo
 cannot do) with three wires and gets 20 PASS per host target (12, plus 4 for the two other
 apps and 4 for the two other gateways), `deb.debian.org` over https and
 http through the gateway, a download through gw-a, and iperf3 both ways over the cable with
-`gw-iperf.sh` (5201 is blocked before `start` and after `stop`). `dev-in-docker.sh` builds dev,
+`gw-iperf.sh` (a listening server is unreachable without the rule; 5201 is closed after `stop`). `dev-in-docker.sh` builds dev,
 loads the host's alpine and nginx:alpine into it, runs the clone + compose block of
 `app-setup.sh` (cloning straight from GitHub) and checks the compose network is in 172.29.0.0/16. The module names were checked against the 6.12.117 `cloud-arm64` package; the
 image ships 6.12.122.

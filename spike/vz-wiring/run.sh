@@ -197,7 +197,7 @@ hres prereq.python INFO "$("$PY" --version 2>&1)"
 for c in hdiutil curl ssh ssh-keygen nc shasum tar; do
   command -v $c >/dev/null 2>&1 || die "$c is missing"
 done
-napps=$(echo "$APPS" | wc -w)
+napps=$(( $(echo "$APPS" | wc -w) ))   # BSD wc pads with spaces
 need=$(( GW_MEM + napps * APP_MEM ))
 have=$(( $(sysctl -n hw.memsize) / 1048576 ))
 hres prereq.memory INFO "VMs ${need} MiB ($napps app VMs) of ${have} MiB"
@@ -381,8 +381,8 @@ rsh() { _h=$1; shift; ssh -F "$W/ssh/config" -o BatchMode=yes "$_h" "$@"; }
 # dl <step> <host> <vm|dev|nested> <what>: one download of NET_URL (guest/net-download.sh)
 dl() {
   if out=$(rsh "$2" "sudo sh /opt/spike/net-download.sh $3 '$NET_URL'" 2>&1) \
-     && echo "$out" | awk 'NF == 2 && $1 > 0 { ok = 1 } END { exit !ok }'; then
-    hres "$1" INFO "$(echo "$out" | awk 'NF == 2 { printf "%.0f Mbit/s (%.1f MB in %.1fs)", $1 * 8 / 1e6, $2 / 1e6, $2 / $1; exit }'): $4"
+     && echo "$out" | awk 'NF >= 2 && $1 > 0 { ok = 1 } END { exit !ok }'; then
+    hres "$1" INFO "$(echo "$out" | awk 'NF >= 2 && $1 > 0 { printf "%.0f Mbit/s (%.1f MB in %.1fs%s)", $1 * 8 / 1e6, $2 / 1e6, $2 / $1, ($3 == "cut" ? ", cut at the time limit" : ""); exit }'): $4"
   else
     hres "$1" INFO "not measured ($4): $(echo "$out" | tail -n 1 | cut -c1-160)"
   fi
@@ -418,16 +418,30 @@ fi
 # ---- 8. memory -------------------------------------------------------------------------------
 
 note "8. memory"
-# footprint_of <pid>: macOS's physical footprint (Activity Monitor's Memory column), raw
+# footprint_of <pid>: macOS's physical footprint (Activity Monitor's Memory column), as the
+# tool prints it. Tries footprint (several argument forms), vmmap, then top's MEM column; when
+# all fail, the first error line.
 footprint_of() {
-  _f=
+  _f=; _err=
   if command -v footprint >/dev/null 2>&1; then
-    _f=$(footprint -p "$1" 2>/dev/null | grep -io 'footprint: *[0-9.]* *[KMGT]i*B' | head -n 1)
+    for _a in --pid -p ""; do
+      # shellcheck disable=SC2086 # an empty $_a is no argument
+      _o=$(footprint $_a "$1" 2>&1)
+      _f=$(echo "$_o" | grep -io 'footprint: *[0-9.]* *[KMGT]i*B' | head -n 1)
+      [ -n "$_f" ] && break
+      [ -n "$_err" ] || _err="footprint: $(echo "$_o" | head -n 1)"
+    done
   fi
   if [ -z "$_f" ] && command -v vmmap >/dev/null 2>&1; then
-    _f=$(vmmap --summary "$1" 2>/dev/null | grep -i '^Physical footprint:' | head -n 1 | tr -s ' ')
+    _o=$(vmmap --summary "$1" 2>&1)
+    _f=$(echo "$_o" | grep -i '^Physical footprint:' | head -n 1 | tr -s ' ')
+    [ -n "$_f" ] || [ -n "$_err" ] || _err="vmmap: $(echo "$_o" | head -n 1)"
   fi
-  echo "${_f:-physical footprint n/a}"
+  if [ -z "$_f" ] && command -v top >/dev/null 2>&1; then
+    _o=$(top -l 1 -pid "$1" -stats mem 2>/dev/null | tail -n 1 | tr -d ' ')
+    case $_o in [0-9]*[KMGB]*) _f="top MEM $_o" ;; esac
+  fi
+  echo "${_f:-physical footprint n/a (${_err:-no footprint, vmmap or top})}" | cut -c1-160
 }
 for vm in $VMS; do
   p=$(pid_of "$vm")

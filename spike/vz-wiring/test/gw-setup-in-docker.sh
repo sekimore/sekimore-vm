@@ -100,9 +100,16 @@ echo "net-download vm (gw stand-in): $out"
 out=$(docker exec spike-app-a sh /net-download.sh vm "$url") || rc=1
 echo "net-download vm (app-a via gw-a): $out"
 echo "--- gw-iperf.sh: iperf3 app-a <-> gw-a over the cable"
+# without the rule: a listening server in gw-a's netns must still be unreachable (the gateway's
+# INPUT drops it), else the rule would prove nothing
+docker exec -d spike-gwvm sh -c 'nsenter -t "$(docker inspect -f "{{.State.Pid}}" gw-a)" -n timeout 15 iperf3 -s -1 -B 10.100.1.1'
+sleep 1
 if docker exec spike-app-a timeout 10 iperf3 -c 10.100.1.1 -t 1 --connect-timeout 2000 >/dev/null 2>&1; then
-  echo "note: 5201 on gw-a was open before gw-iperf.sh start"
+  echo "iperf3 reached gw-a without the rule"; rc=1
+else
+  echo "without the rule: iperf3 to gw-a blocked"
 fi
+sleep 15   # the rule-less server times out and frees 5201
 docker exec spike-gwvm bash /opt/spike/gw-iperf.sh start a || rc=1
 docker exec spike-gwvm docker exec gw-a iptables -S INPUT | head -n 3
 for rev in "" -R; do

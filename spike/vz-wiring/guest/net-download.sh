@@ -2,13 +2,24 @@
 # For run.sh's throughput rows (ssh spike-gw / spike-app-a sudo sh /opt/spike/net-download.sh ...):
 #   net-download.sh vm|dev|nested <url>
 # Downloads <url> once from this VM, from dev, or from a container nested in dev, and prints
-# "<bytes per second> <bytes>". Bounded in time; exit non-zero on failure.
+# "<bytes per second> <bytes>", plus " cut" when curl stopped at its 120s limit (a slow link
+# still gets a number). Bounded in time; exit non-zero on failure.
 url=$2
+# curl_dl <command prefix...>: curl run by that prefix; exit 28 (time limit) counts as measured
+curl_dl() {
+  out=$(timeout 130 "$@" curl -fsS -o /dev/null --max-time 120 -w '%{speed_download} %{size_download}' "$url")
+  rc=$?
+  case $rc in
+    0) echo "$out" ;;
+    28) echo "$out cut" ;;
+    *) echo "$out"; return "$rc" ;;
+  esac
+}
 case $1 in
   vm)
-    exec timeout 130 curl -fsS -o /dev/null --max-time 120 -w '%{speed_download} %{size_download}\n' "$url" ;;
+    curl_dl env ;;
   dev)
-    exec timeout 130 docker exec dev curl -fsS -o /dev/null --max-time 120 -w '%{speed_download} %{size_download}\n' "$url" ;;
+    curl_dl docker exec dev ;;
   nested)
     # busybox wget reports no speed: time it with the VM's /proc/uptime (not namespaced)
     # shellcheck disable=SC2016 # expanded by the nested sh
