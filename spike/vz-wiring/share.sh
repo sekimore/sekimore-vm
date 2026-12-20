@@ -10,6 +10,12 @@
 
 SH_MNT=$W/mnt
 SH_CANARY=$W/canary
+# the mount table shows physical paths (/tmp is /private/tmp on macOS): sh_phys switches SH_MNT
+# to $W's physical path once $W exists
+sh_phys() {
+  _pw=$(cd "$W" 2>/dev/null && pwd -P) || return 0
+  SH_MNT=$_pw/mnt
+}
 SH_PORTS="2049 20048"
 # from memory, to be confirmed by the run: soft + timeo (tenths of a second) + retrans bound a
 # call when the VM is gone; nobrowse keeps Finder and Spotlight off the mount
@@ -45,7 +51,7 @@ tmo() {
 sh_mounted() { mount | grep -qF " on $1 ("; }
 
 # share_mounted: anything mounted under $W
-share_mounted() { mount | grep -qF " on $W/"; }
+share_mounted() { sh_phys; mount | grep -qF " on ${SH_MNT%/mnt}/"; }
 
 # sh_unmount <dir>: umount, then umount -f, then diskutil unmount force, each bounded; prints
 # what worked (status 0) or why it is still mounted (status 1)
@@ -72,6 +78,7 @@ sh_fwd_stop() {
 
 # share_cleanup: unmount everything under $W/mnt, then stop the forwarders (finish, clean)
 share_cleanup() {
+  sh_phys
   if [ -d "$SH_MNT" ]; then
     for _m in "$SH_MNT"/*; do
       [ -d "$_m" ] || continue
@@ -87,6 +94,7 @@ share_cleanup() {
 # share_prepare: before the app seeds (run.sh step 5)
 share_prepare() {
   mkdir -p "$SH_CANARY" "$SH_MNT" "$W/vm/app-a/vfs"
+  sh_phys
   echo "sekimore-vm canary $$-$(date +%s)" > "$SH_CANARY/secret.txt"
 }
 
