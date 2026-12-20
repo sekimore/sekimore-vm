@@ -51,6 +51,8 @@ ALLOW_DOMAINS = [
     "registry-1.docker.io",
     "auth.docker.io",
     "production.cloudflare.docker.com",
+    # Image configs and some layers come from here (seen on the first Mac run).
+    "production.cloudfront.docker.com",
     # Docker Hub also serves layers from this R2 bucket (listed in Docker's allowlist docs).
     "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
     "pypi.org",

@@ -23,7 +23,7 @@ if [ "$DEV_VSOCK" = 1 ]; then
   systemd-run --unit=spike-vsock-2222 -p Restart=always socat VSOCK-LISTEN:2222,fork,reuseaddr TCP:127.0.0.1:2222 >/dev/null 2>&1
 fi
 ports=22; [ "$DEV_VSOCK" = 1 ] && ports="22 and 2222"
-if systemctl is-active -q spike-vsock-22; then res vsock.listen PASS "socat on vsock $ports"
+if wait_for 10 systemctl is-active -q spike-vsock-22; then res vsock.listen PASS "socat on vsock $ports"
 else res vsock.listen FAIL "socat VSOCK-LISTEN did not start"; fi
 
 # The cable: one socketpair between two vfkit processes. Check L2/L3 before blaming the gateway.
@@ -82,10 +82,11 @@ fi
 
 # dev: one privileged container with its own dockerd (DinD) and sshd, published on 127.0.0.1:2222.
 t=$(up)
-if (cd /opt/spike/dev && timeout 900 docker build -q -t spike-dev . >/dev/null); then
+if (cd /opt/spike/dev && timeout 900 docker build -t spike-dev . >/var/log/spike-build.log 2>&1); then
   res dev.build PASS "debian + docker.io + openssh-server in $(since "$t")s"
 else
-  fail dev.build "docker build failed"
+  tail -n 5 /var/log/spike-build.log | sed 's/^/SPIKE log.build /' > /dev/hvc0
+  fail dev.build "docker build failed: $(grep -v '^ *$' /var/log/spike-build.log | tail -n 1 | cut -c1-200)"
 fi
 docker run -d --name dev --privileged --dns "$GW" -p 127.0.0.1:2222:22 \
   -v dev-docker:/var/lib/docker spike-dev >/dev/null || fail dev.run "docker run dev failed"

@@ -77,7 +77,7 @@ then `sudo cat /var/log/spike.log /var/log/cloud-init-output.log`.
 - **Seeds**: cloud-init NoCloud ISO (`hdiutil makehybrid`, label `cidata`). The user-data is
   generated as JSON (valid YAML) with the guest scripts embedded as base64.
 - **Gateway allow list** per wire: Debian mirrors, Docker Hub (`registry-1.docker.io`,
-  `auth.docker.io`, `production.cloudflare.docker.com`, its R2 bucket), `pypi.org`,
+  `auth.docker.io`, `production.cloudflare.docker.com`, `production.cloudfront.docker.com`, its R2 bucket), `pypi.org`,
   `.pythonhosted.org`. `cloud.debian.org` is the denied-but-reachable domain.
 
 ## Files
