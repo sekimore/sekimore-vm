@@ -13,7 +13,7 @@ Runs on the macOS system python3 (3.9), standard library only.
 
 SPIKE_WIRES="a" (env) keeps only those wires. SHARE=1 (env, Issue #4): app-a also gets the work
 folder share: vsock 2049 (nfsd) and 20048 (mountd), a virtio-fs dir (vm/app-a/vfs) for the timing
-comparison, guest/share/ and SHARE_* in its env.
+comparison (not with SHARE_VIRTIOFS=0), guest/share/ and SHARE_* in its env.
 
 The launcher is the one parent of every vfkit. A cable is one socketpair(AF_UNIX, SOCK_DGRAM):
 one end goes to the gw VM's vfkit as virtio-net fd=, the other to the app VM's vfkit. It starts
@@ -245,8 +245,9 @@ def vfkit_argv(vfkit, work, vm, nic_fds):
     for port in vsock_ports(vm):
         # connect: the host connects to the unix socket, vfkit connects to the guest's port.
         argv += ["--device", "virtio-vsock,port=%d,socketURL=%s,connect" % (port, sock_path(work, vm, port))]
-    if SHARE and vm == SHARE_VM:
+    if SHARE and vm == SHARE_VM and os.environ.get("SHARE_VIRTIOFS", "1") == "1":
         # only for the timing comparison: a Mac directory the VM mounts with virtio-fs
+        # (vfkit's syntax from memory; SHARE_VIRTIOFS=0 leaves it out if app-a will not start)
         argv += ["--device", "virtio-fs,sharedDir=%s,mountTag=spike-vfs" % os.path.join(d, "vfs")]
     if os.environ.get("SPIKE_GUI") == "1":
         argv += ["--device", "virtio-gpu,width=1024,height=768",

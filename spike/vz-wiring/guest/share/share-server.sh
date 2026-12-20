@@ -29,12 +29,19 @@ grep -q '^user_allow_other' /etc/fuse.conf 2>/dev/null || echo user_allow_other 
 mkdir -p /srv/work /srv/export/plain /srv/export/guarded
 chown "$U:$G" /srv/work /srv/export/guarded
 mountpoint -q /srv/export/plain || mount --bind /srv/work /srv/export/plain
-if ! mountpoint -q /srv/export/guarded; then
-  # noforget: nfsd hands out handles for FUSE inodes long after the kernel forgot them
-  runuser -u "$SHARE_USER" -- /usr/local/bin/workfs /srv/work /srv/export/guarded \
-    -o allow_other,noforget,fsname=workfs,subtype=workfs
+# noforget: nfsd hands out handles for FUSE inodes long after the kernel forgot them
+wfopts=allow_other,noforget,fsname=workfs,subtype=workfs
+if mountpoint -q /srv/export/guarded; then
+  :
+elif [ -d /run/systemd/system ]; then
+  # a unit of its own (in the foreground), so nothing that cleans up after cloud-init stops it
+  systemd-run --unit=spike-workfs --uid="$SHARE_USER" -p Restart=no \
+    /usr/local/bin/workfs /srv/work /srv/export/guarded -f -o "$wfopts" >/dev/null 2>&1
+else
+  runuser -u "$SHARE_USER" -- /usr/local/bin/workfs /srv/work /srv/export/guarded -o "$wfopts"
 fi
-if mountpoint -q /srv/export/guarded; then res share.workfs PASS "workfs mounted as $SHARE_USER (uid $U)"
+mounted() { mountpoint -q /srv/export/guarded; }
+if wait_for 10 mounted; then res share.workfs PASS "workfs mounted as $SHARE_USER (uid $U)"
 else res share.workfs FAIL "workfs did not mount /srv/export/guarded"; exit 1; fi
 
 # fsid: required for a FUSE export, and fixed so a handle survives a server restart. The fsid=0

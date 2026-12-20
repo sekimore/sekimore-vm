@@ -48,10 +48,11 @@ tmo() {
 }
 
 # sh_mounted <dir>: it is a mount point now. The mount table never blocks (df and stat would).
-sh_mounted() { mount | grep -qF " on $1 ("; }
+# (grep without -q: under pipefail an early exit would make mount's SIGPIPE read as "not mounted")
+sh_mounted() { mount | grep -F " on $1 (" > /dev/null; }
 
 # share_mounted: anything mounted under $W
-share_mounted() { sh_phys; mount | grep -qF " on ${SH_MNT%/mnt}/"; }
+share_mounted() { sh_phys; mount | grep -F " on ${SH_MNT%/mnt}/" > /dev/null; }
 
 # sh_unmount <dir>: umount, then umount -f, then diskutil unmount force, each bounded; prints
 # what worked (status 0) or why it is still mounted (status 1)

@@ -145,8 +145,8 @@ write to `vm/app-a/vfs` on the Mac for the whole run.)
 
 Choices:
 
-- **Kernel nfsd (v3 + v4) in the VM**, not a user-space server: trixie has none with a switch to hide
-  symlinks (nfs-ganesha has no such option, unfs3 is gone, its rclone predates `serve nfs`). The
+- **Kernel nfsd (v3 + v4) in the VM**, not a user-space server: we found none in trixie with a
+  switch to hide symlinks (none known in nfs-ganesha; unfs3 is gone; its rclone predates `serve nfs`). The
   cloud kernel ships `nfsd.ko`; FUSE and virtio-fs are built in. nfsd listens on 127.0.0.1 only.
   Exports: `insecure` (connections come from socat's ephemeral port), `all_squash` to uid 1000
   (the Mac's uid means nothing in the VM), an `fsid=0` root so the v4 paths are `/guarded` and
@@ -166,9 +166,11 @@ Choices:
 - **share.py fwd**: one per port, on 127.0.0.1:<random>, started by run.sh as you. It logs each
   connection's source port and the AUTH_SYS uids of the calls; with `run/fwd-enforce` present it
   cuts off any call that is not your uid, and any record whose first fragment is not a whole call
-  header (tested once near the end, then off again). The kernel's
-  NFS socket belongs to no process, so the forwarder cannot ask who is connecting: these rows
-  show what it can tell instead.
+  header (tested once near the end, then off again).
+  Who is connecting cannot be asked: `LOCAL_PEERCRED` works on unix sockets only (mount_nfs
+  takes an address and port), and `proc_pidinfo` shows only this user's processes, while the
+  kernel's NFS socket probably belongs to no process at all (`share.fwd.lsof` will tell). The
+  rows show what the forwarder can tell instead.
 - **Mount options** (from memory, to be confirmed): `soft,intr,timeo=20,retrans=3` so a call fails
   instead of hanging when the VM is gone, `nosuid,nodev`, `nobrowse` (no Finder or Spotlight);
   `locallocks` on v3 (no lockd through the forwarder). `SHARE_MOUNT_OPTS=` replaces them.
@@ -182,6 +184,11 @@ Choices:
 - **No git on the Mac over the share**: `.git/config` (`core.fsmonitor`, hooks) would run commands
   on the Mac. The Mac's timing is `bench.py`, the same stat walk as in the VM.
 - **virtio-fs** (a Mac directory in app-a, `vm/app-a/vfs`) is there for the timing comparison only.
+  vfkit's `virtio-fs,sharedDir=,mountTag=` is from memory: if app-a does not boot, rerun with
+  `SHARE_VIRTIOFS=0`.
+- workfs runs as a systemd unit of its own (`spike-workfs`, in the foreground), like the socat
+  relays, so nothing that cleans up after cloud-init stops it. With `SHARE=1`, `APP_TIMEOUT`
+  defaults to 10800 s (the share setup's own worst case added).
 - Knobs: `SHARE_FILES` (2000), `SHARE_REPO_URL` (git/git), `SHARE_HANG_TIMEOUT` (120 s for `ls`
   after the VM stops), `SHARE_FINDER=1` (pause before the VM stops, to try Finder's
   `nfs://127.0.0.1:<port>/guarded`; v4 only, a URL has no mountport).
@@ -219,10 +226,10 @@ bash test/share-in-docker.sh                           # SHARE=1: the VM side an
 `resvport`, a refused `nosymfollow`, a busy `umount`, an `ls` that hangs after the VM stops).
 `share-in-docker.sh` runs the real `share-setup.sh` in one privileged container (nfsd + workfs,
 unix sockets instead of vsock, a local 5,000-file repository instead of git/git) and, in another,
-the forwarder as uid 501 and Linux's NFS client over v4 and v3: 53 checks, among them every link
-hidden on the guarded export and followed to the canary on the plain one, no stale handle after
-`drop_caches`, uid 0 cut off in enforce mode, and a soft mount failing in seconds and unmounting
-once the server is gone.
+the forwarder as uid 501 and Linux's NFS client over v4 and v3: 58 checks, among them every link
+hidden on the guarded export and followed to the canary on the plain one, `O_CREAT` refused
+over a hidden FIFO, device node and link, no stale handle after `drop_caches`, uid 0 cut off in enforce mode, and a soft mount failing in seconds and unmounting
+once the server is gone, over v4.0 and v3.
 
 `gw-setup-in-docker.sh` runs the real `gw-setup.sh` (except `modprobe`, which a container
 cannot do) with three wires and gets 20 PASS per host target (12, plus 4 for the two other
@@ -253,7 +260,8 @@ Only the Mac run can tell, for SHARE=1: whether `mount_nfs` works as a user at a
 version and options; what macOS does with symlinks, setuid bits and device nodes on such a mount,
 and whether it has `nosymfollow`; NFS over vfkit's vsock; whether a user process can bind a port
 below 1024; what `lsof` shows; AppleDouble files; the timings; what a stopped VM does to the mount;
-the git/git clone through the gateway; virtio-fs in the cloud kernel. The `mount_nfs` options and
+the git/git clone through the gateway; virtio-fs in the cloud kernel and vfkit's syntax for it; workfs
+as a systemd unit (the container stand-in has no systemd). The `mount_nfs` options and
 the macOS man page words above are from memory.
 
 When a row FAILs, `run.sh` saves both gateways' logs as `gateway-gw-*.log` next to the summary.

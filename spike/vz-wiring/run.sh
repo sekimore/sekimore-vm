@@ -20,6 +20,8 @@ BOOT_TIMEOUT=${BOOT_TIMEOUT:-300}
 # above the guest scripts' own worst cases (sum of their timeouts: gw ~2700s, app ~3700s)
 GW_TIMEOUT=${GW_TIMEOUT:-3000}
 APP_TIMEOUT=${APP_TIMEOUT:-4200}
+# SHARE=1 adds share/share-setup.sh's own worst case (~6400s) to app-a's
+[ "${SHARE:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SHARE:-10800}
 LISTEN_PORT=18080
 # a large file on an allowed domain for the throughput rows (~38 MB; changes only at point releases)
 NET_URL=${NET_URL:-https://deb.debian.org/debian/dists/trixie/main/Contents-all.gz}
@@ -493,6 +495,7 @@ echo
 cat "$R/summary.md"
 cp "$W/ssh/config" "$R/ssh_config"
 echo
+[ "$SHARE" = 1 ] && echo "(SHARE=1 stopped app-a at the end of step 9: spike-dev-a and spike-app-a are gone.)"
 echo "Remote-SSH: add this line at the top of ~/.ssh/config, then connect VS Code to spike-dev-a"
 echo "(set \"remote.SSH.localServerDownload\": \"always\"; the gateway does not allow the VS Code server download):"
 echo "  Include $W/ssh/config"

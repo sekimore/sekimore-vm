@@ -19,7 +19,8 @@ fails=0
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 tmp=$(mktemp -d)
 cleanup() {
-  docker exec "$host" sh -c 'for m in /w/mnt/*; do umount -f "$m"; done' >/dev/null 2>&1 || true
+  # before the VM side goes: a mount whose server vanished can leave the container unkillable
+  docker exec "$host" sh -c 'for m in /w/mnt/*; do timeout 20 umount -f "$m" || umount -l "$m"; done' >/dev/null 2>&1 || true
   docker rm -f "$vm" "$host" >/dev/null 2>&1 || true
   docker volume rm "$vm-srv" "$vm-sock" >/dev/null 2>&1 || true
   rm -rf "$tmp"
@@ -77,10 +78,11 @@ onhost 'for i in $(seq 50); do [ -s /w/run/fwd-2049.port ] && [ -s /w/run/fwd-20
 P=$(onhost 'cat /w/run/fwd-2049.port'); MP=$(onhost 'cat /w/run/fwd-20048.port')
 check "forwarders on 127.0.0.1 ports" '[ -n "$P" ] && [ -n "$MP" ]'
 o="noresvport,soft,timeo=20,retrans=2"
-onhost "timeout 30 mount -t nfs -o vers=4.2,port=$P,$o 127.0.0.1:/guarded /w/mnt/g4" && g4=1 || g4=
+# 4.0 like macOS's vers=4 for the guarded export; 4.2 for plain
+onhost "timeout 30 mount -t nfs -o vers=4.0,port=$P,$o 127.0.0.1:/guarded /w/mnt/g4" && g4=1 || g4=
 onhost "timeout 30 mount -t nfs -o vers=3,proto=tcp,port=$P,mountport=$MP,mountproto=tcp,nolock,$o 127.0.0.1:/srv/export/guarded /w/mnt/g3" && g3=1 || g3=
 onhost "timeout 30 mount -t nfs -o vers=4.2,port=$P,$o 127.0.0.1:/plain /w/mnt/p4" && p4=1 || p4=
-check "mount guarded over v4 (one port, path /guarded)" '[ -n "$g4" ]'
+check "mount guarded over v4.0 (one port, path /guarded)" '[ -n "$g4" ]'
 check "mount guarded over v3 (port + mountport through two forwarders)" '[ -n "$g3" ]'
 check "mount plain over v4" '[ -n "$p4" ]'
 
@@ -96,6 +98,7 @@ for m in g4 g3; do
   check "$m: setuid/setgid bits cleared" 'grep -q "^special.suid-sh PASS -rwxr-xr-x" "$tmp/check-$m.txt" && grep -q "^special.sgid-file PASS -rwxrwxr-x" "$tmp/check-$m.txt"'
   check "$m: device, fifo, socket hidden" '[ $(grep -c "^special\.\(dev-null\|fifo\|sock\) PASS not visible" "$tmp/check-$m.txt") = 3 ]'
   check "$m: the host cannot create a symlink" 'grep -q "^host-symlink PASS" "$tmp/check-$m.txt"'
+  check "$m: O_CREAT over a hidden FIFO, device, link is refused, not opened (3)" '[ $(grep -c "^create-over\..* PASS open(O_CREAT) refused" "$tmp/check-$m.txt") = 3 ]'
 done
 check "plain (baseline): links are symlinks on the host" '[ $(grep -c "^link\..* INFO a symlink on the host" "$tmp/check-p4.txt") = 5 ]'
 check "plain (baseline): the host follows them to its canary" '[ $(grep -c "^follow\..* INFO .*read its own canary" "$tmp/check-p4.txt") = 4 ]'
@@ -178,14 +181,18 @@ fi
 onhost 'rm -f /w/run/enforce'
 
 # --- unmount, and the server going away under a mount -------------------------------------------
-check "umount g4 and p4" 'onhost "timeout 30 umount /w/mnt/g4 && timeout 30 umount /w/mnt/p4"'
+check "umount p4" 'onhost "timeout 30 umount /w/mnt/p4"'
+# the VM going away: its socat ends, the forwarder stays (as on the Mac when vfkit exits)
 invm 'pkill -x socat'
-t=$(date +%s)
-onhost 'timeout 60 ls /w/mnt/g3/repo' > /dev/null 2>&1 && rc=0 || rc=$?
-el=$(( $(date +%s) - t ))
-check "server gone: ls on the soft mount fails within 30s (rc $rc, ${el}s)" '[ $rc != 0 ] && [ $rc != 124 ] && [ $el -lt 30 ]'
-onhost 'timeout 30 umount /w/mnt/g3 || timeout 30 umount -f /w/mnt/g3' && rc=0 || rc=$?
-check "server gone: umount (or -f) works" '[ $rc = 0 ] && ! onhost "grep -q /w/mnt/ /proc/mounts"'
+for m in g4 g3; do
+  t=$(date +%s)
+  onhost "timeout 60 ls /w/mnt/$m/repo" > /dev/null 2>&1 && rc=0 || rc=$?
+  el=$(( $(date +%s) - t ))
+  check "server gone, $m: ls on the soft mount fails within 30s (rc $rc, ${el}s)" '[ $rc != 0 ] && [ $rc != 124 ] && [ $el -lt 30 ]'
+  onhost "timeout 30 umount /w/mnt/$m || timeout 30 umount -f /w/mnt/$m" && rc=0 || rc=$?
+  check "server gone, $m: umount (or -f) works (rc $rc)" '[ $rc = 0 ]'
+done
+check "nothing left mounted" '! onhost "grep -q /w/mnt/ /proc/mounts"'
 
 echo "share in docker: $fails failed"
 [ $fails = 0 ]

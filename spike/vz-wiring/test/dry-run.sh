@@ -141,8 +141,9 @@ check "share: ls hung after the VM stopped, bounded" 'grep -q "^| share.vmstop.l
 check "share: unmounted after the VM stopped" 'grep -q "^| share.vmstop.umount | PASS |" "$S6"'
 check "share: nothing mounted afterwards" '[ ! -s "$W/fake-mounts" ]'
 check "share: no forwarder left" '! pgrep -f "share.py fwd .*$W" >/dev/null'
-# host-symlink FAILs: a local directory stands in for the mount and takes a symlink
-check "share: no other FAIL in the share rows" '! grep "^| share\.[^|]* | FAIL |" "$S6" | grep -qv "^| share.g[34].host-symlink |"'
+# host-symlink and create-over FAIL: a local directory stands in for the mount (it takes a
+# symlink, and the hidden names are not there to refuse a create)
+check "share: no other FAIL in the share rows" '! grep "^| share\.[^|]* | FAIL |" "$S6" | grep -qv "^| share.g[34].\(host-symlink\|create-over\.[a-z-]*\) |"'
 # a mount that will not go away: clean refuses to delete the work dir
 echo "127.0.0.1:/guarded on $W/mnt/g4 (nfs, mounted by me)" >> "$W/fake-mounts"
 set +e; FAKE_UMOUNT_STUCK=all bash "$kit/run.sh" clean > "$tmp/clean-stuck.log" 2>&1; set -e

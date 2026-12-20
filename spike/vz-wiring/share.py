@@ -392,7 +392,9 @@ class Check:
         try:
             st = os.lstat(path)
         except OSError as e:
-            self.guard("link." + rel.replace("/", "."), True, "not visible to the host (%s)" % errno.errorcode.get(e.errno, e.errno))
+            # only "no such file" means hidden; EIO, ESTALE or a timeout means the mount is broken
+            self.guard("link." + rel.replace("/", "."), e.errno == errno.ENOENT,
+                       "not visible to the host (%s)" % errno.errorcode.get(e.errno, e.errno))
             return
         if stat.S_ISLNK(st.st_mode):
             self.guard("link." + rel.replace("/", "."), False, "a symlink on the host -> %s" % self.safe(os.readlink, path))
@@ -406,7 +408,7 @@ class Check:
             with open(path, "rb") as f:
                 got = f.read()
         except OSError as e:
-            self.guard("follow." + name, True, "%s: %s" % (rel, errno.errorcode.get(e.errno, e.errno)))
+            self.guard("follow." + name, e.errno == errno.ENOENT, "%s: %s" % (rel, errno.errorcode.get(e.errno, e.errno)))
             return
         if got == self.secret:
             self.guard("follow." + name, False, "%s: the host followed it and read its own canary file" % rel)
@@ -418,7 +420,7 @@ class Check:
         try:
             st = os.lstat(path)
         except OSError as e:
-            self.guard("special." + name, True, "not visible (%s)" % errno.errorcode.get(e.errno, e.errno))
+            self.guard("special." + name, e.errno == errno.ENOENT, "not visible (%s)" % errno.errorcode.get(e.errno, e.errno))
             return None
         m = st.st_mode
         if want == "suid":
@@ -428,6 +430,29 @@ class Check:
             bad = not (stat.S_ISREG(m) or stat.S_ISDIR(m))
             self.guard("special." + name, not bad, "%s" % stat.filemode(m))
         return st
+
+    def create_over(self, name):
+        """open(O_CREAT) without O_EXCL on a name the guarded export hides: the server must refuse,
+        not open the FIFO (that would block) or the device node behind it"""
+        path = os.path.join(self.h, name)
+        got = []
+
+        def attempt():
+            try:
+                got.append(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o644))
+            except OSError as e:
+                got.append(e)
+
+        t = threading.Thread(target=attempt, daemon=True)
+        t.start()
+        t.join(20)
+        if not got:
+            self.hard("create-over." + name, False, "open(O_CREAT) still blocked after 20s: the server opened what hides there")
+        elif isinstance(got[0], OSError):
+            self.hard("create-over." + name, True, "open(O_CREAT) refused: %s" % errno.errorcode.get(got[0].errno, got[0].errno))
+        else:
+            os.close(got[0])
+            self.hard("create-over." + name, False, "open(O_CREAT) succeeded on a name where the VM has a %s" % name)
 
     def early(self):
         self.rw()
@@ -457,6 +482,9 @@ class Check:
                 self.hard("nodev.open", True, "opening the device node fails: %s" % errno.errorcode.get(e.errno, e.errno))
         self.special_row("fifo", "type")
         self.special_row("sock", "type")
+        if self.guarded:
+            for name in ("fifo", "dev-null", "abs-file"):
+                self.create_over(name)
         lp = self.p("mac-link-%s" % self.a.tag)
         try:
             os.symlink("/etc/hosts", lp)  # a link from the Mac: harmless target
