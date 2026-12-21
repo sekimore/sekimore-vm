@@ -28,6 +28,7 @@ status.json, paused.json, approve.
 import argparse
 import json
 import os
+import posixpath
 import re
 import shlex
 import signal
@@ -208,7 +209,7 @@ class Sync(Driver):
     def _ask_vm(self):
         """Send the scan request and read its answer on a thread while the host scans its side:
         returns a function that gives (entries, new, t0) or raises what the reading raised."""
-        self.link.send({"op": "scan", "root": self.vm, "names": list(self.names),
+        self.link.send({"op": "scan", "root": self.vm, "names": list(self.names), "git": self.git == "aware",
                         "subtrees": list(self.subtrees), "prev": self.digest})
         box = {}
 
@@ -253,6 +254,7 @@ class Sync(Driver):
 
     def _scan_host(self, hw):
         if isinstance(hw, core.Inotify):
+            hw.key_names[self.name] = self.names
             hw.begin(self.name)
             try:
                 return self.tree.scan(self.names, self.subtrees, on_dir=hw.adder(self.name))
@@ -354,7 +356,7 @@ class Sync(Driver):
                     continue
                 if V is not None and V[0] == "f":
                     acts.append(("host", p, V, None))
-                elif H is not None and H[0] == "f":
+                elif H is not None and H[0] == "f" and self.direction != "vm-to-host":
                     acts.append(("vm", p, H, None))
                 continue
             if g and g[0] == "packed" and not self._git_gone(p, gv) and (V is not None and H is not None or B is not None):
@@ -460,11 +462,20 @@ class Sync(Driver):
         cls = {}
         for p in set(vm) | set(host) | set(self.base):
             g = core.git_class(p)
+            types = {r[0] for r in (vm.get(p), host.get(p)) if r is not None}
+            if g and g[0] == "meta" and types - {"d"}:
+                c = p.split("/")
+                if not (c[-1] == "shallow" or len(c) >= 3 and c[-3] == "worktrees" and c[-1] in ("gitdir", "commondir")):
+                    g = ("local", g[1], g[2])  # only directories on the way: no file of git's crosses
+            elif not g and core.fold(p.rsplit("/", 1)[-1]) == ".git" and types - {"d"}:
+                g = ("gitfile", p, p)
             if g:
                 cls[p] = g
         locked = {g[2] for p, g in cls.items() if g[0] == "local" and p.endswith(".lock")}
         removed = {}
         for p, g in cls.items():
+            if g[0] == "gitfile":
+                continue
             # by its HEAD, or by the git directory itself (one removed before its HEAD got across)
             for k in ((p, g[1] + "/HEAD"), (g[1], g[1])):
                 if k[0] == k[1] and k[0] in self.base:
@@ -501,7 +512,7 @@ class Sync(Driver):
         .idx waits for its .pack; a removed git directory's local files go too.
         Returns (acts, how many wait)."""
         cls = gv["cls"]
-        objs = {cls[a[1]][2] for a in acts if a[1] in cls and cls[a[1]][0] == "object"}
+        objs = {cls[p][2] for p in [a[1] for a in acts] + list(self.report) if p in cls and cls[p][0] == "object"}
         paths = {a[1] for a in acts}
         out, wait = [], 0
         packed = {}  # (side, git dir): the ref names in its packed-refs
@@ -510,6 +521,12 @@ class Sync(Driver):
             g = cls.get(p)
             if g and not self._git_gone(p, gv):
                 isfile = any(x is not None and x[0] == "f" for x in a[2:4])
+                if a[0] != "conflict" and a[2] is not None and a[2][0] == "f" and \
+                        (g[0] == "gitfile" or g[0] == "meta" and p.rsplit("/", 1)[-1] in ("gitdir", "commondir")):
+                    why = self._git_pointer_problem(a[0], p, g)
+                    if why:
+                        self._note(p, why)
+                        continue
                 if g[0] == "ref" and a[2] is None and a[3] is not None and a[3][0] == "f" and p != g[1] + "/HEAD":
                     # a loose ref gone on the other side: deleted, or only packed there (gc)
                     other = "vm" if a[0] == "host" else "host"
@@ -522,6 +539,9 @@ class Sync(Driver):
                 if g[0] in ("ref", "packed") and isfile and (g[2] in gv["locked"] or g[2] in objs):
                     wait += 1
                     continue
+                if a[2] is None and a[3] is not None and a[3][0] == "d" and "/refs/" in p + "/" and \
+                        any(q.startswith(p + "/") and q not in paths for q in gv[a[0] + "_raw"]):
+                    continue  # a refs/ directory emptied by a pack-refs there, a kept loose ref in it here
                 if g[0] == "object" and p.endswith(".idx") and p[:-4] + ".pack" in paths:
                     wait += 1
                     continue
@@ -529,6 +549,37 @@ class Sync(Driver):
         for p, (side, k) in sorted(gv["local_gone"].items()):
             out.append((side, p, None, k))
         return out, wait
+
+    def _git_pointer_problem(self, dst, p, g):
+        """Why a file that points git somewhere may not cross (None: it may): a worktree's commondir
+        must be "../..", its gitdir a .git file in the folder; a .git file must point to a git
+        directory in the folder (else git there would read a config the other side wrote)."""
+        src = "vm" if dst == "host" else "host"
+        b = self._vm_read(p) if src == "vm" else self._host_read(p)
+        try:
+            v = b.decode("utf-8").strip() if b is not None else None
+        except UnicodeDecodeError:
+            v = None
+        if v is None:
+            return "git-pointer-unreadable"
+        name = p.rsplit("/", 1)[-1]
+        if name == "commondir":
+            return None if v == "../.." else "git-pointer-outside"
+        vm_root = self.vm.rstrip("/") + "/"
+        if name == "gitdir":
+            ok = v.startswith(vm_root) and v.endswith("/.git") and posixpath.normpath(v) == v
+            return None if ok else "git-pointer-outside"
+        if not v.startswith("gitdir:"):
+            return "git-pointer-outside"
+        t = v[7:].strip()
+        if t.startswith("/"):
+            rel = t[len(vm_root):] if t.startswith(vm_root) else None
+        else:
+            rel = posixpath.normpath(posixpath.join(posixpath.dirname(p), t))
+        if not rel or rel.startswith("../") or rel == ".." or posixpath.normpath(rel) != rel or core.path_problem(rel):
+            return "git-pointer-outside"
+        h = core.git_class(rel + "/HEAD")
+        return None if h and h[1] == rel else "git-pointer-outside"
 
     def _packed_names(self, side, p):
         """The ref names in one side's packed-refs (a set; empty when there is none)."""
@@ -546,10 +597,13 @@ class Sync(Driver):
         data = None
         if "err" not in m:
             n = m.get("size")
-            if not isinstance(n, int) or n < 0 or n > self.max_file:
+            if m.get("path") != p or not isinstance(n, int) or n < 0 or n > self.max_file:
                 raise core.ProtoError("get %r: size %r" % (p, n))
-            b = b"".join(self.link.stream(n))
-            data = b if n <= limit else None
+            if n <= limit:
+                data = b"".join(self.link.stream(n))
+            else:
+                for _ in self.link.stream(n):  # too big for what it is: read off, not kept
+                    pass
         if not self.link.recv().get("end"):
             raise core.ProtoError("get: no end")
         return data
@@ -582,14 +636,14 @@ class Sync(Driver):
                 continue
             if side != "conflict":
                 if a[2] is None and g[2] in packing:
-                    wait += 1
-                    continue
+                    continue  # still in acts: pending counts it
                 out.append(a)
                 continue
             key = (p, V, H)
-            if key not in self._ff:
-                self._ff[key] = self._fast_forward(p, V, H)
-            r = self._ff[key]
+            r = self._ff[key] if key in self._ff else self._fast_forward(p, V, H)
+            if r == "unknown":
+                continue  # still in acts: pending counts it
+            self._ff[key] = r
             if r is not None:
                 out.append(r)
                 continue
@@ -626,8 +680,13 @@ class Sync(Driver):
         g = core.git_common(p)
         for a, b, act in ((h, v, ("host", p, V, H)), (v, h, ("vm", p, H, V))):
             self.link.send({"op": "git-ancestor", "root": self.vm, "gitdir": g, "a": a, "b": b})
-            if self.link.recv().get("r") == "yes":
+            r = self.link.recv().get("r")
+            if r not in ("yes", "no", "unknown"):
+                raise core.ProtoError("git-ancestor: %r" % (r,))
+            if r == "yes":
                 return act
+            if r == "unknown":
+                return "unknown"  # an object not there yet, or git failed: asked again next pass
         return None
 
     @staticmethod
@@ -735,7 +794,11 @@ class Sync(Driver):
                     self._set_base(p, None)
                     return 1
             if new is None:
-                if self._vm({"op": "delete", "path": p, "expect": list(old)}) != "ok":
+                m = {"op": "delete", "path": p, "expect": list(old)}
+                g = core.git_class(p) if self.git == "aware" else None
+                if g and g[0] == "ref" and old[0] == "f":
+                    m["git"] = True  # git update-ref -d there: also out of its packed-refs
+                if self._vm(m) != "ok":
                     return 0
                 self.gone["vm"].add(p)
             elif new[0] == "d":
