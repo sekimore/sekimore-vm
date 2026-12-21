@@ -1,0 +1,16 @@
+#!/bin/sh
+# Stand-in for go (MEM=1's vfkit build): "version", and "build -o OUT" (in the patched source
+# tree) writes a vfkit that runs fake-vfkit.py. FAKE_GO_OLD: too old; FAKE_GO_FAIL: build fails.
+case "$1" in
+  version)
+    if [ -n "${FAKE_GO_OLD:-}" ]; then echo "go version go1.21.0 linux/arm64"; else echo "go version go1.25.6 linux/arm64"; fi ;;
+  build)
+    if [ -n "${FAKE_GO_FAIL:-}" ]; then echo "pkg/rest/vf/balloon.go:9:2: fake compile error"; exit 1; fi
+    grep -q BalloonHandler pkg/rest/rest.go && [ -f pkg/rest/vf/balloon.go ] || { echo "go: the patch is not applied"; exit 1; }
+    [ "$GOTOOLCHAIN" = local ] && [ "$GOFLAGS" = -modcacherw ] && [ "$GOARCH" = arm64 ] || { echo "go: unexpected env"; exit 1; }
+    out=
+    while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+    printf '#!/bin/sh\nexec python3 %s/fake-vfkit.py "$@"\n' "$(cd "$(dirname "$0")/.." && pwd)" > "$out"
+    chmod 755 "$out" ;;
+  *) echo "go: unexpected $*"; exit 2 ;;
+esac

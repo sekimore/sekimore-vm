@@ -23,6 +23,7 @@ SRC = {
     "/opt/spike/gw-iperf.sh": "guest/gw-iperf.sh",
     "/opt/spike/net-download.sh": "guest/net-download.sh",
     "/opt/spike/wiring-test.sh": "../wiring/wiring-test.sh",
+    "/opt/spike/mem-guest.sh": "guest/mem-guest.sh",  # MEM=1
 }
 py = sys.argv[1] if len(sys.argv) > 1 else sys.executable
 
