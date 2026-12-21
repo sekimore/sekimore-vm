@@ -3,14 +3,15 @@
 could send. Speaks the protocol on stdin/stdout. The host (folders.py) must write nothing but
 ok.txt, follow nothing, touch nothing outside its folder, and survive.
 
-  evil.py --stdio --behavior lies|swap|bigsize|frame|garbage|nested|stall|oldproto [--outside DIR]
+  evil.py --stdio --behavior lies|swap|bigsize|frame|garbage|nested|deep|stall|oldproto [--outside DIR]
 
   lies     a listing full of bad entries (below) and contents that do not match it
   swap     get answers with another path than the one asked for (../escape-get.txt)
   bigsize  get announces 1 TiB for ok.txt
   frame    a 2 GiB frame length, then nothing
   garbage  a frame that is not JSON
-  nested   a frame of 100,000 nested JSON arrays
+  nested   a frame of 100,000 nested JSON arrays (well-formed)
+  deep     a frame of 20 nested JSON arrays (any json parses it; the host allows 16)
   stall    answers hello, then never answers again
   oldproto answers hello with another protocol version
 """
@@ -97,7 +98,13 @@ def main():
             wf.flush()
             time.sleep(3600)
         if a.behavior == "nested":
-            b = b"[" * 100000
+            # well-formed: a json that parses this deep must still not get it past the host
+            b = b'{"r": ' + b"[" * 100000 + b"]" * 100000 + b"}"
+            wf.write(struct.pack(">I", len(b)) + b)
+            wf.flush()
+            continue
+        if a.behavior == "deep":
+            b = b'{"r": ' + b"[" * 20 + b"]" * 20 + b"}"
             wf.write(struct.pack(">I", len(b)) + b)
             wf.flush()
             continue

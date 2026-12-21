@@ -202,7 +202,10 @@ class Sync(Driver):
                     and all(isinstance(r[i], int) for i in (1, 2, 3)) and r[1] >= 0 and isinstance(r[4], bool)
                     and (r[5] is None or (isinstance(r[5], str) and re.fullmatch(r"[0-9a-f]{64}", r[5])))):
                 raise core.ProtoError("scan: bad entry for %r" % (p,))
-        self.digest = m.get("digest")
+        d = m.get("digest")
+        if not (isinstance(d, str) and len(d) <= 128):
+            raise core.ProtoError("scan: bad digest")
+        self.digest = d
         return ent, True
 
     def _skipped(self, p, skip):
@@ -288,6 +291,9 @@ class Sync(Driver):
         unapproved = {k: {p for p in v if p not in allowed} for k, v in hits.items()}
         total = {k: unapproved[k] | set(self.window[k]) for k in hits}
         if max(len(v) for v in total.values()) > self.mass:
+            # list every path the change touches, approved or not: an approval of this pause then
+            # covers the whole change, not only what arrived since the last one
+            total = {k: hits[k] | set(self.window[k]) for k in hits}
             paths = sorted(total["host"] | total["vm"])
             if not self.paused or set(paths) - set(self.paused.get("paths", [])):
                 # a new or a larger change: a new pause (an approval of the old one is void)

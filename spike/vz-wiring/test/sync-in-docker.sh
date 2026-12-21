@@ -31,11 +31,12 @@ DOCKERFILE
 docker volume create "$c-srv" >/dev/null
 docker run -d --name "$c" -v "$c-srv:/srv" -v "$kit/guest:/opt/spike:ro" "$img" sleep infinity >/dev/null
 mkdir -p "$W/sync-canary"
-# the VM's work folder: a 5,000-file "checkout" with .git and node_modules, and the hostile fixtures
+# the VM's work folder: a 5,000-file "checkout" with .git, node_modules and links (git/git has
+# some), and the hostile fixtures
 # (the host folder is $W/sync/app-a, so the canary is ../../../sync-canary from its hostile/)
 docker exec "$c" bash -c "useradd -u 1000 -m debian && mkdir -p /srv/work/repo /srv/sync-trash && cd /srv/work/repo &&
   for d in \$(seq 50); do mkdir d\$d; for f in \$(seq 100); do echo \$d.\$f > d\$d/f\$f.c; done; done &&
-  chmod 755 d1/f1.c && mkdir -p .git/objects node_modules/pkg && echo obj > .git/objects/x && echo 'module.exports=1' > node_modules/pkg/index.js &&
+  chmod 755 d1/f1.c && ln -s d1/f1.c link-file && ln -s d2 link-dir && ln -s nowhere d3/link-dangling && mkdir -p .git/objects node_modules/pkg && echo obj > .git/objects/x && echo 'module.exports=1' > node_modules/pkg/index.js &&
   chown -R debian: /srv/work /srv/sync-trash && mkdir -p /etc/spike &&
   printf '%s\n' \"SYNC_CANARY='$W/sync-canary'\" \"SYNC_CANARY_REL='../../../sync-canary'\" > /etc/spike/env &&
   bash /opt/spike/share/hostile.sh setup"

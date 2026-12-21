@@ -233,10 +233,28 @@ def t_config():
 def t_initial(d):
     rel = A.repo
     try:
-        want = vm_manifest(rel)
+        listed = vm_manifest(rel)
     except (OSError, ValueError) as e:
         row("sync.initial", "FAIL", "no manifest of %s in the VM: %s" % (vpath(rel), e))
         return
+    # what the host must get: files and dirs whose names can land on every host OS; the rest
+    # (links, special files, colliding or forbidden names, and what is below them) is reported
+    # in status.json, never synced
+    full = {rel + "/" + p: v for p, v in listed.items()}
+    why = {p: core.path_problem(p) or {"l": "vm-symlink", "o": "vm-special", "u": "vm-unreadable"}.get(v[0])
+           for p, v in full.items()}
+    for p, w in core.collisions([p for p in full if not why[p]]).items():
+        why[p] = w
+    bad = {p: w for p, w in why.items() if w}
+
+    def under_bad(p):
+        while p:
+            if p in bad:
+                return True
+            p = p.rpartition("/")[0]
+        return False
+
+    want = {p[len(rel) + 1:]: v for p, v in full.items() if not under_bad(p)}
     nfiles = sum(1 for v in want.values() if v[0] == "f")
     hp = os.path.join(A.host, rel)
 
@@ -247,15 +265,26 @@ def t_initial(d):
         return n >= nfiles
 
     t = wait(count, A.initial_timeout, 0.5)
+    t = wait(lambda: host_manifest(hp) == want, 60, 1) if t is not None else None
     reached = d.t0_elapsed()
     got = host_manifest(hp) if os.path.isdir(hp) else {}
-    t2 = wait(lambda: host_manifest(hp) == want, 60, 1) if got != want else 0
-    if t is not None and t2 is not None:
+    if t is not None:
         row("sync.initial", "PASS", "%s: %d files, %d dirs, identical (sha256, exec bit) on the host %.1fs after start" % (
             vpath(rel), nfiles, len(want) - nfiles, reached))
     else:
-        missing = [p for p in want if p not in got][:3]
-        row("sync.initial", "FAIL", "%d of %d entries after %ds; missing e.g. %s" % (len(got), len(want), A.initial_timeout, missing))
+        missing = sorted(p for p in want if p not in got)
+        extra = sorted(p for p in got if p not in want)
+        differ = sorted(p for p in want if p in got and got[p] != want[p])
+        row("sync.initial", "FAIL", "%d of %d entries after %.0fs; missing %d e.g. %s; not expected %d e.g. %s; differ %d e.g. %s" % (
+            len(got), len(want), reached, len(missing), missing[:3], len(extra), extra[:3], len(differ), differ[:3]))
+    sk = status("work").get("skipped", {})
+    # status.json lists the first 500 skipped paths: past that, only what it lists is compared
+    wrong = {p: (w, sk.get(p)) for p, w in bad.items() if sk.get(p) != w and (p in sk or len(sk) < 500)}
+    there = [p for p in bad if os.path.lexists(os.path.join(A.host, p))]
+    kinds = sorted(set(bad.values()))
+    check("sync.initial.skipped", not wrong and not there,
+          "%d entries of the checkout reported, not synced (%s)" % (len(bad), ", ".join(kinds) or "none"),
+          "reported wrongly (want, got): %s; on the host: %s" % (dict(list(wrong.items())[:3]), there[:3]))
     vm("mkdir -p %s %s && printf '[core]\\n' > %s && echo 1 > %s" % (
         vq(vpath("case/.Git")), vq(vpath("case/Node_Modules")), vq(vpath("case/.Git/config")), vq(vpath("case/Node_Modules/a.js"))))
     settle()
@@ -499,18 +528,32 @@ def t_many(d):
     check("sync.create.host-to-vm", t is not None, "%d files made on the host (%.1fs) are all in the VM %.1fs after" % (n, tc, (t or 0) + tc))
     settle()
 
+    def paused():
+        return status("work").get("paused") or {}
+
+    def pause_covers(paths):
+        """Seconds until the pause lists all of paths (a change caught half-way by a scan pauses
+        first and grows on the next scans; an approval binds to the pause it saw), or None."""
+        paths = set(paths)
+        return wait(lambda: paths <= set(paused().get("paths", [])), 60, 0.5)
+
+    def approve(*extra):
+        subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work"] + list(extra),
+                       check=True, stdout=subprocess.DEVNULL)
+
+    names = ["f%05d.txt" % i for i in range(n)]
+
     # a mass delete in the VM pauses; nothing goes until approved, then everything is in history
     vm("rm -rf %s" % vq(vpath("many")))
-    t = wait(lambda: status("work").get("paused"), 60, 0.5)
+    t = pause_covers("many/" + f for f in names)
     left = len(os.listdir(hp))
     check("sync.mass.vm-delete-pauses", t is not None and left == n, "rm -rf of %d files in the VM: paused (%s), all %d still on the host" % (
-        n, json.dumps(status("work").get("paused", {}).get("deletes_or_rewrites_on_host")), left),
-          "paused: %s, %d of %d on the host" % (status("work").get("paused"), left, n))
+        n, paused().get("deletes_or_rewrites_on_host"), left),
+          "paused: %s, %d of %d on the host" % (paused().get("deletes_or_rewrites_on_host"), left, n))
     settle()
     check("sync.mass.held", len(os.listdir(hp)) == n, "still all %d on the host %.0fs later" % (n, 3 * A.interval))
-    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work"],
-                   check=True, stdout=subprocess.DEVNULL)
-    t = wait(lambda: not os.path.exists(hp) and not status("work").get("paused"), 120, 0.5)
+    approve()
+    t = wait(lambda: not os.path.exists(hp) and not paused(), 120, 0.5)
     hist = history_files("work", "many")
     intact = all(rd(p) == b"%d\n" % int(os.path.basename(p)[1:6]) for p in hist)
     check("sync.mass.approved-to-history", t is not None and len(hist) == n and intact,
@@ -520,55 +563,61 @@ def t_many(d):
     # a mass delete on the host pauses too; restore puts it back from the VM
     import shutil
     shutil.rmtree(hm)
-    t = wait(lambda: status("work").get("paused"), 60, 0.5)
+    t = pause_covers("many-h/" + f for f in names)
     vn = vm("ls %s | grep -c '^f'" % vq(vpath("many-h")))[1].strip()
     check("sync.mass.host-delete-pauses", t is not None and vn == str(n), "rm -rf of %d files on the host: paused, all %s still in the VM" % (n, vn),
-          "paused: %s; VM has %s" % (status("work").get("paused"), vn))
-    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work", "--restore"],
-                   check=True, stdout=subprocess.DEVNULL)
-    t = wait(lambda: len(os.listdir(hm)) == n and not status("work").get("paused"), 300, 0.5)
+          "paused: %s; VM has %s" % (paused().get("deletes_or_rewrites_in_vm"), vn))
+    approve("--restore")
+    t = wait(lambda: len(os.listdir(hm)) == n and not paused(), 300, 0.5)
     check("sync.mass.restore", t is not None, "approve --restore: all %d back on the host from the VM in %.1fs" % (n, t or 0))
     settle()
 
-    # a mass rewrite in the VM (ransomware-like): paused; restore puts the synced versions back in
+    # a mass rewrite in the VM (ransomware-like), spread over about two scans so the pause grows
+    # while it runs (only when each scan still sees well over --mass of it: fewer per scan would
+    # rightly sync before the limit is reached): paused; restore puts the synced versions back in
     # the VM and keeps the rewritten ones in its trash
-    code = "import os,sys\nd=sys.argv[1]\nfor f in os.listdir(d): open(os.path.join(d,f),'w').write('encrypted\\n')\n"
-    vm("python3 -c %s %s" % (vq(code), vq(vpath("many-h"))))
-    t = wait(lambda: status("work").get("paused"), 60, 0.5)
+    code = "import os,sys,time\nd=sys.argv[1]\nfor f in sorted(os.listdir(d)):\n open(os.path.join(d,f),'w').write('encrypted\\n')\n time.sleep(float(sys.argv[2]))\n"
+    vm("python3 -c %s %s %f" % (vq(code), vq(vpath("many-h")), 2.0 * A.interval / n if n >= 4 * A.mass else 0), timeout=300)
+    t = pause_covers("many-h/" + f for f in names)
     same = rd(os.path.join(hm, "f00000.txt")) == b"0\n"
     check("sync.mass.vm-rewrite-pauses", t is not None and same, "%d files rewritten in the VM: paused, the host still has the old contents" % n,
-          "paused: %s; host f00000.txt=%r" % (status("work").get("paused"), rd(os.path.join(hm, "f00000.txt"))))
-    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work", "--restore"],
-                   check=True, stdout=subprocess.DEVNULL)
+          "paused: %s of %d; host f00000.txt=%r" % (len(paused().get("paths", [])), n, rd(os.path.join(hm, "f00000.txt"))))
+    approve("--restore")
 
     def vm_clean():
         return vm("grep -l encrypted %s/* | wc -l" % vq(vpath("many-h")))[1].strip() == "0"
 
-    t = wait(lambda: vm_clean() and not status("work").get("paused"), 300, 1)
+    t = wait(lambda: vm_clean() and not paused(), 300, 1)
     tr = vm("grep -rl encrypted %s | wc -l" % vq(A.vm_trash), root=True)[1].strip()
     check("sync.mass.rewrite-restore", t is not None and tr.isdigit() and int(tr) >= n,
           "approve --restore: the VM has the synced versions again, the %s rewritten ones are in its trash" % tr,
-          "VM clean: %s; rewritten files in the VM's trash: %s" % (vm_clean(), tr))
+          "VM clean: %s; rewritten files in the VM's trash: %s; paused: %s" % (vm_clean(), tr, bool(paused())))
     settle()
 
     # the limit adds up over 10 minutes: two deletes under it, one after the other, pause on the second
     k = min(150, n // 2)
+    if paused():
+        # approving now would apply whatever is still paused, and the rows below would test that
+        row("sync.mass.approve-needs-pause", "FAIL", "not measured: work is still paused (%d paths)" % len(paused().get("paths", [])))
+        return
     p0 = subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work"],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     check("sync.mass.approve-needs-pause", p0.returncode != 0 and b"not paused" in p0.stdout,
           "approve with nothing paused is refused (an approval cannot be left waiting for the next one)", p0.stdout.decode()[-200:])
-    vm("cd %s && rm -f $(ls | head -n %d)" % (vq(vpath("many-h")), k))
+    first = sorted(os.listdir(hm))[:k]
+    second = sorted(os.listdir(hm))[k:2 * k]
+    vm("cd %s && rm -f %s" % (vq(vpath("many-h")), " ".join(first)))
     t1 = wait(lambda: len(os.listdir(hm)) == n - k, 60, 0.5)
-    vm("cd %s && rm -f $(ls | head -n %d)" % (vq(vpath("many-h")), k))
-    t2 = wait(lambda: status("work").get("paused"), 60, 0.5)
+    vm("cd %s && rm -f %s" % (vq(vpath("many-h")), " ".join(second)))
+    t2 = pause_covers("many-h/" + f for f in first + second)
     left = len(os.listdir(hm))
-    check("sync.mass.window", t1 is not None and t2 is not None and left == n - k and not status("work").get("paused", {}).get("deletes_or_rewrites_in_vm"),
+    pz = paused()
+    check("sync.mass.window", t1 is not None and t2 is not None and left == n - k and not pz.get("deletes_or_rewrites_in_vm"),
           "%d deletes in the VM applied, %d more a moment later paused (%s on the host in 10 min), %d files still on the host" % (
-              k, k, status("work").get("paused", {}).get("deletes_or_rewrites_on_host"), left),
-          "first applied: %s, paused: %s, %d on the host" % (t1 is not None, status("work").get("paused"), left))
-    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work"],
-                   check=True, stdout=subprocess.DEVNULL)
-    t = wait(lambda: len(os.listdir(hm)) == n - 2 * k and not status("work").get("paused"), 120, 0.5)
+              k, k, pz.get("deletes_or_rewrites_on_host"), left),
+          "first applied: %s, paused: %s, %d on the host" % (t1 is not None, {x: pz.get(x) for x in ("deletes_or_rewrites_on_host", "deletes_or_rewrites_in_vm")}, left))
+    approve()
+    t = wait(lambda: len(os.listdir(hm)) == n - 2 * k and not paused(), 120, 0.5)
     check("sync.mass.window-approved", t is not None, "approved: the other %d deleted too, into history" % k)
 
 
@@ -605,8 +654,10 @@ def t_vm_to_host():
     check("sync.vm-to-host.read-only-again", dm == 0o555, "the folder is 555 again", "folder %o" % dm)
 
 
-def t_transfer(kind, cmd, name):
-    """a big file VM -> host, cut while in flight: no partial file, then it resumes"""
+def t_transfer(d, kind, cmd, name):
+    """a big file VM -> host, cut while in flight: no partial file, then it resumes. The host
+    process is stopped (SIGSTOP) as soon as its temp file shows up and continued after the cut,
+    so the cut lands mid-transfer however fast the link is."""
     if not cmd:
         row("sync.cut.%s" % kind, "INFO", "not measured (no command for this environment)")
         return
@@ -615,28 +666,55 @@ def t_transfer(kind, cmd, name):
         vq(vpath("big")), A.big_mb, vq(vpath(rel)), vq(vpath(rel)), vq(vpath(rel)), vq(vpath(rel))), timeout=300)
     want = out.strip().split()[-1] if rc == 0 and out.strip() else ""
     hb = os.path.join(A.host, "big")
+    target = os.path.join(A.host, rel)
 
     def temp():
         return [f for f in os.listdir(hb) if f.startswith(core.TMP_PREFIX)] if os.path.isdir(hb) else []
 
-    t = wait(lambda: temp() and os.lstat(os.path.join(hb, temp()[0])).st_size > 0, 120, 0.005)
-    if t is None or os.path.exists(os.path.join(A.host, rel)):
-        row("sync.cut.%s" % kind, "INFO", "not measured: the %d MiB transfer was not caught in flight" % A.big_mb)
-        return
-    size_then = os.lstat(os.path.join(hb, temp()[0])).st_size if temp() else 0
-    subprocess.run(cmd, shell=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    t = wait(lambda: temp() or os.path.exists(target), 120, 0.002)
+    d.signal(signal.SIGSTOP)
+    try:
+        tmps = temp()
+        if t is None or not tmps or os.path.exists(target):
+            row("sync.cut.%s" % kind, "INFO", "not measured: the %d MiB transfer was not caught in flight" % A.big_mb)
+            return
+        try:
+            size_then = os.lstat(os.path.join(hb, tmps[0])).st_size
+        except OSError:
+            size_then = 0
+        cut = subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            cut.wait(10)
+        except subprocess.TimeoutExpired:
+            pass  # `docker exec` may wait for the stopped host to read the killed agent's output
+    finally:
+        d.signal(signal.SIGCONT)
+    try:
+        cut.wait(60)
+    except subprocess.TimeoutExpired:
+        cut.kill()
+        cut.wait()
     t0 = time.time()
     t = wait(lambda: not temp(), A.io_timeout + 30, 0.2)
     gone = time.time() - t0
-    partial = os.path.lexists(os.path.join(A.host, rel))
-    check("sync.cut.%s.no-partial" % kind, t is not None and not partial,
+    if os.path.lexists(target):
+        whole = os.path.isfile(target) and hashlib.sha256(rd(target)).hexdigest() == want
+        if whole and t is not None:
+            # the bytes already on their way (buffered in the link) were the whole rest of it
+            row("sync.cut.%s.no-partial" % kind, "INFO", "not measured: cut at %d of %d MiB, but %s still arrived whole" % (
+                size_then >> 20, A.big_mb, rel))
+            return want, rel
+        check("sync.cut.%s.no-partial" % kind, False, "", "cut at %d of %d MiB: %s on the host, whole: %s; temp files: %s" % (
+            size_then >> 20, A.big_mb, rel, whole, temp()))
+        return want, rel
+    check("sync.cut.%s.no-partial" % kind, t is not None,
           "cut at %d of %d MiB: the temp file was removed %.1fs later, no %s on the host" % (size_then >> 20, A.big_mb, gone, rel),
-          "temp files: %s, %s on the host: %s" % (temp(), rel, partial))
+          "temp files: %s %.0fs after the cut" % (temp(), gone))
     return want, rel
 
 
 def t_cuts(d):
-    r = t_transfer("freeze", A.freeze, "b1")
+    r = t_transfer(d, "freeze", A.freeze, "b1")
     if r:
         if A.thaw:
             subprocess.run(A.thaw, shell=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -645,7 +723,7 @@ def t_cuts(d):
         check("sync.cut.freeze.resumes", t is not None, "after the VM continued: %s arrived whole (sha256) in %.1fs" % (rel, t or 0))
     elif A.thaw:
         subprocess.run(A.thaw, shell=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    r = t_transfer("agent-kill", A.kill_agent, "b2")
+    r = t_transfer(d, "agent-kill", A.kill_agent, "b2")
     if r:
         want, rel = r
         t = wait(lambda: hashlib.sha256(rd(os.path.join(A.host, rel))).hexdigest() == want, 600, 1)
@@ -680,8 +758,68 @@ def t_cuts(d):
             row("sync.cut.freeze-put", "PASS", "the VM stopped while the host sent %s: the host gave up on the link after %.1fs instead of blocking" % (rel, t))
         t = wait(lambda: vm("sha256sum %s" % vq(vpath(rel)))[1].split()[:1] == [want], 300, 2)
         check("sync.cut.freeze-put.resumes", t is not None, "after the VM continued: %s arrived whole (sha256) in the VM" % rel)
-    rc, out = vm("find %s %s -name '%s*' | head -n 3" % (vq(A.vm_root), vq(A.vm_trash), core.TMP_PREFIX), root=True)
-    check("sync.cut.vm-clean", rc == 0 and not out.strip(), "no temp files left in the VM", "VM: %s" % out.strip()[:200])
+    t_stalled_put(d)
+
+    def vm_temps():
+        rc, out = vm("find %s %s -name '%s*' | head -n 3" % (vq(A.vm_root), vq(A.vm_trash), core.TMP_PREFIX), root=True)
+        return out.strip() if rc == 0 else "find rc %d: %s" % (rc, out.strip())
+
+    # an agent whose link died mid-put removes its temp file within its --timeout
+    t = wait(lambda: not vm_temps(), 60, 2)
+    check("sync.cut.vm-clean", t is not None, "no temp files left in the VM", "VM: %s" % vm_temps()[:200])
+
+
+def t_stalled_put(d):
+    """a host that stops in the middle of a put and never closes the link (the host gave up, the
+    close did not reach the VM): the agent drops that link and removes its temp file, on its own
+    --timeout (the host process stopped meanwhile, so nothing else ends the link) and, on a socket,
+    as soon as the host connects again"""
+    stalled_put(d, "sync.cut.stalled-put", False)
+    if A.connect.startswith("unix:"):
+        stalled_put(d, "sync.cut.stalled-put.replaced", True)
+    else:
+        row("sync.cut.stalled-put.replaced", "INFO", "not measured: one agent process per link here (%s)" % A.connect.split(":")[0])
+
+
+def stalled_put(d, name, replaced):
+    import folders
+    rel = "stalled/stalled.bin"  # a directory of its own: no other put's temp file is taken for this one
+    find = "find %s -name '%s*'" % (vq(vpath("stalled")), core.TMP_PREFIX)
+    vm("mkdir -p %s" % vq(vpath("stalled")))
+    d.signal(signal.SIGSTOP)
+    close = None
+    try:
+        try:
+            conn, close = folders.connect(A.connect, A.io_timeout)
+            conn.send({"op": "hello", "v": core.PROTO})
+            conn.recv()
+            conn.send({"op": "put", "root": A.vm_root, "path": rel, "size": 8 << 20, "sha": "0" * 64, "exec": False, "expect": None},
+                      [b"\0" * (1 << 20)], 1 << 20)
+        except (OSError, ValueError, core.LinkError, core.ProtoError) as e:
+            row(name, "INFO", "not measured: no second link to the agent (%s)" % e)
+            return
+        if wait(lambda: vm(find)[1].strip(), 30, 0.2) is None:
+            row(name, "INFO", "not measured: the agent's temp file for %s never showed up" % rel)
+            return
+        t0 = time.time()
+        if replaced:
+            d.signal(signal.SIGCONT)  # it finds its link gone and connects again
+        t = wait(lambda: not vm(find)[1].strip(), A.agent_timeout + 60, 0.5)
+        took = time.time() - t0
+    finally:
+        d.signal(signal.SIGCONT)
+        if close:
+            close()
+    there = vm("test -e %s && echo yes" % vq(vpath(rel)))[1].strip() == "yes"
+    if replaced:
+        # before the agent's own timeout (the host may first wait out its --io-timeout to notice)
+        ok = t is not None and took < A.agent_timeout - 5 and not there
+        how = "the host's next link replaced it"
+    else:
+        ok = t is not None and A.agent_timeout - 5 <= took and not there
+        how = "the agent's --timeout of %.0fs" % A.agent_timeout
+    check(name, ok, "a put stalled at 1 of 8 MiB, its link left open: the temp file was gone %.1fs later (%s), no %s" % (took, how, rel),
+          "temp file gone: %s after %.1fs (want: by %s), %s in the VM: %s" % (t is not None, took, how, rel, there))
 
 
 def t_final():
@@ -706,7 +844,10 @@ def t_evil():
     # the log must show the host dropping the link for that reason
     expect = {"lies": (4, ""), "swap": (3, "expected 'badhash.txt'"), "bigsize": (3, "size 1099511627776"),
               "frame": (3, "frame of 2147483647"), "garbage": (3, "bad frame: Expecting value"),
-              "nested": (3, "bad frame: RecursionError"), "stall": (3, "no data for 5.0s"),
+              # how deep a json gets before it gives up depends on the Python and its stack (the
+              # Mac's 3.15 parsed 100,000 levels): either way the frame is refused
+              "nested": (3, ("bad frame: nested too deep for json", "bad frame: nested deeper than 16")),
+              "deep": (3, "bad frame: nested deeper than 16"), "stall": (3, "no data for 5.0s"),
               "oldproto": (3, "another protocol")}
     for beh, (want_rc, why) in expect.items():
         host = os.path.join(os.path.dirname(A.host), "evil-%s-%s" % (A.vm, beh))
@@ -728,7 +869,7 @@ def t_evil():
         listed = sorted(os.listdir(host))
         # what an honest listing among the lies may bring: two empty dirs, ok.txt and suid.txt (as 755)
         allowed = ["a", "hostlink", "ok.txt", "sub", "suid.txt"]
-        ok = rc == want_rc and why in out and (listed == allowed if beh == "lies" else set(listed) <= set(allowed)) \
+        ok = rc == want_rc and any(w in out for w in ((why,) if isinstance(why, str) else why)) and (listed == allowed if beh == "lies" else set(listed) <= set(allowed)) \
             and not os.listdir(outside) and not bad_entries_but_link(host) \
             and all(not os.listdir(os.path.join(host, x)) for x in ("a", "sub") if os.path.isdir(os.path.join(host, x)))
         last = [ln for ln in out.splitlines() if "link:" in ln or "refused" in ln][-1:]
@@ -767,10 +908,10 @@ def bad_entries_but_link(path):
     return [b for b in bad_entries(path) if not b.startswith("hostlink(")]
 
 
-def t_stop_vm():
+def t_stop_vm(d):
     if not A.stop_vm:
         return
-    r = t_transfer("vm-stop", A.stop_vm, "b3")
+    r = t_transfer(d, "vm-stop", A.stop_vm, "b3")
     if r:
         row("sync.cut.vm-stop.resume", "INFO", "not measured: the kit cannot restart a VM (its cable end is gone)")
 
@@ -799,6 +940,7 @@ def main():
     ap.add_argument("--big-mb", type=int, default=512)
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--io-timeout", type=float, default=10.0)
+    ap.add_argument("--agent-timeout", type=float, default=30.0, help="the agent's --timeout")
     ap.add_argument("--idle", type=int, default=30)
     ap.add_argument("--mass", type=int, default=200)
     ap.add_argument("--initial-timeout", type=int, default=900)
@@ -829,7 +971,7 @@ def main():
     steps = [("initial", lambda: t_initial(d)), ("idle", lambda: t_idle(d)), ("latency", t_latency),
              ("conflict", lambda: t_conflict(d)), ("editor", t_editors), ("names", t_names), ("hostile", t_hostile),
              ("vm-to-host", t_vm_to_host), ("many", lambda: t_many(d)), ("cuts", lambda: t_cuts(d)),
-             ("final", t_final), ("evil", t_evil), ("stop-vm", t_stop_vm)]
+             ("final", t_final), ("evil", t_evil), ("stop-vm", lambda: t_stop_vm(d))]
     try:
         for n, f in steps:
             if not want(n):

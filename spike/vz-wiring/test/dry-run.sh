@@ -186,6 +186,7 @@ fv=$tmp/fakevm
 mkdir -p "$fv/work/repo/src" "$fv/work/repo/.git" "$fv/work/repo/node_modules/p"
 for i in $(seq 30); do echo "$i" > "$fv/work/repo/src/f$i.c"; done
 echo x > "$fv/work/repo/.git/HEAD"; echo x > "$fv/work/repo/node_modules/p/i.js"
+ln -s src/f1.c "$fv/work/repo/link-file"; ln -s src "$fv/work/repo/link-dir"; ln -s nowhere "$fv/work/repo/src/link-dangling"
 set +e
 FAKE_NO_SPIKE_LOG=1 SYNC=1 SPIKE_WIRES=a FAKE_SYNC_BASE="$fv/work" SYNC_VM_EXEC="sh -c" SYNC_VM_ROOT_EXEC="sh -c" \
   SYNC_VM_ROOT="$fv/work" SYNC_VM_TRASH="$fv/work-trash" SYNC_VM_SYNC="$kit/guest/sync/sync.py" \
@@ -197,10 +198,12 @@ R7=$(dirname "$S7")
 check "sync: title names Issue #14" 'grep -q "^# .*work folder sync (Issues #3, #7, #14)" "$S7" && grep -q "into Issue #14" "$tmp/out7.log"'
 check "sync: app-a has vsock 7000, no share devices" 'grep -q "virtio-vsock,port=7000,socketURL=$W/run/app-a-7000.sock,connect" "$R7/vfkit-app-a.cmd" && ! grep -q "port=2049\|virtio-fs" "$R7/vfkit-app-a.cmd"'
 check "sync: app-a seed carries sync/, hostile.sh and the canary" 'python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);f={x[\"path\"]:base64.b64decode(x[\"content\"]).decode() for x in d[\"write_files\"]};assert \"/opt/spike/sync/sync.py\" in f and \"/opt/spike/sync/evil.py\" in f and \"/opt/spike/share/hostile.sh\" in f;e=f[\"/etc/spike/env\"];assert \"SYNC=\x271\x27\" in e and \"SYNC_PORT=\x277000\x27\" in e and \"SYNC_CANARY=\x27$W/sync-canary\x27\" in e and \"SYNC_CANARY_REL=\x27../../../sync-canary\x27\" in e, e" "$W/vm/app-a/seed/user-data"'
-check "sync: initial sync and exclusions" 'grep -q "^| sync.initial | PASS | .*: 30 files" "$S7" && grep -q "^| sync.exclude.git | PASS |" "$S7" && grep -q "^| sync.exclude.node_modules | PASS |" "$S7"'
+check "sync: initial sync and exclusions" 'grep -q "^| sync.initial | PASS | .*: 30 files" "$S7" && grep -q "^| sync.initial.skipped | PASS | 3 entries" "$S7" && grep -q "^| sync.exclude.git | PASS |" "$S7" && grep -q "^| sync.exclude.node_modules | PASS |" "$S7"'
 check "sync: conflict, mass delete, vm-to-host, evil rows" 'grep -q "^| sync.conflict.both-kept | PASS |" "$S7" && grep -q "^| sync.mass.approved-to-history | PASS |" "$S7" && grep -q "^| sync.vm-to-host.host-edit-restored | PASS |" "$S7" && grep -q "^| sync.evil.lies | PASS |" "$S7"'
 check "sync: config refusals" '[ $(grep -c "^| sync.config.[a-z-]* | PASS | refused at start" "$S7") = 6 ]'
 check "sync: no cut command: INFO, not FAIL" 'grep -q "^| sync.cut.freeze | INFO | not measured" "$S7"'
+check "sync: a stalled put's temp file goes (agent timeout, and a new link)" 'grep -q "^| sync.cut.stalled-put | PASS |" "$S7" && grep -q "^| sync.cut.stalled-put.replaced | PASS |" "$S7"'
+check "sync: deep frames refused" 'grep -q "^| sync.evil.deep | PASS |" "$S7" && grep -q "^| sync.evil.nested | PASS |" "$S7"'
 check "sync: home masked" '! grep -q "$HOME/" "$S7"'
 # no root here: the hostile fixtures cannot be made (hostile.* is the Mac's and sync-in-docker.sh's)
 check "sync: no other FAIL in the sync rows" '! grep "^| sync\.[^|]* | FAIL |" "$S7" | grep -qv "^| sync.hostile.fixtures |"'

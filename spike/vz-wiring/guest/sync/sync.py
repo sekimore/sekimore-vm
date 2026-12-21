@@ -14,7 +14,7 @@ The same file runs in the VM (the agent) and is imported by the host process (fo
   * agent: serves one VM's folders to the host: scan (with sha256), get, put, delete, mkdir, rmdir.
     It is untrusted by the host: folders.py validates everything it sends.
 
-  sync.py agent --base /srv/work --trash /srv/sync-trash (--vsock PORT | --unix PATH | --stdio)
+  sync.py agent --base /srv/work --trash /srv/sync-trash (--vsock PORT | --unix PATH | --stdio) [--timeout S]
   sync.py manifest DIR [--exclude NAME ...]   JSON {path: [type, sha256, exec]} (the tests' oracle)
 """
 
@@ -37,6 +37,9 @@ import unicodedata
 PROTO = 1
 TMP_PREFIX = ".sekimore-sync-"
 MAX_FRAME = 64 << 20
+# deeper JSON is refused whether or not this Python's json can parse it (a protocol frame is at
+# most 3 deep): later code that walks or prints a frame then never recurses on the peer's data
+MAX_DEPTH = 16
 CHUNK = 1 << 20
 # never synced, on either side (any path component)
 DEFAULT_EXCLUDE = (".git", "node_modules", ".DS_Store")
@@ -537,14 +540,15 @@ class Tree:
 
 class Conn:
     """Frames: 4-byte big-endian length + a JSON object. A stream: a frame with "size", then
-    exactly that many raw bytes. Every read waits at most timeout seconds."""
+    exactly that many raw bytes. Every read waits at most timeout seconds; with idle_forever,
+    waiting for the first byte of the next frame has no limit (the agent between requests)."""
 
     # a frame or a stream must also arrive at this rate overall: a peer that drips one byte per
     # timeout cannot hold the host forever
     MIN_RATE = 1 << 20
 
-    def __init__(self, rfd, wfd, timeout=None):
-        self.rfd, self.wfd, self.timeout = rfd, wfd, timeout
+    def __init__(self, rfd, wfd, timeout=None, idle_forever=False):
+        self.rfd, self.wfd, self.timeout, self.idle_forever = rfd, wfd, timeout, idle_forever
         self.buf = bytearray()
         self.deadline = None
         if timeout is not None:
@@ -556,8 +560,8 @@ class Conn:
         if self.timeout is not None:
             self.deadline = time.monotonic() + self.timeout + n / self.MIN_RATE
 
-    def _wait(self, fd, write):
-        t = self.timeout
+    def _wait(self, fd, write, forever=False):
+        t = None if forever else self.timeout
         if t is not None and self.deadline is not None:
             t = min(t, self.deadline - time.monotonic())
             if t <= 0:
@@ -569,9 +573,9 @@ class Conn:
         if not (r or w):
             raise LinkError("peer not reading for %ss" % self.timeout if write else "no data for %ss" % self.timeout)
 
-    def _fill(self):
+    def _fill(self, forever=False):
         while True:
-            self._wait(self.rfd, False)
+            self._wait(self.rfd, False, forever)
             try:
                 b = os.read(self.rfd, CHUNK)
                 break
@@ -604,16 +608,22 @@ class Conn:
 
     def recv(self):
         self.deadline = None  # waiting for a reply: only the per-read timeout
+        if not self.buf and self.idle_forever:
+            self._fill(forever=True)
         n = struct.unpack(">I", self.read_exact(4))[0]
         if n > MAX_FRAME:
             raise ProtoError("frame of %d bytes" % n)
         self._start(n)
         try:
             obj = json.loads(self.read_exact(n).decode("utf-8", "surrogatepass"))
-        except (ValueError, RecursionError) as e:  # RecursionError: a deeply nested frame
-            raise ProtoError("bad frame: %s" % type(e).__name__ if isinstance(e, RecursionError) else "bad frame: %s" % e)
+        except RecursionError:  # how deep json gets before this depends on the Python and its stack
+            raise ProtoError("bad frame: nested too deep for json")
+        except ValueError as e:
+            raise ProtoError("bad frame: %s" % e)
         if not isinstance(obj, dict):
             raise ProtoError("frame is not an object")
+        if not shallow(obj):
+            raise ProtoError("bad frame: nested deeper than %d" % MAX_DEPTH)
         return obj
 
     def _write(self, b):
@@ -633,6 +643,21 @@ class Conn:
         self._write(struct.pack(">I", len(b)) + b)
         for c in chunks:
             self._write(c)
+
+
+def shallow(obj, limit=MAX_DEPTH):
+    """True when no list or dict in obj is nested deeper than limit (without recursing)."""
+    todo = [(obj, 1)]
+    while todo:
+        o, d = todo.pop()
+        if isinstance(o, dict):
+            o = list(o.values())
+        elif not isinstance(o, list):
+            continue
+        if d > limit:
+            return False
+        todo.extend((v, d + 1) for v in o)
+    return True
 
 
 # ---- the agent (in the VM) ------------------------------------------------------------------------
@@ -707,8 +732,10 @@ class Agent:
             conn.send({"r": "error", "why": str(e)})
 
 
-def serve(base, trash, rfd, wfd, fsync=True):
-    conn = Conn(rfd, wfd)
+def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0):
+    # a host that stops mid-frame or mid-file (it gave up, the link dropped without a close
+    # reaching the VM) times out here, so a put's temp file is removed instead of left behind
+    conn = Conn(rfd, wfd, timeout, idle_forever=True)
     agent = Agent(base, trash, fsync)
     try:
         while True:
@@ -725,7 +752,18 @@ def serve(base, trash, rfd, wfd, fsync=True):
 def agent_main(a):
     base = os.path.abspath(a.base)
     if a.stdio:
-        return serve(base, a.trash, 0, 1, not a.no_fsync)
+        # one process per link: another one may be in the middle of a put (it cleans up after
+        # itself when its link ends or stalls)
+        return serve(base, a.trash, 0, 1, not a.no_fsync, a.timeout)
+    if os.path.isdir(base):
+        # the only agent process: temp files are of puts it never finished (killed, the VM stopped)
+        t = Tree(base, fsync=False)
+        try:
+            n = t.sweep_temp()
+        finally:
+            t.close()
+        if n:
+            sys.stderr.write("agent: removed %d temp files left by an earlier run\n" % n)
     if a.vsock is not None:
         ls = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
         ls.bind((socket.VMADDR_CID_ANY, a.vsock))
@@ -735,14 +773,29 @@ def agent_main(a):
         ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         ls.bind(a.unix)
     ls.listen(4)
+    # one host process per VM: a new connection replaces the one before it, whose thread may be
+    # waiting on a link the host already gave up on (shutdown wakes it; close would not)
+    lock = threading.Lock()
+    current = [None]
     while True:
         c, _ = ls.accept()
+        with lock:
+            if current[0] is not None:
+                sys.stderr.write("agent: a new link replaces the previous one\n")
+                try:
+                    current[0].shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            current[0] = c
 
         def run(c=c):
             try:
-                serve(base, a.trash, c.fileno(), c.fileno(), not a.no_fsync)
+                serve(base, a.trash, c.fileno(), c.fileno(), not a.no_fsync, a.timeout)
             finally:
-                c.close()
+                with lock:
+                    c.close()
+                    if current[0] is c:
+                        current[0] = None
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -761,6 +814,8 @@ def main():
     g.add_argument("--base", required=True)
     g.add_argument("--trash", required=True)
     g.add_argument("--no-fsync", action="store_true")
+    g.add_argument("--timeout", type=float, default=30.0,
+                   help="seconds a frame or a file may stall (or the host not read) before the link is dropped")
     x = g.add_mutually_exclusive_group(required=True)
     x.add_argument("--vsock", type=int)
     x.add_argument("--unix")
