@@ -1,10 +1,13 @@
 #!/bin/sh
-# serves files from $FAKE_DL by basename of the URL; the real curl for 127.0.0.1 and the names
-# (NAMES=1: run.sh's checks of the proxy)
+# serves files from $FAKE_DL by basename of the URL (to -o, else stdout); the real curl for
+# 127.0.0.1 and the names (NAMES=1: run.sh's checks of the proxy) and for --unix-socket (MEM=1:
+# the fake vfkit's REST socket)
 case " $* " in
+  *" --unix-socket "*) for c in /usr/bin/curl /bin/curl; do [ -x "$c" ] && exec "$c" "$@"; done; exit 127 ;;
   *" -x "*|*"://127.0.0.1"*|*".localhost:"*|*".test:"*)
     d=$(cd "$(dirname "$0")" && pwd)
     exec env PATH="$(echo "$PATH" | tr ':' '\n' | grep -vx "$d" | paste -sd: -)" curl "$@" ;;
 esac
+out=
 while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; http*) url=$1 ;; esac; shift; done
-cp "$FAKE_DL/$(basename "$url")" "$out"
+if [ -n "$out" ]; then cp "$FAKE_DL/$(basename "$url")" "$out"; else cat "$FAKE_DL/$(basename "$url")"; fi

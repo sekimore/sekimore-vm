@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stand-in for codesign: ad hoc signing with vfkit's entitlements file
+case "$*" in *"--entitlements "*" -s - "*) ;; *) echo "codesign: unexpected $*" >&2; exit 1 ;; esac
+exit 0
