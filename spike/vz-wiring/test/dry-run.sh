@@ -361,6 +361,61 @@ check "human: refused together with MEM=1" '[ $rch5 = 1 ] && grep -q "HUMAN=1 an
 set +e; HUMAN=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh6.log" 2>&1; rch6=$?; set -e
 check "human: refused together with NAMES=1" '[ $rch6 = 1 ] && grep -q "HUMAN=1 and NAMES=1" "$tmp/outh6.log"'
 
+# IMAGE=1 (Issue #24): test/image-fixture.py's fake debs, snapshot mirror and registry on
+# 127.0.0.1 (curl's shim lets those through); a lock made from them (image.py lock); setup with
+# the stand-in builder VM (fake-vfkit.py); two boots, the second after a setup from the cache
+for v in SHARE SYNC NAMES MEM HUMAN; do
+  set +e; env IMAGE=1 "$v=1" bash "$kit/run.sh" < /dev/null > "$tmp/outi-$v.log" 2>&1; rci=$?; set -e
+  check "image: refused together with $v=1" '[ $rci = 1 ] && grep -q "IMAGE=1 runs alone (not with $v=1)" "$tmp/outi-$v.log"'
+done
+python3 "$here/image-fixture.py" make "$tmp/imgfx"
+python3 "$here/image-fixture.py" serve "$tmp/imgfx" "$tmp/imgfx.port" &
+fxp=$!
+for _ in $(seq 50); do [ -s "$tmp/imgfx.port" ] && break; sleep 0.1; done
+fx=http://127.0.0.1:$(cat "$tmp/imgfx.port")
+export IMAGE_SNAPSHOT_URL=$fx/archive/debian IMAGE_REGISTRY=$fx IMAGE_DEB_MIRRORS="$fx/debian $fx/archive/debian/{snapshot}"
+python3 "$kit/image.py" lock --pins "$tmp/imgfx/pins.json" --uris "builder=$tmp/imgfx/builder.uris" \
+  --uris "zone=$tmp/imgfx/zone.uris" --out "$tmp/imgfx/lock.json" > "$tmp/imgfx/lock.out" 2>&1
+check "image: lock from the snapshot-shaped mirror" 'grep -q "wrote .*: 5 packages" "$tmp/imgfx/lock.out"'
+key=$(python3 "$kit/image.py" key --lock "$tmp/imgfx/lock.json")
+set +e
+IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json IMAGE_IDLE=1 SPIKE_WIRES="a b" bash "$kit/run.sh" < /dev/null > "$tmp/outi.log" 2>&1
+rci=$?
+set -e
+SI=$(find "$RS" -name summary.md | sort | tail -1)
+RI=$(dirname "$SI")
+check "image: exit 0" '[ $rci = 0 ]'
+check "image: title and paste line name Issue #24" 'grep -q "^# .*the tuned VM image, assembled once and cached (Issue #24)" "$SI" && grep -q "into Issue #24" "$tmp/outi.log" && grep -q "^- VM image: tuned, $key from lock.json (Debian snapshot 20990101T000000Z), based on Debian" "$SI"'
+check "image: first setup downloads, checks and builds" 'grep -q "^| setup1.image.download | PASS | 8 files checked by sha256: 0.0 MB downloaded in [0-9]*s, 0.0 MB were in the cache" "$SI" && grep -q "^| setup1.build.rootfs | PASS | 152 packages" "$SI" && grep -q "^| setup1.image.build | PASS | builder VM" "$SI" && grep -q "^| setup1.image.setup | PASS | assembled $key in " "$SI"'
+check "image: the initrds (boot: virtio_blk and ext4 with their deps)" 'grep -q "^| setup1.image.initrd | PASS | kernel Image .* (modules virtio_blk jbd2 mbcache crc16 crc32c_generic ext4)" "$SI"'
+check "image: second setup from the cache" 'grep -q "^| setup2.image.setup | PASS | cached $key: no download, no build" "$SI" && ! grep -q "^| setup2.image.download" "$SI"'
+check "image: the builder VM's command line" 'grep -q -- "--bootloader linux,kernel=$W/tuned/$key/Image,initrd=$W/tuned/$key/builder.cpio,cmdline=console=hvc0 quiet sekimore.build=1 " "$RI/setup1-build.cmd"'
+check "image: builder initrd removed after the build" '[ ! -e "$W/tuned/$key/builder.cpio" ] && [ -f "$W/tuned/$key/done" ]'
+check "image: every VM boots the kernel with boot.cpio and three disks" 'grep -q -- "--bootloader linux,kernel=$W/tuned/$key/Image,initrd=$W/tuned/$key/boot.cpio,cmdline=console=hvc0 root=/dev/vda rw quiet --device virtio-blk,path=$W/vm/gw/root.raw,deviceId=sekimore-root --device virtio-blk,path=$W/vm/gw/config.tar,deviceId=sekimore-config --device virtio-blk,path=$W/vm/gw/data.raw,deviceId=sekimore-data" "$RI/vfkit-gw.cmd" && grep -q "virtio-vsock,port=1024,socketURL=$W/run/app-b-1024.sock,connect" "$RI/vfkit-app-b.cmd"'
+check "image: ready rows per boot and VM" '(for b in 1 2; do for v in gw app-a app-b; do grep -q "^| boot$b.$v.ready | PASS | [0-9.]*s after its vfkit started (guest uptime [0-9.]*s)" "$SI" || exit 1; done; done)'
+check "image: guest agent answers ready" 'grep -q "^| boot1.gw.guest-agent | PASS | vsock 1024 .ready. -> .ready 2.31." "$SI" && grep -q "^| boot2.app-b.guest-agent | PASS | vsock 1024 .ready. -> .ready 1.20." "$SI"'
+check "image: initrd and guest rows by boot" 'grep -q "^| boot1.gw.initrd | INFO | root mounted, systemd started at guest uptime 0.42s" "$SI" && grep -q "^| boot2.app-a.allow | PASS |" "$SI" && grep -q "^| boot1.gw.config | PASS |" "$SI"'
+check "image: idle memory per VM, host and guest" 'grep -q "^| boot1.mem.vz-xpc.gw | INFO | RSS [0-9]* MiB, Footprint: 1463 MB.* after 1s idle" "$SI" && grep -q "^| boot2.mem.guest.app-b | INFO | used 512 MiB" "$SI"'
+check "image: serial logs kept per boot" '[ -s "$RI/serial-gw-boot1.log" ] && [ -s "$RI/serial-app-b-boot2.log" ]'
+check "image: no FAIL, no vfkit or gvproxy left" '! grep -q "^| [^|]* | FAIL |" "$SI" && ! pgrep -f "fake-vfkit.py.*$W" >/dev/null && ! pgrep -f "fake-gvproxy.py -config $W" >/dev/null'
+# a build that fails: FAIL rows, exit 1, nothing cached
+set +e
+FAKE_BUILD_FAIL=1 IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json IMAGE_CACHE=$tmp/cache-fail SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outi2.log" 2>&1
+rci2=$?
+set -e
+SI2=$(find "$RS" -name summary.md | sort | tail -1)
+check "image: a failed build is a FAIL and nothing is cached" '[ $rci2 = 1 ] && grep -q "^| setup1.image.build | FAIL | builder VM exit 1" "$SI2" && grep -q "^| setup1.build.mmdebstrap | FAIL |" "$SI2" && [ ! -e "$tmp/cache-fail/$key/done" ]'
+# no network and nothing cached: setup says so
+set +e
+IMAGE_DEB_MIRRORS=http://127.0.0.1:9/debian IMAGE_REGISTRY=http://127.0.0.1:9 IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json \
+  IMAGE_CACHE=$tmp/cache-off SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outi3.log" 2>&1
+rci3=$?
+set -e
+SI3=$(find "$RS" -name summary.md | sort | tail -1)
+check "image: offline without a cache: download FAIL that says why" '[ $rci3 = 1 ] && grep -q "^| setup1.image.download | FAIL | .*setup needs the network once" "$SI3"'
+kill "$fxp" 2>/dev/null || true
+unset IMAGE_SNAPSHOT_URL IMAGE_REGISTRY IMAGE_DEB_MIRRORS
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"
@@ -368,6 +423,7 @@ set +e; SPIKE_WORK=$tmp/notours bash "$kit/run.sh" clean > /dev/null 2>&1; set -
 check "clean refuses a dir without the marker" '[ -f "$tmp/notours/keep" ]'
 
 if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null; echo "--- names FAIL rows"; cat "$tmp/names-fails.txt" 2>/dev/null
-  echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null; fi
+  echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null
+  echo "--- IMAGE=1 summary"; cat "$SI" 2>/dev/null; echo "--- IMAGE=1 run.sh output (tail)"; tail -n 40 "$tmp/outi.log" 2>/dev/null; fi
 echo "dry run: $fails failed"
 [ $fails = 0 ]

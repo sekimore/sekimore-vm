@@ -72,6 +72,12 @@ XPC_PATTERN = "com.apple.Virtualization.VirtualMachine"
 HUMAN = os.environ.get("HUMAN") == "1"
 HUMAN_WIRE = "b"
 HUMAN_DOMAINS = os.environ.get("HUMAN_PERSON_DOMAINS", "www.debian.org").split()
+# IMAGE=1 (Issue #24): the VMs boot the tuned image directly (kernel + initrd from the image
+# cache, IMAGE_KERNEL and IMAGE_INITRD): root disk, config disk (a tar), data disk; no cloud-init.
+# Every VM gets the guest agent's vsock port.
+IMAGE = os.environ.get("IMAGE") == "1"
+GUEST_AGENT_VSOCK = 1024
+IMAGE_CMDLINE = "console=hvc0 root=/dev/vda rw quiet"
 # Mid-size, for the stat walk and git status timings (~4,700 entries at depth 1).
 SHARE_REPO_URL = os.environ.get("SHARE_REPO_URL", "https://github.com/git/git.git")
 # Locally administered, fixed, so each guest finds its NICs by MAC.
@@ -138,6 +144,8 @@ def vm_mem(vm):
 
 
 def vsock_ports(vm):
+    if IMAGE:
+        return [22, GUEST_AGENT_VSOCK]
     if vm == "gw":
         return [22]  # ssh to the gw VM whatever its WAN is (gvproxy's network is not routable from the Mac)
     ports = [22, 2222] if vm == "app-a" else [22]
@@ -185,6 +193,50 @@ def user_data(vm, pubkey, files, script):
     return "#cloud-config\n" + json.dumps(cfg, indent=1) + "\n"
 
 
+def gw_env(gw_image):
+    """gw-setup.sh's env (/etc/spike/env)"""
+    env = [("SPIKE_VM", "gw"), ("GW_IMAGE", gw_image), ("WAN_MAC", MAC_WAN),
+           ("WIRES", " ".join(WIRES)), ("ALLOW_DOMAINS", " ".join(ALLOW_DOMAINS))]
+    for w, n in WIRES.items():
+        env += [("WIRE_%s_N" % w, n), ("WIRE_%s_MAC" % w, mac_gw(w))]
+    if HUMAN and HUMAN_WIRE in WIRES:
+        env += [("WIRE_%s_EXTRA" % HUMAN_WIRE, " ".join(HUMAN_DOMAINS))]
+    return env
+
+
+def image_config(args):
+    """IMAGE=1: the VM's config disk (vm/<vm>/config.tar), the tuned image's stand-in for the
+    cloud-init seed. vm.env: role, hostname, NICs by MAC (dhcp or a static address), DNS;
+    role.env: the role script's env; authorized_keys. See README "The contract"."""
+    vm = args.vm
+    if vm not in vm_names():
+        sys.exit("unknown vm %s" % vm)
+    d = os.path.join(args.work, "vm", vm, "config")
+    os.makedirs(d, exist_ok=True)
+    if vm == "gw":
+        # the WAN by DHCP (gvproxy or vz NAT); the cable NICs stay down until gw-setup.sh moves them
+        venv = [("SEKIMORE_ROLE", "gw"), ("SEKIMORE_HOSTNAME", "spike-gw"), ("SEKIMORE_NICS", "wan"),
+                ("SEKIMORE_NIC_wan_MAC", MAC_WAN), ("SEKIMORE_NIC_wan_ADDR", "dhcp"), ("SEKIMORE_DNS", "")]
+        renv = gw_env(args.gw_image)
+    else:
+        w = vm.split("-", 1)[1]
+        n = WIRES[w]
+        gw = "10.100.%d.1" % n
+        venv = [("SEKIMORE_ROLE", "app"), ("SEKIMORE_HOSTNAME", "spike-" + vm), ("SEKIMORE_NICS", "lan"),
+                ("SEKIMORE_NIC_lan_MAC", mac_app(w)), ("SEKIMORE_NIC_lan_ADDR", "10.100.%d.2/24" % n),
+                ("SEKIMORE_NIC_lan_GW", gw), ("SEKIMORE_DNS", gw)]
+        renv = [("SPIKE_VM", vm), ("LAN_MAC", mac_app(w)), ("GW", gw), ("ALLOWED", ALLOWED), ("DENIED", DENIED)]
+    with open(args.pubkey) as f:
+        pubkey = f.read().strip()
+    for name, data in (("vm.env", shell_env(venv)), ("role.env", shell_env(renv)), ("authorized_keys", pubkey + "\n")):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(data)
+    sys.path.insert(0, HERE)
+    import image  # noqa: E402 (only IMAGE=1 needs it)
+    image.write_config_disk(os.path.join(args.work, "vm", vm, "config.tar"),
+                            [(n, os.path.join(d, n)) for n in ("vm.env", "role.env", "authorized_keys")])
+
+
 def seed(args):
     vm = args.vm
     if vm not in vm_names():
@@ -196,12 +248,7 @@ def seed(args):
     common = file_entry("/opt/spike/common.sh", read(os.path.join(GUEST, "common.sh")), "0644")
     netdl = file_entry("/opt/spike/net-download.sh", read(os.path.join(GUEST, "net-download.sh")), "0755")
     if vm == "gw":
-        env = [("SPIKE_VM", "gw"), ("GW_IMAGE", args.gw_image), ("WAN_MAC", MAC_WAN),
-               ("WIRES", " ".join(WIRES)), ("ALLOW_DOMAINS", " ".join(ALLOW_DOMAINS))]
-        for w, n in WIRES.items():
-            env += [("WIRE_%s_N" % w, n), ("WIRE_%s_MAC" % w, mac_gw(w))]
-        if HUMAN and HUMAN_WIRE in WIRES:
-            env += [("WIRE_%s_EXTRA" % HUMAN_WIRE, " ".join(HUMAN_DOMAINS))]
+        env = gw_env(args.gw_image)
         files = [common, netdl,
                  file_entry("/opt/spike/gw-setup.sh", read(os.path.join(GUEST, "gw-setup.sh")), "0755"),
                  file_entry("/opt/spike/gw-iperf.sh", read(os.path.join(GUEST, "gw-iperf.sh")), "0755"),
@@ -342,10 +389,19 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit=""):
     balloon = MEM and vm == MEM_BALLOON_VM
     if balloon and balloon_vfkit:
         vfkit = balloon_vfkit
-    argv = [vfkit, "--cpus", cpus, "--memory", mem,
-            "--bootloader", "efi,variable-store=%s,create" % os.path.join(d, "efi-vars"),
-            "--device", "virtio-blk,path=%s" % os.path.join(d, "disk.raw"),
-            "--device", "virtio-blk,path=%s" % os.path.join(d, "seed.iso")]
+    if IMAGE:
+        # the kernel directly (no EFI, no GRUB); the disks in the contract's order, named for the guest
+        argv = [vfkit, "--cpus", cpus, "--memory", mem,
+                "--bootloader", "linux,kernel=%s,initrd=%s,cmdline=%s" % (
+                    os.environ["IMAGE_KERNEL"], os.environ["IMAGE_INITRD"], IMAGE_CMDLINE),
+                "--device", "virtio-blk,path=%s,deviceId=sekimore-root" % os.path.join(d, "root.raw"),
+                "--device", "virtio-blk,path=%s,deviceId=sekimore-config" % os.path.join(d, "config.tar"),
+                "--device", "virtio-blk,path=%s,deviceId=sekimore-data" % os.path.join(d, "data.raw")]
+    else:
+        argv = [vfkit, "--cpus", cpus, "--memory", mem,
+                "--bootloader", "efi,variable-store=%s,create" % os.path.join(d, "efi-vars"),
+                "--device", "virtio-blk,path=%s" % os.path.join(d, "disk.raw"),
+                "--device", "virtio-blk,path=%s" % os.path.join(d, "seed.iso")]
     for mac, fd in nic_fds:
         if fd is None and wan_sock:
             # vfkit binds its own end (vfkit-<pid>-<rand>.sock) next to wan_sock and sends "VFKT"
@@ -453,12 +509,16 @@ def launch(args):
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
         fds = [fd for _, fd in nic_fds if fd is not None]
         argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock, args.balloon_vfkit)
-        before = (xpc_pids() | claimed) if MEM else set()
+        before = (xpc_pids() | claimed) if (MEM or IMAGE) else set()
         with open(os.path.join(run, vm + ".cmd"), "w") as f:
             f.write(" ".join(argv) + "\n")
         out = open(os.path.join(run, vm + ".vfkit.log"), "ab")
+        t0 = time.time()
         p = subprocess.Popen(argv, pass_fds=fds, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         out.close()
+        # IMAGE=1: boot-to-ready is measured from here (image.py wait --t0)
+        with open(os.path.join(run, vm + ".t0"), "w") as f:
+            f.write("%.3f\n" % t0)
         procs[vm] = p
         with open(os.path.join(run, vm + ".pid"), "w") as f:
             f.write("%d\n" % p.pid)
@@ -467,7 +527,7 @@ def launch(args):
             if s is not None:
                 s.close()
         log("started %s pid %d fds %s" % (vm, p.pid, fds))
-        if MEM:
+        if MEM or IMAGE:
             if xpc_lost:
                 log("%s: not looking for its VirtualMachine process (an earlier VM's was not found)" % vm)
             elif not record_xpc(run, vm, before, p, claimed):
@@ -532,11 +592,18 @@ def main():
     li.add_argument("addr")
     li.add_argument("port")
     sub.add_parser("gvproxy-addrs")
+    ic = sub.add_parser("image-config")
+    ic.add_argument("--work", required=True)
+    ic.add_argument("--vm", required=True)
+    ic.add_argument("--pubkey", required=True)
+    ic.add_argument("--gw-image", default="")
     sub.add_parser("vms")
     sub.add_parser("wires")
     args = ap.parse_args()
     if args.cmd == "seed":
         seed(args)
+    elif args.cmd == "image-config":
+        image_config(args)
     elif args.cmd == "grow":
         grow(args)
     elif args.cmd == "launch":

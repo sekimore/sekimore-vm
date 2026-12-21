@@ -38,6 +38,7 @@ With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the M
 With `NAMES=1` (alone or with either), Issue #5: [services in the VMs by name in the Mac's browser](#names1-services-in-the-vms-by-name-issue-5).
 With `MEM=1` (alone), Issue #8: [giving idle VM memory back to macOS](#mem1-giving-idle-vm-memory-back-to-macos-issue-8).
 With `HUMAN=1` (alone), Issue #9: [the human VM's environment from the agent's reviewed definition](#human1-the-human-vms-environment-from-the-agents-definition-issue-9).
+With `IMAGE=1` (alone), Issue #24: [the tuned image, assembled once and cached](#image1-the-tuned-image-assembled-once-issue-24).
 
 ## Run
 
@@ -750,6 +751,110 @@ takes, and the approval prompt in the terminal while `run.sh` logs.
 
 Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the approval screen showed).
 
+## IMAGE=1: the tuned image, assembled once (Issue #24)
+
+```
+IMAGE=1 ./run.sh    # alone; the first run assembles the image (about 290 MB to download)
+```
+
+The other modes boot Debian's cloud image and set it up at boot (cloud-init, apt, docker pull):
+1 to 5 minutes. With `IMAGE=1` the VMs boot an image assembled once on this Mac and cached:
+no cloud-init, no apt, no pull at boot. The run measures:
+
+| Question | Rows in summary.md |
+|---|---|
+| First setup: what it downloads (size, time), how long it takes, what the cache holds | `setup1.image.*`, `setup1.build.*` |
+| Every later setup: the cache only, no network | `setup2.image.setup` |
+| Boot to ready, from each vfkit's start (and the guest's uptime): gw VM (gateways seeded), app VMs (dockerd answers) | `boot<n>.<vm>.ready`, `boot<n>.<vm>.initrd` |
+| The guest agent answers on vsock 1024 | `boot<n>.<vm>.guest-agent` |
+| Each step inside the guests (config disk, data disk, dockerd, gateway containers, seeding); the app VMs' LAN, an allowed and a denied site through the gateway | `boot<n>.gw.*`, `boot<n>.app-*.*` |
+| Memory after `IMAGE_IDLE` (60) seconds idle: each VirtualMachine process (RSS, footprint) and the guest | `boot<n>.mem.*` |
+| The same bytes on every Mac? (compare across Macs) | `setup1.build.sha256.*` |
+
+Boot 1 follows the first setup; boot 2 runs setup again (the cache) and boots every VM from
+fresh disks, as a new zone would.
+
+### How the image is assembled
+
+The Mac has no Docker and no Linux tools (`mkfs.ext4`, `debootstrap`), so the work that needs
+Linux runs in a **builder VM** booted from the same pinned Debian kernel:
+
+1. `image/pins.json` names the inputs: a snapshot.debian.org timestamp and the sha256 of its
+   `Release`, the kernel package, the package lists, the gateway image by digest.
+   `image/lock.sh` (dev time, docker) resolves them with apt against that snapshot and writes
+   `image/lock.json`: every package's version, pool path, size and sha256 (checked against the
+   pinned `Release` → `Packages.xz`), and the gateway's arm64 manifest, config and layers.
+2. `image.py setup` (Python's standard library, curl) downloads what the lock names, from
+   deb.debian.org, else snapshot.debian.org (the URL is only where to look: nothing is used
+   before its sha256 matches), and the gateway's blobs from ghcr.io.
+3. From the debs it writes two initrds itself (newc cpio, no Linux tool needed): `boot.cpio`
+   (busybox, the modules for the root disk, `image/init`) and `builder.cpio` (Debian's own
+   userland unpacked: mmdebstrap, apt, mke2fs; plus every input under `/in`).
+4. vfkit boots the kernel with `builder.cpio` (`sekimore.build=1`). Offline, `image/build.sh`
+   runs mmdebstrap from a repository of exactly the locked debs, adds the kernel's modules and
+   our components (`image/customize.sh`, `guest/image/`), writes the app VM's root filesystem,
+   loads the gateway image into docker's store (dockerd in a chroot) for the gw VM's, writes
+   both with `mke2fs -d` onto two virtio disks and powers off.
+5. The cache keeps `Image`, `boot.cpio`, `gw.raw`, `app.raw` under a key (sha256 of the lock and
+   of our components). A VM's root disk is an APFS clone of one of them.
+
+Why this way: a builder VM needs nothing on the Mac but vfkit and Python; it uses the kernel
+the VMs boot anyway; and the same `build.sh` runs in a container for the tests. Rejected:
+writing ext4 in Python (a filesystem writer to maintain), shipping a prebuilt image (the issue
+says not to), building at first boot (that is what made boots slow).
+
+Without a network, setup works once the cache holds the key; otherwise `setup1.image.download`
+FAILs and says that setup needs the network once. When the app updates the lock (or our
+components change), the key changes: setup downloads only the new inputs, builds the new image
+set, then deletes the old one and the inputs no lock names.
+
+Reproducible: the app image is the same bytes for the same lock (built twice here, also by the
+builder VM under QEMU: `test/image-in-docker.sh`). The gw image is not: docker's store has random
+ids. Its inputs are pinned all the same; verify it by its inputs (the lock) rather than its bytes.
+
+### The contract (a generic image)
+
+What a zone VM image must do so that the host can start it, whatever it is built from (the
+tuned image does it with `guest/image/`; a Debian cloud image could with cloud-init installing
+the same files):
+
+| | |
+|---|---|
+| Boot | arm64; vfkit's linux boot loader (kernel `Image`, initrd, `console=hvc0 root=/dev/vda rw`) or EFI |
+| Disks | virtio-blk in this order, named by `deviceId` (`/sys/block/vdX/serial`): `sekimore-root` (the image, writable clone), `sekimore-config` (read-only, a tar), `sekimore-data` (empty at first: the guest formats it ext4 `sekimore-data` and mounts it at `/var/lib/sekimore/data`; the app VM's docker store lives there) |
+| Config disk | `vm.env` (`SEKIMORE_ROLE` gw or app, `SEKIMORE_HOSTNAME`, `SEKIMORE_NICS`, per NIC `SEKIMORE_NIC_<n>_MAC` and `_ADDR` (`dhcp` or an address/prefix) and `_GW`, `SEKIMORE_DNS`), `role.env` (the role's own settings), `authorized_keys`; shell `KEY='value'` lines |
+| Network | NICs found by MAC, configured as `vm.env` says; NICs it does not name are left down (the gw VM's cable NICs) |
+| Guest agent | vsock port 1024, one line per connection: `ping` → `pong`; `ready` → `ready <uptime>` once the role is up, else `starting <uptime>`; `uptime` |
+| Console | `SPIKE <vm>.ready=<uptime>` on `hvc0` when ready (the spike's marker; the guest agent is the interface) |
+| Identity | machine-id, ssh host key and hostname made at the first boot, never in the image |
+
+### Licensing
+
+- We do not ship the upstream binaries: every Mac downloads Debian's packages from Debian and
+  the gateway image from its registry. The GPL source obligations stay with their distributors
+  (Debian; the gateway image carries its own, from us).
+- If we later ship an image or a kernel we build, we publish its source and config and an SBOM
+  with each release (as the issue's comment says for the prebuilt image).
+- Call it "based on Debian", not Debian.
+
+### Choices
+
+- The kernel is Debian's `linux-image-*-arm64` (an uncompressed arm64 `Image`, as vz wants);
+  `virtio_blk` and `ext4` are modules there, so even the boot needs an initrd (4 MB).
+- No `initramfs-tools`, no `linux-image` package in the image: the host boots the kernel
+  directly; the image has its modules only (without graphics, sound, radios, USB and the like).
+- systemd with networkd; no resolver daemon (the gw VM takes DNS from its DHCP lease).
+- Masked: the serial getty, e2scrub; systemd's own vsock sshd (`systemd-ssh-generator`), since
+  vsock 22 is socat to sshd as in the other modes.
+- The journal is in memory; the root disk is per VM (a clone), the data disk per VM.
+
+Only the Mac run can tell, for IMAGE=1: vfkit's linux boot loader with Debian's `Image` and our
+uncompressed initrd; `deviceId` showing up as the disk's serial; the builder VM's speed and
+memory (`IMAGE_BUILD_MEM`, 4096) and that it powers itself off; APFS clones of the images; the
+timings and idle memory; whether two Macs get the same bytes. Under QEMU (TCG, no vz) the same
+images boot and pass: gw ready at about 28 s and app-a at 16 s of emulated time, the builder VM
+in about 4 minutes.
+
 ## Files
 
 | File | Role |
@@ -780,6 +885,10 @@ Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the appr
 | `defcheck.py`, `human-rules.json` | HUMAN=1: the rules of step 2 and their allow lists |
 | `human-summary-stub.sh` | HUMAN=1: the LLM summary's interface, a stub |
 | `human_check.py` | HUMAN=1: the scenario (v1, v2, TOCTOU, refused changes), on the Mac and in `test/human-in-docker.sh` |
+| `image.sh` | IMAGE=1, on the Mac: setup, the boots, the rows (sourced by run.sh) |
+| `image.py` | IMAGE=1: lock, download and check, the initrds (cpio), the builder VM, the cache, config disks |
+| `image/` | IMAGE=1: `pins.json` and `lock.json` (the inputs), `lock.sh`, `init` (both initrds), `build.sh` and `customize.sh` (in the builder VM) |
+| `guest/image/` | IMAGE=1, in the image: the config and role services, the guest agent, vsock 22 |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
@@ -796,6 +905,8 @@ bash test/names-proxy.sh                               # NAMES=1: names.py proxy
 bash test/names-in-docker.sh                           # NAMES=1: the real agent, dev (DinD) and the proxy in containers
 bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container
 bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
+python3 test/image_test.py                             # IMAGE=1: image.py against fake debs, mirror and registry
+bash test/image-in-docker.sh                           # IMAGE=1: the real inputs, build.sh in a container, both VMs under QEMU
 ```
 
 `names-in-docker.sh` runs `names-setup.sh` for real in a privileged container with the host's pid and

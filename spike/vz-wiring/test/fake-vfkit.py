@@ -22,9 +22,42 @@ for a in ("--cpus", "--memory", "--bootloader"):
     assert a in args, a
 assert any(d.startswith("virtio-rng") for d in devs)
 disks = [d for d in devs if d.startswith("virtio-blk,")]
-assert disks[0].endswith("/disk.raw") and disks[1].endswith("/seed.iso"), disks
 for d in disks:
-    assert os.path.exists(d.split("path=", 1)[1]), d
+    assert os.path.exists(d.split("path=", 1)[1].split(",")[0]), d
+# IMAGE=1 (Issue #24): the kernel directly, as vfkit's linux bootloader takes it
+boot = args[args.index("--bootloader") + 1]
+image = boot.startswith("linux,")
+if image:
+    bopts = dict(o.split("=", 1) for o in boot.split(",")[1:])
+    assert set(bopts) == {"kernel", "initrd", "cmdline"}, bopts
+    with open(bopts["kernel"], "rb") as f:
+        assert f.read(0x40)[0x38:0x3C] == b"ARMd", "not an arm64 Image"
+    with open(bopts["initrd"], "rb") as f:
+        assert f.read(6) == b"070701", "not a newc initrd"
+    if "sekimore.build=1" in bopts["cmdline"].split():
+        # the builder VM: its two output disks, the build's lines, then it powers itself off
+        assert [d.split("deviceId=", 1)[1] for d in disks] == ["sekimore-out-gw", "sekimore-out-app"], disks
+        fail = os.environ.get("FAKE_BUILD_FAIL")
+        with open(serial, "ab") as f:
+            f.write(b"SEKIMORE build.start uptime=0.50\r\n")
+            for d in disks:
+                with open(d.split("path=", 1)[1].split(",")[0], "r+b") as out:
+                    out.write(b"fake ext4 from the builder")
+            f.write(b"SEKIMORE ROW build.rootfs PASS 152 packages installed in 9s (fake)\r\n")
+            if fail:
+                f.write(b"SEKIMORE ROW build.mmdebstrap FAIL see the lines above (fake)\r\n")
+            f.write(b"SEKIMORE build exit=%d uptime=30.0\r\n" % (1 if fail else 0))
+        print("builder powered off", flush=True)
+        sys.exit(0)
+    assert bopts["cmdline"] == "console=hvc0 root=/dev/vda rw quiet", bopts
+    assert [d.split("deviceId=", 1)[1] for d in disks] == ["sekimore-root", "sekimore-config", "sekimore-data"], disks
+    import tarfile
+    with tarfile.open(disks[1].split("path=", 1)[1].split(",")[0]) as tf:
+        venv = tf.extractfile("vm.env").read().decode()
+        assert tf.extractfile("authorized_keys").read().startswith(b"ssh-ed25519 ")
+    assert ("SEKIMORE_ROLE='%s'" % ("gw" if vm == "gw" else "app")) in venv, venv
+else:
+    assert disks[0].endswith("/disk.raw") and disks[1].endswith("/seed.iso"), disks
 cables = []
 wan = None
 for d in devs:
@@ -101,6 +134,30 @@ def rpc_server(path):
 for d in devs:
     if d.startswith("virtio-vsock,port=2049,") or d.startswith("virtio-vsock,port=20048,"):
         rpc_server(d.split("socketURL=", 1)[1].split(",")[0])
+
+
+def guest_agent(path, ready):
+    """IMAGE=1: the guest agent on vsock 1024, one request per connection"""
+    import threading
+
+    def loop(ls):
+        while True:
+            c, _ = ls.accept()
+            req = c.makefile().readline().strip()
+            c.sendall(("ready %s\n" % ready if req == "ready" else "pong\n" if req == "ping" else "error\n").encode())
+            c.close()
+    if os.path.exists(path):
+        os.unlink(path)
+    ls = socket.socket(socket.AF_UNIX)
+    ls.bind(path)
+    ls.listen(8)
+    threading.Thread(target=loop, args=(ls,), daemon=True).start()
+
+
+if image:
+    for d in devs:
+        if d.startswith("virtio-vsock,port=1024,"):
+            guest_agent(d.split("socketURL=", 1)[1].split(",")[0], "2.31" if vm == "gw" else "1.20")
 
 def rest_server(path, run_dir, mem_bytes):
     """the patched vfkit's /vm/balloon (vfkit-balloon.patch): {"targetBytes": N}"""
@@ -195,7 +252,18 @@ with open(serial, "ab") as f:
         vm = "silent"
     for mac, s in cables:
         s.send(("frame from %s %s" % (vm, mac)).encode())
-    if vm == "gw":
+    if image:
+        f.write(b"SEKIMORE init.root uptime=0.42\r\n")
+        say(f, "%s.boot uptime=0.90" % vm)
+        say(f, "RESULT %s.config PASS config from /dev/vdb, data disk /dev/vdc (fake)" % vm)
+        if vm == "gw":
+            say(f, "RESULT gw.image PASS already in docker's store (no pull) (fake)")
+            say(f, "gw.ready=2.31")
+        else:
+            say(f, "%s.ready=1.20" % vm)
+            say(f, "RESULT %s.allow PASS https://pypi.org/ through the gateway (fake)" % vm)
+            say(f, "%s.done uptime=3.00 status=ok" % vm)
+    elif vm == "gw":
         say(f, "gw.boot uptime=3.1")
         say(f, "RESULT gw.modules PASS all loaded")
         if wan:  # gvproxy's addresses

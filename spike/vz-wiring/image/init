@@ -1,0 +1,42 @@
+#!/sekimore/busybox sh
+# /init of the tuned image's two initrds (Issue #24), run by the kernel as PID 1.
+#   zone VM boot: load the root disk's modules, mount root= (ext4), hand over to systemd
+#   sekimore.build=1 (the builder VM): load the modules, run /in/build.sh, power off
+# Every line for the host starts with "SEKIMORE " on the serial console (hvc0).
+B=/sekimore/busybox
+$B mount -t proc proc /proc
+$B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs devtmpfs /dev
+out() { echo "SEKIMORE $*" > /dev/hvc0 2>/dev/null || echo "SEKIMORE $*"; }
+up() { $B cut -d' ' -f1 /proc/uptime; }
+halt() { $B sync; $B poweroff -f; }
+for m in $($B cat /sekimore/modules.order); do
+  $B insmod "/sekimore/modules/$m.ko" || out "init.insmod $m failed"
+done
+cmdline=$($B cat /proc/cmdline)
+
+case " $cmdline " in
+  *" sekimore.build=1 "*)
+    out "build.start uptime=$(up)"
+    $B mkdir -p /work
+    $B mount -t tmpfs -o mode=0755 tmpfs /work
+    # the builder's userland is Debian's: bash, mmdebstrap, mke2fs
+    PATH=/usr/sbin:/usr/bin HOME=/root IN=/in WORK=/work OUT_GW=/dev/vda OUT_APP=/dev/vdb \
+      /usr/bin/bash /in/build.sh > /dev/hvc0 2>&1
+    rc=$?
+    out "build exit=$rc uptime=$(up)"
+    halt ;;
+esac
+
+root=/dev/vda
+for a in $cmdline; do case $a in root=*) root=${a#root=} ;; esac; done
+i=0
+while [ ! -b "$root" ] && [ $i -lt 100 ]; do $B sleep 0.05; i=$((i + 1)); done
+if ! $B mount -t ext4 -o rw,noatime "$root" /newroot; then
+  out "init.failed cannot mount $root uptime=$(up)"
+  halt
+fi
+out "init.root uptime=$(up)"
+$B mount --move /dev /newroot/dev
+$B umount /proc /sys
+exec $B switch_root /newroot /sbin/init

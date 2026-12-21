@@ -11,6 +11,8 @@
 #   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
 #   MEM=1 ./run.sh   also measure what macOS gets back from idle app VMs: balloon, drop_caches,
 #                    less memory + zram (Issue #8, mem.sh)
+#   IMAGE=1 ./run.sh instead boot the tuned image, assembled once and cached: boot-to-ready, the
+#                    guest agent, idle memory, then a second boot from the cache (Issue #24, image.sh)
 #   ./run.sh clean   unmount, stop the VMs and delete the work dir (results/ stays)
 #
 # macOS bash 3.2. Only vfkit is installed (brew); gvproxy, when not found, is downloaded into
@@ -42,7 +44,7 @@ export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
-export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0}
+export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0} IMAGE=${IMAGE:-0}
 # MEM=1: app-c's memory (less memory + zram), also read by kit.py
 export MEM_SMALL_MEM=${MEM_SMALL_MEM:-1536}
 # The gw VM's WAN (Issue #12): gvproxy, a user-space NAT whose flows leave from a process on the
@@ -63,6 +65,8 @@ MAC_LO_PORT=18081
 . "$HERE/mem.sh"
 # shellcheck source=human.sh
 . "$HERE/human.sh"
+# shellcheck source=image.sh
+. "$HERE/image.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
 VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
 WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
@@ -188,6 +192,7 @@ rows() {
 # guest_rows <vm>: its "SPIKE RESULT" lines, once each, in order. Prefer the guest's own
 # /var/log/spike.log (fetched over ssh): on the serial console lines can interleave.
 guest_rows() {
+  [ "$IMAGE" = 1 ] && return 0   # image.sh turned them into rows per boot
   f=$R/spike-$1.log
   [ -s "$f" ] || f=$W/vm/$1/serial.log
   [ -f "$f" ] || return 0
@@ -197,6 +202,7 @@ guest_rows() {
 # fetch_spike_logs: each VM's /var/log/spike.log into $R (skipped once fetched, or without ssh config)
 fetch_spike_logs() {
   [ -f "$W/ssh/config" ] || return 0
+  [ "$IMAGE" = 1 ] && return 0
   for vm in $VMS; do
     [ -s "$R/spike-$vm.log" ] && continue
     ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "sudo cat /var/log/spike.log" > "$R/spike-$vm.log" 2>/dev/null \
@@ -225,13 +231,18 @@ summary() {
     elif [ "$SYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder sync (Issues #3, #7, #14)"
     elif [ "$MEM" = 1 ]; then echo "# sekimore-vm spike: vz wiring and giving idle VM memory back (Issues #3, #7, #8)"
     elif [ "$HUMAN" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the human VM's environment (Issues #3, #7, #9)"
+    elif [ "$IMAGE" = 1 ]; then echo "# sekimore-vm spike: the tuned VM image, assembled once and cached (Issue #24)"
     else echo "# sekimore-vm spike: vz wiring (Issues #3, #7)"; fi
     echo
     echo "- run: $TS ($(elapsed)s)"
     echo "- host: $(sysctl -n machdep.cpu.brand_string 2>/dev/null), $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GiB, macOS $(sw_vers -productVersion 2>/dev/null)"
     echo "- gateway image: $GW_IMAGE"
     echo "- gw VM WAN: ${WAN_DESC:-$WAN_WHAT}"
-    echo "- VM image: $(cat "$W/image/image.txt" 2>/dev/null)"
+    if [ "$IMAGE" = 1 ]; then
+      echo "- VM image: tuned, $("$PY" "$HERE/image.py" key --lock "$IMAGE_LOCK" 2>/dev/null) from $(basename "$IMAGE_LOCK") (Debian snapshot $("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot"])' "$IMAGE_LOCK" 2>/dev/null)), based on Debian"
+    else
+      echo "- VM image: $(cat "$W/image/image.txt" 2>/dev/null)"
+    fi
     [ "$NAMES" = 1 ] && echo "- NAMES=1 (Issue #5): services in the app VMs by name, proxy on 127.0.0.1"
     echo
     echo "| step | result | detail |"
@@ -243,6 +254,75 @@ summary() {
   F=$(grep -c '^| [^|]* | FAIL |' "$R/summary.md")
   I=$(grep -c '^| [^|]* | INFO |' "$R/summary.md")
   printf '\n**%s PASS, %s FAIL, %s INFO**\n' "$P" "$F" "$I" >> "$R/summary.md"
+}
+
+# wait_serial <vm> <ok pattern> <fail pattern> <timeout>: 0 found, 1 failed/timeout, 2 VM gone
+wait_serial() {
+  f=$W/vm/$1/serial.log
+  end=$(( $(date +%s) + $4 ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    if [ -f "$f" ]; then
+      grep -aq "$2" "$f" && return 0
+      grep -aq "$3" "$f" && return 1
+    fi
+    p=$(pid_of "$1")
+    if [ -n "$p" ] && ! alive "$p"; then return 2; fi
+    if ! alive "$(pid_of launcher)"; then return 2; fi
+    sleep 2
+  done
+  return 1
+}
+serial_value() { tr -d '\r' < "$W/vm/$1/serial.log" | grep -a "SPIKE $2=" | tail -1 | sed "s/.*SPIKE $2=//"; }
+tail_serial() { echo "-- last lines of $1's serial log:"; tail -n 15 "$W/vm/$1/serial.log" 2>/dev/null | tr -d '\r'; tail -n 5 "$W/run/$1.vfkit.log" 2>/dev/null; }
+
+# footprint_of <pid>: macOS's physical footprint (Activity Monitor's Memory column), as the
+# tool prints it. Tries footprint (several argument forms), vmmap, then top's MEM column; when
+# all fail, the first error line.
+footprint_of() {
+  _f=; _err=
+  if command -v footprint >/dev/null 2>&1; then
+    for _a in --pid -p ""; do
+      # shellcheck disable=SC2086 # an empty $_a is no argument
+      _o=$(footprint $_a "$1" 2>&1)
+      _f=$(echo "$_o" | grep -io 'footprint: *[0-9.]* *[KMGT]i*B' | head -n 1)
+      [ -n "$_f" ] && break
+      [ -n "$_err" ] || _err="footprint: $(echo "$_o" | head -n 1)"
+    done
+  fi
+  if [ -z "$_f" ] && command -v vmmap >/dev/null 2>&1; then
+    _o=$(vmmap --summary "$1" 2>&1)
+    _f=$(echo "$_o" | grep -i '^Physical footprint:' | head -n 1 | tr -s ' ')
+    [ -n "$_f" ] || [ -n "$_err" ] || _err="vmmap: $(echo "$_o" | head -n 1)"
+  fi
+  if [ -z "$_f" ] && command -v top >/dev/null 2>&1; then
+    _o=$(top -l 1 -pid "$1" -stats mem 2>/dev/null | awk 'NF { l = $0 } END { print l }' | tr -d ' ')
+    case $_o in [0-9]*[KMGB]*) _f="top MEM $_o" ;; esac
+  fi
+  echo "${_f:-physical footprint n/a (${_err:-no footprint, vmmap or top})}" | cut -c1-160
+}
+# start_gvproxy: gvproxy for the gw VM's WAN (sets WAN_SOCK); 1 when its socket does not appear
+start_gvproxy() {
+  if [ -z "${GV_GATEWAY:-}" ]; then
+    GV_ADDRS=$("$PY" "$KIT" gvproxy-addrs) || die "kit.py gvproxy-addrs failed"
+    GV_GATEWAY=${GV_ADDRS%% *}
+    GV_HOST=${GV_ADDRS##* }
+  fi
+  # gvproxy first: vfkit connects to its socket when the gw VM starts. kit.py's config turns off
+  # the mapping of GV_HOST to the Mac's 127.0.0.1 and gvproxy's ssh forward; the token closes
+  # the API gvproxy serves to the gw VM on GV_GATEWAY:80.
+  WAN_SOCK=$W/run/gw-wan.sock
+  (umask 077; head -c 32 /dev/urandom | base64 | tr -d '\n' > "$W/run/gvproxy.token") || die "gvproxy token"
+  "$PY" "$KIT" gvproxy-config --sock "$WAN_SOCK" --token "$W/run/gvproxy.token" --log-file "$W/run/gvproxy.log" \
+    > "$W/run/gvproxy.json" || die "gvproxy config failed"
+  "$GVPROXY" -config "$W/run/gvproxy.json" > "$W/run/gvproxy.out" 2>&1 &
+  echo $! > "$W/run/gvproxy.pid"
+  i=0; while [ ! -S "$WAN_SOCK" ] && alive "$(pid_of gvproxy)" && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+  if [ -S "$WAN_SOCK" ]; then
+    hres gvproxy.start PASS "listening on $WAN_SOCK (gateway $GV_GATEWAY; $GV_HOST not mapped to 127.0.0.1)"
+  else
+    tail -n 5 "$W/run/gvproxy.out" "$W/run/gvproxy.log" 2>/dev/null
+    hres gvproxy.start FAIL "no socket at $WAN_SOCK: see gvproxy.log"; return 1
+  fi
 }
 
 finished=
@@ -263,9 +343,10 @@ finish() {
   elif [ "$SYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #14 (and #7)."
   elif [ "$MEM" = 1 ]; then echo "Paste $R/summary.md into Issue #8 (and #7); $R/mem-samples.tsv has every sample."
   elif [ "$HUMAN" = 1 ]; then echo "Paste $R/summary.md into Issue #9 (and #7)."
+  elif [ "$IMAGE" = 1 ]; then echo "Paste $R/summary.md into Issue #24."
   else echo "Paste $R/summary.md into Issue #7."; fi
   [ "$NAMES" = 1 ] && echo "For Issue #5: the same summary.md, and what the browsers did ($R/names-browser.md)."
-  [ "$WAN" = gvproxy ] && echo "For Issue #12 (a VPN on the Mac): the same summary.md and $R/gvproxy.log, and whether the VPN was up."
+  [ "$WAN" = gvproxy ] && [ "$IMAGE" != 1 ] && echo "For Issue #12 (a VPN on the Mac): the same summary.md and $R/gvproxy.log, and whether the VPN was up."
   exit $rc
 }
 trap finish EXIT
@@ -289,6 +370,7 @@ hres prereq.vfkit INFO "$("$VFKIT" --version 2>&1 | head -1)"
 "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
   || die "python3 (3.8+) is missing: xcode-select --install, or set PYTHON="
 hres prereq.python INFO "$("$PY" --version 2>&1)"
+[ "$IMAGE" = 1 ] && image_prereq
 
 # gv_ok <path>: a gvproxy that takes -config with api-token-file (v0.9.0 and later)
 gv_ver() { "$1" -version 2>/dev/null | awk '{ print $NF; exit }'; }
@@ -364,6 +446,17 @@ for vm in $APPS; do
   done
 done
 
+# IMAGE=1 (Issue #24): the tuned image, its own steps (image.sh), then the summary
+if [ "$IMAGE" = 1 ]; then
+  image_run
+  summary
+  finished=1
+  echo
+  cat "$R/summary.md"
+  [ "$F" = 0 ]
+  exit
+fi
+
 # ---- 2. image --------------------------------------------------------------------------------
 
 note "2. Debian 13 genericcloud arm64 image"
@@ -424,22 +517,7 @@ GV_GATEWAY=${GV_ADDRS%% *}
 GV_HOST=${GV_ADDRS##* }
 wan_args=()
 if [ "$WAN" = gvproxy ]; then
-  # gvproxy first: vfkit connects to its socket when the gw VM starts. kit.py's config turns off
-  # the mapping of GV_HOST to the Mac's 127.0.0.1 and gvproxy's ssh forward; the token closes
-  # the API gvproxy serves to the gw VM on GV_GATEWAY:80.
-  WAN_SOCK=$W/run/gw-wan.sock
-  (umask 077; head -c 32 /dev/urandom | base64 | tr -d '\n' > "$W/run/gvproxy.token") || die "gvproxy token"
-  "$PY" "$KIT" gvproxy-config --sock "$WAN_SOCK" --token "$W/run/gvproxy.token" --log-file "$W/run/gvproxy.log" \
-    > "$W/run/gvproxy.json" || die "gvproxy config failed"
-  "$GVPROXY" -config "$W/run/gvproxy.json" > "$W/run/gvproxy.out" 2>&1 &
-  echo $! > "$W/run/gvproxy.pid"
-  i=0; while [ ! -S "$WAN_SOCK" ] && alive "$(pid_of gvproxy)" && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
-  if [ -S "$WAN_SOCK" ]; then
-    hres gvproxy.start PASS "listening on $WAN_SOCK (gateway $GV_GATEWAY; $GV_HOST not mapped to 127.0.0.1)"
-  else
-    tail -n 5 "$W/run/gvproxy.out" "$W/run/gvproxy.log" 2>/dev/null
-    hres gvproxy.start FAIL "no socket at $WAN_SOCK: see gvproxy.log"; exit 1
-  fi
+  start_gvproxy || exit 1
   wan_args=(--wan-sock "$WAN_SOCK")
 fi
 mem_args=()
@@ -448,25 +526,6 @@ mem_args=()
   > "$W/run/launcher.log" 2>&1 &
 echo $! > "$W/run/launcher.pid"
 [ "$MEM" = 1 ] && mem_start
-
-# wait_serial <vm> <ok pattern> <fail pattern> <timeout>: 0 found, 1 failed/timeout, 2 VM gone
-wait_serial() {
-  f=$W/vm/$1/serial.log
-  end=$(( $(date +%s) + $4 ))
-  while [ "$(date +%s)" -lt "$end" ]; do
-    if [ -f "$f" ]; then
-      grep -aq "$2" "$f" && return 0
-      grep -aq "$3" "$f" && return 1
-    fi
-    p=$(pid_of "$1")
-    if [ -n "$p" ] && ! alive "$p"; then return 2; fi
-    if ! alive "$(pid_of launcher)"; then return 2; fi
-    sleep 2
-  done
-  return 1
-}
-serial_value() { tr -d '\r' < "$W/vm/$1/serial.log" | grep -a "SPIKE $2=" | tail -1 | sed "s/.*SPIKE $2=//"; }
-tail_serial() { echo "-- last lines of $1's serial log:"; tail -n 15 "$W/vm/$1/serial.log" 2>/dev/null | tr -d '\r'; tail -n 5 "$W/run/$1.vfkit.log" 2>/dev/null; }
 
 # wait_boot <vm>: the guest script's first line; nothing within BOOT_TIMEOUT means EFI, GRUB,
 # the kernel or cloud-init failed, which prints nothing on the serial console
@@ -665,31 +724,6 @@ fi
 # ---- 8. memory -------------------------------------------------------------------------------
 
 note "8. memory"
-# footprint_of <pid>: macOS's physical footprint (Activity Monitor's Memory column), as the
-# tool prints it. Tries footprint (several argument forms), vmmap, then top's MEM column; when
-# all fail, the first error line.
-footprint_of() {
-  _f=; _err=
-  if command -v footprint >/dev/null 2>&1; then
-    for _a in --pid -p ""; do
-      # shellcheck disable=SC2086 # an empty $_a is no argument
-      _o=$(footprint $_a "$1" 2>&1)
-      _f=$(echo "$_o" | grep -io 'footprint: *[0-9.]* *[KMGT]i*B' | head -n 1)
-      [ -n "$_f" ] && break
-      [ -n "$_err" ] || _err="footprint: $(echo "$_o" | head -n 1)"
-    done
-  fi
-  if [ -z "$_f" ] && command -v vmmap >/dev/null 2>&1; then
-    _o=$(vmmap --summary "$1" 2>&1)
-    _f=$(echo "$_o" | grep -i '^Physical footprint:' | head -n 1 | tr -s ' ')
-    [ -n "$_f" ] || [ -n "$_err" ] || _err="vmmap: $(echo "$_o" | head -n 1)"
-  fi
-  if [ -z "$_f" ] && command -v top >/dev/null 2>&1; then
-    _o=$(top -l 1 -pid "$1" -stats mem 2>/dev/null | awk 'NF { l = $0 } END { print l }' | tr -d ' ')
-    case $_o in [0-9]*[KMGB]*) _f="top MEM $_o" ;; esac
-  fi
-  echo "${_f:-physical footprint n/a (${_err:-no footprint, vmmap or top})}" | cut -c1-160
-}
 for vm in $VMS; do
   p=$(pid_of "$vm")
   if alive "$p"; then hres "mem.vfkit.$vm" INFO "vfkit RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB (guest memory is in the VirtualMachine XPC process)"; fi

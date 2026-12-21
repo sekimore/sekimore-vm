@@ -1,0 +1,16 @@
+{
+ "comment": "What the tuned image (Issue #24) is made of. Change here, then run image/lock.sh to regenerate lock.json.",
+ "suite": "trixie",
+ "arch": "arm64",
+ "snapshot": "20261215T000000Z",
+ "release_sha256": "4a04448a82727a76452dbe2473b50f3d1f9ec5421fe7f3457b2b03b8673b1e8d",
+ "kernel": "linux-image-6.12.117+deb13-arm64",
+ "builder": ["apt", "apt-utils", "mmdebstrap", "e2fsprogs", "busybox-static", "mount"],
+ "include": ["systemd", "systemd-sysv", "udev", "dbus", "kmod", "iproute2", "openssh-server", "socat",
+             "docker.io", "docker-cli", "sudo", "e2fsprogs", "procps", "curl", "ca-certificates", "iptables",
+             "netbase", "iputils-ping"],
+ "gateway": {
+  "ref": "ghcr.io/amakata/sekimore-gw:0.3.2-beta.15",
+  "digest": "sha256:665378dcfb054f80df753c2a6d13602920331be7657c8796d1aad96af463059f"
+ }
+}
