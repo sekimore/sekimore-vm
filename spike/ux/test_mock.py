@@ -221,18 +221,41 @@ class Mock(unittest.TestCase):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")
         self.sv("mock ssh shop.trusted")
         self.assertEqual(self.sv("mock in shop.trusted ./deploy.sh"), (1, "deploy.sh: no credentials"))      # no plugin, nothing asked
-        self.sv("mock plugin shop cloud-credentials")
+        self.sv("mock edit shop --plugin aws-sts")
+        self.assertEqual(self.sv("mock in shop.trusted ./deploy.sh"), (1, "deploy.sh: no credentials"))      # not approved yet
+        self.assertIn("+plugin  aws-sts (trusted): s3:PutObject on shop-site/*", self.sv("approve shop", "y")[1])
+        code, out = self.sv("mock in shop.trusted ./deploy.sh")                                              # no values of this person
+        self.assertEqual(code, 1)
+        self.assertIn("aws-sts: role is not set on this computer (sekimore-vm config plugins.aws-sts.role <value>)", out)
+        self.sv("config plugins.aws-sts.role arn:aws:iam::111122223333:role/shop-deploy")
+        self.sv("config plugins.aws-sts.access_key_id AKIAEXAMPLE")
         self.assertEqual(self.sv("mock in shop ./deploy.sh"), (1, "deploy.sh: no credentials"))              # never for the sandbox
         code, out = self.sv("mock in shop.trusted ./deploy.sh", "n")
         self.assertEqual(code, 1)
-        self.assertIn("shop.trusted asks the gateway plugin cloud-credentials for credentials: allow? [y/N] n", out)
+        self.assertIn("shop.trusted asks the gateway plugin aws-sts for credentials (role arn:aws:iam::111122223333:role/shop-deploy): allow? [y/N] n", out)
         self.assertIn("not allowed on the host", out)
         self.assertTrue(self.sv("mock in shop.trusted ./deploy.sh", "y")[1].endswith("deploy.sh: deployed"))
         self.assertEqual(self.sv("mock in shop.trusted ./deploy.sh"), (0, "deploy.sh: deployed"))            # not asked again
         self.sv("halt shop")
         self.sv("mock ssh shop.trusted")
         self.assertIn("allow?", self.sv("mock in shop.trusted ./deploy.sh", "y")[1])                         # until a halt
-        self.assertNotIn("aws", self.sv("mock show shop")[1])
+
+    def test_a_plugin_is_in_the_shared_file_and_a_persons_values_are_on_the_host(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.sv("mock edit shop --plugin aws-sts")
+        self.assertIn("plugins:\n  aws-sts:\n    wire: trusted", self.sv("mock show shop")[1])             # shared: the file
+        self.assertEqual(self.sv("status")[1], "shop: config.yml changed\n  (use \"sekimore-vm approve shop\")")
+        self.assertNotIn("role", self.sv("mock show shop")[1])                                              # values are not in the file
+        self.assertEqual(self.sv("approve shop", "n")[1].splitlines()[-1], "approve? [y/N] n")            # a rule change like any other
+        self.sv("approve shop", "y")
+        self.sv("config plugins.aws-sts.role arn:aws:iam::111122223333:role/shop-deploy")
+        self.assertEqual(self.sv("config plugins.aws-sts.role"), (0, "arn:aws:iam::111122223333:role/shop-deploy"))
+        self.assertIn("plugins.aws-sts.role=arn:aws:iam::111122223333:role/shop-deploy", self.sv("config --list")[1])
+        out = self.sv("config --show-origin shop plugin")[1]
+        self.assertRegex(out, r"project:\.sekimore/config\.yml@\w+ +plugin\.aws-sts=trusted: s3:PutObject")
+        self.assertRegex(out, r"host:~/\.config/sekimore-vm/config\.toml \[plugins\.aws-sts\] +plugin\.aws-sts\.role=arn:")
+        self.assertEqual(self.sv("config plugins.nope.role x")[0], 1)
+        self.assertEqual(self.sv("config plugins.aws-sts.password x")[0], 1)
 
     def test_no_word_human_and_no_bare_ssh_name(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")
@@ -291,13 +314,55 @@ class Mock(unittest.TestCase):
         self.assertRegex(out, r"npm_token +yes +blog")
         self.assertRegex(out, r"deploy_token +no +blog")
 
-    def test_a_known_secret_sent_somewhere_new_is_flagged_at_approval(self):
+    def test_a_known_secret_sent_somewhere_new_is_flagged_and_asked_on_its_own(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")
-        self.sv("clone git@git.example.com:team/shop.git copy", "n")
-        self.sv("mock edit copy --secret-to npm_token=elsewhere.example.net")
-        out = self.sv("approve copy", "n")[1]
-        self.assertIn("+secret  npm_token -> elsewhere.example.net (sandbox)", out)
-        self.assertIn("warning: npm_token is already set here; other projects send it to registry.npmjs.org", out)
+        self.sv("mock edit shop --secret-to npm_token=api.example.net")
+        code, out = self.sv("approve shop", "y|n")
+        self.assertIn("+secret  npm_token -> api.example.net (sandbox)", out)
+        self.assertIn("\n!secret npm_token sent to a NEW destination: api.example.net\n", out)
+        self.assertTrue(out.endswith("approve? [y/N] y\nsend npm_token to api.example.net? [y/N] n"), out)
+        self.assertIn("shop: config.yml changed", self.sv("status")[1])                       # declined: nothing approved
+        self.assertIn("NEW destination", self.sv("approve shop", "y|n")[1])                  # and asked again
+        self.assertNotIn("value", self.sv("approve shop", "y|y")[1])                          # typed once: no value asked
+        self.assertEqual(self.sv("status")[1], "nothing to do")
+
+    def test_the_new_destination_question_is_asked_even_with_yes_and_only_for_that(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.sv("mock edit shop --allow api.example.com")
+        out = self.sv("approve shop", "y")[1]                                                 # a plain rule: one question
+        self.assertNotIn("NEW destination", out)
+        self.assertNotIn("send ", out)
+        self.sv("mock edit shop --secret-to npm_token=api.example.net")
+        out = self.sv("approve shop --yes", "n")[1]
+        self.assertIn("send npm_token to api.example.net? [y/N] n", out)
+        self.assertEqual(self.sv("approve shop --yes", "y")[0], 0)
+        self.assertEqual(self.sv("status")[1], "nothing to do")
+        # a destination already approved somewhere is not new: no flag for a second project
+        out = self.sv("clone git@git.example.com:team/blog.git", "y|y|")[1]                    # shop moved npm_token away: new for blog
+        self.assertIn("!secret npm_token sent to a NEW destination: registry.npmjs.org", out)
+        self.sv("mock edit blog --secret-to npm_token=api.example.net")                      # shop's approved destination
+        self.assertNotIn("NEW", self.sv("approve blog", "y")[1])
+        # a secret this computer lacks is not flagged: it is asked for after the approval
+        self.sv("mock edit blog --secret-to deploy_token=other.example.net")
+        self.assertNotIn("NEW", self.sv("approve blog", "n")[1])
+
+    def test_a_vm_left_running_is_named_by_status_and_never_stopped(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.sv("mock ssh shop.trusted")
+        self.sv("mock wait %d" % (svm_mock.STALE_DAYS - 1))
+        self.assertEqual(self.sv("status")[1], "nothing to do")                               # under the threshold
+        self.sv("mock wait 7")
+        self.assertEqual(self.sv("status")[1], "\n".join([
+            "shop: sandbox running %d days (halt: sekimore-vm halt shop)" % (svm_mock.STALE_DAYS + 6),
+            "shop: trusted running %d days (halt: sekimore-vm halt shop)" % (svm_mock.STALE_DAYS + 6)]))
+        self.assertEqual(self.sv("status shop")[0], 0)
+        self.assertIn("shop  running", self.sv("ls")[1].replace("  ", "  ").replace("   ", "  "))   # still running
+        self.sv("halt shop")
+        self.assertEqual(self.sv("status")[1], "nothing to do")
+        self.sv("up shop")                                                                    # the clock starts again
+        self.assertEqual(self.sv("status")[1], "nothing to do")
+        self.sv("mock wait %d" % svm_mock.STALE_DAYS)
+        self.assertEqual(self.sv("status")[1], "shop: sandbox running %d days (halt: sekimore-vm halt shop)" % svm_mock.STALE_DAYS)
 
     def test_trusted_names(self):
         self.sv("clone git@git.example.com:team/blog.git", "y|v|v")

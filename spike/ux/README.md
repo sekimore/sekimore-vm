@@ -230,8 +230,8 @@ secret npm_token (Enter to skip):
   is a request, here and at every later change.
 - The Dockerfile is shown too: the trusted VM, where you have more rights, is built only from a
   Dockerfile you have seen (Issue #9).
-- A secret this computer already has gets a `warning:` line when this project would send it
-  somewhere other projects do not.
+- A secret this computer already has gets a `!` line, and a question of its own, when this
+  project would send it somewhere no approved rule does (journey 16).
 - A secret the repo names and this computer lacks is asked for on the spot. Enter skips it;
   `status` then keeps showing the one command that fixes it.
 
@@ -775,7 +775,7 @@ shop.sandbox:/work$
 
 ### 15. Deploy from the trusted VM
 
-**Steps: 1**, the answer to one prompt on the host. The trusted VM's rules are the sandbox's
+**Steps: 1**, the answer to one prompt on the host (a plugin adds one `approve` and one `config` per person, once). The trusted VM's rules are the sandbox's
 rules plus and minus a few lines, written in the same file:
 
 ```yaml
@@ -802,21 +802,112 @@ project trusted +  trusted.allow=*.cloud.example.com
 host trusted +     trusted.allow=status.example.com
 ```
 
-Cloud credentials are not sekimore-vm's business. A credential plugin of the gateway issues
-them, for the trusted wire only, after you say yes on the host:
+Cloud credentials are not sekimore-vm's business. A plugin of the gateway issues them (here
+AWS short-lived credentials), for the trusted wire only, after you say yes on the host. The
+split is the one every setting follows:
+
+- **Which plugin, and its rules, are in `.sekimore/config.yml`.** Shared through git. Adding or
+  changing one is a rule change: it waits for `approve`, like a new domain.
+- **Your own values are in the host config**, `~/.config/sekimore-vm/config.toml`: role name,
+  keys. Never in the repo. Until they are set the plugin issues nothing, and says which one is
+  missing.
+
+```yaml
+plugins:
+  aws-sts:
+    wire: trusted
+    allow: "s3:PutObject on shop-site/*"
+```
+
+```toml
+[plugins.aws-sts]
+role = "arn:aws:iam::111122223333:role/shop-deploy"
+access_key_id = "AKIAEXAMPLE"
+```
 
 ```console
-$ sekimore-vm mock plugin shop cloud-credentials
-(mock) the gateway has the credential plugin cloud-credentials for shop's trusted wire
+$ sekimore-vm mock edit shop --plugin aws-sts
+(mock) shop: .sekimore/config.yml: + plugins: aws-sts
+$ sekimore-vm approve shop
+--- shop: approved 114f1e9
++++ shop: .sekimore/config.yml
++plugin  aws-sts (trusted): s3:PutObject on shop-site/*
+approve? [y/N] y
+shop.trusted:/work$ ./deploy.sh
+deploy.sh: no credentials
+sekimore-gw: aws-sts: role is not set on this computer (sekimore-vm config plugins.aws-sts.role <value>)
+$ sekimore-vm config plugins.aws-sts.role arn:aws:iam::111122223333:role/shop-deploy
+$ sekimore-vm config plugins.aws-sts.access_key_id AKIAEXAMPLE
+$ sekimore-vm config --show-origin shop plugin
+project:.sekimore/config.yml@1912440                      plugin.aws-sts=trusted: s3:PutObject on shop-site/*
+host:~/.config/sekimore-vm/config.toml [plugins.aws-sts]  plugin.aws-sts.role=arn:aws:iam::111122223333:role/shop-deploy
+host:~/.config/sekimore-vm/config.toml [plugins.aws-sts]  plugin.aws-sts.access_key_id=AKIAEXAMPLE
 shop.sandbox:/work$ ./deploy.sh
 deploy.sh: no credentials
 shop.trusted:/work$ ./deploy.sh
-(mock) host prompt: shop.trusted asks the gateway plugin cloud-credentials for credentials: allow? [y/N] y
+(mock) host prompt: shop.trusted asks the gateway plugin aws-sts for credentials (role arn:aws:iam::111122223333:role/shop-deploy): allow? [y/N] y
 deploy.sh: deployed
 ```
 
 - What is issued is short-lived, handed to the process that asked, and not written in the VM.
-- The prompt names the project, the VM and the plugin.
+- The prompt names the project, the VM, the plugin and the role.
+- The plugin's own secret parts stay in the gateway's store, as with any secret.
+- The sandbox gets nothing, whatever the file says.
+
+### 16. The AI agent points a known secret at a new host
+
+**Steps: 1 more question**, only when it matters. A secret is typed once. When `config.yml`
+sends one this computer already has to a destination no approved rule sends it to, `approve`
+marks it with a `!` line and asks about that item on its own, even if the rest of the diff
+is fine and even with `--yes`. Declining leaves the old rules running and approves nothing.
+
+```console
+$ sekimore-vm mock edit shop --secret-to npm_token=api.example.net
+(mock) shop: .sekimore/config.yml: secrets: npm_token: to: api.example.net
+$ sekimore-vm approve shop
+--- shop: approved 1912440
++++ shop: .sekimore/config.yml
+-secret  npm_token -> registry.npmjs.org (sandbox)
++allow   api.example.net
++secret  npm_token -> api.example.net (sandbox)
+!secret npm_token sent to a NEW destination: api.example.net
+approve? [y/N] y
+send npm_token to api.example.net? [y/N] n
+$ sekimore-vm approve shop
+--- shop: approved 1912440
++++ shop: .sekimore/config.yml
+-secret  npm_token -> registry.npmjs.org (sandbox)
++allow   api.example.net
++secret  npm_token -> api.example.net (sandbox)
+!secret npm_token sent to a NEW destination: api.example.net
+approve? [y/N] y
+send npm_token to api.example.net? [y/N] y
+```
+
+- No retyping: the value stays in the keychain, bound to the destinations you approved.
+- Only a known secret is marked. A secret this computer lacks is asked for after the approval, as before.
+
+### 17. A VM left running for days
+
+**Steps: 0.** `status` names a zone VM that has run for 3 days or more, one line each, with the
+command that stops it. Nothing stops it for you.
+
+```console
+$ sekimore-vm status
+nothing to do
+$ sekimore-vm mock wait 9
+(mock) 9 days later
+$ sekimore-vm status
+shop: sandbox running 9 days (halt: sekimore-vm halt shop)
+shop: trusted running 9 days (halt: sekimore-vm halt shop)
+$ sekimore-vm halt shop
+shop
+$ sekimore-vm status
+nothing to do
+```
+
+- The threshold is a constant of the mock (`STALE_DAYS`), and `mock wait <days>` moves its clock.
+- A running VM also keeps the version it started on (`ls` shows it); this is the reminder.
 
 ## The rules
 ## The rules
@@ -828,6 +919,8 @@ deploy.sh: deployed
 | Built-in rules, the container's app layer | the app | with the app | nobody: they change with the app |
 | The project's destinations, base images, secret destinations, port names, what differs for the trusted VM (`trusted:`) | `.sekimore/config.yml` | git | an editor |
 | Your own extras for a project's trusted VM | host config `[projects.<name>]` | no | `sekimore-vm config <project>.trusted.add <domains>` |
+| Which gateway plugin a project uses, and its rules | `.sekimore/config.yml` `plugins:` | git | an editor, then `approve` |
+| Your values for a plugin (role, keys) | host config `[plugins.<name>]` | no | `sekimore-vm config plugins.<name>.<key> <value>` |
 | Container | `.sekimore/Dockerfile` | git | an editor |
 | VM size, the host side of a folder (`folders.work`), per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
 | Defaults, memory limit, ceiling, automatic updates, the names proxy | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` `[names]` | no | `sekimore-vm config` or an editor |
@@ -1009,7 +1102,7 @@ Host *.sandbox *.trusted
 ### Seeing every project
 
 - `sekimore-vm status` answers "what needs me?": per project the thing that is wrong and the
-  command for it, and a waiting update. `nothing to do` when there is nothing.
+  command for it, a waiting update, and a zone VM that has run for days. `nothing to do` when there is nothing.
 - `sekimore-vm ls -a` answers "what is there?": every project and whether it runs. With `-v`:
   where it came from, the approval in effect, the environment, memory and CPUs.
 - `sekimore-vm inspect <project>` is all of it for one project, as JSON.
@@ -1033,7 +1126,9 @@ Host *.sandbox *.trusted
 | 12 Destroy | 1 | the name | type the name; unpushed work listed; no secret left |
 | 13 Going back | 0 or 1 | the previous version is kept | going back always asks, and never two versions by accident |
 | 14 exec | 1 | `docker exec`, into the sandbox | the sandbox's rights only; output cleaned; one direction |
-| 15 Deploy | 1 | the trusted VM's rules are the sandbox's, plus and minus | no credential in a VM; the host asks before anything is issued |
+| 15 Deploy | 1 (+2 once, for a plugin) | the trusted VM's rules are the sandbox's, plus and minus; the plugin is in the file, your values on your computer | no credential in a VM; the plugin's rules are approved; the host asks before anything is issued |
+| 16 A known secret, new host | 1 + 1 | typed once; a new destination is its own question | an existing secret cannot go somewhere new on a quick `y` |
+| 17 Left running | 0 | `status` says how long | nothing is stopped for you |
 
 Install is two steps because the download is shown rather than hidden in the installer.
 Journey 6 is the only other one above one step, and by design: the sandbox's environment and yours are
@@ -1051,18 +1146,23 @@ approved separately, so that what the AI agent wrote does not run with your righ
   gateway; sekimore-vm itself only forwards ssh-agent and offers a plain pass-through.
 - Nothing the app ships is copied into a repo; a repo without `.sekimore/` runs on the app's
   defaults.
+- A zone VM left running for days is named by `status`, one line each, with the command that
+  stops it. It is never stopped automatically.
+- A known secret is typed once. When a changed `config.yml` sends it to a new destination,
+  `approve` marks it with a `!` line and asks a separate y/N for that item.
+- Gateway plugins (for example AWS short-lived credentials): which plugin and its rules are in
+  `.sekimore/config.yml` and need `approve`; each person's own values (keys, role names) are in
+  the host config `~/.config/sekimore-vm/config.toml`.
 
 ## Open questions for a person
 
 | # | Question | Options | Recommendation |
 |---|---|---|---|
-| 1 | A VM that is never stopped stays on an old version | (a) `ls` shows it, nothing more; (b) after some days `status` asks for a `reload`; (c) restart it by force | (b): still never interrupts, but an old gateway does not linger unnoticed |
-| 2 | A project whose approved rules the app cannot read (after a step back) | (a) it does not start; (b) it runs on its last approval the app can read | (a): (b) silently brings old rules back |
-| 3 | The same secret name in two projects | (a) one shared value, with a per-project value on request; (b) always per project | (a): rotate once, and still a way out |
-| 4 | A secret already on this computer, named by a new project with a new destination | (a) flagged at approval, as in the mock; (b) a value is bound to the destinations approved so far, and a new one needs the value typed again | (b): a quick `y` cannot send an existing secret somewhere new |
-| 5 | One `approve` when several things wait (rules, the Dockerfile, a paused mass delete) | (a) all shown, one question; (b) a mass delete gets its own question | (b): a delete should not ride along with a rule change. The mock shows (a) |
-| 6 | Is `.git` kept in step between the sandbox VM and the trusted VM | (a) yes, with hooks off in the trusted VM; (b) no: the trusted VM fetches from the sandbox VM as a git remote | (a): a branch the AI agent made can be pushed by the person with no extra step. To a host folder: never |
-| 7 | What `clone` fetches with, before any rule is approved | (a) the host fetches with the person's own git credentials and hands the repo to the VM; (b) the VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
+| 1 | A project whose approved rules the app cannot read (after a step back) | (a) it does not start; (b) it runs on its last approval the app can read | (a): (b) silently brings old rules back |
+| 2 | The same secret name in two projects | (a) one shared value, with a per-project value on request; (b) always per project | (a): rotate once, and still a way out |
+| 3 | One `approve` when several things wait (rules, the Dockerfile, a paused mass delete) | (a) all shown, one question; (b) a mass delete gets its own question | (b): a delete should not ride along with a rule change. The mock shows (a) |
+| 4 | Is `.git` kept in step between the sandbox VM and the trusted VM | (a) yes, with hooks off in the trusted VM; (b) no: the trusted VM fetches from the sandbox VM as a git remote | (a): a branch the AI agent made can be pushed by the person with no extra step. To a host folder: never |
+| 5 | What `clone` fetches with, before any rule is approved | (a) the host fetches with the person's own git credentials and hands the repo to the VM; (b) the VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
 
 Smaller choices made in the mock, to overrule if wrong: `ssh` to a stopped project starts it;
 `halt --all` exists next to Docker's `halt $(sekimore-vm ls -q)`;
@@ -1086,4 +1186,4 @@ like one.
 - `test_mock.py` plays every `console` block of this file against the mock and compares the
   output line by line, checks that `demo` plays the same commands, and covers the cases the
   journeys skip (declined approval, the memory limit, removing the last user of a secret, a
-  known secret sent somewhere new, a host folder that moved, a version no released app reads).
+  known secret sent somewhere new, a VM left running, a plugin without its values, a host folder that moved, a version no released app reads).

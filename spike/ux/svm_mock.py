@@ -13,11 +13,12 @@ of README.md and say where it is confusing.
         mock in <project> <command ...>   a command typed in the sandbox's container
         mock in <project>.trusted <command ...>   the same, in the trusted VM
         mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N |
-                             --secret-to NAME=HOST | --dockerfile LINE
+                             --secret-to NAME=HOST | --plugin NAME | --dockerfile LINE
                                           the AI or a teammate changes a file in the repo
         mock ai-work <project>         the AI agent prepares something for the person
         mock mass-delete <project>        the AI agent deletes many files at once
         mock show <project>               the project's files as the mock holds them
+        mock wait <days>                  time passes
         mock release <version>            a new version of the app is published
         mock break <version>              that version's gateway will fail to start
         mock folder-gone <project>        the synced host folder was moved or deleted
@@ -61,6 +62,10 @@ HOST_CONFIG = "~/.config/sekimore-vm/config.toml"
 RULES_FILE = ".sekimore/config.yml"
 ENV_FILE = ".sekimore/Dockerfile"
 LISTEN = 8800
+STALE_DAYS = 3      # `status` says so when a zone VM has run this many days; nothing is ever stopped for it
+# The gateway plugins the mock knows. Which one a project uses, and its rules, are in the project's
+# config.yml (shared, approved like any rule); each person's own values are in the host config.
+PLUGINS = {"aws-sts": {"what": "AWS short-lived credentials", "values": ("role", "access_key_id")}}
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
 RESERVED = ("gateway", "sandbox", "trusted", "all")
 
@@ -160,6 +165,7 @@ def load():
         "hold": None,           # the version the person went back from: automatic updates wait for a newer one
         "rolled_back_from": None,
         "gateway": "stopped",
+        "day": 0,               # the mock's clock, moved by `mock wait`
         "setup_done": False,
         "host": {
             "format": 1,
@@ -168,6 +174,7 @@ def load():
             "projects": {},
             "ceiling": {"deny_domains": []},
             "updates": {"auto": True},
+            "plugins": {},
             "kept": [],
         },
         "secrets": {},
@@ -340,7 +347,23 @@ def rule_lines(config):
     lines += ["trusted remove %s" % d for d in trusted.get("remove", [])]
     for n, s in sorted(config.get("secrets", {}).items()):
         lines.append("secret  %s -> %s (%s)" % (n, s["to"], s["wire"]))
+    for n, r in sorted(config.get("plugins", {}).items()):
+        lines.append("plugin  %s (%s): %s" % (n, r["wire"], r["allow"]))
     return lines
+
+
+def bound_destinations(st, secret):
+    """Where approved rules send this secret already, in any project."""
+    return {p["approved"]["config"]["secrets"][secret]["to"] for p in st["projects"].values()
+            if p["approved"] and secret in p["approved"]["config"].get("secrets", {})}
+
+
+def new_destinations(st, name, config):
+    """[(secret, destination)] the config would send a secret this computer already has somewhere no
+    approved rule sends it. The value is bound to what was approved: it is typed once, and a new
+    destination is a separate yes."""
+    return [(n, s["to"]) for n, s in sorted(config.get("secrets", {}).items())
+            if secret_key(st, name, n) and s["to"] not in bound_destinations(st, n)]
 
 
 def trusted_rules(st, name, config):
@@ -461,11 +484,8 @@ def show_diff(st, name):
             elif word[0] == "schema":
                 warnings.append("warning: %steammates need sekimore-vm %s or newer" % (
                     "%s will be rewritten to schema %d; " % (RULES_FILE, need) if bump else "", first_app_reading(st, need)))
-            elif word[0] == "secret" and secret_key(st, name, word[1]):
-                others = sorted({running_config(q)["secrets"][word[1]]["to"] for n, q in st["projects"].items()
-                                 if n != name and word[1] in running_config(q).get("secrets", {})} - {word[3]})
-                if others:  # the one case where a quick yes could send an existing secret somewhere new
-                    warnings.append("warning: %s is already set here; other projects send it to %s" % (word[1], ", ".join(others)))
+            elif word[0] == "secret" and (word[1], word[3]) in new_destinations(st, name, cfg):
+                say("!secret %s sent to a NEW destination: %s" % (word[1], word[3]))
     if want_env:
         old = (p["trusted_env"] or {}).get("lines", [])
         say("--- %s" % ("%s: approved %s (trusted VM)" % (name, p["trusted_env"]["id"]) if p["trusted_env"] else "/dev/null"),
@@ -488,6 +508,10 @@ def approve(st, name, yes=False):
         if paused:
             say("hint: sekimore-vm restore %s" % name)
         return False
+    # --yes never covers this: a secret already typed is not sent somewhere new on a quick yes
+    for secret, to in new_destinations(st, name, p["config"]) if want_rules else []:
+        if ask("send %s to %s? [y/N] " % (secret, to)).lower() not in ("y", "yes"):
+            return False
     if bump:
         p["config"]["schema"] = schema_needed(p["config"])
         p["changed_files"] = max(1, p["changed_files"])
@@ -535,6 +559,7 @@ def start(st, name):
     if p["env"] != hid(p["dockerfile"]):
         progress(name, "building")
     p["vm"], p["env"], p["restart_pending"], p["on"], p["resume"] = "running", hid(p["dockerfile"]), False, st["app"], False
+    p.setdefault("up", {})["sandbox"] = st["day"]
 
 
 def stop(st, name):
@@ -545,6 +570,7 @@ def stop(st, name):
     p["vm"] = p["trusted"] = "stopped"
     p["compose_up"] = p["compose_up_trusted"] = False
     p["asked"] = []
+    p["up"] = {}
     p["granted"] = False    # short-lived credentials are not kept across a stop
     return True
 
@@ -630,6 +656,11 @@ def cmd_status(st, args):
             say("%s: %s" % (name, ", ".join(whats)))
             if cmd:
                 say('  (use "%s")' % cmd)
+        for zone, key in (("sandbox", "vm"), ("trusted", "trusted")):
+            days = st["day"] - st["projects"][name].get("up", {}).get(zone, st["day"])
+            if st["projects"][name][key] == "running" and days >= STALE_DAYS:
+                found = True
+                say("%s: %s running %d days (halt: sekimore-vm halt %s)" % (name, zone, days, name))
     if not found:
         say("nothing to do")
 
@@ -806,6 +837,8 @@ def cmd_reload(st, args):
     stop(st, args[0])
     start(st, args[0])
     p["trusted"] = trusted
+    if trusted == "running":
+        p["up"]["trusted"] = st["day"]
     say(args[0])
 
 
@@ -900,6 +933,8 @@ def host_keys(st):
     keys = {"limits.memory": "%dG" % host["limits"]["memory"], "defaults.memory": "%dG" % host["defaults"]["memory"],
             "defaults.cpus": str(host["defaults"]["cpus"]), "ceiling.deny_domains": ",".join(host["ceiling"]["deny_domains"]),
             "updates.auto": "on" if host["updates"]["auto"] else "off", "names.port": str(LISTEN)}
+    for n, own in host["plugins"].items():
+        keys.update({"plugins.%s.%s" % (n, k): v for k, v in own.items()})
     for n, own in host["projects"].items():
         keys.update({"%s.%s" % (n, k): "%dG" % v if k == "memory" else ",".join(v) if isinstance(v, list) else str(v)
                      for k, v in own.items()})
@@ -925,6 +960,10 @@ def origins(st, name):
         rows += [(mark, "trusted.allow=%s%s" % (d, "" if on else " (removed)") + (" (cut by the ceiling)" if on and d in deny else ""))
                  for mark, d, on in trusted if rows[-1][1] != "trusted=the sandbox's rules"]
         rows += [(proj, "secret.%s.to=%s (%s)" % (s, d["to"], d["wire"])) for s, d in sorted(cfg.get("secrets", {}).items())]
+        rows += [(proj, "plugin.%s=%s: %s" % (n, r["wire"], r["allow"])) for n, r in sorted(cfg.get("plugins", {}).items())]
+        for n in sorted(cfg.get("plugins", {})):
+            rows += [("%s [plugins.%s]" % (host, n), "plugin.%s.%s=%s" % (n, k, st["host"]["plugins"].get(n, {}).get(k, "")))
+                     for k in PLUGINS[n]["values"]]
     rows += [("ceiling:%s" % HOST_CONFIG, "deny=%s" % d) for d in deny]
     for s in sorted(cfg.get("secrets", {})):
         key = secret_key(st, name, s)
@@ -959,6 +998,17 @@ def cmd_config(st, args):
         raise Refuse("usage: sekimore-vm config <key> [value] | --list | --show-origin <project> [key]")
     scope, key = args[0].split(".", 1)
     host = st["host"]
+    if scope == "plugins":      # this person's own values for a gateway plugin: never in the repo
+        plugin, _, value_name = key.rpartition(".")
+        if plugin not in PLUGINS or value_name not in PLUGINS[plugin]["values"]:
+            raise Refuse("%s: no such setting" % args[0], "sekimore-vm config --list")
+        if len(args) == 1:
+            if value_name not in host["plugins"].get(plugin, {}):
+                raise Refuse("%s: not set" % args[0])
+            say(host["plugins"][plugin][value_name])
+        else:
+            host["plugins"].setdefault(plugin, {})[value_name] = args[1]
+        return
     known = scope in st["projects"] and key in ("memory", "cpus", "folders.work", "trusted.add", "trusted.remove") or args[0] in host_keys(st)
     if not known:
         raise Refuse("%s: no such setting" % args[0], "sekimore-vm config --list")
@@ -1171,6 +1221,7 @@ def mock_ssh(st, args):
     if trusted and p["trusted"] != "running":
         fit(st, name + " (trusted)", TRUSTED_MEMORY)
         p["trusted"] = "running"
+        p["up"]["trusted"] = st["day"]
     say("%s.%s:/work$" % (name, vm))
 
 
@@ -1210,13 +1261,20 @@ def gateway_answer(st, name, p, trusted, url, quiet=False):
 
 
 def deploy(st, name, p, trusted):
-    """`./deploy.sh` needs cloud credentials. sekimore-vm holds none and knows no cloud: a credential
-    plugin of the gateway answers, for the trusted wire only, after the person says yes on the host."""
-    plugin = p.get("plugin")
-    if not trusted or not plugin:
+    """`./deploy.sh` needs cloud credentials. sekimore-vm holds none and knows no cloud: a plugin of the
+    gateway answers, for the trusted wire only, after the person says yes on the host. Which plugin
+    is in the approved config.yml; the role and keys are this person's, in the host config."""
+    plugins = {n: r for n, r in running_config(p).get("plugins", {}).items() if r["wire"] == "trusted"} if p["approved"] else {}
+    if not trusted or not plugins:
         raise Plain("deploy.sh: no credentials")
+    plugin = sorted(plugins)[0]
+    own = st["host"]["plugins"].get(plugin, {})
+    for key in PLUGINS[plugin]["values"]:
+        if key not in own:
+            raise Plain("deploy.sh: no credentials\nsekimore-gw: %s: %s is not set on this computer (sekimore-vm config plugins.%s.%s <value>)"
+                        % (plugin, key, plugin, key))
     if not p.get("granted"):
-        if ask("(mock) host prompt: %s.trusted asks the gateway plugin %s for credentials: allow? [y/N] " % (name, plugin)).lower() not in ("y", "yes"):
+        if ask("(mock) host prompt: %s.trusted asks the gateway plugin %s for credentials (role %s): allow? [y/N] " % (name, plugin, own["role"])).lower() not in ("y", "yes"):
             raise Plain("deploy.sh: no credentials\nsekimore-gw: %s: not allowed on the host" % plugin)
         p["granted"] = True     # short-lived, held by the process that asked; nothing is written in the VM
     try:
@@ -1226,12 +1284,11 @@ def deploy(st, name, p, trusted):
     say("deploy.sh: deployed")
 
 
-def mock_plugin(st, args):
-    """The gateway's plugins are sekimore-gw's to configure. The mock only notes that one is there."""
-    if len(args) != 2:
-        raise Refuse("usage: mock plugin <project> <name>")
-    project(st, args[0])["plugin"] = args[1]
-    say("(mock) the gateway has the credential plugin %s for %s's trusted wire" % (args[1], args[0]))
+def mock_wait(st, args):
+    if len(args) != 1:
+        raise Refuse("usage: mock wait <days>")
+    st["day"] += whole(args[0])
+    say("(mock) %s day%s later" % (args[0], "" if args[0] == "1" else "s"))
 
 
 def mock_in(st, args):
@@ -1271,7 +1328,7 @@ def mock_in(st, args):
 
 def mock_edit(st, args):
     if len(args) < 3:
-        raise Refuse("usage: mock edit <project> --allow D | --trusted-add D | --trusted-remove D | --allow-url U | --schema N | --port NAME=N | --secret-to NAME=HOST | --dockerfile LINE")
+        raise Refuse("usage: mock edit <project> --allow D | --trusted-add D | --trusted-remove D | --allow-url U | --schema N | --port NAME=N | --secret-to NAME=HOST | --plugin NAME | --dockerfile LINE")
     name, what, value = args[0], args[1], " ".join(args[2:])
     p = project(st, name)
     cfg = p["config"]
@@ -1299,6 +1356,11 @@ def mock_edit(st, args):
         if host not in cfg["allow_domains"]:
             cfg["allow_domains"].append(host)
         done = "%s: secrets: %s: to: %s" % (RULES_FILE, n, host)
+    elif what == "--plugin":
+        if value not in PLUGINS:
+            raise Refuse("(mock) no plugin %s: %s" % (value, ", ".join(PLUGINS)))
+        cfg.setdefault("plugins", {})[value] = {"wire": "trusted", "allow": "s3:PutObject on shop-site/*"}
+        done = "%s: + plugins: %s" % (RULES_FILE, value)
     elif what == "--dockerfile":
         if not p["dockerfile"] and not value.startswith("FROM "):
             raise Refuse("(mock) %s has no Dockerfile yet: its first line must be FROM <image>" % name)
@@ -1330,6 +1392,10 @@ def mock_show(st, args):
         say("secrets:")
         for n, s in sorted(cfg["secrets"].items()):
             say("  %s:" % n, "    to: %s" % s["to"], "    header: %s" % s["header"], "    wire: %s" % s["wire"])
+    if cfg.get("plugins"):
+        say("plugins:")
+        for n, r in sorted(cfg["plugins"].items()):
+            say("  %s:" % n, "    wire: %s" % r["wire"], "    allow: %s" % r["allow"])
     if cfg.get("ports"):
         say("ports:", *["  %s: %d" % kv for kv in sorted(cfg["ports"].items())])
     say("# %s" % ENV_FILE, *(p["dockerfile"] or ["# (none: the app's default environment)"]))
@@ -1375,7 +1441,7 @@ def mock_break(st, args):
     say("(mock) the gateway of %s will fail to start" % args[0])
 
 
-MOCK = {"plugin": mock_plugin, "ssh": mock_ssh, "in": mock_in, "edit": mock_edit, "show": mock_show, "release": mock_release,
+MOCK = {"wait": mock_wait, "ssh": mock_ssh, "in": mock_in, "edit": mock_edit, "show": mock_show, "release": mock_release,
         "folder-gone": mock_folder_gone, "ai-work": mock_ai_work, "mass-delete": mock_mass_delete,
         "break": mock_break}
 
@@ -1560,9 +1626,26 @@ JOURNEYS = [
     ("15. Deploy from the trusted VM: its rules, and credentials that stay outside", [
         ("$ sekimore-vm config shop.trusted.add status.example.com", ""),
         ("$ sekimore-vm config --show-origin shop trusted", ""),
-        ("$ sekimore-vm mock plugin shop cloud-credentials", ""),
+        ("$ sekimore-vm mock edit shop --plugin aws-sts", ""),
+        ("$ sekimore-vm approve shop", "y"),
+        ("shop.trusted:/work$ ./deploy.sh", ""),
+        ("$ sekimore-vm config plugins.aws-sts.role arn:aws:iam::111122223333:role/shop-deploy", ""),
+        ("$ sekimore-vm config plugins.aws-sts.access_key_id AKIAEXAMPLE", ""),
+        ("$ sekimore-vm config --show-origin shop plugin", ""),
         ("shop.sandbox:/work$ ./deploy.sh", ""),
         ("shop.trusted:/work$ ./deploy.sh", "y"),
+    ]),
+    ("16. The AI agent points a known secret at a new host", [
+        ("$ sekimore-vm mock edit shop --secret-to npm_token=api.example.net", ""),
+        ("$ sekimore-vm approve shop", "y|n"),
+        ("$ sekimore-vm approve shop", "y|y"),
+    ]),
+    ("17. A VM left running for days", [
+        ("$ sekimore-vm status", ""),
+        ("$ sekimore-vm mock wait 9", ""),
+        ("$ sekimore-vm status", ""),
+        ("$ sekimore-vm halt shop", ""),
+        ("$ sekimore-vm status", ""),
     ]),
 ]
 
