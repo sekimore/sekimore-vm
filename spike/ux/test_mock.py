@@ -79,173 +79,199 @@ class Mock(unittest.TestCase):
         self.assertNotIn("Traceback", out)
         self.assertNotIn("usage:", out)
         # the demo keeps its own state: typed commands start clean
-        self.assertIn("Not set up yet", self.sv("status")[1])
+        self.assertEqual(self.sv("ls -a")[1], "NAME  STATUS")
 
-    def test_status_with_no_project_and_one(self):
-        self.assertIn("Not set up yet: sekimore-vm setup", self.sv("status")[1])
+    def test_success_is_quiet_and_lists_come_only_from_list_commands(self):
         self.sv("setup")
-        self.assertIn("No projects yet", self.sv("status")[1])
-        self.sv("add git@git.example.com:team/shop.git", "y|")
-        code, out = self.sv("status")
-        self.assertEqual(code, 0)
-        self.assertEqual(len(out.splitlines()), 3)
-        self.assertIn("team/shop @main", out)                    # where the project came from
-        self.assertIn("sekimore-vm secret set npm_token", out)   # missing secret: named, no value
+        self.assertEqual(self.sv("status"), (0, "nothing to do"))
+        self.assertEqual(self.sv("ls -a"), (0, "NAME  STATUS"))
+        out = self.sv("init notes")[1]
+        self.assertEqual(out, "==> notes: building\n==> notes: up (ssh notes.sekimore)")
+        for line in ("halt notes", "up notes", "reload notes"):
+            self.assertEqual(self.sv(line), (0, "notes"), line)                # the name, as docker prints it
+        self.sv("halt notes")
+        for line in ("config notes.cpus 4", "config limits.memory 24G", "rename notes memo", "code memo",
+                     "config updates.auto off", "setup"):
+            self.assertEqual(self.sv(line), (0, ""), line)                     # silent, as git config is
+        self.assertEqual(self.sv("config memo.cpus"), (0, "4"))
+        self.assertEqual(self.sv("ls -q -a"), (0, "memo"))
+        self.assertEqual(self.sv("ls -a --format {{.Name}}={{.Status}}"), (0, "memo=stopped"))
 
-    def test_add_sets_up_first_and_declined_rules_mean_no_network(self):
-        code, out = self.sv("add git@git.example.com:team/shop.git", "n|typed-too-early")
-        self.assertIn("First run", out)
-        self.assertNotIn("Value (not shown", out)      # no secret is asked for unapproved rules
-        self.assertIn("npm_token  no   shop", self.sv("secret ls")[1])
-        self.assertIn("It has no network until: sekimore-vm approve shop", out)
-        self.assertIn("none approved", self.sv("status")[1])
+    def test_memory_and_cpus_show_only_when_asked_or_when_they_are_the_cause(self):
+        self.sv("setup")
+        self.sv("config limits.memory 6G")
+        out = self.sv("init one")[1] + self.sv("ls")[1] + self.sv("status")[1]
+        self.assertNotRegex(out, r"\d+G|CPU")
+        self.assertRegex(self.sv("ls -v")[1], r"one +running .* 4G +2")
+        code, out = self.sv("init two")
+        self.assertEqual(code, 1)
+        self.assertIn("error: two: not enough memory (1G free, needs 4G)\nhint: sekimore-vm halt <project>", out)
+        self.assertEqual(self.sv("up two")[0], 1)
+        self.sv("halt one")
+        self.assertEqual(self.sv("up two")[0], 0)
 
-    def test_secret_values_are_never_printed(self):
-        self.sv("add git@git.example.com:team/shop.git", "y|hunter2-value")
-        self.sv("secret set npm_token --project shop", "other-value")
-        for line in ("status", "secret ls", "where shop", "remove shop --yes", "secret ls"):
-            out = self.sv(line)[1]
-            self.assertNotIn("hunter2", out, line)
-            self.assertNotIn("other-value", out, line)
-        self.assertIn("No secrets", self.sv("secret ls")[1])   # removing the last user leaves none
+    def test_errors_are_one_line_and_a_hint(self):
+        self.sv("init notes")
+        for line, hint in (("up nope", "hint: sekimore-vm ls -a"), ("rename notes other", "hint: sekimore-vm halt notes"),
+                           ("open notes", "hint: sekimore-vm port notes"), ("config nope.x 1", "hint: sekimore-vm config --list")):
+            code, out = self.sv(line)
+            self.assertEqual(code, 1, line)
+            self.assertEqual(len(out.splitlines()), 2, out)
+            self.assertTrue(out.startswith("error: "), out)
+            self.assertEqual(out.splitlines()[1], hint)
 
-    def test_shared_secret_survives_while_another_project_uses_it(self):
-        self.sv("add git@git.example.com:team/shop.git", "y|v")
-        self.sv("add git@git.example.com:team/blog.git", "y|")
-        self.assertIn("kept, still used by blog", self.sv("remove shop", "shop")[1])
-        self.assertIn("npm_token     yes  blog", self.sv("secret ls")[1])
-        self.assertIn("deploy_token  no   blog", self.sv("secret ls")[1])
-
-    def test_a_known_secret_sent_somewhere_new_is_flagged_at_approval(self):
-        self.sv("add git@git.example.com:team/shop.git", "y|v")
-        out = self.sv("add git@git.example.com:team/shop.git --name copy", "n")[1]
-        self.assertIn("(already set on this computer)", out)
-        self.sv("mock edit copy --secret-to npm_token=elsewhere.example.net")
-        out = self.sv("approve copy", "n")[1]
-        self.assertIn("! secret  npm_token -> elsewhere.example.net", out)
-        self.assertIn("other projects send it to registry.npmjs.org only", out)
-
-    def test_human_names(self):
-        self.sv("add git@git.example.com:team/blog.git", "y|v|v")
-        self.assertIn("human@blog:/work$", self.sv("mock ssh blog.human.sekimore")[1])
-        self.sv("mock in blog.human docker compose up -d")
-        self.assertIn("http://web.blog.human.localhost:8800/", self.sv("port ls blog")[1])
-        self.assertIn("ssh-remote+blog.human.sekimore", self.sv("code blog --human")[1])
-        self.assertEqual(self.sv("mock ssh human.blog.sekimore")[0], 1)
-        self.assertEqual(self.sv("mock edit blog --port human=1")[0], 1)
-
-    def test_bad_input_is_refused_in_one_line_not_a_traceback(self):
-        self.sv("add notes --yes")
-        for line in ("set notes.cpus abc", "set notes.memory 0", "set defaults.cpus x", "mock edit notes --port bad",
+    def test_bad_input_is_refused_not_a_traceback(self):
+        self.sv("init notes")
+        for line in ("config notes.cpus abc", "config notes.memory 0", "config defaults.cpus x", "mock edit notes --port bad",
                      "mock edit notes --schema x", "mock edit notes --secret-to x", "mock in notes.human ls",
-                     "mock in notes curl", "where notes nope", "update --to 9", "rename notes notes", "add Bad_Name"):
+                     "mock in notes curl", "config --show-origin notes nope", "update --to 9", "rename notes notes",
+                     "init Bad_Name", "config updates.auto maybe", "destroy", "ls extra"):
             code, out = self.sv(line)
             self.assertEqual(code, 1, line)
             self.assertNotIn("Traceback", out, line)
+        self.assertEqual(self.sv("frobnicate")[0], 2)
+
+    def test_declined_rules_mean_no_network_and_no_secret_prompt(self):
+        code, out = self.sv("clone git@git.example.com:team/shop.git", "n|typed-too-early")
+        self.assertIn("==> sekimore-vm: fetching", out)                 # the first command sets up
+        self.assertNotIn("secret npm_token", out)                       # no value asked for unapproved rules
+        self.assertIn("==> shop: up, no network", out)
+        self.assertIn("hint: sekimore-vm approve shop", out)
+        self.assertIn("shop: config.yml not approved: no network", self.sv("status")[1])
+        self.assertRegex(self.sv("secret ls")[1], r"npm_token +no +shop")
+
+    def test_diff_shows_what_approve_would_ask_and_changes_nothing(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.assertEqual(self.sv("diff shop"), (0, ""))
+        self.assertEqual(self.sv("approve shop"), (0, "nothing to approve"))
+        self.sv("mock edit shop --allow example.org")
+        code, out = self.sv("diff shop")
+        self.assertRegex(out, r"^--- shop: approved \w{7}\n\+\+\+ shop: \.sekimore/config\.yml\n\+allow   example\.org$")
+        self.assertIn("config.yml changed", self.sv("status")[1])       # diff did not approve
+
+    def test_secret_values_are_never_printed(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|hunter2-value")
+        self.sv("secret set npm_token --project shop", "other-value")
+        for line in ("status", "secret ls", "config --show-origin shop", "inspect shop", "ls -a -v", "config --list",
+                     "destroy shop --yes", "secret ls"):
+            out = self.sv(line)[1]
+            self.assertNotIn("hunter2", out, line)
+            self.assertNotIn("other-value", out, line)
+        self.assertEqual(self.sv("secret ls"), (0, "NAME  SET  USED BY"))   # destroying the last user leaves none
+
+    def test_shared_secret_survives_while_another_project_uses_it(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.sv("clone git@git.example.com:team/blog.git", "y|")
+        self.sv("destroy shop", "shop")
+        out = self.sv("secret ls")[1]
+        self.assertRegex(out, r"npm_token +yes +blog")
+        self.assertRegex(out, r"deploy_token +no +blog")
+
+    def test_a_known_secret_sent_somewhere_new_is_flagged_at_approval(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.sv("clone git@git.example.com:team/shop.git copy", "n")
+        self.sv("mock edit copy --secret-to npm_token=elsewhere.example.net")
+        out = self.sv("diff copy")[1]
+        self.assertIn("+secret  npm_token -> elsewhere.example.net (agent)", out)
+        self.assertIn("warning: npm_token is already set here; other projects send it to registry.npmjs.org", out)
+
+    def test_human_names(self):
+        self.sv("clone git@git.example.com:team/blog.git", "y|v|v")
+        self.assertEqual(self.sv("mock ssh blog.human.sekimore")[1], "human@blog:/work$")
+        self.assertEqual(self.sv("ssh blog --human")[1], "human@blog:/work$")
+        self.assertEqual(self.sv("ssh blog")[1], "agent@blog:/work$")
+        self.sv("mock in blog.human docker compose up -d")
+        self.assertIn("http://web.blog.human.localhost:8800/", self.sv("port blog")[1])
+        self.assertIn("ssh-remote+blog.human.sekimore", self.sv("code blog --human -v")[1])
+        self.assertEqual(self.sv("mock ssh human.blog.sekimore")[0], 1)
+        self.assertEqual(self.sv("mock edit blog --port human=1")[0], 1)
 
     def test_the_app_updates_itself_only_where_no_running_work_is_cut(self):
-        self.sv("add one --yes")
-        self.sv("add two --yes")
-        out = self.sv("mock release 0.5.0")[1]
-        self.assertNotIn("updated itself", out)                       # something runs
-        self.assertIn("0.5.0 downloaded: used from the next start", self.sv("status")[1])
-        self.assertNotIn("updated itself", self.sv("stop one")[1])    # two still runs
-        self.assertIn("sekimore-vm 0.4.0", self.sv("version")[1])
-        out = self.sv("stop two")[1]                                  # the last one stops
-        self.assertIn("sekimore-vm updated itself: 0.4.0 -> 0.5.0", out)
-        self.assertIn("sekimore-vm 0.5.0, up to date", self.sv("status")[1])
+        self.sv("init one")
+        self.sv("init two")
+        self.assertNotIn("updated itself", self.sv("mock release 0.5.0")[1])     # something runs
+        self.assertIn("sekimore-vm 0.5.0 downloaded: used from the next up", self.sv("status")[1])
+        self.assertEqual(self.sv("halt one")[1], "one")                         # two still runs
+        self.assertEqual(self.sv("version")[1], "sekimore-vm 0.4.0")
+        self.assertEqual(self.sv("halt two")[1], "two\n==> sekimore-vm: updated itself, 0.4.0 -> 0.5.0")
+        self.assertEqual(self.sv("status")[1], "nothing to do")
 
     def test_a_release_while_idle_is_taken_at_once_and_a_bad_one_is_skipped(self):
-        self.sv("add one --yes")
-        self.sv("stop one")
-        self.assertIn("updated itself: 0.4.0 -> 0.5.0", self.sv("mock release 0.5.0")[1])
+        self.sv("init one")
+        self.sv("halt one")
+        self.assertIn("updated itself, 0.4.0 -> 0.5.0", self.sv("mock release 0.5.0")[1])
         self.sv("mock break 0.5.1")
-        out = self.sv("mock release 0.5.1")[1]
-        self.assertIn("0.5.1 did not pass its health check: staying on 0.5.0", out)
-        self.assertIn("0.5.1 failed its health check here and is skipped", self.sv("status")[1])
-        self.assertEqual(self.sv("start one")[1], "one: running (4G, 2 CPU)")   # not tried again
+        self.assertIn("warning: sekimore-vm 0.5.1 failed its health check; staying on 0.5.0", self.sv("mock release 0.5.1")[1])
+        self.assertEqual(self.sv("up one")[1], "one")                           # not tried again
+        self.assertEqual(self.sv("update")[1], "already up to date")
 
     def test_automatic_updates_can_be_turned_off(self):
         self.sv("setup")
-        self.assertIn("Nothing changes until: sekimore-vm update", self.sv("set updates.auto off")[1])
+        self.assertEqual(self.sv("config updates.auto off"), (0, ""))
         self.assertNotIn("updated itself", self.sv("mock release 0.5.0")[1])
-        self.assertIn("0.5.0 is out (automatic updates are off): sekimore-vm update", self.sv("status")[1])
-        self.sv("add one --yes")
-        self.assertIn("sekimore-vm 0.4.0", self.sv("version")[1])
-        out = self.sv("update", "n")[1]
-        self.assertIn("Restart what runs now? [y/N] n", out)
-        self.assertIn("Nothing changed.", out)
-        self.assertIn("updated itself: 0.4.0 -> 0.5.0", self.sv("set updates.auto on")[1] + self.sv("stop one")[1])
+        self.assertEqual(self.sv("status")[1], 'sekimore-vm 0.5.0 is out\n  (use "sekimore-vm update")')
+        self.sv("init one")
+        self.assertEqual(self.sv("update", "n")[1], "restart 1 running project now? [y/N] n")
+        self.assertEqual(self.sv("version")[1], "sekimore-vm 0.4.0")
+        self.sv("halt one")
+        self.assertEqual(self.sv("update")[1], "updated to 0.5.0")              # nothing runs: no question
 
-    def test_where_names_the_layer_of_each_rule(self):
-        self.sv("add git@git.example.com:team/shop.git", "y|v")
-        self.sv("set ceiling.deny_domains github.com")
-        out = self.sv("where shop")[1]
-        self.assertRegex(out, r"allow +deb\.debian\.org +app 0\.4\.0, built in")
-        self.assertRegex(out, r"allow +registry\.npmjs\.org +project: \.sekimore/config\.yml, approved \w{7}\n")
-        self.assertRegex(out, r"allow +github\.com +project: .*; cut by the ceiling")
-        self.assertRegex(out, r"deny +github\.com +ceiling: host config \[ceiling\]")
-        self.assertRegex(out, r"environment +sshd, docker, sync agent +app 0\.4\.0, added on top at build")
+    def test_show_origin_names_the_layer_of_each_rule(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.sv("config ceiling.deny_domains github.com")
+        out = self.sv("config --show-origin shop")[1]
+        self.assertRegex(out, r"app:0\.4\.0 +allow=deb\.debian\.org")
+        self.assertRegex(out, r"project:\.sekimore/config\.yml@\w{7} +allow=registry\.npmjs\.org\n")
+        self.assertRegex(out, r"project:.* +allow=github\.com \(cut by the ceiling\)")
+        self.assertRegex(out, r"ceiling:~/\.config/sekimore-vm/config\.toml +deny=github\.com")
+        self.assertRegex(out, r"app:0\.4\.0 +environment\.layer=sshd, docker, sync agent")
+        self.assertRegex(self.sv("config --show-origin shop memory")[1], r"^host:.*\[defaults\] +memory=4G$")
 
     def test_a_repo_without_our_files_gets_nothing_written_and_nothing_to_approve(self):
-        code, out = self.sv("add git@git.example.com:team/tool.git")   # no answer is needed
+        code, out = self.sv("clone git@git.example.com:team/tool.git")          # no answer is needed
         self.assertEqual(code, 0)
-        self.assertNotIn("Approve?", out)
-        self.assertIn("nothing is written into it", out)
-        self.assertNotIn("not pushed", self.sv("remove tool", "x")[1])   # so the repo has no change of ours
-        self.sv("mock edit tool --allow example.org")                  # the project adds its own rules later
-        self.assertIn("sekimore-vm approve tool", self.sv("status")[1])
+        self.assertNotIn("approve?", out)
+        self.assertNotIn("warning:", self.sv("destroy tool", "x")[1])           # so the repo has no change of ours
+        self.sv("mock edit tool --allow example.org")                           # the project adds its own rules later
+        self.assertIn('(use "sekimore-vm approve tool")', self.sv("status")[1])
 
-    def test_remove_needs_the_name(self):
-        self.sv("add notes", "y")
-        self.assertIn("Nothing removed.", self.sv("remove notes", "y")[1])
-        self.assertIn("notes", self.sv("status")[1])
-
-    def test_memory_limit_refuses_and_names_the_way_out(self):
-        self.sv("setup")
-        self.sv("set limits.memory 6G")
-        self.sv("add one", "y")
-        code, out = self.sv("add two", "y")
-        self.assertIn("two: does not fit. It needs 4G; 1G of 6G is free", out)
-        self.assertIn("sekimore-vm start two", out)
-        self.assertEqual(self.sv("start two")[0], 1)
-        self.sv("stop one")
-        self.assertEqual(self.sv("start two")[0], 0)
+    def test_inspect_is_json_about_one_project(self):
+        import json
+        self.sv("clone git@git.example.com:team/blog.git", "y|")
+        info = json.loads(self.sv("inspect blog")[1])
+        self.assertEqual(info["Secrets"], {"deploy_token": "missing", "npm_token": "missing"})
+        self.assertEqual(info["Ssh"]["human"], "blog.human.sekimore")
+        self.assertEqual(info["Rules"]["app"], ["deb.debian.org"])
+        self.assertIn({"what": "secret npm_token missing", "use": "sekimore-vm secret set npm_token"}, info["Needs"])
+        self.assertIn("build: FROM debian:13", self.sv("logs blog")[1])
 
     def test_old_app_refuses_a_newer_file_and_unknown_keys(self):
-        self.sv("add git@git.example.com:team/shop.git", "y|v")
-        self.run_args(["mock", "edit", "shop", "--allow-url", "https://x.example.com/"])
-        code, out = self.sv("approve shop --yes")
-        self.assertEqual(code, 1)
-        self.assertIn("does not know", out)
-        self.assertIn("no released app reads schema 2 yet", out)
-        self.assertIn("file needs a newer app", self.sv("status")[1])
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.sv("mock edit shop --allow-url https://x.example.com/")
+        self.assertEqual(self.sv("approve shop --yes"), (1, "error: shop: .sekimore/config.yml needs a newer app"))
+        self.assertEqual(self.sv("status")[1], "shop: config.yml needs a newer app")   # no released app reads it: no command
 
     def test_folder_project_and_moved_folder(self):
-        code, out = self.sv("add ~/code/Tool --yes")
-        self.assertIn("tool: copied ~/code/Tool", out)
-        self.assertIn("~/code/Tool", self.sv("where tool folder")[1])
+        self.assertIn("==> tool: copying ~/code/Tool", self.sv("init ~/code/Tool")[1])
+        self.assertRegex(self.sv("config --show-origin tool folder")[1], r"\[projects\.tool\] +folder=~/code/Tool")
         self.sv("mock folder-gone tool")
-        self.assertIn("sekimore-vm set tool.folder <path>", self.sv("status")[1])
-        self.sv("set tool.folder ~/work/tool")
-        self.assertNotIn("set tool.folder", self.sv("status")[1])
+        self.assertIn('(use "sekimore-vm config tool.folder <path>")', self.sv("status")[1])
+        self.sv("config tool.folder ~/work/tool")
+        self.assertEqual(self.sv("status")[1], "nothing to do")
 
-    def test_setting_a_vm_size_asks_for_one_restart(self):
-        self.sv("add notes --yes")
-        self.assertIn("In effect after: sekimore-vm restart notes", self.sv("set notes.memory 8G")[1])
-        self.assertIn("sekimore-vm restart notes", self.sv("status")[1])
-        self.assertIn("8G", self.sv("restart notes")[1])
-        self.assertIn("host config [projects.notes]", self.sv("where notes memory")[1])
+    def test_setting_a_vm_size_hints_one_reload(self):
+        self.sv("init notes")
+        self.assertEqual(self.sv("config notes.memory 8G")[1], "hint: sekimore-vm reload notes")
+        self.assertIn('(use "sekimore-vm reload notes")', self.sv("status")[1])
+        self.sv("reload notes")
+        self.assertRegex(self.sv("ls -v")[1], r"notes .* 8G")
+        self.assertRegex(self.sv("config --show-origin notes memory")[1], r"\[projects\.notes\] +memory=8G")
 
-    def test_remove_all_and_rollback_without_history(self):
-        self.sv("add one --yes")
-        self.sv("add two --yes")
-        self.assertIn("Nothing to roll back to", self.sv("update --rollback")[1])
-        self.assertIn("Nothing removed.", self.sv("remove --all", "one")[1])
-        out = self.sv("remove --all", "remove-all")[1]
-        self.assertIn("one: removed", out)
-        self.assertIn("two: removed", out)
-        self.assertIn("No projects yet", self.sv("status")[1])
+    def test_destroy_needs_the_name_and_rollback_needs_history(self):
+        self.sv("init notes")
+        self.assertEqual(self.sv("destroy notes", "y"), (1, "type the project name to destroy it: y\nerror: notes: not destroyed"))
+        self.assertEqual(self.sv("ls -q"), (0, "notes"))
+        self.assertEqual(self.sv("update --rollback")[0], 1)
 
 
 if __name__ == "__main__":

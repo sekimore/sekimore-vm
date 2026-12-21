@@ -77,7 +77,7 @@ update is a manual, multi-step change per project. Here the line is drawn once:
 | The app under development | nothing | `compose.yaml` |
 
 - **Rules in effect = the app's built-in rules + the project's approved `config.yml`, cut by the
-  host's ceiling.** `sekimore-vm where` names the layer of every rule: app, project or ceiling.
+  host's ceiling.** `sekimore-vm config --show-origin` names the layer of every rule: app, project or ceiling.
 - **The app's layer is added at build time**, after the project's Dockerfile, as static binaries
   copied into one folder (`/opt/sekimore`), so it needs no package manager and no particular
   libc on the base. An app update replaces the layer at the VM's next start and never asks for
@@ -92,11 +92,11 @@ update is a manual, multi-step change per project. Here the line is drawn once:
 | Layer | Owner | Lives in | A change takes effect |
 |---|---|---|---|
 | Built-in rules, the dev container's app layer | the app | the app | with the app's update |
-| VM size, limits, ceiling, folders | host config | this computer | sizes: one `restart`. The rest: at once |
+| VM size, limits, ceiling, folders | host config | this computer | sizes: one `reload`. The rest: at once |
 | Secret values | keychain | this computer | at the next request |
 | Destinations, base images, secret destinations | `.sekimore/config.yml` | repo | after `approve`, at once, no restart |
 | Port names (`ports:`) | `.sekimore/config.yml` | repo | at once, no approval: a name cannot widen access |
-| Dev container | `.sekimore/Dockerfile` | repo | agent VM: built in the background, used from the next `restart`. Human VM: after `approve` |
+| Dev container | `.sekimore/Dockerfile` | repo | agent VM: built in the background, used from the next `reload`. Human VM: after `approve` |
 | The app under development | `compose.yaml` | repo | `docker compose up` inside the dev container. The app does nothing |
 
 Nothing is written twice:
@@ -106,6 +106,45 @@ Nothing is written twice:
 - No image name, tag or version of the app's own parts appears in any project file.
 - A VM's size is in the host config only. A secret's value is in the keychain only.
 - There is no `devcontainer.json`. The dev container is the Dockerfile, reached over ssh.
+
+## The commands
+
+The verbs and the output are the ones people already know from git, Vagrant and Docker.
+
+| Command | From | Does |
+|---|---|---|
+| `clone <git-url> [name] [-b branch]` | git | a project from a repo: clone, show its requests, bring it up |
+| `init <name>` / `init <folder> [name]` | git | a new empty project, or one from a folder on the host |
+| `status [project ...]` | git | only what needs you, each with `(use "...")`; `nothing to do` otherwise |
+| `diff <project>` | git | what waits for approval, as a diff |
+| `approve <project> [--restore]` | (`git diff`, then a question) | the same diff, then `approve? [y/N]` |
+| `config <key> [value]`, `config --list` | git | read or write the host config; silent on write |
+| `config --show-origin <project> [key]` | git | every value in effect with the layer it comes from |
+| `up` / `halt` / `reload <project>` | Vagrant | start, stop, restart; prints the name |
+| `ssh <project> [--human]` | Vagrant | the same as `ssh <project>.sekimore` |
+| `destroy <project>` | Vagrant | delete the project's VMs and disk; the answer is its name |
+| `ls [-a] [-q] [--format T]` | Docker (`ps`) | the table of projects: running ones, `-a` all, `-q` names only |
+| `inspect <project>` | Docker | everything about one project, as JSON |
+| `logs <project>` | Docker | the dev container's build and start |
+| `port <project>` | Docker | what listens, as URLs |
+| `secret ls` / `set` / `rm` | Docker | names and whether set; never a value |
+| `rename <project> <new-name>` | Docker | |
+| `code <project> [--human]`, `open <project> [name]` | | VS Code over Remote-SSH; the browser |
+| `setup`, `doctor`, `update`, `version` | | the app itself |
+
+Output, the same everywhere:
+
+- **Success is quiet.** Nothing where git prints nothing (`config`, `approve`, `secret set`,
+  `rename`), the name where Docker prints the name (`up`, `halt`, `reload`), one result line
+  from `update`.
+- **`==> name: ...`** lines, Vagrant's, only for what takes long: fetching, cloning, building.
+- **Tables only from list commands**: `ls`, `secret ls`, `port`. No other command prints a list
+  of projects, a plan or a status as a side effect.
+- **Errors**: one `error:` line and one `hint:` line with the command that fixes it.
+- **Detail only when asked**: `-v`, `inspect`, `--format`, `config --show-origin`. Memory and
+  CPU counts appear there, and in an error when they are its cause, and nowhere else.
+- **A question only where there is a decision**: an approval, restarting running projects,
+  going back a version, destroying.
 
 ## Journeys
 
@@ -128,53 +167,40 @@ brew install sekimore/tap/sekimore-vm        # or: curl -fsSL <release-url>/inst
 
 ```console
 $ sekimore-vm setup
-First run: fetching what the app runs (once; no admin rights):
-  VM base image   182 MB  done in 14 s
-  gateway image   241 MB  done in 19 s
-ssh: made a key for this computer and added one line at the top of ~/.ssh/config:
-  Include ~/.config/sekimore-vm/ssh_config
-limits.memory = 16G (half of this computer's memory): all VMs together stay under it.
-Checks:
-  ok  virtualization: available to this user, no admin rights needed
-  ok  bundled with the app: vfkit, gvproxy (same version, 0.4.0)
-  ok  images: VM base 0.4.0, gateway 0.4.0
-  ok  ssh: key present, Include line at the top of ~/.ssh/config
-  ok  browser: *.localhost names resolve to this computer
-Ready. Add a project: sekimore-vm add <git-url | folder | new-name>
+==> sekimore-vm: fetching the VM base image and the gateway image (423 MB)
+==> sekimore-vm: adding to ~/.ssh/config: Include ~/.config/sekimore-vm/ssh_config
 ```
 
-- The two images are the only large download, shown with size and time.
+- The two images are the only large download.
 - The ssh line is added once and announced. The file it includes is the app's; the person's own
   entries are never edited.
-- `sekimore-vm doctor` prints the same checks at any later time.
-- Skipping `setup` is fine: the first `add` runs it.
+- `sekimore-vm doctor` lists the checks.
+- Skipping `setup` is fine: the first `clone` or `init` runs it.
 
 ### 2. New project
 
-**Steps: 1** from a URL, a folder or a name to "ssh in / VS Code open". The approval and the
+**Steps: 1** (`clone` or `init`) from a URL, a folder or a name to "ssh in / VS Code open". The approval and the
 secret prompt are inline.
 
 A teammate's repo that already has both files:
 
 ```console
-$ sekimore-vm add git@git.example.com:team/shop.git
-shop: cloned git@git.example.com:team/shop.git (branch main) onto a new VM disk
-shop: .sekimore/config.yml (schema 1), rules for the gateway:
-  + image   debian:13  (base image)
-  + allow   github.com
-  + allow   registry.npmjs.org
-  + secret  npm_token -> registry.npmjs.org (Authorization header, agent wire)
-shop: .sekimore/Dockerfile, environment for the human VM (checks: ok):
-  + FROM debian:13
-  + RUN apt-get update && apt-get install -y git nodejs npm
-Approve? [y/N] y
-shop: rules 2e7e2bf approved
-shop: Dockerfile 99406e6 approved for the human VM
-shop: secret npm_token is not on this computer. Value (not shown; Enter to skip):
-shop: secret npm_token saved in the keychain
-shop: built the dev container: .sekimore/Dockerfile, then the app's layer (sshd, docker, sync agent)
-shop: running (4G, 2 CPU)
-Get in: ssh shop.sekimore   or   sekimore-vm code shop
+$ sekimore-vm clone git@git.example.com:team/shop.git
+==> shop: cloning
+--- /dev/null
++++ shop: .sekimore/config.yml
++image   debian:13
++allow   github.com
++allow   registry.npmjs.org
++secret  npm_token -> registry.npmjs.org (agent)
+--- /dev/null
++++ shop: .sekimore/Dockerfile
++FROM debian:13
++RUN apt-get update && apt-get install -y git nodejs npm
+approve? [y/N] y
+secret npm_token (Enter to skip):
+==> shop: building
+==> shop: up (ssh shop.sekimore)
 ```
 
 - Only the project's own rules are in the file and on screen. The app's built-in rules and the
@@ -183,31 +209,22 @@ Get in: ssh shop.sekimore   or   sekimore-vm code shop
   is a request, here and at every later change.
 - The Dockerfile is shown too: the human VM, where you have more rights, is built only from a
   Dockerfile you have seen (Issue #9).
-- A secret the repo names and this computer already has is marked as such, and flagged when
-  this project would send it somewhere other projects do not.
+- A secret this computer already has gets a `warning:` line when this project would send it
+  somewhere other projects do not.
 - A secret the repo names and this computer lacks is asked for on the spot. Enter skips it;
   `status` then keeps showing the one command that fixes it.
 
-A repo that has neither file, and a brand-new project (`sekimore-vm add <folder>` works the
+A repo that has neither file, and a brand-new project (`sekimore-vm init <folder>` works the
 same way for a folder on the host):
 
 ```console
-$ sekimore-vm add git@git.example.com:team/tool.git
-tool: cloned git@git.example.com:team/tool.git (branch main) onto a new VM disk
-tool: no .sekimore/ there, and nothing is written into it. It runs on what the app brings:
-  the default environment, and the built-in rules (deb.debian.org).
-  For more, the project adds its own .sekimore/config.yml or .sekimore/Dockerfile.
-tool: built the dev container: the app's default environment
-tool: running (4G, 2 CPU)
-Get in: ssh tool.sekimore   or   sekimore-vm code tool
-$ sekimore-vm add notes
-notes: new empty project (git init) on a new VM disk
-notes: no .sekimore/ there, and nothing is written into it. It runs on what the app brings:
-  the default environment, and the built-in rules (deb.debian.org).
-  For more, the project adds its own .sekimore/config.yml or .sekimore/Dockerfile.
-notes: built the dev container: the app's default environment
-notes: running (4G, 2 CPU)
-Get in: ssh notes.sekimore   or   sekimore-vm code notes
+$ sekimore-vm clone git@git.example.com:team/tool.git
+==> tool: cloning
+==> tool: building
+==> tool: up (ssh tool.sekimore)
+$ sekimore-vm init notes
+==> notes: building
+==> notes: up (ssh notes.sekimore)
 ```
 
 - Nothing is written into the repo, and there is nothing to approve: the project runs on the
@@ -219,27 +236,25 @@ Get in: ssh notes.sekimore   or   sekimore-vm code notes
 
 ```console
 $ ssh shop.sekimore
-agent@shop:/work$    (the agent's dev container: the AI's network rules)
+agent@shop:/work$
 $ sekimore-vm code shop
-Opening VS Code, window "shop [agent]": code --remote ssh-remote+shop.sekimore /work
 ```
 
 - `ssh <project>.sekimore` lands in the agent's dev container, not in the VM around it.
   `ssh <project>.human.sekimore` lands in the human VM. Same names for VS Code Remote-SSH.
 - The prompt says where you are (`agent@shop`, `human@shop`), and so does the VS Code window
-  title.
+  title. `sekimore-vm ssh shop [--human]` is the same thing spelled Vagrant's way.
 - The VM itself is entered only to debug the app: `sekimore-vm debug shell <project>` (not in
   the mock). It has no ssh name, so nobody ends up there by habit.
 
 A stopped project starts when you connect:
 
 ```console
-$ sekimore-vm stop shop
-shop: stopped (its disk stays)
+$ sekimore-vm halt shop
+shop
 $ ssh shop.sekimore
-shop: stopped. Starting it for this connection ...
-shop: running (4G, 2 CPU)
-agent@shop:/work$    (the agent's dev container: the AI's network rules)
+==> shop: starting
+agent@shop:/work$
 ```
 
 ### 4. Several projects at once
@@ -248,81 +263,89 @@ agent@shop:/work$    (the agent's dev container: the AI's network rules)
 command in the wrong terminal cannot hit the wrong one.
 
 ```console
-$ sekimore-vm add git@git.example.com:team/blog.git
-blog: cloned git@git.example.com:team/blog.git (branch main) onto a new VM disk
-blog: .sekimore/config.yml (schema 1), rules for the gateway:
-  + image   debian:13  (base image)
-  + allow   github.com
-  + allow   registry.npmjs.org
-  + allow   deploy.example.com  (human VM only)
-  + secret  deploy_token -> deploy.example.com (Authorization header, human wire)
-  + secret  npm_token -> registry.npmjs.org (Authorization header, agent wire)  (already set on this computer)
-blog: .sekimore/Dockerfile, environment for the human VM (checks: ok):
-  + FROM debian:13
-  + RUN apt-get update && apt-get install -y git hugo
-Approve? [y/N] y
-blog: rules 585dbf5 approved
-blog: Dockerfile 0b35aaf approved for the human VM
-blog: secret deploy_token is not on this computer. Value (not shown; Enter to skip):
-blog: secret deploy_token is missing: sekimore-vm secret set deploy_token
-blog: does not fit. It needs 4G; 3G of 16G is free (limits.memory).
-  running: gateway 1G, notes 4G, shop 4G, tool 4G
-  make room:        sekimore-vm stop <project>
-  or raise the cap: sekimore-vm set limits.memory 17G
-blog: added, but stopped. When there is room: sekimore-vm start blog
-Get in: ssh blog.sekimore   or   sekimore-vm code blog
-$ sekimore-vm stop tool notes
-tool: stopped (its disk stays)
-notes: stopped (its disk stays)
-$ sekimore-vm start blog
-blog: running (4G, 2 CPU)
+$ sekimore-vm clone git@git.example.com:team/blog.git
+==> blog: cloning
+--- /dev/null
++++ blog: .sekimore/config.yml
++image   debian:13
++allow   github.com
++allow   registry.npmjs.org
++allow   deploy.example.com (human VM only)
++secret  deploy_token -> deploy.example.com (human)
++secret  npm_token -> registry.npmjs.org (agent)
+--- /dev/null
++++ blog: .sekimore/Dockerfile
++FROM debian:13
++RUN apt-get update && apt-get install -y git hugo
+approve? [y/N] y
+secret deploy_token (Enter to skip):
+hint: sekimore-vm secret set deploy_token
+error: blog: not enough memory (3G free, needs 4G)
+hint: sekimore-vm halt <project>
+$ sekimore-vm halt tool notes
+tool
+notes
+$ sekimore-vm up blog
+==> blog: building
+blog
 ```
 
 - All running VMs together stay under `limits.memory`. A project that does not fit is not
-  started, and nothing else is stopped for you: the message names the two ways out.
+  started, and nothing else is stopped for you. This is the one place memory is mentioned
+  unasked: it is the cause.
 - CPUs are shared, not reserved: a VM uses at most its `cpus`, and a busy one slows the others.
 
 The same repo twice (a second branch, a second copy) is a second project with its own name,
 VMs, folder and approvals:
 
 ```console
-$ sekimore-vm add git@git.example.com:team/shop.git
-shop: already a project here (git@git.example.com:team/shop.git, branch main).
-  For a second copy, give it its own name:
-  sekimore-vm add git@git.example.com:team/shop.git --name shop-2
-$ sekimore-vm add git@git.example.com:team/shop.git --name shop-fix --branch fix
-shop-fix: cloned git@git.example.com:team/shop.git (branch fix) onto a new VM disk
-shop-fix: .sekimore/config.yml (schema 1), rules for the gateway:
-  + image   debian:13  (base image)
-  + allow   github.com
-  + allow   registry.npmjs.org
-  + secret  npm_token -> registry.npmjs.org (Authorization header, agent wire)  (already set on this computer)
-shop-fix: .sekimore/Dockerfile, environment for the human VM (checks: ok):
-  + FROM debian:13
-  + RUN apt-get update && apt-get install -y git nodejs npm
-Approve? [y/N] y
-shop-fix: rules 2e7e2bf approved
-shop-fix: Dockerfile 99406e6 approved for the human VM
-shop-fix: built the dev container: .sekimore/Dockerfile, then the app's layer (sshd, docker, sync agent)
-shop-fix: running (4G, 2 CPU)
-Get in: ssh shop-fix.sekimore   or   sekimore-vm code shop-fix
+$ sekimore-vm clone git@git.example.com:team/shop.git
+error: shop: already a project here
+hint: sekimore-vm clone git@git.example.com:team/shop.git shop-2
+$ sekimore-vm clone git@git.example.com:team/shop.git shop-fix -b fix
+==> shop-fix: cloning
+--- /dev/null
++++ shop-fix: .sekimore/config.yml
++image   debian:13
++allow   github.com
++allow   registry.npmjs.org
++secret  npm_token -> registry.npmjs.org (agent)
+--- /dev/null
++++ shop-fix: .sekimore/Dockerfile
++FROM debian:13
++RUN apt-get update && apt-get install -y git nodejs npm
+approve? [y/N] y
+==> shop-fix: building
+==> shop-fix: up (ssh shop-fix.sekimore)
 ```
 
-One view of everything, with the next command per project:
+The list, when asked for, and with `-a -v` everything about every project:
+
+```console
+$ sekimore-vm ls
+NAME      STATUS
+blog      running
+shop      running
+shop-fix  running
+$ sekimore-vm ls -a -v
+NAME      STATUS   FROM             RULES     ENV                 MEMORY  CPUS
+blog      running  team/blog @main  585dbf5   Dockerfile 0b35aaf  4G      2
+notes     stopped  (new here)       app only  app default         4G      2
+shop      running  team/shop @main  2e7e2bf   Dockerfile 99406e6  4G      2
+shop-fix  running  team/shop @fix   2e7e2bf   Dockerfile 99406e6  4G      2
+tool      stopped  team/tool @main  app only  app default         4G      2
+```
+
+What needs action, across all projects:
 
 ```console
 $ sekimore-vm status
-sekimore-vm 0.4.0, up to date. Memory: 13G of 16G in use.
-PROJECT   FROM             VM       RULES             ENV          NEXT
-blog      team/blog @main  running  approved 585dbf5  current      sekimore-vm secret set deploy_token
-notes     (new here)       stopped  app rules only    app default  -
-shop      team/shop @main  running  approved 2e7e2bf  current      -
-shop-fix  team/shop @fix   running  approved 2e7e2bf  current      -
-tool      team/tool @main  stopped  app rules only    app default  -
+blog: secret deploy_token missing
+  (use "sekimore-vm secret set deploy_token")
 $ sekimore-vm secret set deploy_token
-Value for deploy_token (not shown, not kept in any file):
-deploy_token: saved in the keychain, shared by every project that names it.
-Used from the next request by: blog. No restart.
+value:
+$ sekimore-vm status
+nothing to do
 ```
 
 ### 5. Change a rule
@@ -331,86 +354,74 @@ Used from the next request by: blog. No restart.
 
 ```console
 $ sekimore-vm mock edit shop --allow api.example.com
-(mock) shop, in the repo: .sekimore/config.yml: + allow_domains: api.example.com
+(mock) shop: .sekimore/config.yml: + allow_domains: api.example.com
 $ sekimore-vm status
-sekimore-vm 0.4.0, up to date. Memory: 13G of 16G in use.
-PROJECT   FROM             VM       RULES                  ENV          NEXT
-blog      team/blog @main  running  approved 585dbf5       current      -
-notes     (new here)       stopped  app rules only         app default  -
-shop      team/shop @main  running  2e7e2bf, file changed  current      sekimore-vm approve shop
-shop-fix  team/shop @fix   running  approved 2e7e2bf       current      -
-tool      team/tool @main  stopped  app rules only         app default  -
+shop: config.yml changed
+  (use "sekimore-vm approve shop")
 $ sekimore-vm approve shop
-shop: .sekimore/config.yml (schema 1), rules for the gateway:
-  + allow   api.example.com
-Approve? [y/N] y
-shop: rules 08b0e49 approved, in effect now (no restart)
+--- shop: approved 2e7e2bf
++++ shop: .sekimore/config.yml
++allow   api.example.com
+approve? [y/N] y
 ```
 
 Where a value comes from:
 
 ```console
-$ sekimore-vm where shop
-KEY                   VALUE                            FROM
-allow                 deb.debian.org                   app 0.4.0, built in
-image                 debian:13                        project: .sekimore/config.yml, approved 08b0e49
-allow                 github.com                       project: .sekimore/config.yml, approved 08b0e49
-allow                 registry.npmjs.org               project: .sekimore/config.yml, approved 08b0e49
-allow                 api.example.com                  project: .sekimore/config.yml, approved 08b0e49
-secrets.npm_token.to  registry.npmjs.org (agent wire)  project: .sekimore/config.yml, approved 08b0e49
-secrets.npm_token     (set)                            keychain, shared value
-ports.admin           9000                             project: .sekimore/config.yml (port names need no approval)
-environment           Dockerfile 99406e6               project: .sekimore/Dockerfile
-environment           sshd, docker, sync agent         app 0.4.0, added on top at build
-memory                4G                               host config [defaults]
-cpus                  2                                host config [defaults]
-folder                (not synced to the host)         built in
-limits.memory         16G                              host config [limits]
-Host config: ~/.config/sekimore-vm/config.toml
+$ sekimore-vm config --show-origin shop
+app:0.4.0                                          allow=deb.debian.org
+project:.sekimore/config.yml@08b0e49               image=debian:13
+project:.sekimore/config.yml@08b0e49               allow=github.com
+project:.sekimore/config.yml@08b0e49               allow=registry.npmjs.org
+project:.sekimore/config.yml@08b0e49               allow=api.example.com
+project:.sekimore/config.yml@08b0e49               secret.npm_token.to=registry.npmjs.org (agent)
+keychain                                           secret.npm_token=(set, shared)
+project:.sekimore/config.yml                       port.admin=9000
+project:.sekimore/Dockerfile                       environment=99406e6
+app:0.4.0                                          environment.layer=sshd, docker, sync agent
+host:~/.config/sekimore-vm/config.toml [defaults]  memory=4G
+host:~/.config/sekimore-vm/config.toml [defaults]  cpus=2
 ```
 
 The ceiling is the host's last word. A project file cannot open what it denies:
 
 ```console
-$ sekimore-vm set ceiling.deny_domains gist.github.com
-ceiling.deny_domains = gist.github.com (~/.config/sekimore-vm/config.toml). No project file can open these.
+$ sekimore-vm config ceiling.deny_domains gist.github.com
 $ sekimore-vm mock edit blog --allow gist.github.com
-(mock) blog, in the repo: .sekimore/config.yml: + allow_domains: gist.github.com
+(mock) blog: .sekimore/config.yml: + allow_domains: gist.github.com
 $ sekimore-vm approve blog
-blog: .sekimore/config.yml (schema 1), rules for the gateway:
-  ! allow   gist.github.com  (over your ceiling: stays blocked)
-Approve? [y/N] y
-blog: rules 75fb2cc approved, in effect now (no restart)
+--- blog: approved 585dbf5
++++ blog: .sekimore/config.yml
++allow   gist.github.com
+warning: gist.github.com stays blocked by your ceiling
+approve? [y/N] y
 ```
 
 ### 6. The environment: Dockerfile and compose
 
-**Steps: 1 for the agent VM** (`restart`, when you choose), **1 more for the human VM**
+**Steps: 1 for the agent VM** (`reload`, when you choose), **1 more for the human VM**
 (`approve`). Nobody runs a "rebuild".
 
 ```console
 $ sekimore-vm mock edit shop --dockerfile RUN apt-get install -y ripgrep
-(mock) shop, in the repo: .sekimore/Dockerfile: + RUN apt-get install -y ripgrep
+(mock) shop: .sekimore/Dockerfile: + RUN apt-get install -y ripgrep
 $ sekimore-vm status
-sekimore-vm 0.4.0, up to date. Memory: 13G of 16G in use.
-PROJECT   FROM             VM       RULES             ENV                                NEXT
-blog      team/blog @main  running  approved 75fb2cc  current                            -
-notes     (new here)       stopped  app rules only    app default                        -
-shop      team/shop @main  running  approved 08b0e49  new image ready; human VM: review  sekimore-vm approve shop
-                                                                                         sekimore-vm restart shop
-shop-fix  team/shop @fix   running  approved 2e7e2bf  current                            -
-tool      team/tool @main  stopped  app rules only    app default                        -
-$ sekimore-vm restart shop
-shop: running (4G, 2 CPU), dev container from the new Dockerfile
+shop: Dockerfile changed (human VM)
+  (use "sekimore-vm approve shop")
+shop: new Dockerfile built
+  (use "sekimore-vm reload shop")
+$ sekimore-vm reload shop
+==> shop: building
+shop
 $ sekimore-vm approve shop
-shop: .sekimore/Dockerfile, environment for the human VM (checks: ok):
-  + RUN apt-get install -y ripgrep
-Approve? [y/N] y
-shop: Dockerfile 803fe97 approved for the human VM (used at its next start)
+--- shop: approved 99406e6 (human VM)
++++ shop: .sekimore/Dockerfile
++RUN apt-get install -y ripgrep
+approve? [y/N] y
 ```
 
 - The agent VM builds the new image in the background as soon as the Dockerfile changes, under
-  the agent's network rules. The running container is not touched until `restart`, so no
+  the agent's network rules. The running container is not touched until `reload`, so no
   session is cut without being asked. A stopped project simply starts on the new image.
 - A build that fails leaves the old container running, and `status` says so.
 - The human VM keeps the Dockerfile you approved until you approve the new one.
@@ -421,12 +432,11 @@ The app under development:
 agent@shop:/work$ docker compose up -d
  Container work-db-1  Started
  Container work-web-1  Started
-$ sekimore-vm port ls shop
-NAME   PORT  VM     FROM                        URL
-web    3000  agent  compose service web         http://web.shop.localhost:8800/
-admin  9000  -      .sekimore/config.yml ports  (nothing listens)
+$ sekimore-vm port shop
+NAME  VM     URL
+web   agent  http://web.shop.localhost:8800/
 $ sekimore-vm open shop web
-Opening http://web.shop.localhost:8800/ in your browser.
+http://web.shop.localhost:8800/
 ```
 
 - A compose service that publishes a port gets `http://<service>.<project>.localhost:8800/`,
@@ -446,22 +456,18 @@ human VM about 2 s later, and the other way round.
 
 ```console
 $ sekimore-vm mock agent-work blog
-(mock) blog: the agent built the site into public/ on branch release. About 2 s later the human VM has it too.
+(mock) blog: the agent built the site into public/ on branch release
 agent@blog:/work$ curl -sI https://deploy.example.com/
 curl: (56) CONNECT tunnel failed, response 403
 sekimore-gw: deploy.example.com is allowed from blog's human VM only
 $ ssh blog.human.sekimore
-blog: human VM started (1G), from the Dockerfile you approved (0b35aaf)
-Human VM: your network rules. Nothing from the project folder runs by itself here
-(git hooks, .envrc and VS Code tasks are off): you run what you have read.
 human@blog:/work$
 human@blog:/work$ git commit -m release
 [release 4b1e7c2] release
-sekimore: .git/hooks/pre-commit was not run: hooks are off in the human VM.
-          Read it, then run it yourself if you want it: sh .git/hooks/pre-commit
+sekimore: skipped .git/hooks/pre-commit (hooks are off in the human VM)
 human@blog:/work$ curl -sI https://deploy.example.com/
 HTTP/2 200
-(mock) on the way out the gateway added the secret deploy_token; neither VM ever holds it
+(mock) the gateway added the secret deploy_token on the way out
 ```
 
 - The agent VM cannot reach the deploy host; the human VM can, and the gateway adds the token
@@ -474,9 +480,9 @@ The same app in both VMs has two URLs, and the list says which VM:
 ```console
 human@blog:/work$ docker compose up -d
  Container work-web-1  Started
-$ sekimore-vm port ls blog
-NAME  PORT  VM     FROM                 URL
-web   3000  human  compose service web  http://web.blog.human.localhost:8800/
+$ sekimore-vm port blog
+NAME  VM     URL
+web   human  http://web.blog.human.localhost:8800/
 ```
 
 A mass delete does not spread on its own:
@@ -485,13 +491,12 @@ A mass delete does not spread on its own:
 $ sekimore-vm mock mass-delete blog
 (mock) blog: the agent ran `rm -rf src/` (412 files)
 $ sekimore-vm approve blog
-blog: sync is paused: the agent's side deleted 412 files under src/.
-  Approving deletes them in the human VM and on the host too (they go to the sync history).
-  To bring them back instead: sekimore-vm approve blog --restore
-Approve? [y/N] n
-blog: not approved. Sync stays paused; nothing is deleted anywhere else.
+--- blog: synced
++++ blog: agent VM
+-src/ (412 files)
+approve? [y/N] n
+hint: sekimore-vm approve blog --restore
 $ sekimore-vm approve blog --restore
-blog: 412 files under src/ are back in the agent VM; sync runs again
 ```
 
 | Step in a handoff | Explicit? |
@@ -509,29 +514,24 @@ blog: 412 files under src/ are back in the agent VM; sync runs again
 
 ```console
 $ sekimore-vm secret ls
-SECRET        SET  USED BY
+NAME          SET  USED BY
 deploy_token  yes  blog
 npm_token     yes  blog, shop, shop-fix
 $ sekimore-vm secret set npm_token
-Value for npm_token (not shown, not kept in any file):
-npm_token: replaced in the keychain, shared by every project that names it.
-Used from the next request by: blog, shop, shop-fix. No restart.
+value:
 $ sekimore-vm secret set npm_token --project blog
-Value for npm_token (not shown, not kept in any file):
-npm_token: saved in the keychain, for blog only.
-Used from the next request by: blog. No restart.
-$ sekimore-vm where blog secrets
-KEY                      VALUE                            FROM
-secrets.deploy_token.to  deploy.example.com (human wire)  project: .sekimore/config.yml, approved 75fb2cc
-secrets.npm_token.to     registry.npmjs.org (agent wire)  project: .sekimore/config.yml, approved 75fb2cc
-secrets.deploy_token     (set)                            keychain, shared value
-secrets.npm_token        (set)                            keychain, this project's own value
+value:
+$ sekimore-vm config --show-origin blog secret
+project:.sekimore/config.yml@75fb2cc  secret.deploy_token.to=deploy.example.com (human)
+project:.sekimore/config.yml@75fb2cc  secret.npm_token.to=registry.npmjs.org (agent)
+keychain                              secret.deploy_token=(set, shared)
+keychain                              secret.npm_token=(set, own)
 ```
 
 - A project file names a secret and says where the gateway may send it. It never holds a value.
 - One name is one value on this computer, shared by every project that names it: rotate once.
   A project can have its own value under the same name with `--project`.
-- A teammate who lacks a secret sees it in `add` (journey 2) and in `status` (journey 4), by
+- A teammate who lacks a secret sees it in `clone` (journey 2) and in `status` (journey 4), by
   name, with the command that sets it. A value is never printed by any command.
 
 ### 9. A project config written for a newer app
@@ -541,23 +541,18 @@ has already fetched the newer version by itself:
 
 ```console
 $ sekimore-vm mock edit shop-fix --allow-url https://api.example.com/v1/
-(mock) shop-fix, in the repo: .sekimore/config.yml: + allow_urls: https://api.example.com/v1/
+(mock) shop-fix: .sekimore/config.yml: + allow_urls: https://api.example.com/v1/
 $ sekimore-vm mock edit shop-fix --schema 2
-(mock) shop-fix, in the repo: .sekimore/config.yml: schema: 2
+(mock) shop-fix: .sekimore/config.yml: schema: 2
 $ sekimore-vm mock release 0.5.0
-(mock) sekimore-vm 0.5.0 is published (reads project config schemas 1-2)
+(mock) sekimore-vm 0.5.0 is published
 $ sekimore-vm status
-sekimore-vm 0.4.0, 0.5.0 downloaded: used from the next start. Memory: 14G of 16G in use.
-PROJECT   FROM             VM              RULES                            ENV          NEXT
-blog      team/blog @main  running +human  approved 75fb2cc                 current      -
-notes     (new here)       stopped         app rules only                   app default  -
-shop      team/shop @main  running         approved 08b0e49                 current      -
-shop-fix  team/shop @fix   running         2e7e2bf, file needs a newer app  current      sekimore-vm update
-tool      team/tool @main  stopped         app rules only                   app default  -
+sekimore-vm 0.5.0 downloaded: used from the next up
+shop-fix: config.yml needs a newer app
+  (use "sekimore-vm update")
 $ sekimore-vm approve shop-fix
-shop-fix: .sekimore/config.yml is schema 2; this app (0.4.0) reads schema 1.
-  sekimore-vm update  (0.5.0 can read it)
-  Nothing changed: shop-fix keeps its approved rules.
+error: shop-fix: .sekimore/config.yml needs a newer app
+hint: sekimore-vm update
 ```
 
 The project keeps running on the rules approved before. The new file is not applied in part.
@@ -569,32 +564,30 @@ background and switches where no running work is cut: when nothing runs, or as a
 starts. `status` says so until then (journey 9).
 
 ```console
-$ sekimore-vm restart shop-fix
-sekimore-vm updated itself: 0.4.0 -> 0.5.0. To go back: sekimore-vm update --rollback
-shop-fix: running (4G, 2 CPU)
-$ sekimore-vm status
-sekimore-vm 0.5.0, up to date. Memory: 14G of 16G in use.
-PROJECT   FROM             VM                         RULES                  ENV          NEXT
-blog      team/blog @main  running +human (on 0.4.0)  approved 75fb2cc       current      -
-notes     (new here)       stopped                    app rules only         app default  -
-shop      team/shop @main  running (on 0.4.0)         approved 08b0e49       current      -
-shop-fix  team/shop @fix   running                    2e7e2bf, file changed  current      sekimore-vm approve shop-fix
-tool      team/tool @main  stopped                    app rules only         app default  -
+$ sekimore-vm reload shop-fix
+==> sekimore-vm: updated itself, 0.4.0 -> 0.5.0
+shop-fix
+$ sekimore-vm ls
+NAME      STATUS
+blog      running +human (on 0.4.0)
+shop      running (on 0.4.0)
+shop-fix  running
 ```
 
 - The project that restarted is on the new version. The ones that kept running were not
-  touched; `status` shows which, and they follow at their own next start.
+  touched; `ls` shows which, and they follow at their own next start.
 - No file in any project is rewritten. Approvals stay valid.
 
 The file from journey 9 can now be read, and is approved like any other change:
 
 ```console
 $ sekimore-vm approve shop-fix
-shop-fix: .sekimore/config.yml (schema 2), rules for the gateway:
-  schema 1 -> 2  (teammates need sekimore-vm 0.5.0 or newer)
-  + allow   https://api.example.com/v1/  (this URL prefix only)
-Approve? [y/N] y
-shop-fix: rules 730c11a approved, in effect now (no restart)
+--- shop-fix: approved 2e7e2bf
++++ shop-fix: .sekimore/config.yml
++schema  2
++allow   https://api.example.com/v1/ (URL prefix)
+warning: teammates need sekimore-vm 0.5.0 or newer
+approve? [y/N] y
 ```
 
 **Steps: 1** for "now": `sekimore-vm update` moves what still runs the older version, after one
@@ -602,26 +595,11 @@ question. With nothing running it does not ask.
 
 ```console
 $ sekimore-vm update
-sekimore-vm 0.5.0: some projects still run an older version
-  gateway   running  restarts
-  blog      running  restarts (about 10 s; ssh and VS Code reconnect)
-  notes     stopped  nothing now; uses 0.5.0 at its next start
-  shop      running  restarts (about 10 s; ssh and VS Code reconnect)
-  shop-fix  running  already on 0.5.0
-  tool      stopped  nothing now; uses 0.5.0 at its next start
-  not touched: disks, approvals, secrets, and every file in your projects
-Restart what runs now? [y/N] y
-Done: sekimore-vm 0.5.0 (reads project config schemas 1-2).
-sekimore-vm 0.5.0, up to date. Memory: 14G of 16G in use.
-PROJECT   FROM             VM              RULES             ENV          NEXT
-blog      team/blog @main  running +human  approved 75fb2cc  current      -
-notes     (new here)       stopped         app rules only    app default  -
-shop      team/shop @main  running         approved 08b0e49  current      -
-shop-fix  team/shop @fix   running         approved 730c11a  current      -
-tool      team/tool @main  stopped         app rules only    app default  -
+restart 2 running projects now? [y/N] y
+restarted blog, shop
 ```
 
-`sekimore-vm set updates.auto off` turns the automatic part off; `status` then shows the new
+`sekimore-vm config updates.auto off` turns the automatic part off; `status` then shows the new
 version with `sekimore-vm update`.
 
 ### 11. Teammates on older and newer apps, same repo
@@ -639,79 +617,55 @@ change to the file and asks once:
 
 ```console
 $ sekimore-vm mock edit shop --allow-url https://api.example.com/v2/
-(mock) shop, in the repo: .sekimore/config.yml: + allow_urls: https://api.example.com/v2/
+(mock) shop: .sekimore/config.yml: + allow_urls: https://api.example.com/v2/
 $ sekimore-vm approve shop
-shop: .sekimore/config.yml uses `allow_urls:`, which needs schema 2. Change to the file:
-  - schema: 1
-  + schema: 2
-  Teammates then need sekimore-vm 0.5.0 or newer. You commit the file; the app does not.
-shop: .sekimore/config.yml (schema 2), rules for the gateway:
-  + allow   https://api.example.com/v2/  (this URL prefix only)
-Write the file and approve? [y/N] y
-shop: rules e0d09f2 approved, in effect now (no restart)
+--- shop: approved 08b0e49
++++ shop: .sekimore/config.yml
++schema  2
++allow   https://api.example.com/v2/ (URL prefix)
+warning: .sekimore/config.yml will be rewritten to schema 2; teammates need sekimore-vm 0.5.0 or newer
+write the file and approve? [y/N] y
 ```
 
-### 12. Remove a project, stop everything, rename
+### 12. Destroy a project, halt everything, rename
 
 **Steps: 1 each.**
 
 ```console
-$ sekimore-vm remove blog
-blog: this deletes its VMs and its disk, the work folder included.
-  not pushed: 1 changed file
-  secret npm_token (this project's own value): deleted
-  secret deploy_token: deleted, nothing else uses it
-  secret npm_token: kept, still used by shop, shop-fix
-Type the project name to remove it: blog
-blog: removed
+$ sekimore-vm destroy blog
+warning: blog: 1 changed file not pushed
+type the project name to destroy it: blog
 $ sekimore-vm secret ls
-SECRET     SET  USED BY
+NAME       SET  USED BY
 npm_token  yes  shop, shop-fix
 ```
 
-- Removing deletes the work folder inside the VMs, so the command lists what was not pushed and
-  wants the project's name typed, not `y`.
+- Destroying deletes the work folder inside the VMs, so the command warns about what was not
+  pushed and wants the project's name typed, not `y`.
 - No secret is left behind: the project's own values go, and a shared value goes when no other
   project names it.
 
 ```console
-$ sekimore-vm stop --all
-notes: already stopped.
-shop: stopped (its disk stays)
-shop-fix: stopped (its disk stays)
-tool: already stopped.
-gateway: stopped (no project is running)
+$ sekimore-vm halt --all
+shop
+shop-fix
 $ sekimore-vm rename shop-fix shop2
-shop-fix is now shop2: ssh shop2.sekimore, http://<name>.shop2.localhost:8800/
-Its disk, approvals, settings and secrets came along.
 ```
-
-`sekimore-vm remove --all` asks for the words `remove-all`.
 
 ### 13. An update that breaks, and going back
 
 **Steps: 0** when a new version cannot start: the app goes back by itself.
 
 ```console
-$ sekimore-vm start shop
-shop: running (4G, 2 CPU)
+$ sekimore-vm up shop
+shop
 $ sekimore-vm mock release 0.5.1
-(mock) sekimore-vm 0.5.1 is published (reads project config schemas 1-2)
+(mock) sekimore-vm 0.5.1 is published
 $ sekimore-vm mock break 0.5.1
 (mock) the gateway of 0.5.1 will fail to start
 $ sekimore-vm update
-sekimore-vm 0.5.0 -> 0.5.1
-  together, as one version: the app, VM base image, gateway image, vfkit, gvproxy, the sync agent in the VMs
-  gateway  running  restarts
-  notes    stopped  nothing now; uses 0.5.1 at its next start
-  shop     running  restarts (about 10 s; ssh and VS Code reconnect)
-  shop2    stopped  nothing now; uses 0.5.1 at its next start
-  tool     stopped  nothing now; uses 0.5.1 at its next start
-  not touched: disks, approvals, secrets, and every file in your projects
-Restart what runs now? [y/N] y
-gateway: did not start on 0.5.1 (no answer to the health check in 30 s)
-Went back to 0.5.0 by itself: you are on 0.5.0, and nothing else changed. Running again: gateway, shop.
-0.5.1 is skipped; a later version is tried as usual.
+restart 1 running project now? [y/N] y
+error: 0.5.1 failed its health check; back on 0.5.0
 ```
 
 Asking for a rollback after that does not go one more version down. It says what already
@@ -719,9 +673,8 @@ happened:
 
 ```console
 $ sekimore-vm update --rollback
-Already done: 0.5.1 failed its health check and sekimore-vm went back to 0.5.0 by itself.
-You are on 0.5.0. Nothing changed now.
-For an older version, name it: sekimore-vm update --to 0.4.0
+already back on 0.5.0 (0.5.1 failed its health check)
+hint: sekimore-vm update --to 0.4.0
 ```
 
 **Steps: 1** to go back by choice, always after a question. A project whose approved rules need
@@ -730,50 +683,24 @@ older approval.
 
 ```console
 $ sekimore-vm update --to 0.4.0
-sekimore-vm 0.5.0 -> 0.4.0 (older)
-  together, as one version: the app, VM base image, gateway image, vfkit, gvproxy, the sync agent in the VMs
-  the app's built-in rules: - security.debian.org
-  gateway  running  restarts
-  notes    stopped  nothing now; uses 0.4.0 at its next start
-  shop     running  stops: its approved rules are schema 2, 0.4.0 reads schema 1. It starts again when the app is updated
-  shop2    stopped  will not start: its approved rules are schema 2, 0.4.0 reads schema 1
-  tool     stopped  nothing now; uses 0.4.0 at its next start
-  host config: format 2 -> 1, rewritten in one step; nothing is lost
-  not touched: disks, approvals, secrets, and every file in your projects
-Go back to 0.4.0? [y/N] y
-Done: sekimore-vm 0.4.0 (reads project config schema 1). Automatic updates wait for a version newer than 0.5.0.
-sekimore-vm 0.4.0, 0.5.0 is out (you went back to this version): sekimore-vm update. Memory: 0G of 16G in use.
-PROJECT  FROM             VM       RULES                       ENV          NEXT
-notes    (new here)       stopped  app rules only              app default  -
-shop     team/shop @main  stopped  blocked: needs a newer app  current      sekimore-vm update
-shop2    team/shop @fix   stopped  blocked: needs a newer app  current      sekimore-vm update
-tool     team/tool @main  stopped  app rules only              app default  -
-$ sekimore-vm start shop
-shop: not started. Its approved rules are schema 2; this app (0.4.0) reads schema 1.
-  sekimore-vm update  (0.5.0 can read it)
-  or put the file back to a schema this app reads, then: sekimore-vm approve shop
+shop, shop2 cannot run on 0.4.0. go back to 0.4.0? [y/N] y
+back on 0.4.0; stopped shop
+$ sekimore-vm up shop
+error: shop: its approved rules need a newer app
+hint: sekimore-vm update
 ```
 
 Updating again needs no question, since nothing runs, and starts what the step back had stopped:
 
 ```console
 $ sekimore-vm update
-sekimore-vm 0.4.0 -> 0.5.0
-  together, as one version: the app, VM base image, gateway image, vfkit, gvproxy, the sync agent in the VMs
-  the app's built-in rules: + security.debian.org
-  notes  stopped  nothing now; uses 0.5.0 at its next start
-  shop   stopped  starts again: it was running when the app went back
-  shop2  stopped  nothing now; uses 0.5.0 at its next start; its config.yml (schema 2) can be read again
-  tool   stopped  nothing now; uses 0.5.0 at its next start
-  host config: format 1 -> 2, rewritten in one step; the old one is kept as config.toml.0.4.0
-  not touched: disks, approvals, secrets, and every file in your projects
-Done: sekimore-vm 0.5.0 (reads project config schemas 1-2). To go back: sekimore-vm update --rollback
-sekimore-vm 0.5.0, up to date; 0.5.1 failed its health check here and is skipped. Memory: 5G of 16G in use.
-PROJECT  FROM             VM       RULES             ENV          NEXT
-notes    (new here)       stopped  app rules only    app default  -
-shop     team/shop @main  running  approved e0d09f2  current      -
-shop2    team/shop @fix   stopped  approved 730c11a  current      -
-tool     team/tool @main  stopped  app rules only    app default  -
+updated to 0.5.0; started shop
+$ sekimore-vm ls -a
+NAME   STATUS
+notes  stopped
+shop   running
+shop2  stopped
+tool   stopped
 ```
 
 ## The rules
@@ -785,15 +712,15 @@ tool     team/tool @main  stopped  app rules only    app default  -
 | Built-in rules, the dev container's app layer | the app | with the app | nobody: they change with the app |
 | The project's destinations, base images, secret destinations, port names | `.sekimore/config.yml` | git | an editor |
 | Dev container | `.sekimore/Dockerfile` | git | an editor |
-| VM size, synced host folder, per project | host config `[projects.<name>]` | no | `sekimore-vm set <project>.<key>` or an editor |
-| Defaults, memory limit, ceiling, automatic updates | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` | no | `sekimore-vm set` or an editor |
+| VM size, synced host folder, per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
+| Defaults, memory limit, ceiling, automatic updates | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` | no | `sekimore-vm config` or an editor |
 | Secret values | OS keychain | no | `sekimore-vm secret set` |
 | Approvals | the app's state | no | `sekimore-vm approve` |
 
 - Order for a host setting: `[projects.<name>]`, then `[defaults]`, then built in.
 - What the gateway runs: the app's built-in rules plus the approved copy of the project's rules,
   cut down by `[ceiling]`.
-- `sekimore-vm where <project> [key]` prints each value in effect with the layer it came from
+- `sekimore-vm config --show-origin <project> [key]` prints each value in effect with the layer it came from
   (app, project, ceiling, host config, keychain), and for project rules the approval it belongs
   to. It is the only place to look.
 
@@ -824,12 +751,12 @@ tool     team/tool @main  stopped  app rules only    app default  -
   docker, the sync agent).
 - **The app updates itself.** It downloads in the background and switches when no VM is running,
   or as a project starts. Running work is never interrupted: a running VM stays on its version
-  until its own next start. `status` shows `0.5.0 downloaded: used from the next start`, and
-  afterwards which projects still run the older version.
+  until its own next start. `status` says `sekimore-vm 0.5.0 downloaded: used from the next up`, and
+  afterwards `ls` shows which projects still run the older version.
 - `sekimore-vm update` is for "now": one question, then what runs restarts (about 10 s each;
   ssh and VS Code reconnect). No question when nothing runs. Projects that were running are
   running again afterwards.
-- `sekimore-vm set updates.auto off` leaves only the manual command.
+- `sekimore-vm config updates.auto off` leaves only the manual command.
 - Nothing in a project is rewritten, and there is nothing to migrate per project. When a
   project file must move to a newer schema, `approve` shows the diff of that file and asks once.
 - A version whose gateway fails its health check is dropped by the app itself: it stays on, or
@@ -870,7 +797,7 @@ tool     team/tool @main  stopped  app rules only    app default  -
 ### Names and identity
 
 - A project is its name on this computer: `a-z`, `0-9`, `-`. Not a path and not a URL.
-- The same repo twice, two branches, or two repos with the same last name: the second `add` is
+- The same repo twice, two branches, or two repos with the same last name: the second `clone` is
   refused with the command that gives it its own name.
 - Everything derived from the name is unique because the name is:
 
@@ -886,7 +813,7 @@ tool     team/tool @main  stopped  app rules only    app default  -
   service and port name.
 - `sekimore-vm rename <project> <new-name>` keeps the disk, approvals, settings and secrets.
 - A synced host folder that was moved: sync pauses, the VMs are not affected, and `status`
-  shows `sekimore-vm set <project>.folder <path>`.
+  shows `sekimore-vm config <project>.folder <path>`.
 - Secret names are per computer, across projects.
 
 ### ssh
@@ -909,14 +836,17 @@ Host *.sekimore
 - The app makes one client key per computer and one host key per VM, held on the host and
   given to the VM at start. A rebuilt VM has the same host key, so there is no warning.
 - Host keys are in the app's own `known_hosts`. Checking stays strict; the person's
-  `known_hosts` is not touched. `remove` deletes the project's entry.
+  `known_hosts` is not touched. `destroy` deletes the project's entry.
 - `sekimore-vm code <project> [--human]` runs `code --remote ssh-remote+<host> /work`.
 
-### One status command
+### Seeing every project
 
-`sekimore-vm status` is the one view: the app's version and whether an update exists, memory in
-use, and per project where it came from, its VMs, the rules in effect (the approval, or why not), the environment,
-and under NEXT the exact command for whatever needs action. `-` means nothing to do.
+- `sekimore-vm status` answers "what needs me?": per project the thing that is wrong and the
+  command for it, and a waiting update. `nothing to do` when there is nothing.
+- `sekimore-vm ls -a` answers "what is there?": every project and whether it runs. With `-v`:
+  where it came from, the approval in effect, the environment, memory and CPUs.
+- `sekimore-vm inspect <project>` is all of it for one project, as JSON.
+- No other command prints any of this.
 
 ## The journeys against the principles
 
@@ -933,7 +863,7 @@ and under NEXT the exact command for whatever needs action. `-` means nothing to
 | 9 Newer config | 0 | one number | not applied in part |
 | 10 Update | 0, or 1 for now | one version for everything; the app sees to it | never cuts running work unasked; project files untouched |
 | 11 Teammates | 0 | one number | the file changes only with a shown diff |
-| 12 Remove | 1 | the name | type the name; unpushed work listed; no secret left |
+| 12 Destroy | 1 | the name | type the name; unpushed work listed; no secret left |
 | 13 Going back | 0 or 1 | the previous version is kept | going back always asks, and never two versions by accident |
 
 Install is two steps because the download is shown rather than hidden in the installer.
@@ -953,15 +883,16 @@ approved separately, so that what the agent wrote does not run with your rights 
 
 | # | Question | Options | Recommendation |
 |---|---|---|---|
-| 1 | A VM that is never stopped stays on an old version | (a) `status` shows it, nothing more; (b) after some days `status` asks for a restart under NEXT; (c) restart it by force | (b): still never interrupts, but an old gateway does not linger unnoticed |
+| 1 | A VM that is never stopped stays on an old version | (a) `ls` shows it, nothing more; (b) after some days `status` asks for a `reload`; (c) restart it by force | (b): still never interrupts, but an old gateway does not linger unnoticed |
 | 2 | A project whose approved rules the app cannot read (after a step back) | (a) it does not start; (b) it runs on its last approval the app can read | (a): (b) silently brings old rules back |
 | 3 | The same secret name in two projects | (a) one shared value, with a per-project value on request; (b) always per project | (a): rotate once, and still a way out |
 | 4 | A secret already on this computer, named by a new project with a new destination | (a) flagged at approval, as in the mock; (b) a value is bound to the destinations approved so far, and a new one needs the value typed again | (b): a quick `y` cannot send an existing secret somewhere new |
 | 5 | One `approve` when several things wait (rules, the Dockerfile, a paused mass delete) | (a) all shown, one question; (b) a mass delete gets its own question | (b): a delete should not ride along with a rule change. The mock shows (a) |
 | 6 | Is `.git` kept in step between the agent VM and the human VM | (a) yes, with hooks off in the human VM; (b) no: the human VM fetches from the agent VM as a git remote | (a): a branch the agent made can be pushed by the person with no extra step. To a host folder: never |
-| 7 | What `add` clones with, before any rule is approved | (a) the host fetches with the person's own git credentials and hands the repo to the VM; (b) the VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
+| 7 | What `clone` fetches with, before any rule is approved | (a) the host fetches with the person's own git credentials and hands the repo to the VM; (b) the VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
 
 Smaller choices made in the mock, to overrule if wrong: `ssh` to a stopped project starts it;
+`halt --all` exists next to Docker's `halt $(sekimore-vm ls -q)`;
 every command names its project; a project that does not fit in memory is refused, nothing is
 stopped for it; secrets are in the OS keychain; VS Code extensions come from the repo's own
 `.vscode/extensions.json`; the human VM's service names sit beside the agent's

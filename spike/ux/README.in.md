@@ -77,7 +77,7 @@ update is a manual, multi-step change per project. Here the line is drawn once:
 | The app under development | nothing | `compose.yaml` |
 
 - **Rules in effect = the app's built-in rules + the project's approved `config.yml`, cut by the
-  host's ceiling.** `sekimore-vm where` names the layer of every rule: app, project or ceiling.
+  host's ceiling.** `sekimore-vm config --show-origin` names the layer of every rule: app, project or ceiling.
 - **The app's layer is added at build time**, after the project's Dockerfile, as static binaries
   copied into one folder (`/opt/sekimore`), so it needs no package manager and no particular
   libc on the base. An app update replaces the layer at the VM's next start and never asks for
@@ -92,11 +92,11 @@ update is a manual, multi-step change per project. Here the line is drawn once:
 | Layer | Owner | Lives in | A change takes effect |
 |---|---|---|---|
 | Built-in rules, the dev container's app layer | the app | the app | with the app's update |
-| VM size, limits, ceiling, folders | host config | this computer | sizes: one `restart`. The rest: at once |
+| VM size, limits, ceiling, folders | host config | this computer | sizes: one `reload`. The rest: at once |
 | Secret values | keychain | this computer | at the next request |
 | Destinations, base images, secret destinations | `.sekimore/config.yml` | repo | after `approve`, at once, no restart |
 | Port names (`ports:`) | `.sekimore/config.yml` | repo | at once, no approval: a name cannot widen access |
-| Dev container | `.sekimore/Dockerfile` | repo | agent VM: built in the background, used from the next `restart`. Human VM: after `approve` |
+| Dev container | `.sekimore/Dockerfile` | repo | agent VM: built in the background, used from the next `reload`. Human VM: after `approve` |
 | The app under development | `compose.yaml` | repo | `docker compose up` inside the dev container. The app does nothing |
 
 Nothing is written twice:
@@ -106,6 +106,45 @@ Nothing is written twice:
 - No image name, tag or version of the app's own parts appears in any project file.
 - A VM's size is in the host config only. A secret's value is in the keychain only.
 - There is no `devcontainer.json`. The dev container is the Dockerfile, reached over ssh.
+
+## The commands
+
+The verbs and the output are the ones people already know from git, Vagrant and Docker.
+
+| Command | From | Does |
+|---|---|---|
+| `clone <git-url> [name] [-b branch]` | git | a project from a repo: clone, show its requests, bring it up |
+| `init <name>` / `init <folder> [name]` | git | a new empty project, or one from a folder on the host |
+| `status [project ...]` | git | only what needs you, each with `(use "...")`; `nothing to do` otherwise |
+| `diff <project>` | git | what waits for approval, as a diff |
+| `approve <project> [--restore]` | (`git diff`, then a question) | the same diff, then `approve? [y/N]` |
+| `config <key> [value]`, `config --list` | git | read or write the host config; silent on write |
+| `config --show-origin <project> [key]` | git | every value in effect with the layer it comes from |
+| `up` / `halt` / `reload <project>` | Vagrant | start, stop, restart; prints the name |
+| `ssh <project> [--human]` | Vagrant | the same as `ssh <project>.sekimore` |
+| `destroy <project>` | Vagrant | delete the project's VMs and disk; the answer is its name |
+| `ls [-a] [-q] [--format T]` | Docker (`ps`) | the table of projects: running ones, `-a` all, `-q` names only |
+| `inspect <project>` | Docker | everything about one project, as JSON |
+| `logs <project>` | Docker | the dev container's build and start |
+| `port <project>` | Docker | what listens, as URLs |
+| `secret ls` / `set` / `rm` | Docker | names and whether set; never a value |
+| `rename <project> <new-name>` | Docker | |
+| `code <project> [--human]`, `open <project> [name]` | | VS Code over Remote-SSH; the browser |
+| `setup`, `doctor`, `update`, `version` | | the app itself |
+
+Output, the same everywhere:
+
+- **Success is quiet.** Nothing where git prints nothing (`config`, `approve`, `secret set`,
+  `rename`), the name where Docker prints the name (`up`, `halt`, `reload`), one result line
+  from `update`.
+- **`==> name: ...`** lines, Vagrant's, only for what takes long: fetching, cloning, building.
+- **Tables only from list commands**: `ls`, `secret ls`, `port`. No other command prints a list
+  of projects, a plan or a status as a side effect.
+- **Errors**: one `error:` line and one `hint:` line with the command that fixes it.
+- **Detail only when asked**: `-v`, `inspect`, `--format`, `config --show-origin`. Memory and
+  CPU counts appear there, and in an error when they are its cause, and nowhere else.
+- **A question only where there is a decision**: an approval, restarting running projects,
+  going back a version, destroying.
 
 ## Journeys
 
@@ -128,15 +167,15 @@ brew install sekimore/tap/sekimore-vm        # or: curl -fsSL <release-url>/inst
 
 <<1:1-1>>
 
-- The two images are the only large download, shown with size and time.
+- The two images are the only large download.
 - The ssh line is added once and announced. The file it includes is the app's; the person's own
   entries are never edited.
-- `sekimore-vm doctor` prints the same checks at any later time.
-- Skipping `setup` is fine: the first `add` runs it.
+- `sekimore-vm doctor` lists the checks.
+- Skipping `setup` is fine: the first `clone` or `init` runs it.
 
 ### 2. New project
 
-**Steps: 1** from a URL, a folder or a name to "ssh in / VS Code open". The approval and the
+**Steps: 1** (`clone` or `init`) from a URL, a folder or a name to "ssh in / VS Code open". The approval and the
 secret prompt are inline.
 
 A teammate's repo that already has both files:
@@ -149,12 +188,12 @@ A teammate's repo that already has both files:
   is a request, here and at every later change.
 - The Dockerfile is shown too: the human VM, where you have more rights, is built only from a
   Dockerfile you have seen (Issue #9).
-- A secret the repo names and this computer already has is marked as such, and flagged when
-  this project would send it somewhere other projects do not.
+- A secret this computer already has gets a `warning:` line when this project would send it
+  somewhere other projects do not.
 - A secret the repo names and this computer lacks is asked for on the spot. Enter skips it;
   `status` then keeps showing the one command that fixes it.
 
-A repo that has neither file, and a brand-new project (`sekimore-vm add <folder>` works the
+A repo that has neither file, and a brand-new project (`sekimore-vm init <folder>` works the
 same way for a folder on the host):
 
 <<2:2-3>>
@@ -171,7 +210,7 @@ same way for a folder on the host):
 - `ssh <project>.sekimore` lands in the agent's dev container, not in the VM around it.
   `ssh <project>.human.sekimore` lands in the human VM. Same names for VS Code Remote-SSH.
 - The prompt says where you are (`agent@shop`, `human@shop`), and so does the VS Code window
-  title.
+  title. `sekimore-vm ssh shop [--human]` is the same thing spelled Vagrant's way.
 - The VM itself is entered only to debug the app: `sekimore-vm debug shell <project>` (not in
   the mock). It has no ssh name, so nobody ends up there by habit.
 
@@ -187,7 +226,8 @@ command in the wrong terminal cannot hit the wrong one.
 <<4:1-3>>
 
 - All running VMs together stay under `limits.memory`. A project that does not fit is not
-  started, and nothing else is stopped for you: the message names the two ways out.
+  started, and nothing else is stopped for you. This is the one place memory is mentioned
+  unasked: it is the cause.
 - CPUs are shared, not reserved: a VM uses at most its `cpus`, and a busy one slows the others.
 
 The same repo twice (a second branch, a second copy) is a second project with its own name,
@@ -195,9 +235,13 @@ VMs, folder and approvals:
 
 <<4:4-5>>
 
-One view of everything, with the next command per project:
+The list, when asked for, and with `-a -v` everything about every project:
 
 <<4:6-7>>
+
+What needs action, across all projects:
+
+<<4:8-10>>
 
 ### 5. Change a rule
 
@@ -215,13 +259,13 @@ The ceiling is the host's last word. A project file cannot open what it denies:
 
 ### 6. The environment: Dockerfile and compose
 
-**Steps: 1 for the agent VM** (`restart`, when you choose), **1 more for the human VM**
+**Steps: 1 for the agent VM** (`reload`, when you choose), **1 more for the human VM**
 (`approve`). Nobody runs a "rebuild".
 
 <<6:1-4>>
 
 - The agent VM builds the new image in the background as soon as the Dockerfile changes, under
-  the agent's network rules. The running container is not touched until `restart`, so no
+  the agent's network rules. The running container is not touched until `reload`, so no
   session is cut without being asked. A stopped project simply starts on the new image.
 - A build that fails leaves the old container running, and `status` says so.
 - The human VM keeps the Dockerfile you approved until you approve the new one.
@@ -278,7 +322,7 @@ A mass delete does not spread on its own:
 - A project file names a secret and says where the gateway may send it. It never holds a value.
 - One name is one value on this computer, shared by every project that names it: rotate once.
   A project can have its own value under the same name with `--project`.
-- A teammate who lacks a secret sees it in `add` (journey 2) and in `status` (journey 4), by
+- A teammate who lacks a secret sees it in `clone` (journey 2) and in `status` (journey 4), by
   name, with the command that sets it. A value is never printed by any command.
 
 ### 9. A project config written for a newer app
@@ -299,7 +343,7 @@ starts. `status` says so until then (journey 9).
 <<10:1-2>>
 
 - The project that restarted is on the new version. The ones that kept running were not
-  touched; `status` shows which, and they follow at their own next start.
+  touched; `ls` shows which, and they follow at their own next start.
 - No file in any project is rewritten. Approvals stay valid.
 
 The file from journey 9 can now be read, and is approved like any other change:
@@ -311,7 +355,7 @@ question. With nothing running it does not ask.
 
 <<10:4-4>>
 
-`sekimore-vm set updates.auto off` turns the automatic part off; `status` then shows the new
+`sekimore-vm config updates.auto off` turns the automatic part off; `status` then shows the new
 version with `sekimore-vm update`.
 
 ### 11. Teammates on older and newer apps, same repo
@@ -329,20 +373,18 @@ change to the file and asks once:
 
 <<11:1-2>>
 
-### 12. Remove a project, stop everything, rename
+### 12. Destroy a project, halt everything, rename
 
 **Steps: 1 each.**
 
 <<12:1-2>>
 
-- Removing deletes the work folder inside the VMs, so the command lists what was not pushed and
-  wants the project's name typed, not `y`.
+- Destroying deletes the work folder inside the VMs, so the command warns about what was not
+  pushed and wants the project's name typed, not `y`.
 - No secret is left behind: the project's own values go, and a shared value goes when no other
   project names it.
 
 <<12:3-4>>
-
-`sekimore-vm remove --all` asks for the words `remove-all`.
 
 ### 13. An update that breaks, and going back
 
@@ -363,7 +405,7 @@ older approval.
 
 Updating again needs no question, since nothing runs, and starts what the step back had stopped:
 
-<<13:8-8>>
+<<13:8-9>>
 
 ## The rules
 
@@ -374,15 +416,15 @@ Updating again needs no question, since nothing runs, and starts what the step b
 | Built-in rules, the dev container's app layer | the app | with the app | nobody: they change with the app |
 | The project's destinations, base images, secret destinations, port names | `.sekimore/config.yml` | git | an editor |
 | Dev container | `.sekimore/Dockerfile` | git | an editor |
-| VM size, synced host folder, per project | host config `[projects.<name>]` | no | `sekimore-vm set <project>.<key>` or an editor |
-| Defaults, memory limit, ceiling, automatic updates | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` | no | `sekimore-vm set` or an editor |
+| VM size, synced host folder, per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
+| Defaults, memory limit, ceiling, automatic updates | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` | no | `sekimore-vm config` or an editor |
 | Secret values | OS keychain | no | `sekimore-vm secret set` |
 | Approvals | the app's state | no | `sekimore-vm approve` |
 
 - Order for a host setting: `[projects.<name>]`, then `[defaults]`, then built in.
 - What the gateway runs: the app's built-in rules plus the approved copy of the project's rules,
   cut down by `[ceiling]`.
-- `sekimore-vm where <project> [key]` prints each value in effect with the layer it came from
+- `sekimore-vm config --show-origin <project> [key]` prints each value in effect with the layer it came from
   (app, project, ceiling, host config, keychain), and for project rules the approval it belongs
   to. It is the only place to look.
 
@@ -413,12 +455,12 @@ Updating again needs no question, since nothing runs, and starts what the step b
   docker, the sync agent).
 - **The app updates itself.** It downloads in the background and switches when no VM is running,
   or as a project starts. Running work is never interrupted: a running VM stays on its version
-  until its own next start. `status` shows `0.5.0 downloaded: used from the next start`, and
-  afterwards which projects still run the older version.
+  until its own next start. `status` says `sekimore-vm 0.5.0 downloaded: used from the next up`, and
+  afterwards `ls` shows which projects still run the older version.
 - `sekimore-vm update` is for "now": one question, then what runs restarts (about 10 s each;
   ssh and VS Code reconnect). No question when nothing runs. Projects that were running are
   running again afterwards.
-- `sekimore-vm set updates.auto off` leaves only the manual command.
+- `sekimore-vm config updates.auto off` leaves only the manual command.
 - Nothing in a project is rewritten, and there is nothing to migrate per project. When a
   project file must move to a newer schema, `approve` shows the diff of that file and asks once.
 - A version whose gateway fails its health check is dropped by the app itself: it stays on, or
@@ -459,7 +501,7 @@ Updating again needs no question, since nothing runs, and starts what the step b
 ### Names and identity
 
 - A project is its name on this computer: `a-z`, `0-9`, `-`. Not a path and not a URL.
-- The same repo twice, two branches, or two repos with the same last name: the second `add` is
+- The same repo twice, two branches, or two repos with the same last name: the second `clone` is
   refused with the command that gives it its own name.
 - Everything derived from the name is unique because the name is:
 
@@ -475,7 +517,7 @@ Updating again needs no question, since nothing runs, and starts what the step b
   service and port name.
 - `sekimore-vm rename <project> <new-name>` keeps the disk, approvals, settings and secrets.
 - A synced host folder that was moved: sync pauses, the VMs are not affected, and `status`
-  shows `sekimore-vm set <project>.folder <path>`.
+  shows `sekimore-vm config <project>.folder <path>`.
 - Secret names are per computer, across projects.
 
 ### ssh
@@ -498,14 +540,17 @@ Host *.sekimore
 - The app makes one client key per computer and one host key per VM, held on the host and
   given to the VM at start. A rebuilt VM has the same host key, so there is no warning.
 - Host keys are in the app's own `known_hosts`. Checking stays strict; the person's
-  `known_hosts` is not touched. `remove` deletes the project's entry.
+  `known_hosts` is not touched. `destroy` deletes the project's entry.
 - `sekimore-vm code <project> [--human]` runs `code --remote ssh-remote+<host> /work`.
 
-### One status command
+### Seeing every project
 
-`sekimore-vm status` is the one view: the app's version and whether an update exists, memory in
-use, and per project where it came from, its VMs, the rules in effect (the approval, or why not), the environment,
-and under NEXT the exact command for whatever needs action. `-` means nothing to do.
+- `sekimore-vm status` answers "what needs me?": per project the thing that is wrong and the
+  command for it, and a waiting update. `nothing to do` when there is nothing.
+- `sekimore-vm ls -a` answers "what is there?": every project and whether it runs. With `-v`:
+  where it came from, the approval in effect, the environment, memory and CPUs.
+- `sekimore-vm inspect <project>` is all of it for one project, as JSON.
+- No other command prints any of this.
 
 ## The journeys against the principles
 
@@ -522,7 +567,7 @@ and under NEXT the exact command for whatever needs action. `-` means nothing to
 | 9 Newer config | 0 | one number | not applied in part |
 | 10 Update | 0, or 1 for now | one version for everything; the app sees to it | never cuts running work unasked; project files untouched |
 | 11 Teammates | 0 | one number | the file changes only with a shown diff |
-| 12 Remove | 1 | the name | type the name; unpushed work listed; no secret left |
+| 12 Destroy | 1 | the name | type the name; unpushed work listed; no secret left |
 | 13 Going back | 0 or 1 | the previous version is kept | going back always asks, and never two versions by accident |
 
 Install is two steps because the download is shown rather than hidden in the installer.
@@ -542,15 +587,16 @@ approved separately, so that what the agent wrote does not run with your rights 
 
 | # | Question | Options | Recommendation |
 |---|---|---|---|
-| 1 | A VM that is never stopped stays on an old version | (a) `status` shows it, nothing more; (b) after some days `status` asks for a restart under NEXT; (c) restart it by force | (b): still never interrupts, but an old gateway does not linger unnoticed |
+| 1 | A VM that is never stopped stays on an old version | (a) `ls` shows it, nothing more; (b) after some days `status` asks for a `reload`; (c) restart it by force | (b): still never interrupts, but an old gateway does not linger unnoticed |
 | 2 | A project whose approved rules the app cannot read (after a step back) | (a) it does not start; (b) it runs on its last approval the app can read | (a): (b) silently brings old rules back |
 | 3 | The same secret name in two projects | (a) one shared value, with a per-project value on request; (b) always per project | (a): rotate once, and still a way out |
 | 4 | A secret already on this computer, named by a new project with a new destination | (a) flagged at approval, as in the mock; (b) a value is bound to the destinations approved so far, and a new one needs the value typed again | (b): a quick `y` cannot send an existing secret somewhere new |
 | 5 | One `approve` when several things wait (rules, the Dockerfile, a paused mass delete) | (a) all shown, one question; (b) a mass delete gets its own question | (b): a delete should not ride along with a rule change. The mock shows (a) |
 | 6 | Is `.git` kept in step between the agent VM and the human VM | (a) yes, with hooks off in the human VM; (b) no: the human VM fetches from the agent VM as a git remote | (a): a branch the agent made can be pushed by the person with no extra step. To a host folder: never |
-| 7 | What `add` clones with, before any rule is approved | (a) the host fetches with the person's own git credentials and hands the repo to the VM; (b) the VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
+| 7 | What `clone` fetches with, before any rule is approved | (a) the host fetches with the person's own git credentials and hands the repo to the VM; (b) the VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
 
 Smaller choices made in the mock, to overrule if wrong: `ssh` to a stopped project starts it;
+`halt --all` exists next to Docker's `halt $(sekimore-vm ls -q)`;
 every command names its project; a project that does not fit in memory is refused, nothing is
 stopped for it; secrets are in the OS keychain; VS Code extensions come from the repo's own
 `.vscode/extensions.json`; the human VM's service names sit beside the agent's
