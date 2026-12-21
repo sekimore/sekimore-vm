@@ -406,6 +406,7 @@ browser that uses the PAC file (`http://web.app-a.test:18480/`).
 | Each name of each project by Host header; `*.test` through the PAC proxy; curl's own lookup of `*.localhost` | `names.curl.*`, `names.pac.*`, `names.curl-resolve.*` |
 | Unknown names, a rebinding Host, another port, absolute form, CONNECT elsewhere, chunked bodies, a VM-only listener: refused before or without reaching a VM | `names.deny.*` |
 | One request per connection: a second request (another project) on the same connection never reaches the first VM | `names.one-request-per-connection` |
+| `Domain=` dropped from `Set-Cookie` by default (web.conf's `/set` through the proxy) | `names.cookie-domain.*` |
 | The proxy is not on the LAN; the gw VM does not reach it through gvproxy | `names.lan.*`, `names.gw-loopback`, `names.lsof` |
 | The proxy connected only to the VMs' own sockets and bound only 127.0.0.1 (Python audit hooks) | `names.audit.*` |
 | 16 requests at once through one vsock socket; throughput | `names.parallel`, `names.throughput` |

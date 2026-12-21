@@ -235,6 +235,7 @@ check "names: gw VM does not reach the proxy (gvproxy)" 'grep -q "^| names.gw-lo
 check "names: a late listener seen from the Mac" 'grep -q "^| names.detect.late | PASS | app-a: a new listener in dev on 18485 seen" "$S8" && grep -q "^| names.curl.app-a.late | PASS |" "$S8"'
 check "names: parallel requests and throughput" 'grep -q "^| names.parallel | PASS | 16 requests" "$S8" && grep -q "^| names.throughput | INFO | [0-9]* Mbit/s (2.1 MB" "$S8"'
 check "names: the proxy connected only to the VMs sockets, bound 127.0.0.1 only" 'grep -q "^| names.audit.connect | PASS |" "$S8" && grep -q "^| names.audit.bind | PASS | 6 binds" "$S8"'
+check "names: Domain= dropped from /set by default" '[ $(grep -c "^| names.cookie-domain.app-[ab] | PASS | Set-Cookie from /set: hdr_host_only_app-[ab]=1; Path=/ hdr_project_app-[ab]=1; Path=/ hdr_domain_app-[ab]=1; Path=/ |" "$S8") = 2 ]'
 check "names: guest rows and ready" 'grep -q "^| app-b.names.detect.web | PASS |" "$S8" && grep -q "^| names.app-b.ready | PASS |" "$S8"'
 check "names: no FAIL in the names rows" '! grep -q "^| names\.[^|]* | FAIL |" "$S8"'
 check "names: browser note written, proxy stopped" 'grep -q "web.app-b.localhost:18480/" "$R8/names-browser.md" && ! pgrep -f "names.py proxy --config $W/" >/dev/null'

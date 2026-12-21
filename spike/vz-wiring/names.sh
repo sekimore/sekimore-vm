@@ -84,7 +84,7 @@ names_run() {
     if [ "$(echo "$h" | grep -c .)" != 3 ]; then hres "names.cookie-domain.$vm" FAIL "expected 3 Set-Cookie from /set, got: $(echo "$h" | tr '\n' ' ' | cut -c1-200)"
     elif echo "$h" | grep -i "hdr_domain_" | grep -qi "domain *="; then hres "names.cookie-domain.$vm" FAIL "Domain=localhost reached the browser: $(echo "$h" | grep -i hdr_domain_)"
     elif [ "${NAMES_KEEP_DOMAIN_COOKIES:-0}" != 1 ] && echo "$h" | grep -qi "domain *="; then hres "names.cookie-domain.$vm" FAIL "Domain= reached the browser: $(echo "$h" | grep -i "domain *=" | head -n 1)"
-    else hres "names.cookie-domain.$vm" PASS "Set-Cookie from /set: $(echo "$h" | sed 's/^[^:]*: *//' | tr '\n' '|' | cut -c1-200)"; fi
+    else hres "names.cookie-domain.$vm" PASS "Set-Cookie from /set: $(echo "$h" | sed 's/^[^:]*: *//' | tr '\n' ' ' | cut -c1-200)"; fi
   done
 
   # the refusals, one request per connection, the LAN address
