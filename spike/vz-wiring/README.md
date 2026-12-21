@@ -466,6 +466,57 @@ NFS levers, the hybrid with one `.git` over NFS, a bare repository on the host).
 
 Paste back into Issue #25: `summary.md`.
 
+### Results in Docker (Linux, two containers as the VMs, the relay on the host)
+
+Trials with the failure, of 10 (the real-shape fixture; `bash test/gitsync-in-docker.sh`):
+
+| kind | plain realistic | plain branches | plain worst | aware realistic | aware branches | aware worst (2 seeds) |
+|---|---|---|---|---|---|---|
+| any breakage | 10 | 10 | 10 | 9 | **0** | 5 / 7 |
+| `fsck` error | 0 | 0 | 1 | 0 | 0 | 0 / 0 |
+| lost commit | 0 | 0 | 2 | 0 | 0 | 0 / 0 |
+| ref differs silently | 0 | 0 | 0 | 0 | 0 | 0 / 0 |
+| conflict copies inside `.git` | 10 | 10 | 10 | 0 | 0 | 0 / 0 |
+| phantom status | 4 | 1 | 5 | 7 | 0 | 5 / 7 |
+| `commit -a` would revert (staged phantom) | 1 | 1 | 3 | 0 | 0 | 0 / 0 |
+| diverged, kept visibly | - | - | - | 9 | 0 | 6 / 9 |
+| a commit on one side only | 0 | 0 | 0 | 6 | 0 | 2 / 5 |
+| paused (mass delete, approved) | 2 | 4 | 2 | 1 | 4 | 0 / 0 |
+| settle after the workload, median | 8 s | 8 s | 8 s | 7 s | 7 s | 9 s / 8 s |
+| the sandbox VM's hook / fsmonitor ran in the trusted VM | yes | | | no | | |
+
+Each column: 10 trials of 60 s (realistic, branches: ~820-870 git operations, ~175 commits) or 8
+rounds (worst: ~310-335 operations, ~80 commits); the second worst column has another seed.
+The first sync of the fixture from the sandbox VM, until both VMs and the relay agree: `exclude`
+15 s (host CPU 4.5 s), `plain` 18 s (5.7 s), `aware` 19 s (7.7 s); idle, two links: host CPU 1.5-1.8 %.
+
+- **plain**: unusable. Every trial leaves `sync-conflict` copies inside `.git` (the index, logs,
+  HEAD, refs); git status shows changes nobody made; under `gc` and `rebase` from both sides refs
+  point to missing commits. A hook and `core.fsmonitor` the sandbox VM writes run in the trusted VM.
+- **aware**: no fsck error, no lost commit, nothing that runs in the trusted VM. When the AI agent
+  keeps to its own branches and worktrees (`branches`) nothing breaks. When both commit on the
+  same branch the refs diverge visibly (`refs/sync-conflict/`, `git_diverged`), and since the work
+  tree is one synced tree, git status on each side shows the other's files: a merge is needed.
+  The cost of the object union: a gc on one side is undone until the other side drops the same
+  objects.
+
+The shared copy in Docker (`bash test/gitnfs-in-docker.sh`; NFS in Docker shares one kernel: the
+numbers are indicative only, the Mac run decides):
+
+- **The trusted VM's git runs what the sandbox VM writes into a shared `.git`**: a `core.fsmonitor`,
+  a hook and a `filter.*.clean` from `.git/info/attributes` all ran; `-c core.fsmonitor=false -c
+  core.hooksPath=/dev/null` stopped the first two, not the filter. This holds for one `.git` over
+  NFS or virtio-fs, and for the hybrid (the work tree synced, `.git` shared).
+- Speed against the container's own disk, trusted side (ms): `git status` warm 3 vs 16 (NFS
+  default) / 7-18 (tuned, with an fsmonitor hook); commit 5 vs 24-34; checkout of 3,000 files 108
+  vs 1,707-4,243; `worktree add` 13 vs 117-529; an install stand-in 430 vs 451 with the generated
+  directory on the trusted side's own disk (12,746 on NFS).
+- `git status` over NFS sees the sandbox's in-place edits late with any attribute cache (2.5 s to
+  60 s); only `actimeo=0` (slow) or the fsmonitor hook (19 ms) sees them at once.
+- Hybrid: `commit -a` by the person undid the AI agent's just-made commit in 14 of 20 rounds.
+- A bare repository on the host (push / fetch): no error in 20 concurrent rounds, but the person
+  sees only what the AI agent pushed.
+
 ## NAMES=1: services in the VMs by name (Issue #5)
 
 ```
