@@ -1,0 +1,5 @@
+#!/bin/sh
+# ifconfig <if>: a loopback address the dry run can bind (none with FAKE_NO_ADDR)
+[ -n "${FAKE_NO_ADDR:-}" ] && exit 1
+echo "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384"
+echo "	inet 127.0.0.2 netmask 0xff000000"

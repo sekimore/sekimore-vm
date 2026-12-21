@@ -24,6 +24,7 @@ assert disks[0].endswith("/disk.raw") and disks[1].endswith("/seed.iso"), disks
 for d in disks:
     assert os.path.exists(d.split("path=", 1)[1]), d
 cables = []
+wan = None
 for d in devs:
     if d.startswith("virtio-net,"):
         opts = dict(o.split("=", 1) if "=" in o else (o, "") for o in d.split(",")[1:])
@@ -35,12 +36,24 @@ for d in devs:
             assert s.type == socket.SOCK_DGRAM, s.type
             cables.append((opts["mac"], s))
             print("cable fd %d mac %s ok" % (fd, opts["mac"]), flush=True)
+        elif "unixSocketPath" in opts:
+            # like vfkit 0.6.4: its own unixgram socket next to gvproxy's, then "VFKT"
+            path = opts["unixSocketPath"]
+            assert stat.S_ISSOCK(os.stat(path).st_mode), path
+            wan = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            wan.bind(os.path.join(os.path.dirname(path), "vfkit-%x-%x.sock" % (os.getpid(), 1)))
+            wan.connect(path)
+            wan.send(b"VFKT")
+            wan.send(("frame from %s %s" % (vm, opts["mac"])).encode())
+            print("wan socket %s mac %s ok" % (path, opts["mac"]), flush=True)
         else:
             assert "nat" in opts, d
 open_fds = []
 for f in os.listdir("/proc/self/fd"):
     try:
-        if int(f) > 2 and not os.readlink("/proc/self/fd/" + f).startswith("/proc/"):
+        # inherited only: not the WAN socket opened above
+        if int(f) > 2 and not os.readlink("/proc/self/fd/" + f).startswith("/proc/") \
+                and not (wan and int(f) == wan.fileno()):
             open_fds.append(int(f))
     except OSError:
         pass  # the fd listdir used, already closed
@@ -101,8 +114,12 @@ with open(serial, "ab") as f:
     if vm == "gw":
         say(f, "gw.boot uptime=3.1")
         say(f, "RESULT gw.modules PASS all loaded")
-        say(f, "gw.wan_ip=192.168.64.5")
-        say(f, "gw.wan_router=127.0.0.1")
+        if wan:  # gvproxy's addresses
+            say(f, "gw.wan_ip=192.168.127.2")
+            say(f, "gw.wan_router=192.168.127.1")
+        else:
+            say(f, "gw.wan_ip=192.168.64.5")
+            say(f, "gw.wan_router=127.0.0.1")
         say(f, "RESULT gw.seeded.a PASS gw-a: Allow list seeded after 4s")
         say(f, "RESULT gw.mem.gw-a INFO 30MiB / 1.9GiB")
         say(f, "RESULT gw.modules PASS all loaded")  # a duplicate: must appear once
@@ -128,4 +145,6 @@ with open(serial, "ab") as f:
             print("nothing received on %s" % mac, flush=True)
 while not stop:
     time.sleep(0.2)
+if wan:
+    os.unlink(wan.getsockname())
 print("stopped by SIGTERM", flush=True)

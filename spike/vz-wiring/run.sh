@@ -5,9 +5,11 @@
 #
 #   ./run.sh         run the spike, write results/<timestamp>/summary.md
 #   SHARE=1 ./run.sh also mount app-a's work folder over NFS as this user (Issue #4, share.sh)
+#   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
 #   ./run.sh clean   unmount, stop the VMs and delete the work dir
 #
-# macOS bash 3.2. Only vfkit is installed (brew); everything else stays under $SPIKE_WORK.
+# macOS bash 3.2. Only vfkit is installed (brew); gvproxy, when not found, is downloaded into
+# $SPIKE_WORK/bin; everything else stays under $SPIKE_WORK too.
 set -o pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,6 +32,14 @@ MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
 export SHARE=${SHARE:-0}
+# The gw VM's WAN (Issue #12): gvproxy, a user-space NAT whose flows leave from a process on the
+# Mac and so follow the Mac's routes (a VPN's too), or vznat, vz's built-in NAT.
+WAN=${WAN:-gvproxy}
+# gvisor-tap-vsock release; gvproxy-darwin is a universal binary. sha256 from the release's sha256sums.
+GVPROXY_VERSION=v0.9.1
+GVPROXY_SHA256=${GVPROXY_SHA256:-25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3}
+GVPROXY_URL=https://github.com/containers/gvisor-tap-vsock/releases/download/$GVPROXY_VERSION/gvproxy-darwin
+MAC_LO_PORT=18081
 # shellcheck source=share.sh
 . "$HERE/share.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
@@ -54,8 +64,10 @@ is_ours() { alive "$1" && ps -o command= -p "$1" 2>/dev/null | grep -q "$2"; }
 
 stop_vms() {
   [ -d "$W/run" ] || return 0
-  lsp=$(pid_of listener)
-  if is_ours "$lsp" "kit.py listen"; then kill -TERM "$lsp" 2>/dev/null; fi
+  for l in listener listener-lo; do
+    lsp=$(pid_of $l)
+    if is_ours "$lsp" "kit.py listen"; then kill -TERM "$lsp" 2>/dev/null; fi
+  done
   lp=$(pid_of launcher)
   if is_ours "$lp" kit.py; then
     kill -TERM "$lp" 2>/dev/null
@@ -68,6 +80,15 @@ stop_vms() {
       if alive "$p"; then kill -KILL "$p" 2>/dev/null; fi
     fi
   done
+  # gvproxy after the vfkits (the gw VM's WAN). A Ctrl-C in the terminal reaches it directly.
+  # No pid file (stopped between its start and the pid file): find it by its config's path.
+  p=$(pid_of gvproxy)
+  [ -n "$p" ] || p=$(pgrep -f -- "-config $W/run/gvproxy.json" | head -n 1)
+  if is_ours "$p" gvproxy; then
+    kill -TERM "$p" 2>/dev/null
+    i=0; while alive "$p" && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+    if alive "$p"; then kill -KILL "$p" 2>/dev/null; fi
+  fi
   rm -f "$W/run/launcher.pid"
 }
 
@@ -91,6 +112,11 @@ esac
 case $W in
   /*) ;;
   *) die "SPIKE_WORK must be an absolute path: $W" ;;
+esac
+case $WAN in
+  gvproxy) WAN_WHAT="gvproxy (user-space NAT)" ;;
+  vznat) WAN_WHAT="vz NAT" ;;
+  *) die "WAN must be gvproxy or vznat: $WAN" ;;
 esac
 case $W in
   *,*) die "SPIKE_WORK must not contain a comma (vfkit splits its options on commas): $W" ;;
@@ -118,6 +144,9 @@ collect() {
     [ -f "$W/run/$vm.cmd" ] && cp "$W/run/$vm.cmd" "$R/vfkit-$vm.cmd"
   done
   [ -f "$W/run/launcher.log" ] && cp "$W/run/launcher.log" "$R/launcher.log"
+  for f in gvproxy.log gvproxy.out gvproxy.json; do
+    [ -f "$W/run/$f" ] && cp "$W/run/$f" "$R/$f"
+  done
   return 0
 }
 
@@ -146,6 +175,19 @@ fetch_spike_logs() {
   done
 }
 
+# mask: summary.md goes into a public issue. Under gvproxy the Mac's listener address is that of
+# its default route (a LAN's or a VPN's): <mac-addr>. The home directory: ~.
+mask() {
+  _a=; [ "$WAN" = gvproxy ] && _a=${MAC_ADDR:-}
+  awk -v a="$_a" -v h="$HOME" '
+    function sub_all(s, x, y,   i, o) {
+      o = ""
+      while (x != "" && (i = index(s, x)) > 0) { o = o substr(s, 1, i - 1) y; s = substr(s, i + length(x)) }
+      return o s
+    }
+    { print sub_all(sub_all($0, h "/", "~/"), a, "<mac-addr>") }'
+}
+
 summary() {
   collect
   fetch_spike_logs
@@ -156,13 +198,14 @@ summary() {
     echo "- run: $TS ($(elapsed)s)"
     echo "- host: $(sysctl -n machdep.cpu.brand_string 2>/dev/null), $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GiB, macOS $(sw_vers -productVersion 2>/dev/null)"
     echo "- gateway image: $GW_IMAGE"
+    echo "- gw VM WAN: ${WAN_DESC:-$WAN_WHAT}"
     echo "- VM image: $(cat "$W/image/image.txt" 2>/dev/null)"
     echo
     echo "| step | result | detail |"
     echo "|---|---|---|"
     [ -f "$R/host-results.txt" ] && rows < "$R/host-results.txt"
     for vm in $VMS; do guest_rows "$vm"; done
-  } > "$R/summary.md"
+  } | mask > "$R/summary.md"
   P=$(grep -c '^| [^|]* | PASS |' "$R/summary.md")
   F=$(grep -c '^| [^|]* | FAIL |' "$R/summary.md")
   I=$(grep -c '^| [^|]* | INFO |' "$R/summary.md")
@@ -182,6 +225,7 @@ finish() {
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
   if [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
   else echo "Paste $R/summary.md into Issue #7."; fi
+  [ "$WAN" = gvproxy ] && echo "For Issue #12 (a VPN on the Mac): the same summary.md and $R/gvproxy.log, and whether the VPN was up."
   exit $rc
 }
 trap finish EXIT
@@ -205,6 +249,45 @@ hres prereq.vfkit INFO "$("$VFKIT" --version 2>&1 | head -1)"
 "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null \
   || die "python3 (3.8+) is missing: xcode-select --install, or set PYTHON="
 hres prereq.python INFO "$("$PY" --version 2>&1)"
+
+# gv_ok <path>: a gvproxy that takes -config with api-token-file (v0.9.0 and later)
+gv_ver() { "$1" -version 2>/dev/null | awk '{ print $NF; exit }'; }
+gv_ok() {
+  [ -x "$1" ] || return 1
+  case $(gv_ver "$1") in v0.9.*|v0.[1-9][0-9].*|v[1-9]*) return 0 ;; esac
+  return 1
+}
+# GVPROXY=, then PATH, then the one podman ships (Homebrew's podman: libexec/podman; podman's
+# installer: /opt/podman/bin), else the pinned release into $W/bin (no admin rights needed)
+find_gvproxy() {
+  if [ -n "${GVPROXY:-}" ]; then
+    gv_ok "$GVPROXY" || die "GVPROXY=$GVPROXY is not a gvproxy v0.9.0 or later ($(gv_ver "$GVPROXY"))"
+    return 0
+  fi
+  for c in "$(command -v gvproxy 2>/dev/null)" /opt/homebrew/opt/podman/libexec/podman/gvproxy \
+           /usr/local/opt/podman/libexec/podman/gvproxy /opt/podman/bin/gvproxy; do
+    if [ -n "$c" ] && gv_ok "$c"; then GVPROXY=$c; return 0; fi
+  done
+  GVPROXY=$W/bin/gvproxy-$GVPROXY_VERSION
+  gv_ok "$GVPROXY" && return 0
+  note "downloading gvproxy $GVPROXY_VERSION"
+  mkdir -p "$W/bin"
+  curl -fsSL --retry 3 -o "$GVPROXY.part" "$GVPROXY_URL" || die "gvproxy download failed: $GVPROXY_URL"
+  got=$(shasum -a 256 "$GVPROXY.part" | cut -d' ' -f1)
+  [ "$got" = "$GVPROXY_SHA256" ] || { rm -f "$GVPROXY.part"; die "gvproxy sha256 mismatch: $got"; }
+  chmod 755 "$GVPROXY.part" && mv "$GVPROXY.part" "$GVPROXY"
+  gv_ok "$GVPROXY" || die "the downloaded gvproxy does not run: $("$GVPROXY" -version 2>&1 | head -n 1)"
+}
+if [ "$WAN" = gvproxy ]; then
+  find_gvproxy
+  WAN_DESC="gvproxy $(gv_ver "$GVPROXY") (user-space NAT, $GVPROXY)"
+else
+  WAN_DESC="vz NAT (vfkit virtio-net,nat)"
+fi
+hres prereq.wan INFO "gw VM WAN: $WAN_DESC"
+if [ "$WAN" = gvproxy ] && [ "$(gv_ver "$GVPROXY")" != "$GVPROXY_VERSION" ]; then
+  hres prereq.wan.version INFO "gvproxy $(gv_ver "$GVPROXY"), not $GVPROXY_VERSION (the config was checked against $GVPROXY_VERSION; the gvproxy.* rows say whether it holds)"
+fi
 for c in hdiutil curl ssh ssh-keygen nc shasum tar; do
   command -v $c >/dev/null 2>&1 || die "$c is missing"
 done
@@ -217,6 +300,10 @@ if [ "$SHARE" = 1 ]; then
   command -v mount_nfs >/dev/null 2>&1 || die "mount_nfs is missing"
   hres prereq.share INFO "SHARE=1: app-a's work folder over NFS, mounted as $(id -un) without sudo"
 fi
+# vfkit binds its own end of gvproxy's socket as run/vfkit-<pid>-<rand>.sock (at most this long)
+for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.sock"; do
+  [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
+done
 for vm in $APPS; do
   for port in 22 2222 2049 20048; do
     s="$W/run/$vm-$port.sock"
@@ -277,7 +364,30 @@ mkiso gw
 note "4. starting the gw VM"
 # vz processes of other VMs (Docker Desktop, OrbStack, UTM, ...): not counted in mem.vz-xpc
 VZ_BEFORE=" $(pgrep -f com.apple.Virtualization.VirtualMachine | tr '\n' ' ')"
-"$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" > "$W/run/launcher.log" 2>&1 &
+GV_ADDRS=$("$PY" "$KIT" gvproxy-addrs) || die "kit.py gvproxy-addrs failed"
+GV_GATEWAY=${GV_ADDRS%% *}
+GV_HOST=${GV_ADDRS##* }
+wan_args=()
+if [ "$WAN" = gvproxy ]; then
+  # gvproxy first: vfkit connects to its socket when the gw VM starts. kit.py's config turns off
+  # the mapping of GV_HOST to the Mac's 127.0.0.1 and gvproxy's ssh forward; the token closes
+  # the API gvproxy serves to the gw VM on GV_GATEWAY:80.
+  WAN_SOCK=$W/run/gw-wan.sock
+  (umask 077; head -c 32 /dev/urandom | base64 | tr -d '\n' > "$W/run/gvproxy.token") || die "gvproxy token"
+  "$PY" "$KIT" gvproxy-config --sock "$WAN_SOCK" --token "$W/run/gvproxy.token" --log-file "$W/run/gvproxy.log" \
+    > "$W/run/gvproxy.json" || die "gvproxy config failed"
+  "$GVPROXY" -config "$W/run/gvproxy.json" > "$W/run/gvproxy.out" 2>&1 &
+  echo $! > "$W/run/gvproxy.pid"
+  i=0; while [ ! -S "$WAN_SOCK" ] && alive "$(pid_of gvproxy)" && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+  if [ -S "$WAN_SOCK" ]; then
+    hres gvproxy.start PASS "listening on $WAN_SOCK (gateway $GV_GATEWAY; $GV_HOST not mapped to 127.0.0.1)"
+  else
+    tail -n 5 "$W/run/gvproxy.out" "$W/run/gvproxy.log" 2>/dev/null
+    hres gvproxy.start FAIL "no socket at $WAN_SOCK: see gvproxy.log"; exit 1
+  fi
+  wan_args=(--wan-sock "$WAN_SOCK")
+fi
+"$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" ${wan_args[@]+"${wan_args[@]}"} > "$W/run/launcher.log" 2>&1 &
 echo $! > "$W/run/launcher.pid"
 
 # wait_serial <vm> <ok pattern> <fail pattern> <timeout>: 0 found, 1 failed/timeout, 2 VM gone
@@ -321,11 +431,10 @@ case $? in
 esac
 GW_IP=$(serial_value gw gw.wan_ip)
 GW_ROUTER=$(serial_value gw gw.wan_router)
-hres gw.wan INFO "gw VM $GW_IP, vz NAT host side $GW_ROUTER"
+hres gw.wan INFO "gw VM $GW_IP via $GW_ROUTER ($WAN_WHAT)"
 
 {
-  printf 'Host spike-gw\n  HostName %s\n  User debian\n' "$GW_IP"
-  for vm in $APPS; do
+  for vm in gw $APPS; do
     printf 'Host spike-%s\n  User debian\n  ProxyCommand nc -U "%s"\n' "$vm" "$W/run/$vm-22.sock"
   done
   cat <<EOF
@@ -344,15 +453,65 @@ Host *
 EOF
 } > "$W/ssh/config"
 
-# Positive control for the deny.host checks against the Mac: a listener bound only to the vz
-# NAT address. The gw VM must reach it; the app VMs must not (wiring.deny.host.tcp18080).
-"$PY" "$KIT" listen "$GW_ROUTER" "$LISTEN_PORT" > "$W/run/listener.log" 2>&1 &
-echo $! > "$W/run/listener.pid"
-sleep 1
-if ssh -F "$W/ssh/config" -o BatchMode=yes spike-gw "nc -z -w 5 $GW_ROUTER $LISTEN_PORT" >/dev/null 2>&1; then
-  hres control.mac-listener PASS "the gw VM reaches $GW_ROUTER:$LISTEN_PORT on the Mac"
+rsh() { _h=$1; shift; ssh -F "$W/ssh/config" -o BatchMode=yes "$_h" "$@"; }
+# can_connect <addr> <port>: from the Mac itself
+can_connect() { "$PY" -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), 3).close()' "$1" "$2" 2>/dev/null; }
+
+# Positive control for the deny.host checks against the Mac: a listener bound only to one of
+# the Mac's addresses. The gw VM must reach it; the app VMs must not (wiring.deny.host.tcp18080).
+# vz NAT: its host side. gvproxy has no address on the Mac: the gw VM's flows are
+# dialled by gvproxy, so use the address of the Mac's default route (the VPN's, when the VPN
+# takes the default route). That address is on a real network: for this run, peers there can
+# connect to the listener too (it accepts and closes).
+if [ "$WAN" = gvproxy ]; then
+  mif=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
+  MAC_ADDR=
+  [ -n "$mif" ] && MAC_ADDR=$(ifconfig "$mif" 2>/dev/null | awk '$1 == "inet" { print $2; exit }')
+  if [ -z "$MAC_ADDR" ]; then mif=en0; MAC_ADDR=$(ipconfig getifaddr en0 2>/dev/null); fi
+  hres gw.wan.mac-addr INFO "the Mac's address for the listener: ${MAC_ADDR:-none} ($mif)"
 else
-  hres control.mac-listener FAIL "the gw VM cannot reach $GW_ROUTER:$LISTEN_PORT (macOS firewall?): the deny.host rows for $GW_ROUTER prove nothing"
+  MAC_ADDR=$GW_ROUTER
+fi
+if [ -n "$MAC_ADDR" ]; then
+  "$PY" "$KIT" listen "$MAC_ADDR" "$LISTEN_PORT" > "$W/run/listener.log" 2>&1 &
+  echo $! > "$W/run/listener.pid"
+  sleep 1
+fi
+if [ -z "$MAC_ADDR" ]; then
+  hres control.mac-listener FAIL "no IPv4 address on the default route's interface or en0: no listener, no deny.host rows for the Mac"
+elif rsh spike-gw "nc -z -w 5 $MAC_ADDR $LISTEN_PORT" >/dev/null 2>&1; then
+  hres control.mac-listener PASS "the gw VM reaches $MAC_ADDR:$LISTEN_PORT on the Mac"
+else
+  hres control.mac-listener FAIL "the gw VM cannot reach $MAC_ADDR:$LISTEN_PORT (macOS firewall?): the deny.host rows for $MAC_ADDR prove nothing"
+fi
+if [ "$WAN" = gvproxy ]; then
+  # gvproxy's own listener (its API on the gateway's port 80): the control for deny.host.tcp80@GV_GATEWAY
+  gw80=
+  if rsh spike-gw "nc -z -w 5 $GV_GATEWAY 80" >/dev/null 2>&1; then
+    gw80=1
+    hres control.gvproxy-gateway PASS "the gw VM reaches gvproxy's $GV_GATEWAY:80"
+  else
+    hres control.gvproxy-gateway FAIL "the gw VM cannot reach $GV_GATEWAY:80: the deny.host rows for $GV_GATEWAY prove nothing"
+  fi
+  # Without the token gvproxy's API lets the gw VM open listeners on the Mac (forwarder/expose)
+  c=$(rsh spike-gw "curl -s -m 5 -o /dev/null -w '%{http_code}' http://$GV_GATEWAY/services/forwarder/all" 2>&1 | tail -n 1)
+  if [ "$c" = 401 ]; then hres gvproxy.api PASS "the gw VM gets 401 from http://$GV_GATEWAY/services/forwarder/all (token set)"
+  else hres gvproxy.api FAIL "http://$GV_GATEWAY/services/forwarder/all from the gw VM: $c (want 401): it could open listeners on the Mac"; fi
+  # gvproxy maps GV_HOST to the Mac's 127.0.0.1 by default; kit.py's config turns that off
+  "$PY" "$KIT" listen 127.0.0.1 "$MAC_LO_PORT" > "$W/run/listener-lo.log" 2>&1 &
+  echo $! > "$W/run/listener-lo.pid"
+  sleep 1
+  if ! can_connect 127.0.0.1 "$MAC_LO_PORT"; then
+    hres gvproxy.host-loopback INFO "not measured: the Mac's own 127.0.0.1:$MAC_LO_PORT listener did not answer"
+  elif [ -z "$gw80" ]; then
+    hres gvproxy.host-loopback INFO "not measured: the gw VM did not reach gvproxy's gateway either (ssh or the WAN is down)"
+  elif rsh spike-gw "nc -z -w 5 $GV_HOST $MAC_LO_PORT" >/dev/null 2>&1; then
+    hres gvproxy.host-loopback FAIL "the gw VM reaches the Mac's 127.0.0.1:$MAC_LO_PORT via $GV_HOST"
+  else
+    hres gvproxy.host-loopback PASS "the gw VM does not reach the Mac's 127.0.0.1:$MAC_LO_PORT via $GV_HOST (mapping off)"
+  fi
+  lsp=$(pid_of listener-lo)
+  if is_ours "$lsp" "kit.py listen"; then kill -TERM "$lsp" 2>/dev/null; fi
 fi
 
 # ---- 5. app VMs ------------------------------------------------------------------------------
@@ -363,10 +522,15 @@ for wn in $WIRES; do
   vm=app-${wn%%:*}; n=${wn#*:}
   extra=
   [ "$SHARE" = 1 ] && [ "$vm" = app-a ] && extra=$(share_seed_args)
-  # The host as seen from the app: the Mac (vz NAT), the gw VM, the gw VM's docker bridge wan-<x>
+  # The host as seen from the app, the Mac's listener address first (app-setup.sh checks its
+  # port there): the Mac, gvproxy's gateway and its host address (gvproxy), the gw VM, the gw
+  # VM's docker bridge wan-<x>
+  hosts="$MAC_ADDR $GW_IP 172.31.$n.1"
+  [ "$WAN" = gvproxy ] && hosts="$MAC_ADDR $GV_GATEWAY $GV_HOST $GW_IP 172.31.$n.1"
+  hosts=${hosts# }   # no Mac address found
   # shellcheck disable=SC2086 # extra is a list of arguments without spaces
   "$PY" "$KIT" seed --work "$W" --vm "$vm" --pubkey "$W/ssh/id_ed25519.pub" \
-    --hosts "$GW_ROUTER $GW_IP 172.31.$n.1" --listen-port "$LISTEN_PORT" $extra || die "$vm seed failed"
+    --hosts "$hosts" --listen-port "$LISTEN_PORT" $extra || die "$vm seed failed"
   mkiso "$vm"
 done
 touch "$W/run/start-apps"
@@ -399,7 +563,6 @@ else hres remote-ssh.docker-info FAIL "$(echo "$out" | tail -1)"; fi
 # ---- 7. throughput per hop, measured one at a time while the app VMs are idle -----------------
 
 note "7. network throughput"
-rsh() { _h=$1; shift; ssh -F "$W/ssh/config" -o BatchMode=yes "$_h" "$@"; }
 # dl <step> <host> <vm|dev|nested> <what>: one download of NET_URL (guest/net-download.sh)
 dl() {
   if out=$(rsh "$2" "sudo sh /opt/spike/net-download.sh $3 '$NET_URL'" 2>&1) \
@@ -410,7 +573,7 @@ dl() {
   fi
 }
 hres net.url INFO "$NET_URL"
-dl net.download.gw spike-gw vm "gw VM, vz NAT only"
+dl net.download.gw spike-gw vm "gw VM, $WAN_WHAT only"
 dl net.download.app-a spike-app-a vm "app-a VM, + cable + gw-a"
 dl net.download.dev-a spike-app-a dev "dev in app-a, + docker bridge"
 dl net.download.nested-a spike-app-a nested "container in dev, + inner docker bridge"

@@ -18,6 +18,16 @@ fail() { res "$1" FAIL "$2"; exit 1; }
 
 say "gw.boot uptime=$(up)"
 
+# vsock 22 -> sshd: the Mac's way in (run.sh's spike-gw). gvproxy's network is not routable from
+# the Mac, and this works even when the WAN does not. socat is in the stock image.
+modprobe vmw_vsock_virtio_transport 2>/dev/null
+if systemd-run --unit=spike-vsock-22 -p Restart=always socat VSOCK-LISTEN:22,fork,reuseaddr TCP:127.0.0.1:22 >/dev/null 2>&1 \
+   && wait_for 10 systemctl is-active -q spike-vsock-22; then
+  res vsock.listen PASS "socat on vsock 22"
+else
+  res vsock.listen FAIL "socat VSOCK-LISTEN did not start: ssh spike-gw will not work"
+fi
+
 # The gateway runs iptables-legacy, ipset and NFLOG in its own netns and never loads modules.
 MODULES="x_tables ip_tables iptable_filter iptable_nat iptable_mangle iptable_raw
 nf_conntrack nf_nat xt_state xt_conntrack xt_tcpudp xt_comment xt_multiport xt_addrtype
@@ -36,7 +46,14 @@ wan_router=$(ip -4 route show default dev "$wan_if" | awk '{ print $3; exit }')
 [ -n "$wan_ip" ] || fail wan.dhcp "no IPv4 address on $wan_if"
 say "gw.wan_ip=$wan_ip"
 say "gw.wan_router=$wan_router"
-res wan.dhcp PASS "$wan_if $wan_ip via $wan_router"
+# systemd-resolved's upstream servers (the WAN's DNS), else resolv.conf itself
+rconf=/run/systemd/resolve/resolv.conf; [ -f "$rconf" ] || rconf=/etc/resolv.conf
+res wan.dhcp PASS "$wan_if $wan_ip via $wan_router, mtu $(cat "/sys/class/net/$wan_if/mtu"), dns $(awk '/^nameserver/ { printf "%s ", $2 }' "$rconf")"
+# Name lookup and https apart, before apt: under a host VPN a failure here says which one broke
+if a=$(timeout 15 getent ahostsv4 deb.debian.org); then res wan.dns PASS "deb.debian.org -> $(echo "$a" | awk '{ print $1; exit }')"
+else res wan.dns FAIL "deb.debian.org did not resolve"; fi
+c=$(timeout 30 curl -sS -o /dev/null -w '%{http_code} in %{time_total}s' https://deb.debian.org/debian/ 2>&1 | tail -n 1)
+case $c in 200*) res wan.https PASS "https://deb.debian.org/debian/ $c" ;; *) res wan.https FAIL "https://deb.debian.org/debian/: $c" ;; esac
 
 t=$(up)
 # iperf3: the server end of run.sh's cable measurement (gw-iperf.sh)

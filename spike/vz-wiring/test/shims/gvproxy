@@ -1,0 +1,4 @@
+#!/bin/sh
+# FAKE_GV_OLD: a gvproxy too old for run.sh (it then downloads the pinned one)
+if [ -n "${FAKE_GV_OLD:-}" ] && [ "$1" = -version ]; then echo "gvproxy version v0.8.9"; exit 0; fi
+exec python3 "$(dirname "$0")/../fake-gvproxy.py" "$@"

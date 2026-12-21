@@ -1,11 +1,11 @@
-# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7)
+# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12)
 
 One run on an Apple-silicon Mac answers: does the [container wiring](../wiring/) work unchanged
 in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` and
 `docker compose` work in dev, and what does each hop cost in throughput?
 
 ```
-            vz NAT (WAN)
+   gvproxy on the Mac (WAN, user-space NAT; WAN=vznat: vz NAT)
                 |
    +------------+-------------+          cable = one socketpair(AF_UNIX, SOCK_DGRAM)
    | gw VM: docker            |          between two vfkit processes, no relay
@@ -25,11 +25,12 @@ in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` 
 | An app VM's only way out is its gateway: apt and Docker Hub work, the rest is blocked | `app-*.apt`, `app-*.wiring.*` |
 | The Mac, the gw VM, every other app VM and every other gateway are unreachable from an app | `wiring.deny.host.*@<ip>`, `wiring.deny.other.*@<ip>` |
 | ... and that is the gateway, not an empty port: the gw VM reaches a listener on the Mac, the apps do not | `control.mac-listener`, `wiring.deny.host.tcp18080@<mac>` |
+| The gw VM's WAN works under a VPN on the Mac (Issue #12): DHCP, DNS, https through gvproxy; gvproxy's API closed to the gw VM; whether the gw VM reaches the Mac's 127.0.0.1 | `gw.wan.*`, `gvproxy.*`, `control.gvproxy-gateway` |
 | DinD inside the app VM works and nested containers also go through the gateway | `app-*.dev.*` |
 | Remote-SSH path: Mac → vsock → dev's sshd | `remote-ssh.docker-info` |
 | `git clone` over https from dev through each gateway | `app-*.dev.git.clone` |
 | `docker compose up -d` of a two-service project in dev, the client reaches the web service by name, `down` cleans up | `app-a.dev.compose.*` |
-| Throughput per hop (Mbit/s): vz NAT, + cable and gateway, + docker bridge, + nested bridge; the cable alone (iperf3); its MTU | `net.*`, `app-*.cable.mtu`, `gw.wire.*` |
+| Throughput per hop (Mbit/s): the WAN (gvproxy or vz NAT), + cable and gateway, + docker bridge, + nested bridge; the cable alone (iperf3); its MTU | `net.*`, `app-*.cable.mtu`, `gw.wire.*` |
 | Time and memory (RSS, macOS physical footprint, guest used and buff/cache) | `*.time.*`, `mem.*` |
 
 With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder share](#share1-the-work-folder-over-nfs-issue-4).
@@ -43,10 +44,19 @@ With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder s
 - Needs macOS 13+ on Apple silicon, Homebrew (installs `vfkit` if missing), `python3`
   (`xcode-select --install` if it asks), about 20 GB free and 11 GB of RAM for the VMs
   (gw 2 GiB + 3 app VMs × 3 GiB; `APP_MEM=2048` brings it to 8 GiB).
+- gvproxy (the gw VM's WAN): `GVPROXY=`, else `gvproxy` on PATH, else podman's copy
+  (Homebrew's podman formula installs `/opt/homebrew/opt/podman/libexec/podman/gvproxy`; podman's
+  installer `/opt/podman/bin/gvproxy`, from memory), each only if `-version` says v0.9.0 or later;
+  else run.sh downloads the pinned release (v0.9.1 `gvproxy-darwin`, sha256 checked; a universal
+  binary with a signed arm64 slice) into `~/sekimore-vm-spike/bin`. Homebrew has no gvproxy
+  formula of its own. No admin rights needed.
 - Takes about 25–35 minutes; the first run downloads the Debian image (~0.5 GB).
 - Everything goes under `~/sekimore-vm-spike` (`SPIKE_WORK=` to change). Nothing else is installed.
-- While the app VMs run, a listener on the Mac's vz NAT address (port 18080) serves as a positive
-  control. If macOS asks whether python3 may accept connections, allow it.
+- While the app VMs run, a listener on one of the Mac's addresses (port 18080) serves as a
+  positive control: the address of the default route (the VPN's when the VPN takes the default
+  route; with `WAN=vznat`, vz NAT's host side). That address is on a real network, so its peers
+  can connect to the listener for the run too (it accepts and closes). If macOS asks whether
+  python3 may accept connections, allow it.
 - At the end it prints a one-line summary and keeps the VMs up until you press Enter.
   Ctrl-C stops the VMs at any time.
 
@@ -54,7 +64,7 @@ With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder s
 ./run.sh clean   # stop the VMs, delete ~/sekimore-vm-spike
 ```
 
-Knobs: `GW_MEM` / `APP_MEM` (MiB, 2048 / 3072), `GW_CPUS` / `APP_CPUS` (2), `DISK_GB` (20),
+Knobs: `WAN` (`gvproxy`, or `vznat` for vz's NAT), `GVPROXY` (path), `GW_MEM` / `APP_MEM` (MiB, 2048 / 3072), `GW_CPUS` / `APP_CPUS` (2), `DISK_GB` (20),
 `BOOT_TIMEOUT` / `GW_TIMEOUT` / `APP_TIMEOUT` (s: 300 / 3000 / 4200), `GW_IMAGE`, `NET_URL` (the
 file for the download rows), `SPIKE_GUI=1` (a window per VM, to watch a boot that prints nothing:
 a `*.boot` FAIL row), `VFKIT=`, `PYTHON=`.
@@ -65,6 +75,8 @@ a `*.boot` FAIL row), `VFKIT=`, `PYTHON=`.
 - When something FAILed: the `serial-*.log` of that VM (last 100 lines) and `vfkit-*.log`
 - Whether VS Code connected (below)
 
+For Issue #12 (VPN): the same `summary.md` and `gvproxy.log` next to it, and whether the VPN was up.
+
 ## Try VS Code Remote-SSH (while the VMs are up)
 
 1. Add `Include ~/sekimore-vm-spike/ssh/config` at the top of `~/.ssh/config`
@@ -72,7 +84,8 @@ a `*.boot` FAIL row), `VFKIT=`, `PYTHON=`.
    (the gateway does not allow the VS Code server download from the VM)
 3. Remote-SSH: Connect to Host → `spike-dev-a`
 
-Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-gw` (or `spike-app-a`, `-b`, `-c`);
+Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-gw` (or `spike-app-a`, `-b`, `-c`;
+all over vsock, so also when the WAN is down);
 then `sudo cat /var/log/spike.log /var/log/cloud-init-output.log`.
 
 ## Choices
@@ -102,13 +115,59 @@ then `sudo cat /var/log/spike.log /var/log/cloud-init-output.log`.
   first compose network could be 172.17.0.0/16, the outer docker0 that dev itself sits on.
 - **Throughput** is measured by `run.sh` at the end, one hop at a time while the app VMs are idle:
   the same ~38 MB file (`NET_URL`, `Contents-all.gz` on deb.debian.org, an allowed domain) from
-  the gw VM (vz NAT only), app-a (+ cable + gw-a), dev and a container nested in dev, then the gw
+  the gw VM (the WAN only: gvproxy, or vz NAT with `WAN=vznat`; vz NAT gave ~680 Mbit/s in #7), app-a (+ cable + gw-a), dev and a container nested in dev, then the gw
   VM again (CDN cache warm). Then iperf3 over the cable alone, 10 s each way, between app-a and a
   server on lan0 in gw-a's netns. The gateway's INPUT policy is DROP, so `guest/gw-iperf.sh`
   inserts a **temporary ACCEPT for tcp 5201 from 10.100.1.2 on lan0 only** (comment
   `spike-iperf`, with the gateway container's own `iptables`) and deletes it right after; the
   `net.iperf.cleanup` row says whether it is gone. Every step is bounded by a guest-side
   `timeout`; a failed one gives an INFO "not measured" row.
+
+## The gw VM's WAN: gvproxy (Issue #12)
+
+With a VPN up on the Mac, vz NAT stopped carrying the gw VM's traffic (curl in the gw VM timed
+out, the Mac's own got 200). vz NAT forwards in the kernel and does not follow the VPN's routes.
+gvproxy ([gvisor-tap-vsock](https://github.com/containers/gvisor-tap-vsock)) is a user-space
+stack: every TCP/UDP flow of the gw VM is dialled again by the gvproxy process on the Mac, so it
+follows the Mac's routes and DNS like any app.
+
+```
+gw VM WAN NIC (02:5e:c0:00:00:01) -- vfkit virtio-net,unixSocketPath=run/gw-wan.sock
+  -- gvproxy -config run/gvproxy.json (192.168.127.0/24) -- sockets of the gvproxy process -- Mac's routes
+```
+
+| | gvproxy (default) | vz NAT (`WAN=vznat`) |
+|---|---|---|
+| gw VM | 192.168.127.2 (static lease for its MAC) | DHCP from vz, 192.168.64.x |
+| router, DNS | 192.168.127.1 (gvproxy; DNS forwarded to the Mac's resolver) | 192.168.64.1 |
+| the Mac, from the gw VM | its own addresses, dialled by gvproxy | vz NAT's host side (192.168.64.1) and its addresses |
+| `HOSTS` for `deny.host.*` | Mac's default-route address, 192.168.127.1, 192.168.127.254, gw VM, wan-<x> | 192.168.64.1, gw VM, wan-<x> |
+| ssh to the gw VM | vsock 22 (both) | vsock 22 (both) |
+
+Choices (vfkit 0.6.4 and gvproxy v0.9.1 read from their sources, not from memory):
+
+- **A config file** (`kit.py gvproxy-config`, JSON is YAML) instead of flags: without one, gvproxy
+  forwards 127.0.0.1:2222 on the Mac to the guest's sshd and maps 192.168.127.254 to the Mac's
+  127.0.0.1. The config keeps neither: `nat` maps .254 to itself and `gatewayVirtualIPs` lists only
+  the gateway (both fall back to the loopback mapping when empty), so .254 gets no ARP reply.
+  `gvproxy.host-loopback` checks that the gw VM does not reach a listener on the Mac's 127.0.0.1
+  via .254. Raw frames to 127.0.0.1, 0.0.0.0 and .254 are checked in `gvproxy-in-docker.sh` only.
+- **An API token** (`run/gvproxy.token`, 0600): gvproxy serves `/services/forwarder/expose` to the
+  guest on 192.168.127.1:80, which without a token lets the gw VM open listeners on the Mac
+  (`gvproxy-in-docker.sh` shows it). `gvproxy.api` wants 401.
+- **Positive controls**: the gw VM reaches the Mac's listener on the default route's address
+  (dialled by gvproxy: the Mac connects to itself) and gvproxy's 192.168.127.1:80; the app VMs reach
+  neither (`deny.host.tcp18080@<mac>`, `deny.host.tcp80@192.168.127.1`).
+- `gw.wan.dns` and `gw.wan.https` (in the gw VM, before apt) tell name lookup and the connection apart.
+- `summary.md` shows the Mac's listener address as `<mac-addr>` (under gvproxy it is a LAN's or a
+  VPN's) and the home directory as `~`. The other files next to it do not mask anything.
+- From memory, to be confirmed by the Mac run: the shape of `route -n get default` (`interface:`)
+  and `ifconfig` (`inet <addr>`) that run.sh reads (the shims copy the same memory), and that curl
+  sets no quarantine flag on the downloaded gvproxy.
+- gvproxy starts before the gw VM (vfkit connects at start) and stops after the vfkits on finish
+  and `clean` (a Ctrl-C in the terminal reaches it directly). Its log is `gvproxy.log` next to the summary. MTU 1500, as vz NAT.
+- Elsewhere: gvproxy also ships for Linux and Windows. On Linux QEMU attaches with
+  `-listen-qemu`; OpenVMM on Windows has no socket backend known to us (to be checked there).
 
 ## SHARE=1: the work folder over NFS (Issue #4)
 
@@ -201,7 +260,7 @@ Paste back into Issue #4: `summary.md`; when a share row FAILs, also `run/fwd-*.
 | File | Role |
 |---|---|
 | `run.sh` | the whole run on the Mac (bash 3.2) |
-| `kit.py` | topology (MACs, wires, allow list), seeds, disk growth, the vfkit launcher |
+| `kit.py` | topology (MACs, wires, allow list), seeds, disk growth, gvproxy's config, the vfkit launcher |
 | `guest/gw-setup.sh` | gw VM: modules, docker, one gateway per wire, cable NIC → `lan0` |
 | `guest/gw-iperf.sh` | gw VM: iperf3 server in a gateway's netns and its temporary ACCEPT rule |
 | `guest/net-download.sh` | gw / app VM: one timed download from the VM, dev or a nested container |
@@ -210,7 +269,7 @@ Paste back into Issue #4: `summary.md`; when a share row FAILs, also `run/fwd-*.
 | `share.sh` | SHARE=1, on the Mac: forwarders, mounts, checks, timings, unmount (sourced by run.sh) |
 | `share.py` | SHARE=1, on the Mac: the forwarder, an RPC probe, the checks on a mount |
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
-| `test/` | Linux checks that need no Mac (below) |
+| `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
 
@@ -220,9 +279,20 @@ uv run -q --with pyyaml python test/check_seed.py      # seeds parse, embedded f
 bash test/gw-setup-in-docker.sh                        # gw-setup.sh in a container stand-in
 bash test/dev-in-docker.sh                             # dev: app-setup.sh's clone + compose block
 bash test/share-in-docker.sh                           # SHARE=1: the VM side and the forwarder, Linux client
+bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
 ```
 
-`dry-run.sh` also runs `SHARE=1 SPIKE_WIRES=a` with a stand-in `mount_nfs` (a refused
+`gvproxy-in-docker.sh` runs gvproxy v0.9.1 for Linux with `kit.py`'s config and a TAP device in a
+network namespace, connected the way vfkit connects (its own unixgram socket, `VFKT` first):
+the lease is 192.168.127.2 / router and DNS 192.168.127.1, deb.debian.org resolves and answers
+over https, both positive controls connect, the API answers 401 and opens nothing, and the host's
+127.0.0.1 is not reached via 192.168.127.254, nor by raw SYN frames (`test/raw-syn.py`, as a hostile
+guest root could send) to 127.0.0.1, 0.0.0.0 or .254; a raw SYN to the host's own address gets its
+SYN-ACK. With gvproxy's defaults (no config) the same guest reaches the host's 127.0.0.1 via .254
+and opens a listener on the host through the API: the controls for those rows.
+
+`dry-run.sh` runs with a stand-in gvproxy (it checks the config and logs what vfkit sends) and
+once with `WAN=vznat`. It also runs `SHARE=1 SPIKE_WIRES=a` with a stand-in `mount_nfs` (a refused
 `resvport`, a refused `nosymfollow`, a busy `umount`, an `ls` that hangs after the VM stops).
 `share-in-docker.sh` runs the real `share-setup.sh` in one privileged container (nfsd + workfs,
 unix sockets instead of vsock, a local 5,000-file repository instead of git/git) and, in another,
@@ -232,7 +302,7 @@ over a hidden FIFO, device node and link, no stale handle after `drop_caches`, u
 once the server is gone, over v4.0 and v3.
 
 `gw-setup-in-docker.sh` runs the real `gw-setup.sh` (except `modprobe`, which a container
-cannot do) with three wires and gets 20 PASS per host target (12, plus 4 for the two other
+cannot do, and the vsock listener: `gw.vsock.listen` FAILs there, no systemd) with three wires and gets 20 PASS per host target (12, plus 4 for the two other
 apps and 4 for the two other gateways), `deb.debian.org` over https and
 http through the gateway, a download through gw-a, and iperf3 both ways over the cable with
 `gw-iperf.sh` (a listening server is unreachable without the rule; 5201 is closed after `stop`). `dev-in-docker.sh` builds dev,
@@ -242,6 +312,10 @@ image ships 6.12.122.
 
 Only the Mac run can tell:
 
+- that the downloaded `gvproxy-darwin` runs (curl sets no quarantine flag), vfkit's
+  `unixSocketPath` with it, and the gw VM's WAN with a VPN up and without: DNS through gvproxy
+  (the Mac's resolver, split DNS of the VPN), flows over the VPN's routes, the default route's
+  address on a VPN interface; throughput against vz NAT
 - EFI boot of the image under vz; growpart to `DISK_GB`
 - `/dev/hvc0` as the serial console; `hdiutil`'s ISO found by cloud-init
 - frames over a socketpair between two vfkit processes; the vsock `connect` direction
