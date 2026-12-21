@@ -3,7 +3,7 @@
 could send. Speaks the protocol on stdin/stdout. The host (folders.py) must write nothing but
 ok.txt, follow nothing, touch nothing outside its folder, and survive.
 
-  evil.py --stdio --behavior lies|swap|bigsize|frame|garbage|nested|deep|stall|oldproto [--outside DIR]
+  evil.py --stdio --behavior lies|swap|bigsize|frame|garbage|nested|deep|stall|oldproto|waitstall|putstall|putreply [--outside DIR]
 
   lies     a listing full of bad entries (below) and contents that do not match it
   swap     get answers with another path than the one asked for (../escape-get.txt)
@@ -14,6 +14,11 @@ ok.txt, follow nothing, touch nothing outside its folder, and survive.
   deep     a frame of 20 nested JSON arrays (any json parses it; the host allows 16)
   stall    answers hello, then never answers again
   oldproto answers hello with another protocol version
+  waitstall as lies, but never answers a wait
+  putstall  as lies, but stops reading in the middle of a batch of puts and never answers
+  putreply  as lies, but answers a batch of puts with one result too many
+
+Every other behavior answers a wait at once, "changed" (a flood: the host must rate-limit its scans).
 """
 import argparse
 import hashlib
@@ -22,6 +27,8 @@ import os
 import struct
 import sys
 import time
+
+PROTO = 2
 
 
 def sha(b):
@@ -77,19 +84,20 @@ def main():
         "huge.txt": (b"", 1 << 40, sha(b"")),
         "suid.txt": (b"#!/bin/sh\n", 10, sha(b"#!/bin/sh\n")),
     }
-    entries = {p: ["f", s[1], 1, 1, p == "suid.txt", s[2]] for p, s in files.items()}
+    # ctime 1: every file claims to be old (settled), so the host acts on it at once
+    entries = {p: ["f", s[1], 1, 1, p == "suid.txt", s[2], 1] for p, s in files.items()}
     for d in ("sub", "a", "hostlink", ".git", ".git/hooks", "node_modules", ".GIT", ".GIT/hooks", "sub/.Git",
               ".g\u200cit", ".g\u200cit/hooks", "Node_Modules"):
-        entries[d] = ["d", 0, 0, 0, False, None]
-    entries["link"] = ["l", 0, 1, 2, False, None]
-    entries["fifo"] = ["o", 0, 1, 3, False, None]
-    entries["dev-null"] = ["o", 0, 1, 4, True, None]
+        entries[d] = ["d", 0, 0, 0, False, None, 0]
+    entries["link"] = ["l", 0, 1, 2, False, None, 1]
+    entries["fifo"] = ["o", 0, 1, 3, False, None, 1]
+    entries["dev-null"] = ["o", 0, 1, 4, True, None, 1]
 
     while True:
         m = recv()
         op = m.get("op")
         if op == "hello":
-            send({"ok": True, "v": 99 if a.behavior == "oldproto" else 1})
+            send({"ok": True, "v": 99 if a.behavior == "oldproto" else PROTO})
             continue
         if a.behavior == "stall":
             time.sleep(3600)
@@ -112,8 +120,19 @@ def main():
             wf.write(struct.pack(">I", 10) + b"not json!!")
             wf.flush()
             continue
-        if op == "scan":
-            send({"digest": "evil", "entries": entries})
+        if op == "wait":
+            if a.behavior == "waitstall":
+                time.sleep(3600)
+            send({"changed": True, "watching": True})
+        elif op == "puts":
+            fs = m.get("files", [])
+            if a.behavior == "putstall":
+                rf.read(1 << 16)  # some of it, then nothing more
+                time.sleep(3600)
+            rf.read(sum(int(f.get("size", 0)) for f in fs))
+            send({"results": ["ok"] * (len(fs) + (1 if a.behavior == "putreply" else 0))})
+        elif op == "scan":
+            send({"digest": "evil", "entries": entries, "t0": time.time_ns()})
         elif op == "get":
             for p in m.get("paths", []):
                 if p not in files:
@@ -129,8 +148,6 @@ def main():
                 send({"path": p, "size": len(data), "mode": 0o4755}, data)
             send({"end": True})
         else:
-            if op == "put":
-                rf.read(int(m.get("size", 0)))
             send({"r": "ok"})
 
 

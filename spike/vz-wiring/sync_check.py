@@ -158,6 +158,9 @@ class Daemon:
         self.args = [sys.executable, os.path.join(HERE, "folders.py"), "run", "--config", config, "--state", state,
                      "--connect", connect, "--interval", str(A.interval), "--io-timeout", str(A.io_timeout),
                      "--retry", "1", "--mass", str(A.mass)] + list(extra)
+        for k in ("quiet", "poll", "watch"):
+            if getattr(A, k) is not None:
+                self.args += ["--" + k, str(getattr(A, k))]
         os.makedirs(state, exist_ok=True)
         self.log = open(os.path.join(state, "folders.log"), "ab")
         self.p = subprocess.Popen(self.args, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
@@ -298,6 +301,9 @@ def t_initial(d):
         there = out.strip() == "yes"
         check("sync.exclude.%s" % x.lstrip("."), there and not found, "%s exists in the VM, not on the host" % x,
               "in the VM: %s; on the host: %s" % (there, found[:3]))
+    w = status("work").get("watch")
+    row("sync.watch", "INFO", "change notifications: host %s, VM %s (poll otherwise)" % (w.get("host"), w.get("vm")) if w
+        else "change notifications: not reported (polling)")
 
 
 def t_idle(d):
@@ -345,9 +351,110 @@ def t_latency():
             row("sync.latency.host-to-vm", "FAIL", "lat/h%d not in the VM within 60s" % i)
             return
         hv.append(time.time() - t0)
-    row("sync.latency.vm-to-host", "PASS", "median %.2fs (%s), interval %.1fs" % (statistics.median(vh), ", ".join("%.2f" % x for x in vh), A.interval))
-    row("sync.latency.host-to-vm", "PASS", "median %.2fs (%s), interval %.1fs (VM side: a shell loop polling every 20ms)" % (
-        statistics.median(hv), ", ".join("%.2f" % x for x in hv), A.interval))
+    q = A.interval if A.quiet is None else A.quiet
+    lat("sync.latency.vm-to-host", vh, "quiet %.1fs, interval %.1fs" % (q, A.interval))
+    lat("sync.latency.host-to-vm", hv, "quiet %.1fs, interval %.1fs (VM side: a shell loop polling every 20ms)" % (q, A.interval))
+    # the same files edited in place (truncate + write, as many editors save): a notifier that only
+    # sees names come and go (kqueue on directories) would miss these
+    vh, hv = [], []
+    for i in range(3):
+        tok = "edit-%d-%f\n" % (i, time.time())
+        rc, out = vm("printf %%s %s > %s" % (vq(tok), vq(vpath("lat/v%d" % i))))
+        t0 = time.time()
+        t = wait(lambda: rd(os.path.join(A.host, "lat/v%d" % i)) == tok.encode(), 60, 0.02) if rc == 0 else None
+        if t is None:
+            row("sync.latency.vm-to-host.in-place", "FAIL", "lat/v%d edited in the VM: not on the host within 60s (%s)" % (i, out[-100:]))
+            return
+        vh.append(time.time() - t0)
+    for i in range(3):
+        f = vpath("lat/h%d" % i)
+        tok = "edit %d %f" % (i, time.time())
+        p = subprocess.Popen(shlex.split(A.vm_exec) + ["echo ready; i=0; while [ \"$(cat %s)\" != %s ]; do sleep 0.02; i=$((i+1)); [ $i -gt 3000 ] && exit 1; done; echo seen" % (vq(f), vq(tok))],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if p.stdout.readline().strip() != b"ready":
+            row("sync.latency.host-to-vm.in-place", "FAIL", "the VM-side waiter did not start")
+            p.kill()
+            return
+        t0 = time.time()
+        with open(os.path.join(A.host, "lat/h%d" % i), "r+b") as fh:
+            fh.truncate(0)
+            fh.write(tok.encode())
+        try:
+            ok = p.stdout.readline().strip() == b"seen"
+            p.wait(70)
+        except subprocess.TimeoutExpired:
+            ok = False
+            p.kill()
+        if not ok:
+            row("sync.latency.host-to-vm.in-place", "FAIL", "lat/h%d edited on the host: not in the VM within 60s" % i)
+            return
+        hv.append(time.time() - t0)
+    lat("sync.latency.vm-to-host.in-place", vh, "a file rewritten in place")
+    lat("sync.latency.host-to-vm.in-place", hv, "a file rewritten in place")
+
+
+def lat(name, xs, what):
+    """A latency row: with change notifications on both sides it must not look like the fallback
+    poll (a notifier that started but never wakes the host)."""
+    w = status("work").get("watch") or {}
+    poll = A.poll if A.poll is not None else 10.0
+    both = w.get("host", "poll") != "poll" and w.get("vm", "poll") != "poll"
+    m = statistics.median(xs)
+    detail = "median %.2fs (%s), %s" % (m, ", ".join("%.2f" % x for x in xs), what)
+    check(name, not both or m < poll / 2, detail, detail + "; notifiers on both sides (%s), yet as slow as the %.0fs poll" % (w, poll))
+
+
+def t_throughput():
+    """one A.big_mb file each way, timed from the moment it is complete (renamed into place) to
+    the moment it is whole on the other side (both sides install a file atomically: it shows up
+    complete or not at all)"""
+    mb = A.big_mb
+    rel = "big/tp-v.bin"
+    part = "big/%stp-v.part" % core.TMP_PREFIX  # never synced (the temp prefix): only the rename is
+    rc, out = vm("mkdir -p %s && head -c %dM /dev/urandom > %s && sha256sum %s | cut -d' ' -f1" % (
+        vq(vpath("big")), mb, vq(vpath(part)), vq(vpath(part))), timeout=300)
+    want = out.strip().split()[-1] if rc == 0 and out.strip() else ""
+    t0 = time.time()  # before the rename: the time of the command around it counts against the sync
+    rc, out2 = vm("mv %s %s" % (vq(vpath(part)), vq(vpath(rel))))
+    want = want if rc == 0 else ""
+    out += out2
+    target = os.path.join(A.host, rel)
+    t = wait(lambda: os.path.exists(target), 300, 0.01) if want else None
+    if t is None:
+        row("sync.throughput.vm-to-host", "FAIL", "%s not on the host within 300s (%s)" % (rel, out.strip()[-100:]))
+    else:
+        t = time.time() - t0
+        whole = hashlib.sha256(rd(target)).hexdigest() == want
+        check("sync.throughput.vm-to-host", whole, "%d MiB in %.1fs from the rename in the VM to the whole file on the host: %.0f MB/s "
+              "(with the quiet time and both sides' sha256)" % (mb, t, mb * 1.048576 / t), "%s arrived, but its sha256 differs" % rel)
+    rel = "big/tp-h.bin"
+    f = vpath(rel)
+    data = os.urandom(mb << 20)
+    want = hashlib.sha256(data).hexdigest()
+    part = os.path.join(A.host, "big", core.TMP_PREFIX + "tp-h.part")
+    os.makedirs(os.path.dirname(part), exist_ok=True)
+    wr(part, data)
+    del data
+    p = subprocess.Popen(shlex.split(A.vm_exec) + ["echo ready; i=0; while [ ! -f %s ]; do sleep 0.02; i=$((i+1)); [ $i -gt 15000 ] && exit 1; done; echo seen" % vq(f)],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if p.stdout.readline().strip() != b"ready":
+        row("sync.throughput.host-to-vm", "FAIL", "the VM-side waiter did not start")
+        p.kill()
+        return
+    os.rename(part, os.path.join(A.host, rel))
+    t0 = time.time()
+    try:
+        ok = p.stdout.readline().strip() == b"seen"
+        t = time.time() - t0
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    if not ok:
+        row("sync.throughput.host-to-vm", "FAIL", "%s not in the VM within 300s" % rel)
+        return
+    got = vm("sha256sum %s" % vq(f), timeout=300)[1].split()[:1]
+    check("sync.throughput.host-to-vm", got == [want], "%d MiB in %.1fs from the rename on the host to the whole file in the VM: %.0f MB/s "
+          "(with the quiet time and both sides' sha256)" % (mb, t, mb * 1.048576 / t), "%s arrived, but its sha256 differs" % rel)
 
 
 def settle(extra=0):
@@ -401,6 +508,7 @@ def t_editors():
         row("sync.editor", "FAIL", "ed/ never reached the host")
         return
     settle()
+    vm("find %s -path '*/ed/h2.txt*' -type f -delete" % vq(A.vm_trash), root=True)  # an earlier run's
     vm("cd %s && printf 'renamed over\\n' > .v1.txt.swp && mv .v1.txt.swp v1.txt && "
        ": > v2.txt && sleep 0.4 && printf 'part1 ' >> v2.txt && sleep 0.4 && printf 'part2\\n' >> v2.txt" % vq(vpath("ed")))
     wr(h("ed/.h1.txt.swp"), b"renamed over\n")
@@ -421,6 +529,9 @@ def t_editors():
     hist = [rd(p) for p in history_files("work", "ed/v2.txt")]
     check("sync.editor.no-partial", hist == [b"orig\n"], "the host's history of ed/v2.txt holds only the original: no empty or half-written version was synced",
           "history of ed/v2.txt: %r" % hist[:4])
+    rc, out = vm("find %s -path '*/ed/h2.txt*' -type f -exec sh -c 'printf \"[%%s]\" \"$(cat \"$1\")\"' _ {} \\;" % vq(A.vm_trash), root=True)
+    check("sync.editor.no-partial.vm", rc == 0 and out == "[orig]", "the VM's trash holds only the original of ed/h2.txt: no empty or half-written host version was synced",
+          "VM's trash for ed/h2.txt (rc %d): %r" % (rc, out[:200]))
     copies = [f for f in os.listdir(h("ed")) if "sync-conflict" in f]
     check("sync.editor.no-conflict", not copies, "no conflict copies from editor saves", "copies: %s" % copies)
 
@@ -770,7 +881,7 @@ def t_cuts(d):
 
 
 def t_stalled_put(d):
-    """a host that stops in the middle of a put and never closes the link (the host gave up, the
+    """a host that stops in the middle of a batch of puts and never closes the link (the host gave up, the
     close did not reach the VM): the agent drops that link and removes its temp file, on its own
     --timeout (the host process stopped meanwhile, so nothing else ends the link) and, on a socket,
     as soon as the host connects again"""
@@ -793,7 +904,8 @@ def stalled_put(d, name, replaced):
             conn, close = folders.connect(A.connect, A.io_timeout)
             conn.send({"op": "hello", "v": core.PROTO})
             conn.recv()
-            conn.send({"op": "put", "root": A.vm_root, "path": rel, "size": 8 << 20, "sha": "0" * 64, "exec": False, "expect": None},
+            conn.send({"op": "puts", "root": A.vm_root,
+                       "files": [{"path": rel, "size": 8 << 20, "sha": "0" * 64, "exec": False, "expect": None}]},
                       [b"\0" * (1 << 20)], 1 << 20)
         except (OSError, ValueError, core.LinkError, core.ProtoError) as e:
             row(name, "INFO", "not measured: no second link to the agent (%s)" % e)
@@ -848,32 +960,44 @@ def t_evil():
               # Mac's 3.15 parsed 100,000 levels): either way the frame is refused
               "nested": (3, ("bad frame: nested too deep for json", "bad frame: nested deeper than 16")),
               "deep": (3, "bad frame: nested deeper than 16"), "stall": (3, "no data for 5.0s"),
-              "oldproto": (3, "another protocol")}
+              "oldproto": (3, "another protocol"),
+              # a wait never answered: the host gives up once the wait's own timeout and
+              # --io-timeout have passed
+              "waitstall": (3, "no answer to wait"),
+              # a batch of puts (an 8 MiB host file) the agent stops reading: the host's write gives
+              # up (or, when the pipe in between buffers all of it, its read of the reply)
+              "putstall": (3, ("puts: peer not reading for 5.0s", "puts: no data for 5.0s")),
+              "putreply": (3, "puts: bad reply")}
+    host_files = {"putstall": ("up.bin", os.urandom(8 << 20)), "putreply": ("up.txt", b"up\n")}
     for beh, (want_rc, why) in expect.items():
         host = os.path.join(os.path.dirname(A.host), "evil-%s-%s" % (A.vm, beh))
         state = A.state + "-evil-" + beh
         os.makedirs(host, exist_ok=True)
         if not os.path.lexists(os.path.join(host, "hostlink")):
             os.symlink(A.canary, os.path.join(host, "hostlink"))
+        if beh in host_files:
+            wr(os.path.join(host, host_files[beh][0]), host_files[beh][1])
         cfg = os.path.join(A.work, "sync-evil-%s.json" % beh)
         write_config(cfg, [{"name": "evil", "vm": "/srv/evil", "host": host, "driver": "sync"}])
         t0 = time.time()
         try:
             p = subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "run", "--config", cfg, "--state", state,
                                 "--connect", "cmd:%s --behavior %s --outside %s" % (A.evil, beh, shlex.quote(outside)),
-                                "--once", "--interval", "0.3", "--io-timeout", "5", "--max-cycles", "6"],
+                                "--once", "--interval", "0.3", "--io-timeout", "5", "--max-cycles", "20"],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
             rc, out = p.returncode, p.stdout.decode("utf-8", "replace")
         except subprocess.TimeoutExpired:
             rc, out = 124, "timed out"
+        took = time.time() - t0
         listed = sorted(os.listdir(host))
         # what an honest listing among the lies may bring: two empty dirs, ok.txt and suid.txt (as 755)
-        allowed = ["a", "hostlink", "ok.txt", "sub", "suid.txt"]
+        allowed = ["a", "hostlink", "ok.txt", "sub", "suid.txt"] + ([host_files[beh][0]] if beh in host_files else [])
         ok = rc == want_rc and any(w in out for w in ((why,) if isinstance(why, str) else why)) and (listed == allowed if beh == "lies" else set(listed) <= set(allowed)) \
             and not os.listdir(outside) and not bad_entries_but_link(host) \
-            and all(not os.listdir(os.path.join(host, x)) for x in ("a", "sub") if os.path.isdir(os.path.join(host, x)))
+            and all(not os.listdir(os.path.join(host, x)) for x in ("a", "sub") if os.path.isdir(os.path.join(host, x))) \
+            and (beh != "lies" or took >= 1.9)  # its wait answers flood: 20 cycles, 0.1s apart at least
         last = [ln for ln in out.splitlines() if "link:" in ln or "refused" in ln][-1:]
-        check("sync.evil.%s" % beh, ok, "rc %d in %.1fs; on the host: %s%s" % (rc, time.time() - t0, " ".join(listed), (": " + last[0][9:]) if last else ""),
+        check("sync.evil.%s" % beh, ok, "rc %d in %.1fs; on the host: %s%s" % (rc, took, " ".join(listed), (": " + last[0][9:]) if last else ""),
               "rc %d (want %d, %r); on the host: %s; outside: %s; %s" % (rc, want_rc, why, listed, os.listdir(outside), out.strip()[-200:]))
         if beh == "lies":
             sk = status_at(state, "evil").get("skipped", {})
@@ -939,6 +1063,9 @@ def main():
     ap.add_argument("--files", type=int, default=2000)
     ap.add_argument("--big-mb", type=int, default=512)
     ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--quiet", type=float, default=None, help="folders.py --quiet (its default: --interval)")
+    ap.add_argument("--poll", type=float, default=None, help="folders.py --poll (its default: 10)")
+    ap.add_argument("--watch", default=None, help="folders.py --watch (auto | poll; its default: auto)")
     ap.add_argument("--io-timeout", type=float, default=10.0)
     ap.add_argument("--agent-timeout", type=float, default=30.0, help="the agent's --timeout")
     ap.add_argument("--idle", type=int, default=30)
@@ -968,7 +1095,7 @@ def main():
     t0 = time.time()
     d = Daemon(cfg, A.state, A.connect)
     d.t0_elapsed = lambda: time.time() - t0
-    steps = [("initial", lambda: t_initial(d)), ("idle", lambda: t_idle(d)), ("latency", t_latency),
+    steps = [("initial", lambda: t_initial(d)), ("idle", lambda: t_idle(d)), ("latency", t_latency), ("throughput", t_throughput),
              ("conflict", lambda: t_conflict(d)), ("editor", t_editors), ("names", t_names), ("hostile", t_hostile),
              ("vm-to-host", t_vm_to_host), ("many", lambda: t_many(d)), ("cuts", lambda: t_cuts(d)),
              ("final", t_final), ("evil", t_evil), ("stop-vm", lambda: t_stop_vm(d))]
