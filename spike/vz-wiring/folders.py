@@ -393,6 +393,8 @@ class Sync(Driver):
                 self._note(p, "type-conflict")
         deferred = 0
         if gv:
+            here = {a[1] for a in acts}  # a wait counts from when its path last had nothing to do
+            self._ff_tries = {k: v for k, v in self._ff_tries.items() if k[1] in here or k[0] in here}
             acts, deferred = self._git_order(acts, gv)
 
         since = {}

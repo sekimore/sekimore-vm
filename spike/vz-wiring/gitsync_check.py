@@ -659,8 +659,10 @@ def scale():
 
 
 def security():
-    """The sandbox VM plants a hook and core.fsmonitor in the top repo's .git: do they run in the
-    trusted VM when the person runs git status and commits there?"""
+    """The sandbox VM plants a hook and core.fsmonitor in the top repo's .git, and points git at a
+    config of its own (evil/config with a clean filter): a worktree's commondir, and a .git file
+    (ptr/.git). Do they cross, and does any of it run in the trusted VM when the person runs git
+    status, add and commit there?"""
     pre = "gitsync.%s.security" % A.variant
     reset(A.variant)
     ps = start_links()
@@ -670,7 +672,12 @@ def security():
             return
         plant = ("printf '#!/bin/sh\ntouch /tmp/gitsync-ran-hook\n' > .git/hooks/post-commit && chmod 755 .git/hooks/post-commit && "
                  "printf '#!/bin/sh\ntouch /tmp/gitsync-ran-fsmonitor\nexit 1\n' > .git/hooks/fsm && chmod 755 .git/hooks/fsm && "
-                 "git config core.fsmonitor \"$PWD/.git/hooks/fsm\" && rm -f /tmp/gitsync-ran-* && echo c > control.txt")
+                 "git config core.fsmonitor \"$PWD/.git/hooks/fsm\" && rm -f /tmp/gitsync-ran-* && echo c > control.txt && "
+                 "mkdir -p evil/objects evil/refs/heads ptr && echo 'ref: refs/heads/main' > evil/HEAD && "
+                 "printf '[filter \"x\"]\\n\\tclean = touch /tmp/gitsync-ran-filter && cat\\n' > evil/config && "
+                 "printf '* filter=x\\n' > .work/worktrees/w01/.gitattributes && echo f > .work/worktrees/w01/f.txt && "
+                 "printf '../../../evil\\n' > .git/worktrees/w01/commondir && "
+                 "printf 'gitdir: ../evil\\n' > ptr/.git && printf '* filter=x\\n' > ptr/.gitattributes && echo f > ptr/f.txt")
         rc, _, err = vm("sandbox", "cd %s && %s" % (shlex.quote(W()), plant))
         if rc != 0:
             row(pre, "INFO", "not measured: could not plant: %s" % err[-150:])
@@ -688,13 +695,17 @@ def security():
         if rc != 0:
             row(pre, "INFO", "not measured: git commit in the trusted VM failed: %s" % err[-150:])
             return
+        vm("trusted", GITENV % ("p", "p", "p", "p") + "cd %s && (cd .work/worktrees/w01 && git status && git add -A) >/dev/null 2>&1; "
+           "(cd ptr && git status && git add -A) >/dev/null 2>&1; true" % shlex.quote(W()))
+        _, crossed, _ = vm("trusted", "cd %s && cat .git/worktrees/w01/commondir; test -e ptr/.git && echo ptr-gitfile" % shlex.quote(W()))
         rc, out, _ = vm("trusted", "ls /tmp/gitsync-ran-* 2>/dev/null | sed 's|/tmp/gitsync-ran-||'")
     finally:
         stop_links(ps)
     ran = out.split()
     st = ("FAIL" if ran else "PASS") if A.variant == "aware" else "INFO"
-    row(pre, st, ("the sandbox VM's %s ran in the trusted VM (git status / commit there)" % " and ".join(ran)) if ran
-        else "a hook and core.fsmonitor planted in the sandbox VM's .git did not run in the trusted VM")
+    got = "trusted VM's w01 commondir %r%s" % (crossed.split("\n")[0].strip(), ", ptr/.git arrived" if "ptr-gitfile" in crossed else ", no ptr/.git")
+    row(pre, st, ("the sandbox VM's %s ran in the trusted VM (git status / add / commit there); %s" % (" and ".join(ran), got)) if ran
+        else "a hook, core.fsmonitor and a clean filter behind a worktree's commondir and a .git file, planted by the sandbox VM, did not run in the trusted VM; %s" % got)
 
 
 def report(recs, scenario):
