@@ -418,6 +418,7 @@ class Proxy:
             raise Bad(503, "too many connections to %s" % project)
         try:
             up, rest = self.open_door(project, name, sock, vport, "CONNECT")
+            up.settimeout(IDLE_TIMEOUT)
             try:
                 c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n" + rest)
                 if after:

@@ -445,7 +445,7 @@ run.sh prints these steps at the end and writes them to `results/<timestamp>/nam
 | | Chromium | Firefox | Safari |
 |---|---|---|---|
 | `*.localhost` to loopback without DNS | yes ([url_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/url_util.cc#L582-L589), [host_resolver_manager.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/dns/host_resolver_manager.cc#L369-L377)) | yes ([DNS.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/DNS.cpp#L257-L270)) | by macOS; to be seen (the Mac run) |
-| `Domain=localhost` / `Domain=test` from `web.app-a.<domain>` | refused: an unknown TLD counts as a registry ([registry_controlled_domain.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L205-L209), [cookie_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/cookies/cookie_util.cc#L497-L504)) | refused: the top label is the eTLD by default ([nsEffectiveTLDService.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/nsEffectiveTLDService.cpp#L297-L336)) | CFNetwork (closed): to be seen (step 2) |
+| `Domain=localhost` / `Domain=test` from `web.app-a.<domain>` | refused: an unknown TLD is a registry, so `app-a.<domain>` is the registrable domain and `.<domain>` has none ([registry_controlled_domain.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L204-L211), [L275-L283](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L275-L283), [cookie_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/cookies/cookie_util.cc#L497-L504)) | refused: the top label is the eTLD by default ([nsEffectiveTLDService.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/nsEffectiveTLDService.cpp#L297-L336)) | CFNetwork (closed): to be seen (step 2) |
 | `*.localhost` sent to a PAC proxy | never ([implicit bypass](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/proxy_resolution/proxy_host_matching_rules.cc#L255-L291)) | not by default (`network.proxy.allow_hijacking_localhost`) | to be seen |
 
 Neither `test` nor `localhost` is on the [Public Suffix List](https://github.com/publicsuffix/list/blob/main/public_suffix_list.dat).
@@ -573,9 +573,12 @@ When a row FAILs, `run.sh` saves both gateways' logs as `gateway-gw-*.log` next 
 
 Only the Mac run can tell, for NAMES=1: Python's `AF_VSOCK` listener behind vfkit's `connect` socket
 with many connections at once; detection times in a VM; Safari and Chrome on `*.localhost` and on
-the cookies (by hand); the shape of `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN` (from memory), the
-`open -na "Google Chrome" --args ...` line (from memory) and whether macOS's curl resolves
-`*.localhost` itself (`names.curl-resolve.*`, INFO).
+the cookies (by hand); `names-setup.sh` under systemd (`systemd-run` units; the docker test has no
+systemd); the shape of `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN` (from memory), the
+`open -na "Google Chrome" --args ...` line (from memory), that a browser sends `ws://` to a PAC
+proxy as CONNECT (from memory) and whether macOS's curl resolves `*.localhost` itself
+(`names.curl-resolve.*`, INFO). The nested `docker run -p` shows as a listener because dev's
+dockerd uses its userland proxy (the default): without it there would be only NAT rules to see.
 
 Only the Mac run can tell, for SYNC=1: whether macOS's python3 has `dir_fd` for every call
 (`sync.platform.dir-fd`), APFS with case-insensitive and normalization-insensitive names (does it
