@@ -1,4 +1,4 @@
-# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12, #4, #14)
+# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12, #4, #14, #8)
 
 One run on an Apple-silicon Mac answers: does the [container wiring](../wiring/) work unchanged
 in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` and
@@ -35,6 +35,7 @@ in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` 
 
 With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder share](#share1-the-work-folder-over-nfs-issue-4).
 With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the Mac](#sync1-the-work-folder-synced-to-a-folder-on-the-mac-issue-14).
+With `MEM=1` (alone), Issue #8: [giving idle VM memory back to macOS](#mem1-giving-idle-vm-memory-back-to-macos-issue-8).
 
 ## Run
 
@@ -370,6 +371,102 @@ version is put back on the next pass and the host's goes to history.
 Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folders.log` and
 `sync-check.out` next to it.
 
+## MEM=1: giving idle VM memory back to macOS (Issue #8)
+
+```
+MEM=1 ./run.sh      # everything above, then step 9; about 10 minutes more (+ the first build)
+```
+
+The #7 run: a 3 GiB app VM's VirtualMachine process held 4.4 GiB RSS and a 2.4 GB physical
+footprint while the guest used about 450 MiB and 1.6 GiB of page cache. Step 9 measures which of
+these brings the footprint down, three app VMs side by side in one run:
+
+| VM | memory | what it tries |
+|---|---|---|
+| app-a | `APP_MEM` (3072) | `virtio-balloon`; its target set through the patched vfkit's REST socket; free page reporting, if vz offers it |
+| app-b | `APP_MEM` | nothing: the control |
+| app-c | `MEM_SMALL_MEM` (1536) | less memory and swap on zram (`MEM_ZRAM_MIB`, 1024, zstd) from boot |
+
+| Question | Rows in summary.md |
+|---|---|
+| What vz's balloon negotiates with the guest (sysfs `features`: `REPORTING`, `FREE_PAGE_HINT`, `STATS_VQ`, `DEFLATE_ON_OOM`); the guest kernel's config (`PAGE_REPORTING`, `VIRTIO_BALLOON`, `ZRAM`, `VIRTIO_MEM`) | `mem.<vm>.guest.*` |
+| Footprint and RSS right after boot, and the peak during setup | `mem.<vm>.boot`, `mem.<vm>.setup` |
+| (a) idle after setup; (b) after reading `MEM_CACHE_MIB` (2048) of random data through the page cache; (c) after `drop_caches`; the cache read again | `mem.<vm>.idle`, `.cache`, `.drop`, `.reload` |
+| (d) the balloon's target set to `MEM_BALLOON_MIB` (1024, never below the guest's used + 512): how fast the guest gives it up, what happens to its page cache, what macOS gets back; then the target back to full | `mem.app-a.balloon*`, `mem.app-a.restore*` |
+| (e) free page reporting: whether `drop` alone brings app-a down while app-b (no balloon) stays | `mem.change.drop` |
+| Less memory + zram: setup still works (its `app-c.*` rows and times), what zram holds, the footprint against app-b | `app-c.mem.zram`, `mem.app-c.*` (`zram a->b MiB`) |
+
+app-a also runs the compose project and dev's sshd during setup (the other app VMs do not), so
+its levels after setup differ a little: the `mem.change.*` rows compare changes. app-c reads
+more than its memory on purpose (its cache is capped by the VM's size). The loads run in all app
+VMs at once; `mem.headroom` says when the Mac has less than the VMs plus 8 GiB.
+
+Each phase row: the host side at the end of the phase (RSS, footprint), the footprint's range
+during it and how long it took to settle (within 5% or 32 MB of the end), then the guest's
+`total, free, cache, available, anon, swap, zram, balloon` in MiB. `mem.change.*` rows give the
+change per VM between two phases. Every sample is in `mem-samples.tsv` next to the summary.
+
+### The balloon in vfkit
+
+- vfkit 0.6.4 (and its main branch, 2026-12) has `--device virtio-balloon`
+  (`VZVirtioTraditionalMemoryBalloonDeviceConfiguration`) but nothing that sets the target: its
+  REST API has `/vm/state` and `/vm/inspect` only. The target can only be set by the process that
+  owns the `VZVirtualMachine`, so no side helper can do it.
+- **Chosen: a small patch** (`vfkit-balloon.patch`, about 70 lines): `GET` / `POST /vm/balloon`
+  (`{"targetBytes": N}`) on vfkit's REST socket, calling Code-Hex/vz's
+  `SetTargetVirtualMachineMemorySize` / `GetTargetVirtualMachineMemorySize` (vz v3.7.1, the
+  version vfkit 0.6.4 pins). `mem.sh` downloads the v0.6.4 source (sha256 pinned), applies it,
+  builds arm64 with cgo (Xcode's command line tools) and signs it ad hoc with vfkit's own
+  entitlements, as vfkit's Makefile does. Go 1.25.6+: the one on PATH, else Go 1.25.6 is
+  downloaded into `~/sekimore-vm-spike/go-sdk` (sha256 from go.dev's release list); its caches
+  stay under the work dir too. The build is cached per patch. Not compiled here (cgo for macOS
+  needs the Mac's SDK): `mem.balloon.vfkit` says whether it built; when it does not, app-a still
+  gets the device from the stock vfkit and only the balloon rows are "not measured".
+- A balloon VM gets `--restful-uri unix://…/run/app-a-rest.sock`; `run/` is 0700, so only this
+  user can reach it. The patch refuses a target above the VM's memory (vz's limit as remembered
+  from Apple's docs, not checked here; an Objective-C exception there would end vfkit).
+- Knobs: `MEM_BALLOON_VFKIT=` (a build to use), `MEM_BUILD=0` (no build), `MEM_GO_SHA256=` (pin the Go download), `MEM_HOLD` (60 s per
+  phase; for the balloon, after the guest reached the target, which may take up to `MEM_REACH`, 180 s), `MEM_INTERVAL` (5 s between samples), `MEM_CACHE_MIB`, `MEM_BALLOON_MIB`,
+  `MEM_SMALL_MEM`, `MEM_ZRAM_MIB`. Not together with `SHARE=1` or `SYNC=1`.
+
+### Choices
+
+- **Which process is whose**: with `MEM=1` the launcher starts the VMs one at a time and records
+  the VirtualMachine process that appears after each (`run/<vm>.xpc`; `mem.<vm>.xpc`). Another vz
+  app starting a VM at that moment makes it ambiguous: nothing is recorded (FAIL row).
+- **Random data, written uncached** (`dd oflag=direct` from `/dev/urandom`) then read: macOS
+  compresses memory, and zero pages would look free.
+- The balloon's progress is read in the guest from `/proc/vmstat` (`balloon_inflate` -
+  `balloon_deflate`): with `DEFLATE_ON_OOM` negotiated, `MemTotal` does not shrink.
+- `footprint` is the measure that matters (Activity Monitor's Memory, what counts against the
+  Mac's RAM); RSS also counts pages macOS has compressed or can drop.
+
+### Other backends: what gives guest memory back (Issue #8, step 4)
+
+| Backend | Free page reporting (guest reports freed pages, no host command) | Balloon (host sets a target) | Other |
+|---|---|---|---|
+| Apple vz | Not offered by `VZVirtioTraditionalMemoryBalloonDevice`, per third-party measurements (to be confirmed by `mem.app-a.guest.balloon`) | Yes, `targetVirtualMachineMemorySize`, macOS 11+; whether macOS gets the pages back is what step 9 measures | libkrun (krunkit) added free page reporting on macOS (Oct 2026) by unmapping and remapping reported ranges through Hypervisor.framework |
+| KVM + QEMU | `virtio-balloon-pci,free-page-reporting=on` (QEMU 5.1+); guest `CONFIG_PAGE_REPORTING`, `virtio_balloon` 5.7+ | QMP `balloon` | `free-page-hint` (migration), `deflate-on-oom`, stats; virtio-mem |
+| Firecracker, Cloud Hypervisor | `free_page_reporting` | yes | — |
+| OpenVMM (Windows) | No: no virtio-balloon, no page reporting in the tree (2026-12) | No | virtio-mem (hot add / unplug, host driven; startup memory is never removed) |
+| Hyper-V (not OpenVMM) | `hv_balloon` reports free pages when Dynamic Memory is on | Dynamic Memory | — |
+
+Sources:
+- QEMU: [hw/virtio/virtio-balloon.c v5.1.0](https://github.com/qemu/qemu/blob/v5.1.0/hw/virtio/virtio-balloon.c) (first tag with `VIRTIO_BALLOON_F_REPORTING`; absent in v5.0.0), [qapi/machine.json `balloon`](https://github.com/qemu/qemu/blob/v9.0.0/qapi/machine.json)
+- Linux: [drivers/virtio/virtio_balloon.c v6.12](https://github.com/torvalds/linux/blob/v6.12/drivers/virtio/virtio_balloon.c) (reporting since v5.7), [mm/page_reporting.c](https://github.com/torvalds/linux/blob/v6.12/mm/page_reporting.c) (`page_reporting_order`), [drivers/hv/hv_balloon.c](https://github.com/torvalds/linux/blob/v6.12/drivers/hv/hv_balloon.c) (`hv_free_page_report`)
+- [Firecracker docs/ballooning.md](https://github.com/firecracker-microvm/firecracker/blob/main/docs/ballooning.md), [Cloud Hypervisor docs/balloon.md](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/balloon.md)
+- OpenVMM at [6616f7d](https://github.com/microsoft/openvmm/tree/6616f7d5baf540f7714d7816d32b0d0e48600292): `vm/devices/virtio/` has no balloon; `vm/devices/virtio/virtio_mem/`, `Guide/src/reference/devices/virtio/mem.md`
+- vz: [Apple's VZVirtioTraditionalMemoryBalloonDevice](https://developer.apple.com/documentation/virtualization/vzvirtiotraditionalmemoryballoondevice) (not reachable from here), [apple/containerization#1082](https://github.com/apple/containerization/issues/1082) (free page reporting on vz listed as not done), [libkrun/libkrun#931](https://github.com/libkrun/libkrun/pull/931), [lima-vm/lima#4220](https://github.com/lima-vm/lima/issues/4220)
+- vfkit: [doc/usage.md v0.6.4](https://github.com/crc-org/vfkit/blob/v0.6.4/doc/usage.md) (`virtio-balloon`), [pkg/rest/rest.go](https://github.com/crc-org/vfkit/blob/v0.6.4/pkg/rest/rest.go); Code-Hex/vz [memory_balloon.go v3.7.1](https://github.com/Code-Hex/vz/blob/v3.7.1/memory_balloon.go)
+
+For the backend design: on KVM, free page reporting gives the cache back once the guest drops it
+(no host policy needed); on vz and OpenVMM the host has to drive it (balloon, virtio-mem) or the
+guest has to keep its cache small (less memory, zram, periodic `drop_caches` only helps where the
+freed pages reach the host).
+
+Paste back into Issue #8: `summary.md`; when `mem.balloon.vfkit` is not PASS, also
+`mem-vfkit-build.log` next to it.
+
 ## Files
 
 | File | Role |
@@ -388,18 +485,23 @@ Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folde
 | `sync_check.py` | SYNC=1: the checks, on the Mac and in `test/sync-in-docker.sh` |
 | `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, the agent unit), `evil.py` (a hostile agent) |
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
+| `mem.sh` | MEM=1, on the Mac: the balloon vfkit build, the phases, the rows (sourced by run.sh) |
+| `mem.py` | MEM=1, on the Mac: samples RSS and footprint of each VM's VirtualMachine process; the rows' numbers |
+| `vfkit-balloon.patch` | MEM=1: `GET` / `POST /vm/balloon` for vfkit v0.6.4 |
+| `guest/mem-guest.sh` | MEM=1, in the app VMs: balloon features, memory state, cache load, drop_caches, zram |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
 
 ```
 bash test/dry-run.sh                                   # run.sh end to end with a fake vfkit
-uv run -q --with pyyaml python test/check_seed.py      # seeds parse, embedded files intact
+uv run -q --with pyyaml python test/check_seed.py      # seeds parse, embedded files intact (MEM=1 in front: the MEM=1 seeds)
 bash test/gw-setup-in-docker.sh                        # gw-setup.sh in a container stand-in
 bash test/dev-in-docker.sh                             # dev: app-setup.sh's clone + compose block
 bash test/share-in-docker.sh                           # SHARE=1: the VM side and the forwarder, Linux client
 bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
 bash test/sync-in-docker.sh                            # SYNC=1: a container as the VM, folders.py here
+bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container
 ```
 
 `sync-in-docker.sh` runs `sync_check.py` (the Mac's checks) with a container as the VM: the real
@@ -478,3 +580,13 @@ here), the agent on vsock (Python's `AF_VSOCK` in the guest) through vfkit's soc
 latency both ways, 2,000 files), and the idle CPU and RSS of `folders.py` on macOS. The git/git
 clone needs the gateway, as in SHARE=1.
 
+Only the Mac run can tell, for MEM=1: whether the patched vfkit builds (Go, cgo with the command
+line tools, the module downloads) and runs signed ad hoc; whether vz's initial target equals the
+VM's memory (the stand-in assumes it); which balloon features vz negotiates and whether the cloud
+kernel has `PAGE_REPORTING` and `zram`; whether inflating gives macOS the pages back and how fast;
+whether vz takes a target equal to the VM's memory (`restore`) without complaint; whether `footprint` reads another process of the same user each time (the #7 run's rows say
+`Footprint: N MB`; the rest of its output is from memory); and that each VM starts exactly one new
+VirtualMachine process. `dry-run.sh` runs `MEM=1` with a stand-in source tree, `go` and
+`codesign`, the stand-in vfkit serving `/vm/balloon`, and `mem-guest-in-docker.sh` runs the guest
+helper in a privileged `debian:trixie` container (its zram falls back, and that fails there too:
+no `modprobe`, no swap on overlayfs).

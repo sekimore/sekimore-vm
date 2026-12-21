@@ -1,4 +1,9 @@
 #!/bin/sh
-# serves files from $FAKE_DL by basename of the URL
+# serves files from $FAKE_DL by basename of the URL (to -o, else stdout); --unix-socket (MEM=1:
+# the fake vfkit's REST socket) goes to the real curl
+case " $* " in
+  *" --unix-socket "*) for c in /usr/bin/curl /bin/curl; do [ -x "$c" ] && exec "$c" "$@"; done; exit 127 ;;
+esac
+out=
 while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; http*) url=$1 ;; esac; shift; done
-cp "$FAKE_DL/$(basename "$url")" "$out"
+if [ -n "$out" ]; then cp "$FAKE_DL/$(basename "$url")" "$out"; else cat "$FAKE_DL/$(basename "$url")"; fi
