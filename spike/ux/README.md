@@ -116,8 +116,7 @@ The verbs and the output are the ones people already know from git, Vagrant and 
 | `clone <git-url> [name] [-b branch]` | git | a project from a repo: clone, show its requests, bring it up |
 | `init <name>` / `init <folder> [name]` | git | a new empty project, or one from a folder on the host |
 | `status [project ...]` | git | only what needs you, each with `(use "...")`; `nothing to do` otherwise |
-| `diff <project>` | git | what waits for approval, as a diff |
-| `approve <project> [--restore]` | (`git diff`, then a question) | the same diff, then `approve? [y/N]` |
+| `approve <project> [--restore]` | git (`diff`, then a question) | what waits for approval, as a diff, then `approve? [y/N]`. Answering `n` is the way to just look |
 | `config <key> [value]`, `config --list` | git | read or write the host config; silent on write |
 | `config --show-origin <project> [key]` | git | every value in effect with the layer it comes from |
 | `up` / `halt` / `reload <project>` | Vagrant | start, stop, restart; prints the name |
@@ -131,6 +130,10 @@ The verbs and the output are the ones people already know from git, Vagrant and 
 | `rename <project> <new-name>` | Docker | |
 | `code <project> [--human]`, `open <project> [name]` | | VS Code over Remote-SSH; the browser |
 | `setup`, `doctor`, `update`, `version` | | the app itself |
+
+Rules and the environment are edited in the files, so the CLI is rarely used for editing, and
+`sekimore-vm help` lists only the everyday commands: `clone`, `up` / `halt`, `ssh` / `code`,
+`status`, `approve`. `help --all` lists the rest.
 
 Output, the same everywhere:
 
@@ -175,6 +178,20 @@ $ sekimore-vm setup
 - The ssh line is added once and announced. The file it includes is the app's; the person's own
   entries are never edited.
 - `sekimore-vm doctor` lists the checks.
+- `help` shows the handful of commands that cover a normal day:
+
+```console
+$ sekimore-vm help
+usage: sekimore-vm <command>
+
+  clone <git-url> [name]      a project from a repo
+  up | halt <project>         start, stop
+  ssh | code <project>        get in (add --human for the human VM)
+  status                      what needs you
+  approve <project>           see and approve what the project asks for
+
+'sekimore-vm help --all' lists every command.
+```
 - Skipping `setup` is fine: the first `clone` or `init` runs it.
 
 ### 2. New project
@@ -286,13 +303,20 @@ $ sekimore-vm halt tool notes
 tool
 notes
 $ sekimore-vm up blog
+secret deploy_token (Enter to skip):
 ==> blog: building
 blog
+$ sekimore-vm status
+blog: secret deploy_token missing
+  (use "sekimore-vm secret set deploy_token")
 ```
 
 - All running VMs together stay under `limits.memory`. A project that does not fit is not
   started, and nothing else is stopped for you. This is the one place memory is mentioned
   unasked: it is the cause.
+- A missing secret never stops a project. `up` offers the prompt when a terminal is attached;
+  Enter skips it, the project starts anyway, and `status` keeps showing it. Only the requests
+  that need the secret fail (journey 7).
 - CPUs are shared, not reserved: a VM uses at most its `cpus`, and a busy one slows the others.
 
 The same repo twice (a second branch, a second copy) is a second project with its own name,
@@ -336,18 +360,6 @@ shop-fix  running  team/shop @fix   2e7e2bf   Dockerfile 99406e6  4G      2
 tool      stopped  team/tool @main  app only  app default         4G      2
 ```
 
-What needs action, across all projects:
-
-```console
-$ sekimore-vm status
-blog: secret deploy_token missing
-  (use "sekimore-vm secret set deploy_token")
-$ sekimore-vm secret set deploy_token
-value:
-$ sekimore-vm status
-nothing to do
-```
-
 ### 5. Change a rule
 
 **Steps: 1** (`approve`). The edit itself is made by the AI, or by you in the editor.
@@ -356,6 +368,8 @@ nothing to do
 $ sekimore-vm mock edit shop --allow api.example.com
 (mock) shop: .sekimore/config.yml: + allow_domains: api.example.com
 $ sekimore-vm status
+blog: secret deploy_token missing
+  (use "sekimore-vm secret set deploy_token")
 shop: config.yml changed
   (use "sekimore-vm approve shop")
 $ sekimore-vm approve shop
@@ -406,6 +420,8 @@ approve? [y/N] y
 $ sekimore-vm mock edit shop --dockerfile RUN apt-get install -y ripgrep
 (mock) shop: .sekimore/Dockerfile: + RUN apt-get install -y ripgrep
 $ sekimore-vm status
+blog: secret deploy_token missing
+  (use "sekimore-vm secret set deploy_token")
 shop: Dockerfile changed (human VM)
   (use "sekimore-vm approve shop")
 shop: new Dockerfile built
@@ -465,16 +481,29 @@ human@blog:/work$
 human@blog:/work$ git commit -m release
 [release 4b1e7c2] release
 sekimore: skipped .git/hooks/pre-commit (hooks are off in the human VM)
+```
+
+- The agent VM cannot reach the deploy host; the human VM can.
+- Nothing from the project folder runs by itself in the human VM. When something is skipped,
+  the person is told what.
+
+A request that needs a secret this computer does not have fails at the gateway with a message
+the caller sees, the agent included, and the host gets one notification. Setting the secret
+is the whole fix; nothing restarts:
+
+```console
+human@blog:/work$ curl -sI https://deploy.example.com/
+curl: (56) CONNECT tunnel failed, response 403
+sekimore-gw: secret deploy_token not set on the host
+(mock) host notification: blog needs the secret deploy_token. sekimore-vm secret set deploy_token
+$ sekimore-vm secret set deploy_token
+value:
 human@blog:/work$ curl -sI https://deploy.example.com/
 HTTP/2 200
 (mock) the gateway added the secret deploy_token on the way out
 ```
 
-- The agent VM cannot reach the deploy host; the human VM can, and the gateway adds the token
-  there. The value is in neither VM.
-- Nothing from the project folder runs by itself in the human VM. When something is skipped,
-  the person is told what and how to run it after reading it.
-
+- The gateway adds the token on the way out. The value is in neither VM.
 The same app in both VMs has two URLs, and the list says which VM:
 
 ```console
@@ -510,7 +539,8 @@ $ sekimore-vm approve blog --restore
 
 ### 8. Secrets
 
-**Steps: 1** to set or rotate.
+**Steps: 0 to set**: a missing secret is asked for where it is needed (`clone`, `approve`,
+`up`, `ssh`). **1** to rotate.
 
 ```console
 $ sekimore-vm secret ls
@@ -777,8 +807,14 @@ tool   stopped
 - The gateway adds the secret to matching requests on the way out. The agent VM never holds a
   secret. Neither does the human VM: "for the human" means the gateway uses it on the human
   wire only.
-- A request that needs a missing secret is refused by the gateway with a message that names the
-  secret and the command.
+- A missing secret is asked for at `clone`, `approve`, `up` and `ssh` when a terminal is
+  attached; with none, `status` shows it. It is never a separate chore, and it never blocks:
+  skipping it starts the project all the same.
+- A request that needs a missing secret fails at the gateway with `secret <name> not set on the
+  host`, which the agent sees, and the host shows one notification.
+- There is no unlock step. The OS keychain is unlocked by the login session. With an ad-hoc
+  signed build macOS asks for keychain access again after each app update; a Developer ID
+  build asks once.
 - `status` and `secret ls` show names and whether they are set. No command prints a value.
 - Removing a project deletes its own values, and shared values no other project names.
 

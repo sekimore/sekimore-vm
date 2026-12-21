@@ -116,8 +116,7 @@ The verbs and the output are the ones people already know from git, Vagrant and 
 | `clone <git-url> [name] [-b branch]` | git | a project from a repo: clone, show its requests, bring it up |
 | `init <name>` / `init <folder> [name]` | git | a new empty project, or one from a folder on the host |
 | `status [project ...]` | git | only what needs you, each with `(use "...")`; `nothing to do` otherwise |
-| `diff <project>` | git | what waits for approval, as a diff |
-| `approve <project> [--restore]` | (`git diff`, then a question) | the same diff, then `approve? [y/N]` |
+| `approve <project> [--restore]` | git (`diff`, then a question) | what waits for approval, as a diff, then `approve? [y/N]`. Answering `n` is the way to just look |
 | `config <key> [value]`, `config --list` | git | read or write the host config; silent on write |
 | `config --show-origin <project> [key]` | git | every value in effect with the layer it comes from |
 | `up` / `halt` / `reload <project>` | Vagrant | start, stop, restart; prints the name |
@@ -131,6 +130,10 @@ The verbs and the output are the ones people already know from git, Vagrant and 
 | `rename <project> <new-name>` | Docker | |
 | `code <project> [--human]`, `open <project> [name]` | | VS Code over Remote-SSH; the browser |
 | `setup`, `doctor`, `update`, `version` | | the app itself |
+
+Rules and the environment are edited in the files, so the CLI is rarely used for editing, and
+`sekimore-vm help` lists only the everyday commands: `clone`, `up` / `halt`, `ssh` / `code`,
+`status`, `approve`. `help --all` lists the rest.
 
 Output, the same everywhere:
 
@@ -171,6 +174,9 @@ brew install sekimore/tap/sekimore-vm        # or: curl -fsSL <release-url>/inst
 - The ssh line is added once and announced. The file it includes is the app's; the person's own
   entries are never edited.
 - `sekimore-vm doctor` lists the checks.
+- `help` shows the handful of commands that cover a normal day:
+
+<<1:2-2>>
 - Skipping `setup` is fine: the first `clone` or `init` runs it.
 
 ### 2. New project
@@ -223,25 +229,24 @@ A stopped project starts when you connect:
 **Steps: 1 per project.** There is no "current project": every command names its project, so a
 command in the wrong terminal cannot hit the wrong one.
 
-<<4:1-3>>
+<<4:1-4>>
 
 - All running VMs together stay under `limits.memory`. A project that does not fit is not
   started, and nothing else is stopped for you. This is the one place memory is mentioned
   unasked: it is the cause.
+- A missing secret never stops a project. `up` offers the prompt when a terminal is attached;
+  Enter skips it, the project starts anyway, and `status` keeps showing it. Only the requests
+  that need the secret fail (journey 7).
 - CPUs are shared, not reserved: a VM uses at most its `cpus`, and a busy one slows the others.
 
 The same repo twice (a second branch, a second copy) is a second project with its own name,
 VMs, folder and approvals:
 
-<<4:4-5>>
+<<4:5-6>>
 
 The list, when asked for, and with `-a -v` everything about every project:
 
-<<4:6-7>>
-
-What needs action, across all projects:
-
-<<4:8-10>>
+<<4:7-8>>
 
 ### 5. Change a rule
 
@@ -289,20 +294,26 @@ The app under development:
 **Steps: 0 to hand over.** The project folder is the handoff: what the agent writes is in the
 human VM about 2 s later, and the other way round.
 
-<<7:1-5>>
+<<7:1-4>>
 
-- The agent VM cannot reach the deploy host; the human VM can, and the gateway adds the token
-  there. The value is in neither VM.
+- The agent VM cannot reach the deploy host; the human VM can.
 - Nothing from the project folder runs by itself in the human VM. When something is skipped,
-  the person is told what and how to run it after reading it.
+  the person is told what.
 
+A request that needs a secret this computer does not have fails at the gateway with a message
+the caller sees, the agent included, and the host gets one notification. Setting the secret
+is the whole fix; nothing restarts:
+
+<<7:5-7>>
+
+- The gateway adds the token on the way out. The value is in neither VM.
 The same app in both VMs has two URLs, and the list says which VM:
 
-<<7:6-7>>
+<<7:8-9>>
 
 A mass delete does not spread on its own:
 
-<<7:8-10>>
+<<7:10-12>>
 
 | Step in a handoff | Explicit? |
 |---|---|
@@ -315,7 +326,8 @@ A mass delete does not spread on its own:
 
 ### 8. Secrets
 
-**Steps: 1** to set or rotate.
+**Steps: 0 to set**: a missing secret is asked for where it is needed (`clone`, `approve`,
+`up`, `ssh`). **1** to rotate.
 
 <<8:1-4>>
 
@@ -481,8 +493,14 @@ Updating again needs no question, since nothing runs, and starts what the step b
 - The gateway adds the secret to matching requests on the way out. The agent VM never holds a
   secret. Neither does the human VM: "for the human" means the gateway uses it on the human
   wire only.
-- A request that needs a missing secret is refused by the gateway with a message that names the
-  secret and the command.
+- A missing secret is asked for at `clone`, `approve`, `up` and `ssh` when a terminal is
+  attached; with none, `status` shows it. It is never a separate chore, and it never blocks:
+  skipping it starts the project all the same.
+- A request that needs a missing secret fails at the gateway with `secret <name> not set on the
+  host`, which the agent sees, and the host shows one notification.
+- There is no unlock step. The OS keychain is unlocked by the login session. With an ad-hoc
+  signed build macOS asks for keychain access again after each app update; a Developer ID
+  build asks once.
 - `status` and `secret ls` show names and whether they are set. No command prints a value.
 - Removing a project deletes its own values, and shared values no other project names.
 

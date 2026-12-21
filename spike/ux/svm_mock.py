@@ -301,10 +301,14 @@ def ask(prompt):
 
 
 def ask_hidden(prompt):
+    """A value typed without echo. None when no terminal is attached: then nothing is asked."""
     if sys.stdin.isatty():
         return getpass.getpass(prompt)
+    line = sys.stdin.readline()
+    if line == "":
+        return None
     sys.stdout.write(prompt + "\n")
-    return sys.stdin.readline().strip()
+    return line.strip()
 
 
 def table(head, rows):
@@ -354,6 +358,23 @@ def missing_secrets(st, name):
 
 def users_of(st, secret):
     return [n for n in st["projects"] if secret in running_config(st["projects"][n]).get("secrets", {})]
+
+
+def ask_missing_secrets(st, name, remember=True):
+    """Secrets are asked for where they are needed, not as a chore of their own: when the
+    approved rules name one that is not on this computer and a terminal is attached. Enter skips,
+    and a skipped one is not asked again until the project is halted."""
+    p = st["projects"][name]
+    for s in missing_secrets(st, name) if p["approved"] else []:
+        if s in p["asked"]:
+            continue
+        value = ask_hidden("secret %s (Enter to skip): " % s)
+        if value is None:
+            return
+        if value:
+            st["secrets"][s] = value
+        elif remember:
+            p["asked"].append(s)
 
 
 def schema_needed(config):
@@ -501,6 +522,7 @@ def stop(st, name):
         return False
     p["vm"] = p["human"] = "stopped"
     p["compose_up"] = p["compose_up_human"] = False
+    p["asked"] = []
     return True
 
 
@@ -662,7 +684,7 @@ def new_project(st, name, src, kind, branch, yes):
          "vm": "stopped", "human": "stopped", "config": repo["config"], "dockerfile": repo["dockerfile"],
          "compose": repo["compose"], "compose_up": False, "compose_up_human": False, "approved": None,
          "human_env": None, "env": None, "restart_pending": False, "paused": None, "changed_files": 0,
-         "folder_gone": False, "on": None, "resume": False}
+         "folder_gone": False, "on": None, "resume": False, "asked": [], "notified": []}
     st["projects"][name] = p
     if kind == "folder":
         st["host"]["projects"].setdefault(name, {})["folder"] = src
@@ -677,13 +699,9 @@ def new_project(st, name, src, kind, branch, yes):
         # there is, so there is nothing to show and nothing to ask
         p["approved"] = {"id": hid(rules_of(p["config"])), "config": copy.deepcopy(rules_of(p["config"]))}
         p["human_env"] = {"id": hid([]), "lines": []}
-    # no value is asked for a destination that was not approved
-    for s in missing_secrets(st, name) if p["approved"] else []:
-        value = "" if yes else ask_hidden("secret %s (Enter to skip): " % s)
-        if value:
-            st["secrets"][s] = value
-        else:
-            hints.append("sekimore-vm secret set %s" % s)
+    if not yes:
+        ask_missing_secrets(st, name, remember=False)
+    hints += ["sekimore-vm secret set %s" % s for s in missing_secrets(st, name) if p["approved"]]
     try:
         start(st, name)
         progress(name, "up%s (ssh %s.sekimore)" % ("" if p["approved"] else ", no network", name))
@@ -713,12 +731,6 @@ def cmd_init(st, args):
         new_project(st, src, src, "new", "", yes)
 
 
-def cmd_diff(st, args):
-    if len(args) != 1:
-        raise Refuse("usage: sekimore-vm diff <project>")
-    show_diff(st, args[0])
-
-
 def cmd_approve(st, args):
     yes, restore = flag(args, "--yes"), flag(args, "--restore")
     if len(args) != 1:
@@ -728,8 +740,12 @@ def cmd_approve(st, args):
         if not p["paused"]:
             raise Refuse("%s: sync is not paused" % args[0])
         p["paused"] = None
-    elif approve(st, args[0], yes=yes) is None:
+        return
+    done = approve(st, args[0], yes=yes)
+    if done is None:
         say("nothing to approve")
+    elif done and not yes:
+        ask_missing_secrets(st, args[0])
 
 
 def cmd_up(st, args):
@@ -737,6 +753,7 @@ def cmd_up(st, args):
         raise Refuse("usage: sekimore-vm up <project> ...")
     for name in args:
         if project(st, name)["vm"] != "running":
+            ask_missing_secrets(st, name)
             start(st, name)
         say(name)
 
@@ -829,8 +846,10 @@ def cmd_secret(st, args):
         return
     value = ask_hidden("value: ")
     if not value:
-        raise Refuse("%s: empty value, nothing changed" % args[1])
+        raise Refuse("%s: no value given, nothing changed" % args[1])
     st["secrets"][key] = value
+    for p in st["projects"].values():
+        p["notified"] = [s for s in p["notified"] if s != args[1]]
 
 
 def host_keys(st):
@@ -1058,6 +1077,7 @@ def mock_ssh(st, args):
     p = st["projects"][name]
     if human and not p["human_env"]:
         raise Refuse("%s: the human VM's Dockerfile is not approved" % name, "sekimore-vm approve %s" % name)
+    ask_missing_secrets(st, name)
     if p["vm"] != "running":
         progress(name, "starting")
         start(st, name)
@@ -1085,7 +1105,12 @@ def gateway_answer(st, name, p, human, url):
             if d["to"] == host and d["wire"] in ("human" if human else "agent", "both")]
     for s in used:
         if not secret_key(st, name, s):
-            raise Plain(no + "secret %s is not set (sekimore-vm secret set %s)" % (s, s))
+            # the request fails where the agent sees it; the person is told once, on the host
+            note = ""
+            if s not in p["notified"]:
+                p["notified"].append(s)
+                note = "\n(mock) host notification: %s needs the secret %s. sekimore-vm secret set %s" % (name, s, s)
+            raise Plain(no + "secret %s not set on the host" % s + note)
     say("HTTP/2 200")
     for s in used:
         say("(mock) the gateway added the secret %s on the way out" % s)
@@ -1230,17 +1255,27 @@ def cmd_mock(st, args):
 
 COMMANDS = {"setup": cmd_setup, "doctor": cmd_doctor, "version": cmd_version,
             "clone": cmd_clone, "init": cmd_init, "ls": cmd_ls, "status": cmd_status, "inspect": cmd_inspect,
-            "diff": cmd_diff, "approve": cmd_approve, "up": cmd_up, "halt": cmd_halt, "reload": cmd_reload,
+            "approve": cmd_approve, "up": cmd_up, "halt": cmd_halt, "reload": cmd_reload,
             "ssh": cmd_ssh, "code": cmd_code, "port": cmd_port, "open": cmd_open, "logs": cmd_logs,
             "secret": cmd_secret, "config": cmd_config, "rename": cmd_rename, "destroy": cmd_destroy,
             "update": cmd_update, "mock": cmd_mock}
 
-HELP = """usage: sekimore-vm <command> [-v]
+HELP = """usage: sekimore-vm <command>
+
+  clone <git-url> [name]      a project from a repo
+  up | halt <project>         start, stop
+  ssh | code <project>        get in (add --human for the human VM)
+  status                      what needs you
+  approve <project>           see and approve what the project asks for
+
+'sekimore-vm help --all' lists every command."""
+
+HELP_ALL = """usage: sekimore-vm <command> [-v]
 
   setup, doctor, version, update [--to VERSION | --rollback]
   clone <git-url> [name] [-b BRANCH]      init <name> | init <folder> [name]
   ls [-a] [-q] [-v] [--format T]          status [project ...]        inspect <project>
-  diff <project>                          approve <project> [--restore]
+  approve <project> [--restore]
   up <project> ...    halt <project> ... | --all    reload <project>    destroy <project>
   ssh <project> [--human]                 code <project> [--human]
   port <project>      open <project> [name] [--human]      logs <project>
@@ -1257,7 +1292,7 @@ def run(args):
     VERBOSE = "-v" in args
     args = [a for a in args if a != "-v"]
     if not args or args[0] in ("help", "-h", "--help"):
-        say(HELP)
+        say(HELP_ALL if "--all" in args else HELP)
         return 0
     if args[0] == "reset":
         shutil.rmtree(home(), ignore_errors=True)
@@ -1286,6 +1321,7 @@ GIT = "git@git.example.com:team/"
 JOURNEYS = [
     ("1. Install", [
         ("$ sekimore-vm setup", ""),
+        ("$ sekimore-vm help", ""),
     ]),
     ("2. New project: a teammate's repo, a repo without our files, an empty one", [
         ("$ sekimore-vm clone %sshop.git" % GIT, "y|value-1"),
@@ -1302,13 +1338,11 @@ JOURNEYS = [
         ("$ sekimore-vm clone %sblog.git" % GIT, "y|"),
         ("$ sekimore-vm halt tool notes", ""),
         ("$ sekimore-vm up blog", ""),
+        ("$ sekimore-vm status", ""),
         ("$ sekimore-vm clone %sshop.git" % GIT, ""),
         ("$ sekimore-vm clone %sshop.git shop-fix -b fix" % GIT, "y"),
         ("$ sekimore-vm ls", ""),
         ("$ sekimore-vm ls -a -v", ""),
-        ("$ sekimore-vm status", ""),
-        ("$ sekimore-vm secret set deploy_token", "value-2"),
-        ("$ sekimore-vm status", ""),
     ]),
     ("5. Change a rule", [
         ("$ sekimore-vm mock edit shop --allow api.example.com", ""),
@@ -1333,6 +1367,8 @@ JOURNEYS = [
         ("agent@blog:/work$ curl -sI https://deploy.example.com/", ""),
         ("$ ssh blog.human.sekimore", ""),
         ("human@blog:/work$ git commit -m release", ""),
+        ("human@blog:/work$ curl -sI https://deploy.example.com/", ""),
+        ("$ sekimore-vm secret set deploy_token", "value-2"),
         ("human@blog:/work$ curl -sI https://deploy.example.com/", ""),
         ("human@blog:/work$ docker compose up -d", ""),
         ("$ sekimore-vm port blog", ""),

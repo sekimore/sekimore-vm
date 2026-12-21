@@ -42,7 +42,8 @@ class Mock(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_args(self, args, answer=""):
-        r = subprocess.run([sys.executable, MOCK] + args, input=answer.replace("|", "\n") + "\n",
+        """answer None: no terminal is attached (stdin is closed)."""
+        r = subprocess.run([sys.executable, MOCK] + args, input="" if answer is None else answer.replace("|", "\n") + "\n",
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(r.stderr, "", args)
         return r.returncode, r.stdout.rstrip("\n")
@@ -77,7 +78,7 @@ class Mock(unittest.TestCase):
             for typed, _ in steps:
                 self.assertIn(typed, out)
         self.assertNotIn("Traceback", out)
-        self.assertNotIn("usage:", out)
+        self.assertEqual(out.count("usage:"), 1)                # the one from `help`, no misuse
         # the demo keeps its own state: typed commands start clean
         self.assertEqual(self.sv("ls -a")[1], "NAME  STATUS")
 
@@ -140,14 +141,60 @@ class Mock(unittest.TestCase):
         self.assertIn("shop: config.yml not approved: no network", self.sv("status")[1])
         self.assertRegex(self.sv("secret ls")[1], r"npm_token +no +shop")
 
-    def test_diff_shows_what_approve_would_ask_and_changes_nothing(self):
+    def test_approve_shows_the_diff_first_and_no_changes_nothing(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")
-        self.assertEqual(self.sv("diff shop"), (0, ""))
         self.assertEqual(self.sv("approve shop"), (0, "nothing to approve"))
         self.sv("mock edit shop --allow example.org")
-        code, out = self.sv("diff shop")
-        self.assertRegex(out, r"^--- shop: approved \w{7}\n\+\+\+ shop: \.sekimore/config\.yml\n\+allow   example\.org$")
-        self.assertIn("config.yml changed", self.sv("status")[1])       # diff did not approve
+        code, out = self.sv("approve shop", "n")
+        self.assertRegex(out, r"^--- shop: approved \w{7}\n\+\+\+ shop: \.sekimore/config\.yml\n\+allow   example\.org\napprove\? \[y/N\] n$")
+        self.assertIn("config.yml changed", self.sv("status")[1])
+        self.assertEqual(self.sv("diff shop")[0], 2)                    # there is no separate diff command
+
+    def test_help_lists_the_everyday_commands_and_all_lists_the_rest(self):
+        short, full = self.sv("help")[1], self.sv("help --all")[1]
+        for word in ("clone", "up | halt", "ssh | code", "status", "approve"):
+            self.assertIn(word, short)
+        for word in ("secret", "config", "destroy", "inspect", "update"):
+            self.assertNotIn(word, short)
+            self.assertIn(word, full)
+
+    def test_a_missing_secret_is_asked_for_at_up_and_ssh_only_with_a_terminal(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|")       # skipped at clone
+        self.sv("halt shop")
+        self.assertEqual(self.sv("up shop", None)[1], "shop")           # no terminal: nothing is asked
+        self.assertIn('shop: secret npm_token missing\n  (use "sekimore-vm secret set npm_token")', self.sv("status")[1])
+        self.sv("halt shop")
+        self.assertEqual(self.sv("up shop", "")[1], "secret npm_token (Enter to skip): \nshop")   # asked, skipped
+        self.assertEqual(self.sv("mock ssh shop.sekimore", "x")[1], "agent@shop:/work$")           # not asked twice
+        self.sv("halt shop")
+        self.assertEqual(self.sv("ssh shop", "the-value")[1], "secret npm_token (Enter to skip): \n==> shop: starting\nagent@shop:/work$")
+        self.assertEqual(self.sv("status")[1], "nothing to do")
+        self.assertNotIn("the-value", self.sv("inspect shop")[1])
+
+    def test_a_skipped_secret_never_stops_a_project(self):
+        out = self.sv("clone git@git.example.com:team/shop.git", "y|")[1]      # skipped at clone
+        self.assertIn("==> shop: up (ssh shop.sekimore)", out)
+        self.sv("mock edit shop --secret-to other_token=api.example.com")
+        self.assertEqual(self.sv("approve shop", "y|")[0], 0)                  # skipped at approve
+        self.assertRegex(self.sv("ls")[1], r"shop +running")
+        self.sv("halt shop")
+        self.assertEqual(self.sv("up shop", "|")[0], 0)                        # skipped twice at up
+        self.assertRegex(self.sv("ls")[1], r"shop +running")
+        self.assertIn("secret npm_token missing", self.sv("status")[1])
+        self.assertIn("secret other_token missing", self.sv("status")[1])
+
+    def test_a_request_that_needs_a_missing_secret_fails_clearly_and_notifies_once(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|")
+        first = self.sv("mock in shop curl -sI https://registry.npmjs.org/")
+        self.assertEqual(first[0], 1)
+        self.assertIn("sekimore-gw: secret npm_token not set on the host", first[1])
+        self.assertIn("(mock) host notification: shop needs the secret npm_token. sekimore-vm secret set npm_token", first[1])
+        again = self.sv("mock in shop curl -sI https://registry.npmjs.org/")[1]
+        self.assertIn("not set on the host", again)
+        self.assertNotIn("notification", again)
+        self.assertEqual(self.sv("secret set npm_token", None)[0], 1)   # no terminal, no value
+        self.sv("secret set npm_token", "v")
+        self.assertIn("HTTP/2 200", self.sv("mock in shop curl -sI https://registry.npmjs.org/")[1])
 
     def test_secret_values_are_never_printed(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|hunter2-value")
@@ -171,7 +218,7 @@ class Mock(unittest.TestCase):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")
         self.sv("clone git@git.example.com:team/shop.git copy", "n")
         self.sv("mock edit copy --secret-to npm_token=elsewhere.example.net")
-        out = self.sv("diff copy")[1]
+        out = self.sv("approve copy", "n")[1]
         self.assertIn("+secret  npm_token -> elsewhere.example.net (agent)", out)
         self.assertIn("warning: npm_token is already set here; other projects send it to registry.npmjs.org", out)
 
