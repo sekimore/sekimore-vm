@@ -179,7 +179,7 @@ function Start-Vm($vm, [string]$phase) {
   $w = @('launch', '-pidfile', $pidf, '-stdout', (Join-Path $d "openvmm-$phase.out"), '-stderr', (Join-Path $d "openvmm-$phase.err"), '--', $OpenVmm) + $argv
   $p = Start-Bg "launch-$($vm.Name)" $Tool $w (Join-Path $d "launch-$phase")
   for ($i = 0; $i -lt 50 -and -not (Test-Path $pidf); $i++) { Start-Sleep -Milliseconds 100 }
-  if (Test-Path $pidf) { Save-Pid "openvmm-$($vm.Name)" ([int]([IO.File]::ReadAllText($pidf).Trim())) 'openvmm' }
+  if (Test-Path $pidf) { Save-Pid "openvmm-$($vm.Name)" ([int]([IO.File]::ReadAllText($pidf).Trim())) ([IO.Path]::GetFileNameWithoutExtension($OpenVmm)) }
   return $p
 }
 # Get-VmPids: openvmm.exe and its children (it runs the VM in a worker process), for the CPU rows
@@ -410,9 +410,11 @@ try {
     }
     foreach ($vm in $todo) {
       $p = $procs[$vm.Name]
-      if (-not $p.WaitForExit(90000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-      Row "$($vm.Name).provision.exit" 'INFO' "openvmm exit code after poweroff: $(if ($p.HasExited) { $p.ExitCode } else { 'killed' })"
-      Remove-Item -Force -ErrorAction SilentlyContinue (PidFile "openvmm-$($vm.Name)"), (PidFile "launch-$($vm.Name)")
+      # the launcher exits with openvmm; if openvmm is still up, kill openvmm itself (the launcher follows)
+      $exited = $p.WaitForExit(90000)
+      Stop-Ours "openvmm-$($vm.Name)"
+      Stop-Ours "launch-$($vm.Name)" 10
+      Row "$($vm.Name).provision.exit" 'INFO' "openvmm exit code after poweroff: $(if ($exited) { $p.ExitCode } else { 'none, killed after 90s' })"
       Save-Logs $vm 'provision'
     }
   }

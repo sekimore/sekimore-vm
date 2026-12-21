@@ -166,9 +166,7 @@ func (r *Relay) Stats() RelayStats {
 // listenUnix removes a stale socket file (left after a crash, on Windows as on Linux) and listens.
 // The paths are the kit's own, under its work directory.
 func listenUnix(path string) (net.Listener, error) {
-	if fi, err := os.Lstat(path); err == nil && !fi.IsDir() {
-		os.Remove(path)
-	}
+	os.Remove(path) // not Lstat first: how Windows reports a socket file is untested
 	return net.Listen("unix", path)
 }
 
