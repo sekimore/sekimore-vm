@@ -226,8 +226,8 @@ with open(serial, "ab") as f:
         if vm == "zone":
             # ONEVM=1: the zone VM has both wires' NICs (sandbox's and trusted's)
             assert len(cables) == 2, cables
-            say(f, "RESULT zone.idmap PASS isolated maps: sandbox (0 1065536 65536), trusted (0 1131072 65536), no overlap")
-            say(f, "RESULT zone.gw.by-wire PASS https://www.debian.org/ allowed for trusted only (fake)")
+            say(f, "RESULT zones.idmap PASS isolated maps: sandbox (0 1065536 65536), trusted (0 1131072 65536), no overlap")
+            say(f, "RESULT zones.gw.by-wire PASS https://www.debian.org/ allowed for trusted only (fake)")
         if vm == "solo":
             assert len(cables) == 1, cables
             say(f, "RESULT solo.git.fsck PASS git fsck --full: repos 6 errors 0 (fake)")

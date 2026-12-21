@@ -25,7 +25,7 @@ ctx=$(mktemp -d); trap 'rm -rf "$ctx"' EXIT
 cat > "$ctx/Dockerfile" <<'EOF'
 FROM debian:trixie
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      iproute2 iputils-ping netcat-openbsd curl ca-certificates bind9-dnsutils procps psmisc git docker.io docker-cli \
+      iproute2 iputils-ping netcat-openbsd curl ca-certificates bind9-dnsutils procps psmisc socat inotify-tools git docker.io docker-cli \
       openssh-server openssh-client sudo nodejs npm util-linux jq \
  && rm -rf /var/lib/apt/lists/* && useradd -m -u 1000 -U -s /bin/bash -G docker dev && mkdir -p /run/sshd
 COPY entry.sh /usr/local/bin/entry
@@ -79,15 +79,16 @@ for x in 1 2; do
   ip -n gw-$x addr add 10.100.$x.1/24 dev lan0; ip -n gw-$x link set lan0 up; ip -n gw-$x link set lo up
 done' || die "wires"
 # the containers, as zone-setup.sh makes them (here with docker run): no network but the wire,
-# /srv/work at /work owned by dev
+# /srv/work at /work owned by dev, a pids limit (Incus: limits.processes), no --hostname (the
+# checks must not depend on it: Incus's image has the build VM's /etc/hostname)
 docker exec "$VM" chown 1000:1000 /srv/work
 for cn in sandbox:1 trusted:2; do
   c=${cn%%:*}; n=${cn#*:}
-  docker exec "$VM" docker run -d --name "$c" --hostname "$c" --privileged --network none \
+  docker exec "$VM" docker run -d --name "$c" --init --privileged --network none --pids-limit 1500 \
     -v /srv/work:/work spike-onevm-c >/dev/null || die "run $c"
   docker exec "$VM" sh -ec "p=\$(docker inspect -f '{{.State.Pid}}' $c); ip link set wire$n netns \$p
     nsenter -t \$p -n ip link set wire$n name eth0" || die "moving wire$n into $c"
-  docker exec "$VM" bash -c ". /opt/spike/common.sh; . /etc/spike/env; . /opt/spike/onevm/zone-lib.sh; wire_up $c $n && work_nosuid $c" || die "wire_up / work_nosuid $c"
+  docker exec "$VM" bash -c ". /opt/spike/common.sh; . /etc/spike/env; . /opt/spike/onevm/zone-lib.sh; wire_up $c $n && work_nosuid $c && mark $c" || die "wire_up / work_nosuid / mark $c"
   for _ in $(seq 60); do docker exec "$VM" docker exec "$c" docker info >/dev/null 2>&1 && break; sleep 1; done
   docker save alpine:3.20 | docker exec -i "$VM" docker exec -i "$c" docker load -q >/dev/null || die "alpine into $c"
 done
@@ -95,7 +96,7 @@ done
 docker exec "$VM" sh -c 'rm -f /var/log/spike.log; bash /opt/spike/onevm/zone-check.sh checks' > /dev/null 2>&1
 docker exec "$VM" cat /var/log/spike.log | sed 's/^SPIKE RESULT //' > "$ctx/rows"
 cat "$ctx/rows"
-row() { grep -q "^zone\.$1 $2 " "$ctx/rows"; }
+row() { grep -Eq "^zones?\.$1 $2 " "$ctx/rows"; }
 echo
 check "wire_up: one NIC each, its gateway reachable" 'row sandbox.wire PASS && row trusted.wire PASS && row sandbox.wire.gw PASS && row trusted.wire.gw PASS'
 check "the zone VM keeps neither NIC" 'row vm.no-wire PASS'
@@ -108,6 +109,15 @@ check "sandbox does not see trusted's processes, files, ssh-agent, credentials" 
 check "no Incus API, no storage paths, no other NIC, own mount namespace" 'row sandbox.incus-api PASS && row escape.paths PASS && row escape.nic PASS && row escape.mounts PASS'
 check "a setuid-root file from sandbox's root runs as dev in trusted (/work nosuid)" 'row escape.suid-in-work PASS'
 check "no hog without limits" 'row escape.hog INFO'
+check "a process flood in sandbox stops at its pids limit (--pids-limit here), trusted still forks" 'row escape.pids PASS'
+check "the flood is cleaned up from the zone VM" '! grep -q "escape.pids.cleanup" "$ctx/rows"'
+check "/work is 1000:1000 and nosuid,nodev in both" 'row sandbox.work.owner PASS && row trusted.work.owner PASS && row sandbox.work.nosuid PASS && row trusted.work.nosuid PASS'
+check "trusted's inotify sees sandbox's writes; sandbox's mounts under /work stay its own" 'row work.inotify PASS && row escape.work-mount PASS'
+check "content trusted runs from /work is INFO (decided)" 'row work.exec-content INFO'
+check "git: kill -9 of sandbox's git mid-stress (some killed), then fsck clean and the same status" 'grep -Eq "^zones\.git\.kill INFO kill -9 of [1-9][0-9]* git" "$ctx/rows" && row git.kill.fsck PASS && row git.kill.status PASS'
+check "git: a stale lock fails trusted cleanly; root files from a nested container; fsync storm" 'row git.stale-lock PASS && row git.nested-root-files PASS && row git.fsync-storm PASS'
+check "no stop condition (git) in the stand-in" 'row stop-conditions PASS'
+check "stand-in: restarts and kernel probes need Incus (INFO)" 'row restart INFO && row escape.kernel INFO'
 check "ownership both ways, git without safe.directory" 'row owner.sandbox-file-in-trusted PASS && row owner.trusted-file-in-sandbox PASS && row owner.write-both PASS && row owner.git PASS'
 check "git from both at once: fsck clean, same status in both" 'row git.fixture INFO && row git.stress.1 INFO && row git.stress.2 INFO && row git.fsck PASS && row git.status PASS'
 check "the gateway rows are skipped, not passed" 'row wiring INFO && row gw.by-wire INFO'

@@ -773,19 +773,35 @@ Refuses to run with `SHARE`, `SYNC`, `NAMES`, `MEM`, `HUMAN` or `SPIKE_WIRES`.
 
 | Question | Rows in summary.md |
 |---|---|
-| Both containers unprivileged, each with its own uid range; `/work` an idmapped mount (else the shared-map fallback) | `zone.<c>.unprivileged`, `zone.idmap`, `zone.work.shift` |
-| Confined: an enforced AppArmor profile and seccomp; no Incus API inside; memory, CPU, process and disk limits | `zone.<c>.confined`, `zone.<c>.incus-api`, `zone.<c>.limits` |
-| Ways out of sandbox: as sandbox's root uid outside its container, trusted's root filesystem is not writable (control: as trusted's); no Incus storage or VM process visible; no writes to the VM's `/proc/sys`; no trusted NIC; its own mount namespace; a setuid-root file from sandbox in `/work` runs as dev in trusted; a memory hog (8 GiB) and a process flood (6,000) in sandbox stop at its limits while trusted runs on | `zone.escape.*` |
-| Docker in each without `--privileged` (a nested container, pulled through the container's own wire; a `--privileged` nested one); storage driver | `zone.<c>.dind.*`, `zone.<c>.dockerd` |
-| Nested containers stay inside: their root is not the VM's root, same user namespace as their container; each container sees its own nested process and not the other's; `--privileged --pid=host` and `-v /:/host` in a nested container of sandbox reach sandbox, not the VM | `zone.nested.*` |
-| Ownership: dev's files from one container are `1000:1000 dev` in the other, both can write them, git works across without `safe.directory`; root's files and the VM's view | `zone.owner.*` |
-| One wire each: one NIC in each container, the VM keeps neither NIC nor an address; sandbox does not reach trusted's address or gateway (control: trusted reaches its own sshd); the wiring test in each container | `zone.<c>.wire*`, `zone.vm.no-wire`, `zone.sandbox.to-trusted-wire`, `zone.<c>.wiring.*` |
-| The gw VM tells the wires apart: `TRUSTED_ONLY` (`www.debian.org`) works from trusted and its nested containers only | `zone.gw.by-wire` |
-| From sandbox (as root), nothing of trusted: its processes, a file outside `/work`, its ssh-agent socket, a credential in a process environment and in a file; the VM's files and Incus socket. Each with a control in trusted | `zone.sandbox.sees-trusted.*`, `zone.sandbox.runtime` |
-| Git from both at once for `STRESS_SECS` (60) on top + submodule + 4 nested clones + 12 worktrees; then `git fsck --full` and `git status --porcelain` (+ HEADs, worktree list) as each container sees it. The solo VM does the same with both sides in one container: git's own races on one host | `zone.git.*`, `solo.git.*` |
+| Both containers unprivileged, each with its own uid range; `/work` an idmapped mount (else the shared-map fallback) | `zones.<c>.unprivileged`, `zones.idmap`, `zone.work.shift` |
+| Confined: an enforced AppArmor profile and seccomp; no Incus API inside; memory, CPU, process and disk limits | `zones.<c>.confined`, `zones.<c>.incus-api`, `zones.<c>.limits` |
+| Ways out of sandbox: as sandbox's root uid outside its container, trusted's root filesystem is not writable (control: as trusted's); no Incus storage or VM process visible; no writes to the VM's `/proc/sys`; no trusted NIC; its own mount namespace; a setuid-root file from sandbox in `/work` runs as dev in trusted; a memory hog (8 GiB) and a process flood (6,000) in sandbox stop at its limits while trusted runs on | `zones.escape.*` |
+| Docker in each without `--privileged` (a nested container, pulled through the container's own wire; a `--privileged` nested one); storage driver | `zones.<c>.dind.*`, `zone.<c>.dockerd` |
+| Nested containers stay inside: their root is not the VM's root, same user namespace as their container; each container sees its own nested process and not the other's; `--privileged --pid=host` and `-v /:/host` in a nested container of sandbox reach sandbox, not the VM | `zones.nested.*` |
+| Ownership: dev's files from one container are `1000:1000 dev` in the other, both can write them, git works across without `safe.directory`; root's files and the VM's view | `zones.owner.*` |
+| One wire each: one NIC in each container, the VM keeps neither NIC nor an address; sandbox does not reach trusted's address or gateway (control: trusted reaches its own sshd); the wiring test in each container | `zones.<c>.wire*`, `zones.vm.no-wire`, `zones.sandbox.to-trusted-wire`, `zones.<c>.wiring.*` |
+| The gw VM tells the wires apart: `TRUSTED_ONLY` (`www.debian.org`) works from trusted and its nested containers only | `zones.gw.by-wire` |
+| From sandbox (as root), nothing of trusted: its processes, a file outside `/work`, its ssh-agent socket, a credential in a process environment and in a file; the VM's files and Incus socket. Each with a control in trusted | `zones.sandbox.sees-trusted.*`, `zones.sandbox.runtime` |
+| Git from both at once for `STRESS_SECS` (60) on top + submodule + 4 nested clones + 12 worktrees; then `git fsck --full` and `git status --porcelain` (+ HEADs, worktree list) as each container sees it. The solo VM does the same with both sides in one container: git's own races on one host | `zones.git.*`, `solo.git.*` |
 | Speed of sandbox and trusted against one container alone in its own VM (solo), one at a time: write 20,000 files + commit, `git status`, `git worktree add`, `npm ci --offline`, `tsc`; `npm install` shown, not judged | `onevm.bench.*` (PASS within x1.25, FAIL above x1.5) |
 | Memory: one zone VM with two containers against two VMs of one container (twice the solo VM): footprint, RSS, used in the guest | `mem.vz-xpc.*`, `onevm.mem.compare*` |
 | Remote-SSH into sandbox | `remote-ssh.sandbox` |
+| The zone VM routes nothing: no bridge, `ip_forward` 0; its kernel hardening sysctls | `zones.vm.no-bridge`, `zones.vm.sysctl` |
+| `/work`: `1000:1000` in both (not 65534), `nosuid,nodev` in both; trusted's inotify sees sandbox's writes; a mount sandbox makes under `/work` stays its own; no `mknod` (control: the zone VM's root can) | `zones.<c>.work.*`, `zones.work.inotify`, `zones.escape.work-mount`, `zones.escape.mknod` |
+| Kernel interfaces from sandbox's root: `core_pattern`, a VM sysctl, a cgroup v1 mount (`release_agent`), mounting the VM disk, module autoload, `dmesg`, kernel addresses (control: the zone VM's root) | `zones.escape.kernel` |
+| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); whether it can listen | `zones.escape.vsock*` |
+| Git under faults: `kill -9` of sandbox's git every 3 s while both stress, then fsck and the same status; a lock sandbox leaves forever (trusted fails at once, naming it); files root writes from a nested container of sandbox; trusted's `git status` p95 during an fsync storm in sandbox (within 3x) | `zones.git.kill*`, `zones.git.stale-lock`, `zones.git.nested-root-files`, `zones.git.fsync-storm` |
+| Restarts (`ZONE_RESTARTS`, 3): sandbox restarts while trusted runs git and ping (no failure, eth0 always its own wire's NIC); the Incus daemon restarts, both containers keep running | `zones.restart.*` |
+| Content in `/work` that trusted's tools run (git hooks, `core.fsmonitor`, `.vscode/`, `.envrc`): not defended, by decision | `zones.work.exec-content` (INFO) |
+| Stop conditions hit (S1 DinD needs privileged, S3 vsock reachable, S4 a wire swap, S6 git corruption, S7 no `nosuid` on `/work`, S8 sandbox starves trusted) | `zones.stop-conditions` |
+
+Not checked yet: spoofed MAC/IP, ARP, RA and DHCP from sandbox against the gw VM's decision; a
+packet capture on trusted's NIC; renaming sandbox's NIC or MAC; 20 restarts (3 by default); eBPF,
+io_uring, perf, userfaultfd and keyctl probes (the image has no tool for them; `vm.sysctl` shows
+the settings, none is changed yet, nor `modules_disabled`: nested docker loads netfilter modules on demand); fd, inotify, conntrack, pty and mount-count exhaustion; a full sandbox root and a
+full `/work`; killing vfkit mid-git; a 30-minute git run (`STRESS_SECS=1800` does it); `npm ci` and
+build through a nested container's `-v /work`; Incus config changes attempted from sandbox (no API
+inside: `incus-api`).
 
 `results/<ts>/onevm/bench-*.txt` keep bench.sh's own lines.
 
@@ -812,8 +828,8 @@ Choices:
 - **No Incus API inside** (`security.guestapi=false`: no `/dev/incus`) and **limits on each**
   (`CT_MEM` 1536MiB, `CT_CPUS` 1, `CT_PROCS` 4096, root size `CT_DISK` 8GiB; the solo container
   gets the same, so the bench compares like with like). On the `dir` pool the root size needs
-  project quotas on the VM's ext4: `zone.<c>.limits` shows what `df /` sees.
-- **AppArmor and seccomp stay at Incus's defaults** (`zone.<c>.confined`: an enforced profile and a
+  project quotas on the VM's ext4: `zones.<c>.limits` shows what `df /` sees.
+- **AppArmor and seccomp stay at Incus's defaults** (`zones.<c>.confined`: an enforced profile and a
   seccomp filter on each init). What nesting relaxes: the AppArmor profile allows the mounts a
   nested runtime makes (proc, sysfs, overlay, bind) and stacked profiles; `/proc` and `/sys` are
   mounted so that docker can mount its own; mknod (of the devices docker needs) and setxattr

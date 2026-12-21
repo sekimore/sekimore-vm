@@ -89,7 +89,7 @@ rm -rf "$img" && mkdir -p "$img/meta"
 pub=$(cat /opt/spike/onevm/authorized_keys)
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 if mmdebstrap --variant=minbase \
-     --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,bind9-dnsutils,procps,psmisc,git,docker.io,docker-cli,openssh-server,openssh-client,sudo,nodejs,npm,apparmor,less \
+     --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,bind9-dnsutils,procps,psmisc,socat,inotify-tools,git,docker.io,docker-cli,openssh-server,openssh-client,sudo,nodejs,npm,apparmor,less \
      --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
      --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
      --customize-hook="for h in root home/dev; do mkdir -p \"\$1/\$h/.ssh\" && echo '$pub' > \"\$1/\$h/.ssh/authorized_keys\"; done; chroot \"\$1\" chown -R dev:dev /home/dev/.ssh" \
@@ -167,6 +167,7 @@ EOF
   wait_for 60 cx "$c" true || fail "$c.start" "incus exec $c does not answer"
   wire_up "$c" "$n" || res "$c.wire.up" FAIL "configuring eth0 10.100.$n.2 in $c failed"
   work_nosuid "$c" || res "$c.work.nosuid" FAIL "remounting /work nosuid,nodev in $c failed"
+  mark "$c"
 done
 if [ "$idmap" = isolated ]; then
   res work.shift PASS "/srv/work is an idmapped mount (shift=true) in every container: dev is uid 1000 in the VM and in each"
@@ -176,6 +177,8 @@ else
   chown "$((base + DEV_UID)):$((base + DEV_UID))" /srv/work
   res work INFO "one shared map: /srv/work is uid $((base + DEV_UID)) in the VM, dev (1000) in the containers"
 fi
+# what zone-check.sh expects (it sources /etc/spike/env, which has the requested mode)
+echo "$idmap" > /var/lib/spike-idmap
 for spec in $ZONE_CONTAINERS; do
   c=${spec%%,*}
   if wait_for 120 cx "$c" docker info; then res "$c.dockerd" PASS "dockerd answers in $c"
@@ -183,7 +186,7 @@ for spec in $ZONE_CONTAINERS; do
 done
 
 if [ "$SPIKE_VM" = zone ]; then
-  ZONE_IDMAP=$idmap bash /opt/spike/onevm/zone-check.sh checks
+  bash /opt/spike/onevm/zone-check.sh checks
 else
   c=${first%%,*}
   if o=$(cx "$c" timeout 300 docker run --rm "${NESTED_IMAGE:-alpine:3.20}" true 2>&1); then res "$c.dind.run" PASS "docker run ${NESTED_IMAGE:-alpine:3.20} in $c"

@@ -30,7 +30,7 @@ cu() {
 # cpush <container> <file> <path in the container>
 cpush() {
   case $ZONE_RUNTIME in
-    incus) incus file push --create-dirs "$2" "$1$3" ;;
+    incus) incus file push --create-dirs --mode 0755 "$2" "$1$3" ;;
     *) docker exec "$1" mkdir -p "$(dirname "$3")" && docker cp "$2" "$1:$3" ;;
   esac
 }
@@ -67,6 +67,18 @@ wire_up() {
     < "/tmp/spike-resolv-$1"
 }
 
+
+# mark <container>: /etc/spike-container names it (the image has no per-container files, and
+# its /etc/hostname is the build VM's); the checks read it to tell whose root they see
+mark() { echo "$1" | cx "$1" sh -c 'cat > /etc/spike-container'; }
+
+# limiting_cgroup <pid> <file>: the cgroup directory, from the pid's own up, whose <file> (pids.max,
+# memory.max) is not "max": where the container's limit is (Incus: lxc.payload.<c>)
+limiting_cgroup() {
+  _d=/sys/fs/cgroup$(awk -F: '$1 == "0" { print $3 }' "/proc/$1/cgroup")
+  while [ "$_d" != /sys/fs/cgroup ] && [ "$(cat "$_d/$2" 2>/dev/null || echo max)" = max ]; do _d=$(dirname "$_d"); done
+  [ "$_d" != /sys/fs/cgroup ] && echo "$_d"
+}
 
 # work_nosuid <container>: /work without setuid and device files, so a setuid-root file that one
 # container's root writes into /work is only a file in the other (adding flags to a mount is

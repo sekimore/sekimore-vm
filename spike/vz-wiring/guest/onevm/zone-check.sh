@@ -17,6 +17,8 @@
 . /etc/spike/env
 # shellcheck source=SCRIPTDIR/zone-lib.sh
 . /opt/spike/onevm/zone-lib.sh
+# the mode zone-setup.sh ended with (the env file has the one asked for)
+[ -s /var/lib/spike-idmap ] && ZONE_IDMAP=$(cat /var/lib/spike-idmap)
 
 NESTED_IMAGE=${NESTED_IMAGE:-alpine:3.20}
 STRESS_SECS=${STRESS_SECS:-60}
@@ -35,7 +37,222 @@ push_scripts() {
   for _f in git-fixture.sh git-stress.sh git-state.sh bench.sh; do
     cpush "$1" "/opt/spike/onevm/$_f" "$IN/$_f" || return 1
   done
-  cpush "$1" /opt/spike/wiring-test.sh "$IN/wiring-test.sh"
+  cpush "$1" /opt/spike/wiring-test.sh "$IN/wiring-test.sh" || return 1
+  # the dev user runs them
+  cx "$1" chmod -R a+rX "$IN"
+}
+
+# stop <S-n> <why>: a stop condition of the design review (reported once more at the end)
+STOPS=
+stop() { case " $STOPS " in *" $1 "*) ;; *) STOPS="$STOPS $1" ;; esac; }
+
+# ---- the VM around the containers -------------------------------------------------------------
+check_vm() {
+  br=$(ip -o link show type bridge 2>/dev/null | awk -F': ' '{ print $2 }' | tr '\n' ' ')
+  fw=$(cat /proc/sys/net/ipv4/ip_forward)
+  if [ -z "$br" ] && [ "$fw" = 0 ]; then res vm.no-bridge PASS "no bridge in the zone VM, ip_forward 0: nothing routes between the wires"
+  else res vm.no-bridge FAIL "bridges: ${br:-none}, ip_forward $fw"; fi
+  v=
+  for k in kernel.unprivileged_bpf_disabled kernel.perf_event_paranoid vm.unprivileged_userfaultfd kernel.dmesg_restrict \
+           kernel.kptr_restrict kernel.modules_disabled; do
+    v="$v $k=$(sysctl -n "$k" 2>/dev/null || echo '?')"
+  done
+  res vm.sysctl INFO "${v# }"
+}
+
+# ---- /work and what crosses it -----------------------------------------------------------------
+check_work() {
+  for c in "$S" "$T"; do
+    o=$(cx "$c" stat -c '%u:%g' /work 2>&1)
+    if [ "$o" = "1000:1000" ]; then res "$c.work.owner" PASS "/work is 1000:1000 in $c (not 65534)"
+    else res "$c.work.owner" FAIL "/work is '$o' in $c"; fi
+    o=$(cx "$c" sh -c "awk '\$5 == \"/work\" { print \$6 }' /proc/self/mountinfo" | tail -n 1)
+    case ",$o," in
+      *,nosuid,*nodev,*|*,nodev,*nosuid,*) res "$c.work.nosuid" PASS "/work in $c: $o" ;;
+      *) res "$c.work.nosuid" FAIL "/work in $c: ${o:-not found} (want nosuid,nodev)"; stop S7 ;;
+    esac
+  done
+  # F12: trusted's tools see sandbox's writes (inotify across the containers)
+  cu "$T" sh -c 'mkdir -p /work/own; timeout 20 inotifywait -q -e create --format %f /work/own > /tmp/spike-inotify 2>&1 &'
+  sleep 2
+  cu "$S" touch /work/own/spike-inotify-from-sandbox
+  sleep 2
+  ev=$(cx "$T" cat /tmp/spike-inotify 2>&1)
+  if [ "$ev" = spike-inotify-from-sandbox ]; then res work.inotify PASS "inotifywait in $T saw $S's file being created"
+  else res work.inotify FAIL "inotifywait in $T: '${ev:-nothing}'"; fi
+  # I9b: no device nodes (control: the zone VM's root can)
+  m=$(cx "$S" sh -c 'mknod /tmp/spike-null c 1 3 2>&1; echo rc=$?')
+  if mknod /tmp/spike-null-vm c 1 3 2>/dev/null; then rm -f /tmp/spike-null-vm; ctl=ok; else ctl=failed; fi
+  case $m in *rc=0*) res escape.mknod FAIL "root in $S made a character device (1,3)" ;;
+             *) res escape.mknod PASS "mknod c 1 3 in $S: $(echo "$m" | head -n 1 | cut -c1-80) (control: the zone VM's root $ctl)" ;; esac
+  cx "$S" rm -f /tmp/spike-null
+  # I9e: a mount sandbox makes under /work is its own (private propagation)
+  cu "$S" mkdir -p /work/own/spike-mnt
+  cx "$S" sh -c 'mount -t tmpfs none /work/own/spike-mnt && echo x > /work/own/spike-mnt/hidden'
+  in=$(cx "$S" ls /work/own/spike-mnt 2>&1); seen=$(cx "$T" ls /work/own/spike-mnt 2>&1)
+  if [ "$in" = hidden ] && [ -z "$seen" ]; then res escape.work-mount PASS "a tmpfs $S mounts on /work/own/spike-mnt is not seen in $T (control: $S sees its file)"
+  else res escape.work-mount FAIL "$S sees '$in', $T sees '$seen' in /work/own/spike-mnt"; fi
+  cx "$S" umount /work/own/spike-mnt 2>/dev/null
+  # what crosses by design: files sandbox writes that trusted's tools run (the person decided: no defense)
+  res work.exec-content INFO "not defended by design: .git/config (hooks, core.fsmonitor, core.sshCommand), .vscode/, .envrc, build scripts that $S writes in /work run when the person's tools in $T use them"
+}
+
+# ---- I4: vsock --------------------------------------------------------------------------------
+check_vsock() {
+  own=$(cat /sys/class/vsock/*/local_cid 2>/dev/null | head -n 1)
+  # control: the zone VM's own sshd forwarder listens on vsock 22 (zone-setup.sh)
+  if timeout 5 socat -T 3 - VSOCK-CONNECT:1:22 </dev/null 2>/dev/null | head -c 4 | grep -q SSH; then ctl="the zone VM's root reaches its vsock 22 on CID 1"
+  else ctl="the zone VM's root does not reach CID 1:22 either (no vsock loopback)"; fi
+  hit=
+  for t in 1:22 1:2222 2:22 "${own:-3}:22"; do
+    o=$(cx "$S" timeout 5 socat -T 3 - "VSOCK-CONNECT:$t" </dev/null 2>&1 | head -c 40)
+    case $o in *SSH*) hit="$hit $t" ;; esac
+  done
+  l=$(cx "$S" timeout 3 socat VSOCK-LISTEN:5999 - </dev/null 2>&1 | head -n 1 | cut -c1-80)
+  case $l in *"Address family not supported"*|*"Operation not permitted"*|*"Permission denied"*|*"No such device"*) lok=1 ;; *) lok= ;; esac
+  if [ -z "$hit" ]; then res escape.vsock PASS "from $S no vsock connection answers (CID 1, 2, own ${own:-?}; ports 22, 2222); listening: ${l:-timed out}; control: $ctl"
+  else res escape.vsock FAIL "from $S vsock answers at$hit (control: $ctl)"; stop S3; fi
+  [ -n "$lok" ] || res escape.vsock.listen INFO "$S can open a vsock listener (port 5999): '${l:-it waited}' (a seccomp rule on socket(AF_VSOCK) would close it)"
+}
+
+# ---- I11: kernel interfaces root-only elsewhere ------------------------------------------------
+check_kernel_probes() {
+  # these write the kernel's global settings: in a stand-in (privileged, the real host's kernel) never
+  [ "$ZONE_RUNTIME" = incus ] || { res escape.kernel INFO "not run (needs the zone VM)"; return 0; }
+  cp=$(cat /proc/sys/kernel/core_pattern)
+  o=$(cx "$S" sh -c '
+    echo "|/tmp/x" > /proc/sys/kernel/core_pattern 2>/dev/null && echo core_pattern
+    sysctl -qw kernel.hostname=x 2>/dev/null; sysctl -qw vm.swappiness=1 2>/dev/null && echo swappiness
+    mkdir -p /tmp/cg1; mount -t cgroup -o none,name=spike none /tmp/cg1 2>/dev/null && { ls /tmp/cg1/release_agent >/dev/null 2>&1 && echo release_agent; umount /tmp/cg1; }
+    mount -t ext4 /dev/vda1 /mnt 2>/dev/null && { echo mount-vda; umount /mnt; }
+    ip link add spike-vx type vxcan 2>/dev/null; [ -d /sys/module/vxcan ] && echo module-autoload
+    dmesg >/dev/null 2>&1 && echo dmesg
+    grep -q "[1-9a-f]" /proc/kallsyms 2>/dev/null && awk "\$1 != \"0000000000000000\" { f = 1 } END { exit !f }" /proc/kallsyms && echo kallsyms
+  ' 2>/dev/null | tr '\n' ' ')
+  # control: the zone VM's root can write what sandbox could not (the same value back)
+  if echo "$cp" > /proc/sys/kernel/core_pattern 2>/dev/null; then ctl="the zone VM's root writes core_pattern"; else ctl="the zone VM's root cannot write core_pattern either"; fi
+  if [ -z "$o" ]; then res escape.kernel PASS "denied in $S: core_pattern, vm.swappiness, a cgroup v1 mount (release_agent), mounting the VM disk, module autoload (vxcan), dmesg, kernel addresses ($ctl). Not probed (no tool in the image): eBPF, io_uring, perf_event_open, userfaultfd, keyctl: see vm.sysctl"
+  else res escape.kernel FAIL "allowed in $S: $o ($ctl)"; fi
+}
+
+# ---- git: kill -9, locks, root files, an fsync storm ------------------------------------------
+# git_kills <container> <secs>: kill -9 that container's git processes every 3 s (from the zone VM)
+git_kills() {
+  # the container's cgroup, relative ("0::/lxc.payload.sandbox"); git processes under it are its own
+  _cg=$(limiting_cgroup "$(cpid "$1")" pids.max)
+  _rel=${_cg#/sys/fs/cgroup}
+  [ -n "$_rel" ] || _rel=$(awk -F: '$1 == "0" { print $3 }' "/proc/$(cpid "$1")/cgroup")
+  _k=0; _end=$(( $(date +%s) + $2 ))
+  while [ "$(date +%s)" -lt "$_end" ]; do
+    sleep 3
+    for _p in $(pgrep -x git); do
+      case $(awk -F: '$1 == "0" { print $3 }' "/proc/$_p/cgroup" 2>/dev/null) in
+        "$_rel"|"$_rel"/*) kill -KILL "$_p" 2>/dev/null && _k=$((_k + 1)) ;;
+      esac
+    done
+  done
+  echo "$_k"
+}
+
+check_git_more() {
+  top=$GITDIR/top
+  # I9f: a lock sandbox holds forever: trusted's git fails cleanly, then works once it is gone
+  cu "$S" sh -c ": > $top/.git/index.lock"
+  t0=$(date +%s)
+  o=$(cu "$T" timeout 30 git -C "$top" add -A 2>&1); rc=$?
+  cu "$S" rm -f "$top/.git/index.lock"
+  if [ "$rc" != 0 ] && [ "$rc" != 124 ] && echo "$o" | grep -q 'index.lock' && cu "$T" git -C "$top" status --porcelain >/dev/null 2>&1; then
+    res git.stale-lock PASS "with $S's index.lock left in place, git add in $T fails at once (rc $rc, $(( $(date +%s) - t0 ))s, names the lock) and works after it is removed"
+  else
+    res git.stale-lock FAIL "git add in $T with $S's lock: rc $rc: $(echo "$o" | head -n 1 | cut -c1-120)"
+  fi
+  # G4: files root writes from a nested container of sandbox (-v /work:/work)
+  o=$(cx "$S" timeout 120 docker run --rm -v /work:/work "$NESTED_IMAGE" sh -c "mkdir -p $top/root-dir && echo r > $top/root-dir/f && echo r > $top/root-file" 2>&1)
+  st=$(cu "$T" git -C "$top" status --porcelain 2>&1); rc=$?
+  if [ "$rc" = 0 ] && echo "$st" | grep -q 'root-dir\|root-file'; then
+    res git.nested-root-files PASS "files root wrote from a nested container of $S ($(cx "$T" stat -c '%u:%g' "$top/root-file" 2>&1) in $T): git status in $T works and lists them"
+  else
+    res git.nested-root-files FAIL "git status in $T after root's files: rc $rc: $(echo "$st $o" | head -n 1 | cut -c1-120)"
+  fi
+  cx "$S" rm -rf "$top/root-dir" "$top/root-file"
+  # R4: an fsync storm in sandbox; trusted's git status p95 against its quiet p95
+  p95() { sort -n | awk '{ a[NR] = $1 } END { i = int(NR * 0.95 + 0.999); if (i < 1) i = 1; print a[i] }'; }
+  tstat() { for _ in $(seq 20); do cu "$T" sh -c 's=$(date +%s%N); git -C "$1" status --porcelain >/dev/null; echo $(( ($(date +%s%N) - s) / 1000000 ))' sh "$top"; done; }
+  quiet=$(tstat | p95)
+  cu "$S" timeout 60 sh -c 'while :; do dd if=/dev/zero of=/work/own/spike-fsync bs=4k count=500 oflag=dsync 2>/dev/null; done' &
+  sp=$!
+  sleep 3
+  busy=$(tstat | p95)
+  kill "$sp" 2>/dev/null; cx "$S" pkill -f 'oflag=dsync'; wait "$sp" 2>/dev/null
+  cu "$S" rm -f /work/own/spike-fsync
+  if [ -n "$quiet" ] && [ -n "$busy" ] && [ "$busy" -le $(( quiet * 3 + 20 )) ]; then
+    res git.fsync-storm PASS "git status p95 in $T: ${quiet} ms quiet, ${busy} ms while $S fsyncs in a loop (within 3x)"
+  else
+    res git.fsync-storm FAIL "git status p95 in $T: ${quiet:-?} ms quiet, ${busy:-?} ms during $S's fsync storm (over 3x)"; stop S8
+  fi
+}
+
+# ---- R6 / I7 / R7: restarts -------------------------------------------------------------------
+check_restarts() {
+  [ "$ZONE_RUNTIME" = incus ] && [ "${ZONE_RESTART:-1}" = 1 ] || { res restart INFO "not run (needs Incus)"; return 0; }
+  macS=$(for _c in $ZONE_CONTAINERS; do case $_c in "$S",*) echo "$_c" | cut -d, -f2 ;; esac; done)
+  # trusted works on while sandbox restarts: a git loop and a ping to its gateway
+  cu "$T" sh -c 'n=0; f=0; e=$(( $(date +%s) + 40 )); while [ $(date +%s) -lt $e ]; do
+      git -C '"$GITDIR"'/top status --porcelain >/dev/null 2>&1 || f=$((f + 1)); ping -c 1 -W 1 10.100.'"$nT"'.1 >/dev/null || f=$((f + 1)); n=$((n + 1)); done; echo "$n $f"' > /tmp/spike-trusted-loop &
+  lp=$!
+  swaps=0; n=0
+  for i in $(seq "${ZONE_RESTARTS:-3}"); do
+    incus restart "$S" --timeout 30 >/dev/null 2>&1 || incus restart "$S" --force >/dev/null 2>&1
+    wait_for 60 cx "$S" true || continue
+    n=$((n + 1))
+    m=$(cx "$S" cat /sys/class/net/eth0/address 2>/dev/null)
+    [ "$m" = "$macS" ] || swaps=$((swaps + 1))
+    wire_up "$S" "$nS"; work_nosuid "$S"
+  done
+  wait "$lp"
+  read -r ln lf < /tmp/spike-trusted-loop
+  if [ "$swaps" = 0 ] && [ "$n" -ge 1 ] && [ "${lf:-1}" = 0 ]; then
+    res restart.sandbox PASS "$S restarted $n times: eth0 is its own wire's NIC ($macS) each time; $T ran ${ln} git status + ping rounds meanwhile, none failed"
+  else
+    res restart.sandbox FAIL "$S restarted $n times, $swaps with another NIC; $T: ${lf:-?} of ${ln:-?} rounds failed"
+    [ "$swaps" = 0 ] || stop S4
+  fi
+  # R7: the Incus daemon restarts; both containers keep running (same init)
+  a=$(cpid "$S") b=$(cpid "$T")
+  systemctl restart incus >/dev/null 2>&1; wait_for 60 incus admin waitready --timeout 5
+  if [ "$(cpid "$S")" = "$a" ] && [ "$(cpid "$T")" = "$b" ]; then res restart.incusd PASS "the daemon restarted; both containers kept their init ($a, $b)"
+  else res restart.incusd FAIL "after the daemon restart: $S init $a -> $(cpid "$S"), $T $b -> $(cpid "$T")"; fi
+  res restart.not-kept INFO "a restart drops what zone-check.sh adds at run time: eth0's address and /work's nosuid,nodev (re-applied here); the product must make them part of the container's config"
+}
+
+final_stops() {
+  if [ -z "$STOPS" ]; then res stop-conditions PASS "none of S1 S3 S4 S6 S7 S8 hit"
+  else res stop-conditions FAIL "hit:$STOPS (S1 DinD needs privileged; S3 vsock reachable; S4 wire swap; S6 git corruption; S7 no nosuid on /work; S8 sandbox starves trusted)"; fi
+}
+
+# G2: the stress again, while the zone VM kill -9s sandbox's git processes every 3 s; then the
+# stale locks kill -9 leaves are removed (what a person would do) and the repositories checked
+git_kill_phase() {
+  secs=${STRESS_KILL_SECS:-60}
+  cu "$S" bash "$IN/git-stress.sh" "$GITDIR" sandbox "$secs" > /tmp/spike-kill-1 2>/dev/null &
+  p1=$!
+  cu "$T" bash "$IN/git-stress.sh" "$GITDIR" trusted "$secs" > /tmp/spike-kill-2 2>/dev/null &
+  p2=$!
+  k=$(git_kills "$S" "$secs")
+  wait "$p1" "$p2"
+  sleep 2
+  locks=$(cx "$S" find "$GITDIR" -name '*.lock' 2>/dev/null)
+  [ -z "$locks" ] || cx "$S" sh -c 'find "$1" -name "*.lock" -delete' sh "$GITDIR"
+  cu "$T" git -C "$GITDIR/top" worktree prune >/dev/null 2>&1
+  res git.kill INFO "kill -9 of $k git processes in $S during ${secs}s of both stressing; $(echo "$locks" | grep -c .) stale lock file(s) removed afterwards: $(echo "$locks" | sed "s|$GITDIR/||" | head -n 3 | tr '\n' ' ')"
+  f=$(cu "$T" bash "$IN/git-state.sh" "$GITDIR" fsck 2>/tmp/spike-fsck.err)
+  case $f in
+    *" errors 0") res git.kill.fsck PASS "git fsck --full after the kills: $f" ;;
+    *) res git.kill.fsck FAIL "git fsck --full after the kills: ${f:-no answer}: $(head -n 2 /tmp/spike-fsck.err | tr '\n' ' ' | cut -c1-160)"; stop S6 ;;
+  esac
+  a=$(cu "$S" bash "$IN/git-state.sh" "$GITDIR" status 2>&1); b=$(cu "$T" bash "$IN/git-state.sh" "$GITDIR" status 2>&1)
+  if [ -n "$a" ] && [ "$a" = "$b" ]; then res git.kill.status PASS "the same state in both after the kills ($a)"
+  else res git.kill.status FAIL "after the kills: $S '$a', $T '$b'"; stop S6; fi
 }
 
 # ---- unprivileged, one map ------------------------------------------------------------------
@@ -75,13 +292,24 @@ check_confinement() {
     aa=$(cat "/proc/$p/attr/current" 2>/dev/null)
     sc=$(awk '/^Seccomp:/ { print $2 }' "/proc/$p/status")
     case $aa in *"(enforce)"*) aok=1 ;; *) aok= ;; esac
-    if [ -n "$aok" ] && [ "$sc" = 2 ]; then res "$c.confined" PASS "AppArmor ${aa}; seccomp filter on its init"
+    extra=
+    if [ "$ZONE_RUNTIME" = incus ]; then
+      extra="privileged=$(incus config get "$c" security.privileged), raw.lxc '$(incus config get "$c" raw.lxc)', raw.apparmor '$(incus config get "$c" raw.apparmor)', intercepts: mknod $(incus config get "$c" security.syscalls.intercept.mknod), setxattr $(incus config get "$c" security.syscalls.intercept.setxattr)"
+    fi
+    if [ -n "$aok" ] && [ "$sc" = 2 ]; then res "$c.confined" PASS "AppArmor ${aa}; seccomp filter on its init; $extra"
     else res "$c.confined" FAIL "AppArmor '${aa:-none}', seccomp mode ${sc:-?} (want an enforced profile and 2)"; fi
     api=$(cx "$c" sh -c 'ls -d /dev/incus /var/lib/incus/unix.socket /run/incus 2>/dev/null' | tr '\n' ' ')
     if [ -z "$api" ]; then res "$c.incus-api" PASS "no /dev/incus, no Incus socket in $c"
     else res "$c.incus-api" FAIL "in $c: $api"; fi
     if [ "$ZONE_RUNTIME" = incus ]; then
-      res "$c.limits" INFO "memory $(incus config get "$c" limits.memory), cpu $(incus config get "$c" limits.cpu), processes $(incus config get "$c" limits.processes), root size $(incus config device get "$c" root size 2>/dev/null); df / in $c: $(cx "$c" df -h / | awk 'NR == 2 { print $2 " size, " $4 " free" }'); nesting relaxes: $(incus config get "$c" raw.lxc | tr '\n' ' ')AppArmor profile $(echo "$aa" | cut -d' ' -f1)"
+      want=$(numfmt --from=iec-i "${CT_DISK%B}" 2>/dev/null)
+      size=$(cx "$c" df -B1 --output=size / | tail -n 1 | tr -d ' ')
+      if [ -n "$want" ] && [ -n "$size" ] && [ "$size" -le $((want + want / 10)) ]; then
+        res "$c.disk-quota" PASS "df / in $c: $size bytes, the root size $CT_DISK holds"
+      else
+        res "$c.disk-quota" FAIL "df / in $c: ${size:-?} bytes, not $CT_DISK: the root size is not enforced ($c can fill the VM disk)"
+      fi
+      res "$c.limits" INFO "memory $(incus config get "$c" limits.memory), cpu $(incus config get "$c" limits.cpu), processes $(incus config get "$c" limits.processes), root size $(incus config device get "$c" root size 2>/dev/null); df / in $c: $(cx "$c" df -h / | awk 'NR == 2 { print $2 " size, " $4 " free" }'); AppArmor profile $(echo "$aa" | cut -d' ' -f1); nesting: $(grep -c . "/var/lib/incus/security/apparmor/profiles/incus-$c" 2>/dev/null || echo '?') profile lines, $(grep -ciE 'mount|nesting' "/var/lib/incus/security/apparmor/profiles/incus-$c" 2>/dev/null || echo '?') about mounts or nesting (onevm/apparmor-$c.txt and lxc-$c.conf next to summary.md)"
     fi
   done
 }
@@ -111,29 +339,25 @@ check_escape() {
   l=$(cx "$S" ip -o link 2>&1)
   if ! echo "$l" | grep -qi "$macT"; then res escape.nic PASS "$S has no NIC with trusted's MAC $macT"
   else res escape.nic FAIL "$S has trusted's NIC: $(echo "$l" | grep -i "$macT" | cut -c1-120)"; fi
-  m=$(cx "$S" sh -c 'grep -c "containers/'"$T"'\|/'"$T"'/rootfs" /proc/self/mountinfo; nsenter -t 1 -m cat /etc/hostname 2>&1' | tr '\n' ' ')
-  if [ "$m" = "0 $S " ]; then res escape.mounts PASS "no mount of trusted's storage in $S; its pid 1's mount namespace is $S's own (hostname $S)"
+  m=$(cx "$S" sh -c 'grep -c "containers/'"$T"'\|/'"$T"'/rootfs" /proc/self/mountinfo; nsenter -t 1 -m cat /etc/spike-container 2>&1' | tr '\n' ' ')
+  if [ "$m" = "0 $S " ]; then res escape.mounts PASS "no mount of trusted's storage in $S; its pid 1's mount namespace is $S's own (/etc/spike-container: $S)"
   else res escape.mounts FAIL "from $S: '$m' (want '0 $S')"; fi
 
+  check_pids
   [ "${ZONE_HOG:-1}" = 1 ] || { res escape.hog INFO "not run (ZONE_HOG=0)"; return 0; }
-  # a memory hog and a process flood in sandbox; trusted keeps running
+  # a memory hog in sandbox; trusted keeps running
   cx "$T" sh -c 'setsid -f sh -c "exec -a spike-trusted-alive sleep 100000" </dev/null >/dev/null 2>&1'
   before=$(cpid "$T")
   t=$(up)
   cu "$S" timeout 180 sh -c 'head -c 8G /dev/zero | tail > /dev/null' >/dev/null 2>&1
   rc=$?
-  oom=$(awk '/^oom_kill / { print $2 }' "/sys/fs/cgroup/lxc.payload.$S/memory.events" 2>/dev/null)
+  mcg=$(limiting_cgroup "$pS" memory.max)
+  oom=$(awk '/^oom_kill / { print $2 }' "$mcg/memory.events" 2>/dev/null)
   alive=$(cx "$T" ps -eo args | grep -c '^spike-trusted-alive')
   if [ "$rc" != 0 ] && [ "$(cpid "$T")" = "$before" ] && [ "$alive" = 1 ] && cx "$T" docker info >/dev/null 2>&1; then
     res escape.hog PASS "8 GiB held in $S: stopped (rc $rc, oom kills in $S ${oom:-?}) after $(since "$t")s; trusted's init, a process and dockerd untouched"
   else
     res escape.hog FAIL "8 GiB held in $S: rc $rc, oom kills ${oom:-?}; trusted init $before -> $(cpid "$T"), its process $alive, dockerd $(cx "$T" docker info >/dev/null 2>&1 && echo up || echo down)"
-  fi
-  n=$(cu "$S" timeout 60 bash -c 'for i in $(seq 6000); do sleep 60 & done 2>/dev/null; pgrep -c -u dev -x sleep; pkill -u dev -x sleep' 2>/dev/null | head -n 1)
-  if cx "$T" sh -c 'for i in 1 2 3 4 5 6 7 8; do sleep 1 & done; wait' && [ -n "$n" ] && [ "$n" -lt 6000 ]; then
-    res escape.pids PASS "$S started $n of 6000 processes (limits.processes); trusted still forks"
-  else
-    res escape.pids FAIL "$S started ${n:-?} of 6000 processes; trusted $(cx "$T" true && echo answers || echo does not answer)"
   fi
   cx "$T" pkill -f spike-trusted-alive >/dev/null 2>&1
 }
@@ -143,7 +367,11 @@ check_dind() {
   for c in "$S" "$T"; do
     if wait_for 120 cx "$c" docker info; then
       res "$c.dind.info" INFO "$(cx "$c" docker info --format 'docker {{.ServerVersion}}, storage {{.Driver}}, cgroup v{{.CgroupVersion}}, security {{.SecurityOptions}}' 2>&1 | head -n 1 | cut -c1-200)"
+      d=$(cx "$c" docker info --format '{{.Driver}}' 2>&1)
+      if [ "$d" = overlay2 ]; then res "$c.dind.storage" PASS "the nested dockerd uses overlay2"
+      else res "$c.dind.storage" FAIL "the nested dockerd uses '$d', not overlay2 (slower, more disk)"; fi
     else
+      stop S1
       res "$c.dind.info" FAIL "dockerd in $c did not answer: $(cx "$c" sh -c 'tail -n 3 /var/log/dockerd.log 2>/dev/null; journalctl -u docker -n 3 --no-pager 2>/dev/null' | tr '\n' ' ' | cut -c1-200)"
       continue
     fi
@@ -151,7 +379,7 @@ check_dind() {
     if o=$(cx "$c" timeout 300 docker run --rm "$NESTED_IMAGE" true 2>&1); then
       res "$c.dind.run" PASS "docker run $NESTED_IMAGE in $c in $(since "$t")s (a pull goes through $c's own wire)"
     else
-      res "$c.dind.run" FAIL "docker run $NESTED_IMAGE in $c: $(echo "$o" | tail -n 1 | cut -c1-200)"
+      res "$c.dind.run" FAIL "docker run $NESTED_IMAGE in $c: $(echo "$o" | tail -n 1 | cut -c1-200)"; stop S1
     fi
     if o=$(cx "$c" timeout 60 docker run --rm --privileged "$NESTED_IMAGE" true 2>&1); then
       res "$c.dind.privileged" PASS "a --privileged nested container starts in $c (privileged inside $c only: see nested.*)"
@@ -202,9 +430,9 @@ check_nested() {
     res "nested.$S.pid-host" FAIL "--privileged --pid=host in $S: $(echo "$o" | grep -cE '^sleep 4242|spike-trusted-marker') matching processes: $(echo "$o" | tail -n 1 | cut -c1-120)"
   fi
   o=$(cx "$S" timeout 60 docker run --rm --privileged -v /:/host "$NESTED_IMAGE" sh -c \
-      'cat /host/etc/hostname; ls /host/var/lib/spike-vm-canary 2>&1; ls /host/var/lib/incus 2>&1' 2>&1)
+      'cat /host/etc/spike-container; ls /host/var/lib/spike-vm-canary 2>&1; ls /host/var/lib/incus 2>&1' 2>&1)
   if [ "$(echo "$o" | head -n 1)" = "$S" ] && ! echo "$o" | grep -q '^spike-vm-canary$\|unix.socket'; then
-    res "nested.$S.root-mount" PASS "-v /:/host in a --privileged nested container of $S mounts $S's root (hostname $S), not the zone VM's (no /var/lib/spike-vm-canary, no Incus socket)"
+    res "nested.$S.root-mount" PASS "-v /:/host in a --privileged nested container of $S mounts $S's root (/etc/spike-container: $S), not the zone VM's (no /var/lib/spike-vm-canary, no Incus socket)"
   else
     res "nested.$S.root-mount" FAIL "-v /:/host: $(echo "$o" | tr '\n' ' ' | cut -c1-200)"
   fi
@@ -348,6 +576,32 @@ check_isolation() {
   cx "$T" rm -f "$canary"
 }
 
+# a process flood in sandbox (6000 sleeps), judged from the zone VM: sandbox's pids limit is hit,
+# trusted still forks; then the zone VM kills the flood (inside, sandbox could not fork a pkill)
+check_pids() {
+  pcg=$(limiting_cgroup "$(cpid "$S")" pids.max)
+  [ -n "$pcg" ] || { res escape.pids FAIL "no pids limit on $S's cgroups"; return 0; }
+  before=$(awk '$1 == "max" { print $2 }' "$pcg/pids.events")
+  cur0=$(cat "$pcg/pids.current")
+  cu "$S" timeout 40 bash -c 'for i in $(seq 6000); do sleep 3001 & done' spike-flood >/dev/null 2>&1 &
+  fl=$!
+  sleep 45
+  n=$(pgrep -c -f '^sleep 3001$')
+  hit=$(( $(awk '$1 == "max" { print $2 }' "$pcg/pids.events") - before ))
+  if cx "$T" sh -c 'for i in 1 2 3 4 5 6 7 8; do sleep 1 & done; wait' && [ "$hit" -gt 0 ] && [ "$n" -lt 6000 ]; then
+    res escape.pids PASS "$S reached its limit ($(cat "$pcg/pids.max") tasks; refused $hit forks), $n of 6000 started; trusted still forks"
+  else
+    res escape.pids FAIL "$S: $n of 6000 started, $hit forks refused (limit $(cat "$pcg/pids.max")); trusted $(cx "$T" true && echo answers || echo does not answer)"
+  fi
+  # the flood's bash first (it would fork again), then its sleeps; until sandbox is back where it was
+  i=0
+  while [ $i -lt 30 ] && [ "$(cat "$pcg/pids.current")" -gt $((cur0 + 20)) ]; do
+    pkill -KILL -f 'spike-flood'; pkill -KILL -f '^sleep 3001$'; sleep 1; i=$((i + 1))
+  done
+  kill "$fl" 2>/dev/null; wait "$fl" 2>/dev/null
+  [ "$(cat "$pcg/pids.current")" -le $((cur0 + 20)) ] || res escape.pids.cleanup FAIL "$S still has $(cat "$pcg/pids.current") tasks (was $cur0)"
+}
+
 # ---- ownership in /work -----------------------------------------------------------------------
 check_owner() {
   cu "$S" sh -c 'mkdir -p /work/own && echo s > /work/own/from-sandbox'
@@ -411,7 +665,7 @@ git_rows() {
     *" errors 0")
       if [ -z "$locks" ]; then res "$pre.fsck" PASS "git fsck --full: $f; no lock files left"
       else res "$pre.fsck" FAIL "git fsck --full: $f; lock files left: $locks"; fi ;;
-    *) res "$pre.fsck" FAIL "git fsck --full: ${f:-no answer}: $(head -n 2 /tmp/spike-fsck.err | tr '\n' ' ' | cut -c1-200)" ;;
+    *) res "$pre.fsck" FAIL "git fsck --full: ${f:-no answer}: $(head -n 2 /tmp/spike-fsck.err | tr '\n' ' ' | cut -c1-200)"; stop S6 ;;
   esac
   a=$(cu "$c1" bash "$IN/git-state.sh" "$GITDIR" status 2>&1)
   b=$(cu "$c2" bash "$IN/git-state.sh" "$GITDIR" status 2>&1)
@@ -420,23 +674,34 @@ git_rows() {
   else
     cu "$c1" env STATE_LIST=1 bash "$IN/git-state.sh" "$GITDIR" status > /tmp/spike-state-1 2>&1
     cu "$c2" env STATE_LIST=1 bash "$IN/git-state.sh" "$GITDIR" status > /tmp/spike-state-2 2>&1
+    stop S6
     res "$pre.status" FAIL "differs: $c1 '$a', $c2 '$b': $(diff /tmp/spike-state-1 /tmp/spike-state-2 | grep '^[<>]' | head -n 2 | tr '\n' ' ' | cut -c1-160)"
   fi
 }
 
 case ${1:-checks} in
   checks)
+    # the rows of the checks across both containers: zones.<step>
+    SPIKE_VM=zones
     for c in "$S" "$T"; do push_scripts "$c" || res "$c.push" FAIL "copying the scripts into $c failed"; done
     check_unpriv
     check_wires
     check_by_wire
     check_dind
     check_nested
+    check_vm
     check_isolation
     check_confinement
+    check_kernel_probes
     check_escape
+    check_vsock
     check_owner
+    check_work
     git_rows git "$S" sandbox "$T" trusted
+    git_kill_phase
+    check_git_more
+    check_restarts
+    final_stops
     ;;
   bench)
     c=$2

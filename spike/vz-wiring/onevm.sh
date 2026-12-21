@@ -47,6 +47,11 @@ onevm_run() {
   else hres remote-ssh.sandbox FAIL "$(echo "$_o" | tail -n 1 | cut -c1-200)"; fi
 
   mkdir -p "$R/onevm"
+  # what nesting relaxes, from the real configuration: each container's AppArmor profile and lxc.conf
+  for _c in sandbox trusted; do
+    rsh spike-zone "sudo cat /var/lib/incus/security/apparmor/profiles/incus-$_c" > "$R/onevm/apparmor-$_c.txt" 2>&1
+    rsh spike-zone "sudo cat /run/incus/$_c/lxc.conf" > "$R/onevm/lxc-$_c.conf" 2>&1
+  done
   for _c in sandbox trusted solo; do
     _h=spike-zone; [ "$_c" = solo ] && _h=spike-solo
     note "   bench in $_c"
