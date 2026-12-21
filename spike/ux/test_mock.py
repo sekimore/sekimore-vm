@@ -96,7 +96,7 @@ class Mock(unittest.TestCase):
         code, out = self.sv("add git@git.example.com:team/shop.git", "n|typed-too-early")
         self.assertIn("First run", out)
         self.assertNotIn("Value (not shown", out)      # no secret is asked for unapproved rules
-        self.assertIn("npm_token     no", self.sv("secret ls")[1])
+        self.assertIn("npm_token  no   shop", self.sv("secret ls")[1])
         self.assertIn("It has no network until: sekimore-vm approve shop", out)
         self.assertIn("none approved", self.sv("status")[1])
 
