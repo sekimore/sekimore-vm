@@ -71,6 +71,14 @@ check "evil: \"OK 10.0.0.1:22\" is not OK" 'req 28480 "GET / HTTP/1.1\r\nHost: w
 check "evil: not HTTP" 'req 28482 "GET / HTTP/1.1\r\nHost: dev.app-x.localhost:28482\r\n\r\n" | grep -q "^HTTP/1.1 502"'
 check "evil: a 100 KiB header line" 'req 28483 "GET / HTTP/1.1\r\nHost: v6.app-x.localhost:28483\r\n\r\n" | grep -q "^HTTP/1.1 502 .*" '
 check "evil: a response that claims another host stays on its own name" 'req 28484 "GET / HTTP/1.1\r\nHost: vmroot.app-x.localhost:28484\r\n\r\n" | grep -q "from the evil VM"'
+check "a VM that drips its answer line gets 10s in all" 'd=$(mktemp -d); "$py" -c "import socket,os,time,sys
+p=sys.argv[1]; s=socket.socket(socket.AF_UNIX); s.bind(p); s.listen(1); c,_=s.accept(); c.recv(100)
+for i in range(30):
+    try: c.sendall(b\"O\")
+    except OSError: break
+    time.sleep(1)" "$d/drip.sock" & dp=$!; sleep 0.5; t=$(date +%s); "$py" -c "import sys; sys.path.insert(0, sys.argv[1]); import names
+try: names.door(sys.argv[2], \"LIST\")
+except OSError: pass" "$kit" "$d/drip.sock"; e=$(( $(date +%s) - t )); kill $dp 2>/dev/null; rm -rf "$d"; [ $e -le 12 ]'
 check "evil: silence gives up (10s)" 'req 28485 "GET / HTTP/1.1\r\nHost: late.app-x.localhost:28485\r\n\r\n" | grep -q "^HTTP/1.1 502"'
 check "evil: lies in LIST are dropped" '[ -z "$("$py" "$kit/names.py" list --config "$tmp/names.json" --project app-x)" ]'
 check "evil: status page survives" 'req 28479 "GET / HTTP/1.1\r\nHost: 127.0.0.1:28479\r\n\r\n" | grep -q "^app-x *web *28480 -"'
@@ -92,6 +100,8 @@ pids="$pids $!"
 pids="$pids $!"
 for _ in $(seq 50); do grep -q "listening on" "$tmp/proxy2.log" 2>/dev/null && break; sleep 0.1; done
 check "--strip-domain-cookies drops Domain= from Set-Cookie" 'r=$(req 28580 "GET /cookie HTTP/1.1\r\nHost: web.app-a.localhost:28580\r\n\r\n"); [ $(echo "$r" | grep -ci "^set-cookie:") = 3 ] && ! echo "$r" | grep -qi "domain=" && echo "$r" | grep -q "^Set-Cookie: b=2; Path=/"'
+check "--strip-domain-cookies: also on a 101" 'r=$(req 28580 "GET /ws HTTP/1.1\r\nHost: web.app-a.localhost:28580\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nping"); echo "$r" | grep -q "^Set-Cookie: w=1$(printf "\r")$" && echo "$r" | grep -q "^echo:ping"'
+check "--strip-domain-cookies: CONNECT refused (its responses are not read)" 'req 28579 "CONNECT web.app-a.test:28580 HTTP/1.1\r\nHost: web.app-a.test:28580\r\n\r\n" | grep -q "^HTTP/1.1 405"'
 # a port in use: a clear message, exit 3
 "$py" "$kit/names.py" proxy --config "$tmp/names.json" > "$tmp/proxy3.log" 2>&1; rc=$?
 check "a port in use: exit 3 and a message" '[ $rc = 3 ] && grep -q "cannot listen on 127.0.0.1:28479" "$tmp/proxy3.log"'

@@ -102,7 +102,8 @@ def serve(c):
         path = head.split(" ")[1] if " " in head else "/"
         if "\r\nupgrade: websocket" in head.lower():
             # an echo after 101: what the proxy joins once the upgrade is done
-            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      b"Set-Cookie: w=1; Domain=localhost\r\n\r\n")
             early = raw.split(b"\r\n\r\n", 1)[1]
             if early:
                 c.sendall(b"echo:" + early)

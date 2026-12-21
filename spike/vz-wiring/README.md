@@ -421,7 +421,10 @@ Choices:
   any host, so the proxy reads each request head, forwards the body by `Content-Length` only, sends
   `Connection: close` both ways and drops anything after the body. A WebSocket upgrade is joined both
   ways after the 101; through the PAC file a browser sends `ws://` as CONNECT, which the proxy port
-  accepts for a configured name and port only. Per project at most 48 connections at once.
+  accepts for a configured name and port only (not with `--strip-domain-cookies`, which cannot read
+  inside a tunnel). Each project gets an equal share of the 128 connections (at most 48), counted by
+  the project connected to: a page of one project can still use up another's share with its own
+  requests, as any page can send requests to any name.
 - **Only dev's namespace is served.** The agent enters it (`setns`) per connection, so a dev server on
   127.0.0.1 in dev works, and the VM's own listeners (sshd, the forwarders) cannot be reached.
 - **Polling** every 0.25 s (`NAMES_POLL`); the product could use netlink sock_diag or eBPF instead.

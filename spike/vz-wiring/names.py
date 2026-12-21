@@ -124,12 +124,17 @@ def service_ports(cfg):
 def door(sock_path, line, timeout=DOOR_TIMEOUT):
     """Connect to a VM's socket and send one line; return (socket, first reply line, rest)."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    end = time.time() + timeout  # in all: a VM that drips one byte at a time gets no longer
     s.settimeout(timeout)
     try:
         s.connect(sock_path)
         s.sendall(line.encode() + b"\n")
         buf = b""
         while b"\n" not in buf:
+            left = end - time.time()
+            if left <= 0:
+                raise socket.timeout("no answer line within %ds" % timeout)
+            s.settimeout(left)
             chunk = s.recv(4096)
             if not chunk:
                 break
@@ -247,7 +252,9 @@ class Proxy:
         self.cfg = cfg
         self.strip = strip_domain_cookies
         self.slots = threading.BoundedSemaphore(MAX_CONN)
-        self.project_slots = {p: threading.BoundedSemaphore(MAX_CONN_PROJECT) for p in cfg["projects"]}
+        # every project's share fits in the total, so a full project never takes another's share
+        per = max(4, min(MAX_CONN_PROJECT, (MAX_CONN - 8) // max(1, len(cfg["projects"]))))
+        self.project_slots = {p: threading.BoundedSemaphore(per) for p in cfg["projects"]}
         self.pac = self.make_pac()
 
     def make_pac(self):
@@ -312,6 +319,9 @@ class Proxy:
             # name and port, nothing else (no https: the services are plain http)
             if not proxy_port:
                 raise Bad(405, "CONNECT on a service port")
+            if self.strip:
+                # the tunnel's responses are not parsed, so their cookies could not be stripped
+                raise Bad(405, "CONNECT is off with --strip-domain-cookies")
             host, port = split_hostport(target, None)
             if host is None or port is None:
                 raise Bad(400, "bad CONNECT target")
@@ -470,12 +480,12 @@ class Proxy:
                 raise Bad(502, "not an HTTP response")
             code = int(m.group(1))
             if code == 101 and is_upgrade:
-                c.sendall(head + buf)
+                c.sendall(self.strip_head(status_line, headers, head) + buf)
                 if extra:
                     up.sendall(extra)
                 return self.join(c, up)
             if 100 <= code < 200:
-                c.sendall(head)
+                c.sendall(self.strip_head(status_line, headers, head))
                 continue
             if code == 407:
                 # the browser would ask for the proxy's password on behalf of the VM
@@ -487,7 +497,7 @@ class Proxy:
             if kl in ("connection", "keep-alive", "proxy-connection", "proxy-authenticate"):
                 continue
             if kl == "set-cookie" and self.strip:
-                v = "; ".join(a.strip() for a in v.split(";") if a.split("=", 1)[0].strip().lower() != "domain")
+                v = self.strip_cookie(v)
             out.append("%s: %s" % (k, v))
         out.append("Connection: close")
         c.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin-1") + buf)
@@ -505,6 +515,18 @@ class Proxy:
                 pass
         except OSError:
             pass
+
+    def strip_head(self, status_line, headers, head):
+        """a 1xx head as it came, but with Set-Cookie's Domain= dropped under --strip-domain-cookies"""
+        if not self.strip or not any(k.lower() == "set-cookie" for k, _ in headers):
+            return head
+        out = [status_line] + ["%s: %s" % (k, self.strip_cookie(v) if k.lower() == "set-cookie" else v)
+                               for k, v in headers]
+        return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
+
+    @staticmethod
+    def strip_cookie(v):
+        return "; ".join(a.strip() for a in v.split(";") if a.split("=", 1)[0].strip().lower() != "domain")
 
     def join(self, c, up):
         socks = [c, up]
