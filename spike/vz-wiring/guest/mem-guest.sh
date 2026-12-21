@@ -81,18 +81,27 @@ state() {
 
 zram() {
   size=$1
-  if modprobe zram 2>/dev/null && dev=$(zramctl --find --size "${size}M" --algorithm zstd 2>/dev/null) \
-     && mkswap "$dev" >/dev/null 2>&1 && swapon -p 100 "$dev" 2>/dev/null; then
-    echo "zram: $dev ${size} MiB zstd, swap priority 100"
-    return 0
+  step="modprobe zram"
+  if modprobe zram 2>/dev/null; then
+    step="zramctl --algorithm zstd"
+    if dev=$(zramctl --find --size "${size}M" --algorithm zstd 2>/dev/null); then
+      step="mkswap $dev"
+      if mkswap "$dev" >/dev/null 2>&1; then
+        step="swapon $dev"
+        if swapon -p 100 "$dev" 2>/dev/null; then
+          echo "zram: $dev ${size} MiB zstd, swap priority 100"
+          return 0
+        fi
+      fi
+    fi
   fi
-  # no zram module in this kernel: a swap file of the same size instead
+  # a swap file of the same size instead
   f=/var/swap-mem
   if fallocate -l "${size}M" "$f" 2>/dev/null && chmod 600 "$f" && mkswap "$f" >/dev/null 2>&1 && swapon "$f" 2>/dev/null; then
-    echo "no zram (modprobe zram failed): swap file $f ${size} MiB instead"
+    echo "no zram ($step failed): swap file $f ${size} MiB instead"
     return 0
   fi
-  echo "neither zram nor a swap file could be set up"
+  echo "neither zram ($step failed) nor a swap file could be set up"
   return 1
 }
 

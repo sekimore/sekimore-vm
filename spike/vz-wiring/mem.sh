@@ -19,6 +19,8 @@ MEM_VFKIT_URL=https://github.com/crc-org/vfkit/archive/refs/tags/$MEM_VFKIT_VERS
 MEM_GO_VERSION=${MEM_GO_VERSION:-go1.25.6}
 MEM_GO_LIST='https://go.dev/dl/?mode=json&include=all'
 MEM_HOLD=${MEM_HOLD:-60}
+# how long the guest may take to fill or empty the balloon before the hold starts
+MEM_REACH=${MEM_REACH:-180}
 MEM_INTERVAL=${MEM_INTERVAL:-5}
 MEM_CACHE_MIB=${MEM_CACHE_MIB:-2048}
 MEM_BALLOON_MIB=${MEM_BALLOON_MIB:-1024}
@@ -199,7 +201,7 @@ mem_field() { awk -v n="$1" '{ for (i = 1; i < NF; i++) if ($i == n) { print $(i
 mem_guest_balloon() { rsh spike-app-a "sudo bash /opt/spike/mem-guest.sh state" 2>/dev/null | mem_field balloon; }
 
 # mem_balloon <phase> <target MiB>: set app-a's target, follow the guest's balloon until it holds
-# APP_MEM - target (within 64 MiB) or MEM_HOLD runs out, then hold the rest
+# APP_MEM - target (within 64 MiB) or MEM_REACH runs out, then hold MEM_HOLD for the host
 mem_balloon() {
   mem_phase "$1"
   _t0=$(date +%s)
@@ -208,16 +210,15 @@ mem_balloon() {
   hres "mem.app-a.$1.set" INFO "target $2 MiB: $(echo "$_resp" | tr -d '\n' | cut -c1-160)"
   _want=$(( APP_MEM - $2 ))
   _reached=; _b=
-  while [ $(( $(date +%s) - _t0 )) -lt "$MEM_HOLD" ]; do
+  while [ $(( $(date +%s) - _t0 )) -lt "$MEM_REACH" ]; do
     _b=$(mem_guest_balloon)
     if [ -n "$_b" ] && [ $(( _b - _want )) -le 64 ] && [ $(( _want - _b )) -le 64 ]; then
       _reached="the guest balloon holds $_b MiB after $(( $(date +%s) - _t0 ))s"; break
     fi
     sleep 2
   done
-  hres "mem.app-a.$1.guest-balloon" INFO "${_reached:-the guest balloon holds ${_b:-?} MiB, not within 64 MiB of $_want after ${MEM_HOLD}s}"
-  _left=$(( MEM_HOLD - ($(date +%s) - _t0) ))
-  [ "$_left" -gt 0 ] && sleep "$_left"
+  hres "mem.app-a.$1.guest-balloon" INFO "${_reached:-the guest balloon holds ${_b:-?} MiB, not within 64 MiB of $_want after ${MEM_REACH}s}"
+  mem_hold "$1"
   mem_rows "$1"
 }
 

@@ -48,7 +48,7 @@ check "drop: timed (needs root and a writable /proc/sys: privileged)" 'echo "$d"
 set +e; z=$(g zram 64); zrc=$?; set -e
 echo "  | $z (rc $zrc)"
 # a container has no modprobe and no swap on overlayfs: the fallback message, not a crash
-check "zram: a result line either way" 'echo "$z" | grep -Eq "^(zram: /dev/zram[0-9]+ 64 MiB zstd|no zram \(modprobe zram failed\): swap file|neither zram nor a swap file)"'
+check "zram: a result line either way" 'echo "$z" | grep -Eq "^(zram: /dev/zram[0-9]+ 64 MiB zstd|no zram \(modprobe zram failed\): swap file|neither zram \(modprobe zram failed\) nor a swap file)"'
 docker exec "$name" sh -c 'swapoff /var/swap-mem 2>/dev/null; for d in /dev/zram*; do swapoff "$d" 2>/dev/null; done; true'
 set +e; u=$(g bogus); urc=$?; set -e
 check "unknown command: usage, rc 2" '[ $urc = 2 ] && echo "$u" | grep -q "^usage:"'

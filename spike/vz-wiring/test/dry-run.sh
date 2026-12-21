@@ -245,7 +245,7 @@ echo '<plist/>' > "$vs/vf.entitlements"
 tar -czf "$tmp/dl/v0.6.4.tar.gz" -C "$tmp/vfkit-src" vfkit-0.6.4
 vf_sum=$(sha256sum "$tmp/dl/v0.6.4.tar.gz" | cut -d' ' -f1)
 set +e
-FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=3 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 \
+FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=3 MEM_REACH=3 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 \
   bash "$kit/run.sh" < /dev/null > "$tmp/out8.log" 2>&1
 set -e
 S8=$(find "$RS" -name summary.md | sort | tail -1)
@@ -269,7 +269,7 @@ check "mem: samples kept, sampler and REST socket gone" '[ $(grep -c "	app-a	bal
 grep "^| [^|]* | FAIL |" "$S8" > "$tmp/mem-fails.txt" || true
 check "mem: only app-b's canned FAIL rows" '! grep -v "^| app-b\.\(done\|dev.nested.allow\) | FAIL |" "$tmp/mem-fails.txt" | grep -q .'
 # the build is cached per patch
-set +e; FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=0000 MEM_HOLD=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
+set +e; FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=0000 MEM_HOLD=1 MEM_REACH=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
   bash "$kit/run.sh" < /dev/null > "$tmp/out9.log" 2>&1; set -e
 S9=$(find "$RS" -name summary.md | sort | tail -1)
 check "mem: second run uses the cached build" 'grep -q "^| mem.balloon.vfkit | PASS | .*(cached $bv)" "$S9"'
@@ -278,14 +278,14 @@ check "mem: one app VM: no app-b, app-c rows" 'grep -q "^| mem.roles | INFO | ap
 bash "$kit/run.sh" clean > /dev/null 2>&1
 printf '[{"version": "go1.25.6", "files": [{"filename": "go1.25.6.darwin-arm64.tar.gz", "sha256": "%s"}]}]\n' "$(printf 0%.0s $(seq 64))" > "$tmp/dl/?mode=json&include=all"
 printf 'not go' > "$tmp/dl/go1.25.6.darwin-arm64.tar.gz"
-set +e; FAKE_GO_OLD=1 FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
+set +e; FAKE_GO_OLD=1 FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=1 MEM_REACH=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
   bash "$kit/run.sh" < /dev/null > "$tmp/out10.log" 2>&1; set -e
 S10=$(find "$RS" -name summary.md | sort | tail -1)
 R10=$(dirname "$S10")
 check "mem: go download with a wrong sha256 refused, nothing built" 'grep -q "^| mem.balloon.vfkit | INFO | no balloon target control (no go 1.25.6+: go1.25.6.darwin-arm64.tar.gz sha256 mismatch" "$S10" && ! ls "$W"/bin/vfkit-balloon-* >/dev/null 2>&1 && [ ! -e "$W/go-sdk/go" ]'
 check "mem: without the build app-a has the device, no REST socket" 'grep -q -- "--device virtio-balloon" "$R10/vfkit-app-a.cmd" && ! grep -q "restful" "$R10/vfkit-app-a.cmd" && ! grep -q "^[^ ]*vfkit-balloon" "$R10/vfkit-app-a.cmd"'
 check "mem: balloon not measured, the other phases still are" 'grep -q "^| mem.app-a.balloon | INFO | not measured: no go 1.25.6+" "$S10" && grep -q "^| mem.app-a.drop | INFO | host: RSS" "$S10"'
-set +e; FAKE_GO_FAIL=1 FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
+set +e; FAKE_GO_FAIL=1 FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=1 MEM_REACH=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
   bash "$kit/run.sh" < /dev/null > "$tmp/out11.log" 2>&1; set -e
 S11=$(find "$RS" -name summary.md | sort | tail -1)
 check "mem: a failed go build is an INFO row with go's last line" 'grep -q "^| mem.balloon.vfkit | INFO | no balloon target control (go build failed: pkg/rest/vf/balloon.go:9:2: fake compile error)" "$S11"'

@@ -426,7 +426,7 @@ change per VM between two phases. Every sample is in `mem-samples.tsv` next to t
   user can reach it. The patch refuses a target above the VM's memory (vz's limit as remembered
   from Apple's docs, not checked here; an Objective-C exception there would end vfkit).
 - Knobs: `MEM_BALLOON_VFKIT=` (a build to use), `MEM_BUILD=0` (no build), `MEM_GO_SHA256=` (pin the Go download), `MEM_HOLD` (60 s per
-  phase), `MEM_INTERVAL` (5 s between samples), `MEM_CACHE_MIB`, `MEM_BALLOON_MIB`,
+  phase; for the balloon, after the guest reached the target, which may take up to `MEM_REACH`, 180 s), `MEM_INTERVAL` (5 s between samples), `MEM_CACHE_MIB`, `MEM_BALLOON_MIB`,
   `MEM_SMALL_MEM`, `MEM_ZRAM_MIB`. Not together with `SHARE=1` or `SYNC=1`.
 
 ### Choices

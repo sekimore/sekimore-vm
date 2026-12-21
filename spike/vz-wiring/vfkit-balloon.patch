@@ -30,7 +30,7 @@ Applied by mem.sh with patch -p1 to the v0.6.4 source tarball.
  	SetVMState(c *gin.Context)
 --- /dev/null
 +++ b/pkg/rest/vf/balloon.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,75 @@
 +package rest
 +
 +// sekimore-vm spike: GET and POST /vm/balloon read and set the target of the
@@ -40,6 +40,7 @@ Applied by mem.sh with patch -p1 to the v0.6.4 source tarball.
 +import (
 +	"errors"
 +	"net/http"
++	"sync"
 +
 +	"github.com/Code-Hex/vz/v3"
 +	"github.com/gin-gonic/gin"
@@ -49,13 +50,30 @@ Applied by mem.sh with patch -p1 to the v0.6.4 source tarball.
 +	TargetBytes uint64 `json:"targetBytes"`
 +}
 +
++var (
++	balloonOnce sync.Once
++	// every wrapper MemoryBalloonDevices() made, kept for the life of the process
++	balloonAll []vz.MemoryBalloonDevice
++	balloonDev *vz.VirtioTraditionalMemoryBalloonDevice
++)
++
++// balloonDevice looks the device up once. vz v3.7.1's MemoryBalloonDevices() wraps each device
++// without retaining it, and the wrapper's finalizer releases it: a wrapper that is garbage
++// collected drops a reference it never took. Keeping them all reachable avoids that.
 +func (vm *VzVirtualMachine) balloonDevice() (*vz.VirtioTraditionalMemoryBalloonDevice, error) {
-+	for _, d := range vm.MemoryBalloonDevices() {
-+		if b := vz.AsVirtioTraditionalMemoryBalloonDevice(d); b != nil {
-+			return b, nil
++	balloonOnce.Do(func() {
++		balloonAll = vm.MemoryBalloonDevices()
++		for _, d := range balloonAll {
++			if b := vz.AsVirtioTraditionalMemoryBalloonDevice(d); b != nil {
++				balloonDev = b
++				break
++			}
 +		}
++	})
++	if balloonDev == nil {
++		return nil, errors.New("no virtio-balloon device (--device virtio-balloon)")
 +	}
-+	return nil, errors.New("no virtio-balloon device (--device virtio-balloon)")
++	return balloonDev, nil
 +}
 +
 +// GetBalloon returns the balloon's current target in bytes
