@@ -5,6 +5,7 @@
 """
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -54,9 +55,19 @@ class Mock(unittest.TestCase):
         played = [(typed, answer) for _, js in svm_mock.JOURNEYS for typed, answer in js]
         self.assertEqual([t for t, _ in steps], [t for t, _ in played], "README.md and JOURNEYS list different commands")
         for (typed, expected), (_, answer) in zip(steps, played):
-            code, out = self.run_args(svm_mock.to_args(typed), answer)
+            args = svm_mock.to_args(typed)
+            if typed.startswith("$ sekimore-vm "):
+                # exactly what a shell passes when the line is typed
+                self.assertEqual(args, shlex.split(typed)[2:], typed)
+            code, out = self.run_args(args, answer)
             self.assertIn(code, (0, 1), typed)
             self.assertEqual("\n".join(line.rstrip() for line in out.splitlines()), expected, typed)
+
+    def test_readme_is_what_make_readme_writes(self):
+        r = subprocess.run([sys.executable, "-c", "import make_readme, sys; sys.stdout.write(make_readme.render())"],
+                           capture_output=True, text=True, cwd=HERE, env=self.env)
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as f:
+            self.assertEqual(r.stdout, f.read(), "run: python3 make_readme.py")
 
     def test_demo_plays_every_journey(self):
         code, out = self.run_args(["demo"])
@@ -78,6 +89,7 @@ class Mock(unittest.TestCase):
         code, out = self.sv("status")
         self.assertEqual(code, 0)
         self.assertEqual(len(out.splitlines()), 3)
+        self.assertIn("team/shop @main", out)                    # where the project came from
         self.assertIn("sekimore-vm secret set npm_token", out)   # missing secret: named, no value
 
     def test_add_sets_up_first_and_declined_rules_mean_no_network(self):
@@ -101,6 +113,24 @@ class Mock(unittest.TestCase):
         self.assertIn("kept, still used by blog", self.sv("remove shop", "shop")[1])
         self.assertIn("npm_token     yes  blog", self.sv("secret ls")[1])
         self.assertIn("deploy_token  no   blog", self.sv("secret ls")[1])
+
+    def test_a_known_secret_sent_somewhere_new_is_flagged_at_approval(self):
+        self.sv("add git@git.example.com:team/shop.git", "y|v")
+        out = self.sv("add git@git.example.com:team/shop.git --name copy", "n")[1]
+        self.assertIn("(already set on this computer)", out)
+        self.sv("mock edit copy --secret-to npm_token=elsewhere.example.net")
+        out = self.sv("approve copy", "n")[1]
+        self.assertIn("! secret  npm_token -> elsewhere.example.net", out)
+        self.assertIn("other projects send it to registry.npmjs.org only", out)
+
+    def test_human_names(self):
+        self.sv("add git@git.example.com:team/blog.git", "y|v|v")
+        self.assertIn("human@blog:/work$", self.sv("mock ssh blog.human.sekimore")[1])
+        self.sv("mock in blog.human docker compose up -d")
+        self.assertIn("http://web.blog.human.localhost:8800/", self.sv("port ls blog")[1])
+        self.assertIn("ssh-remote+blog.human.sekimore", self.sv("code blog --human")[1])
+        self.assertEqual(self.sv("mock ssh human.blog.sekimore")[0], 1)
+        self.assertEqual(self.sv("mock edit blog --port human=1")[0], 1)
 
     def test_remove_needs_the_name(self):
         self.sv("add notes", "y")

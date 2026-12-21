@@ -11,8 +11,9 @@ of README.md and say where it is confusing.
     python3 svm_mock.py mock ...      mock only: stands for things outside the app
         mock ssh <host>                   `ssh <host>` from the host
         mock in <project> <command ...>   a command typed in the agent's dev container
-        mock in human.<project> <command ...>   the same, in the human VM
-        mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N | --dockerfile LINE
+        mock in <project>.human <command ...>   the same, in the human VM
+        mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N |
+                             --secret-to NAME=HOST | --dockerfile LINE
                                           the AI or a teammate changes a file in the repo
         mock agent-work <project>         the agent prepares something for the person
         mock mass-delete <project>        the agent deletes many files at once
@@ -292,7 +293,7 @@ def env_pending(p):
 def update_hint(st, schema):
     v = first_app_reading(st, schema)
     if v and ver(v) > ver(st["app"]):
-        return "sekimore-vm update", "(%s reads schema %d)" % (v, schema)
+        return "sekimore-vm update", "(%s can read it)" % v
     return None, "no released app reads schema %d yet: ask who changed the file" % schema
 
 
@@ -305,7 +306,7 @@ def check_readable(st, name, p):
         what = "is schema %d; this app (%s) reads %s." % (cfg["schema"], st["app"], reads(st))
     else:
         key = [k for k, since in FEATURES.items() if k in cfg and since == need][0]
-        what = "uses `%s:`, which this app (%s) does not know (it came with schema %d)." % (key, st["app"], need)
+        what = "uses `%s:`, which this app (%s) does not know." % (key, st["app"])
     keeps = "Nothing changed: %s keeps its approved rules." % name if p["approved"] else "Nothing is approved: %s has no network." % name
     cmd, why = update_hint(st, need)
     raise Refuse("%s: %s %s\n  %s\n  %s" % (name, RULES_FILE, what, "%s  %s" % (cmd, why) if cmd else why, keeps))
@@ -339,9 +340,20 @@ def approve(st, name, yes=False, first=False):
             say("  schema %d -> %d  (teammates need sekimore-vm %s or newer)" % (old_cfg["schema"], need, first_app_reading(st, need)))
         denied = st["host"]["ceiling"]["deny_domains"]
         for line in new:
-            if line not in old:
-                over = line.startswith("allow") and line.split()[1] in denied
-                say("  ! %s  (over your ceiling: stays blocked)" % line if over else "  + %s" % line)
+            if line in old:
+                continue
+            if line.startswith("allow") and line.split()[1] in denied:
+                say("  ! %s  (over your ceiling: stays blocked)" % line)
+            elif line.startswith("secret") and secret_key(st, name, line.split()[1]):
+                s, to = line.split()[1], line.split()[3]
+                others = sorted({running_config(q)["secrets"][s]["to"] for n, q in st["projects"].items()
+                                 if n != name and s in running_config(q).get("secrets", {})} - {to})
+                if others:
+                    say("  ! %s" % line, "      %s is already set on this computer, and other projects send it to %s only. Check this destination." % (s, ", ".join(others)))
+                else:
+                    say("  + %s  (already set on this computer)" % line)
+            else:
+                say("  + %s" % line)
         for line in old:
             if line not in new:
                 say("  - %s" % line)
@@ -543,9 +555,9 @@ def cmd_status(st, args):
             env += "; sync paused"
         vm = p["vm"] + (" +human" if p["human"] == "running" else "")
         steps = next_steps(st, name) or ["-"]
-        rows.append((name, vm, rules, env, steps[0]))
-        rows += [("", "", "", "", s) for s in steps[1:]]
-    table(("PROJECT", "VM", "RULES", "ENV", "NEXT"), rows)
+        rows.append((name, p["short"], vm, rules, env, steps[0]))
+        rows += [("", "", "", "", "", s) for s in steps[1:]]
+    table(("PROJECT", "FROM", "VM", "RULES", "ENV", "NEXT"), rows)
 
 
 def cmd_add(st, args):
@@ -575,7 +587,9 @@ def cmd_add(st, args):
     has_files = kind == "git" and base in REPOS
     repo = copy.deepcopy(REPOS[base]) if has_files else starter(git_host)
     origin = {"git": "%s, branch %s" % (src, branch), "folder": "folder %s" % src, "new": "new here"}[kind]
-    p = {"from": origin, "vm": "stopped", "human": "stopped", "config": repo["config"],
+    path = re.sub(r"\.git$", "", re.split(r"[:/]", src.split("://")[-1], maxsplit=1)[-1])
+    short = {"git": "%s @%s" % (path, branch), "folder": src, "new": "(new here)"}[kind]
+    p = {"from": origin, "short": short, "vm": "stopped", "human": "stopped", "config": repo["config"],
          "dockerfile": repo["dockerfile"], "compose": repo["compose"], "compose_up": False, "compose_up_human": False,
          "approved": None, "human_env": None, "env": None, "restart_pending": False, "paused": None,
          "changed_files": 0 if has_files else 2, "folder_gone": False}
@@ -843,7 +857,7 @@ def cmd_where(st, args):
 
 def port_rows(name, p):
     rows, named = [], {v: k for k, v in p["config"].get("ports", {}).items()}
-    for up, vm, zone in ((p["compose_up"], "agent", name), (p["compose_up_human"], "human", "human." + name)):
+    for up, vm, zone in ((p["compose_up"], "agent", name), (p["compose_up_human"], "human", name + ".human")):
         if not up:
             continue
         for service, port in p["compose"].items():
@@ -884,7 +898,7 @@ def cmd_code(st, args):
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm code <project> [--human]")
     project(st, args[0])
-    host = ("human." if human else "") + args[0] + ".sekimore"
+    host = args[0] + (".human" if human else "") + ".sekimore"
     say("Opening VS Code, window \"%s [%s]\": code --remote ssh-remote+%s /work" % (args[0], "human" if human else "agent", host))
 
 
@@ -964,8 +978,8 @@ def mock_ssh(st, args):
     if len(args) != 1 or not args[0].endswith(".sekimore"):
         raise Refuse("ssh: Could not resolve hostname %s (sekimore-vm hosts end in .sekimore)" % (args[0] if args else ""))
     parts = args[0][:-len(".sekimore")].split(".")
-    human = len(parts) == 2 and parts[0] == "human"
-    name = parts[-1]
+    human = len(parts) == 2 and parts[1] == "human"
+    name = parts[0]
     if len(parts) > 2 or (len(parts) == 2 and not human) or name not in st["projects"]:
         raise Refuse("ssh: %s: no such sekimore-vm host. Projects: %s." % (args[0], ", ".join(sorted(st["projects"])) or "none yet"))
     p = st["projects"][name]
@@ -1009,12 +1023,12 @@ def gateway_answer(st, name, p, human, url):
 
 def mock_in(st, args):
     if len(args) < 2:
-        raise Refuse("usage: mock in [human.]<project> <command ...>")
-    human = args[0].startswith("human.")
-    name, cmd = args[0][6:] if human else args[0], " ".join(args[1:])
+        raise Refuse("usage: mock in <project>[.human] <command ...>")
+    human = args[0].endswith(".human")
+    name, cmd = args[0][:-6] if human else args[0], " ".join(args[1:])
     p = project(st, name)
     if p["human" if human else "vm"] != "running":
-        raise Refuse("(mock) %s is not running there: ssh %s%s.sekimore first." % (name, "human." if human else "", name))
+        raise Refuse("(mock) %s is not running there: ssh %s%s.sekimore first." % (name, ".human" if human else ""))
     if cmd == "docker compose up -d":
         if not p["compose"]:
             raise Refuse("no configuration file provided: not found")
@@ -1036,9 +1050,10 @@ def mock_in(st, args):
 
 
 def mock_edit(st, args):
-    if len(args) != 3:
-        raise Refuse("usage: mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N | --dockerfile LINE")
-    name, what, value = args
+    if len(args) < 3:
+        raise Refuse("usage: mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N |\n"
+                     "       --secret-to NAME=HOST | --dockerfile LINE")
+    name, what, value = args[0], args[1], " ".join(args[2:])
     p = project(st, name)
     cfg = p["config"]
     if what == "--allow":
@@ -1052,8 +1067,16 @@ def mock_edit(st, args):
         done = "%s: schema: %s" % (RULES_FILE, value)
     elif what == "--port":
         n, port = value.split("=")
+        if n in RESERVED:
+            raise Refuse("(mock) %s cannot be a port name: it would collide with the human VM's names." % n)
         cfg["ports"][n] = int(port)
         done = "%s: + ports: %s: %s" % (RULES_FILE, n, port)
+    elif what == "--secret-to":
+        n, host = value.split("=")
+        cfg["secrets"].setdefault(n, {"header": "Authorization", "wire": "agent"})["to"] = host
+        if host not in cfg["allow_domains"]:
+            cfg["allow_domains"].append(host)
+        done = "%s: secrets: %s: to: %s" % (RULES_FILE, n, host)
     elif what == "--dockerfile":
         p["dockerfile"].append(value)
         done = "%s: + %s" % (ENV_FILE, value)
@@ -1143,7 +1166,7 @@ HELP = """sekimore-vm (mock)
   add <git-url | folder | new-name> [--name N] [--branch B]
   approve <project> [--restore]   see and approve what the project asks for
   start | stop | restart <project>      (stop --all)
-  ssh <project>.sekimore          the agent's dev container; human.<project>.sekimore: the human VM
+  ssh <project>.sekimore          the agent's dev container; <project>.human.sekimore: the human VM
                                   (in the mock: mock ssh <host>)
   code <project> [--human]        VS Code over Remote-SSH
   port ls <project> / open <project> [name] [--human]
@@ -1231,7 +1254,7 @@ JOURNEYS = [
     ("7. Two VMs per project: the agent prepares, you finish", [
         ("$ sekimore-vm mock agent-work blog", ""),
         ("agent@blog:/work$ curl -sI https://deploy.example.com/", ""),
-        ("$ ssh human.blog.sekimore", ""),
+        ("$ ssh blog.human.sekimore", ""),
         ("human@blog:/work$ git commit -m release", ""),
         ("human@blog:/work$ curl -sI https://deploy.example.com/", ""),
         ("human@blog:/work$ docker compose up -d", ""),
@@ -1283,14 +1306,12 @@ def to_args(typed):
     """What the person types in the doc -> the arguments this mock takes."""
     m = re.match(r"^(agent|human)@([a-z0-9-]+):/work\$ (.*)$", typed)
     if m:
-        return ["mock", "in", ("human." if m.group(1) == "human" else "") + m.group(2)] + m.group(3).split()
+        return ["mock", "in", m.group(2) + (".human" if m.group(1) == "human" else "")] + m.group(3).split()
     words = typed[2:].split()
     if words[0] == "ssh":
         return ["mock"] + words
     if words[0] != "sekimore-vm":
         raise ValueError(typed)
-    if words[1:3] == ["mock", "edit"]:
-        return words[1:5] + [" ".join(words[5:])]  # the edited line is one argument
     return words[1:]
 
 
