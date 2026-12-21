@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stand-in for pgrep: the fake vfkits of this work dir stand in for vz's VirtualMachine processes
+# (one per VM, as on the Mac); every other pattern goes to the real pgrep.
+case "$*" in
+  *com.apple.Virtualization.VirtualMachine*) set -- -f "fake-vfkit.py .*${SPIKE_WORK:-/nonexistent}/" ;;
+esac
+for p in /usr/bin/pgrep /bin/pgrep; do [ -x "$p" ] && exec "$p" "$@"; done
+exit 1

@@ -213,12 +213,92 @@ check "sync: logs kept, no host process left" '[ -s "$R7/sync-folders.log" ] && 
 chmod 555 "$W/sync/app-a-build" 2>/dev/null
 check "sync: the agent left no temp files" '! find "$fv" -name ".sekimore-sync-*" | grep -q .'
 
+# MEM=1 (Issue #8): vfkit's source (a stand-in tree with the lines vfkit-balloon.patch touches)
+# is "downloaded", patched and built with shims/go; app-a runs that build with a balloon and a
+# REST socket (fake-vfkit.py serves /vm/balloon), app-c gets less memory and zram; mem.py samples
+# the fake vfkits (shims/pgrep, shims/footprint) through every phase
+bash "$kit/run.sh" clean > /dev/null 2>&1
+vs=$tmp/vfkit-src/vfkit-0.6.4
+mkdir -p "$vs/pkg/rest/vf" "$vs/cmd/vfkit"
+cat > "$vs/pkg/rest/rest.go" <<'GO'
+package rest
+
+// stand-in for vfkit v0.6.4's pkg/rest/rest.go: the lines around vfkit-balloon.patch's hunks
+func NewServer(inspector VirtualMachineInspector, stateHandler VirtualMachineStateHandler, endpoint string) (*VFKitService, error) {
+	// Handlers for the restful service.  This is where endpoints are defined.
+	r.GET("/vm/state", stateHandler.GetVMState)
+	r.POST("/vm/state", stateHandler.SetVMState)
+	r.GET("/vm/inspect", inspector.Inspect)
+	return &s, nil
+}
+
+type VirtualMachineInspector interface {
+	Inspect(c *gin.Context)
+}
+
+type VirtualMachineStateHandler interface {
+	GetVMState(c *gin.Context)
+	SetVMState(c *gin.Context)
+}
+GO
+echo '<plist/>' > "$vs/vf.entitlements"
+tar -czf "$tmp/dl/v0.6.4.tar.gz" -C "$tmp/vfkit-src" vfkit-0.6.4
+vf_sum=$(sha256sum "$tmp/dl/v0.6.4.tar.gz" | cut -d' ' -f1)
+set +e
+FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=3 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 \
+  bash "$kit/run.sh" < /dev/null > "$tmp/out8.log" 2>&1
+set -e
+S8=$(find "$RS" -name summary.md | sort | tail -1)
+R8=$(dirname "$S8")
+bv=$(find "$W/bin" -name "vfkit-balloon-v0.6.4-*" 2>/dev/null | head -n 1)
+check "mem: title and paste line name Issue #8" 'grep -q "^# .*giving idle VM memory back (Issues #3, #7, #8)" "$S8" && grep -q "into Issue #8" "$tmp/out8.log"'
+check "mem: vfkit built from the patched source, signed" '[ -x "$bv" ] && grep -q "^| mem.balloon.vfkit | PASS | vfkit v0.6.4 + vfkit-balloon.patch (built in [0-9]*s with go1.25.6)" "$S8" && grep -q "patching file pkg/rest/vf/balloon.go" "$R8/mem-vfkit-build.log" && [ ! -e "$W/vfkit-src" ]'
+check "mem: app-a runs the build with a balloon and its REST socket" 'grep -q "^$bv " "$R8/vfkit-app-a.cmd" && grep -q -- "--device virtio-balloon --restful-uri unix://$W/run/app-a-rest.sock" "$R8/vfkit-app-a.cmd"'
+check "mem: app-b and app-c, gw: stock vfkit, no balloon" '! grep -q "balloon\|restful" "$R8/vfkit-app-b.cmd" "$R8/vfkit-app-c.cmd" "$R8/vfkit-gw.cmd" && ! grep -q "^$bv" "$R8/vfkit-gw.cmd"'
+check "mem: memory per VM (app-c smaller)" 'grep -q -- "--memory 3072 " "$R8/vfkit-app-b.cmd" && grep -q -- "--memory 1536 " "$R8/vfkit-app-c.cmd" && grep -q "^| prereq.memory | INFO | VMs 9728 MiB (3 app VMs)" "$S8"'
+check "mem: mem-guest.sh in every app seed, zram on app-c only" '(for v in app-a app-b app-c; do python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);f={x[\"path\"]:base64.b64decode(x[\"content\"]).decode() for x in d[\"write_files\"]};assert \"/opt/spike/mem-guest.sh\" in f;e=f[\"/etc/spike/env\"];assert (\"MEM_ZRAM=\x271\x27\" in e)==(sys.argv[2]==\"app-c\"), e" "$W/vm/$v/seed/user-data" $v || exit 1; done)'
+check "mem: the launcher recorded each VM's process, one at a time" '[ $(grep -c ": VirtualMachine process [0-9]*$" "$R8/launcher.log") = 4 ] && grep -q "^| mem.app-c.xpc | INFO | VirtualMachine process [0-9]*" "$S8" && grep -q "^| mem.vz-xpc.app-a | INFO | RSS [0-9]* MiB, Footprint: 1463 MB (pid" "$S8"'
+check "mem: guest info rows (balloon features)" 'grep -q "^| mem.app-a.guest.balloon | INFO | virtio4 driver virtio_balloon; negotiated: MUST_TELL_HOST DEFLATE_ON_OOM; not: .*REPORTING" "$S8" && grep -q "^| mem.app-b.guest.balloon | INFO | no virtio balloon device" "$S8"'
+check "mem: boot sample and setup peak per VM" 'grep -q "^| mem.app-b.boot | INFO | RSS [0-9]* MiB, footprint 1463 MB (first sample after" "$S8" && grep -q "^| mem.gw.setup | INFO | peak footprint 1463 MB, peak RSS [0-9]* MiB over" "$S8"'
+check "mem: every phase has a host row and the guest state" '(for ph in idle cache drop reload balloon restore; do grep -q "^| mem.app-a.$ph | INFO | host: RSS [0-9]* MiB, footprint [0-9]* MB at the end; footprint .* within [0-9]* MB of the end after [0-9]*s. guest MiB: total 2916, .*balloon 0 MiB" "$S8" || { echo "no $ph"; exit 1; }; done)'
+check "mem: guest loads timed in every app VM" 'grep -q "^| mem.app-c.prep.guest | INFO | prep 64: 5.1s to write 64 MiB" "$S8" && grep -q "^| mem.app-b.reload.guest | INFO | load: 0.4s" "$S8" && grep -q "^| mem.app-a.drop.guest | INFO | drop: 0.2s" "$S8"'
+check "mem: balloon set through the REST socket" 'grep -q "^| mem.app-a.balloon.before | INFO | GET /vm/balloon: {\"targetBytes\": 3221225472}" "$S8" && grep -q "^| mem.app-a.balloon.set | INFO | target 1024 MiB: {\"targetBytes\": 1073741824}" "$S8" && grep -q "^| mem.app-a.restore.set | INFO | target 3072 MiB" "$S8"'
+check "mem: the guest's balloon followed (not reached: INFO; restore: reached)" 'grep -q "^| mem.app-a.balloon.guest-balloon | INFO | the guest balloon holds 0 MiB, not within 64 MiB of 2048 after 3s" "$S8" && grep -q "^| mem.app-a.restore.guest-balloon | INFO | the guest balloon holds 0 MiB after [0-9]*s" "$S8"'
+check "mem: change rows (the fake footprint follows the target)" 'grep -q "^| mem.change.balloon | INFO | end of reload -> end of balloon: app-a footprint -439 MB (to 1024), RSS [-+][0-9]* MiB; app-b footprint +0 MB" "$S8" && grep -q "^| mem.change.drop | INFO | end of cache -> end of drop: app-a footprint +0 MB" "$S8"'
+check "mem: samples kept, sampler and REST socket gone" '[ $(grep -c "	app-a	balloon	" "$R8/mem-samples.tsv") -ge 2 ] && ! pgrep -f "mem.py sample --work $W" >/dev/null && [ ! -e "$W/run/app-a-rest.sock" ]'
+grep "^| [^|]* | FAIL |" "$S8" > "$tmp/mem-fails.txt" || true
+check "mem: only app-b's canned FAIL rows" '! grep -v "^| app-b\.\(done\|dev.nested.allow\) | FAIL |" "$tmp/mem-fails.txt" | grep -q .'
+# the build is cached per patch
+set +e; FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=0000 MEM_HOLD=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
+  bash "$kit/run.sh" < /dev/null > "$tmp/out9.log" 2>&1; set -e
+S9=$(find "$RS" -name summary.md | sort | tail -1)
+check "mem: second run uses the cached build" 'grep -q "^| mem.balloon.vfkit | PASS | .*(cached $bv)" "$S9"'
+check "mem: one app VM: no app-b, app-c rows" 'grep -q "^| mem.roles | INFO | app-a: virtio-balloon; the others" "$S9" && ! grep -q "^| mem.app-[bc]" "$S9"'
+# go too old, and go.dev's list has another sha256: no build, the balloon rows are not measured
+bash "$kit/run.sh" clean > /dev/null 2>&1
+printf '[{"version": "go1.25.6", "files": [{"filename": "go1.25.6.darwin-arm64.tar.gz", "sha256": "%s"}]}]\n' "$(printf 0%.0s $(seq 64))" > "$tmp/dl/?mode=json&include=all"
+printf 'not go' > "$tmp/dl/go1.25.6.darwin-arm64.tar.gz"
+set +e; FAKE_GO_OLD=1 FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
+  bash "$kit/run.sh" < /dev/null > "$tmp/out10.log" 2>&1; set -e
+S10=$(find "$RS" -name summary.md | sort | tail -1)
+R10=$(dirname "$S10")
+check "mem: go download with a wrong sha256 refused, nothing built" 'grep -q "^| mem.balloon.vfkit | INFO | no balloon target control (no go 1.25.6+: go1.25.6.darwin-arm64.tar.gz sha256 mismatch" "$S10" && ! ls "$W"/bin/vfkit-balloon-* >/dev/null 2>&1 && [ ! -e "$W/go-sdk/go" ]'
+check "mem: without the build app-a has the device, no REST socket" 'grep -q -- "--device virtio-balloon" "$R10/vfkit-app-a.cmd" && ! grep -q "restful" "$R10/vfkit-app-a.cmd" && ! grep -q "^[^ ]*vfkit-balloon" "$R10/vfkit-app-a.cmd"'
+check "mem: balloon not measured, the other phases still are" 'grep -q "^| mem.app-a.balloon | INFO | not measured: no go 1.25.6+" "$S10" && grep -q "^| mem.app-a.drop | INFO | host: RSS" "$S10"'
+set +e; FAKE_GO_FAIL=1 FAKE_NO_SPIKE_LOG=1 MEM=1 MEM_VFKIT_SHA256=$vf_sum MEM_HOLD=1 MEM_INTERVAL=0.5 MEM_CACHE_MIB=64 SPIKE_WIRES=a \
+  bash "$kit/run.sh" < /dev/null > "$tmp/out11.log" 2>&1; set -e
+S11=$(find "$RS" -name summary.md | sort | tail -1)
+check "mem: a failed go build is an INFO row with go's last line" 'grep -q "^| mem.balloon.vfkit | INFO | no balloon target control (go build failed: pkg/rest/vf/balloon.go:9:2: fake compile error)" "$S11"'
+set +e; MEM=1 SYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/out12.log" 2>&1; rc12=$?; set -e
+check "mem: not together with SYNC=1" '[ $rc12 = 1 ] && grep -q "MEM=1 runs alone" "$tmp/out12.log"'
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"
 set +e; SPIKE_WORK=$tmp/notours bash "$kit/run.sh" clean > /dev/null 2>&1; set -e
 check "clean refuses a dir without the marker" '[ -f "$tmp/notours/keep" ]'
 
-if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null; fi
+if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null
+  echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null; fi
 echo "dry run: $fails failed"
 [ $fails = 0 ]

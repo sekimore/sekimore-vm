@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stand-in for macOS footprint. "Footprint: <n> MB" is what the #7 Mac run's mem.vz-xpc rows
+# show; the rest of the header line is from memory. The value is the fake vfkit's balloon target
+# (<work>/run/fake-fp-<pid>) once one is set, else 1463.
+pid=
+for a in "$@"; do case $a in [0-9]*) pid=$a ;; esac; done
+if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then echo "footprint: no process $pid" >&2; exit 1; fi
+mb=1463
+[ -f "$SPIKE_WORK/run/fake-fp-$pid" ] && mb=$(cat "$SPIKE_WORK/run/fake-fp-$pid")
+echo "======================================================================"
+echo "com.apple.Virtualization.VirtualMachine [$pid]: 64-bit    Footprint: $mb MB (16384 bytes per page)"
+echo "======================================================================"
