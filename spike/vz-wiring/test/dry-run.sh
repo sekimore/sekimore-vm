@@ -22,7 +22,7 @@ tar -cJf "$tmp/dl/debian-13-genericcloud-arm64.tar.xz" -C "$tmp/dl/img" disk.raw
 printf '#!/bin/sh\nexec python3 %s/fake-gvproxy.py "$@"\n' "$here" > "$tmp/dl/gvproxy-darwin"
 gv_sum=$(sha256sum "$tmp/dl/gvproxy-darwin" | cut -d' ' -f1)
 
-export PATH="${DRY_PATH_PREFIX:-}$here/shims:$PATH" FAKE_DL="$tmp/dl" SPIKE_WORK="$tmp/work"
+export PATH="${DRY_PATH_PREFIX:-}$here/shims:$PATH" FAKE_DL="$tmp/dl" SPIKE_WORK="$tmp/work" SPIKE_RESULTS="$tmp/results"
 export DISK_GB=1 GW_TIMEOUT=30 APP_TIMEOUT=30
 set +e
 # first run: the guests' spike.log cannot be fetched, so the rows come from the serial logs
@@ -30,7 +30,8 @@ FAKE_NO_SPIKE_LOG=1 bash "$kit/run.sh" < /dev/null > "$tmp/out.log" 2>&1
 rc=$?
 set -e
 W=$tmp/work
-R=$(find "$W/results" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
+RS=$tmp/results   # run.sh's results/ (SPIKE_RESULTS: not the checkout's)
+R=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
 S=$R/summary.md
 
 check "exit 1 (app-b has a FAIL)" '[ $rc = 1 ]'
@@ -111,7 +112,7 @@ check "Ctrl-C: no gvproxy left" '! pgrep -f "fake-gvproxy.py -config $W" >/dev/n
 
 # the guests' spike.log, when it can be fetched, replaces the serial rows; WAN=vznat
 set +e; WAN=vznat bash "$kit/run.sh" < /dev/null > "$tmp/out4.log" 2>&1; set -e
-S4=$(find "$W/results" -name summary.md | sort | tail -1)
+S4=$(find "$RS" -name summary.md | sort | tail -1)
 R4=$(dirname "$S4")
 check "spike.log preferred over serial" 'grep -q "^| app-a.from-spike-log | PASS |" "$S4" && ! grep -q "^| app-a.cable |" "$S4"'
 check "vznat: the gw VM's WAN NIC is vz NAT, no gvproxy" 'grep -q "virtio-net,nat,mac=02:5e:c0:00:00:01" "$R4/vfkit-gw.cmd" && [ ! -e "$R4/gvproxy.json" ] && ! grep -q "gvproxy" "$S4" && grep -q "^- gw VM WAN: vz NAT" "$S4"'
@@ -128,7 +129,7 @@ check "gvproxy download: sha256 mismatch refused" '[ $rc5a = 1 ] && grep -q "gvp
 # nothing on the serial console: FAIL after BOOT_TIMEOUT with the SPIKE_GUI hint, not after GW_TIMEOUT
 t=$(date +%s)
 set +e; FAKE_GV_OLD=1 GVPROXY_SHA256=$gv_sum FAKE_NOBOOT=1 BOOT_TIMEOUT=6 GW_TIMEOUT=300 bash "$kit/run.sh" < /dev/null > "$tmp/out5.log" 2>&1; rc5=$?; set -e
-S5=$(find "$W/results" -name summary.md | sort | tail -1)
+S5=$(find "$RS" -name summary.md | sort | tail -1)
 check "no boot: fails within BOOT_TIMEOUT" '[ $rc5 = 1 ] && [ $(( $(date +%s) - t )) -lt 120 ]'
 check "no boot: gw.boot FAIL with the SPIKE_GUI hint" 'grep -q "^| gw.boot | FAIL | .*SPIKE_GUI=1" "$S5"'
 check "gvproxy download: pinned release used" 'grep -q "^| prereq.wan | INFO | gw VM WAN: gvproxy v0.9.1 (user-space NAT, $W/bin/gvproxy-v0.9.1)" "$S5" && grep -q "downloading gvproxy v0.9.1" "$tmp/out5.log"'
@@ -141,7 +142,7 @@ FAKE_NO_ADDR=1 FAKE_NO_SPIKE_LOG=1 SHARE=1 SPIKE_WIRES=a SHARE_FILES=20 SHARE_HA
   bash "$kit/run.sh" < /dev/null > "$tmp/out6.log" 2>&1
 rc6=$?
 set -e
-S6=$(find "$W/results" -name summary.md | sort | tail -1)
+S6=$(find "$RS" -name summary.md | sort | tail -1)
 R6=$(dirname "$S6")
 check "no Mac address: control FAIL, no listener, hosts without it" 'grep -q "^| control.mac-listener | FAIL | no IPv4 address" "$S6" && app_env | grep -q "HOSTS=.192.168.127.1 192.168.127.254 192.168.127.2 172.31.1.1."'
 check "share: title names Issue #4" 'grep -q "^# .*work folder share (Issues #3, #7, #4)" "$S6"'
@@ -193,7 +194,7 @@ FAKE_NO_SPIKE_LOG=1 SYNC=1 SPIKE_WIRES=a FAKE_SYNC_BASE="$fv/work" SYNC_VM_EXEC=
   SYNC_EVIL="python3 $kit/guest/sync/evil.py --stdio" SYNC_FREEZE='' SYNC_KILL_AGENT='' SYNC_STOP_VM='' \
   SYNC_FILES=250 SYNC_BIG_MB=8 SYNC_IDLE=2 bash "$kit/run.sh" < /dev/null > "$tmp/out7.log" 2>&1
 set -e
-S7=$(find "$W/results" -name summary.md | sort | tail -1)
+S7=$(find "$RS" -name summary.md | sort | tail -1)
 R7=$(dirname "$S7")
 check "sync: title names Issue #14" 'grep -q "^# .*work folder sync (Issues #3, #7, #14)" "$S7" && grep -q "into Issue #14" "$tmp/out7.log"'
 check "sync: app-a has vsock 7000, no share devices" 'grep -q "virtio-vsock,port=7000,socketURL=$W/run/app-a-7000.sock,connect" "$R7/vfkit-app-a.cmd" && ! grep -q "port=2049\|virtio-fs" "$R7/vfkit-app-a.cmd"'
@@ -213,7 +214,7 @@ chmod 555 "$W/sync/app-a-build" 2>/dev/null
 check "sync: the agent left no temp files" '! find "$fv" -name ".sekimore-sync-*" | grep -q .'
 
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
-check "clean removes the work dir" '[ ! -e "$W" ]'
+check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"
 set +e; SPIKE_WORK=$tmp/notours bash "$kit/run.sh" clean > /dev/null 2>&1; set -e
 check "clean refuses a dir without the marker" '[ -f "$tmp/notours/keep" ]'

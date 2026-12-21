@@ -3,18 +3,20 @@
 # (vfkit), wired by socketpair cables; Remote-SSH to the dev container over vsock; git clone and
 # docker compose in dev; throughput per hop. See README.md.
 #
-#   ./run.sh         run the spike, write results/<timestamp>/summary.md
+#   ./run.sh         run the spike, write results/<timestamp>/summary.md (next to this script)
 #   SHARE=1 ./run.sh also mount app-a's work folder over NFS as this user (Issue #4, share.sh)
 #   SYNC=1 ./run.sh  instead sync app-a's work folder with a folder on the Mac (Issue #14, sync.sh)
 #   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
-#   ./run.sh clean   unmount, stop the VMs and delete the work dir
+#   ./run.sh clean   unmount, stop the VMs and delete the work dir (results/ stays)
 #
 # macOS bash 3.2. Only vfkit is installed (brew); gvproxy, when not found, is downloaded into
-# $SPIKE_WORK/bin; everything else stays under $SPIKE_WORK too.
+# $SPIKE_WORK/bin; everything else but results/ stays under $SPIKE_WORK too.
 set -o pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 W=${SPIKE_WORK:-$HOME/sekimore-vm-spike}
+# each run's results, in the checkout (ignored by git); the work dir keeps images, disks, state
+RESULTS=${SPIKE_RESULTS:-$HERE/results}
 GW_IMAGE=${GW_IMAGE:-ghcr.io/amakata/sekimore-gw:0.3.2-beta.15}
 IMAGE_URL=${IMAGE_URL:-https://cloud.debian.org/images/cloud/trixie/latest}
 IMAGE_TAR=debian-13-genericcloud-arm64.tar.xz
@@ -120,6 +122,10 @@ case $W in
   /*) ;;
   *) die "SPIKE_WORK must be an absolute path: $W" ;;
 esac
+case $RESULTS in
+  /*) ;;
+  *) die "SPIKE_RESULTS must be an absolute path: $RESULTS" ;;
+esac
 case $WAN in
   gvproxy) WAN_WHAT="gvproxy (user-space NAT)" ;;
   vznat) WAN_WHAT="vz NAT" ;;
@@ -135,8 +141,8 @@ if ! mkdir -p "$W" || ! touch "$W/$MARK"; then die "cannot create $W"; fi
 if is_ours "$(pid_of launcher)" kit.py; then die "a run is already going on; ./run.sh clean stops it"; fi
 
 TS=$(date +%Y%m%d-%H%M%S)
-R=$W/results/$TS
-mkdir -p "$R"
+R=$RESULTS/$TS
+mkdir -p "$R" || die "cannot create $R"
 # tee ignores Ctrl-C so that finish() can still print and write the summary
 exec > >(trap '' INT; exec tee -a "$R/run.log") 2>&1
 T0=$(date +%s)

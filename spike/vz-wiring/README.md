@@ -52,7 +52,8 @@ With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the M
   binary with a signed arm64 slice) into `~/sekimore-vm-spike/bin`. Homebrew has no gvproxy
   formula of its own. No admin rights needed.
 - Takes about 25–35 minutes; the first run downloads the Debian image (~0.5 GB).
-- Everything goes under `~/sekimore-vm-spike` (`SPIKE_WORK=` to change). Nothing else is installed.
+- Everything goes under `~/sekimore-vm-spike` (`SPIKE_WORK=` to change), except each run's results:
+  `results/<timestamp>/` next to `run.sh` (`SPIKE_RESULTS=` to change; ignored by git). Nothing else is installed.
 - While the app VMs run, a listener on one of the Mac's addresses (port 18080) serves as a
   positive control: the address of the default route (the VPN's when the VPN takes the default
   route; with `WAN=vznat`, vz NAT's host side). That address is on a real network, so its peers
@@ -62,7 +63,7 @@ With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the M
   Ctrl-C stops the VMs at any time.
 
 ```
-./run.sh clean   # stop the VMs, delete ~/sekimore-vm-spike
+./run.sh clean   # stop the VMs, delete ~/sekimore-vm-spike (results/ stays)
 ```
 
 Knobs: `WAN` (`gvproxy`, or `vznat` for vz's NAT), `GVPROXY` (path), `GW_MEM` / `APP_MEM` (MiB, 2048 / 3072), `GW_CPUS` / `APP_CPUS` (2), `DISK_GB` (20),
@@ -72,7 +73,7 @@ a `*.boot` FAIL row), `VFKIT=`, `PYTHON=`.
 
 ## Paste back into Issue #7
 
-- `results/<timestamp>/summary.md` (the whole file)
+- `spike/vz-wiring/results/<timestamp>/summary.md` (the whole file)
 - When something FAILed: the `serial-*.log` of that VM (last 100 lines) and `vfkit-*.log`
 - Whether VS Code connected (below)
 

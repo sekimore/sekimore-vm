@@ -65,6 +65,7 @@ sync_run() {
     0|1) ;;
     *) hres sync.check FAIL "sync_check.py rc $_crc after $_n rows: $(grep -v '^sync\.' "$W/run/sync-check.out" | tail -n 1 | cut -c1-200)" ;;
   esac
+  # into this run's results/<timestamp>/, next to summary.md
   cp "$W/sync-state/folders.log" "$R/sync-folders.log" 2>/dev/null
   cp "$W/run/sync-check.out" "$R/sync-check.out" 2>/dev/null
   sync_cleanup
