@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sekimore-vm names: cookie test</title>
+<pre id="o"></pre>
+<script>
+// The page also got three Set-Cookie headers (hdr_*). These two are set from JavaScript.
+var h = location.hostname.split(".");
+var vm = h.length > 1 ? h[1] : "?";
+var domain = h[h.length - 1];
+var project = h.slice(1).join(".");
+document.cookie = "js_project_" + vm + "=1; domain=" + project + "; path=/";
+document.cookie = "js_domain_" + vm + "=1; domain=" + domain + "; path=/";
+var other = vm === "app-a" ? "app-b" : "app-a";
+document.getElementById("o").textContent = [
+  "set on " + location.host,
+  "document.cookie here: " + document.cookie,
+  "",
+  "Now open http://web." + other + "." + domain + ":" + location.port + "/",
+  "and copy its 'cookies received' line into the issue.",
+  "Any *_" + vm + " cookie there crossed from project " + vm + " to " + other + "."
+].join(String.fromCharCode(10));
+</script>
