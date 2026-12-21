@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for date in the zone VM: setting the clock (date -s) does nothing here
+case "$1" in -s) exit 0 ;; esac
+for d in /usr/bin/date /bin/date; do [ -x "$d" ] && exec "$d" "$@"; done
+exit 127

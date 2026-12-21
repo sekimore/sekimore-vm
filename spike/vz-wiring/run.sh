@@ -11,6 +11,8 @@
 #   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
 #   MEM=1 ./run.sh   also measure what macOS gets back from idle app VMs: balloon, drop_caches,
 #                    less memory + zram (Issue #8, mem.sh)
+#   SUSPEND=1 ./run.sh  one zone VM with the folder sync, suspended to a file and resumed twice
+#                    (Issue #26, suspend.sh); alone, not with the modes above
 #   ./run.sh clean   unmount, stop the VMs and delete the work dir (results/ stays)
 #
 # macOS bash 3.2. Only vfkit is installed (brew); gvproxy, when not found, is downloaded into
@@ -29,6 +31,19 @@ BOOT_TIMEOUT=${BOOT_TIMEOUT:-300}
 # above the guest scripts' own worst cases (sum of their timeouts: gw ~2700s, app ~3700s)
 GW_TIMEOUT=${GW_TIMEOUT:-3000}
 APP_TIMEOUT=${APP_TIMEOUT:-4200}
+# SUSPEND=1 (Issue #26) runs alone; it uses SYNC=1's guest setup (not its checks) on one wire
+SUSPEND=${SUSPEND:-0}
+if [ "$SUSPEND" = 1 ]; then
+  for _m in SHARE SYNC NAMES MEM HUMAN; do
+    eval "_v=\${$_m:-0}"
+    [ "$_v" = 1 ] && { echo "run.sh: SUSPEND=1 runs alone (not with $_m=1)" >&2; exit 1; }
+  done
+  SYNC=1
+  SPIKE_WIRES=a
+  # a small repository in the work folder: the clone is not what this mode measures
+  SYNC_REPO_URL=${SYNC_REPO_URL:-https://github.com/octocat/Hello-World.git}
+  export SPIKE_WIRES SYNC_REPO_URL
+fi
 # SHARE=1 adds share/share-setup.sh's own worst case (~6400s) to app-a's
 [ "${SHARE:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SHARE:-10800}
 # SYNC=1 adds sync/sync-setup.sh's own worst case (~1900s)
@@ -42,7 +57,7 @@ export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
-export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0}
+export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0} SUSPEND
 # MEM=1: app-c's memory (less memory + zram), also read by kit.py
 export MEM_SMALL_MEM=${MEM_SMALL_MEM:-1536}
 # The gw VM's WAN (Issue #12): gvproxy, a user-space NAT whose flows leave from a process on the
@@ -63,6 +78,8 @@ MAC_LO_PORT=18081
 . "$HERE/mem.sh"
 # shellcheck source=human.sh
 . "$HERE/human.sh"
+# shellcheck source=suspend.sh
+. "$HERE/suspend.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
 VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
 WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
@@ -115,6 +132,7 @@ stop_vms() {
 
 clean() {
   share_cleanup
+  suspend_cleanup
   sync_cleanup
   names_cleanup
   mem_cleanup
@@ -221,7 +239,8 @@ summary() {
   collect
   fetch_spike_logs
   {
-    if [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
+    if [ "$SUSPEND" = 1 ]; then echo "# sekimore-vm spike: suspend and resume a zone VM (Issues #3, #7, #26)"
+    elif [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
     elif [ "$SYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder sync (Issues #3, #7, #14)"
     elif [ "$MEM" = 1 ]; then echo "# sekimore-vm spike: vz wiring and giving idle VM memory back (Issues #3, #7, #8)"
     elif [ "$HUMAN" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the human VM's environment (Issues #3, #7, #9)"
@@ -252,6 +271,7 @@ finish() {
   if [ -z "$finished" ]; then summary; fi
   note "stopping the VMs"
   share_cleanup   # before the VMs: a mount whose server is gone hangs
+  suspend_cleanup
   sync_cleanup
   names_cleanup
   mem_cleanup
@@ -259,7 +279,8 @@ finish() {
   collect
   echo
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
-  if [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
+  if [ "$SUSPEND" = 1 ]; then echo "Paste $R/summary.md into Issue #26."
+  elif [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
   elif [ "$SYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #14 (and #7)."
   elif [ "$MEM" = 1 ]; then echo "Paste $R/summary.md into Issue #8 (and #7); $R/mem-samples.tsv has every sample."
   elif [ "$HUMAN" = 1 ]; then echo "Paste $R/summary.md into Issue #9 (and #7)."
@@ -345,7 +366,8 @@ if [ "$SYNC" = 1 ]; then
   [ "$SHARE" = 1 ] && die "SYNC=1 and SHARE=1 both use app-a's work folder: run one at a time"
   case $W in *"'"*) die "SPIKE_WORK must not contain a single quote with SYNC=1 (it goes into ssh command lines): $W" ;; esac
   case " $APPS " in *" app-a "*) ;; *) die "SYNC=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
-  hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"
+  if [ "$SUSPEND" = 1 ]; then hres prereq.sync INFO "SUSPEND=1: app-a's /srv/work synced with $W/sync/app-a (two-way) across the suspends"
+  else hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"; fi
 fi
 [ "$NAMES" = 1 ] && hres prereq.names INFO "NAMES=1: $NAMES_PORTS in each app VM, proxy on 127.0.0.1:$NAMES_PROXY_PORT and the service ports"
 [ "$HUMAN" = 1 ] && human_prereq
@@ -353,6 +375,7 @@ if [ "$MEM" = 1 ]; then
   [ "$SHARE" = 1 ] || [ "$SYNC" = 1 ] || [ "$NAMES" = 1 ] && die "MEM=1 runs alone (not with SHARE=1, SYNC=1 or NAMES=1)"
   mem_prepare
 fi
+[ "$SUSPEND" = 1 ] && suspend_prepare
 # vfkit binds its own end of gvproxy's socket as run/vfkit-<pid>-<rand>.sock (at most this long)
 for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.sock" "$W/run/app-a-rest.sock"; do
   [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
@@ -444,6 +467,7 @@ if [ "$WAN" = gvproxy ]; then
 fi
 mem_args=()
 [ "$MEM" = 1 ] && [ -n "$BALLOON_VFKIT" ] && mem_args=(--balloon-vfkit "$BALLOON_VFKIT")
+[ "$SUSPEND" = 1 ] && mem_args=(--suspend-vfkit "$SUSPEND_BIN")
 "$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" ${wan_args[@]+"${wan_args[@]}"} ${mem_args[@]+"${mem_args[@]}"} \
   > "$W/run/launcher.log" 2>&1 &
 echo $! > "$W/run/launcher.pid"
@@ -711,7 +735,8 @@ done
 # before share / sync: those stop app-a at their end
 [ "$NAMES" = 1 ] && names_run
 [ "$SHARE" = 1 ] && share_run
-[ "$SYNC" = 1 ] && sync_run
+if [ "$SUSPEND" = 1 ]; then suspend_run
+elif [ "$SYNC" = 1 ]; then sync_run; fi
 [ "$MEM" = 1 ] && mem_run
 [ "$HUMAN" = 1 ] && human_run
 
@@ -729,7 +754,7 @@ cat "$R/summary.md"
 cp "$W/ssh/config" "$R/ssh_config"
 echo
 [ "$SHARE" = 1 ] && echo "(SHARE=1 stopped app-a at the end of step 9: spike-dev-a and spike-app-a are gone.)"
-[ "$SYNC" = 1 ] && echo "(SYNC=1 stopped app-a at the end of step 10: spike-dev-a and spike-app-a are gone.)"
+[ "$SYNC" = 1 ] && [ "$SUSPEND" != 1 ] && echo "(SYNC=1 stopped app-a at the end of step 10: spike-dev-a and spike-app-a are gone.)"
 echo "Remote-SSH: add this line at the top of ~/.ssh/config, then connect VS Code to spike-dev-a"
 echo "(set \"remote.SSH.localServerDownload\": \"always\"; the gateway does not allow the VS Code server download):"
 echo "  Include $W/ssh/config"

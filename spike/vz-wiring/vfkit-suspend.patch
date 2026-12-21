@@ -1,0 +1,302 @@
+vfkit v0.6.4 + save and restore (sekimore-vm spike, Issue #26): --machine-id, --restore-from,
+POST /vm/save on its REST socket. Applied by suspend.sh with patch -p1 to the v0.6.4 source tarball.
+Not together with vfkit-balloon.patch (both add a route in pkg/rest/rest.go).
+
+--- a/cmd/vfkit/main.go
++++ b/cmd/vfkit/main.go
+@@ -182,6 +182,10 @@
+ 		gpuDevs[0].UsesGUI = true
+ 	}
+ 
++	// sekimore-vm spike (Issue #26)
++	vf.MachineIDPath = opts.MachineIDPath
++	vf.Restoring = opts.RestoreFrom != ""
++
+ 	vfVM, err := vf.NewVirtualMachine(*vmConfig)
+ 	if err != nil {
+ 		return err
+@@ -229,12 +233,19 @@
+ 		}()
+ 	}
+ 
+-	if err := vm.Start(); err != nil {
+-		return err
+-	}
++	if opts.RestoreFrom != "" {
++		// sekimore-vm spike (Issue #26): restore and resume instead of a boot
++		if err := restoreVirtualMachine(vm, opts.RestoreFrom); err != nil {
++			return err
++		}
++	} else {
++		if err := vm.Start(); err != nil {
++			return err
++		}
+ 
+-	if err := waitForVMState(vm, vz.VirtualMachineStateRunning, time.After(5*time.Second)); err != nil {
+-		return err
++		if err := waitForVMState(vm, vz.VirtualMachineStateRunning, time.After(5*time.Second)); err != nil {
++			return err
++		}
+ 	}
+ 	log.Infof("virtual machine is running")
+ 
+--- a/cmd/vfkit/suspend_amd64.go
++++ b/cmd/vfkit/suspend_amd64.go
+@@ -0,0 +1,11 @@
++package main
++
++import (
++	"errors"
++
++	"github.com/crc-org/vfkit/pkg/vf"
++)
++
++func restoreVirtualMachine(_ *vf.VirtualMachine, _ string) error {
++	return errors.New("--restore-from: Apple silicon only")
++}
+--- a/cmd/vfkit/suspend_arm64.go
++++ b/cmd/vfkit/suspend_arm64.go
+@@ -0,0 +1,25 @@
++package main
++
++// sekimore-vm spike (Issue #26): --restore-from
++
++import (
++	"fmt"
++	"time"
++
++	"github.com/crc-org/vfkit/pkg/vf"
++	log "github.com/sirupsen/logrus"
++)
++
++// restoreVirtualMachine restores the saved state (the VM is then paused) and resumes it
++func restoreVirtualMachine(vm *vf.VirtualMachine, path string) error {
++	t0 := time.Now()
++	if err := vm.RestoreMachineStateFromURL(path); err != nil {
++		return fmt.Errorf("restore from %s: %w", path, err)
++	}
++	t1 := time.Now()
++	if err := vm.Resume(); err != nil {
++		return fmt.Errorf("resume after the restore: %w", err)
++	}
++	log.Infof("sekimore-vm: restored in %d ms, resumed in %d ms", t1.Sub(t0).Milliseconds(), time.Since(t1).Milliseconds())
++	return nil
++}
+--- a/pkg/cmdline/cmdline.go
++++ b/pkg/cmdline/cmdline.go
+@@ -31,6 +31,10 @@
+ 	Nested bool
+ 
+ 	PidFile string
++
++	// sekimore-vm spike (Issue #26): save and restore
++	MachineIDPath string
++	RestoreFrom   string
+ }
+ 
+ const DefaultRestfulURI = "none://"
+@@ -62,4 +66,7 @@
+ 	cmd.Flags().VarP(&opts.CloudInitFiles, "cloud-init", "", "path to user-data and meta-data cloud-init configuration files")
+ 	cmd.Flags().BoolVarP(&opts.Nested, "nested", "n", false, "enable nested virtualization")
+ 	cmd.Flags().StringVar(&opts.PidFile, "pidfile", "", "path to the pid file")
++	// sekimore-vm spike (Issue #26)
++	cmd.Flags().StringVar(&opts.MachineIDPath, "machine-id", "", "file that keeps the generic machine identifier (created when missing); a restore needs the same one")
++	cmd.Flags().StringVar(&opts.RestoreFrom, "restore-from", "", "restore the VM from this saved state (POST /vm/save) instead of starting it")
+ }
+--- a/pkg/rest/rest.go
++++ b/pkg/rest/rest.go
+@@ -101,6 +101,10 @@
+ 	r.GET("/vm/state", stateHandler.GetVMState)
+ 	r.POST("/vm/state", stateHandler.SetVMState)
+ 	r.GET("/vm/inspect", inspector.Inspect)
++	// sekimore-vm spike (Issue #26): save the VM's state and stop it (pkg/rest/vf/save.go)
++	if sv, ok := inspector.(SaveHandler); ok {
++		r.POST("/vm/save", sv.Save)
++	}
+ 	return &s, nil
+ }
+ 
+@@ -108,6 +112,11 @@
+ 	Inspect(c *gin.Context)
+ }
+ 
++// SaveHandler saves the VM's state to a file and stops it (sekimore-vm spike).
++type SaveHandler interface {
++	Save(c *gin.Context)
++}
++
+ type VirtualMachineStateHandler interface {
+ 	GetVMState(c *gin.Context)
+ 	SetVMState(c *gin.Context)
+--- a/pkg/rest/vf/save.go
++++ b/pkg/rest/vf/save.go
+@@ -0,0 +1,51 @@
++package rest
++
++// sekimore-vm spike (Issue #26): POST /vm/save {"path": P} pauses the VM, saves its state to P
++// (vz, macOS 14+, Apple silicon) and stops it; vfkit then exits as after any stop. A failed save
++// resumes the VM. vfkit --restore-from P (with the same devices and --machine-id) brings it back.
++
++import (
++	"net/http"
++	"path/filepath"
++	"time"
++
++	"github.com/Code-Hex/vz/v3"
++	"github.com/gin-gonic/gin"
++	"github.com/sirupsen/logrus"
++)
++
++type saveRequest struct {
++	Path string `json:"path"`
++}
++
++// Save answers {"pauseMs": N, "saveMs": N}, then stops the VM
++func (vm *VzVirtualMachine) Save(c *gin.Context) {
++	var r saveRequest
++	if err := c.ShouldBindJSON(&r); err != nil || !filepath.IsAbs(r.Path) {
++		c.JSON(http.StatusBadRequest, gin.H{"error": "want {\"path\": an absolute path}"})
++		return
++	}
++	t0 := time.Now()
++	if vm.State() == vz.VirtualMachineStateRunning {
++		if err := vm.Pause(); err != nil {
++			c.JSON(http.StatusInternalServerError, gin.H{"error": "pause: " + err.Error()})
++			return
++		}
++	}
++	t1 := time.Now()
++	if err := vm.SaveMachineStateToPath(r.Path); err != nil {
++		rerr := vm.Resume()
++		c.JSON(http.StatusInternalServerError, gin.H{"error": "save: " + err.Error(), "resumed": rerr == nil})
++		return
++	}
++	t2 := time.Now()
++	logrus.Infof("sekimore-vm: paused in %d ms, saved in %d ms to %s", t1.Sub(t0).Milliseconds(), t2.Sub(t1).Milliseconds(), r.Path)
++	c.JSON(http.StatusOK, gin.H{"pauseMs": t1.Sub(t0).Milliseconds(), "saveMs": t2.Sub(t1).Milliseconds()})
++	// after the reply has gone out: stop the paused VM; vfkit exits once it is stopped
++	go func() {
++		time.Sleep(200 * time.Millisecond)
++		if err := vm.Stop(); err != nil {
++			logrus.Errorf("sekimore-vm: stop after the save: %v", err)
++		}
++	}()
++}
+--- a/pkg/vf/suspend.go
++++ b/pkg/vf/suspend.go
+@@ -0,0 +1,43 @@
++package vf
++
++// sekimore-vm spike (Issue #26): what a restore needs from the configuration. vz restores only
++// into a configuration like the saved one; vfkit makes a new generic machine identifier on every
++// start, so --machine-id keeps it in a file.
++
++import (
++	"errors"
++	"os"
++
++	"github.com/Code-Hex/vz/v3"
++)
++
++var (
++	// MachineIDPath is --machine-id: the file with the identifier's data representation
++	MachineIDPath string
++	// Restoring is set with --restore-from: the serial log is appended to, not truncated
++	Restoring     bool
++)
++
++func genericMachineIdentifier() (*vz.GenericMachineIdentifier, error) {
++	if MachineIDPath == "" {
++		return vz.NewGenericMachineIdentifier()
++	}
++	b, err := os.ReadFile(MachineIDPath)
++	if err == nil && len(b) > 0 {
++		return vz.NewGenericMachineIdentifierWithData(b)
++	}
++	if err != nil && !errors.Is(err, os.ErrNotExist) {
++		return nil, err
++	}
++	if Restoring {
++		return nil, errors.New("--restore-from needs the --machine-id file of the saved VM: " + MachineIDPath)
++	}
++	id, err := vz.NewGenericMachineIdentifier()
++	if err != nil {
++		return nil, err
++	}
++	if err := os.WriteFile(MachineIDPath, id.DataRepresentation(), 0o600); err != nil {
++		return nil, err
++	}
++	return id, nil
++}
+--- a/pkg/vf/suspend_amd64.go
++++ b/pkg/vf/suspend_amd64.go
+@@ -0,0 +1,6 @@
++package vf
++
++import "github.com/Code-Hex/vz/v3"
++
++// logSaveRestoreSupport: vz saves and restores on Apple silicon only (sekimore-vm spike)
++func logSaveRestoreSupport(_ *vz.VirtualMachineConfiguration) {}
+--- a/pkg/vf/suspend_arm64.go
++++ b/pkg/vf/suspend_arm64.go
+@@ -0,0 +1,30 @@
++package vf
++
++import (
++	"strconv"
++	"strings"
++	"syscall"
++
++	"github.com/Code-Hex/vz/v3"
++	log "github.com/sirupsen/logrus"
++)
++
++// logSaveRestoreSupport logs whether vz can save this configuration (sekimore-vm spike, Issue
++// #26). The NSError names what it cannot save. Before macOS 14 the call does not exist.
++func logSaveRestoreSupport(cfg *vz.VirtualMachineConfiguration) {
++	v, err := syscall.Sysctl("kern.osproductversion")
++	if err != nil {
++		log.Infof("sekimore-vm: save/restore support: unknown (kern.osproductversion: %v)", err)
++		return
++	}
++	if major, _ := strconv.Atoi(strings.SplitN(v, ".", 2)[0]); major < 14 {
++		log.Infof("sekimore-vm: save/restore support: no (macOS %s, needs 14)", v)
++		return
++	}
++	ok, err := cfg.ValidateSaveRestoreSupport()
++	if err != nil {
++		log.Infof("sekimore-vm: save/restore support: no: %v", err)
++		return
++	}
++	log.Infof("sekimore-vm: save/restore support: %v", ok)
++}
+--- a/pkg/vf/virtio.go
++++ b/pkg/vf/virtio.go
+@@ -280,7 +280,7 @@
+ 		}
+ 		serialPortAttachment, retErr = vz.NewFileHandleSerialPortAttachment(os.Stdin, os.Stdout)
+ 	default:
+-		serialPortAttachment, retErr = vz.NewFileSerialPortAttachment(dev.LogFile, false)
++		serialPortAttachment, retErr = vz.NewFileSerialPortAttachment(dev.LogFile, Restoring) // sekimore-vm spike: append on restore
+ 	}
+ 	if retErr != nil {
+ 		return nil, retErr
+--- a/pkg/vf/vm.go
++++ b/pkg/vf/vm.go
+@@ -111,7 +111,7 @@
+ }
+ 
+ func NewGenericPlatformConfiguration(vmConfig config.VirtualMachine) (vz.PlatformConfiguration, error) {
+-	identifier, err := vz.NewGenericMachineIdentifier()
++	identifier, err := genericMachineIdentifier() // sekimore-vm spike: kept in --machine-id
+ 	if err != nil {
+ 		return nil, fmt.Errorf("error generating vz identifier: %v", err)
+ 	}
+@@ -190,6 +190,7 @@
+ 	if !valid {
+ 		return nil, fmt.Errorf("invalid virtual machine configuration")
+ 	}
++	logSaveRestoreSupport(cfg.VirtualMachineConfiguration) // sekimore-vm spike
+ 
+ 	return cfg.VirtualMachineConfiguration, nil
+ }
