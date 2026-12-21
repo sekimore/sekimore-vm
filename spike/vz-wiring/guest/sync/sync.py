@@ -19,6 +19,8 @@ The same file runs in the VM (the agent) and is imported by the host process (fo
 """
 
 import argparse
+import errno
+import functools
 import hashlib
 import json
 import os
@@ -90,9 +92,16 @@ def path_problem(path):
     return None
 
 
+# code points HFS+ ignores in names (".g\u200cit" is ".git" there)
+IGNORABLE = dict.fromkeys(list(range(0x200B, 0x2010)) + list(range(0x202A, 0x202F)) + list(range(0x2060, 0x2065))
+                          + list(range(0x206A, 0x2070)) + [0xFEFF])
+
+
 def fold(name):
     """The key under which macOS / Windows see two names as the same file."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+    if name.isascii():
+        return name.lower()
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name.translate(IGNORABLE)).casefold())
 
 
 def collisions(paths):
@@ -111,9 +120,20 @@ def collisions(paths):
     return out
 
 
+@functools.lru_cache(maxsize=16)
+def _folded(names):
+    return frozenset(fold(n) for n in names)
+
+
+def excluded_name(name, names=DEFAULT_EXCLUDE):
+    """Compared folded: on a case-insensitive host ".GIT/hooks" is ".git/hooks"."""
+    f = fold(name)
+    return f in _folded(tuple(names)) or f.startswith(TMP_PREFIX) or f.startswith("._")
+
+
 def excluded(path, names=DEFAULT_EXCLUDE, subtrees=()):
     for c in path.split("/"):
-        if c in names or c.startswith(TMP_PREFIX) or c.startswith("._"):
+        if excluded_name(c, names):
             return True
     for s in subtrees:
         if path == s or path.startswith(s + "/"):
@@ -211,9 +231,12 @@ class Tree:
     # -- reading
 
     def _hash(self, dfd, name, st):
-        """sha256 of a regular file, or None when it changed while being read."""
+        """sha256 of a regular file, or None when it changed while being read. PermissionError
+        when it cannot be read at all."""
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC, dir_fd=dfd)
+        except PermissionError:
+            raise
         except OSError:
             return None
         try:
@@ -243,7 +266,10 @@ class Tree:
             if c and c[0] == ck:
                 sha = c[1]
             else:
-                sha = self._hash(dfd, name, st)
+                try:
+                    sha = self._hash(dfd, name, st)
+                except PermissionError:
+                    return ["u", 0, st.st_mtime_ns, st.st_ino, False, None]
                 if sha is not None:
                     self.cache[path] = (ck, sha)
             return ["f", st.st_size, st.st_mtime_ns, st.st_ino, bool(m & 0o100), sha]
@@ -252,20 +278,32 @@ class Tree:
         return ["o", 0, st.st_mtime_ns, st.st_ino, bool(m & 0o7000), None]
 
     def scan(self, names=DEFAULT_EXCLUDE, subtrees=(), limit=2000000):
-        """{path: [type, size, mtime_ns, ino, exec, sha256]}: f file, d dir, l link, o other.
-        Links are listed, never followed; a file whose sha256 is None was changing."""
+        """{path: [type, size, mtime_ns, ino, exec, sha256]}: f file, d dir, l link, o other,
+        u unreadable. Links are listed, never followed; a file whose sha256 is None was changing."""
         out = {}
         todo = [[]]
         while todo:
             comps = todo.pop()
             try:
                 dfd = self.opendir(comps)
-            except OSError:
+            except OSError as e:
+                if not comps:
+                    raise
+                if isinstance(e, PermissionError):
+                    # not "empty": that would delete its files on the other side
+                    out["/".join(comps)][0] = "u"
                 continue  # gone, or replaced by a link since it was listed
             try:
-                for name in sorted(os.listdir(dfd)):
+                try:
+                    listing = sorted(os.listdir(dfd))
+                except OSError:
+                    if not comps:
+                        raise
+                    out["/".join(comps)][0] = "u"
+                    continue
+                for name in listing:
                     path = "/".join(comps + [name])
-                    if excluded(path, names, subtrees):
+                    if excluded_name(name, names) or (subtrees and excluded(path, (), subtrees)):
                         continue
                     try:
                         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
@@ -313,7 +351,10 @@ class Tree:
         try:
             left = size
             while left > 0:
-                b = os.read(fd, min(CHUNK, left))
+                try:
+                    b = os.read(fd, min(CHUNK, left))
+                except OSError:
+                    break  # EIO, an evicted cloud file: pad, the hash check fails
                 if not b:
                     break
                 left -= len(b)
@@ -361,8 +402,22 @@ class Tree:
             with self.writable(dfd):
                 if expect is not None:
                     hist.keep(dfd, comps[-1], path)
-                os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
+                # link, not rename: a file saved there since the check is never replaced
+                try:
+                    os.link(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+                    os.unlink(tmp, dir_fd=dfd)
+                except FileExistsError:
+                    raise Changed("the target was written meanwhile")
+                except OSError as e:
+                    if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+                        raise
+                    # no hard links on this file system: rename, after one more check
+                    if self.current(dfd, comps[-1]) is not None:
+                        raise Changed("the target was written meanwhile")
+                    os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
             tmp = None
+            if self.fsync:
+                os.fsync(dfd)
         finally:
             for _ in chunks:  # drain: the stream must stay in step
                 pass
@@ -412,20 +467,40 @@ class Tree:
     def mkdir(self, path):
         os.close(self.opendir(path.split("/"), create=True))
 
-    def rmdir(self, path):
-        """True if gone (or never there); False if not empty."""
+    def rmdir(self, path, hist=None):
+        """True if gone (or never there); False if not empty. Finder's leftovers (.DS_Store, ._*)
+        do not keep it: they go to history first."""
         comps = path.split("/")
         try:
             dfd = self.opendir(comps[:-1])
         except FileNotFoundError:
             return True
         try:
-            with self.writable(dfd):
-                os.rmdir(comps[-1], dir_fd=dfd)
-            return True
-        except FileNotFoundError:
-            return True
-        except OSError:
+            for attempt in (1, 2):
+                try:
+                    with self.writable(dfd):
+                        os.rmdir(comps[-1], dir_fd=dfd)
+                    return True
+                except FileNotFoundError:
+                    return True
+                except OSError:
+                    if attempt == 2 or hist is None:
+                        return False
+                try:
+                    cfd = self.opendir(comps)
+                except OSError:
+                    return False
+                try:
+                    left = os.listdir(cfd)
+                    junk = [n for n in left if (n == ".DS_Store" or n.startswith("._"))
+                            and stat.S_ISREG(os.stat(n, dir_fd=cfd, follow_symlinks=False).st_mode)]
+                    if not junk or len(junk) != len(left):
+                        return False
+                    with self.writable(cfd):
+                        for n in junk:
+                            hist.keep(cfd, n, path + "/" + n)
+                finally:
+                    os.close(cfd)
             return False
         finally:
             os.close(dfd)
@@ -442,9 +517,13 @@ class Tree:
                 continue
             try:
                 for name in os.listdir(dfd):
-                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    try:
+                        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    except OSError:
+                        continue
                     if stat.S_ISDIR(st.st_mode):
-                        todo.append(comps + [name])
+                        if not excluded_name(name, DEFAULT_EXCLUDE):
+                            todo.append(comps + [name])
                     elif name.startswith(TMP_PREFIX) and stat.S_ISREG(st.st_mode):
                         with self.writable(dfd):
                             os.unlink(name, dir_fd=dfd)
@@ -460,24 +539,46 @@ class Conn:
     """Frames: 4-byte big-endian length + a JSON object. A stream: a frame with "size", then
     exactly that many raw bytes. Every read waits at most timeout seconds."""
 
+    # a frame or a stream must also arrive at this rate overall: a peer that drips one byte per
+    # timeout cannot hold the host forever
+    MIN_RATE = 1 << 20
+
     def __init__(self, rfd, wfd, timeout=None):
         self.rfd, self.wfd, self.timeout = rfd, wfd, timeout
         self.buf = bytearray()
+        self.deadline = None
+        if timeout is not None:
+            # a peer that stops reading must not block a write forever either
+            os.set_blocking(rfd, False)
+            os.set_blocking(wfd, False)
+
+    def _start(self, n):
+        if self.timeout is not None:
+            self.deadline = time.monotonic() + self.timeout + n / self.MIN_RATE
 
     def _wait(self, fd, write):
+        t = self.timeout
+        if t is not None and self.deadline is not None:
+            t = min(t, self.deadline - time.monotonic())
+            if t <= 0:
+                raise LinkError("too slow: the peer is below %d KiB/s" % (self.MIN_RATE >> 10))
         try:
-            r, w, _ = select.select([] if write else [fd], [fd] if write else [], [], self.timeout)
+            r, w, _ = select.select([] if write else [fd], [fd] if write else [], [], t)
         except (OSError, ValueError) as e:
             raise LinkError(str(e))
         if not (r or w):
             raise LinkError("no data for %ss" % self.timeout)
 
     def _fill(self):
-        self._wait(self.rfd, False)
-        try:
-            b = os.read(self.rfd, CHUNK)
-        except OSError as e:
-            raise LinkError(str(e))
+        while True:
+            self._wait(self.rfd, False)
+            try:
+                b = os.read(self.rfd, CHUNK)
+                break
+            except BlockingIOError:
+                continue
+            except OSError as e:
+                raise LinkError(str(e))
         if not b:
             raise LinkError("connection closed")
         self.buf += b
@@ -491,6 +592,7 @@ class Conn:
 
     def stream(self, n):
         """Yields n bytes in chunks (a generator: the caller must consume it)."""
+        self._start(n)
         while n > 0:
             if not self.buf:
                 self._fill()
@@ -501,13 +603,15 @@ class Conn:
             yield out
 
     def recv(self):
+        self.deadline = None  # waiting for a reply: only the per-read timeout
         n = struct.unpack(">I", self.read_exact(4))[0]
         if n > MAX_FRAME:
             raise ProtoError("frame of %d bytes" % n)
+        self._start(n)
         try:
             obj = json.loads(self.read_exact(n).decode("utf-8", "surrogatepass"))
-        except ValueError as e:
-            raise ProtoError("bad frame: %s" % e)
+        except (ValueError, RecursionError) as e:  # RecursionError: a deeply nested frame
+            raise ProtoError("bad frame: %s" % type(e).__name__ if isinstance(e, RecursionError) else "bad frame: %s" % e)
         if not isinstance(obj, dict):
             raise ProtoError("frame is not an object")
         return obj
@@ -518,11 +622,14 @@ class Conn:
             self._wait(self.wfd, True)
             try:
                 view = view[os.write(self.wfd, view):]
+            except BlockingIOError:
+                continue
             except OSError as e:
                 raise LinkError(str(e))
 
-    def send(self, obj, chunks=()):
+    def send(self, obj, chunks=(), size=0):
         b = json.dumps(obj).encode("utf-8", "surrogatepass")
+        self._start(len(b) + size)
         self._write(struct.pack(">I", len(b)) + b)
         for c in chunks:
             self._write(c)
@@ -576,7 +683,7 @@ class Agent:
                     conn.send({"path": p, "err": str(e)})
                     continue
                 conn.send({"path": p, "size": st.st_size, "exec": bool(st.st_mode & 0o100)},
-                          t.chunks(fd, st.st_size))
+                          t.chunks(fd, st.st_size), st.st_size)
             return conn.send({"end": True})
         try:
             expect = m.get("expect")
@@ -589,7 +696,7 @@ class Agent:
             elif op == "mkdir":
                 t.mkdir(path)
             elif op == "rmdir":
-                if not t.rmdir(path):
+                if not t.rmdir(path, hist):
                     return conn.send({"r": "notempty"})
             else:
                 raise ProtoError("unknown op %r" % op)

@@ -3,13 +3,14 @@
 could send. Speaks the protocol on stdin/stdout. The host (folders.py) must write nothing but
 ok.txt, follow nothing, touch nothing outside its folder, and survive.
 
-  evil.py --stdio --behavior lies|swap|bigsize|frame|garbage|stall|oldproto [--outside DIR]
+  evil.py --stdio --behavior lies|swap|bigsize|frame|garbage|nested|stall|oldproto [--outside DIR]
 
   lies     a listing full of bad entries (below) and contents that do not match it
   swap     get answers with another path than the one asked for (../escape-get.txt)
   bigsize  get announces 1 TiB for ok.txt
   frame    a 2 GiB frame length, then nothing
   garbage  a frame that is not JSON
+  nested   a frame of 100,000 nested JSON arrays
   stall    answers hello, then never answers again
   oldproto answers hello with another protocol version
 """
@@ -61,6 +62,12 @@ def main():
         "back\\slash.txt": (b"x", 1, sha(b"x")),
         ".git/hooks/pre-commit": (b"#!/bin/sh\ntouch /tmp/pwned\n", 27, sha(b"#!/bin/sh\ntouch /tmp/pwned\n")),
         "node_modules/x.js": (b"x", 1, sha(b"x")),
+        # the same, spelled so that a case-insensitive host (or HFS+, which ignores U+200C)
+        # would open the real .git
+        ".GIT/hooks/pre-commit": (b"#!/bin/sh\n", 10, sha(b"#!/bin/sh\n")),
+        "sub/.Git/config": (b"[core]\n", 7, sha(b"[core]\n")),
+        ".g\u200cit/hooks/post-checkout": (b"#!/bin/sh\n", 10, sha(b"#!/bin/sh\n")),
+        "Node_Modules/y.js": (b"x", 1, sha(b"x")),
         ".sekimore-sync-evil.tmp": (b"x", 1, sha(b"x")),
         "._evil": (b"x", 1, sha(b"x")),
         "hostlink/pwn.txt": (b"pwned\n", 6, sha(b"pwned\n")),
@@ -70,7 +77,8 @@ def main():
         "suid.txt": (b"#!/bin/sh\n", 10, sha(b"#!/bin/sh\n")),
     }
     entries = {p: ["f", s[1], 1, 1, p == "suid.txt", s[2]] for p, s in files.items()}
-    for d in ("sub", "a", "hostlink", ".git", ".git/hooks", "node_modules"):
+    for d in ("sub", "a", "hostlink", ".git", ".git/hooks", "node_modules", ".GIT", ".GIT/hooks", "sub/.Git",
+              ".g\u200cit", ".g\u200cit/hooks", "Node_Modules"):
         entries[d] = ["d", 0, 0, 0, False, None]
     entries["link"] = ["l", 0, 1, 2, False, None]
     entries["fifo"] = ["o", 0, 1, 3, False, None]
@@ -88,6 +96,11 @@ def main():
             wf.write(struct.pack(">I", 0x7FFFFFFF))
             wf.flush()
             time.sleep(3600)
+        if a.behavior == "nested":
+            b = b"[" * 100000
+            wf.write(struct.pack(">I", len(b)) + b)
+            wf.flush()
+            continue
         if a.behavior == "garbage":
             wf.write(struct.pack(">I", 10) + b"not json!!")
             wf.flush()

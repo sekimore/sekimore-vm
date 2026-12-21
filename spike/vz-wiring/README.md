@@ -321,32 +321,39 @@ version is put back on the next pass and the host's goes to history.
 |---|---|---|
 | The host gets only regular files and directories | only types file and dir are applied; modes are 644 / 755 (444 / 555 for vm-to-host) whatever the VM says; links, devices, FIFOs, sockets in the VM are reported and skipped | `sync.hostile.*`, `sync.evil.lies.mode`, `sync.final.host-tree` |
 | Names stay inside the folder | every path from the VM is checked per component (not empty, `.`, `..`; no `/`, NUL, control characters; ≤ 255 bytes; UTF-8); every operation walks from the folder's directory fd with `O_NOFOLLOW` at each step, so no link is followed, the VM's or one the host user made | `sync.evil.*`, `sync.hostile.host-link`, `sync.hostile.canary` |
-| Atomic writes; a file being written waits | temp file in the same directory (`.sekimore-sync-*`), fsync, sha256 checked against the scan, compare-and-swap against the target as it was scanned, rename. Temp files are removed on any error and swept at start. A path is acted on only when it looks the same in two scans in a row on both sides | `sync.editor.*`, `sync.cut.*` |
+| Atomic writes; a file being written waits | temp file in the same directory (`.sekimore-sync-*`), fsync, sha256 checked against the scan, compare-and-swap against the target as it was scanned, then a hard link into place (a file saved there in between is never replaced) and the directory fsynced. Temp files are removed on any error and swept at start. A path is acted on only when it looks the same in two scans in a row on both sides: a writer that pauses longer than one interval can still be caught half-way (the product's change notifications and a longer quiet time would narrow this) | `sync.editor.*`, `sync.cut.*` |
 | Three-way, never overwrite | `base.json` holds the last synced (type, sha256, exec bit) of each path; mtimes are never compared across sides. A change on one side is applied; a change on both keeps both: the name holds the VM's version, `<stem>.sync-conflict-<time>-host<ext>` the host's (both sides get both). Deleted on one side and edited on the other: the edit wins | `sync.conflict.*` |
 | History instead of loss | a replaced or deleted file on the host moves to `sync-state/<name>/history/<time>/<path>`; the agent does the same in the VM (`/srv/sync-trash`). Not pruned in the spike | `sync.mass.approved-to-history`, `sync.vm-to-host.history` |
-| A mass delete or rewrite pauses | more than `--mass` (200) deletes or rewrites aimed at one side in one pass: that pair stops and `paused.json` says why, until `folders.py approve --state … --folder work` (apply: into history) or `--restore` (put the deleted files back from the other side) | `sync.mass.*` |
-| Name collisions are reported | case (casefold), Unicode (NFC), names Windows forbids (`CON`, `aux.txt`, `<>:"\|?*`, a trailing dot or space) and control characters: listed under `skipped` in `status.json`, not synced. A function of the names alone, so the same on every host OS | `sync.names.*` |
-| `.git`, `node_modules` not on the host | excluded on both sides, also when an agent lists them anyway (with `.DS_Store`, `._*`). git runs in the VM only: `.git` (hooks, `core.fsmonitor`) would run commands on the host | `sync.exclude.*`, `sync.evil.lies` |
+| A mass delete or rewrite pauses | more than `--mass` (200) deletes or rewrites aimed at one side, in one pass or added up over 10 minutes: that pair stops and `paused.json` says why, until `folders.py approve --state … --folder work` (apply: into history) or `--restore` (undo it: the side that still has the synced version wins, so deleted files come back and rewritten ones are put back, the rewritten copies kept in history or the VM's trash). An approval is bound to that pause and its counts: anything larger pauses again | `sync.mass.*` |
+| Name collisions are reported | case (casefold), Unicode (NFC, and the code points HFS+ ignores), names Windows forbids (`CON`, `aux.txt`, `<>:"\|?*`, a trailing dot or space) and control characters: listed under `skipped` in `status.json`, not synced. A function of the names alone, so the same on every host OS | `sync.names.*` |
+| `.git`, `node_modules` not on the host | excluded on both sides, compared case-insensitively (`.GIT/hooks` would open the real `.git/hooks` on a Mac), also when an agent lists them anyway (with `.DS_Store`, `._*`). git runs in the VM only: `.git` (hooks, `core.fsmonitor`) would run commands on the host | `sync.exclude.*`, `sync.evil.lies` |
 
 ### Choices
 
 - **The agent is not trusted.** A VM root can replace it (the lesson of #4), so the host checks
   every listing entry, path, size and hash, and drops the link on a protocol breach, an oversized
-  frame or a stall (`--io-timeout`), then reconnects. `evil.py` plays that root seven ways:
-  a listing of bad names and types with contents that do not match it, a reply for another
-  path, a 1 TiB size, a 2 GiB frame, non-JSON, silence, another protocol version.
+  frame, a stall (`--io-timeout`, for reads and writes alike: the link is non-blocking) or a
+  trickle (every frame and file must also arrive at 1 MiB/s overall), then reconnects. `evil.py` plays that root eight ways:
+  a listing of bad names and types (and `.GIT/hooks`, `sub/.Git/config`, `.g<U+200C>it`) with contents
+  that do not match it, a reply for another
+  path, a 1 TiB size, a 2 GiB frame, non-JSON, deeply nested JSON, silence, another protocol version.
 - **Polling** on both sides (1 s), and two equal scans before acting: a change shows on the other
   side in about two intervals. The agent answers "same" when its listing has not changed. The
   product would use the OS's change notifications (FSEvents, inotify, ReadDirectoryChangesW).
 - **One link per VM**, every sync pair over it. `--connect unix:PATH` (vfkit's vsock socket) or
   `cmd:COMMAND` (a child's stdin/stdout: the Linux tests, the hostile agent over ssh).
 - History is a rename, so the state dir must be on the host folder's file system (refused otherwise).
+  `base.json` is fsynced; one that cannot be read stops the start (an empty base would bring
+  deleted files back).
+- A directory that cannot be read (macOS privacy prompts, `chmod 000`) is reported and left
+  alone on both sides, not taken for empty.
 - File contents are the VM's, whatever they are: a synced `Makefile` or `.vscode/tasks.json` runs
   code when a tool on the host trusts the folder. Keeping `.git` out removes the case where git
   itself would.
 - The host side runs on macOS's python3 (3.9), standard library only; the Linux checks run it on 3.9.
 - **VM stopped mid-transfer**: a 512 MiB file in flight to the host is cut three ways:
-  `kill -STOP` of app-a's vfkit (the link stalls: the read times out after 10 s), the agent
+  `kill -STOP` of app-a's vfkit (the link stalls: the read times out after 10 s; also while the
+  host sends a file to the VM), the agent
   killed (`systemctl kill`, its unit restarts it), and at the very end `kill -KILL` of app-a's
   vfkit. Each time: no partial file on the host, the temp file gone. After the first two the file
   then arrives whole. A resume after a real VM restart is not covered: the kit cannot restart a VM

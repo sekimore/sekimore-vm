@@ -198,9 +198,9 @@ def write_config(path, folders):
 # ---- the checks ------------------------------------------------------------------------------------
 
 def t_platform():
-    need = [os.open, os.stat, os.mkdir, os.unlink, os.rmdir, os.rename]
+    need = [os.open, os.stat, os.mkdir, os.unlink, os.rmdir, os.rename, os.link]
     miss = [f.__name__ for f in need if f not in os.supports_dir_fd] + ([] if os.listdir in os.supports_fd else ["listdir(fd)"])
-    check("sync.platform.dir-fd", not miss, "python %s: dir_fd for open/stat/mkdir/unlink/rmdir/rename, listdir(fd)" % sys.version.split()[0],
+    check("sync.platform.dir-fd", not miss, "python %s: dir_fd for open/stat/mkdir/unlink/rmdir/rename/link, listdir(fd)" % sys.version.split()[0],
           "missing: %s" % ", ".join(miss))
 
 
@@ -256,6 +256,13 @@ def t_initial(d):
     else:
         missing = [p for p in want if p not in got][:3]
         row("sync.initial", "FAIL", "%d of %d entries after %ds; missing e.g. %s" % (len(got), len(want), A.initial_timeout, missing))
+    vm("mkdir -p %s %s && printf '[core]\\n' > %s && echo 1 > %s" % (
+        vq(vpath("case/.Git")), vq(vpath("case/Node_Modules")), vq(vpath("case/.Git/config")), vq(vpath("case/Node_Modules/a.js"))))
+    settle()
+    hc = os.path.join(A.host, "case")
+    check("sync.exclude.case", os.path.isdir(hc) and not os.listdir(hc),
+          "case/.Git and case/Node_Modules made in the VM are excluded like .git and node_modules (a case-insensitive host would open the real ones)",
+          "on the host: %s" % (os.listdir(hc) if os.path.isdir(hc) else "no case/"))
     for x in (".git", "node_modules"):
         found = [r for r, ds, fs in os.walk(A.host) if x in ds or x in fs]
         rc, out = vm("test -e %s && echo yes" % vq(vpath(rel + "/" + x)))
@@ -501,7 +508,8 @@ def t_many(d):
           "paused: %s, %d of %d on the host" % (status("work").get("paused"), left, n))
     settle()
     check("sync.mass.held", len(os.listdir(hp)) == n, "still all %d on the host %.0fs later" % (n, 3 * A.interval))
-    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work"], check=True)
+    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work"],
+                   check=True, stdout=subprocess.DEVNULL)
     t = wait(lambda: not os.path.exists(hp) and not status("work").get("paused"), 120, 0.5)
     hist = history_files("work", "many")
     intact = all(rd(p) == b"%d\n" % int(os.path.basename(p)[1:6]) for p in hist)
@@ -516,9 +524,31 @@ def t_many(d):
     vn = vm("ls %s | grep -c '^f'" % vq(vpath("many-h")))[1].strip()
     check("sync.mass.host-delete-pauses", t is not None and vn == str(n), "rm -rf of %d files on the host: paused, all %s still in the VM" % (n, vn),
           "paused: %s; VM has %s" % (status("work").get("paused"), vn))
-    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work", "--restore"], check=True)
+    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work", "--restore"],
+                   check=True, stdout=subprocess.DEVNULL)
     t = wait(lambda: len(os.listdir(hm)) == n and not status("work").get("paused"), 300, 0.5)
     check("sync.mass.restore", t is not None, "approve --restore: all %d back on the host from the VM in %.1fs" % (n, t or 0))
+    settle()
+
+    # a mass rewrite in the VM (ransomware-like): paused; restore puts the synced versions back in
+    # the VM and keeps the rewritten ones in its trash
+    code = "import os,sys\nd=sys.argv[1]\nfor f in os.listdir(d): open(os.path.join(d,f),'w').write('encrypted\\n')\n"
+    vm("python3 -c %s %s" % (vq(code), vq(vpath("many-h"))))
+    t = wait(lambda: status("work").get("paused"), 60, 0.5)
+    same = rd(os.path.join(hm, "f00000.txt")) == b"0\n"
+    check("sync.mass.vm-rewrite-pauses", t is not None and same, "%d files rewritten in the VM: paused, the host still has the old contents" % n,
+          "paused: %s; host f00000.txt=%r" % (status("work").get("paused"), rd(os.path.join(hm, "f00000.txt"))))
+    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work", "--restore"],
+                   check=True, stdout=subprocess.DEVNULL)
+
+    def vm_clean():
+        return vm("grep -l encrypted %s/* | wc -l" % vq(vpath("many-h")))[1].strip() == "0"
+
+    t = wait(lambda: vm_clean() and not status("work").get("paused"), 300, 1)
+    tr = vm("grep -rl encrypted %s | wc -l" % vq(A.vm_trash), root=True)[1].strip()
+    check("sync.mass.rewrite-restore", t is not None and tr.isdigit() and int(tr) >= n,
+          "approve --restore: the VM has the synced versions again, the %s rewritten ones are in its trash" % tr,
+          "VM clean: %s; rewritten files in the VM's trash: %s" % (vm_clean(), tr))
 
 
 def t_vm_to_host():
@@ -599,6 +629,24 @@ def t_cuts(d):
         want, rel = r
         t = wait(lambda: hashlib.sha256(rd(os.path.join(A.host, rel))).hexdigest() == want, 600, 1)
         check("sync.cut.agent-kill.resumes", t is not None, "after the agent came back: %s arrived whole (sha256) in %.1fs" % (rel, t or 0))
+    if A.freeze and A.thaw:
+        # host -> VM: the VM stops while the host sends; the host must not block on the write
+        rel = "big/h1.bin"
+        data = os.urandom(A.big_mb << 20)
+        logf = os.path.join(A.state, "folders.log")
+        n0 = rd(logf).count(b"link: LinkError")
+        wr(os.path.join(A.host, rel), data)
+        want = hashlib.sha256(data).hexdigest()
+        time.sleep(2 * A.interval + 0.3)  # two equal scans: the transfer starts about now
+        subprocess.run(A.freeze, shell=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        t = wait(lambda: rd(logf).count(b"link: LinkError") > n0, A.io_timeout + 30, 0.5)
+        subprocess.run(A.thaw, shell=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if t is None:
+            row("sync.cut.freeze-put", "INFO", "not measured: the %d MiB transfer to the VM was not caught in flight" % A.big_mb)
+        else:
+            row("sync.cut.freeze-put", "PASS", "the VM stopped while the host sent %s: the host gave up on the link after %.1fs instead of blocking" % (rel, t))
+        t = wait(lambda: vm("sha256sum %s" % vq(vpath(rel)))[1].split()[:1] == [want], 300, 2)
+        check("sync.cut.freeze-put.resumes", t is not None, "after the VM continued: %s arrived whole (sha256) in the VM" % rel)
     rc, out = vm("find %s %s -name '%s*' | head -n 3" % (vq(A.vm_root), vq(A.vm_trash), core.TMP_PREFIX), root=True)
     check("sync.cut.vm-clean", rc == 0 and not out.strip(), "no temp files left in the VM", "VM: %s" % out.strip()[:200])
 
@@ -606,7 +654,8 @@ def t_cuts(d):
 def t_final():
     bad = bad_entries(A.host) + bad_entries(A.host + "-build")
     check("sync.final.host-tree", not bad, "both host folders hold only regular files and dirs, no set-id bits, no temp files", "found: %s" % bad[:5])
-    junk = [n for n in os.listdir(os.path.dirname(A.host)) if n not in (os.path.basename(A.host), os.path.basename(A.host) + "-build", "evil-" + A.vm)]
+    junk = [n for n in os.listdir(os.path.dirname(A.host)) if n not in (os.path.basename(A.host), os.path.basename(A.host) + "-build")
+            and not n.startswith("evil-")]
     check("sync.final.nothing-else", not junk, "nothing else appeared next to the host folders", "found: %s" % junk)
 
 
@@ -616,18 +665,24 @@ def t_evil():
     if not A.evil:
         row("sync.evil", "INFO", "not measured (no --evil command)")
         return
-    host = os.path.join(os.path.dirname(A.host), "evil-" + A.vm)
-    state = A.state + "-evil"
     outside = os.path.join(A.work, "sync-outside")
     os.makedirs(outside, exist_ok=True)
-    os.makedirs(host, exist_ok=True)
-    if not os.path.lexists(os.path.join(host, "hostlink")):
-        os.symlink(A.canary, os.path.join(host, "hostlink"))
-    cfg = os.path.join(A.work, "sync-evil.json")
-    write_config(cfg, [{"name": "evil", "vm": "/srv/evil", "host": host, "driver": "sync"}])
     before = tree_digest(A.canary)
     home_before = sorted(os.listdir(os.path.expanduser("~")))
-    for beh, want_rc in (("lies", 0), ("swap", 3), ("bigsize", 3), ("frame", 3), ("garbage", 3), ("stall", 3), ("oldproto", 3)):
+    # each behaviour on a fresh host folder and state, so each one is asked for files again;
+    # the log must show the host dropping the link for that reason
+    expect = {"lies": (4, ""), "swap": (3, "expected 'badhash.txt'"), "bigsize": (3, "size 1099511627776"),
+              "frame": (3, "frame of 2147483647"), "garbage": (3, "bad frame: Expecting value"),
+              "nested": (3, "bad frame: RecursionError"), "stall": (3, "no data for 5.0s"),
+              "oldproto": (3, "another protocol")}
+    for beh, (want_rc, why) in expect.items():
+        host = os.path.join(os.path.dirname(A.host), "evil-%s-%s" % (A.vm, beh))
+        state = A.state + "-evil-" + beh
+        os.makedirs(host, exist_ok=True)
+        if not os.path.lexists(os.path.join(host, "hostlink")):
+            os.symlink(A.canary, os.path.join(host, "hostlink"))
+        cfg = os.path.join(A.work, "sync-evil-%s.json" % beh)
+        write_config(cfg, [{"name": "evil", "vm": "/srv/evil", "host": host, "driver": "sync"}])
         t0 = time.time()
         try:
             p = subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "run", "--config", cfg, "--state", state,
@@ -640,12 +695,12 @@ def t_evil():
         listed = sorted(os.listdir(host))
         # what an honest listing among the lies may bring: two empty dirs, ok.txt and suid.txt (as 755)
         allowed = ["a", "hostlink", "ok.txt", "sub", "suid.txt"]
-        ok = rc in (want_rc, 4) and (listed == allowed if beh == "lies" else set(listed) <= set(allowed)) \
+        ok = rc == want_rc and why in out and (listed == allowed if beh == "lies" else set(listed) <= set(allowed)) \
             and not os.listdir(outside) and not bad_entries_but_link(host) \
             and all(not os.listdir(os.path.join(host, x)) for x in ("a", "sub") if os.path.isdir(os.path.join(host, x)))
-        last = [ln for ln in out.splitlines() if "link:" in ln or "refused" in ln][-1:] or out.splitlines()[-1:]
-        check("sync.evil.%s" % beh, ok, "rc %d in %.1fs; on the host: %s; %s" % (rc, time.time() - t0, " ".join(listed), last[0][9:] if last else ""),
-              "rc %d; on the host: %s; outside: %s; %s" % (rc, listed, os.listdir(outside), out.strip()[-200:]))
+        last = [ln for ln in out.splitlines() if "link:" in ln or "refused" in ln][-1:]
+        check("sync.evil.%s" % beh, ok, "rc %d in %.1fs; on the host: %s%s" % (rc, time.time() - t0, " ".join(listed), (": " + last[0][9:]) if last else ""),
+              "rc %d (want %d, %r); on the host: %s; outside: %s; %s" % (rc, want_rc, why, listed, os.listdir(outside), out.strip()[-200:]))
         if beh == "lies":
             sk = status_at(state, "evil").get("skipped", {})
             check("sync.evil.lies.ok-control", rd(os.path.join(host, "ok.txt")) == b"fine\n",

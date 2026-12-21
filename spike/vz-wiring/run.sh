@@ -312,6 +312,7 @@ if [ "$SHARE" = 1 ]; then
 fi
 if [ "$SYNC" = 1 ]; then
   [ "$SHARE" = 1 ] && die "SYNC=1 and SHARE=1 both use app-a's work folder: run one at a time"
+  case $W in *"'"*) die "SPIKE_WORK must not contain a single quote with SYNC=1 (it goes into ssh command lines): $W" ;; esac
   case " $APPS " in *" app-a "*) ;; *) die "SYNC=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
   hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"
 fi
