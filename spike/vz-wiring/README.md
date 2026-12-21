@@ -669,7 +669,7 @@ SUSPEND=1 ./run.sh   # the gw VM and app-a only, then step 9; about 10 minutes m
     reads and drops what the gw VM sends on it.
   - The serial log is appended to on a restore, not truncated.
 - **Devices.** Apple's documentation was not reachable from here. The `suspend.validate` row
-  is the answer.
+  is the answer. It is read right after the app VMs start, and the run stops there when vz says no.
   - tart, in its suspendable mode
     ([Run.swift](https://github.com/cirruslabs/tart/blob/main/Sources/tart/Commands/Run.swift),
     [VM.swift](https://github.com/cirruslabs/tart/blob/main/Sources/tart/VM.swift)), leaves out
@@ -699,6 +699,9 @@ SUSPEND=1 ./run.sh   # the gw VM and app-a only, then step 9; about 10 minutes m
   file became a conflict copy, which is a doubled change. `test/suspend_test.py` showed this.
   folders.py now remembers what it sent and has not had answered. On the next scan, a VM file
   that matches what was sent is taken as the host's version.
+  - It remembers this in memory only. If folders.py restarts while the VM is suspended, the
+    conflict copy comes back. A product's `suspend` should stop the sync cleanly (no put in
+    flight) before it saves.
 - **The guest agent.** Its waits use `CLOCK_MONOTONIC` and its frames have deadlines. A jump in the
   clock answers a wait at once or drops a half-read frame. A clock that stands still is ended by
   the host's next request. A new link replaces the old one (unit-tested).
@@ -730,7 +733,7 @@ the guest clock has to be set after a resume. Other projects do it with qemu-gue
 ### For the product (Issue #26, step 5)
 
 The kit is what `suspend <project>` and `resume` would do:
-- save, then let the process exit;
+- stop the sync cleanly, save, then let the process exit;
 - restore with the same identifier, store, MACs and cable;
 - reconnect the host's links, then set the guest clock.
 

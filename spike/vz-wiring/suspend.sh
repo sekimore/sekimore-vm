@@ -26,6 +26,24 @@ suspend_prepare() {
   hres prereq.suspend INFO "SUSPEND=1: one zone VM (app-a, ${APP_MEM} MiB, $_r) with the folder sync and dev, suspended ${SUSPEND_CYCLES:-2} times for ${SUSPEND_HOLD:-60}s each"
 }
 
+# suspend_validate: right after the app VMs start. vz's answer to ValidateSaveRestoreSupport is in
+# app-a's vfkit log at once; when it is no, stop here, before the long guest setup.
+suspend_validate() {
+  _l="$W/run/app-a.vfkit.log" _v=
+  for _ in $(seq 1 120); do
+    _v=$(grep -a 'sekimore-vm: save/restore support: ' "$_l" 2>/dev/null | tail -n 1 | sed 's/.*save\/restore support: //; s/"$//')
+    [ -n "$_v" ] && break
+    sleep 0.5
+  done
+  case $_v in
+    true) hres suspend.validate PASS "vz can save this configuration (ValidateSaveRestoreSupport)" ;;
+    "") hres suspend.validate FAIL "no 'save/restore support' line in $_l within 60s: is app-a running the patched vfkit?"
+        exit 1 ;;
+    *) hres suspend.validate FAIL "vz: $_v"
+       exit 1 ;;
+  esac
+}
+
 # suspend_cleanup: a run cut short (finish, clean)
 suspend_cleanup() {
   pkill -f "suspend_check.py --work $W" 2>/dev/null

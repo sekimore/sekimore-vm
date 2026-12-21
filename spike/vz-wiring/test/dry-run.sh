@@ -324,7 +324,7 @@ check "mem: not together with NAMES=1" '[ $rc13 = 1 ] && grep -q "MEM=1 runs alo
 
 # SUSPEND=1 (Issue #26), one app VM: vfkit-suspend.patch is applied to the stand-in source tree
 # (extended with the old side of its hunks) and built with shims/go; app-a's stand-in vfkit saves
-# (state file, SIGSTOP of the real sync agent behind its vsock proxy, exit) and the launcher
+# (state file, SIGSTOP of the real guest agent behind its vsock proxy, exit) and the launcher
 # restores it from the file on the same cable end; test/fake-vm-exec.sh stands in for ssh
 bash "$kit/run.sh" clean > /dev/null 2>&1
 python3 - "$kit/vfkit-suspend.patch" "$vs" <<'PY'
@@ -381,6 +381,17 @@ check "suspend: while suspended no ssh; the old session ends" 'grep -q "^| suspe
 check "suspend: the host changes made while suspended are in the VM, once" '[ "$(cat "$sv/work/suspend/c2/host-during-3.txt")" = "c2 host-during 3" ] && [ ! -e "$sv/work/suspend/c1/host-before-2.txt" ] && ! find "$sv/work" "$W/sync/app-a" -name "*.sync-conflict-*" | grep -q .'
 check "suspend: no FAIL rows" '! grep -q "^| [^|]* | FAIL |" "$SS"'
 check "suspend: no sync check, no host process left" '! grep -q "^| sync\.\(initial\|conflict\)" "$SS" && ! pgrep -f "folders.py run --config $W/" >/dev/null && ! pgrep -f "suspend_check.py --work $W" >/dev/null'
+# vz says no: the run stops right after the app VMs start, before the guest setup
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e
+FAKE_NO_SPIKE_LOG=1 SUSPEND=1 MEM_VFKIT_SHA256=$vf_sum FAKE_SYNC_BASE="$sv/work" \
+  FAKE_SAVE_SUPPORT="no: Error Domain=VZErrorDomain Code=2 \\\"Invalid virtual machine configuration.\\\"" \
+  bash "$kit/run.sh" < /dev/null > "$tmp/outs5.log" 2>&1
+rcs5=$?
+set -e
+pkill -KILL -f "sync.py agent --unix $W/run/" 2>/dev/null || true
+SS5=$(find "$RS" -name summary.md | sort | tail -1)
+check "suspend: vz refuses to save: FAIL row with its error, stopped before the guest setup" '[ $rcs5 = 1 ] && [ "$SS5" != "$SS" ] && grep -q "^| suspend.validate | FAIL | vz: no: Error Domain=VZErrorDomain Code=2" "$SS5" && ! grep -q "^| app-a.done |" "$SS5" && ! grep -q "^| suspend.c1" "$SS5"'
 set +e; SUSPEND=1 SYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outs2.log" 2>&1; rcs2=$?
 SUSPEND=1 MEM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outs3.log" 2>&1; rcs3=$?
 SUSPEND=1 FAKE_MACOS=13.6 bash "$kit/run.sh" < /dev/null > "$tmp/outs4.log" 2>&1; rcs4=$?; set -e

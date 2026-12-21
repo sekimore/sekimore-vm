@@ -554,6 +554,10 @@ def launch(args):
             if os.path.exists(trig):
                 state = read(trig).decode().strip()
                 os.unlink(trig)
+                if not state:
+                    # an empty path would boot it fresh: a new store and a closed cable end
+                    log("%s: %s is empty, not restored" % (vm, trig))
+                    continue
                 log("%s: restore from %s (%d frames from the gw VM dropped while it was down)" % (vm, state, dropped.pop(vm, 0)))
                 for port in vsock_ports(vm):
                     unlink_quiet(sock_path(work, vm, port))  # a vfkit killed hard leaves them

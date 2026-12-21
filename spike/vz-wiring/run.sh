@@ -620,6 +620,7 @@ for wn in $WIRES; do
   mkiso "$vm"
 done
 touch "$W/run/start-apps"
+[ "$SUSPEND" = 1 ] && suspend_validate
 
 
 for vm in $APPS; do

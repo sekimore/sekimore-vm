@@ -409,17 +409,6 @@ class AgentClock(unittest.TestCase):
 
 
 class Parsing(unittest.TestCase):
-    def test_support_line(self):
-        log = ('time="2026-12-21T10:00:00+09:00" level=info msg="sekimore-vm: save/restore support: no: '
-               'Error Domain=VZErrorDomain Code=2 \\"Invalid virtual machine configuration.\\""\n')
-        ok, text = suspend_check.support_line(log)
-        self.assertFalse(ok)
-        self.assertIn("VZErrorDomain Code=2", text)
-        self.assertEqual(suspend_check.support_line('level=info msg="sekimore-vm: save/restore support: true"\n'),
-                         (True, "true"))
-        self.assertEqual(suspend_check.support_line("sekimore-vm: save/restore support: true\n"), (True, "true"))
-        self.assertIsNone(suspend_check.support_line("nothing\n")[0])
-
     def test_restored_ms(self):
         log = "sekimore-vm: restored in 900 ms, resumed in 4 ms\nx\nsekimore-vm: restored in 812 ms, resumed in 3 ms\n"
         self.assertEqual(suspend_check.restored_ms(log), (812, 3))

@@ -99,20 +99,7 @@ def gone_at(pids, t0, timeout):
 
 # ---- parsing (unit-tested in test/suspend_test.py) ---------------------------------------------
 
-SUPPORT_RE = re.compile(r"sekimore-vm: save/restore support: (.*?)\"?$")
 RESTORED_RE = re.compile(r"sekimore-vm: restored in (\d+) ms, resumed in (\d+) ms")
-
-
-def support_line(log):
-    """the last 'save/restore support' line of a vfkit log: (True | False | None, text)"""
-    found = None
-    for ln in log.splitlines():
-        m = SUPPORT_RE.search(ln)
-        if m:
-            found = m.group(1).strip()
-    if found is None:
-        return None, "no 'save/restore support' line in the vfkit log"
-    return found == "true", found
 
 
 def restored_ms(log):
@@ -201,12 +188,6 @@ def fmt_skew(s):
 
 
 def setup():
-    ok, text = support_line(read(os.path.join(A.run, A.vm + ".vfkit.log")))
-    if ok is None:
-        row("suspend.validate", "FAIL", "%s: is app-a running the patched vfkit?" % text)
-    else:
-        check("suspend.validate", ok, "vz can save this configuration (ValidateSaveRestoreSupport)",
-              "vz: %s" % text)
     cfg = os.path.join(A.work, "suspend-folders.json")
     sc.write_config(cfg, [{"name": "work", "vm": A.vm_root, "host": A.host, "driver": "sync",
                            "options": {"direction": "two-way"}}])
@@ -312,20 +293,29 @@ def cycle(c, d):
     suspended_for = time.time() - t0
 
     # ---- resume
+    restores0 = len(RESTORED_RE.findall(read(os.path.join(A.run, A.vm + ".vfkit.log"))))
     t0 = time.time()
-    with open(os.path.join(A.run, "restore-" + A.vm), "w") as f:
+    # written whole, then renamed: the launcher must never read a half-written trigger
+    trig = os.path.join(A.run, "restore-" + A.vm)
+    with open(trig + ".tmp", "w") as f:
         f.write(state + "\n")
+    os.replace(trig + ".tmp", trig)
     t = sc.wait(lambda: (pid_of(A.vm + ".pid") or vfkit_pid) != vfkit_pid, 60, 0.2)
     new_pid = pid_of(A.vm + ".pid")
     ready = sc.wait(lambda: sc.vm("true", timeout=10)[0] == 0, A.resume_timeout, 0.5) if t is not None else None
     at_ready = time.time()
     t_ready = at_ready - t0
-    log = read(os.path.join(A.run, A.vm + ".vfkit.log"))
-    ms = restored_ms(log)
+    vlog = os.path.join(A.run, A.vm + ".vfkit.log")
+    # the log line can trail the first ssh by a moment
+    sc.wait(lambda: len(RESTORED_RE.findall(read(vlog))) > restores0, 5, 0.2)
+    log = read(vlog)
+    ms = restored_ms(log) if len(RESTORED_RE.findall(log)) > restores0 else None
     if ready is None:
         tail = " / ".join(log.strip().splitlines()[-3:])[-250:]
-        row(n + ".resume", "FAIL", "no ssh into the VM %.0fs after the restore was asked (%s); vfkit log: %s" % (
-            t_ready, "vfkit pid %s %s" % (new_pid, "running" if new_pid and mem.alive(new_pid) else "not running"), tail))
+        row(n + ".resume", "FAIL", "no ssh into the VM %.0fs after the restore was asked (%s; %s); vfkit log: %s" % (
+            t_ready, "vfkit pid %s %s" % (new_pid, "running" if new_pid and mem.alive(new_pid) else "not running"),
+            "vz restored it (%d ms), so the VM runs but ssh over vsock does not answer" % ms[0] if ms
+            else "vz did not report a restore", tail))
         sess.kill()
         return False
     check(n + ".resume", True, "ready (a new ssh over vsock) %.1fs after the restore was asked; vz: restored in %s ms, resumed in %s ms; suspended %.0fs" % (
