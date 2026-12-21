@@ -17,7 +17,8 @@ SPIKE_WIRES="a" (env) keeps only those wires. SHARE=1 (env, Issue #4): app-a als
 folder share: vsock 2049 (nfsd) and 20048 (mountd), a virtio-fs dir (vm/app-a/vfs) for the timing
 comparison (not with SHARE_VIRTIOFS=0), guest/share/ and SHARE_* in its env. SYNC=1 (env, Issue
 #14): app-a also gets the sync agent on vsock 7000, guest/sync/ (and guest/share/hostile.sh) and
-SYNC_* in its env. MEM=1 (env, Issue #8): app-a gets a virtio-balloon device (and, with
+SYNC_* in its env. NAMES=1 (env, Issue #5): every app VM also gets names-agent.py on vsock
+NAMES_VSOCK (7100), guest/names/ and NAMES_* in its env. MEM=1 (env, Issue #8): app-a gets a virtio-balloon device (and, with
 --balloon-vfkit, that vfkit and its REST socket run/app-a-rest.sock to set the balloon's target),
 app-b stays as it is (the control), app-c gets MEM_SMALL_MEM MiB and swap on zram; every app VM
 gets guest/mem-guest.sh; the launcher starts the VMs one at a time and writes the pid of each
@@ -57,6 +58,8 @@ SHARE_PORTS = [2049, 20048]
 SYNC = os.environ.get("SYNC") == "1"
 SYNC_VM = "app-a"
 SYNC_PORT = 7000
+NAMES = os.environ.get("NAMES") == "1"
+NAMES_VSOCK = int(os.environ.get("NAMES_VSOCK", "7100"))
 SYNC_REPO_URL = os.environ.get("SYNC_REPO_URL", "https://github.com/git/git.git")
 MEM = os.environ.get("MEM") == "1"
 # MEM=1: one VM per way of giving memory back, compared in the same run
@@ -138,6 +141,8 @@ def vsock_ports(vm):
         ports += SHARE_PORTS
     if SYNC and vm == SYNC_VM:
         ports += [SYNC_PORT]
+    if NAMES:
+        ports += [NAMES_VSOCK]
     return ports
 
 
@@ -230,6 +235,9 @@ def seed(args):
                 sys.exit("--sync-canary is required with SYNC=1")
             env += [("SYNC", "1"), ("SYNC_PORT", SYNC_PORT), ("SYNC_CANARY", args.sync_canary),
                     ("SYNC_CANARY_REL", args.sync_canary_rel), ("SYNC_REPO_URL", SYNC_REPO_URL)]
+        if NAMES:
+            env += [("NAMES", "1"), ("NAMES_VSOCK", NAMES_VSOCK), ("NAMES_PORTS", os.environ.get("NAMES_PORTS", "")),
+                    ("NAMES_POLL", os.environ.get("NAMES_POLL", "0.25"))]
         if MEM:
             env += [("MEM", "1"), ("MEM_ZRAM", "1" if vm == MEM_SMALL_VM else "0"),
                     ("MEM_ZRAM_MIB", os.environ.get("MEM_ZRAM_MIB", "1024"))]
@@ -241,6 +249,10 @@ def seed(args):
                  file_entry("/opt/spike/dev/compose.yaml", read(os.path.join(GUEST, "dev", "compose.yaml")), "0644"),
                  file_entry("/opt/spike/dev/authorized_keys", (pubkey + "\n").encode(), "0644"),
                  file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
+        if NAMES:
+            for name, mode in (("names-agent.py", "0755"), ("names-setup.sh", "0755"), ("tiny-http.pl", "0644"),
+                               ("web.conf", "0644"), ("set.html", "0644")):
+                files.append(file_entry("/opt/spike/names/" + name, read(os.path.join(GUEST, "names", name)), mode))
         if share:
             for name, mode in (("share-setup.sh", "0755"), ("share-server.sh", "0755"), ("hostile.sh", "0755"),
                                ("workfs.c", "0644"), ("bench.py", "0755")):
