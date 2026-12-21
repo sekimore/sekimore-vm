@@ -40,6 +40,10 @@ chroot "$R" useradd -m -s /bin/bash -G sudo,docker debian
 echo 'debian ALL=(ALL) NOPASSWD:ALL' > "$R/etc/sudoers.d/90-debian"
 chmod 0440 "$R/etc/sudoers.d/90-debian"
 
+# the journal is in memory (journald.conf.d): no /var/log/journal. Its ACLs (systemd-tmpfiles)
+# stick on tmpfs, in the builder VM, but not on a container's overlayfs: the same bytes in both.
+rm -rf "$R/var/log/journal"
+
 # what must differ per VM is made at its first boot: machine-id, ssh host key, hostname
 : > "$R/etc/machine-id"
 rm -f "$R/var/lib/dbus/machine-id" "$R"/etc/ssh/ssh_host_*

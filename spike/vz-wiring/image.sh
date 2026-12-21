@@ -39,9 +39,9 @@ image_setup() {
   while read -r _k _s _st _d; do
     [ "$_k" = ROW ] && hres "setup$1.$_s" "$_st" "$_d"
   done < "$_o"
+  _key=$("$PY" "$HERE/image.py" key --lock "$IMAGE_LOCK")
   for _f in build-serial.log build.cmd build-vfkit.log; do
-    _p=$(find "$IMAGE_CACHE" -maxdepth 2 -name "$_f" 2>/dev/null | head -n 1)
-    [ -n "$_p" ] && cp "$_p" "$R/setup$1-$_f"
+    [ -f "$IMAGE_CACHE/$_key/$_f" ] && cp "$IMAGE_CACHE/$_key/$_f" "$R/setup$1-$_f"
   done
   [ $_rc = 0 ] || { tail -n 5 "$R/image-setup-$1.log"; return 1; }
   IMAGE_KERNEL=$(awk '$1 == "PATH" && $2 == "Image" { print $3 }' "$_o")
@@ -119,7 +119,9 @@ image_boot() {
     start_gvproxy || return 1
     wan_args=(--wan-sock "$WAN_SOCK")
   fi
-  touch "$W/run/start-apps"   # every VM at once, as a zone starts
+  # every VM together, as a zone starts (the launcher starts them a second or so apart, to tell
+  # their VirtualMachine processes apart)
+  touch "$W/run/start-apps"
   "$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" ${wan_args[@]+"${wan_args[@]}"} > "$W/run/launcher.log" 2>&1 &
   echo $! > "$W/run/launcher.pid"
   for vm in $VMS; do image_wait "$1" "$vm"; done
@@ -135,7 +137,9 @@ image_boot() {
     case $VZ_BEFORE in *" $p "*) continue ;; esac
     n=$p
     for vm in $VMS; do [ "$(cat "$W/run/$vm.xpc" 2>/dev/null)" = "$p" ] && n=$vm; done
-    hres "boot$1.mem.vz-xpc.$n" INFO "RSS $(( $(ps -o rss= -p "$p") / 1024 )) MiB, $(footprint_of "$p") after ${IMAGE_IDLE}s idle"
+    _rss=$(ps -o rss= -p "$p" 2>/dev/null | tr -d ' ')
+    [ -n "$_rss" ] || continue   # gone since pgrep
+    hres "boot$1.mem.vz-xpc.$n" INFO "RSS $(( _rss / 1024 )) MiB, $(footprint_of "$p") after ${IMAGE_IDLE}s idle"
   done
   for vm in $VMS; do
     if u=$(ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "free -m | awk '/^Mem:/ { print \"used \" \$3 \" MiB, buff/cache \" \$6 \" MiB, available \" \$7 \" MiB of \" \$2 }'" 2>/dev/null); then
@@ -161,7 +165,7 @@ image_run() {
   while [ $b -le "$IMAGE_BOOTS" ]; do
     # every boot after the first: setup again, which must take the cache
     [ $b -gt 1 ] && { image_setup $b || exit 1; }
-    image_boot $b
+    image_boot $b || exit 1
     b=$((b + 1))
   done
 }

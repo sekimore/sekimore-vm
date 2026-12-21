@@ -772,7 +772,10 @@ no cloud-init, no apt, no pull at boot. The run measures:
 | The same bytes on every Mac? (compare across Macs) | `setup1.build.sha256.*` |
 
 Boot 1 follows the first setup; boot 2 runs setup again (the cache) and boots every VM from
-fresh disks, as a new zone would.
+fresh disks, as a new zone would. The VMs start together (a second or so apart: the launcher
+tells their VirtualMachine processes apart that way); each is timed from its own vfkit's start.
+The cache is `IMAGE_CACHE` (default `~/sekimore-vm-spike/tuned`; `./run.sh clean` deletes it
+with the rest of the work dir).
 
 ### How the image is assembled
 

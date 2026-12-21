@@ -52,7 +52,10 @@ mkfs() {
   truncate -s "$3M" "$WORK/fs.img"
   E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH mke2fs -q -F -t ext4 -L sekimore-root -U "$4" -i 16384 -J size=32 \
     -E root_owner=0:0,hash_seed="$4",lazy_itable_init=0,nodiscard -d "$1" "$WORK/fs.img" || return 1
-  [ -b "$2" ] || { rm -f "$2" && truncate -s "$3M" "$2"; }   # a device is new and empty (image.py)
+  case $2 in
+    /dev/*) [ -b "$2" ] || { echo "$2 is not a block device"; return 1; } ;;   # new and empty (image.py)
+    *) rm -f "$2" && truncate -s "$3M" "$2" ;;   # a file (test/image-in-docker.sh)
+  esac
   dd if="$WORK/fs.img" of="$2" bs=1M conv=sparse,notrunc status=none || return 1
   rm -f "$WORK/fs.img"
 }

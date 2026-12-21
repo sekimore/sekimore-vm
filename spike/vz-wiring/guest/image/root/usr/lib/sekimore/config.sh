@@ -59,8 +59,9 @@ if ! blkid -p "$data" >/dev/null 2>&1; then
   mkfs.ext4 -q -L sekimore-data "$data" && fmt=" (formatted on this first boot in $(since "$t")s)"
 fi
 mkdir -p /var/lib/sekimore/data
-if mount -o noatime "$data" /var/lib/sekimore/data; then
-  res config PASS "config from $cfg, data disk $data on /var/lib/sekimore/data$fmt, at $(up)s"
-else
+if ! mount -o noatime "$data" /var/lib/sekimore/data; then
   res config FAIL "cannot mount the data disk $data"
+  console "SPIKE config.failed cannot mount the data disk $data"
+  exit 1   # docker.service requires this unit: no store on the root clone by mistake
 fi
+res config PASS "config from $cfg, data disk $data on /var/lib/sekimore/data$fmt, at $(up)s"

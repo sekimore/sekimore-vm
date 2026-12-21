@@ -18,6 +18,8 @@ cmdline=$($B cat /proc/cmdline)
 case " $cmdline " in
   *" sekimore.build=1 "*)
     out "build.start uptime=$(up)"
+    i=0
+    while { [ ! -b /dev/vda ] || [ ! -b /dev/vdb ]; } && [ $i -lt 100 ]; do $B sleep 0.05; i=$((i + 1)); done
     $B mkdir -p /work
     $B mount -t tmpfs -o mode=0755 tmpfs /work
     # the builder's userland is Debian's: bash, mmdebstrap, mke2fs

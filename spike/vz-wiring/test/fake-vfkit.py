@@ -43,6 +43,9 @@ if image:
             for d in disks:
                 with open(d.split("path=", 1)[1].split(",")[0], "r+b") as out:
                     out.write(b"fake ext4 from the builder")
+                    if os.environ.get("FAKE_BUILD_EMPTY") is None:
+                        out.seek(1080)
+                        out.write(b"\x53\xef")   # the ext4 magic image.py checks
             f.write(b"SEKIMORE ROW build.rootfs PASS 152 packages installed in 9s (fake)\r\n")
             if fail:
                 f.write(b"SEKIMORE ROW build.mmdebstrap FAIL see the lines above (fake)\r\n")

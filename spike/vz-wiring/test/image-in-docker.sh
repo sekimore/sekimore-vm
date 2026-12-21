@@ -141,6 +141,11 @@ if [ "${IMAGE_QEMU_BUILD:-0}" = 1 ]; then
   tr -d '\r' < "$tmp/qb/build-serial.log" | grep -a 'SEKIMORE' | sed 's/^/  | /'
   check "builder VM: built and powered off" 'grep -aq "SEKIMORE build exit=0" "$tmp/qb/build-serial.log"'
   check "builder VM: the same app image bytes as the container build" '[ "$(sha256sum < "$tmp/qb/app.raw" | cut -d" " -f1)" = "$(awk "/app.raw/ { print \$1 }" "$tmp/out/sha256.txt")" ]'
+  if [ -n "${IMAGE_TEST_KEEP:-}" ]; then   # a dir: both app images, to compare (debugfs, mount)
+    mkdir -p "$IMAGE_TEST_KEEP"
+    cp --sparse=always "$tmp/qb/app.raw" "$IMAGE_TEST_KEEP/vm-app.raw"
+    cp --sparse=always "$tmp/out/app.raw" "$IMAGE_TEST_KEEP/container-app.raw"
+  fi
 fi
 
 echo "image in docker: $fails failed"

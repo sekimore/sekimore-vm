@@ -524,6 +524,7 @@ def component_files():
     # the gateway's start script and its helpers, as the cloud-init runs use them
     for n in ("common.sh", "gw-setup.sh", "net-download.sh"):
         out["components/root/opt/spike/" + n] = os.path.join(GUEST, n)
+    out["image.py"] = os.path.abspath(__file__)
     out["build.sh"] = os.path.join(IMG, "build.sh")
     out["customize.sh"] = os.path.join(IMG, "customize.sh")
     out["init"] = os.path.join(IMG, "init")
@@ -533,6 +534,8 @@ def component_files():
 def cache_key(lock_path):
     h = hashlib.sha256()
     h.update(b"format %d\n" % FORMAT)
+    # the root filesystems' sizes are made into the image
+    h.update(("%s %s\n" % (os.environ.get("IMAGE_GW_ROOT_MB", "4096"), os.environ.get("IMAGE_APP_ROOT_MB", "2048"))).encode())
     with open(lock_path, "rb") as f:
         h.update(hashlib.sha256(f.read()).digest())
     for name, p in component_files().items():
@@ -746,6 +749,24 @@ def run_builder(vfkit, out_dir, timeout, cpus, mem):
     return (int(m.group(1)) if m else None), text
 
 
+def is_ext4(path):
+    """the ext4 superblock's magic (0xEF53 at byte 1080): the builder wrote a filesystem"""
+    with open(path, "rb") as f:
+        f.seek(1080)
+        return f.read(2) == b"\x53\xef"
+
+
+CACHE_MARK = ".sekimore-image-cache"
+
+
+def claim_cache(cache):
+    """the cache directory is ours to prune: made here, or marked by an earlier setup"""
+    if os.path.isdir(cache) and os.listdir(cache) and not os.path.exists(os.path.join(cache, CACHE_MARK)):
+        raise SystemExit("%s exists and is not an image cache (no %s): set IMAGE_CACHE" % (cache, CACHE_MARK))
+    os.makedirs(cache, exist_ok=True)
+    open(os.path.join(cache, CACHE_MARK), "a").close()
+
+
 def disk_usage(path):
     """bytes the file takes on disk (sparse files: less than their size)"""
     return os.stat(path).st_blocks * 512
@@ -765,7 +786,7 @@ def cmd_setup(args):
         row("image.setup", "PASS", "cached %s: no download, no build (%.1fs)" % (key, time.time() - t0))
         print_paths(out)
         return 0
-    os.makedirs(cache, exist_ok=True)
+    claim_cache(cache)
     need = sum(d["size"] for d in lock["debs"].values()) + lock["gateway"]["config"]["size"] + \
         sum(l["size"] for l in lock["gateway"]["layers"])
     row("image.setup.inputs", "INFO", "%d Debian packages (snapshot %s) + the gateway image %s: %s to download at most"
@@ -801,6 +822,10 @@ def cmd_setup(args):
         tail = [l for l in text.splitlines() if l.strip()][-3:]
         row("image.build", "FAIL", "builder VM %s after %.0fs: %s (build-serial.log)"
             % ("exit %s" % rc if rc is not None else "gave no result", time.time() - t, " / ".join(tail)[-300:]))
+        return 1
+    bad = [n for n in ("gw.raw", "app.raw") if not is_ext4(os.path.join(out, n))]
+    if bad:
+        row("image.build", "FAIL", "builder VM exit 0 but no ext4 filesystem on %s" % " ".join(bad))
         return 1
     os.unlink(os.path.join(out, "builder.cpio"))
     sizes = {n: (os.path.getsize(os.path.join(out, n)), disk_usage(os.path.join(out, n)))

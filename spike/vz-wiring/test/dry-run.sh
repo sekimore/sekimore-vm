@@ -10,7 +10,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 kit=$(dirname "$here")
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'kill "${fxp:-}" 2>/dev/null; rm -rf "$tmp"' EXIT
 fails=0
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 
@@ -100,7 +100,7 @@ set -m
 FAKE_HANG=1 APP_TIMEOUT=300 bash "$kit/run.sh" < /dev/null > "$tmp/out3.log" 2>&1 &
 rp=$!
 set +m
-for _ in $(seq 60); do [ -e "$W/run/start-apps" ] && pgrep -f "fake-vfkit.py.*app-c" >/dev/null && break; sleep 0.5; done
+for _ in $(seq 60); do [ -e "$W/run/start-apps" ] && pgrep -f "fake-vfkit.py.*$W/vm/app-c" >/dev/null && break; sleep 0.5; done
 sleep 1
 kill -INT -- -$rp   # the whole process group, as a terminal does
 set +e; wait $rp; rc3=$?; set -e
@@ -405,6 +405,20 @@ rci2=$?
 set -e
 SI2=$(find "$RS" -name summary.md | sort | tail -1)
 check "image: a failed build is a FAIL and nothing is cached" '[ $rci2 = 1 ] && grep -q "^| setup1.image.build | FAIL | builder VM exit 1" "$SI2" && grep -q "^| setup1.build.mmdebstrap | FAIL |" "$SI2" && [ ! -e "$tmp/cache-fail/$key/done" ]'
+# the builder exits 0 but writes no filesystem: FAIL, nothing cached
+set +e
+FAKE_BUILD_EMPTY=1 IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json IMAGE_CACHE=$tmp/cache-empty SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outi4.log" 2>&1
+rci4=$?
+set -e
+SI4=$(find "$RS" -name summary.md | sort | tail -1)
+check "image: a build without ext4 is a FAIL and nothing is cached" '[ $rci4 = 1 ] && grep -q "^| setup1.image.build | FAIL | builder VM exit 0 but no ext4 filesystem on gw.raw app.raw" "$SI4" && [ ! -e "$tmp/cache-empty/$key/done" ]'
+# a cache dir that is not ours: refused, nothing deleted
+mkdir -p "$tmp/notcache/debs" && touch "$tmp/notcache/debs/keep"
+set +e
+IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json IMAGE_CACHE=$tmp/notcache SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outi5.log" 2>&1
+rci5=$?
+set -e
+check "image: a folder that is not an image cache is refused, nothing deleted" '[ $rci5 != 0 ] && [ -f "$tmp/notcache/debs/keep" ] && grep -q "is not an image cache" "$tmp/outi5.log"'
 # no network and nothing cached: setup says so
 set +e
 IMAGE_DEB_MIRRORS=http://127.0.0.1:9/debian IMAGE_REGISTRY=http://127.0.0.1:9 IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json \
