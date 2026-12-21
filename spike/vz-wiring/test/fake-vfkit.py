@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stands in for vfkit in dry-run.sh (Linux): checks the arguments and the cable fds, sends a
-frame over each cable, and writes canned SPIKE lines (CRLF, like a tty) to the serial log."""
+frame over each cable, and writes canned SPIKE lines (CRLF, like a tty) to the serial log.
+With --restful-uri unix://PATH (MEM=1: the patched vfkit) it serves GET/POST /vm/balloon there
+and writes the target to <work>/run/fake-fp-<pid>, which the footprint shim then reports."""
 import os
 import signal
 import socket
@@ -100,6 +102,68 @@ for d in devs:
     if d.startswith("virtio-vsock,port=2049,") or d.startswith("virtio-vsock,port=20048,"):
         rpc_server(d.split("socketURL=", 1)[1].split(",")[0])
 
+def rest_server(path, run_dir, mem_bytes):
+    """the patched vfkit's /vm/balloon (vfkit-balloon.patch): {"targetBytes": N}"""
+    import json
+    import socketserver
+    import threading
+    from http.server import BaseHTTPRequestHandler
+
+    state = {"target": mem_bytes}
+
+    class H(BaseHTTPRequestHandler):
+        def address_string(self):
+            return "unix"
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path != "/vm/balloon":
+                return self.reply(404, {"error": "not found"})
+            self.reply(200, {"targetBytes": state["target"]})
+
+        def do_POST(self):
+            if self.path != "/vm/balloon":
+                return self.reply(404, {"error": "not found"})
+            try:
+                t = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))["targetBytes"]
+                assert isinstance(t, int) and 0 < t <= mem_bytes, t
+            except Exception as e:  # noqa: BLE001 (any bad body is a 400, as gin's binding)
+                return self.reply(400, {"error": str(e)})
+            state["target"] = t
+            with open(os.path.join(run_dir, "fake-fp-%d" % os.getpid()), "w") as f:
+                f.write("%d\n" % (t >> 20))
+            print("balloon target %d" % t, flush=True)
+            self.reply(200, {"targetBytes": t})
+
+    class S(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    if os.path.exists(path):
+        os.unlink(path)
+    srv = S(path, H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return path
+
+
+rest_sock = None
+rest = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--restful-uri"]
+if rest:
+    assert rest[0].startswith("unix:///"), rest
+    assert "virtio-balloon" in devs, "a REST socket without a balloon device"
+    mem_bytes = int(args[args.index("--memory") + 1]) << 20
+    work = os.path.dirname(os.path.dirname(os.path.dirname(serial)))
+    rest_sock = rest_server(rest[0][len("unix://"):], os.path.join(work, "run"), mem_bytes)
+
 agent = None
 for d in devs:
     if d.startswith("virtio-vsock,port=7000,") and os.environ.get("FAKE_SYNC_BASE"):
@@ -109,6 +173,15 @@ for d in devs:
         agent = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "guest", "sync", "sync.py"),
                                   "agent", "--unix", d.split("socketURL=", 1)[1].split(",")[0], "--base", base,
                                   "--trash", base + "-trash"])
+names_agent = None
+for d in devs:
+    if os.environ.get("NAMES") == "1" and d.startswith("virtio-vsock,port=%s," % os.environ.get("NAMES_VSOCK", "7100")):
+        # NAMES=1: a stand-in names-agent.py on the socket (test/fake-names-agent.py)
+        import subprocess
+        sock = d.split("socketURL=", 1)[1].split(",")[0]
+        names_agent = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake-names-agent.py"),
+                                        "--unix", sock, "--vm", vm, "--late-file", os.path.join(os.path.dirname(sock), "names-late-" + vm),
+                                        "--log", os.path.join(os.path.dirname(sock), "names-requests-" + vm)])
 
 
 def say(f, line):
@@ -147,6 +220,9 @@ with open(serial, "ab") as f:
         if os.environ.get("SYNC") == "1" and vm == "app-a":
             say(f, "RESULT app-a.sync.agent PASS sync.py agent on a unix socket (fake)")
             say(f, "app-a.sync.ready status=ok")
+        if os.environ.get("NAMES") == "1":
+            say(f, "RESULT %s.names.detect.web PASS seen 0.20s after docker run returned (fake)" % vm)
+            say(f, "%s.names.ready status=ok" % vm)
         if vm == "app-b":
             say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
         if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish
@@ -161,6 +237,10 @@ while not stop:
     time.sleep(0.2)
 if agent:
     agent.kill()
+if names_agent:
+    names_agent.kill()
 if wan:
     os.unlink(wan.getsockname())
+if rest_sock:
+    os.unlink(rest_sock)
 print("stopped by SIGTERM", flush=True)

@@ -9,7 +9,7 @@ Runs on the macOS system python3 (3.9), standard library only.
   kit.py listen ADDR PORT
   kit.py gvproxy-config --sock S --token F --log-file F
   kit.py gvproxy-addrs   192.168.127.1 192.168.127.2 192.168.127.254 (gateway, gw VM, host)
-  kit.py launch --work W --vfkit PATH [--wan-sock S]
+  kit.py launch --work W --vfkit PATH [--wan-sock S] [--balloon-vfkit PATH]
   kit.py vms      gw app-a app-b ...
   kit.py wires    a:1 b:2 ... (wire:N, LAN 10.100.N.0/24)
 
@@ -17,7 +17,12 @@ SPIKE_WIRES="a" (env) keeps only those wires. SHARE=1 (env, Issue #4): app-a als
 folder share: vsock 2049 (nfsd) and 20048 (mountd), a virtio-fs dir (vm/app-a/vfs) for the timing
 comparison (not with SHARE_VIRTIOFS=0), guest/share/ and SHARE_* in its env. SYNC=1 (env, Issue
 #14): app-a also gets the sync agent on vsock 7000, guest/sync/ (and guest/share/hostile.sh) and
-SYNC_* in its env.
+SYNC_* in its env. NAMES=1 (env, Issue #5): every app VM also gets names-agent.py on vsock
+NAMES_VSOCK (7100), guest/names/ and NAMES_* in its env. MEM=1 (env, Issue #8): app-a gets a virtio-balloon device (and, with
+--balloon-vfkit, that vfkit and its REST socket run/app-a-rest.sock to set the balloon's target),
+app-b stays as it is (the control), app-c gets MEM_SMALL_MEM MiB and swap on zram; every app VM
+gets guest/mem-guest.sh; the launcher starts the VMs one at a time and writes the pid of each
+one's VirtualMachine process to run/<vm>.xpc.
 
 The gw VM's WAN NIC (Issue #12) is either gvproxy's user-space NAT (launch --wan-sock: vfkit
 virtio-net,unixSocketPath= to gvproxy's unixgram socket) or vz NAT (no --wan-sock).
@@ -53,7 +58,20 @@ SHARE_PORTS = [2049, 20048]
 SYNC = os.environ.get("SYNC") == "1"
 SYNC_VM = "app-a"
 SYNC_PORT = 7000
+NAMES = os.environ.get("NAMES") == "1"
+NAMES_VSOCK = int(os.environ.get("NAMES_VSOCK", "7100"))
 SYNC_REPO_URL = os.environ.get("SYNC_REPO_URL", "https://github.com/git/git.git")
+MEM = os.environ.get("MEM") == "1"
+# MEM=1: one VM per way of giving memory back, compared in the same run
+MEM_BALLOON_VM = "app-a"   # virtio-balloon (and free page reporting, if vz offers it)
+MEM_CONTROL_VM = "app-b"   # nothing: what the host keeps today
+MEM_SMALL_VM = "app-c"     # less memory, swap on zram in the guest
+# the macOS process that holds a vz VM's memory (one per VM, child of launchd)
+XPC_PATTERN = "com.apple.Virtualization.VirtualMachine"
+# HUMAN=1 (Issue #9): wire b is the human VM's; its gateway also allows the person's domains
+HUMAN = os.environ.get("HUMAN") == "1"
+HUMAN_WIRE = "b"
+HUMAN_DOMAINS = os.environ.get("HUMAN_PERSON_DOMAINS", "www.debian.org").split()
 # Mid-size, for the stat walk and git status timings (~4,700 entries at depth 1).
 SHARE_REPO_URL = os.environ.get("SHARE_REPO_URL", "https://github.com/git/git.git")
 # Locally administered, fixed, so each guest finds its NICs by MAC.
@@ -107,6 +125,18 @@ def sock_path(work, vm, port):
     return os.path.join(work, "run", "%s-%d.sock" % (vm, port))
 
 
+def rest_sock(work, vm):
+    return os.path.join(work, "run", "%s-rest.sock" % vm)
+
+
+def vm_mem(vm):
+    if vm == "gw":
+        return os.environ.get("GW_MEM", "2048")
+    if MEM and vm == MEM_SMALL_VM:
+        return os.environ.get("MEM_SMALL_MEM", "1536")
+    return os.environ.get("APP_MEM", "3072")
+
+
 def vsock_ports(vm):
     if vm == "gw":
         return [22]  # ssh to the gw VM whatever its WAN is (gvproxy's network is not routable from the Mac)
@@ -115,6 +145,8 @@ def vsock_ports(vm):
         ports += SHARE_PORTS
     if SYNC and vm == SYNC_VM:
         ports += [SYNC_PORT]
+    if NAMES:
+        ports += [NAMES_VSOCK]
     return ports
 
 
@@ -168,6 +200,8 @@ def seed(args):
                ("WIRES", " ".join(WIRES)), ("ALLOW_DOMAINS", " ".join(ALLOW_DOMAINS))]
         for w, n in WIRES.items():
             env += [("WIRE_%s_N" % w, n), ("WIRE_%s_MAC" % w, mac_gw(w))]
+        if HUMAN and HUMAN_WIRE in WIRES:
+            env += [("WIRE_%s_EXTRA" % HUMAN_WIRE, " ".join(HUMAN_DOMAINS))]
         files = [common, netdl,
                  file_entry("/opt/spike/gw-setup.sh", read(os.path.join(GUEST, "gw-setup.sh")), "0755"),
                  file_entry("/opt/spike/gw-iperf.sh", read(os.path.join(GUEST, "gw-iperf.sh")), "0755"),
@@ -207,6 +241,12 @@ def seed(args):
                 sys.exit("--sync-canary is required with SYNC=1")
             env += [("SYNC", "1"), ("SYNC_PORT", SYNC_PORT), ("SYNC_CANARY", args.sync_canary),
                     ("SYNC_CANARY_REL", args.sync_canary_rel), ("SYNC_REPO_URL", SYNC_REPO_URL)]
+        if NAMES:
+            env += [("NAMES", "1"), ("NAMES_VSOCK", NAMES_VSOCK), ("NAMES_PORTS", os.environ.get("NAMES_PORTS", "")),
+                    ("NAMES_POLL", os.environ.get("NAMES_POLL", "0.25"))]
+        if MEM:
+            env += [("MEM", "1"), ("MEM_ZRAM", "1" if vm == MEM_SMALL_VM else "0"),
+                    ("MEM_ZRAM_MIB", os.environ.get("MEM_ZRAM_MIB", "1024"))]
         files = [common, netdl,
                  file_entry("/opt/spike/app-setup.sh", read(os.path.join(GUEST, "app-setup.sh")), "0755"),
                  file_entry("/opt/spike/wiring-test.sh", read(WIRING_TEST), "0755"),
@@ -215,6 +255,10 @@ def seed(args):
                  file_entry("/opt/spike/dev/compose.yaml", read(os.path.join(GUEST, "dev", "compose.yaml")), "0644"),
                  file_entry("/opt/spike/dev/authorized_keys", (pubkey + "\n").encode(), "0644"),
                  file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
+        if NAMES:
+            for name, mode in (("names-agent.py", "0755"), ("names-setup.sh", "0755"), ("tiny-http.pl", "0644"),
+                               ("web.conf", "0644"), ("set.html", "0644")):
+                files.append(file_entry("/opt/spike/names/" + name, read(os.path.join(GUEST, "names", name)), mode))
         if share:
             for name, mode in (("share-setup.sh", "0755"), ("share-server.sh", "0755"), ("hostile.sh", "0755"),
                                ("workfs.c", "0644"), ("bench.py", "0755")):
@@ -224,6 +268,8 @@ def seed(args):
                 files.append(file_entry("/opt/spike/sync/" + name, read(os.path.join(GUEST, "sync", name)), mode))
             if not share:
                 files.append(file_entry("/opt/spike/share/hostile.sh", read(os.path.join(GUEST, "share", "hostile.sh")), "0755"))
+        if MEM:
+            files.append(file_entry("/opt/spike/mem-guest.sh", read(os.path.join(GUEST, "mem-guest.sh")), "0755"))
         ud = user_data(vm, pubkey, files, "/opt/spike/app-setup.sh")
         net = {"version": 2, "ethernets": {
             "lan": {"match": {"macaddress": mac_app(w)},
@@ -286,13 +332,16 @@ def gvproxy_config(sock, token, log_file):
     }
 
 
-def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock=""):
+def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit=""):
     """nic_fds: [(mac, fd or None)] in NIC order; None is the WAN: gvproxy's socket (wan_sock)
-    or else vz NAT."""
+    or else vz NAT. balloon_vfkit (MEM=1): the patched vfkit for the balloon VM."""
     d = os.path.join(work, "vm", vm)
     is_gw = vm == "gw"
     cpus = os.environ.get("GW_CPUS" if is_gw else "APP_CPUS", "2")
-    mem = os.environ.get("GW_MEM" if is_gw else "APP_MEM", "2048" if is_gw else "3072")
+    mem = vm_mem(vm)
+    balloon = MEM and vm == MEM_BALLOON_VM
+    if balloon and balloon_vfkit:
+        vfkit = balloon_vfkit
     argv = [vfkit, "--cpus", cpus, "--memory", mem,
             "--bootloader", "efi,variable-store=%s,create" % os.path.join(d, "efi-vars"),
             "--device", "virtio-blk,path=%s" % os.path.join(d, "disk.raw"),
@@ -314,10 +363,49 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock=""):
         # only for the timing comparison: a Mac directory the VM mounts with virtio-fs
         # (vfkit's syntax from memory; SHARE_VIRTIOFS=0 leaves it out if app-a will not start)
         argv += ["--device", "virtio-fs,sharedDir=%s,mountTag=spike-vfs" % os.path.join(d, "vfs")]
+    if balloon:
+        # vfkit 0.6.4 adds the device but cannot change its target; the patched build
+        # (vfkit-balloon.patch) can, through its REST socket
+        argv += ["--device", "virtio-balloon"]
+        if balloon_vfkit:
+            argv += ["--restful-uri", "unix://" + rest_sock(work, vm)]
     if os.environ.get("SPIKE_GUI") == "1":
         argv += ["--device", "virtio-gpu,width=1024,height=768",
                  "--device", "virtio-input,keyboard", "--gui"]
     return argv
+
+
+def xpc_pids():
+    try:
+        out = subprocess.run(["pgrep", "-f", XPC_PATTERN], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=10).stdout.decode()
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return set(int(x) for x in out.split() if x.isdigit())
+
+
+def record_xpc(run, vm, before, proc, claimed, timeout=30):
+    """MEM=1: the VirtualMachine process that appeared after starting this VM's vfkit (VMs are
+    started one at a time) -> run/<vm>.xpc and claimed. Nothing is written when none or several
+    appear (False)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline and proc.poll() is None:
+        new = sorted(xpc_pids() - before)
+        if len(new) == 1:
+            time.sleep(1)  # a second one appearing too makes it ambiguous
+            new = sorted(xpc_pids() - before)
+        if len(new) == 1:
+            with open(os.path.join(run, vm + ".xpc"), "w") as f:
+                f.write("%d\n" % new[0])
+            claimed.add(new[0])
+            log("%s: VirtualMachine process %d" % (vm, new[0]))
+            return True
+        if len(new) > 1:
+            log("%s: several new VirtualMachine processes %s, none recorded" % (vm, new))
+            return False
+        time.sleep(0.5)
+    log("%s: no new VirtualMachine process within %ds" % (vm, timeout))
+    return False
 
 
 def cable():
@@ -353,6 +441,8 @@ def launch(args):
         signal.signal(s, on_signal)
 
     procs = {}
+    claimed = set()  # MEM=1: VirtualMachine processes recorded for earlier VMs
+    xpc_lost = []
 
     def start(vm):
         if vm == "gw":
@@ -362,7 +452,8 @@ def launch(args):
             ends = [(mac_app(w), cables[w][1])]
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
         fds = [fd for _, fd in nic_fds if fd is not None]
-        argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock)
+        argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock, args.balloon_vfkit)
+        before = (xpc_pids() | claimed) if MEM else set()
         with open(os.path.join(run, vm + ".cmd"), "w") as f:
             f.write(" ".join(argv) + "\n")
         out = open(os.path.join(run, vm + ".vfkit.log"), "ab")
@@ -376,6 +467,12 @@ def launch(args):
             if s is not None:
                 s.close()
         log("started %s pid %d fds %s" % (vm, p.pid, fds))
+        if MEM:
+            if xpc_lost:
+                log("%s: not looking for its VirtualMachine process (an earlier VM's was not found)" % vm)
+            elif not record_xpc(run, vm, before, p, claimed):
+                # its process may still appear, while the next VM starts: then no later VM is sure
+                xpc_lost.append(vm)
 
     start("gw")
     pending = [vm for vm in vm_names() if vm != "gw"]
@@ -427,6 +524,7 @@ def main():
     lp.add_argument("--work", required=True)
     lp.add_argument("--vfkit", required=True)
     lp.add_argument("--wan-sock", default="")
+    lp.add_argument("--balloon-vfkit", default="")
     gc = sub.add_parser("gvproxy-config")
     for a in ("--sock", "--token", "--log-file"):
         gc.add_argument(a, required=True)

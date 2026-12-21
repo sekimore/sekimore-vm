@@ -1,4 +1,4 @@
-# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12, #4, #14)
+# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12, #4, #14, #8)
 
 One run on an Apple-silicon Mac answers: does the [container wiring](../wiring/) work unchanged
 in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` and
@@ -35,6 +35,9 @@ in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` 
 
 With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder share](#share1-the-work-folder-over-nfs-issue-4).
 With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the Mac](#sync1-the-work-folder-synced-to-a-folder-on-the-mac-issue-14).
+With `NAMES=1` (alone or with either), Issue #5: [services in the VMs by name in the Mac's browser](#names1-services-in-the-vms-by-name-issue-5).
+With `MEM=1` (alone), Issue #8: [giving idle VM memory back to macOS](#mem1-giving-idle-vm-memory-back-to-macos-issue-8).
+With `HUMAN=1` (alone), Issue #9: [the human VM's environment from the agent's reviewed definition](#human1-the-human-vms-environment-from-the-agents-definition-issue-9).
 
 ## Run
 
@@ -394,6 +397,359 @@ version is put back on the next pass and the host's goes to history.
 Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folders.log` and
 `sync-check.out` next to it.
 
+## NAMES=1: services in the VMs by name (Issue #5)
+
+```
+NAMES=1 SPIKE_WIRES="a b" ./run.sh   # gw + app-a + app-b: two projects, 8 GiB of RAM for the VMs
+```
+
+```
+Mac browser: http://web.app-a.localhost:18480/
+  -> names.py proxy on 127.0.0.1:18480 (Host web.app-a.localhost: project app-a, service web)
+  -> run/app-a-7100.sock (vfkit) --vsock 7100--> names-agent.py door in app-a (a forked child)
+  -> setns into dev's network namespace -> 127.0.0.1:18480 there
+     (docker-proxy of `docker run -p 18480:80 nginx:alpine` run by dev's own dockerd)
+```
+
+The proxy never uses the cable or the gateway, and the VM has no route to the Mac: the Mac connects
+to the VM's vsock socket, as for ssh. The project is the VM's name; the services and ports
+(`NAMES_PORTS`, a stand-in for `ports:` in `config.yml`) are the same in each app VM:
+
+| Name | Port | In app-x |
+|---|---|---|
+| `web` | 18480 | nginx:alpine, `docker run -p` in dev; `/set` sets test cookies, `/` shows the Cookie header it got |
+| `dev` | 18482 | a process in dev on 127.0.0.1 (`guest/names/tiny-http.pl`) |
+| `v6` | 18483 | the same on ::1 |
+| `vmroot` | 18484 | a process in the VM itself, not in dev: must not be served |
+| `late` | 18485 | started from the Mac over ssh near the end, to time detection end to end |
+
+The proxy port, 18479, serves the PAC file (`/proxy.pac`), a status page (`/`) and requests from a
+browser that uses the PAC file (`http://web.app-a.test:18480/`).
+
+| Question | Rows in summary.md |
+|---|---|
+| Does `/proc/net/tcp{,6}` polling see a new listener, `docker run -p` in dev included, and how fast? What does the polling cost? | `app-*.names.detect.*`, `app-*.names.watch.cpu`, `names.detect.late` (from the Mac) |
+| Each name of each project by Host header; `*.test` through the PAC proxy; curl's own lookup of `*.localhost` | `names.curl.*`, `names.pac.*`, `names.curl-resolve.*` |
+| Unknown names, a rebinding Host, another port, absolute form, CONNECT elsewhere, chunked bodies, a VM-only listener: refused before or without reaching a VM | `names.deny.*` |
+| One request per connection: a second request (another project) on the same connection never reaches the first VM | `names.one-request-per-connection` |
+| `Domain=` dropped from `Set-Cookie` by default (web.conf's `/set` through the proxy) | `names.cookie-domain.*` |
+| The proxy is not on the LAN; the gw VM does not reach it through gvproxy | `names.lan.*`, `names.gw-loopback`, `names.lsof` |
+| The proxy connected only to the VMs' own sockets and bound only 127.0.0.1 (Python audit hooks) | `names.audit.*` |
+| 16 requests at once through one vsock socket; throughput | `names.parallel`, `names.throughput` |
+
+Choices:
+
+- **The config is the only thing the proxy trusts.** A Host header picks a project and a service; the
+  config maps them to that VM's socket and port. The VM's agent is assumed replaced by its root: what
+  it says (`LIST`, its reply to `CONNECT`) can only make a request fail. The Mac listens only on the
+  configured ports, never on one a VM reports (a VM could otherwise take a port on the Mac that
+  something else expects, 5432 say).
+- **One request per connection.** A browser that uses a proxy reuses its connection to the proxy for
+  any host, so the proxy reads each request head, forwards the body by `Content-Length` only, sends
+  `Connection: close` both ways and drops anything after the body. A WebSocket upgrade is joined both
+  ways after the 101; through the PAC file a browser sends `ws://` as CONNECT, which the proxy port
+  accepts for a configured name and port only. It is not a raw tunnel: the proxy reads the one
+  request inside it and forwards it like any other, to the CONNECT target whatever its `Host` says,
+  so the 101 gets the same cookie handling. Each project gets an equal share of the 128 connections (at most 48), counted by
+  the project connected to: a page of one project can still use up another's share with its own
+  requests, as any page can send requests to any name.
+- **Only dev's namespace is served.** The agent enters it (`setns`) per connection, so a dev server on
+  127.0.0.1 in dev works, and the VM's own listeners (sshd, the forwarders) cannot be reached.
+- **Polling** every 0.25 s (`NAMES_POLL`); the product could use netlink sock_diag or eBPF instead.
+- **`Domain=` is dropped from every `Set-Cookie`** (101 and 1xx included), so a cookie set by a
+  response stays with the host that set it. Safari shares `Domain=localhost` cookies across projects
+  (below). `--keep-domain-cookies` (`NAMES_KEEP_DOMAIN_COOKIES=1`) is for an app that needs a
+  cookie for its whole project: it keeps a `Domain=` that names the request's own project
+  (`Domain=app-a.localhost`) or a name under it, and still drops `Domain=localhost` and any other.
+- No `/etc/resolver`, no system proxy settings: both need an admin password. `.test` is tried with
+  a PAC file in a throwaway Chrome profile only (below).
+
+### Try it in a browser (while the VMs are up)
+
+run.sh prints these steps at the end and writes them to `results/<timestamp>/names-browser.md`:
+
+1. Safari, then Chrome: http://web.app-a.localhost:18480/ and http://dev.app-a.localhost:18482/
+2. Cookies, in a new private window (Safari keeps `Domain=localhost` cookies from an earlier run):
+   http://web.app-a.localhost:18480/set, then http://web.app-b.localhost:18480/: its
+   `cookies received:` line shows whether any of app-a's cookies crossed to app-b. Expected in
+   Safari: `js_domain_app-a` only
+3. `.test` (optional, Chrome only, a throwaway profile, no system setting changed):
+   `open -na "Google Chrome" --args --user-data-dir="$(mktemp -d)" --proxy-pac-url=http://127.0.0.1:18479/proxy.pac http://web.app-a.test:18480/set`
+
+### What the browsers do, from their sources
+
+| | Chromium | Firefox | Safari |
+|---|---|---|---|
+| `*.localhost` to loopback without DNS | yes, Mac run ([url_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/url_util.cc#L582-L589), [host_resolver_manager.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/dns/host_resolver_manager.cc#L369-L377)) | yes ([DNS.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/DNS.cpp#L257-L270)) | yes, Mac run (by macOS) |
+| `Domain=localhost` / `Domain=test` from `web.app-a.<domain>` | refused: an unknown TLD is a registry, so `app-a.<domain>` is the registrable domain and `.<domain>` has none ([registry_controlled_domain.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L204-L211), [L275-L283](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L275-L283), [cookie_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/cookies/cookie_util.cc#L497-L504)) | refused: the top label is the eTLD by default ([nsEffectiveTLDService.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/nsEffectiveTLDService.cpp#L297-L336)) | **accepted**, Mac run: `web.app-b` received `hdr_domain_app-a=1; js_domain_app-a=1` (CFNetwork, closed source) |
+| `*.localhost` sent to a PAC proxy | never ([implicit bypass](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/proxy_resolution/proxy_host_matching_rules.cc#L255-L291)) | not by default (`network.proxy.allow_hijacking_localhost`) | to be seen |
+
+Neither `test` nor `localhost` is on the [Public Suffix List](https://github.com/publicsuffix/list/blob/main/public_suffix_list.dat).
+Ports do not separate cookies ([RFC 6265bis, Weak Confidentiality](https://github.com/httpwg/http-extensions/blob/cdc1ffe4b77770625e44da24461d150eeb1b54e7/draft-ietf-httpbis-rfc6265bis.md#weak-confidentiality)):
+projects are kept apart by their host names only.
+
+### Cookies across projects
+
+The Mac run (`Domain=` kept, as it was then): Chrome kept app-a's cookies to app-a. Safari sent
+app-b both `Domain=localhost` cookies of app-a, the one from a header and the one from JavaScript.
+
+- The proxy now drops `Domain=` from response headers by default, which closes the header case.
+- **Still open in Safari:** a page that sets `document.cookie = "x=1; domain=localhost"` from
+  JavaScript shares that cookie with every project. The proxy never sees it. A page of one project
+  can also read such a cookie set by another.
+- **Where projects must stay apart, use Chrome or Firefox.** Chrome sent app-b none of app-a's
+  cookies in the Mac run (header and JavaScript). Firefox refuses `Domain=localhost` and `Domain=test`
+  by its source (table above); not tried on the Mac.
+- **The later fix:** an own domain listed on the Public Suffix List (one name per project under it,
+  with loopback DNS). A browser that honors the PSL would refuse a cookie for the shared suffix, from
+  JavaScript too. Expected for all three, to be verified in Safari. It needs a domain, a PSL entry and
+  DNS: not part of this spike.
+
+Knobs: `NAMES_PORTS` (`name:port ...`), `NAMES_PROXY_PORT` (18479), `NAMES_VSOCK` (7100), `NAMES_POLL`
+(0.25 s), `NAMES_DOMAINS` (`localhost test`), `NAMES_KEEP_DOMAIN_COOKIES` (0).
+
+Paste back into Issue #5: `summary.md`, and what each browser did in steps 1–3.
+## MEM=1: giving idle VM memory back to macOS (Issue #8)
+
+```
+MEM=1 ./run.sh      # everything above, then step 9; about 10 minutes more (+ the first build)
+```
+
+The #7 run: a 3 GiB app VM's VirtualMachine process held 4.4 GiB RSS and a 2.4 GB physical
+footprint while the guest used about 450 MiB and 1.6 GiB of page cache. Step 9 measures which of
+these brings the footprint down, three app VMs side by side in one run:
+
+| VM | memory | what it tries |
+|---|---|---|
+| app-a | `APP_MEM` (3072) | `virtio-balloon`; its target set through the patched vfkit's REST socket; free page reporting, if vz offers it |
+| app-b | `APP_MEM` | nothing: the control |
+| app-c | `MEM_SMALL_MEM` (1536) | less memory and swap on zram (`MEM_ZRAM_MIB`, 1024, zstd) from boot |
+
+| Question | Rows in summary.md |
+|---|---|
+| What vz's balloon negotiates with the guest (sysfs `features`: `REPORTING`, `FREE_PAGE_HINT`, `STATS_VQ`, `DEFLATE_ON_OOM`); the guest kernel's config (`PAGE_REPORTING`, `VIRTIO_BALLOON`, `ZRAM`, `VIRTIO_MEM`) | `mem.<vm>.guest.*` |
+| Footprint and RSS right after boot, and the peak during setup | `mem.<vm>.boot`, `mem.<vm>.setup` |
+| (a) idle after setup; (b) after reading `MEM_CACHE_MIB` (2048) of random data through the page cache; (c) after `drop_caches`; the cache read again | `mem.<vm>.idle`, `.cache`, `.drop`, `.reload` |
+| (d) the balloon's target set to `MEM_BALLOON_MIB` (1024, never below the guest's used + 512): how fast the guest gives it up, what happens to its page cache, what macOS gets back; then the target back to full | `mem.app-a.balloon*`, `mem.app-a.restore*` |
+| (e) free page reporting: whether `drop` alone brings app-a down while app-b (no balloon) stays | `mem.change.drop` |
+| Less memory + zram: setup still works (its `app-c.*` rows and times), what zram holds, the footprint against app-b | `app-c.mem.zram`, `mem.app-c.*` (`zram a->b MiB`) |
+
+app-a also runs the compose project and dev's sshd during setup (the other app VMs do not), so
+its levels after setup differ a little: the `mem.change.*` rows compare changes. app-c reads
+more than its memory on purpose (its cache is capped by the VM's size). The loads run in all app
+VMs at once; `mem.headroom` says when the Mac has less than the VMs plus 8 GiB.
+
+Each phase row: the host side at the end of the phase (RSS, footprint), the footprint's range
+during it and how long it took to settle (within 5% or 32 MB of the end), then the guest's
+`total, free, cache, available, anon, swap, zram, balloon` in MiB. `mem.change.*` rows give the
+change per VM between two phases. Every sample is in `mem-samples.tsv` next to the summary.
+
+### The balloon in vfkit
+
+- vfkit 0.6.4 (and its main branch, 2026-12) has `--device virtio-balloon`
+  (`VZVirtioTraditionalMemoryBalloonDeviceConfiguration`) but nothing that sets the target: its
+  REST API has `/vm/state` and `/vm/inspect` only. The target can only be set by the process that
+  owns the `VZVirtualMachine`, so no side helper can do it.
+- **Chosen: a small patch** (`vfkit-balloon.patch`, about 70 lines): `GET` / `POST /vm/balloon`
+  (`{"targetBytes": N}`) on vfkit's REST socket, calling Code-Hex/vz's
+  `SetTargetVirtualMachineMemorySize` / `GetTargetVirtualMachineMemorySize` (vz v3.7.1, the
+  version vfkit 0.6.4 pins). `mem.sh` downloads the v0.6.4 source (sha256 pinned), applies it,
+  builds arm64 with cgo (Xcode's command line tools) and signs it ad hoc with vfkit's own
+  entitlements, as vfkit's Makefile does. Go 1.25.6+: the one on PATH, else Go 1.25.6 is
+  downloaded into `~/sekimore-vm-spike/go-sdk` (sha256 from go.dev's release list); its caches
+  stay under the work dir too. The build is cached per patch. Not compiled here (cgo for macOS
+  needs the Mac's SDK): `mem.balloon.vfkit` says whether it built; when it does not, app-a still
+  gets the device from the stock vfkit and only the balloon rows are "not measured".
+- A balloon VM gets `--restful-uri unix://…/run/app-a-rest.sock`; `run/` is 0700, so only this
+  user can reach it. The patch refuses a target above the VM's memory (vz's limit as remembered
+  from Apple's docs, not checked here; an Objective-C exception there would end vfkit).
+- Knobs: `MEM_BALLOON_VFKIT=` (a build to use), `MEM_BUILD=0` (no build), `MEM_GO_SHA256=` (pin the Go download), `MEM_HOLD` (60 s per
+  phase; for the balloon, after the guest reached the target, which may take up to `MEM_REACH`, 180 s), `MEM_INTERVAL` (5 s between samples), `MEM_CACHE_MIB`, `MEM_BALLOON_MIB`,
+  `MEM_SMALL_MEM`, `MEM_ZRAM_MIB`. Not together with `SHARE=1` or `SYNC=1`.
+
+### Choices
+
+- **Which process is whose**: with `MEM=1` the launcher starts the VMs one at a time and records
+  the VirtualMachine process that appears after each (`run/<vm>.xpc`; `mem.<vm>.xpc`). Another vz
+  app starting a VM at that moment makes it ambiguous: nothing is recorded (FAIL row).
+- **Random data, written uncached** (`dd oflag=direct` from `/dev/urandom`) then read: macOS
+  compresses memory, and zero pages would look free.
+- The balloon's progress is read in the guest from `/proc/vmstat` (`balloon_inflate` -
+  `balloon_deflate`): with `DEFLATE_ON_OOM` negotiated, `MemTotal` does not shrink.
+- `footprint` is the measure that matters (Activity Monitor's Memory, what counts against the
+  Mac's RAM); RSS also counts pages macOS has compressed or can drop.
+
+### Other backends: what gives guest memory back (Issue #8, step 4)
+
+| Backend | Free page reporting (guest reports freed pages, no host command) | Balloon (host sets a target) | Other |
+|---|---|---|---|
+| Apple vz | Not offered by `VZVirtioTraditionalMemoryBalloonDevice`, per third-party measurements (to be confirmed by `mem.app-a.guest.balloon`) | Yes, `targetVirtualMachineMemorySize`, macOS 11+; whether macOS gets the pages back is what step 9 measures | libkrun (krunkit) added free page reporting on macOS (Oct 2026) by unmapping and remapping reported ranges through Hypervisor.framework |
+| KVM + QEMU | `virtio-balloon-pci,free-page-reporting=on` (QEMU 5.1+); guest `CONFIG_PAGE_REPORTING`, `virtio_balloon` 5.7+ | QMP `balloon` | `free-page-hint` (migration), `deflate-on-oom`, stats; virtio-mem |
+| Firecracker, Cloud Hypervisor | `free_page_reporting` | yes | — |
+| OpenVMM (Windows) | No: no virtio-balloon, no page reporting in the tree (2026-12) | No | virtio-mem (hot add / unplug, host driven; startup memory is never removed) |
+| Hyper-V (not OpenVMM) | `hv_balloon` reports free pages when Dynamic Memory is on | Dynamic Memory | — |
+
+Sources:
+- QEMU: [hw/virtio/virtio-balloon.c v5.1.0](https://github.com/qemu/qemu/blob/v5.1.0/hw/virtio/virtio-balloon.c) (first tag with `VIRTIO_BALLOON_F_REPORTING`; absent in v5.0.0), [qapi/machine.json `balloon`](https://github.com/qemu/qemu/blob/v9.0.0/qapi/machine.json)
+- Linux: [drivers/virtio/virtio_balloon.c v6.12](https://github.com/torvalds/linux/blob/v6.12/drivers/virtio/virtio_balloon.c) (reporting since v5.7), [mm/page_reporting.c](https://github.com/torvalds/linux/blob/v6.12/mm/page_reporting.c) (`page_reporting_order`), [drivers/hv/hv_balloon.c](https://github.com/torvalds/linux/blob/v6.12/drivers/hv/hv_balloon.c) (`hv_free_page_report`)
+- [Firecracker docs/ballooning.md](https://github.com/firecracker-microvm/firecracker/blob/main/docs/ballooning.md), [Cloud Hypervisor docs/balloon.md](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/balloon.md)
+- OpenVMM at [6616f7d](https://github.com/microsoft/openvmm/tree/6616f7d5baf540f7714d7816d32b0d0e48600292): `vm/devices/virtio/` has no balloon; `vm/devices/virtio/virtio_mem/`, `Guide/src/reference/devices/virtio/mem.md`
+- vz: [Apple's VZVirtioTraditionalMemoryBalloonDevice](https://developer.apple.com/documentation/virtualization/vzvirtiotraditionalmemoryballoondevice) (not reachable from here), [apple/containerization#1082](https://github.com/apple/containerization/issues/1082) (free page reporting on vz listed as not done), [libkrun/libkrun#931](https://github.com/libkrun/libkrun/pull/931), [lima-vm/lima#4220](https://github.com/lima-vm/lima/issues/4220)
+- vfkit: [doc/usage.md v0.6.4](https://github.com/crc-org/vfkit/blob/v0.6.4/doc/usage.md) (`virtio-balloon`), [pkg/rest/rest.go](https://github.com/crc-org/vfkit/blob/v0.6.4/pkg/rest/rest.go); Code-Hex/vz [memory_balloon.go v3.7.1](https://github.com/Code-Hex/vz/blob/v3.7.1/memory_balloon.go)
+
+For the backend design: on KVM, free page reporting gives the cache back once the guest drops it
+(no host policy needed); on vz and OpenVMM the host has to drive it (balloon, virtio-mem) or the
+guest has to keep its cache small (less memory, zram, periodic `drop_caches` only helps where the
+freed pages reach the host).
+
+Paste back into Issue #8: `summary.md`; when `mem.balloon.vfkit` is not PASS, also
+`mem-vfkit-build.log` next to it.
+
+## HUMAN=1: the human VM's environment from the agent's definition (Issue #9)
+
+```
+HUMAN=1 ./run.sh                        # everything above, then step 11; asks you twice (y/N)
+HUMAN=1 HUMAN_AUTO_APPROVE=1 ./run.sh   # TEST ONLY: approves without asking (marked in the summary)
+```
+
+Step 11 adds about 5–10 minutes to the run (estimated: two cold builds in app-c with a base image pull
+and apt, two image transfers of some 50 MB through the Mac), plus the time you take to read.
+
+**The definition is a Dockerfile only** (the person's decision): no `devcontainer.json`, whose
+`initializeCommand` runs on the host and whose features are fetched scripts; dev is reached over
+Remote-SSH, so the Dev Containers extension is not needed. A `devcontainer.json` in the definition is refused;
+with it went the rules for its `runArgs`/`mounts`, features and lifecycle commands: how the image runs
+in the human VM (`docker run` options) is chosen by the host only.
+
+```
+app-a  agent VM    /srv/work/.sekimore/env/   Dockerfile (+ the files it copies), written by the agent
+   |  ssh over vsock: tar -c; the Mac reads it as data (nothing is extracted), into a private dir
+Mac    human.py    defcheck.py (rules) -> HUMAN_SUMMARY_CMD (advice) -> you: y/N
+                   -> ~/sekimore-vm-spike/human/approved/<sha256>/  the bytes you saw; nothing else is built
+   |  the approved copy as the build context (hashed again first)
+app-c  build VM    docker build --no-cache --pull, under gw-c (the agent's rules) -> docker save | gzip
+   |  through the Mac (its sha256 recorded in images.jsonl)
+app-b  human VM    docker load; docker run human-env, under gw-b (the agent's rules + the person's domains)
+```
+
+| Question | Rows in summary.md |
+|---|---|
+| The definition leaves the agent VM, is checked, summarised and approved; its hash is recorded | `human.v1.fetch`, `.rules`, `.summary`, `.approve` |
+| It is built in the build VM from the approved copy and runs in the human VM | `human.v1.build`, `.deploy`, `.marker` |
+| A build step gets the agent's network, the running container the person's: `www.debian.org` (`HUMAN_PROBE_URL`) is blocked during the build in app-c and reached from the container in app-b | `human.net.build`, `human.net.run` |
+| A change (v2) goes through the checks again and the human VM is rebuilt | `human.v2.*` |
+| TOCTOU: the agent changes its folder after the approval, before the build; the human VM runs the approved v2 | `human.toctou.*` |
+| Nothing unapproved is built: the agent's current folder (never reviewed), and v3 (`wget -O- … \| sh` split over line continuations), refused by the rules; the human VM keeps its image | `human.unreviewed.build`, `human.v3.*`, `human.unapproved.*` |
+| The approved copy edited on the host after approval: refused | `human.store.tampered` |
+
+The approval screens are saved as `human/review-v*.txt` next to `summary.md`, with the build logs.
+
+### Where the build runs
+
+| | The agent VM (app-a) | A new container in the agent VM | **A build VM (app-c)** |
+|---|---|---|---|
+| Who can change the output | the agent: its dev container is privileged, so it is root over app-a's dockerd. It can tag its own image as `debian:trixie`, change layers, or swap the image before `docker save` | the same: root in the VM reaches every container | only the build steps of the approved definition; the agent has no way into app-c |
+| Is it "copying the agent VM's image" (design item 4) | yes | yes | no: built from the approved copy, sent by the Mac |
+| Cost | nothing extra; warm cache | nothing extra | one more VM; a cold cache on every build |
+
+**Chosen: a build VM.** The image the person runs must come from the reviewed definition and
+nothing else, and anything the agent's VM produces fails that. Trade-offs, written down:
+
+- A cold build each time (`--no-cache --pull`): slower, and an unpinned base image or package can
+  change between the review and the build (the `base-unpinned` warning).
+- The build steps themselves are the agent's code, so they can still do anything a build step
+  can, but only to the image (which the person approved as a definition) and only with the agent's
+  network rules. The build VM holds no secrets.
+- In the kit, app-c boots once and builds every version (the kit cannot restart a VM: its cable
+  end is gone). The product would boot a fresh build VM from a cloned disk per build and drop it after.
+- Wire c has the agent's rules because every wire here has the same allow list, not because it is
+  the agent's gateway. The product would give the build VM a wire on the agent's gateway (or the
+  same approved `config.yml`).
+- The image crosses the Mac as a file; the Mac records its sha256 with the definition's hash.
+
+### The rules (step 2): `defcheck.py`
+
+`defcheck.py DIR` prints `path:line: REFUSE|WARN rule: reason`. REFUSE cannot be approved, not even
+by `HUMAN_AUTO_APPROVE=1`; WARN is shown to the person. Allow lists: `human-rules.json`. The checker is
+default-deny where it can be: an instruction, flag or shell construct it does not model is refused,
+not guessed.
+
+| Rule | REFUSE / WARN | What it blocks | What it cannot catch |
+|---|---|---|---|
+| `base-image` | REFUSE | `FROM` and `COPY --from=<image>` outside the image allow list, or with a variable (`FROM $BASE`) | what the allowed image contains |
+| `base-unpinned` | WARN | a base image without `@sha256:` | |
+| `fetch-exec` | REFUSE | a download piped into an interpreter (`curl \| sh`, `wget -O- \| bash`, `\| python3 -`, through `tee`/`gunzip`/`xargs`/`busybox`), a download in `$(...)`, `` `...` `` or `<(...)` (`sh -c "$(curl …)"`, `bash <(curl …)`), `/dev/tcp`; a download written where the human VM runs it (`/etc/profile.d`, `.bashrc`, cron, …); a downloaded file (curl `-o`/`-O`, wget's default name, `> file`, `tee`, `ADD <url>`, also after `cp`/`mv`/`dd`) is default-deny in every later RUN: only reading, checksumming, copying, moving or removing it is allowed, so running it (by path or bare name), `chmod +x`, `install`, `make -f`, `awk -f`, `bash --rcfile`, `node --require`, `< file` are refused; unpacking a download, and `git clone`/`fetch`/`pull` (a fetched tree cannot be followed; this also refuses the common "release tarball, check its sha256, unpack" install: such tools must come from the package sources or be built from source in the definition); inline code (`python -c`, `perl -e`, `node -e`) that downloads and runs code, or that names a downloaded or build-written file | a download whose name the checker cannot link to it: a path built from pieces, a file moved by code in another language under a computed name, a file inside a downloaded directory; a download that a tool picks up by itself without being named (a `.pth` file or `sitecustomize.py` in Python's path); network code it has no marker for |
+| `stdin-program` | REFUSE | an interpreter that reads its program from a pipe (`... \| sh`, `(...) \| sh`, `xargs sh -c`) | |
+| `opaque` | REFUSE | what hides the command: `find -exec <anything but a read-only command> {}`; a pattern (`sh /tmp/d*`) once something was downloaded or written; a computed, quoted or glob command name (`$C`, `$a$b`, `c''url`, `\curl`, `c{u,}rl`), `eval`, `alias`, functions, `source`/`.` (except `/etc/os-release`), `trap`, `$IFS`, `${!x}`, `env -S`, `>(...)`, `case`, `sh -c "$X"`, an awk program with `system()`, `sed …/e`, git aliases and `core.sshCommand`, `tar --to-command`, `BASH_ENV` / `LD_PRELOAD` / `PROMPT_COMMAND` and the like; a downloader or interpreter copied or linked under another name; a file the build wrote (`echo … > f`, `sed -i`) that is then run | the same tricks inside a context script in a language other than shell; a renamed binary the checker has no name for (`cp /usr/bin/x /y` where x is not in its lists) |
+| `decode` | REFUSE | `base64 -d`, `xxd -r`, `openssl`, `rev`, `printf '\x..'`, `echo -e '\NNN'`, `$'\x..'`, `pwsh -EncodedCommand`, `b64decode`/`fromhex`/`__import__` in inline code | an encoding it has no marker for |
+| `heredoc` | REFUSE | `RUN <<EOF`, `COPY <<EOF`, `<<<`: BuildKit reads here-documents, the legacy builder in the VMs does not, so the two would read the file differently (the body is checked too, for the reason) | |
+| `package-source` | REFUSE | `pip -i/--index-url/--extra-index-url/--find-links`, `git+`, URLs and `name @ url`; `npm` `github:`, `user/repo`, URLs, `.tgz`, `--registry`; `gem --source`, `cargo --git`, `conda -c`; apt sources (`sources.list*`, `add-apt-repository`, `apt-key`, keyrings), `.npmrc`, `pip.conf` (written by RUN or a `COPY` destination); `PIP_INDEX_URL` and the like; a computed package argument; the same in `requirements*.txt` and `package.json` | install scripts of packages from the allowed sources: `setup.py` of an sdist, npm `postinstall`, apt maintainer scripts run code by design (`package.json`'s own install scripts are a WARN) |
+| `package-file` | REFUSE | `dpkg -i`, `apt-get install ./x.deb`, `rpm -i`, `apk --allow-untrusted`, `pip install x.whl` | |
+| `add-remote` | REFUSE | `ADD https://…`, `ADD git@…`: content that is not in the definition | |
+| `source` | REFUSE | `COPY`/`ADD` sources outside the definition or with a variable | |
+| `secret-arg`, `secret-value`, `secret-env` | REFUSE / REFUSE / WARN | `ARG` names like `*_TOKEN`, `*PASSWORD*`, `*_KEY` (build arguments stay in the image's history); values that look like credentials (`ghp_`, `AKIA`, private keys) in `ARG` or `ENV`; `ENV` with a secret-like name | a secret under an innocent name |
+| `directive`, `instruction`, `flag`, `parse` | REFUSE | `# syntax=` (fetches and runs a frontend image), `# escape=`; `SHELL`, `ONBUILD`, unknown instructions; `RUN --mount/--network/--security`, unknown flags; JSON forms that are not JSON; shell it cannot lex | |
+| `devcontainer` | REFUSE | a `devcontainer.json` anywhere in the definition | |
+| `context`, `text` | REFUSE | links, devices, FIFOs, more than 200 files or 1 MiB, a second Dockerfile; non-UTF-8 files (a binary cannot be reviewed); control characters (a terminal could hide text) and bidirectional or invisible Unicode | |
+| `download`, `url-host`, `env-path`, `startup-file`, `inline-code` | WARN | a fetch at build time; a URL outside the package sources; `PATH` and the like; writing `.bashrc`, `/etc/profile`, cron, systemd, git hooks (they run in the human VM); inline code that runs commands | |
+
+Every file of the definition is checked, not only the Dockerfile: shell scripts get the same shell
+rules, other languages the markers, `requirements*.txt` and `package.json` the package rules, and
+every other file is also read as shell for `fetch-exec`, `decode` and `stdin-program` (it may be run
+with `sh file`): a README that tells you to `curl … | sh` is refused too.
+`CMD`, `ENTRYPOINT` and `HEALTHCHECK` get the RUN rules: they run in the human VM.
+
+**What a pattern check can never prove.** Shell (and every interpreter a build can install) is a
+full programming language. The checker refuses the constructs it cannot read, and the fixtures
+show it catching the usual tricks, but a clean result only means "no known pattern". It does not
+mean the definition is harmless: a C or Go file in the definition that the build compiles and runs
+can download and run anything; an allowed package can run any install script; an unpinned base image
+is whatever the registry serves on the day of the build; and there will be obfuscations it has no
+pattern for. That is why the design does not rest on step 2:
+
+- step 3: the build runs in a build VM under the agent's gateway rules, so nothing the build runs
+  gets the person's network rights or anything of the person's;
+- the person reads the whole diff (every file of the build context) before approving;
+- step 4: only the approved bytes are built, by hash, from the Mac's copy.
+
+### The LLM summary (step 2): an interface only
+
+`HUMAN_SUMMARY_CMD` (default `human-summary-stub.sh`) gets the unified diff on stdin and prints
+`{"summary": "...", "flags": ["..."]}` (plain text is taken as the summary). It runs with an empty
+environment and working directory and a 120 s limit; its output is capped and escaped like the diff.
+The stub prints "no LLM configured"; nothing in the kit calls an API. A real command must run the
+model **with no tools** and nothing but the diff. Its answer is shown as advice, under the rule
+hits: the diff is the agent's text and may be written to mislead the model, so it is never a gate.
+
+### Approval (step 2) and the store
+
+- `human.py approve` reads the fetched definition **once** into memory, writes those bytes into a
+  private directory and runs the rules on that, prints the diff against the last approved version,
+  the rule hits and the summary, and asks `Approve this definition (sha256 …)? [y/N]`. On yes,
+  that directory becomes `approved/<sha256>/` and the hash goes into `approvals.jsonl`. A change to
+  the fetched copy while you read changes nothing (`test/human_test.py` checks it).
+- Everything agent-written that reaches the terminal is escaped: control characters and bidirectional
+  or invisible Unicode are shown as `\x1b` / `<U+202E>`, so an escape sequence cannot hide a line.
+- No terminal and no `HUMAN_AUTO_APPROVE=1`: the answer is N. `HUMAN_AUTO_APPROVE=1` is for tests: it
+  prints `*** TEST ONLY ***`, is recorded as `by: auto-test`, and still cannot approve a REFUSE.
+- `human.py build --hash H` refuses a hash that is not in `approvals.jsonl` and a stored copy that
+  no longer hashes to it; it sends the bytes it just hashed. The live folder in the agent VM is never
+  built from.
+- The fetch reads `tar -c` from the agent VM (root there is hostile) as data: only regular files and
+  directories, relative names of `[A-Za-z0-9._+@-]`, no duplicates (also up to case), 200 files, 1 MiB.
+- Not in the spike: signing the approval with a host key and binding it to the project (the design's
+  `config.yml` approval does that); a store the person's other processes cannot write.
+
+Knobs: `HUMAN_AUTO_APPROVE=1` (tests only), `HUMAN_SUMMARY_CMD`, `HUMAN_PROBE_URL`
+(`https://www.debian.org/`), `HUMAN_PERSON_DOMAINS` (`www.debian.org`: added to gw-b's allow list
+only), `HUMAN_BUILD_PULL=0`. Not with `SHARE=1`, `SYNC=1`, `NAMES=1` or `MEM=1`; needs all three app VMs.
+
+Only the Mac run can tell: the builds in app-c through gw-c (the base image pull and apt), the
+`www.debian.org` rows on both sides, the image's size and how long the transfer over ssh on vsock
+takes, and the approval prompt in the terminal while `run.sh` logs.
+
+Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the approval screen showed).
+
 ## Files
 
 | File | Role |
@@ -412,19 +768,44 @@ Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folde
 | `sync_check.py` | SYNC=1: the checks, on the Mac and in `test/sync-in-docker.sh` |
 | `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, the agent unit), `evil.py` (a hostile agent) |
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
+| `names.sh` | NAMES=1, on the Mac: the proxy, the checks, the browser steps (sourced by run.sh) |
+| `names.py` | NAMES=1, on the Mac: the proxy (127.0.0.1 only), the checks, the audit of its sockets |
+| `guest/names/` | NAMES=1, in each app VM: `names-agent.py` (the watcher and the vsock door), `names-setup.sh` (the services, detection times), `tiny-http.pl`, `web.conf` + `set.html` (the cookie test) |
+| `mem.sh` | MEM=1, on the Mac: the balloon vfkit build, the phases, the rows (sourced by run.sh) |
+| `mem.py` | MEM=1, on the Mac: samples RSS and footprint of each VM's VirtualMachine process; the rows' numbers |
+| `vfkit-balloon.patch` | MEM=1: `GET` / `POST /vm/balloon` for vfkit v0.6.4 |
+| `guest/mem-guest.sh` | MEM=1, in the app VMs: balloon features, memory state, cache load, drop_caches, zram |
+| `human.sh` | HUMAN=1, on the Mac: runs `human_check.py` and turns its lines into rows (sourced by run.sh) |
+| `human.py` | HUMAN=1, on the Mac: fetch, approve, build, deploy; the store |
+| `defcheck.py`, `human-rules.json` | HUMAN=1: the rules of step 2 and their allow lists |
+| `human-summary-stub.sh` | HUMAN=1: the LLM summary's interface, a stub |
+| `human_check.py` | HUMAN=1: the scenario (v1, v2, TOCTOU, refused changes), on the Mac and in `test/human-in-docker.sh` |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
 
 ```
 bash test/dry-run.sh                                   # run.sh end to end with a fake vfkit
-uv run -q --with pyyaml python test/check_seed.py      # seeds parse, embedded files intact
+uv run -q --with pyyaml python test/check_seed.py      # seeds parse, embedded files intact (MEM=1 in front: the MEM=1 seeds)
 bash test/gw-setup-in-docker.sh                        # gw-setup.sh in a container stand-in
 bash test/dev-in-docker.sh                             # dev: app-setup.sh's clone + compose block
 bash test/share-in-docker.sh                           # SHARE=1: the VM side and the forwarder, Linux client
 bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
 bash test/sync-in-docker.sh                            # SYNC=1: a container as the VM, folders.py here
+bash test/names-proxy.sh                               # NAMES=1: names.py proxy against stand-in agents (one hostile)
+bash test/names-in-docker.sh                           # NAMES=1: the real agent, dev (DinD) and the proxy in containers
+bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container
+bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
 ```
+
+`names-in-docker.sh` runs `names-setup.sh` for real in a privileged container with the host's pid and
+network namespaces (as the VM's root), with the real dev image beside it (nginx:alpine loaded), and
+`names.py` in a third container that reaches it only through a unix socket: the nested `docker run -p`
+shows up as docker-proxy in dev's namespace (tcp and tcp6) within one poll, a process on 127.0.0.1 and
+one on ::1 in dev are reached through `setns`, a VM-only listener is refused, a listener that goes away
+gives `gone` and a 502, 16 requests at once pass, the hostile agent gets 502s only, and the audit shows
+only the three sockets. `dry-run.sh` runs `NAMES=1 SPIKE_WIRES="a b"` with `test/fake-names-agent.py`
+on each app VM's vsock socket.
 
 `sync-in-docker.sh` runs `sync_check.py` (the Mac's checks) with a container as the VM: the real
 agent in it as uid 1000 behind `docker exec -i` instead of vsock, its root making the hostile
@@ -494,6 +875,15 @@ the macOS man page words above are from memory.
 
 When a row FAILs, `run.sh` saves both gateways' logs as `gateway-gw-*.log` next to the summary.
 
+Only the Mac run can tell, for NAMES=1: Python's `AF_VSOCK` listener behind vfkit's `connect` socket
+with many connections at once; detection times in a VM; Safari and Chrome on `*.localhost` and on
+the cookies (by hand); `names-setup.sh` under systemd (`systemd-run` units; the docker test has no
+systemd); the shape of `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN` (from memory), the
+`open -na "Google Chrome" --args ...` line (from memory), that a browser sends `ws://` to a PAC
+proxy as CONNECT (from memory) and whether macOS's curl resolves `*.localhost` itself
+(`names.curl-resolve.*`, INFO). The nested `docker run -p` shows as a listener because dev's
+dockerd uses its userland proxy (the default): without it there would be only NAT rules to see.
+
 Only the Mac run can tell, for SYNC=1: whether macOS's python3 has `dir_fd` for every call
 (`sync.platform.dir-fd`), APFS with case-insensitive and normalization-insensitive names (does it
 list an NFD name as stored: `sync.names.nfd-only`; a case collision can only be seen by name, as
@@ -504,3 +894,13 @@ macOS. Whether FSEvents through `ctypes` starts and wakes the host (`sync.watch`
 `sync.latency.host-to-vm*` near `--quiet`, not `--poll`): its function signatures are from memory
 and nothing here runs it. The git/git clone needs the gateway, as in SHARE=1.
 
+Only the Mac run can tell, for MEM=1: whether the patched vfkit builds (Go, cgo with the command
+line tools, the module downloads) and runs signed ad hoc; whether vz's initial target equals the
+VM's memory (the stand-in assumes it); which balloon features vz negotiates and whether the cloud
+kernel has `PAGE_REPORTING` and `zram`; whether inflating gives macOS the pages back and how fast;
+whether vz takes a target equal to the VM's memory (`restore`) without complaint; whether `footprint` reads another process of the same user each time (the #7 run's rows say
+`Footprint: N MB`; the rest of its output is from memory); and that each VM starts exactly one new
+VirtualMachine process. `dry-run.sh` runs `MEM=1` with a stand-in source tree, `go` and
+`codesign`, the stand-in vfkit serving `/vm/balloon`, and `mem-guest-in-docker.sh` runs the guest
+helper in a privileged `debian:trixie` container (its zram falls back, and that fails there too:
+no `modprobe`, no swap on overlayfs).

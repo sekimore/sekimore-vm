@@ -1,0 +1,23 @@
+{
+ "comment": "Allow lists for defcheck.py (Issue #9). Images are matched by repository after normalising (debian -> docker.io/library/debian); hosts exactly, or by suffix when the entry starts with a dot.",
+ "base_images": [
+  "docker.io/library/debian",
+  "docker.io/library/ubuntu",
+  "docker.io/library/alpine",
+  "docker.io/library/python",
+  "docker.io/library/node",
+  "docker.io/library/golang",
+  "docker.io/library/rust"
+ ],
+ "package_sources": [
+  "deb.debian.org",
+  "security.debian.org",
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "ports.ubuntu.com",
+  "dl-cdn.alpinelinux.org",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "registry.npmjs.org"
+ ]
+}
