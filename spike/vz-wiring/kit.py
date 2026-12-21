@@ -345,7 +345,10 @@ def onevm_seed(vm, pubkey, args, common):
     return ud, net
 
 
-CT_LIMITS = [("CT_MEM", "1536MiB"), ("CT_CPUS", "1"), ("CT_PROCS", "4096"), ("CT_DISK", "8GiB")]
+# vCPUs of the zone and solo VMs; each container may use all of them (the same on all three, so
+# the bench compares the setups, not the CPU shares)
+ONEVM_CPUS = os.environ.get("ONEVM_CPUS", "4")
+CT_LIMITS = [("CT_MEM", "1536MiB"), ("CT_CPUS", ONEVM_CPUS), ("CT_PROCS", "4096"), ("CT_DISK", "8GiB")]
 ONEVM_FILES = ["zone-setup.sh", "zone-lib.sh", "zone-check.sh", "git-fixture.sh", "git-stress.sh",
                "git-state.sh", "bench.sh"]
 
@@ -404,6 +407,8 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit=""):
     d = os.path.join(work, "vm", vm)
     is_gw = vm == "gw"
     cpus = os.environ.get("GW_CPUS" if is_gw else "APP_CPUS", "2")
+    if ONEVM and not is_gw:
+        cpus = ONEVM_CPUS
     mem = vm_mem(vm)
     balloon = MEM and vm == MEM_BALLOON_VM
     if balloon and balloon_vfkit:

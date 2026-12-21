@@ -826,7 +826,7 @@ Choices:
   `raw.idmap "both 1000 1000"` is not used either way: it would make dev in both containers the
   VM's uid 1000, the cloud image's `debian` user, which has sudo.
 - **No Incus API inside** (`security.guestapi=false`: no `/dev/incus`) and **limits on each**
-  (`CT_MEM` 1536MiB, `CT_CPUS` 1, `CT_PROCS` 4096, root size `CT_DISK` 8GiB; the solo container
+  (`CT_MEM` 1536MiB, `CT_CPUS` the VM's vCPUs, `CT_PROCS` 4096, root size `CT_DISK` 8GiB; the solo container
   gets the same, so the bench compares like with like). On the `dir` pool the root size needs
   project quotas on the VM's ext4: `zones.<c>.limits` shows what `df /` sees.
 - **AppArmor and seccomp stay at Incus's defaults** (`zones.<c>.confined`: an enforced profile and a
@@ -845,7 +845,7 @@ Choices:
   the iptables NAT modules docker uses (checked here against the package's `/boot/config-*`; the
   `zone.kernel` row checks the running one). Containers cannot load modules, so the VM loads them.
 - **The solo VM** has the same setup with one container: the speed baseline ("a single container
-  on the VM disk") and half of "two VMs" for memory. Both VMs get `ZONE_MEM` / `SOLO_MEM` (4096).
+  on the VM disk") and half of "two VMs" for memory. Both VMs get `ZONE_MEM` / `SOLO_MEM` (4096) and `ONEVM_CPUS` (4) vCPUs.
 
 ### What crosses from sandbox to trusted
 
@@ -862,7 +862,7 @@ all" column from sandbox; the second column is the accepted risk.
 | Memory, CPU, processes | bounded by each container's limits (`escape.hog`, `escape.pids`) | - |
 | Kernel attack surface | unprivileged user namespaces and nesting let root in a container (and in its nested containers) use kernel code that is root-only elsewhere: mounting overlay, proc and sysfs, netfilter, more syscalls. This is the main accepted risk: a bug there is a way from sandbox to everything in the zone VM | |
 
-Knobs: `ZONE_MEM`, `SOLO_MEM` (MiB), `CT_MEM`, `CT_CPUS`, `CT_PROCS`, `CT_DISK` (each container),
+Knobs: `ZONE_MEM`, `SOLO_MEM` (MiB), `ONEVM_CPUS` (4: the zone and solo VMs, and each container's `limits.cpu`), `CT_MEM`, `CT_CPUS`, `CT_PROCS`, `CT_DISK` (each container),
 `ZONE_IDMAP` (`isolated`, or `shared`), `TRUSTED_ONLY` (domain), `STRESS_SECS`, `NESTED_IMAGE`
 (`alpine:3.20`), `APP_TIMEOUT_ONEVM` (5400 s), `ONEVM_BENCH_TIMEOUT` (1800 s per container);
 in the guest: `BENCH_FILES`, `BENCH_TS`, `BENCH_NPM_DEPS`, `FIX_FILES`, `FIX_NESTED`, `FIX_WORKTREES`.

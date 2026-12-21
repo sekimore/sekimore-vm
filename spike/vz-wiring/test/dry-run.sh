@@ -372,7 +372,7 @@ check "onevm: title and prereq row" 'grep -q "^# sekimore-vm spike: both zones a
 check "onevm: zone and solo boot and finish" 'grep -q "^| zone.boot | PASS |" "$SO" && grep -q "^| zone.done | PASS |" "$SO" && grep -q "^| solo.done | PASS |" "$SO"'
 check "onevm: no app VMs, no throughput rows" '! grep -q "^| app-\|^| net\.\|^| remote-ssh.docker-info" "$SO"'
 check "onevm: the zone VM has wires a and b, the solo VM wire c" '[ "$(grep -o "virtio-net,fd=" "$W/run/zone.cmd" | wc -l)" = 2 ] && grep -q "mac=02:5e:c0:00:01:02" "$W/run/zone.cmd" && grep -q "mac=02:5e:c0:00:02:02" "$W/run/zone.cmd" && grep -q "mac=02:5e:c0:00:03:02" "$W/run/solo.cmd" && grep -q "zone-2222.sock" "$W/run/zone.cmd" && ! grep -q "2222" "$W/run/solo.cmd"'
-check "onevm: memory per VM (4096 MiB each)" 'grep -q -- "--memory 4096" "$W/run/zone.cmd" && grep -q -- "--memory 4096" "$W/run/solo.cmd"'
+check "onevm: memory and vCPUs per VM (4096 MiB, 4 each)" 'grep -q -- "--memory 4096" "$W/run/zone.cmd" && grep -q -- "--memory 4096" "$W/run/solo.cmd" && grep -q -- "--cpus 4" "$W/run/zone.cmd" && grep -q -- "--cpus 4" "$W/run/solo.cmd"'
 check "onevm: guest rows from the serial log" 'grep -q "^| zones.idmap | PASS |" "$SO" && grep -q "^| solo.git.fsck | PASS |" "$SO"'
 check "onevm: Remote-SSH into sandbox" 'grep -q "^| remote-ssh.sandbox | PASS | ssh dev@sandbox" "$SO" && grep -q "Host spike-dev-sandbox" "$RO/ssh_config"'
 check "onevm: bench rows with ratios to solo" 'grep -q "^| onevm.bench.git-status | INFO | git status .*sandbox 0.26s (x1.30), trusted 0.22s (x1.10); solo 0.20s" "$SO"'
