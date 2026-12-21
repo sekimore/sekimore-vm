@@ -324,7 +324,7 @@ version is put back on the next pass and the host's goes to history.
 | Atomic writes; a file being written waits | temp file in the same directory (`.sekimore-sync-*`), fsync, sha256 checked against the scan, compare-and-swap against the target as it was scanned, then a hard link into place (a file saved there in between is never replaced) and the directory fsynced. Temp files are removed on any error and swept at start. A path is acted on only when it looks the same in two scans in a row on both sides: a writer that pauses longer than one interval can still be caught half-way (the product's change notifications and a longer quiet time would narrow this) | `sync.editor.*`, `sync.cut.*` |
 | Three-way, never overwrite | `base.json` holds the last synced (type, sha256, exec bit) of each path; mtimes are never compared across sides. A change on one side is applied; a change on both keeps both: the name holds the VM's version, `<stem>.sync-conflict-<time>-host<ext>` the host's (both sides get both). Deleted on one side and edited on the other: the edit wins | `sync.conflict.*` |
 | History instead of loss | a replaced or deleted file on the host moves to `sync-state/<name>/history/<time>/<path>`; the agent does the same in the VM (`/srv/sync-trash`). Not pruned in the spike | `sync.mass.approved-to-history`, `sync.vm-to-host.history` |
-| A mass delete or rewrite pauses | more than `--mass` (200) deletes or rewrites aimed at one side, in one pass or added up over 10 minutes: that pair stops and `paused.json` says why, until `folders.py approve --state … --folder work` (apply: into history) or `--restore` (undo it: the side that still has the synced version wins, so deleted files come back and rewritten ones are put back, the rewritten copies kept in history or the VM's trash). An approval is bound to that pause and its counts: anything larger pauses again | `sync.mass.*` |
+| A mass delete or rewrite pauses | more than `--mass` (200) deletes or rewrites aimed at one side, in one pass or added up over 10 minutes (each path counted once): that pair stops and `paused.json` says why, until `folders.py approve --state … --folder work` (apply: into history) or `--restore` (undo it: the side that still has the synced version wins, so deleted files come back and rewritten ones are put back, the rewritten copies kept in history or the VM's trash). An approval is bound to that pause and the paths it listed: anything else, or more, pauses again | `sync.mass.*` |
 | Name collisions are reported | case (casefold), Unicode (NFC, and the code points HFS+ ignores), names Windows forbids (`CON`, `aux.txt`, `<>:"\|?*`, a trailing dot or space) and control characters: listed under `skipped` in `status.json`, not synced. A function of the names alone, so the same on every host OS | `sync.names.*` |
 | `.git`, `node_modules` not on the host | excluded on both sides, compared case-insensitively (`.GIT/hooks` would open the real `.git/hooks` on a Mac), also when an agent lists them anyway (with `.DS_Store`, `._*`). git runs in the VM only: `.git` (hooks, `core.fsmonitor`) would run commands on the host | `sync.exclude.*`, `sync.evil.lies` |
 
@@ -345,8 +345,12 @@ version is put back on the next pass and the host's goes to history.
 - History is a rename, so the state dir must be on the host folder's file system (refused otherwise).
   `base.json` is fsynced; one that cannot be read stops the start (an empty base would bring
   deleted files back).
-- A directory that cannot be read (macOS privacy prompts, `chmod 000`) is reported and left
-  alone on both sides, not taken for empty.
+- A directory that cannot be read (macOS privacy prompts, `chmod 000`, an I/O error) is
+  reported and left alone on both sides, not taken for empty.
+- Known gaps, left for the product: a directory deleted on one side whose copy on the other side
+  still holds excluded entries (`node_modules` in the VM) stays, pending; a host file that reads
+  below 1 MiB/s (an evicted iCloud file) drops the link on every try; an agent that keeps
+  changing a file's mtime keeps that file from settling (it shows as pending).
 - File contents are the VM's, whatever they are: a synced `Makefile` or `.vscode/tasks.json` runs
   code when a tool on the host trusts the folder. Keeping `.git` out removes the case where git
   itself would.

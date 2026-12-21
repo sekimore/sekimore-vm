@@ -289,8 +289,8 @@ class Tree:
             except OSError as e:
                 if not comps:
                     raise
-                if isinstance(e, PermissionError):
-                    # not "empty": that would delete its files on the other side
+                if not (isinstance(e, FileNotFoundError) or e.errno in (errno.ENOTDIR, errno.ELOOP)):
+                    # EACCES, EIO, EMFILE...: not "empty", that would delete its files on the other side
                     out["/".join(comps)][0] = "u"
                 continue  # gone, or replaced by a link since it was listed
             try:
@@ -492,7 +492,7 @@ class Tree:
                     return False
                 try:
                     left = os.listdir(cfd)
-                    junk = [n for n in left if (n == ".DS_Store" or n.startswith("._"))
+                    junk = [n for n in left if (fold(n) == ".ds_store" or fold(n).startswith("._"))
                             and stat.S_ISREG(os.stat(n, dir_fd=cfd, follow_symlinks=False).st_mode)]
                     if not junk or len(junk) != len(left):
                         return False
@@ -567,7 +567,7 @@ class Conn:
         except (OSError, ValueError) as e:
             raise LinkError(str(e))
         if not (r or w):
-            raise LinkError("no data for %ss" % self.timeout)
+            raise LinkError("peer not reading for %ss" % self.timeout if write else "no data for %ss" % self.timeout)
 
     def _fill(self):
         while True:

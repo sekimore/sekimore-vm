@@ -138,8 +138,9 @@ class Sync(Driver):
         self.conflicts = []
         self.pending = 0
         self.paused = None
-        self.window = []
-        self.gone = {"host": 0, "vm": 0}
+        self.window = {"host": {}, "vm": {}}  # side: {path: when it was deleted or replaced}
+        self.gone = {"host": set(), "vm": set()}
+        self._done = set()
         self.last_status = None
         self.last_sync = None
 
@@ -163,6 +164,8 @@ class Sync(Driver):
         if base is None and os.path.exists(bf):
             # an empty base would bring deleted files back and make every edit a conflict
             raise ValueError("%s: %s cannot be read; not starting (move it away to start over)" % (self.name, bf))
+        if base is not None and not isinstance(base, dict):
+            raise ValueError("%s: %s is not a JSON object; not starting" % (self.name, bf))
         self.base = {p: tuple(v) for p, v in (base or {}).items()}
         self.paused = read_json(os.path.join(self.state, "paused.json"), None)
 
@@ -242,6 +245,8 @@ class Sync(Driver):
                     return False
             return True
 
+        # an approval covers exactly the paths its pause listed
+        allowed = set(self.paused.get("paths", [])) if approve is not None else set()
         restore = approve is not None and approve["mode"] == "restore" and self.direction == "two-way"
         acts = []
         base_changed = False
@@ -258,7 +263,7 @@ class Sync(Driver):
                 acts.append(("host", p, V, H))
                 continue
             vc, hc = V != B, H != B
-            if restore and B is not None and vc != hc:
+            if restore and p in allowed and B is not None and vc != hc:
                 # undo what the paused side did: the side that still has the synced version wins
                 # (deleted files come back, rewritten ones go to history / the VM's trash)
                 acts.append(("vm", p, H, V) if vc else ("host", p, V, H))
@@ -276,36 +281,40 @@ class Sync(Driver):
                 self._note(p, "type-conflict")
 
         # a mass delete or rewrite aimed at one side (in one pass, or added up over WINDOW
-        # seconds) pauses the folder until approved for what was shown, and no more
-        hits = self._destructive(acts)
+        # seconds, counting each path once) pauses the folder until approved for those paths
         now = time.time()
-        self.window = [w for w in self.window if now - w[0] < self.WINDOW]
-        total = {k: hits[k] + sum(w[1][k] for w in self.window) for k in hits}
-        if max(total.values()) > self.mass:
-            if approve is None or sum(hits.values()) > approve["host"] + approve["vm"]:
-                if not self.paused or approve is not None:
-                    self.paused = {"since": now, "deletes_or_rewrites_on_host": total["host"],
-                                   "deletes_or_rewrites_in_vm": total["vm"],
-                                   "ask": "folders.py approve --state %s --folder %s [--restore]" % (os.path.dirname(self.state), self.name)}
-                    write_json(os.path.join(self.state, "paused.json"), self.paused)
-                    log("%s: paused: %s" % (self.name, self.paused))
-                self.pending = len(acts)
-                self.dirty = True
-                self._write_status()
-                return
-        elif self.paused and approve is None:
+        self.window = {k: {p: t for p, t in w.items() if now - t < self.WINDOW} for k, w in self.window.items()}
+        hits = self._destructive(acts)
+        unapproved = {k: {p for p in v if p not in allowed} for k, v in hits.items()}
+        total = {k: unapproved[k] | set(self.window[k]) for k in hits}
+        if max(len(v) for v in total.values()) > self.mass:
+            paths = sorted(total["host"] | total["vm"])
+            if not self.paused or set(paths) - set(self.paused.get("paths", [])):
+                # a new or a larger change: a new pause (an approval of the old one is void)
+                self.paused = {"since": now, "deletes_or_rewrites_on_host": len(total["host"]),
+                               "deletes_or_rewrites_in_vm": len(total["vm"]), "paths": paths,
+                               "ask": "folders.py approve --state %s --folder %s [--restore]" % (os.path.dirname(self.state), self.name)}
+                write_json(os.path.join(self.state, "paused.json"), self.paused)
+                log("%s: paused: %d deletes or rewrites on the host, %d in the VM" % (
+                    self.name, len(total["host"]), len(total["vm"])))
+            self.pending = len(acts)
+            self.dirty = True
+            self._write_status()
+            return
+        if self.paused and approve is None:
             self._unpause()  # back under the limit without an approval (the user undid it)
 
         ready = [a for a in acts if stable(a[1])]
         done, gone = self._apply(ready)
         self.pending = len(acts) - done
         self.dirty = self.pending > 0
-        if approve is not None:
-            if not self.dirty:
-                self._unpause()
-                self.window = []
-        elif any(gone.values()):
-            self.window.append((now, gone))
+        if approve is not None and not any(a[1] in allowed and a[1] not in self._done for a in acts):
+            self._unpause()
+            self.window = {"host": {}, "vm": {}}
+        for k in gone:
+            for p in gone[k]:
+                if p not in allowed:
+                    self.window[k][p] = now
         if done or base_changed:
             self._save_base()
         if not self.dirty:
@@ -314,10 +323,11 @@ class Sync(Driver):
 
     @staticmethod
     def _destructive(acts):
-        n = {"host": 0, "vm": 0}
+        """{side: paths} whose file on that side would be deleted or replaced"""
+        n = {"host": set(), "vm": set()}
         for side, p, new, old in acts:
             if side != "conflict" and old is not None and old[0] == "f" and new != old:
-                n[side] += 1
+                n[side].add(p)
         return n
 
     def _unpause(self):
@@ -341,7 +351,7 @@ class Sync(Driver):
             except OSError:
                 pass
             return None
-        return {"mode": a["mode"], "host": int(a.get("host", 0)), "vm": int(a.get("vm", 0))}
+        return {"mode": a["mode"]}
 
     def _set_base(self, p, k):
         if k is None:
@@ -367,21 +377,27 @@ class Sync(Driver):
             else:
                 first.append(a)
         done = 0
-        self.gone = {"host": 0, "vm": 0}  # deletes / rewrites done (into history or trash)
+        self.gone = {"host": set(), "vm": set()}  # paths deleted / replaced (into history or trash)
+        self._done = set()
         gets = []
         for a in first:
             side, p, new, old = a
             if new[0] == "d" or side == "vm":
-                done += self._do(a)
+                done += self._did(a, self._do(a))
             else:
                 gets.append(a)
         done += self._fetch(gets)
         for a in files_out:
-            done += self._do(a)
+            done += self._did(a, self._do(a))
         for a in sorted(dirs_out, key=lambda a: a[1], reverse=True):
-            done += self._do(a)
+            done += self._did(a, self._do(a))
         return done, self.gone
 
+
+    def _did(self, a, n):
+        if n:
+            self._done.add(a[1])
+        return n
 
     def _do(self, a):
         side, p, new, old = a
@@ -389,7 +405,7 @@ class Sync(Driver):
             if side == "host":
                 if old is not None and old[0] == "f":
                     self.tree.delete(p, old, self.hist)
-                    self.gone["host"] += 1
+                    self.gone["host"].add(p)
                 elif old is not None and old[0] == "d" and not self.tree.rmdir(p, self.hist):
                     return 0
                 if new is not None and new[0] == "d":
@@ -409,7 +425,7 @@ class Sync(Driver):
             if new is None:
                 if self._vm({"op": "delete", "path": p, "expect": list(old)}) != "ok":
                     return 0
-                self.gone["vm"] += 1
+                self.gone["vm"].add(p)
             elif new[0] == "d":
                 if self._vm({"op": "mkdir", "path": p}) != "ok":
                     return 0
@@ -420,7 +436,7 @@ class Sync(Driver):
                 if r != "ok":
                     return 0
                 if old is not None:
-                    self.gone["vm"] += 1
+                    self.gone["vm"].add(p)
             self._set_base(p, new)
             return 1
         except core.Changed as e:
@@ -484,9 +500,10 @@ class Sync(Driver):
                         raise core.Changed("size %d, the scan said %d" % (n, want))
                     self.tree.write(p, self.link.stream(n), n, new[1], new[2], old, self.hist)
                     self._set_base(p, new)
+                    self._done.add(p)
                     done += 1
                     if old is not None:
-                        self.gone["host"] += 1
+                        self.gone["host"].add(p)
                 except core.Changed as e:
                     log("%s: host %r: retry later (%s)" % (self.name, p, e))
                 except OSError as e:
@@ -676,9 +693,10 @@ def main():
             sys.exit("%s is not paused: nothing to approve" % a.folder)
         # bound to this pause and its counts: a later, larger change pauses again
         write_json(os.path.join(a.state, a.folder, "approve"),
-                   {"mode": "restore" if a.restore else "apply", "since": paused["since"],
-                    "host": paused["deletes_or_rewrites_on_host"], "vm": paused["deletes_or_rewrites_in_vm"]})
-        print("%s: %s approved (%s)" % (a.folder, "restore" if a.restore else "apply", json.dumps(paused, sort_keys=True)))
+                   {"mode": "restore" if a.restore else "apply", "since": paused["since"]})
+        print("%s: %s approved for %d paths (%d on the host, %d in the VM)" % (
+            a.folder, "restore" if a.restore else "apply", len(paused.get("paths", [])),
+            paused["deletes_or_rewrites_on_host"], paused["deletes_or_rewrites_in_vm"]))
     elif a.cmd == "drivers":
         for n, d in sorted(DRIVERS.items()):
             print(n, json.dumps(d.PROPS, sort_keys=True))

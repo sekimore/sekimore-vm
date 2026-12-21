@@ -10,10 +10,10 @@ SY_SSH="ssh -F '$W/ssh/config' -o BatchMode=yes spike-app-a"
 
 # the sync folders' leftovers (vm-to-host folders are read-only: chmod before rm)
 sync_wipe() {
-  for _d in sync sync-state sync-state-evil sync-state-cfg sync-outside sync-cfgtest; do
-    [ -e "$W/$_d" ] || continue
-    chmod -R u+w "$W/$_d" 2>/dev/null
-    rm -rf "${W:?}/$_d"
+  for _d in "$W"/sync "$W"/sync-state "$W"/sync-state-* "$W"/sync-outside "$W"/sync-cfgtest "$W"/sync-*.json; do
+    [ -e "$_d" ] || continue
+    chmod -R u+w "$_d" 2>/dev/null
+    rm -rf "$_d"
   done
 }
 

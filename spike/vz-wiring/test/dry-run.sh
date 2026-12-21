@@ -189,7 +189,7 @@ echo x > "$fv/work/repo/.git/HEAD"; echo x > "$fv/work/repo/node_modules/p/i.js"
 set +e
 FAKE_NO_SPIKE_LOG=1 SYNC=1 SPIKE_WIRES=a FAKE_SYNC_BASE="$fv/work" SYNC_VM_EXEC="sh -c" SYNC_VM_ROOT_EXEC="sh -c" \
   SYNC_VM_ROOT="$fv/work" SYNC_VM_TRASH="$fv/work-trash" SYNC_VM_SYNC="$kit/guest/sync/sync.py" \
-  SYNC_EVIL="python3 $kit/guest/sync/evil.py --stdio" SYNC_FREEZE= SYNC_KILL_AGENT= SYNC_STOP_VM= \
+  SYNC_EVIL="python3 $kit/guest/sync/evil.py --stdio" SYNC_FREEZE='' SYNC_KILL_AGENT='' SYNC_STOP_VM='' \
   SYNC_FILES=250 SYNC_BIG_MB=8 SYNC_IDLE=2 bash "$kit/run.sh" < /dev/null > "$tmp/out7.log" 2>&1
 set -e
 S7=$(find "$W/results" -name summary.md | sort | tail -1)

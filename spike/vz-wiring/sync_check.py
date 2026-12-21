@@ -549,6 +549,27 @@ def t_many(d):
     check("sync.mass.rewrite-restore", t is not None and tr.isdigit() and int(tr) >= n,
           "approve --restore: the VM has the synced versions again, the %s rewritten ones are in its trash" % tr,
           "VM clean: %s; rewritten files in the VM's trash: %s" % (vm_clean(), tr))
+    settle()
+
+    # the limit adds up over 10 minutes: two deletes under it, one after the other, pause on the second
+    k = min(150, n // 2)
+    p0 = subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work"],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    check("sync.mass.approve-needs-pause", p0.returncode != 0 and b"not paused" in p0.stdout,
+          "approve with nothing paused is refused (an approval cannot be left waiting for the next one)", p0.stdout.decode()[-200:])
+    vm("cd %s && rm -f $(ls | head -n %d)" % (vq(vpath("many-h")), k))
+    t1 = wait(lambda: len(os.listdir(hm)) == n - k, 60, 0.5)
+    vm("cd %s && rm -f $(ls | head -n %d)" % (vq(vpath("many-h")), k))
+    t2 = wait(lambda: status("work").get("paused"), 60, 0.5)
+    left = len(os.listdir(hm))
+    check("sync.mass.window", t1 is not None and t2 is not None and left == n - k and not status("work").get("paused", {}).get("deletes_or_rewrites_in_vm"),
+          "%d deletes in the VM applied, %d more a moment later paused (%s on the host in 10 min), %d files still on the host" % (
+              k, k, status("work").get("paused", {}).get("deletes_or_rewrites_on_host"), left),
+          "first applied: %s, paused: %s, %d on the host" % (t1 is not None, status("work").get("paused"), left))
+    subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", A.state, "--folder", "work"],
+                   check=True, stdout=subprocess.DEVNULL)
+    t = wait(lambda: len(os.listdir(hm)) == n - 2 * k and not status("work").get("paused"), 120, 0.5)
+    check("sync.mass.window-approved", t is not None, "approved: the other %d deleted too, into history" % k)
 
 
 def t_vm_to_host():
@@ -634,15 +655,27 @@ def t_cuts(d):
         rel = "big/h1.bin"
         data = os.urandom(A.big_mb << 20)
         logf = os.path.join(A.state, "folders.log")
-        n0 = rd(logf).count(b"link: LinkError")
+        msg = b"link: LinkError: peer not reading"  # raised by a write, not by the next scan's read
+        n0 = rd(logf).count(msg)
+        # stop the VM once the agent's temp file for it shows up there (a waiter in the VM)
+        vm("mkdir -p %s" % vq(vpath("big")))
+        w = subprocess.Popen(shlex.split(A.vm_exec) + ["echo ready; i=0; until ls -a %s | grep -q '^%s'; do sleep 0.02; i=$((i+1)); [ $i -gt 3000 ] && exit 1; done; echo seen" % (
+            vq(vpath("big")), re.escape(core.TMP_PREFIX))], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        w.stdout.readline()
         wr(os.path.join(A.host, rel), data)
         want = hashlib.sha256(data).hexdigest()
-        time.sleep(2 * A.interval + 0.3)  # two equal scans: the transfer starts about now
-        subprocess.run(A.freeze, shell=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        t = wait(lambda: rd(logf).count(b"link: LinkError") > n0, A.io_timeout + 30, 0.5)
+        seen = w.stdout.readline().strip() == b"seen"
+        if seen:
+            subprocess.run(A.freeze, shell=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            w.wait(10)
+        except subprocess.TimeoutExpired:
+            w.kill()
+        t = wait(lambda: rd(logf).count(msg) > n0, A.io_timeout + 30, 0.5) if seen else None
         subprocess.run(A.thaw, shell=True, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if t is None:
-            row("sync.cut.freeze-put", "INFO", "not measured: the %d MiB transfer to the VM was not caught in flight" % A.big_mb)
+            row("sync.cut.freeze-put", "INFO", "not measured: %s" % (
+                "the stopped VM never left the host's write waiting (a buffering stand-in?)" if seen else "the transfer was not seen in flight"))
         else:
             row("sync.cut.freeze-put", "PASS", "the VM stopped while the host sent %s: the host gave up on the link after %.1fs instead of blocking" % (rel, t))
         t = wait(lambda: vm("sha256sum %s" % vq(vpath(rel)))[1].split()[:1] == [want], 300, 2)
