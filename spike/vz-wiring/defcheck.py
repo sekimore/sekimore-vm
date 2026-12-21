@@ -530,6 +530,14 @@ def written(w, state, report):
         report(w.off, WARN, "startup-file", "writes %s, which runs or configures commands in the human VM" % w.text)
 
 
+# what may name a downloaded file (see analyze_command); cp/mv/ln/dd/rsync/install/chmod carry
+# the tracking or have rules of their own
+READ_ONLY = {"sha256sum", "sha512sum", "sha384sum", "sha224sum", "sha1sum", "md5sum", "b2sum", "cksum",
+             "cat", "rm", "ls", "test", "[", "[[", "wc", "stat", "file", "head", "tail", "cmp", "diff",
+             "du", "echo", "printf", "true", "chown", "touch", "mkdir", "rmdir", "cp", "mv", "ln",
+             "dd", "rsync", "install", "chmod", "grep"}
+
+
 def word_report(report, w):
     return lambda lv, r, why: report(w.off, lv, r, why)
 
@@ -673,6 +681,17 @@ def analyze_command(cmd, idx, pipe, down_at, report, rules, state, depth, in_sub
             rep(REFUSE, "decode", "%s with escape sequences builds text that cannot be read as written" % name)
             return None
 
+    # a downloaded file is default-deny: only reading, checksumming, copying, moving or removing it
+    # (copies stay tracked) is allowed; anything else that names it (make -f, awk -f, bash --rcfile,
+    # node --require, tar -x, an interpreter) is refused
+    if name not in DOWNLOADERS and name != "git" and name not in READ_ONLY and state.downloads:
+        for a in list(args) + [t for op, t in cmd.redirs if op in ("<", "<>")]:
+            hit = next((part for part in re.split(r"[=,:]", a.text) if basename(part) in state.downloads), None)
+            if hit:
+                rep(REFUSE, "fetch-exec", "%s uses %s, which came from a download (only reading, checksumming, "
+                                          "copying or removing a download is allowed)" % (name, a.text))
+                return None
+
     # copying or linking a downloader or interpreter under another name
     if name in ("ln", "cp", "mv", "install", "update-alternatives", "rename", "link"):
         for a in args:
@@ -808,14 +827,29 @@ def analyze_command(cmd, idx, pipe, down_at, report, rules, state, depth, in_sub
         urls = [a.text for a in args if "://" in a.text]
         if name == "wget" and out is None and urls:
             out = "<remote>"
+        places = []
         if out == "<remote>":
             for u in urls:
                 state.downloads.add(basename(u.split("?", 1)[0].split("#", 1)[0]))
         elif out and out != "-":
-            state.downloads.add(basename(out))
+            places.append(out)
+        for k, a in enumerate(args):  # wget -P DIR / --directory-prefix=DIR
+            if a.text in ("-P", "--directory-prefix") and k + 1 < len(args):
+                places.append(args[k + 1].text + "/")
+            elif a.text.startswith(("--directory-prefix=", "-P")) and len(a.text) > 2:
+                places.append(a.text.split("=", 1)[-1][2 if a.text.startswith("-P") else 0:] + "/")
         for op, tgt in cmd.redirs:
             if op in (">", ">>", ">|", "&>"):
-                state.downloads.add(basename(tgt.text))
+                places.append(tgt.text)
+        for p in places:
+            if p in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+                continue
+            if SOURCE_FILES.search(p):
+                rep(REFUSE, "package-source", "a download written to %s chooses where packages come from" % p)
+            if STARTUP_FILES.search(p):
+                rep(REFUSE, "fetch-exec", "a download written to %s runs in the human VM" % p)
+            if not p.endswith("/"):
+                state.downloads.add(basename(p))
         return "download"
 
     # package managers
