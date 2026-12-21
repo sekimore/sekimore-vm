@@ -36,6 +36,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -176,6 +177,9 @@ class Sync(Driver):
         if os.stat(self.state).st_dev != os.stat(self.folder["host"]).st_dev:
             raise ValueError("%s: the state dir must be on the host folder's file system (history is a rename)" % self.name)
         self.tree = core.Tree(self.folder["host"], readonly=self.direction == "vm-to-host", fsync=self.opts.get("fsync", True))
+        # other host processes may write this folder too (a relay between two VMs): one lock
+        self.tree.lock = os.path.join(tempfile.gettempdir(), "sekimore-sync-%s.lock" % hashlib.sha256(
+            os.path.realpath(self.folder["host"]).encode("utf-8", "surrogateescape")).hexdigest()[:16])
         if self.tree.readonly:
             os.fchmod(self.tree.fd, 0o555)
         self.hist = core.History(os.path.join(self.state, "history"))
@@ -583,7 +587,7 @@ class Sync(Driver):
         except UnicodeDecodeError:
             v = None
         if v is None:
-            return "git-pointer-unreadable"
+            return "changed" if b is None and g[0] == "ref" else "git-pointer-unreadable"  # a ref gone meanwhile
         if g[0] == "ref":
             ok = "\n" not in v and (core._hex(v, (40, 64)) or v.startswith("ref: refs/") and not core.path_problem(v[5:]))
             return None if ok else "git-ref-not-a-ref"

@@ -22,6 +22,7 @@ The same file runs in the VM (the agent) and is imported by the host process (fo
 """
 
 import argparse
+import contextlib
 import ctypes
 import errno
 import functools
@@ -339,6 +340,22 @@ class Tree:
         self.readonly = readonly
         self.fsync = fsync
         self.cache = {}
+        self.lock = None  # a lock file's path: every process that writes this tree holds it
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Check-then-replace as one step across processes (two host processes write one folder:
+        the relay between two VMs)."""
+        if self.lock is None:
+            yield
+            return
+        import fcntl
+        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT | O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
     def close(self):
         os.close(self.fd)
@@ -555,28 +572,29 @@ class Tree:
                 os.close(fd)
             if n != size or h.hexdigest() != sha:
                 raise Changed("content does not match its sha256 (%d of %d bytes)" % (n, size))
-            if self.current(dfd, comps[-1]) != expect:
-                raise Changed("the target changed since the scan")
-            with self.writable(dfd):
-                if replace:
-                    os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
-                    tmp = None
-                elif expect is not None:
-                    hist.keep(dfd, comps[-1], path)
-                # link, not rename: a file saved there since the check is never replaced
-                try:
-                    if tmp is not None:
-                        os.link(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
-                        os.unlink(tmp, dir_fd=dfd)
-                except FileExistsError:
-                    raise Changed("the target was written meanwhile")
-                except OSError as e:
-                    if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
-                        raise
-                    # no hard links on this file system: rename, after one more check
-                    if self.current(dfd, comps[-1]) is not None:
+            with self.locked():  # check and replace as one step for every writer
+                if self.current(dfd, comps[-1]) != expect:
+                    raise Changed("the target changed since the scan")
+                with self.writable(dfd):
+                    if replace:
+                        os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
+                        tmp = None
+                    elif expect is not None:
+                        hist.keep(dfd, comps[-1], path)
+                    # link, not rename: a file saved there since the check is never replaced
+                    try:
+                        if tmp is not None:
+                            os.link(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+                            os.unlink(tmp, dir_fd=dfd)
+                    except FileExistsError:
                         raise Changed("the target was written meanwhile")
-                    os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
+                    except OSError as e:
+                        if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+                            raise
+                        # no hard links on this file system: rename, after one more check
+                        if self.current(dfd, comps[-1]) is not None:
+                            raise Changed("the target was written meanwhile")
+                        os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
             tmp = None
             if dirs is not None:
                 dirs.add(tuple(comps[:-1]))
@@ -612,10 +630,11 @@ class Tree:
         comps = path.split("/")
         dfd = self.opendir(comps[:-1])
         try:
-            if self.current(dfd, comps[-1]) != expect:
-                raise Changed("the target changed since the scan")
-            with self.writable(dfd):
-                hist.keep(dfd, comps[-1], path)
+            with self.locked():
+                if self.current(dfd, comps[-1]) != expect:
+                    raise Changed("the target changed since the scan")
+                with self.writable(dfd):
+                    hist.keep(dfd, comps[-1], path)
         finally:
             os.close(dfd)
 
@@ -623,6 +642,8 @@ class Tree:
         """path -> "<stem>.sync-conflict-<stamp>-<who><ext>" in the same directory."""
         comps = path.split("/")
         dfd = self.opendir(comps[:-1])
+        lk = self.locked()
+        lk.__enter__()
         try:
             if self.current(dfd, comps[-1]) != expect:
                 raise Changed("the target changed since the scan")
@@ -640,6 +661,7 @@ class Tree:
                 os.rename(comps[-1], new, src_dir_fd=dfd, dst_dir_fd=dfd)
             return "/".join(comps[:-1] + [new])
         finally:
+            lk.__exit__(None, None, None)
             os.close(dfd)
 
     def mkdir(self, path):

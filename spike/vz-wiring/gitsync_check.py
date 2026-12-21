@@ -451,6 +451,9 @@ def judge(wl, ins, settled, paused, conv):
     def hit(kind, detail):
         k.setdefault(kind, []).append(detail)
 
+    reported = set()  # what the links list as diverged (a symbolic HEAD has no refs/sync-conflict copy)
+    for s in SIDES:
+        reported |= set(link_status(s).get("git_diverged") or [])
     if settled is None:
         hit("never-settled", "pending after %ds" % A.settle)
     if paused:
@@ -501,7 +504,10 @@ def judge(wl, ins, settled, paused, conv):
             return (rb.get(c) == ra.get(x) and ra.get(x)) or (ra.get(c) == rb.get(x) and rb.get(x))
 
         ha, hb = a.get("head") or [None, None], b.get("head") or [None, None]
-        if ha != hb and not (ha[0] == hb[0] and ha[0] and visible(ha[0])):
+        heads = {(r + "/" if r else "") + ".git/HEAD"} | {g for g in reported if g.endswith("/worktrees/%s/HEAD" % os.path.basename(r or "."))}
+        if ha != hb and ha[0] != hb[0] and heads & reported:
+            hit("diverged-visible", "%s: HEAD on %s / %s, listed in status.json git_diverged" % (r or ".", ha[0], hb[0]))
+        elif ha != hb and not (ha[0] == hb[0] and ha[0] and visible(ha[0])):
             hit("refs-differ", "%s HEAD %s / %s" % (r or ".", ha, hb))
         if a.get("status") != b.get("status") and r not in wl.failed_repos:
             hit("phantom-status", "%s differs: %s / %s" % (r or ".", a.get("status")[:2], b.get("status")[:2]))
@@ -568,8 +574,25 @@ def trial(i, scenario, rnd):
         # what the sync replaced or deleted inside .git: the relay's history, each VM's trash
         for s in SIDES:
             h = os.path.join(state(s), "work", "history")
-            diag["history-" + s] = sorted(os.path.relpath(os.path.join(d, f), h) for d, _, fs in os.walk(h)
-                                          for f in fs if "/.git/" in "/" + os.path.relpath(os.path.join(d, f), h))[:200]
+            hist = {}
+            for d, _, fs in os.walk(h):
+                for f in fs:
+                    rel = os.path.relpath(os.path.join(d, f), h)
+                    if "/.git/" in "/" + rel and "/objects/" not in rel:
+                        try:
+                            with open(os.path.join(d, f), "rb") as fh:
+                                hist[rel] = fh.read(100).decode("utf-8", "replace").strip()
+                        except OSError:
+                            hist[rel] = "?"
+            diag["history-" + s] = dict(sorted(hist.items())[:100])
+        for x in kinds.get("lost-commit", [])[:2]:
+            gd = x.split(" ")[0]
+            for s in SIDES:
+                rc, out, _ = vm(s, "cd %s && for r in $(git --git-dir=%s for-each-ref --format='%%(refname)' refs/heads refs/sync-conflict | head -20); do "
+                                   "echo \"$r $(git --git-dir=%s rev-parse --short $r) | $(git --git-dir=%s log -g --format='%%h %%gs' -n 4 $r 2>/dev/null | tr '\\n' ';')\"; done" % (
+                                       shlex.quote(W()), gd, gd, gd))
+                diag["refs-%s-%s" % (s, gd)] = out.strip().splitlines()[:20]
+        for s in SIDES:
             rc, out, _ = vm(s, "cd %s 2>/dev/null && find . -path '*.git/*' -type f | sort | head -200" % shlex.quote(A.vm_trash))
             diag["trash-" + s] = out.split()
     rec = {"trial": i, "variant": A.variant, "scenario": scenario, "seconds": round(time.time() - t0, 1),
