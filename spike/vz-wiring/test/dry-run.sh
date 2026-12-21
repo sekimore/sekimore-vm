@@ -10,7 +10,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 kit=$(dirname "$here")
 tmp=$(mktemp -d)
-trap 'kill "${fxp:-}" 2>/dev/null; rm -rf "$tmp"' EXIT
+trap 'kill "${fxp:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 fails=0
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 
