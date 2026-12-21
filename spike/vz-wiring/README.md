@@ -1,4 +1,4 @@
-# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12)
+# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12, #4, #14)
 
 One run on an Apple-silicon Mac answers: does the [container wiring](../wiring/) work unchanged
 in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` and
@@ -34,6 +34,7 @@ in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` 
 | Time and memory (RSS, macOS physical footprint, guest used and buff/cache) | `*.time.*`, `mem.*` |
 
 With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder share](#share1-the-work-folder-over-nfs-issue-4).
+With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the Mac](#sync1-the-work-folder-synced-to-a-folder-on-the-mac-issue-14).
 
 ## Run
 
@@ -255,6 +256,107 @@ Choices:
 Paste back into Issue #4: `summary.md`; when a share row FAILs, also `run/fwd-*.log` and
 `run/mount-*.out` from `~/sekimore-vm-spike`.
 
+## SYNC=1: the work folder synced to a folder on the Mac (Issue #14)
+
+```
+SYNC=1 SPIKE_WIRES=a ./run.sh     # gw + app-a, then step 10 (not together with SHARE=1)
+```
+
+```
+Mac, as you (no sudo)                                              app-a VM
+~/sekimore-vm-spike/sync/app-a        two-way     <->  /srv/work         (git/git, hostile/, ...)
+~/sekimore-vm-spike/sync/app-a-build  vm-to-host   <-  /srv/work/build   (read-only on the Mac)
+   folders.py: one process, decides every write on the Mac
+      -> vfkit's socket (run/app-a-7000.sock) --vsock 7000--> sync.py agent (uid 1000, systemd unit)
+```
+
+The VM still has no route to the Mac: the Mac connects to the VM's vsock. #4 showed that a mount
+cannot protect the Mac (no `nosymfollow`, the only guard ran inside the VM); here the Mac keeps a
+normal folder and its own process is the only writer in it.
+
+**Our own prototype.** Third-party sync tools were left out for licensing and ownership reasons
+(sekimore-vm ships inside a commercial product). The prototype is small and shaped to be
+rewritten in the product's language: a framed JSON protocol, one tree class whose every file
+operation is relative to the folder's directory fd, and a host process around a driver interface.
+
+| Part | Where | Runs |
+|---|---|---|
+| tree, protocol, agent | `guest/sync/sync.py` | in the VM (agent) and imported by the host |
+| host process: folder pairs, drivers, the sync driver | `folders.py` | on the Mac, as you |
+| checks (rows) | `sync_check.py` | on the Mac (run.sh) and on Linux (test/) |
+| a hostile agent | `guest/sync/evil.py` | in the VM, as root (the checks start it over ssh) |
+
+### Folder pairs and drivers
+
+Each VM has a list of folder pairs, like `docker -v`; one host process serves them all, with
+state of its own per pair (`sync-state/<name>/`: `base.json`, `history/`, `status.json`,
+`paused.json`):
+
+```
+{"folders": [{"name": "work",  "vm": "/srv/work",       "host": "~/sekimore-vm-spike/sync/app-a",
+              "driver": "sync", "options": {"direction": "two-way"}},
+             {"name": "build", "vm": "/srv/work/build", "host": "~/sekimore-vm-spike/sync/app-a-build",
+              "driver": "sync", "options": {"direction": "vm-to-host"}}]}
+```
+
+- Host paths must not overlap each other or the state dir (compared case- and NFC-insensitively): refused at start.
+- Nested VM paths: the inner pair wins; the outer one leaves that subtree alone.
+- A driver has `prepare` / `start` / `step` / `stop` / `status` (connected, paused and why,
+  pending changes, last sync, conflicts, skipped names) and declares its properties:
+
+| driver | source of truth | protects the host | needs admin | OSes | doubles disk | in this spike |
+|---|---|---|---|---|---|---|
+| `sync` | the VM | yes: only this process writes on the host | no | macOS, Windows, Linux | yes | `two-way`, `vm-to-host`; `host-to-vm` is a stub (refused) |
+| `virtiofs` | the host | no: the VM writes the host's files itself | no | macOS (vz), Linux | no | declared only (refused) |
+
+No network-share driver: the NFS code under `SHARE=1` stays as the record of #4.
+
+**vm-to-host**: the host copy is read-only (files 444, folders 555; made writable only for the
+moment of a write). A host edit, or a file made on the host, never reaches the VM: the VM's
+version is put back on the next pass and the host's goes to history.
+
+### The rules of #14, and how
+
+| Rule | How | Rows |
+|---|---|---|
+| The host gets only regular files and directories | only types file and dir are applied; modes are 644 / 755 (444 / 555 for vm-to-host) whatever the VM says; links, devices, FIFOs, sockets in the VM are reported and skipped | `sync.hostile.*`, `sync.evil.lies.mode`, `sync.final.host-tree` |
+| Names stay inside the folder | every path from the VM is checked per component (not empty, `.`, `..`; no `/`, NUL, control characters; ≤ 255 bytes; UTF-8); every operation walks from the folder's directory fd with `O_NOFOLLOW` at each step, so no link is followed, the VM's or one the host user made | `sync.evil.*`, `sync.hostile.host-link`, `sync.hostile.canary` |
+| Atomic writes; a file being written waits | temp file in the same directory (`.sekimore-sync-*`), fsync, sha256 checked against the scan, compare-and-swap against the target as it was scanned, rename. Temp files are removed on any error and swept at start. A path is acted on only when it looks the same in two scans in a row on both sides | `sync.editor.*`, `sync.cut.*` |
+| Three-way, never overwrite | `base.json` holds the last synced (type, sha256, exec bit) of each path; mtimes are never compared across sides. A change on one side is applied; a change on both keeps both: the name holds the VM's version, `<stem>.sync-conflict-<time>-host<ext>` the host's (both sides get both). Deleted on one side and edited on the other: the edit wins | `sync.conflict.*` |
+| History instead of loss | a replaced or deleted file on the host moves to `sync-state/<name>/history/<time>/<path>`; the agent does the same in the VM (`/srv/sync-trash`). Not pruned in the spike | `sync.mass.approved-to-history`, `sync.vm-to-host.history` |
+| A mass delete or rewrite pauses | more than `--mass` (200) deletes or rewrites aimed at one side in one pass: that pair stops and `paused.json` says why, until `folders.py approve --state … --folder work` (apply: into history) or `--restore` (put the deleted files back from the other side) | `sync.mass.*` |
+| Name collisions are reported | case (casefold), Unicode (NFC), names Windows forbids (`CON`, `aux.txt`, `<>:"\|?*`, a trailing dot or space) and control characters: listed under `skipped` in `status.json`, not synced. A function of the names alone, so the same on every host OS | `sync.names.*` |
+| `.git`, `node_modules` not on the host | excluded on both sides, also when an agent lists them anyway (with `.DS_Store`, `._*`). git runs in the VM only: `.git` (hooks, `core.fsmonitor`) would run commands on the host | `sync.exclude.*`, `sync.evil.lies` |
+
+### Choices
+
+- **The agent is not trusted.** A VM root can replace it (the lesson of #4), so the host checks
+  every listing entry, path, size and hash, and drops the link on a protocol breach, an oversized
+  frame or a stall (`--io-timeout`), then reconnects. `evil.py` plays that root seven ways:
+  a listing of bad names and types with contents that do not match it, a reply for another
+  path, a 1 TiB size, a 2 GiB frame, non-JSON, silence, another protocol version.
+- **Polling** on both sides (1 s), and two equal scans before acting: a change shows on the other
+  side in about two intervals. The agent answers "same" when its listing has not changed. The
+  product would use the OS's change notifications (FSEvents, inotify, ReadDirectoryChangesW).
+- **One link per VM**, every sync pair over it. `--connect unix:PATH` (vfkit's vsock socket) or
+  `cmd:COMMAND` (a child's stdin/stdout: the Linux tests, the hostile agent over ssh).
+- History is a rename, so the state dir must be on the host folder's file system (refused otherwise).
+- File contents are the VM's, whatever they are: a synced `Makefile` or `.vscode/tasks.json` runs
+  code when a tool on the host trusts the folder. Keeping `.git` out removes the case where git
+  itself would.
+- The host side runs on macOS's python3 (3.9), standard library only; the Linux checks run it on 3.9.
+- **VM stopped mid-transfer**: a 512 MiB file in flight to the host is cut three ways:
+  `kill -STOP` of app-a's vfkit (the link stalls: the read times out after 10 s), the agent
+  killed (`systemctl kill`, its unit restarts it), and at the very end `kill -KILL` of app-a's
+  vfkit. Each time: no partial file on the host, the temp file gone. After the first two the file
+  then arrives whole. A resume after a real VM restart is not covered: the kit cannot restart a VM
+  (its cable end is gone).
+- Knobs: `SYNC_FILES` (2000), `SYNC_BIG_MB` (512), `SYNC_INTERVAL` (1 s), `SYNC_IDLE` (30 s),
+  `SYNC_REPO_URL` (git/git), `SYNC_TIMEOUT` (5400 s for all the checks).
+
+Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folders.log` and
+`sync-check.out` next to it.
+
 ## Files
 
 | File | Role |
@@ -268,6 +370,10 @@ Paste back into Issue #4: `summary.md`; when a share row FAILs, also `run/fwd-*.
 | `guest/dev/` | the dev image: Debian + docker.io + docker-compose + git + openssh-server; the compose project |
 | `share.sh` | SHARE=1, on the Mac: forwarders, mounts, checks, timings, unmount (sourced by run.sh) |
 | `share.py` | SHARE=1, on the Mac: the forwarder, an RPC probe, the checks on a mount |
+| `sync.sh` | SYNC=1, on the Mac: runs `sync_check.py` and turns its lines into rows (sourced by run.sh) |
+| `folders.py` | SYNC=1, on the Mac: the host process (folder pairs, drivers, the sync driver) |
+| `sync_check.py` | SYNC=1: the checks, on the Mac and in `test/sync-in-docker.sh` |
+| `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, the agent unit), `evil.py` (a hostile agent) |
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
@@ -280,6 +386,17 @@ bash test/gw-setup-in-docker.sh                        # gw-setup.sh in a contai
 bash test/dev-in-docker.sh                             # dev: app-setup.sh's clone + compose block
 bash test/share-in-docker.sh                           # SHARE=1: the VM side and the forwarder, Linux client
 bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
+bash test/sync-in-docker.sh                            # SYNC=1: a container as the VM, folders.py here
+```
+
+`sync-in-docker.sh` runs `sync_check.py` (the Mac's checks) with a container as the VM: the real
+agent in it as uid 1000 behind `docker exec -i` instead of vsock, its root making the hostile
+fixtures (links, a device node, a FIFO, a socket, setuid), a 5,000-file tree with `.git` and
+`node_modules` instead of git/git, `docker pause` instead of stopping vfkit, and the host side
+under Python 3.9. `dry-run.sh` also runs `SYNC=1 SPIKE_WIRES=a`, the stand-in vfkit serving the
+real agent on app-a's vsock 7000 socket.
+
+```
 ```
 
 `gvproxy-in-docker.sh` runs gvproxy v0.9.1 for Linux with `kit.py`'s config and a TAP device in a
@@ -339,3 +456,12 @@ as a systemd unit (the container stand-in has no systemd). The `mount_nfs` optio
 the macOS man page words above are from memory.
 
 When a row FAILs, `run.sh` saves both gateways' logs as `gateway-gw-*.log` next to the summary.
+
+Only the Mac run can tell, for SYNC=1: whether macOS's python3 has `dir_fd` for every call
+(`sync.platform.dir-fd`), APFS with case-insensitive and normalization-insensitive names (does it
+list an NFD name as stored: `sync.names.nfd-only`; a case collision can only be seen by name, as
+here), the agent on vsock (Python's `AF_VSOCK` in the guest) through vfkit's socket, whether
+`kill -STOP` of vfkit stalls that link (from memory), timings over vsock (initial sync of git/git,
+latency both ways, 2,000 files), and the idle CPU and RSS of `folders.py` on macOS. The git/git
+clone needs the gateway, as in SHARE=1.
+

@@ -5,6 +5,7 @@
 #
 #   ./run.sh         run the spike, write results/<timestamp>/summary.md
 #   SHARE=1 ./run.sh also mount app-a's work folder over NFS as this user (Issue #4, share.sh)
+#   SYNC=1 ./run.sh  instead sync app-a's work folder with a folder on the Mac (Issue #14, sync.sh)
 #   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
 #   ./run.sh clean   unmount, stop the VMs and delete the work dir
 #
@@ -24,6 +25,8 @@ GW_TIMEOUT=${GW_TIMEOUT:-3000}
 APP_TIMEOUT=${APP_TIMEOUT:-4200}
 # SHARE=1 adds share/share-setup.sh's own worst case (~6400s) to app-a's
 [ "${SHARE:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SHARE:-10800}
+# SYNC=1 adds sync/sync-setup.sh's own worst case (~1900s)
+[ "${SYNC:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SYNC:-6400}
 LISTEN_PORT=18080
 # a large file on an allowed domain for the throughput rows (~38 MB; changes only at point releases)
 NET_URL=${NET_URL:-https://deb.debian.org/debian/dists/trixie/main/Contents-all.gz}
@@ -31,7 +34,7 @@ export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
-export SHARE=${SHARE:-0}
+export SHARE=${SHARE:-0} SYNC=${SYNC:-0}
 # The gw VM's WAN (Issue #12): gvproxy, a user-space NAT whose flows leave from a process on the
 # Mac and so follow the Mac's routes (a VPN's too), or vznat, vz's built-in NAT.
 WAN=${WAN:-gvproxy}
@@ -42,6 +45,8 @@ GVPROXY_URL=https://github.com/containers/gvisor-tap-vsock/releases/download/$GV
 MAC_LO_PORT=18081
 # shellcheck source=share.sh
 . "$HERE/share.sh"
+# shellcheck source=sync.sh
+. "$HERE/sync.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
 VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
 WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
@@ -94,10 +99,12 @@ stop_vms() {
 
 clean() {
   share_cleanup
+  sync_cleanup
   stop_vms
   if [ -d "$W" ]; then
     [ -f "$W/$MARK" ] || die "$W has no $MARK file; not deleting it"
     ! share_mounted || die "something under $W is still mounted (mount | grep '$W'); not deleting it"
+    sync_wipe   # the vm-to-host folder is read-only
     rm -rf "$W"
     echo "removed $W"
   fi
@@ -193,6 +200,7 @@ summary() {
   fetch_spike_logs
   {
     if [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
+    elif [ "$SYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder sync (Issues #3, #7, #14)"
     else echo "# sekimore-vm spike: vz wiring (Issues #3, #7)"; fi
     echo
     echo "- run: $TS ($(elapsed)s)"
@@ -219,11 +227,13 @@ finish() {
   if [ -z "$finished" ]; then summary; fi
   note "stopping the VMs"
   share_cleanup   # before the VMs: a mount whose server is gone hangs
+  sync_cleanup
   stop_vms
   collect
   echo
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
   if [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
+  elif [ "$SYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #14 (and #7)."
   else echo "Paste $R/summary.md into Issue #7."; fi
   [ "$WAN" = gvproxy ] && echo "For Issue #12 (a VPN on the Mac): the same summary.md and $R/gvproxy.log, and whether the VPN was up."
   exit $rc
@@ -300,12 +310,17 @@ if [ "$SHARE" = 1 ]; then
   command -v mount_nfs >/dev/null 2>&1 || die "mount_nfs is missing"
   hres prereq.share INFO "SHARE=1: app-a's work folder over NFS, mounted as $(id -un) without sudo"
 fi
+if [ "$SYNC" = 1 ]; then
+  [ "$SHARE" = 1 ] && die "SYNC=1 and SHARE=1 both use app-a's work folder: run one at a time"
+  case " $APPS " in *" app-a "*) ;; *) die "SYNC=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
+  hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"
+fi
 # vfkit binds its own end of gvproxy's socket as run/vfkit-<pid>-<rand>.sock (at most this long)
 for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.sock"; do
   [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
 done
 for vm in $APPS; do
-  for port in 22 2222 2049 20048; do
+  for port in 22 2222 2049 20048 7000; do
     s="$W/run/$vm-$port.sock"
     [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
   done
@@ -518,10 +533,12 @@ fi
 
 note "5. starting the app VMs"
 [ "$SHARE" = 1 ] && share_prepare
+[ "$SYNC" = 1 ] && sync_prepare
 for wn in $WIRES; do
   vm=app-${wn%%:*}; n=${wn#*:}
   extra=
   [ "$SHARE" = 1 ] && [ "$vm" = app-a ] && extra=$(share_seed_args)
+  [ "$SYNC" = 1 ] && [ "$vm" = app-a ] && extra=$(sync_seed_args)
   # The host as seen from the app, the Mac's listener address first (app-setup.sh checks its
   # port there): the Mac, gvproxy's gateway and its host address (gvproxy), the gw VM, the gw
   # VM's docker bridge wan-<x>
@@ -644,6 +661,7 @@ for vm in $VMS; do
 done
 
 [ "$SHARE" = 1 ] && share_run
+[ "$SYNC" = 1 ] && sync_run
 
 summary
 finished=1
@@ -659,6 +677,7 @@ cat "$R/summary.md"
 cp "$W/ssh/config" "$R/ssh_config"
 echo
 [ "$SHARE" = 1 ] && echo "(SHARE=1 stopped app-a at the end of step 9: spike-dev-a and spike-app-a are gone.)"
+[ "$SYNC" = 1 ] && echo "(SYNC=1 stopped app-a at the end of step 10: spike-dev-a and spike-app-a are gone.)"
 echo "Remote-SSH: add this line at the top of ~/.ssh/config, then connect VS Code to spike-dev-a"
 echo "(set \"remote.SSH.localServerDownload\": \"always\"; the gateway does not allow the VS Code server download):"
 echo "  Include $W/ssh/config"

@@ -100,6 +100,17 @@ for d in devs:
     if d.startswith("virtio-vsock,port=2049,") or d.startswith("virtio-vsock,port=20048,"):
         rpc_server(d.split("socketURL=", 1)[1].split(",")[0])
 
+agent = None
+for d in devs:
+    if d.startswith("virtio-vsock,port=7000,") and os.environ.get("FAKE_SYNC_BASE"):
+        # SYNC=1: the real agent on the vsock socket, serving a local directory as the VM's /srv/work
+        import subprocess
+        base = os.environ["FAKE_SYNC_BASE"]
+        agent = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "guest", "sync", "sync.py"),
+                                  "agent", "--unix", d.split("socketURL=", 1)[1].split(",")[0], "--base", base,
+                                  "--trash", base + "-trash"])
+
+
 def say(f, line):
     f.write(("SPIKE " + line + "\r\n").encode())
     f.flush()
@@ -133,6 +144,9 @@ with open(serial, "ab") as f:
             say(f, "RESULT app-a.share.server PASS nfsd v3+v4 (fake)")
             say(f, "RESULT app-a.share.bench.vm-disk INFO walk_cold=0.10 walk_warm=0.02 entries=4700 create=0.05 delete=0.02 (fake)")
             say(f, "app-a.share.ready status=ok")
+        if os.environ.get("SYNC") == "1" and vm == "app-a":
+            say(f, "RESULT app-a.sync.agent PASS sync.py agent on a unix socket (fake)")
+            say(f, "app-a.sync.ready status=ok")
         if vm == "app-b":
             say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
         if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish
@@ -145,6 +159,8 @@ with open(serial, "ab") as f:
             print("nothing received on %s" % mac, flush=True)
 while not stop:
     time.sleep(0.2)
+if agent:
+    agent.kill()
 if wan:
     os.unlink(wan.getsockname())
 print("stopped by SIGTERM", flush=True)

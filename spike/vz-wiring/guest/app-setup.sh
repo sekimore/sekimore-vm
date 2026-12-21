@@ -3,7 +3,7 @@
 # apt, Docker Hub and the nested dev containers all go through sekimore-gw. Ends with
 # "SPIKE <vm>.done ..." whatever happened.
 # Env (/etc/spike/env): SPIKE_VM LAN_MAC GW OTHER_APP OTHER_GW (lists) HOSTS MAC_LISTEN_PORT ALLOWED DENIED
-#   DEV_VSOCK CLONE_URL COMPOSE SHARE (and SHARE_*: share/share-setup.sh)
+#   DEV_VSOCK CLONE_URL COMPOSE SHARE (and SHARE_*: share/share-setup.sh) SYNC (and SYNC_*: sync/sync-setup.sh)
 # shellcheck source=SCRIPTDIR/common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -47,6 +47,10 @@ fi
 # SHARE=1 (Issue #4): the work folder share and its in-VM timings, before docker gets busy
 if [ "${SHARE:-0}" = 1 ]; then
   bash /opt/spike/share/share-setup.sh
+fi
+# SYNC=1 (Issue #14): the sync agent, a git/git clone and the hostile fixtures in the work folder
+if [ "${SYNC:-0}" = 1 ]; then
+  bash /opt/spike/sync/sync-setup.sh
 fi
 wait_for 120 docker info || fail dockerd "dockerd did not answer"
 res time.dockerd INFO "dockerd ready at $(up)s since boot"

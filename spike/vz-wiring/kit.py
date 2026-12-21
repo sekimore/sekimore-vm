@@ -15,7 +15,9 @@ Runs on the macOS system python3 (3.9), standard library only.
 
 SPIKE_WIRES="a" (env) keeps only those wires. SHARE=1 (env, Issue #4): app-a also gets the work
 folder share: vsock 2049 (nfsd) and 20048 (mountd), a virtio-fs dir (vm/app-a/vfs) for the timing
-comparison (not with SHARE_VIRTIOFS=0), guest/share/ and SHARE_* in its env.
+comparison (not with SHARE_VIRTIOFS=0), guest/share/ and SHARE_* in its env. SYNC=1 (env, Issue
+#14): app-a also gets the sync agent on vsock 7000, guest/sync/ (and guest/share/hostile.sh) and
+SYNC_* in its env.
 
 The gw VM's WAN NIC (Issue #12) is either gvproxy's user-space NAT (launch --wan-sock: vfkit
 virtio-net,unixSocketPath= to gvproxy's unixgram socket) or vz NAT (no --wan-sock).
@@ -48,6 +50,10 @@ WIRES = {w: n for w, n in ALL_WIRES.items() if not _only or w in _only}
 SHARE = os.environ.get("SHARE") == "1"
 SHARE_VM = "app-a"
 SHARE_PORTS = [2049, 20048]
+SYNC = os.environ.get("SYNC") == "1"
+SYNC_VM = "app-a"
+SYNC_PORT = 7000
+SYNC_REPO_URL = os.environ.get("SYNC_REPO_URL", "https://github.com/git/git.git")
 # Mid-size, for the stat walk and git status timings (~4,700 entries at depth 1).
 SHARE_REPO_URL = os.environ.get("SHARE_REPO_URL", "https://github.com/git/git.git")
 # Locally administered, fixed, so each guest finds its NICs by MAC.
@@ -107,6 +113,8 @@ def vsock_ports(vm):
     ports = [22, 2222] if vm == "app-a" else [22]
     if SHARE and vm == SHARE_VM:
         ports += SHARE_PORTS
+    if SYNC and vm == SYNC_VM:
+        ports += [SYNC_PORT]
     return ports
 
 
@@ -193,6 +201,12 @@ def seed(args):
                     ("SHARE_CANARY_REL", args.share_canary_rel),
                     ("SHARE_REPO_URL", SHARE_REPO_URL),
                     ("SHARE_FILES", os.environ.get("SHARE_FILES", "2000"))]
+        sync = SYNC and vm == SYNC_VM
+        if sync:
+            if not args.sync_canary:
+                sys.exit("--sync-canary is required with SYNC=1")
+            env += [("SYNC", "1"), ("SYNC_PORT", SYNC_PORT), ("SYNC_CANARY", args.sync_canary),
+                    ("SYNC_CANARY_REL", args.sync_canary_rel), ("SYNC_REPO_URL", SYNC_REPO_URL)]
         files = [common, netdl,
                  file_entry("/opt/spike/app-setup.sh", read(os.path.join(GUEST, "app-setup.sh")), "0755"),
                  file_entry("/opt/spike/wiring-test.sh", read(WIRING_TEST), "0755"),
@@ -205,6 +219,11 @@ def seed(args):
             for name, mode in (("share-setup.sh", "0755"), ("share-server.sh", "0755"), ("hostile.sh", "0755"),
                                ("workfs.c", "0644"), ("bench.py", "0755")):
                 files.append(file_entry("/opt/spike/share/" + name, read(os.path.join(GUEST, "share", name)), mode))
+        if sync:
+            for name, mode in (("sync.py", "0755"), ("evil.py", "0755"), ("sync-setup.sh", "0755")):
+                files.append(file_entry("/opt/spike/sync/" + name, read(os.path.join(GUEST, "sync", name)), mode))
+            if not share:
+                files.append(file_entry("/opt/spike/share/hostile.sh", read(os.path.join(GUEST, "share", "hostile.sh")), "0755"))
         ud = user_data(vm, pubkey, files, "/opt/spike/app-setup.sh")
         net = {"version": 2, "ethernets": {
             "lan": {"match": {"macaddress": mac_app(w)},
@@ -399,6 +418,8 @@ def main():
     s.add_argument("--listen-port", default="18080")
     s.add_argument("--share-canary", default="")
     s.add_argument("--share-canary-rel", default="")
+    s.add_argument("--sync-canary", default="")
+    s.add_argument("--sync-canary-rel", default="")
     g = sub.add_parser("grow")
     g.add_argument("file")
     g.add_argument("gib")
