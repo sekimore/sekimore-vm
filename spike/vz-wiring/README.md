@@ -388,7 +388,7 @@ version is put back on the next pass and the host's goes to history.
   renamed into place to the moment it is whole on the other side (both sides install a file
   atomically), so the quiet time and both sides' sha256 are in it.
 - Knobs: `SYNC_FILES` (2000), `SYNC_BIG_MB` (512), `SYNC_INTERVAL` (1 s), `SYNC_QUIET` (= the
-  interval), `SYNC_POLL` (10 s), `SYNC_IDLE` (30 s), `SYNC_REPO_URL` (git/git), `SYNC_TIMEOUT`
+  interval), `SYNC_POLL` (10 s), `SYNC_WATCH` (`auto`, or `poll`: no host notifier), `SYNC_IDLE` (30 s), `SYNC_REPO_URL` (git/git), `SYNC_TIMEOUT`
   (5400 s for all the checks).
 
 Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folders.log` and

@@ -838,16 +838,19 @@ class FSEvents:
             hit = True
 
 
-def host_watcher(drivers):
-    """(watcher, kind): FSEvents on macOS, inotify on Linux, or (None, "poll")."""
+def host_watcher(drivers, mode="auto"):
+    """(watcher, kind): FSEvents on macOS, inotify on Linux, or (None, "poll") (also with mode
+    "poll", or when the notifier cannot start: any error from ctypes means poll, never a stop)."""
+    if mode == "poll":
+        return None, "poll"
     try:
         if sys.platform == "darwin":
             return FSEvents([d.folder["host"] for d in drivers]), "fsevents"
         w = core.watcher()
         if w is not None:
             return w, "inotify"
-    except (OSError, AttributeError, ValueError) as e:
-        log("change notifications unavailable, polling: %s" % e)
+    except Exception as e:  # ctypes.ArgumentError, a missing symbol...: poll instead
+        log("change notifications unavailable, polling: %s: %s" % (type(e).__name__, e))
     return None, "poll"
 
 
@@ -916,7 +919,7 @@ def run(a):
     os.set_blocking(wake, False)
     os.set_blocking(wake_w, False)
     signal.set_wakeup_fd(wake_w)
-    hw, kind = host_watcher(drivers)
+    hw, kind = host_watcher(drivers, a.watch)
     try:
         return loop(a, drivers, hw, kind, opts, stop, wake)
     finally:
@@ -987,6 +990,8 @@ def main():
                    help="seconds between scans when a side has no change notifications")
     r.add_argument("--poll", type=float, default=10.0,
                    help="seconds between scans while both sides notify (a fallback for a missed event)")
+    r.add_argument("--watch", choices=("auto", "poll"), default="auto",
+                   help="host change notifications: auto (FSEvents / inotify) or poll (none)")
     r.add_argument("--quiet", type=float, default=None,
                    help="seconds a change must look the same before it is synced (default: --interval)")
     r.add_argument("--io-timeout", type=float, default=20.0)

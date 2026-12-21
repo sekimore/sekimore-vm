@@ -158,7 +158,7 @@ class Daemon:
         self.args = [sys.executable, os.path.join(HERE, "folders.py"), "run", "--config", config, "--state", state,
                      "--connect", connect, "--interval", str(A.interval), "--io-timeout", str(A.io_timeout),
                      "--retry", "1", "--mass", str(A.mass)] + list(extra)
-        for k in ("quiet", "poll"):
+        for k in ("quiet", "poll", "watch"):
             if getattr(A, k) is not None:
                 self.args += ["--" + k, str(getattr(A, k))]
         os.makedirs(state, exist_ok=True)
@@ -1065,6 +1065,7 @@ def main():
     ap.add_argument("--interval", type=float, default=1.0)
     ap.add_argument("--quiet", type=float, default=None, help="folders.py --quiet (its default: --interval)")
     ap.add_argument("--poll", type=float, default=None, help="folders.py --poll (its default: 10)")
+    ap.add_argument("--watch", default=None, help="folders.py --watch (auto | poll; its default: auto)")
     ap.add_argument("--io-timeout", type=float, default=10.0)
     ap.add_argument("--agent-timeout", type=float, default=30.0, help="the agent's --timeout")
     ap.add_argument("--idle", type=int, default=30)
