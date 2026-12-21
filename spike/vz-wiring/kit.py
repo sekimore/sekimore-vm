@@ -66,6 +66,7 @@ NAMES = os.environ.get("NAMES") == "1"
 GITSYNC = os.environ.get("GITSYNC") == "1"
 GITSYNC_ROLES = {"app-a": "sandbox", "app-b": "trusted"}
 GITSYNC_NFS = 2049
+GITSYNC_WATCH = 7999  # the fsmonitor hook's watcher in the sandbox VM, relayed the same way
 NAMES_VSOCK = int(os.environ.get("NAMES_VSOCK", "7100"))
 SYNC_REPO_URL = os.environ.get("SYNC_REPO_URL", "https://github.com/git/git.git")
 MEM = os.environ.get("MEM") == "1"
@@ -155,7 +156,7 @@ def vsock_ports(vm):
     if NAMES:
         ports += [NAMES_VSOCK]
     if GITSYNC and vm == "app-a":
-        ports += [GITSYNC_NFS]
+        ports += [GITSYNC_NFS, GITSYNC_WATCH]
     return ports
 
 
@@ -396,7 +397,8 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit=""):
             # no "connect": the guest connects to the host's CID 2 port 2049 and vfkit connects to
             # this socket, which run.sh relays to app-a's (from memory: the Mac run tells;
             # GITSYNC_NFS_RELAY=0 leaves it out if app-b will not start)
-            argv += ["--device", "virtio-vsock,port=%d,socketURL=%s" % (GITSYNC_NFS, gitsync_relay_sock(work))]
+            argv += ["--device", "virtio-vsock,port=%d,socketURL=%s" % (GITSYNC_NFS, gitsync_relay_sock(work)),
+                     "--device", "virtio-vsock,port=%d,socketURL=%s" % (GITSYNC_WATCH, os.path.join(work, "run", "app-b-watch.sock"))]
     if balloon:
         # vfkit 0.6.4 adds the device but cannot change its target; the patched build
         # (vfkit-balloon.patch) can, through its REST socket

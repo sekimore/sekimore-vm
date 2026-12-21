@@ -446,8 +446,21 @@ Knobs: `GITSYNC_VARIANTS` (`plain aware`; `exclude` is the control), `GITSYNC_SC
 `GITSYNC_TRIALS` (10), `GITSYNC_SECONDS` (60), `GITSYNC_ROUNDS` (8), `GITSYNC_FIXTURE` (`real` |
 `small`), `GITSYNC_ARGS` (more `gitsync_check.py` arguments), `GITSYNC_TIMEOUT` (7200 s per variant),
 `GITSYNC_NFS_RELAY=0` (leave out app-b's guest-initiated vsock if app-b will not start).
-Both VMs also mount one Mac folder over virtio-fs at `/work` (the single-copy candidate,
-`gitshare.sh` when present). Every trial's record: `results/<ts>/gitsync-trials-<variant>.jsonl`.
+Every trial's record: `results/<ts>/gitsync-trials-<variant>.jsonl`.
+
+**Shared copy (`gitshare.sh`).** After the sync trials: one copy of the folder, over virtio-fs (one
+Mac folder at `/work` in both VMs, the fixture at `/work/ws`; by default on a case-sensitive APFS
+disk image made with `hdiutil` without sudo) and over VM-to-VM NFS (app-a's `/srv/work` at the same
+path in app-b: app-b's guest-initiated vsock 2049 relayed by the Mac to app-a's nfsd, v4.2, hard,
+1 MiB, nconnect 8). Each operation (git status cold / warm, commit, checkout of a many-file branch,
+worktree add, an install and a build stand-in) is timed against the VM's own disk ("N.Nx VM disk")
+from both zones, raw and with levers (untrackedCache, manyFiles, an fsmonitor hook that asks an
+inotify watcher in the sandbox VM over vsock 7999, generated directories on the VM's own disk); then
+correctness (concurrent git from both VMs, `index.lock` exclusivity, how soon the other VM's writes
+are seen, inotify, exec bit, links, FIFOs, flock); last, app-a's nfsd stopped, then app-a killed.
+Knobs: `GITSHARE=0` (skip), `GITSHARE_RUNS` (5), `GITSHARE_CHURN` (60 s), `GITSHARE_CASE_IMAGE`
+(1), `GITSHARE_STOP` (1). Docker stand-in: `bash test/gitnfs-in-docker.sh` (`gitnfs_check.py`:
+NFS levers, the hybrid with one `.git` over NFS, a bare repository on the host).
 
 Paste back into Issue #25: `summary.md`.
 
@@ -824,6 +837,9 @@ Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the appr
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
 | `gitsync.sh` | GITSYNC=1, on the Mac: copies the fixture, runs `gitsync_check.py` per variant, turns its lines into rows (sourced by run.sh) |
 | `gitsync_check.py` | GITSYNC=1: the trials, on the Mac and in `test/gitsync-in-docker.sh` |
+| `gitshare.sh` | GITSYNC=1, on the Mac: the shared-copy candidates (virtio-fs, VM-to-VM NFS), relays, rows (sourced by run.sh) |
+| `gitnfs_check.py` | the Docker stand-in for `gitshare.sh` (`test/gitnfs-in-docker.sh`): NFS levers, hybrid, bare repository |
+| `guest/sync/gitshare-*` | GITSYNC=1, in app-a and app-b: `gitshare-setup.sh` (nfsd, relays, the fsmonitor hook), `gitshare-bench.py` (the timings, the watcher, the checks; also in Docker) |
 | `guest/sync/gitsync-*` | GITSYNC=1, in app-a and app-b: `gitsync-setup.sh` (apt, virtio-fs, the fixture), `gitsync-fixture.sh` (the workspace), `gitsync-inspect.py` (what git says about every repository) |
 | `names.sh` | NAMES=1, on the Mac: the proxy, the checks, the browser steps (sourced by run.sh) |
 | `names.py` | NAMES=1, on the Mac: the proxy (127.0.0.1 only), the checks, the audit of its sockets |
@@ -850,6 +866,7 @@ bash test/share-in-docker.sh                           # SHARE=1: the VM side an
 bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
 bash test/sync-in-docker.sh                            # SYNC=1: a container as the VM, folders.py here
 bash test/gitsync-in-docker.sh                         # GITSYNC=1: two containers as the VMs, the relay here
+bash test/gitnfs-in-docker.sh                          # GITSYNC=1 shared copy: NFS levers, hybrid, bare repository
 bash test/names-proxy.sh                               # NAMES=1: names.py proxy against stand-in agents (one hostile)
 bash test/names-in-docker.sh                           # NAMES=1: the real agent, dev (DinD) and the proxy in containers
 bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container

@@ -267,7 +267,7 @@ def pingpong(repo, setting):
            else "git config --unset core.checkStat; git config --unset core.trustctime; true")
     sbx("cd %s/%s && %s" % (W, repo, cfg))
     call = ("cd %s/%s && i=$(git rev-parse --git-path index) && a=$(sha1sum < $i) && t=$(date +%%s%%N) && "
-            "GIT_TRACE2_PERF=/tmp/t2pp git status --porcelain >/dev/null && e=$(date +%%s%%N) && b=$(sha1sum < $i) && "
+            "rm -f /tmp/t2pp; GIT_TRACE2_PERF=/tmp/t2pp git status --porcelain >/dev/null && e=$(date +%%s%%N) && b=$(sha1sum < $i) && "
             "echo $(( (e - t) / 1000000 )) $([ \"$a\" = \"$b\" ] && echo same || echo rewritten) "
             "$(grep -o 'refresh/sum_scan:[0-9]*' /tmp/t2pp | head -1 | cut -d: -f2)" % (W, repo))
     res = {"sandbox": [], "trusted": []}
@@ -497,8 +497,8 @@ def phase_hybrid():
             pingpong(repo, setting)
     revert_rounds()
     lock_rounds()
-    suite(A.trusted, "hybrid", cold="umount %s && mount -t nfs -o vers=4.2 %s:/ %s && %s evict %s" % (
-        MNT, A.sandbox, MNT, B, W))
+    # cold: the page cache of both trees evicted (fadvise; a remount of /mnt/sbx reports busy)
+    suite(A.trusted, "hybrid", cold="%s evict %s && %s evict %s" % (B, MNT, B, W))
     security()
     lifecycle()
     bind_variant()
@@ -553,7 +553,7 @@ def phase_bare():
     rcs = [dx(c, "git -C %s fsck --no-dangling --no-progress" % d)[0]
            for c, d in ((A.sandbox, "/srv/cwork"), (A.trusted, "/srv/cwork"), (A.hub, "/srv/hub/top.git"))]
     tr("cd /srv/cwork && git fetch -q origin && git merge -q --no-edit origin/ai/work")
-    _, m, _ = tr("cd /srv/cwork && git log --format=%s | grep -c '^ai-'")
+    _, m, _ = tr("cd /srv/cwork && git log --format=%s origin/main..HEAD | grep -c '^ai-'")
     have = int(m.strip() or 0)
     if have != A.rounds:
         fails.append("after a last fetch and merge the person's branch holds %d of %d ai-* commits" % (have, A.rounds))
