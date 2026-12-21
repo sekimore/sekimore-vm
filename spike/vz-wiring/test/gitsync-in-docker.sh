@@ -1,6 +1,6 @@
 #!/bin/bash
 # Docker stand-in for GITSYNC=1 (Issue #25), no VM and no Mac: two containers play the sandbox VM
-# and the trusted VM, each runs the sync agent (as uid 1000) over `docker exec -i`, and two
+# and the trusted VM, each runs the guest agent (as uid 1000) over `docker exec -i`, and two
 # folders.py processes on this host keep a relay folder here in sync with both (the product's
 # topology: sandbox VM <-> host <-> trusted VM). gitsync_check.py runs the trials and prints rows.
 #   bash test/gitsync-in-docker.sh               plain and aware, both scenarios

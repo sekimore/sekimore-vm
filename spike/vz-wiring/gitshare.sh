@@ -35,6 +35,7 @@ gitshare_prepare() {
   rm -f "$W/run/gitshare-case.txt"
   [ "${GITSHARE:-1}" = 1 ] && [ "${GITSHARE_CASE_IMAGE:-1}" = 1 ] || return 0
   # a case-sensitive APFS image mounted at the virtio-fs folder, as this user (no sudo)
+  gitshare_cleanup  # an image a run before left attached
   rm -f "$W/vm/gitshare-cs.sparseimage"
   if hdiutil create -quiet -size 8g -type SPARSE -fs "Case-sensitive APFS" -volname gitshare "$W/vm/gitshare-cs" \
      > "$W/run/gitshare-hdiutil.out" 2>&1 \
@@ -47,13 +48,21 @@ gitshare_prepare() {
   return 0
 }
 
+# _gs_vfs_mounted: the disk image is mounted at vm/gitsync-vfs (the mount table has physical paths)
+_gs_vfs_mounted() {
+  _gsp=$(cd "$W" 2>/dev/null && pwd -P) || return 1
+  mount | grep -F " on $_gsp/vm/gitsync-vfs (" > /dev/null
+}
+
 gitshare_cleanup() {
   for _f in "$W"/run/gitshare-relay-*.pid; do
-    [ -f "$_f" ] && kill "$(cat "$_f")" 2>/dev/null
+    [ -f "$_f" ] && is_ours "$(cat "$_f")" python && kill "$(cat "$_f")" 2>/dev/null
     rm -f "$_f"
   done
-  if mount | grep -F " on $W/vm/gitsync-vfs (" > /dev/null; then
+  if _gs_vfs_mounted; then
     tmo 60 "$W/run/gitshare-detach.out" hdiutil detach -force "$W/vm/gitsync-vfs"
+    _gs_vfs_mounted && tmo 60 "$W/run/gitshare-detach.out" diskutil unmount force "$W/vm/gitsync-vfs"
+    _gs_vfs_mounted && echo "WARNING: $W/vm/gitsync-vfs is still mounted: hdiutil detach -force '$W/vm/gitsync-vfs'" >&2
   fi
   return 0
 }
@@ -118,12 +127,13 @@ _gs_suite() {
 
 # _gs_visible <kind> <label> <dir> <poll env>: ms from app-a's change to app-b seeing it
 _gs_visible() {
+  _tok="vis$$-$1-${5:-0}-$RANDOM"
   case $1 in
-    edit) _p="--file $3/app/p2/f2.txt"; _act="echo vis\$RANDOM >> app/p2/f2.txt" ;;
-    status) _p="--cmd 'git -C $3 status --porcelain' $4"; _act="echo vis\$RANDOM >> app/p5/f$((5 + 12 * ${5:-0})).txt" ;;
+    edit) _p="--file $3/app/p2/f2.txt --expect $_tok"; _act="echo $_tok >> app/p2/f2.txt" ;;
+    status) _p="--cmd 'git -C $3 status --porcelain' $4 --expect app/p5/f$((5 + 12 * ${5:-0})).txt"; _act="echo $_tok >> app/p5/f$((5 + 12 * ${5:-0})).txt" ;;
     add) _p="--cmd 'git -C $3 ls-files -s app/p4/f4.txt'"; _act="echo vis\$RANDOM >> app/p4/f4.txt && git add app/p4/f4.txt" ;;
     commit) _p="--cmd 'git -C $3 rev-parse HEAD'"; _act="echo vis\$RANDOM >> app/p3/f3.txt && git commit -qam vis" ;;
-    deleted) _p="--cmd 'test -e $3/app/p6/gone.txt && echo yes'"; _act="rm -f app/p6/gone.txt" ;;
+    deleted) _p="--cmd 'test -e $3/app/p6/gone.txt && echo yes' --absent yes"; _act="rm -f app/p6/gone.txt" ;;
   esac
   [ "$1" = deleted ] && _gs a 30 "echo x > $3/app/p6/gone.txt" > /dev/null && sleep 2
   _gvo="$W/run/gitshare-poll.out"
@@ -137,7 +147,7 @@ _gs_visible() {
   _seen=$(sed -n 's/^seen //p' "$_gvo")
   # the two VMs' clocks: app-b's minus app-a's, from one round trip each (rough)
   if [ -n "$_seen" ] && [ -n "$_done" ]; then
-    awk -v s="$_seen" -v d="$_done" -v k="${GSH_SKEW:-0}" 'BEGIN { x = (s - k - d) * 1000; if (x < 0) x = 0; printf "%.0f", x }'
+    awk -v s="$_seen" -v d="$_done" -v k="${GSH_SKEW:-0}" 'BEGIN { x = (s - k - d) * 1000; if (x < -200) print "skew"; else { if (x < 0) x = 0; printf "%.0f", x } }'
   else
     echo timeout
   fi
@@ -150,7 +160,7 @@ _gs_visible_rows() {  # <label> <dir> <poll env> <kinds...>
     for _rn in 1 2 3; do
       _v=$(_gs_visible "$_k" "$_l" "$_d" "$_e" "$_rn")
       _ds="$_ds${_ds:+,}$_v"
-      { [ "$_v" = timeout ] || [ "$_v" -gt 1000 ]; } && _late=$((_late + 1))
+      case $_v in ''|*[!0-9]*) _late=$((_late + 1)) ;; *) [ "$_v" -gt 1000 ] && _late=$((_late + 1)) ;; esac
     done
     _st=INFO; [ $_late -gt 0 ] && _st=FAIL
     hres "gitshare.visible.$_k.$_l" "$_st" "delay_ms=$_ds stale>1s=$_late/3 (app-a writes, app-b polls every 10 ms; clock skew ${GSH_SKEW:-0}s removed)"
@@ -159,12 +169,14 @@ _gs_visible_rows() {  # <label> <dir> <poll env> <kinds...>
 }
 
 _gs_skew() {
-  _t0=$(date +%s)
+  _t0=$("$PY" -c 'import time; print(time.time())')
   _a=$(_gs a 20 "date +%s.%N" | tail -n 1)
+  _t1=$("$PY" -c 'import time; print(time.time())')
   _b=$(_gs b 20 "date +%s.%N" | tail -n 1)
-  _t1=$(date +%s)
-  GSH_SKEW=$(awk -v a="$_a" -v b="$_b" -v t="$((_t1 - _t0))" 'BEGIN { printf "%.3f", (b - a) - t / 2 }')
-  hres gitshare.clock INFO "app-b minus app-a about ${GSH_SKEW}s (two ssh calls; delays below have it removed, +-0.2 s)"
+  _t2=$("$PY" -c 'import time; print(time.time())')
+  # each VM's clock minus the Mac's, at the middle of its ssh call; then app-b's minus app-a's
+  GSH_SKEW=$(awk -v a="$_a" -v b="$_b" -v t0="$_t0" -v t1="$_t1" -v t2="$_t2" 'BEGIN { printf "%.3f", (b - (t1 + t2) / 2) - (a - (t0 + t1) / 2) }')
+  hres gitshare.clock INFO "app-b minus app-a about ${GSH_SKEW}s (one ssh call each, timed on the Mac; delays below have it removed; error up to half an ssh call)"
 }
 
 _gs_same_path() {  # <label> <root>: the worktree's .git file and its target from both VMs
@@ -202,7 +214,8 @@ _gs_vfs_checks() {
   _xa=$(tail -n 1 "$_oa"); _xb=$(tail -n 1 "$_ob")
   _both=$("$PY" -c 'import sys; a, b = sys.argv[1], sys.argv[2]; print(sum(1 for x, y in zip(a, b) if x == y == "1"), sum(1 for x, y in zip(a, b) if x == y == "0"), len(a))' "$_xa" "$_xb")
   _xboth=$(echo "$_both" | cut -d' ' -f1); _xnone=$(echo "$_both" | cut -d' ' -f2); _xn=$(echo "$_both" | cut -d' ' -f3)
-  _st=FAIL; [ "$_xboth" = 0 ] && [ "$_xnone" = 0 ] && [ "$_xn" = 50 ] && _st=PASS
+  _st=FAIL; [ "$_xboth" = 0 ] && [ "$_xnone" = 0 ] && [ "$_xn" = 50 ] && [ "${#_xb}" = 50 ] && \
+    case $_xa$_xb in *[!01]*) false ;; esac && _st=PASS
   hres gitshare.vfs.excl-create "$_st" "O_CREAT|O_EXCL on 50 names from both VMs at once: both won ${_xboth:-?}, neither ${_xnone:-?} of ${_xn:-?}"
   # visibility of the other VM's writes
   _gs_visible_rows vfs "$_r" "" edit status deleted commit

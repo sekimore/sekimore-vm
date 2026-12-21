@@ -1,7 +1,7 @@
 #!/bin/bash
 # app VM with GITSYNC=1 (Issue #25), run by app-setup.sh once apt works through the gateway.
 # app-a is the sandbox VM, app-b the trusted VM (GITSYNC_ROLE). Both: git, python3, the work folder
-# /srv/work (the sync trials; run.sh fills it, the sync agent runs over ssh with --stdio) and the
+# /srv/work (the sync trials; run.sh fills it, the guest agent runs over ssh with --stdio) and the
 # shared Mac folder over virtio-fs at /work. The sandbox VM also builds the fixture
 # (gitsync-fixture.sh) into /srv/pristine.tar; run.sh copies it to the trusted VM and the Mac.
 # gitshare-setup.sh, when present, adds what the shared-folder checks need (NFS, levers).

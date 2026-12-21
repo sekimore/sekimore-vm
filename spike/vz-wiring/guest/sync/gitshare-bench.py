@@ -188,11 +188,15 @@ def cmd_poll(a):
             except OSError as e:
                 return str(e).encode()
         return sh(a.cmd, "/", user_env(a.uid, a.env), a.uid).stdout
-    first = read()
-    print("ready", flush=True)
     end = time.time() + a.timeout
+    first = read()
+    while a.absent and a.absent.encode() not in first and time.time() < end:
+        first = read()  # what is to go away must be seen first
+        time.sleep(a.interval)
+    print("ready", flush=True)
     while time.time() < end:
-        if read() != first:
+        b = read()
+        if (a.expect.encode() in b) if a.expect else (a.absent.encode() not in b) if a.absent else b != first:
             print("seen %.3f" % time.time(), flush=True)
             return
         time.sleep(a.interval)
@@ -368,8 +372,10 @@ def cmd_excl(a):
         try:
             os.close(os.open("%s.%d" % (a.path, i), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
             out.append("1")
-        except OSError:
+        except FileExistsError:
             out.append("0")
+        except OSError:
+            out.append("E")  # not the other VM's file: an error, never counted as exclusive
     print("".join(out))
 
 
@@ -410,6 +416,8 @@ def main():
     p.add_argument("--uid", type=int, default=1000)
     p.add_argument("--timeout", type=float, default=90)
     p.add_argument("--interval", type=float, default=0.01)
+    p.add_argument("--expect", help="seen once this text is in what is read (else: any change)")
+    p.add_argument("--absent", help="seen once this text is gone (waits until it is there first)")
     p = sub.add_parser("watcher")
     p.add_argument("root")
     p.add_argument("--bind", default="0.0.0.0")

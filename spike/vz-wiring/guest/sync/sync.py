@@ -1150,6 +1150,10 @@ class Agent:
             gd = os.path.join(t.root, common)
             if os.path.exists(os.path.join(gd, "packed-refs.lock")):
                 continue
+            try:
+                st0 = os.stat(os.path.join(gd, "packed-refs"))
+            except OSError:
+                continue
             for name, sha in _packed(os.path.join(gd, "packed-refs")).items():
                 p = common + "/" + name
                 if path_problem(p) or (git_class(p) or ("",))[0] != "ref" or os.path.lexists(os.path.join(t.root, p)):
@@ -1169,8 +1173,13 @@ class Agent:
                         os.write(fd, (sha + "\n").encode("ascii"))
                         os.close(fd)
                         fd = None
-                        if _packed(os.path.join(gd, "packed-refs")).get(name) == sha and \
-                                not os.path.lexists(os.path.join(t.root, p)):
+                        try:
+                            st1 = os.stat(os.path.join(gd, "packed-refs"))
+                        except OSError:
+                            st1 = None
+                        same = st1 is not None and (st1.st_ino, st1.st_size, st1.st_mtime_ns) == \
+                            (st0.st_ino, st0.st_size, st0.st_mtime_ns)
+                        if same and not os.path.lexists(os.path.join(t.root, p)):
                             os.rename(lock, c[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
                     finally:
                         if fd is not None:
@@ -1187,18 +1196,27 @@ class Agent:
         (deleting the loose file alone would bring the packed value back)."""
         common = git_common(path)
         name = path[len(common) + 1:]
+        gd = os.path.join(t.root, common)
         try:
             fd, st = t.open_read(path)
             try:
                 b = os.read(fd, 4097)
             finally:
                 os.close(fd)
+        except FileNotFoundError:
+            # no loose file: only packed here (a gc); deleted when it still holds what was synced
+            v = _packed(os.path.join(gd, "packed-refs")).get(name)
+            if not v or expect is None or hashlib.sha256((v + "\n").encode()).hexdigest() != expect[1]:
+                return conn.send({"r": "changed"})
+            rc, _ = git_run(["update-ref", "--no-deref", "-d", name, v], gd)
+            return conn.send({"r": "ok" if rc == 0 else "changed"})
         except OSError:
             return conn.send({"r": "changed"})
         if expect is None or ("f", hashlib.sha256(b).hexdigest(), bool(st.st_mode & 0o100)) != tuple(expect):
             return conn.send({"r": "changed"})
         old = b.decode("ascii", "replace").strip()
-        if not name.startswith("refs/") or not _hex(old, (40, 64)):
+        if not name.startswith("refs/") or not _hex(old, (40, 64)) or \
+                not os.path.isfile(os.path.join(t.root, common, "HEAD")):  # the repository is going whole
             t.delete(path, expect, hist)
             return conn.send({"r": "ok"})
         rc, _ = git_run(["update-ref", "--no-deref", "-d", name, old], os.path.join(t.root, common))

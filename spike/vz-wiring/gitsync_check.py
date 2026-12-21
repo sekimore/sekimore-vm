@@ -34,6 +34,7 @@ import json
 import os
 import random
 import shlex
+import signal
 import shutil
 import subprocess
 import sys
@@ -86,7 +87,8 @@ def vm(side, cmd, timeout=300):
     """(rc, stdout, stderr) of a shell command in a VM, as the work folder's user."""
     pre = shlex.split(A.sandbox_exec if side == "sandbox" else A.trusted_exec)
     try:
-        p = subprocess.run(pre + [cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        cmd = "timeout -k 5 %d sh -c %s" % (timeout, shlex.quote(cmd))  # the command stops in the VM too
+        p = subprocess.run(pre + [cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout + 15)
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return 124, "", "timed out after %ds" % timeout
@@ -365,6 +367,9 @@ def reset(variant, initial=False):
     return len(base)
 
 
+LINKS = {}  # side: the folders.py process of the links running now
+
+
 def start_links():
     ps = {}
     for s in SIDES:
@@ -374,6 +379,8 @@ def start_links():
                                   "--connect", A.sandbox_connect if s == "sandbox" else A.trusted_connect,
                                   "--interval", str(A.interval), "--mass", str(A.mass)],
                                  stdout=lf, stderr=lf, start_new_session=True)
+    LINKS.clear()
+    LINKS.update(ps)
     return ps
 
 
@@ -411,7 +418,8 @@ def settle(timeout):
                 paused = True
                 subprocess.run([sys.executable, os.path.join(HERE, "folders.py"), "approve", "--state", state(s),
                                 "--folder", "work"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        ok = all(x.get("connected") and x.get("pending") == 0 and not x.get("paused") for x in st)
+        ok = all(x.get("connected") and x.get("pending") == 0 and not x.get("paused") for x in st) and \
+            all(p.poll() is None for p in LINKS.values())  # a link that died leaves its last status
         quiet = quiet + 1 if ok else 0
         if quiet >= 4:
             return time.time() - t0, paused
@@ -620,7 +628,7 @@ def scale():
         row(pre + ".initial", "INFO", "not settled within %ds" % (A.settle * 5))
         return
     row(pre + ".initial", "INFO", "%.0fs until both VMs and the relay agree (%s entries, git %s); host CPU %.1fs, guest agents %.1fs" % (
-        time.time() - t0, n, A.variant, sum(c1.values()), sum(v1.values())))
+        took, n, A.variant, sum(c1.values()), sum(v1.values())))
     row(pre + ".idle", "INFO", "30s idle: host CPU %.1f%%, guest agents %.1f%% (two links, poll %ss)" % (
         100 * sum(c2[s] - c1[s] for s in SIDES) / 30, 100 * sum(v2[s] - v1[s] for s in SIDES) / 30, A.interval))
 
@@ -632,18 +640,29 @@ def security():
     reset(A.variant)
     ps = start_links()
     try:
-        settle(60)
+        if settle(60)[0] is None:
+            row(pre, "INFO", "not measured: the links did not settle")
+            return
         plant = ("printf '#!/bin/sh\ntouch /tmp/gitsync-ran-hook\n' > .git/hooks/post-commit && chmod 755 .git/hooks/post-commit && "
                  "printf '#!/bin/sh\ntouch /tmp/gitsync-ran-fsmonitor\nexit 1\n' > .git/hooks/fsm && chmod 755 .git/hooks/fsm && "
-                 "git config core.fsmonitor \"$PWD/.git/hooks/fsm\" && rm -f /tmp/gitsync-ran-*")
+                 "git config core.fsmonitor \"$PWD/.git/hooks/fsm\" && rm -f /tmp/gitsync-ran-* && echo c > control.txt")
         rc, _, err = vm("sandbox", "cd %s && %s" % (shlex.quote(W()), plant))
         if rc != 0:
             row(pre, "INFO", "not measured: could not plant: %s" % err[-150:])
             return
         time.sleep(3)
-        settle(60)
-        vm("trusted", GITENV % ("p", "p", "p", "p") + "rm -f /tmp/gitsync-ran-*; cd %s && git status >/dev/null 2>&1; "
-           "echo s >> README.md && git commit -qam s >/dev/null 2>&1" % shlex.quote(W()))
+        if settle(60)[0] is None:
+            row(pre, "INFO", "not measured: the links did not settle after the plant")
+            return
+        rc, _, _ = vm("trusted", "test -f %s/control.txt" % shlex.quote(W()))
+        if rc != 0:
+            row(pre, "INFO", "not measured: a plain file planted with them did not reach the trusted VM")
+            return
+        rc, _, err = vm("trusted", GITENV % ("p", "p", "p", "p") + "rm -f /tmp/gitsync-ran-*; cd %s && git status >/dev/null 2>&1; "
+                        "echo s >> README.md && git commit -qam s" % shlex.quote(W()))
+        if rc != 0:
+            row(pre, "INFO", "not measured: git commit in the trusted VM failed: %s" % err[-150:])
+            return
         rc, out, _ = vm("trusted", "ls /tmp/gitsync-ran-* 2>/dev/null | sed 's|/tmp/gitsync-ran-||'")
     finally:
         stop_links(ps)
@@ -688,6 +707,7 @@ def report(recs, scenario):
 
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # finally: the links stop too
     global A
     ap = argparse.ArgumentParser()
     ap.add_argument("--variant", choices=("plain", "aware", "exclude"), required=True)

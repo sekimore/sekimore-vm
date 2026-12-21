@@ -127,12 +127,14 @@ def suite(side, col, cold=None, env=(), ops=None, root=W, npm="/srv/local/npm.ta
 
 def visible(col, kind, env=(), run=0):
     """ms from the sandbox's change to the trusted side seeing it (a fresh read each 10 ms)."""
+    tok = "vis%d-%s-%d-%d" % (os.getpid(), col, run, random.randrange(1 << 30))
     if kind == "status":  # an in-place edit, as git status sees it (lstat: the attribute cache)
         poll = "--cmd 'git -C %s status --porcelain'" % W + "".join(" --env '%s'" % e for e in env)
-        act = "echo vis$RANDOM >> app/p5/f%d.txt" % (5 + 12 * run)  # a clean file each run
+        poll += " --expect app/p5/f%d.txt" % (5 + 12 * run)
+        act = "echo %s >> app/p5/f%d.txt" % (tok, 5 + 12 * run)  # a clean file each run
     elif kind == "edit":  # an in-place edit, as cat sees it (open: close-to-open)
-        poll = "--file %s/app/p2/f2.txt" % W
-        act = "echo vis$RANDOM >> app/p2/f2.txt"
+        poll = "--file %s/app/p2/f2.txt --expect %s" % (W, tok)
+        act = "echo %s >> app/p2/f2.txt" % tok
     elif kind == "add":
         poll = "--cmd 'git -C %s ls-files -s app/p4/f4.txt'" % W
         act = "echo vis$RANDOM >> app/p4/f4.txt && git add app/p4/f4.txt"
@@ -405,8 +407,9 @@ def lifecycle():
     # its files arrive by sync, its .git file does not (the sync excludes .git)
     tr("mkdir -p %s/.work/worktrees/sbx-new" % W)
     _, out, _ = tr("cd %s/.work/worktrees/sbx-new && git rev-parse --show-toplevel" % W)
-    row("hybrid.lifecycle.new-worktree-without-gitfile", "FAIL",
-        "on the trusted side git there resolves to the repository at %s (needs a .git-file writer)" % out.strip())
+    captured = out.strip() != "%s/.work/worktrees/sbx-new" % W
+    row("hybrid.lifecycle.new-worktree-without-gitfile", "FAIL" if captured else "PASS",
+        "on the trusted side git there resolves to %s%s" % (out.strip(), " (needs a .git-file writer)" if captured else ""))
     sbx("cd %s && git worktree remove --force .work/worktrees/sbx-new && git branch -q -D sbx-new" % W)
     tr("rm -rf %s/.work/worktrees/sbx-new" % W)
     if clones:

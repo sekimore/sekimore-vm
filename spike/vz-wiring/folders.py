@@ -26,6 +26,7 @@ status.json, paused.json, approve.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
@@ -161,6 +162,7 @@ class Sync(Driver):
         self.last_status = None
         self.last_sync = None
         self._src = {}  # git-aware: a VM path written from another host path (refs/sync-conflict/)
+        self._ff_tries = {}
         self._ff = {}  # git-aware: (path, vm key, host key) -> the act a fast-forward check gave, or None
         self.git_diverged = []
 
@@ -341,6 +343,9 @@ class Sync(Driver):
             if self._skipped(p, skip):
                 continue
             V, H, B = core.key_of(vm.get(p)), core.key_of(host.get(p)), self.base.get(p)
+            if V == H and V is None and gv and B is not None and B[0] == "f" and self._git_packed_only(p, gv):
+                acts.append(("vm", p, None, B))  # deleted on the host, packed (not gone) in the VM
+                continue
             if V == H:
                 if V != B:
                     self._set_base(p, V)
@@ -522,14 +527,18 @@ class Sync(Driver):
             if g and not self._git_gone(p, gv):
                 isfile = any(x is not None and x[0] == "f" for x in a[2:4])
                 if a[0] != "conflict" and a[2] is not None and a[2][0] == "f" and \
-                        (g[0] == "gitfile" or g[0] == "meta" and p.rsplit("/", 1)[-1] in ("gitdir", "commondir")):
-                    why = self._git_pointer_problem(a[0], p, g)
+                        (g[0] in ("gitfile", "ref") or g[0] == "meta" and p.rsplit("/", 1)[-1] in ("gitdir", "commondir")):
+                    why = self._git_pointer_problem(a[0], p, g, a[2][1])
+                    if why == "changed":
+                        continue  # read again at the next scan
                     if why:
                         self._note(p, why)
                         continue
-                if g[0] == "ref" and a[2] is None and a[3] is not None and a[3][0] == "f" and p != g[1] + "/HEAD":
-                    # a loose ref gone on the other side: deleted, or only packed there (gc)
-                    other = "vm" if a[0] == "host" else "host"
+                if a[0] == "host" and g[0] == "ref" and a[2] is None and a[3] is not None and a[3][0] == "f" and \
+                        p != g[1] + "/HEAD":
+                    # a loose ref gone in the VM: deleted, or only packed there (a gc since its guest
+                    # agent last made it loose again)
+                    other = "vm"
                     gd = core.git_common(p)
                     k = (other, gd)
                     if k not in packed:
@@ -550,18 +559,24 @@ class Sync(Driver):
             out.append((side, p, None, k))
         return out, wait
 
-    def _git_pointer_problem(self, dst, p, g):
-        """Why a file that points git somewhere may not cross (None: it may): a worktree's commondir
-        must be "../..", its gitdir a .git file in the folder; a .git file must point to a git
-        directory in the folder (else git there would read a config the other side wrote)."""
+    def _git_pointer_problem(self, dst, p, g, sha):
+        """Why a file that points git somewhere may not cross (None: it may; "changed": not what
+        the scan saw): a ref must hold a commit id or "ref: refs/..."; a worktree's commondir must
+        be "../..", its gitdir a .git file in the folder; a .git file must point to a git directory
+        in the folder (else git there would read a config the other side wrote)."""
         src = "vm" if dst == "host" else "host"
         b = self._vm_read(p) if src == "vm" else self._host_read(p)
+        if b is not None and hashlib.sha256(b).hexdigest() != sha:
+            return "changed"
         try:
             v = b.decode("utf-8").strip() if b is not None else None
         except UnicodeDecodeError:
             v = None
         if v is None:
             return "git-pointer-unreadable"
+        if g[0] == "ref":
+            ok = "\n" not in v and (core._hex(v, (40, 64)) or v.startswith("ref: refs/") and not core.path_problem(v[5:]))
+            return None if ok else "git-ref-not-a-ref"
         name = p.rsplit("/", 1)[-1]
         if name == "commondir":
             return None if v == "../.." else "git-pointer-outside"
@@ -580,6 +595,19 @@ class Sync(Driver):
             return "git-pointer-outside"
         h = core.git_class(rel + "/HEAD")
         return None if h and h[1] == rel else "git-pointer-outside"
+
+    def _git_packed_only(self, p, gv):
+        """A loose ref gone on both sides since base: in the VM it may only be packed (a gc there)."""
+        g = gv["cls"].get(p)
+        if not g or g[0] != "ref" or p == g[1] + "/HEAD" or self._git_gone(p, gv):
+            return False
+        gd = core.git_common(p)
+        if gd + "/packed-refs" not in gv["vm_raw"]:
+            return False
+        names = gv.setdefault("vm_packed", {})
+        if gd not in names:
+            names[gd] = self._packed_names("vm", gd + "/packed-refs")
+        return p[len(gd) + 1:] in names[gd]
 
     def _packed_names(self, side, p):
         """The ref names in one side's packed-refs (a set; empty when there is none)."""
@@ -642,7 +670,10 @@ class Sync(Driver):
             key = (p, V, H)
             r = self._ff[key] if key in self._ff else self._fast_forward(p, V, H)
             if r == "unknown":
-                continue  # still in acts: pending counts it
+                self._ff_tries[key] = self._ff_tries.get(key, 0) + 1
+                if self._ff_tries[key] < 20:
+                    continue  # still in acts: pending counts it
+                r = None  # git cannot tell: reported as diverged
             self._ff[key] = r
             if r is not None:
                 out.append(r)
@@ -665,7 +696,7 @@ class Sync(Driver):
                     wait += 1  # not in acts; done counts it
         self.git_diverged = diverged[:50]
         if len(self._ff) > 10000:
-            self._ff = {}
+            self._ff, self._ff_tries = {}, {}
         return out, wait
 
     def _fast_forward(self, p, V, H):

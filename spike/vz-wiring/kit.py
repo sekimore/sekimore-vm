@@ -60,7 +60,7 @@ SYNC_VM = "app-a"
 SYNC_PORT = 7000
 NAMES = os.environ.get("NAMES") == "1"
 # GITSYNC=1 (Issue #25): app-a is the sandbox VM, app-b the trusted VM; both get guest/sync/ (the
-# sync agent runs over ssh, --stdio) and one Mac folder over virtio-fs (vm/gitsync-vfs, mounted at
+# guest agent runs over ssh, --stdio) and one Mac folder over virtio-fs (vm/gitsync-vfs, mounted at
 # the same path in both); the sandbox VM serves NFS on vsock 2049 and the trusted VM reaches it
 # through the Mac (its own vsock 2049, guest-initiated, relayed to app-a's).
 GITSYNC = os.environ.get("GITSYNC") == "1"

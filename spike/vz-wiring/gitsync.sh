@@ -43,8 +43,8 @@ gitsync_run() {
   fetch_spike_logs
   # the fixture (built in the sandbox VM) to the Mac and the trusted VM
   _t=$(date +%s)
-  if eval "$GS_SSH_A cat /srv/pristine.tar" > "$W/gitsync/pristine.tar" \
-     && eval "$GS_SSH_B 'cat > /srv/pristine.tar'" < "$W/gitsync/pristine.tar"; then
+  if tmo 900 "$W/gitsync/pristine.tar" sh -c "$GS_SSH_A \"\$0\" 2> \"\$1\"" "cat /srv/pristine.tar" "$W/run/gitsync-copy.err" \
+     && tmo 900 "$W/run/gitsync-copy.out" sh -c "$GS_SSH_B \"\$0\" < \"\$1\"" "cat > /srv/pristine.tar" "$W/gitsync/pristine.tar"; then
     hres gitsync.fixture.copy PASS "$(( $(ls -l "$W/gitsync/pristine.tar" | awk '{ print $5 }') / 1048576 )) MB to the Mac and app-b in $(( $(date +%s) - _t ))s"
   else
     hres gitsync.fixture.copy FAIL "could not copy /srv/pristine.tar from app-a to the Mac and app-b"
@@ -52,7 +52,7 @@ gitsync_run() {
   fi
   _agent="python3 /opt/spike/sync/sync.py agent --stdio --base /srv/work --trash /srv/sync-trash"
   for _v in ${GITSYNC_VARIANTS:-plain aware}; do
-    tmo "${GITSYNC_TIMEOUT:-7200}" "$W/run/gitsync-$_v.out" "$PY" "$HERE/gitsync_check.py" --variant "$_v" \
+    tmo "${GITSYNC_TIMEOUT:-10800}" "$W/run/gitsync-$_v.out" "$PY" "$HERE/gitsync_check.py" --variant "$_v" \
       --scenario "${GITSYNC_SCENARIO:-all}" --trials "${GITSYNC_TRIALS:-10}" --seconds "${GITSYNC_SECONDS:-60}" \
       --rounds "${GITSYNC_ROUNDS:-8}" --work "$W/gitsync/w-$_v" --host-pristine "$W/gitsync/pristine.tar" \
       --jsonl "$R/gitsync-trials-$_v.jsonl" \
@@ -62,6 +62,7 @@ gitsync_run() {
       ${GITSYNC_CLONES:+--clones "$GITSYNC_CLONES"} ${GITSYNC_WORKTREES:+--worktrees "$GITSYNC_WORKTREES"} \
       ${GITSYNC_ARGS:-}
     _crc=$?
+    pkill -f "folders.py run --config $W/gitsync/w-$_v/" 2>/dev/null  # links a timeout left running
     _n=0
     while read -r _s _st _d; do
       case $_st in PASS|FAIL|INFO) hres "$_s" "$_st" "$_d"; _n=$((_n + 1)) ;; esac
