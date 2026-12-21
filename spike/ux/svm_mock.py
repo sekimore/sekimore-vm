@@ -800,10 +800,20 @@ def cmd_reload(st, args):
     say(args[0])
 
 
+def zone_flag(args):
+    """`--zone sandbox|trusted` picks one of a project's two zones; `--trusted` is the short form.
+    True for trusted."""
+    zone = flag(args, "--zone", takes_value=True)
+    short = flag(args, "--trusted")
+    if zone not in (None, False, "sandbox", "trusted"):
+        raise Refuse("--zone: sandbox or trusted")
+    return short or zone == "trusted"
+
+
 def cmd_ssh(st, args):
-    trusted = flag(args, "--trusted")
+    trusted = zone_flag(args)
     if len(args) != 1:
-        raise Refuse("usage: sekimore-vm ssh <project> [--trusted]")
+        raise Refuse("usage: sekimore-vm ssh <project> [--zone sandbox|trusted]")
     mock_ssh(st, [args[0] + (".trusted" if trusted else ".sandbox")])
 
 
@@ -988,13 +998,13 @@ def cmd_port(st, args):
     """Like `docker port`: what listens in a project, as URLs."""
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm port <project>")
-    table(("NAME", "VM", "URL"), port_rows(args[0], project(st, args[0])))
+    table(("NAME", "ZONE", "URL"), port_rows(args[0], project(st, args[0])))
 
 
 def cmd_open(st, args):
-    trusted = flag(args, "--trusted")
+    trusted = zone_flag(args)
     if not 1 <= len(args) <= 2:
-        raise Refuse("usage: sekimore-vm open <project> [name] [--trusted]")
+        raise Refuse("usage: sekimore-vm open <project> [name] [--zone sandbox|trusted]")
     live = [r for r in port_rows(args[0], project(st, args[0])) if r[1] == ("trusted" if trusted else "sandbox")]
     if len(args) == 2:
         live = [r for r in live if r[0] == args[1]]
@@ -1004,9 +1014,9 @@ def cmd_open(st, args):
 
 
 def cmd_code(st, args):
-    trusted = flag(args, "--trusted")
+    trusted = zone_flag(args)
     if len(args) != 1:
-        raise Refuse("usage: sekimore-vm code <project> [--trusted]")
+        raise Refuse("usage: sekimore-vm code <project> [--zone sandbox|trusted]")
     project(st, args[0])
     more("code --remote ssh-remote+%s.%s /work" % (args[0], "trusted" if trusted else "sandbox"))
 
@@ -1022,7 +1032,7 @@ def cmd_logs(st, args):
     say("build: + the app's layer (%s)" % APP_LAYER, "start: sshd, dockerd, sync agent ok")
 
 
-# What the agent's side can put in its output to fool the person's terminal: set the window
+# What the sandbox can put in its output to fool the person's terminal: set the window
 # title (OSC 0/2), write the clipboard (OSC 52), and the like. The client removes these.
 SPOOF = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
 EXEC_OUTPUT = {
@@ -1154,7 +1164,7 @@ def mock_ssh(st, args):
 
 
 def gateway_answer(st, name, p, trusted, url, quiet=False):
-    """What a request from one of the project's two VMs gets from the gateway."""
+    """What a request from one of the project's two zones gets from the gateway."""
     host = re.sub(r"^https?://", "", url).split("/")[0]
     cfg = p["approved"]["config"] if p["approved"] else {}
     no = "curl: (56) CONNECT tunnel failed, response 403\nsekimore-gw: "
@@ -1376,7 +1386,7 @@ HELP = """usage: sekimore-vm <command>
 
   clone <git-url> [name]      a project from a repo
   up | halt <project>         start, stop
-  ssh | code <project>        get in (add --trusted for the trusted VM)
+  ssh | code <project>        get in (--zone trusted, or --trusted, for the trusted zone)
   status                      what needs you
   approve <project>           see and approve what the project asks for
 
@@ -1389,9 +1399,9 @@ HELP_ALL = """usage: sekimore-vm <command> [-v]
   ls [-a] [-q] [-v] [--format T]          status [project ...]        inspect <project>
   approve <project> [--restore]
   up <project> ...    halt <project> ... | --all    reload <project>    destroy <project>
-  ssh <project> [--trusted]                 code <project> [--trusted]
+  ssh <project> [--zone sandbox|trusted]                 code <project> [--zone sandbox|trusted]
   exec [-i] [-t] [--raw] <project> -- <command ...>
-  port <project>      open <project> [name] [--trusted]      logs <project>
+  port <project>      open <project> [name] [--zone sandbox|trusted]      logs <project>
   secret ls | set <name> [--project P] | rm <name> [--project P]
   config <key> [value] | --list | --show-origin <project> [key]
   rename <project> <new-name>
@@ -1475,7 +1485,7 @@ JOURNEYS = [
         ("$ sekimore-vm port shop", ""),
         ("$ sekimore-vm open shop web", ""),
     ]),
-    ("7. Two VMs per project: the agent prepares, you finish", [
+    ("7. Two zones per project: the agent prepares, you finish", [
         ("$ sekimore-vm mock agent-work blog", ""),
         ("blog.sandbox:/work$ curl -sI https://deploy.example.com/", ""),
         ("$ ssh blog.trusted", ""),

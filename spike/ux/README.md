@@ -57,7 +57,7 @@ host. The three are kept in step automatically. Everything a VM sends goes throu
 | Concept | One line |
 |---|---|
 | **The app** | One install, one version, and it updates itself. It brings the VM base image, the gateway with its built-in rules, the helper binaries, and what every dev container needs (sshd, docker, the sync agent). Nothing of it is ever copied into a repo. |
-| **Project** | A name on this computer. It has one project folder and two VMs. **Sandbox**: where the agent runs, fenced. **Trusted**: where your credentials are trusted to run. Trusted does not mean safe: the tools there may be the agent's choice. |
+| **Project** | A name on this computer. It has two **zones**, sandbox and trusted, each a VM; `work` is the folder handed between them. **Sandbox**: where the agent runs, fenced. **Trusted**: where your credentials are trusted to run. Trusted does not mean safe: the tools there may be the agent's choice. |
 | **The project's files** | Only what is the project's own: `.sekimore/config.yml` (the destinations and base images it needs) and `.sekimore/Dockerfile` (its environment). They travel through git, so a teammate gets them with `git pull`. The AI can edit them, so they are requests. |
 | **Approve** | Nothing the project asks for takes effect until you have seen it and said yes. One command: `sekimore-vm approve <project>`. |
 | **Host config and secrets** | Yours, on this computer, never in a repo and never in a VM: VM sizes, the memory limit, the ceiling, secret values. |
@@ -120,7 +120,7 @@ The verbs and the output are the ones people already know from git, Vagrant and 
 | `config <key> [value]`, `config --list` | git | read or write the host config; silent on write |
 | `config --show-origin <project> [key]` | git | every value in effect with the layer it comes from |
 | `up` / `halt` / `reload <project>` | Vagrant | start, stop, restart; prints the name |
-| `ssh <project> [--trusted]` | Vagrant | the same as `ssh <project>.sandbox` (or `.trusted`) |
+| `ssh <project> [--zone sandbox\|trusted]` | Vagrant | the same as `ssh <project>.sandbox` or `.trusted`. `--trusted` is short for `--zone trusted` |
 | `exec [-i] [-t] <project> -- <command>` | Docker | run a command in the sandbox's dev container; also available inside the trusted VM |
 | `destroy <project>` | Vagrant | delete the project's VMs and disk; the answer is its name |
 | `ls [-a] [-q] [--format T]` | Docker (`ps`) | the table of projects: running ones, `-a` all, `-q` names only |
@@ -129,7 +129,7 @@ The verbs and the output are the ones people already know from git, Vagrant and 
 | `port <project>` | Docker | what listens, as URLs |
 | `secret ls` / `set` / `rm` | Docker | names and whether set; never a value |
 | `rename <project> <new-name>` | Docker | |
-| `code <project> [--trusted]`, `open <project> [name]` | | VS Code over Remote-SSH; the browser |
+| `code <project> [--zone Z]`, `open <project> [name] [--zone Z]` | | VS Code over Remote-SSH; the browser |
 | `setup`, `doctor`, `update`, `version` | | the app itself |
 
 Rules and the environment are edited in the files, so the CLI is rarely used for editing, and
@@ -187,7 +187,7 @@ usage: sekimore-vm <command>
 
   clone <git-url> [name]      a project from a repo
   up | halt <project>         start, stop
-  ssh | code <project>        get in (add --trusted for the trusted VM)
+  ssh | code <project>        get in (--zone trusted, or --trusted, for the trusted zone)
   status                      what needs you
   approve <project>           see and approve what the project asks for
 
@@ -263,7 +263,7 @@ $ sekimore-vm code shop
 - `ssh <project>.sandbox` lands in the sandbox's dev container, not in the VM around it.
   `ssh <project>.trusted` lands in the trusted VM. Same names for VS Code Remote-SSH.
 - The prompt says where you are (`shop.sandbox`, `shop.trusted`), and so does the VS Code window
-  title. `sekimore-vm ssh shop [--trusted]` is the same thing spelled Vagrant's way.
+  title. `sekimore-vm ssh shop [--zone trusted]` is the same thing spelled Vagrant's way.
 - The VM itself is entered only to debug the app: `sekimore-vm debug shell <project>` (not in
   the mock). It has no ssh name, so nobody ends up there by habit.
 
@@ -458,7 +458,7 @@ shop.sandbox:/work$ docker compose up -d
  Container work-db-1  Started
  Container work-web-1  Started
 $ sekimore-vm port shop
-NAME  VM       URL
+NAME  ZONE     URL
 web   sandbox  http://web.shop.localhost:8800/
 $ sekimore-vm open shop web
 http://web.shop.localhost:8800/
@@ -474,7 +474,7 @@ http://web.shop.localhost:8800/
 - A secret reaches a compose service the same way as anything else: the gateway adds it on the
   way out. The service never holds it.
 
-### 7. Two VMs per project: the agent prepares, you finish
+### 7. Two zones per project: the agent prepares, you finish
 
 **Steps: 0 to hand over.** The project folder is the handoff: what the agent writes is in the
 trusted VM about 2 s later, and the other way round.
@@ -512,14 +512,14 @@ HTTP/2 200
 (mock) the gateway added the secret deploy_token on the way out
 ```
 
-- The gateway adds the token on the way out. The value is in neither VM.
-The same app in both VMs has two URLs, and the list says which VM:
+- The gateway adds the token on the way out. The value is in neither zone.
+The same app in both zones has two URLs, and the list says which zone:
 
 ```console
 blog.trusted:/work$ docker compose up -d
  Container work-web-1  Started
 $ sekimore-vm port blog
-NAME  VM       URL
+NAME  ZONE     URL
 web   trusted  http://web.blog.trusted.localhost:8800/
 ```
 
@@ -767,7 +767,7 @@ shop.sandbox:/work$
 ```
 
 - The command runs with the sandbox's rights and under the sandbox's network rules, not yours.
-- The output comes from the AI's side. Sequences that could set the window title, write the
+- The output comes from the sandbox. Sequences that could set the window title, write the
   clipboard or redraw a fake prompt are removed, and the client says so. `--raw` keeps them.
 - With `-it` the prompt is the sandbox's, `shop.sandbox`, as with `ssh shop.sandbox`.
 
@@ -903,10 +903,10 @@ deploy.sh: deployed
 - `status` and `secret ls` show names and whether they are set. No command prints a value.
 - Removing a project deletes its own values, and shared values no other project names.
 
-### Two VMs, one folder
+### Two zones, one folder
 
 - One project folder, present in the sandbox VM, in the trusted VM and optionally in a host folder
-  (`<project>.folder`), kept in step automatically. A change is on the other side in about 2 s.
+  (`<project>.folder`), kept in step automatically. A change is in the other zone in about 2 s.
 - A mass delete or rewrite pauses the sync for that project until `approve` (apply) or
   `approve --restore`.
 - The trusted VM starts when you first connect to it and counts toward the memory limit.
@@ -999,7 +999,7 @@ Host *.sandbox *.trusted
   given to the VM at start. A rebuilt VM has the same host key, so there is no warning.
 - Host keys are in the app's own `known_hosts`. Checking stays strict; the person's
   `known_hosts` is not touched. `destroy` deletes the project's entry.
-- `sekimore-vm code <project> [--trusted]` runs `code --remote ssh-remote+<host> /work`.
+- `sekimore-vm code <project> [--zone trusted]` runs `code --remote ssh-remote+<host> /work`.
 
 ### Seeing every project
 
@@ -1020,7 +1020,7 @@ Host *.sandbox *.trusted
 | 4 Several projects | 1 each | one table | no hidden current project; nothing is stopped for you |
 | 5 Change a rule | 1 | the file asks, you approve | the old rules run until you say yes; the ceiling holds |
 | 6 Environment | 1 + 1 | Dockerfile, then compose | no session cut unasked; the trusted VM only runs what was reviewed |
-| 7 Two VMs | 0 | one folder, two rooms | secrets stay in the gateway; nothing auto-runs; mass deletes pause |
+| 7 Two zones | 0 | one folder, two zones | secrets stay in the gateway; nothing auto-runs; mass deletes pause |
 | 8 Secrets | 1 | a name in the file, a value in the keychain | values never printed, never in a VM |
 | 9 Newer config | 0 | one number | not applied in part |
 | 10 Update | 0, or 1 for now | one version for everything; the app sees to it | never cuts running work unasked; project files untouched |
@@ -1041,7 +1041,7 @@ approved separately, so that what the agent wrote does not run with your rights 
 - The app updates itself where no running work is cut; a manual update asks once.
 - No secret value from the keychain enters any VM in the first version.
 - The trusted VM's rules are written as a difference from the sandbox's (`trusted: add: / remove:`).
-- The two VMs are called `sandbox` and `trusted`; the folder is `work`.
+- A project has two zones, `sandbox` and `trusted`; `work` is the folder handed between them.
 - Credentials never live in a VM. Cloud credentials come from a credential plugin of the
   gateway; sekimore-vm itself only forwards ssh-agent and offers a plain pass-through.
 - Nothing the app ships is copied into a repo; a repo without `.sekimore/` runs on the app's

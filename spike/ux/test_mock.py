@@ -240,6 +240,10 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("mock ssh shop.sekimore")[0], 1)
         self.assertEqual(self.sv("ssh shop --human")[0], 1)
         self.assertEqual(self.sv("ssh shop --trusted")[1], "shop.trusted:/work$")
+        self.assertEqual(self.sv("ssh shop --zone trusted")[1], "shop.trusted:/work$")
+        self.assertEqual(self.sv("ssh shop --zone sandbox")[1], "shop.sandbox:/work$")
+        self.assertEqual(self.sv("ssh shop --zone side"), (1, "error: --zone: sandbox or trusted"))
+        self.assertTrue(self.sv("port shop")[1].startswith("NAME") and " ZONE " in self.sv("port shop")[1].splitlines()[0])
         for name in ("sandbox", "trusted"):
             self.assertEqual(self.sv("init %s" % name)[0], 1)
         self.assertNotIn("human", (self.sv("demo")[1] + self.sv("help --all")[1]).lower())
