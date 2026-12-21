@@ -1,0 +1,3 @@
+# Guest files and scripts must keep LF on a Windows checkout too (cloud-init, bash, PowerShell
+# all read LF; CRLF breaks the guest side).
+* text=auto eol=lf

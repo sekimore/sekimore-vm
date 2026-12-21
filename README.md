@@ -7,5 +7,6 @@ Work in progress. Spikes:
 
 - [spike/wiring](spike/wiring/) — one gateway per wire, emulated with containers on Linux
 - [spike/vz-wiring](spike/vz-wiring/) — the same wiring in vz VMs on an Apple-silicon Mac (Issue #3)
+- [spike/win-cable](spike/win-cable/) — two OpenVMM VMs on Windows wired by a cable over vsock, no admin rights (Issue #2)
 
 License: Apache-2.0

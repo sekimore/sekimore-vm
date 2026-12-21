@@ -1,0 +1,84 @@
+#!/bin/bash
+# Static checks of run.ps1 in Linux PowerShell (it cannot run here: OpenVMM, WHP, CIM and the
+# Windows tools are Windows only):
+#   - it parses, has no syntax Windows PowerShell 5.1 lacks (&&, ||, ternary, ??, ?.), is ASCII
+#     (5.1 reads a file without a BOM as ANSI) and has LF line ends (.gitattributes)
+#   - Quote-Arg, taken from the script, quotes arguments so that the Windows command-line rules
+#     (CommandLineToArgvW) read them back unchanged: paths with spaces, quotes, trailing
+#     backslashes, the empty string
+# Needs docker; downloads PowerShell 7.5.4 for Linux (sha256 checked) into ~/.cache.
+#   bash test/ps-check-in-docker.sh
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+die() { echo "ps-check-in-docker: $*" >&2; exit 1; }
+PS_VER=7.5.4
+case $(uname -m) in
+  x86_64) a=x64; sum=1fd7983fe56ca9e6233f126925edb24bf6b6b33e356b69996d925c4db94e2fef ;;
+  aarch64|arm64) a=arm64; sum=4b32d4cb86a43dfb83d5602d0294295bf22fafbf9e0785d1aaef81938cda92f8 ;;
+  *) die "no PowerShell build for $(uname -m)" ;;
+esac
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/sekimore-vm-spike
+tgz=$cache/powershell-$PS_VER-linux-$a.tar.gz
+if [ ! -f "$tgz" ]; then
+  mkdir -p "$cache"
+  curl -fsSL --retry 3 -o "$tgz.part" "https://github.com/PowerShell/PowerShell/releases/download/v$PS_VER/powershell-$PS_VER-linux-$a.tar.gz" \
+    || die "download failed"
+  [ "$(sha256sum "$tgz.part" | cut -d' ' -f1)" = "$sum" ] || { rm -f "$tgz.part"; die "sha256 mismatch"; }
+  mv "$tgz.part" "$tgz"
+fi
+ctx=$(mktemp -d); trap 'rm -rf "$ctx"' EXIT
+cp "$tgz" "$ctx/pwsh.tgz"
+printf 'FROM debian:trixie\nADD pwsh.tgz /opt/pwsh/\nRUN chmod +x /opt/pwsh/pwsh\nENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 POWERSHELL_TELEMETRY_OPTOUT=1\n' > "$ctx/Dockerfile"
+docker build -q -t spike-pwsh "$ctx" >/dev/null || die "docker build"
+fails=0
+if LC_ALL=C grep -nP '[^\x00-\x7F]' "$here/run.ps1"; then echo "FAIL  run.ps1 is not ASCII"; fails=$((fails + 1)); else echo "ok    run.ps1 is ASCII"; fi
+if grep -q $'\r' "$here/run.ps1"; then echo "FAIL  run.ps1 has CR"; fails=$((fails + 1)); else echo "ok    run.ps1 has LF line ends"; fi
+cat > "$ctx/check.ps1" <<'PS'
+
+$ErrorActionPreference = 'Stop'
+$bad = 0
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('/k/run.ps1', [ref]$tokens, [ref]$errs)
+if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "FAIL  parse: $($_.Extent.StartLineNumber): $($_.Message)" }; $bad++ }
+else { Write-Host 'ok    run.ps1 parses' }
+$new = $ast.FindAll({ param($a)
+    $a -is [System.Management.Automation.Language.PipelineChainAst] -or
+    $a -is [System.Management.Automation.Language.TernaryExpressionAst] -or
+    ($a -is [System.Management.Automation.Language.BinaryExpressionAst] -and $a.Operator -eq 'QuestionQuestion') -or
+    ($a -is [System.Management.Automation.Language.MemberExpressionAst] -and $a.NullConditional) }, $true)
+if ($new.Count -gt 0) { $new | ForEach-Object { Write-Host "FAIL  not in 5.1: line $($_.Extent.StartLineNumber): $($_.Extent.Text)" }; $bad++ }
+else { Write-Host 'ok    no PowerShell 7-only syntax' }
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Quote-Arg' }, $true)
+Invoke-Expression $f.Extent.Text
+# the reference: a C-runtime style parse of the quoted line (CommandLineToArgvW rules)
+function Split-Win([string]$s) {
+  $out = @(); $i = 0; $n = $s.Length
+  while ($i -lt $n) {
+    while ($i -lt $n -and $s[$i] -eq ' ') { $i++ }
+    if ($i -ge $n) { break }
+    $cur = ''; $inq = $false
+    while ($i -lt $n -and ($inq -or $s[$i] -ne ' ')) {
+      $bs = 0
+      while ($i -lt $n -and $s[$i] -eq '\') { $bs++; $i++ }
+      if ($i -lt $n -and $s[$i] -eq '"') {
+        $cur += '\' * [math]::Floor($bs / 2)
+        if ($bs % 2 -eq 1) { $cur += '"' } else { $inq = -not $inq }
+        $i++
+      } else { $cur += '\' * $bs; if ($i -lt $n -and ($inq -or $s[$i] -ne ' ')) { $cur += $s[$i]; $i++ } }
+    }
+    $out += ,$cur
+  }
+  return ,$out
+}
+$cases = @('plain', 'file:C:\Users\A B\vm\disk.raw,pcie_port=rp0', 'C:\dir with space\', 'say "hi"', 'a\"b', '', 'tail\\', 'firmware=C:\x y\MSVM.fd,default_boot_always_attempt')
+$line = ($cases | ForEach-Object { Quote-Arg $_ }) -join ' '
+$back = Split-Win $line
+$ok = ($back.Count -eq $cases.Count)
+for ($k = 0; $ok -and $k -lt $cases.Count; $k++) { if ($back[$k] -cne $cases[$k]) { $ok = $false; Write-Host "  [$k] '$($cases[$k])' -> '$($back[$k])'" } }
+if ($ok) { Write-Host 'ok    Quote-Arg round-trips (spaces, quotes, trailing backslashes, empty)' } else { Write-Host "FAIL  Quote-Arg: $line"; $bad++ }
+if ($bad) { exit 1 }
+PS
+docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" spike-pwsh /opt/pwsh/pwsh -NoProfile -NonInteractive -File /check.ps1 \
+  || fails=$((fails + 1))
+if [ $fails = 0 ]; then echo "ps-check-in-docker: all checks passed"; exit 0; fi
+echo "ps-check-in-docker: $fails failed"; exit 1
