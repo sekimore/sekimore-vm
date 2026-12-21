@@ -143,6 +143,59 @@ class Mock(unittest.TestCase):
             self.assertEqual(code, 1, line)
             self.assertNotIn("Traceback", out, line)
 
+    def test_the_app_updates_itself_only_where_no_running_work_is_cut(self):
+        self.sv("add one --yes")
+        self.sv("add two --yes")
+        out = self.sv("mock release 0.5.0")[1]
+        self.assertNotIn("updated itself", out)                       # something runs
+        self.assertIn("0.5.0 downloaded: used from the next start", self.sv("status")[1])
+        self.assertNotIn("updated itself", self.sv("stop one")[1])    # two still runs
+        self.assertIn("sekimore-vm 0.4.0", self.sv("version")[1])
+        out = self.sv("stop two")[1]                                  # the last one stops
+        self.assertIn("sekimore-vm updated itself: 0.4.0 -> 0.5.0", out)
+        self.assertIn("sekimore-vm 0.5.0, up to date", self.sv("status")[1])
+
+    def test_a_release_while_idle_is_taken_at_once_and_a_bad_one_is_skipped(self):
+        self.sv("add one --yes")
+        self.sv("stop one")
+        self.assertIn("updated itself: 0.4.0 -> 0.5.0", self.sv("mock release 0.5.0")[1])
+        self.sv("mock break 0.5.1")
+        out = self.sv("mock release 0.5.1")[1]
+        self.assertIn("0.5.1 did not pass its health check: staying on 0.5.0", out)
+        self.assertIn("0.5.1 failed its health check here and is skipped", self.sv("status")[1])
+        self.assertEqual(self.sv("start one")[1], "one: running (4G, 2 CPU)")   # not tried again
+
+    def test_automatic_updates_can_be_turned_off(self):
+        self.sv("setup")
+        self.assertIn("Nothing changes until: sekimore-vm update", self.sv("set updates.auto off")[1])
+        self.assertNotIn("updated itself", self.sv("mock release 0.5.0")[1])
+        self.assertIn("0.5.0 is out (automatic updates are off): sekimore-vm update", self.sv("status")[1])
+        self.sv("add one --yes")
+        self.assertIn("sekimore-vm 0.4.0", self.sv("version")[1])
+        out = self.sv("update", "n")[1]
+        self.assertIn("Restart what runs now? [y/N] n", out)
+        self.assertIn("Nothing changed.", out)
+        self.assertIn("updated itself: 0.4.0 -> 0.5.0", self.sv("set updates.auto on")[1] + self.sv("stop one")[1])
+
+    def test_where_names_the_layer_of_each_rule(self):
+        self.sv("add git@git.example.com:team/shop.git", "y|v")
+        self.sv("set ceiling.deny_domains github.com")
+        out = self.sv("where shop")[1]
+        self.assertRegex(out, r"allow +deb\.debian\.org +app 0\.4\.0, built in")
+        self.assertRegex(out, r"allow +registry\.npmjs\.org +project: \.sekimore/config\.yml, approved \w{7}\n")
+        self.assertRegex(out, r"allow +github\.com +project: .*; cut by the ceiling")
+        self.assertRegex(out, r"deny +github\.com +ceiling: host config \[ceiling\]")
+        self.assertRegex(out, r"environment +sshd, docker, sync agent +app 0\.4\.0, added on top at build")
+
+    def test_a_repo_without_our_files_gets_nothing_written_and_nothing_to_approve(self):
+        code, out = self.sv("add git@git.example.com:team/tool.git")   # no answer is needed
+        self.assertEqual(code, 0)
+        self.assertNotIn("Approve?", out)
+        self.assertIn("nothing is written into it", out)
+        self.assertNotIn("not pushed", self.sv("remove tool", "x")[1])   # so the repo has no change of ours
+        self.sv("mock edit tool --allow example.org")                  # the project adds its own rules later
+        self.assertIn("sekimore-vm approve tool", self.sv("status")[1])
+
     def test_remove_needs_the_name(self):
         self.sv("add notes", "y")
         self.assertIn("Nothing removed.", self.sv("remove notes", "y")[1])

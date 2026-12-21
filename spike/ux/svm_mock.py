@@ -39,10 +39,14 @@ import tempfile
 # What each app version can read. A real app has this built in; the list of released
 # versions and what they read comes with the update check.
 APPS = {
-    "0.4.0": {"schemas": (1, 1), "host_format": 1},
-    "0.5.0": {"schemas": (1, 2), "host_format": 2},
-    "0.5.1": {"schemas": (1, 2), "host_format": 2},
+    "0.4.0": {"schemas": (1, 1), "host_format": 1, "rules": ["deb.debian.org"]},
+    "0.5.0": {"schemas": (1, 2), "host_format": 2, "rules": ["deb.debian.org", "security.debian.org"]},
+    "0.5.1": {"schemas": (1, 2), "host_format": 2, "rules": ["deb.debian.org", "security.debian.org"]},
 }
+# "rules" are the gateway's built-in rules: they belong to the app and change with it. No
+# project file repeats them. The same goes for APP_LAYER, which the app puts on top of every
+# dev container at build time without the project's Dockerfile mentioning it.
+APP_LAYER = "sshd, docker, sync agent"
 # Everything the app owns has the app's version and moves with it in one update.
 OWNED = "the app, VM base image, gateway image, vfkit, gvproxy, the sync agent in the VMs"
 FEATURES = {"allow_urls": 2}  # config.yml key -> the schema that introduced it
@@ -60,6 +64,7 @@ REPOS = {
     "shop": {
         "config": {
             "schema": 1,
+            "base_images": ["debian:13"],
             "allow_domains": ["github.com", "registry.npmjs.org"],
             "secrets": {"npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "agent"}},
             "ports": {"admin": 9000},
@@ -70,6 +75,7 @@ REPOS = {
     "blog": {
         "config": {
             "schema": 1,
+            "base_images": ["debian:13"],
             "allow_domains": ["github.com", "registry.npmjs.org"],
             "human": {"allow_domains": ["deploy.example.com"]},
             "secrets": {
@@ -82,13 +88,9 @@ REPOS = {
         "compose": {"web": 3000},
     },
 }
-STARTER_DOCKERFILE = ["FROM debian:13", "RUN apt-get update && apt-get install -y git"]
-
-
-def starter(git_host):
-    """What a project without .sekimore/ starts from: its own git host and nothing else."""
-    return {"config": {"schema": 1, "allow_domains": [git_host] if git_host else [], "secrets": {}, "ports": {}},
-            "dockerfile": list(STARTER_DOCKERFILE), "compose": {}}
+# A repo without .sekimore/ gets no file written into it: it runs on what the app brings.
+NO_FILES = {"config": {"schema": 1, "base_images": [], "allow_domains": [], "secrets": {}, "ports": {}},
+            "dockerfile": [], "compose": {}}
 
 
 class Refuse(Exception):
@@ -116,6 +118,9 @@ def load():
         "previous": None,
         "released": ["0.4.0"],
         "broken": [],
+        "skipped": [],          # versions that failed their health check here
+        "hold": None,           # the version the person went back from: automatic updates wait for a newer one
+        "rolled_back_from": None,
         "gateway": "stopped",
         "setup_done": False,
         "host": {
@@ -124,6 +129,7 @@ def load():
             "defaults": {"memory": 4, "cpus": 2},
             "projects": {},
             "ceiling": {"deny_domains": []},
+            "updates": {"auto": True},
             "kept": [],
         },
         "secrets": {},
@@ -169,6 +175,46 @@ def first_app_reading(st, schema):
 
 def newest(st):
     return max(st["released"], key=ver)
+
+
+def pending(st, manual=False):
+    """The version to move to: the newest release above this one that did not fail here.
+    By itself the app also stays below a version the person went back from."""
+    floor = ver(st["app"]) if manual or not st["hold"] else max(ver(st["app"]), ver(st["hold"]))
+    newer = [v for v in st["released"] if ver(v) > floor and v not in st["skipped"]]
+    return max(newer, key=ver) if newer else None
+
+
+def switch(st, target):
+    cur = st["app"]
+    if APPS[cur]["host_format"] != APPS[target]["host_format"] and ver(target) > ver(cur):
+        st["host"]["kept"].append("config.toml.%s" % cur)
+    st["host"]["format"], st["app"], st["previous"] = APPS[target]["host_format"], target, cur
+    st["rolled_back_from"] = None
+
+
+def update_itself(st):
+    """Called where no running work is cut: before a project starts, and when the last one stops."""
+    target = pending(st) if st["host"]["updates"]["auto"] else None
+    if not target:
+        return
+    if target in st["broken"]:
+        st["skipped"].append(target)
+        say("sekimore-vm %s did not pass its health check: staying on %s. %s is skipped." % (target, st["app"], target))
+        return
+    say("sekimore-vm updated itself: %s -> %s. To go back: sekimore-vm update --rollback" % (st["app"], target))
+    switch(st, target)
+
+
+def update_note(st):
+    target = pending(st, manual=True)
+    if target and st["host"]["updates"]["auto"] and target == pending(st):
+        return "%s downloaded: used from the next start" % target
+    if target:
+        why = "you went back to this version" if st["hold"] else "automatic updates are off"
+        return "%s is out (%s): sekimore-vm update" % (target, why)
+    failed = [v for v in st["skipped"] if ver(v) > ver(st["app"])]
+    return "up to date; %s failed its health check here and is skipped" % failed[-1] if failed else "up to date"
 
 
 def gb(text):
@@ -251,7 +297,8 @@ def rules_of(config):
 
 
 def rule_lines(config):
-    lines = ["allow   %s" % d for d in config.get("allow_domains", [])]
+    lines = ["image   %s  (base image)" % i for i in config.get("base_images", [])]
+    lines += ["allow   %s" % d for d in config.get("allow_domains", [])]
     lines += ["allow   %s  (this URL prefix only)" % u for u in config.get("allow_urls", [])]
     lines += ["allow   %s  (human VM only)" % d for d in config.get("human", {}).get("allow_domains", [])]
     for n, s in sorted(config.get("secrets", {}).items()):
@@ -442,6 +489,7 @@ def start(st, name, quiet=False):
     if p["vm"] == "running":
         say("%s: already running." % name)
         return
+    update_itself(st)
     if rules_state(st, p) == "blocked":
         schema = p["approved"]["config"]["schema"]
         cmd, why = update_hint(st, schema)
@@ -452,7 +500,7 @@ def start(st, name, quiet=False):
     fit(st, name, mem)
     st["gateway"] = "running"
     new_env = p["env"] is not None and p["env"] != hid(p["dockerfile"])
-    p["vm"], p["env"], p["restart_pending"] = "running", hid(p["dockerfile"]), False
+    p["vm"], p["env"], p["restart_pending"], p["on"], p["resume"] = "running", hid(p["dockerfile"]), False, st["app"], False
     if not quiet:
         say("%s: running (%dG, %d CPU)%s" % (name, mem, setting(st, name, "cpus")[0],
                                              ", dev container from the new Dockerfile" if new_env else ""))
@@ -470,10 +518,17 @@ def stop(st, name):
     say("%s: stopped (its disk stays)" % name)
 
 
+def idle(st):
+    return not any(p["vm"] == "running" or p["human"] == "running" for p in st["projects"].values())
+
+
 def stop_gateway_if_idle(st):
-    if st["gateway"] == "running" and not any(p["vm"] == "running" or p["human"] == "running" for p in st["projects"].values()):
+    if not idle(st):
+        return
+    if st["gateway"] == "running":
         st["gateway"] = "stopped"
         say("gateway: stopped (no project is running)")
+    update_itself(st)
 
 
 # ---- commands ----------------------------------------------------------------------------
@@ -542,8 +597,7 @@ def next_steps(st, name):
 
 
 def cmd_status(st, args):
-    new = newest(st)
-    head = "sekimore-vm %s, %s." % (st["app"], "up to date" if new == st["app"] else "update available: %s (sekimore-vm update)" % new)
+    head = "sekimore-vm %s, %s." % (st["app"], update_note(st))
     if not st["projects"]:
         say(head, "No projects yet. Add one: sekimore-vm add <git-url | folder | new-name>" if st["setup_done"]
             else "Not set up yet: sekimore-vm setup")
@@ -555,18 +609,21 @@ def cmd_status(st, args):
         p = st["projects"][name]
         state = rules_state(st, p)
         rid = p["approved"]["id"] if p["approved"] else ""
-        rules = {"ok": "approved " + rid, "changed": rid + ", file changed", "none": "none approved",
+        only_app = state == "ok" and not rule_lines(p["approved"]["config"])
+        rules = "app rules only" if only_app else {"ok": "approved " + rid, "changed": rid + ", file changed", "none": "none approved",
                  "newer": (rid + ", " if rid else "") + "file needs a newer app",
                  "blocked": "blocked: needs a newer app"}[state]
         if p["env"] != hid(p["dockerfile"]):
             env = "new image ready" if p["vm"] == "running" else "new image at next start"
         else:
-            env = "current"
+            env = "current" if p["dockerfile"] else "app default"
         if env_pending(p):
             env += "; human VM: review"
         if p["paused"]:
             env += "; sync paused"
         vm = p["vm"] + (" +human" if p["human"] == "running" else "")
+        if p["vm"] == "running" and p["on"] != st["app"]:
+            vm += " (on %s)" % p["on"]
         steps = next_steps(st, name) or ["-"]
         rows.append((name, p["short"], vm, rules, env, steps[0]))
         rows += [("", "", "", "", "", s) for s in steps[1:]]
@@ -580,13 +637,11 @@ def cmd_add(st, args):
         raise Refuse("usage: sekimore-vm add <git-url | folder | new-name> [--name NAME] [--branch BRANCH]")
     src = args[0]
     if NAME_RE.match(src):
-        kind, base, git_host = "new", src, None
+        kind, base = "new", src
     elif src[0] in "/~.":
-        kind, base, git_host = "folder", os.path.basename(src.rstrip("/")).lower(), None
+        kind, base = "folder", os.path.basename(src.rstrip("/")).lower()
     else:
         kind, base = "git", re.sub(r"\.git$", "", re.split(r"[/:]", src.rstrip("/"))[-1]).lower()
-        m = re.search(r"(?:@|://)([^:/@]+)", src)
-        git_host = m.group(1) if m else None
     name = name or base
     if not NAME_RE.match(name) or name in RESERVED:
         raise Refuse("%s: not usable as a project name (a-z, 0-9 and -; it becomes part of host names and URLs).\n"
@@ -598,14 +653,14 @@ def cmd_add(st, args):
     if not st["setup_done"]:
         setup(st)
     has_files = kind == "git" and base in REPOS
-    repo = copy.deepcopy(REPOS[base]) if has_files else starter(git_host)
+    repo = copy.deepcopy(REPOS[base] if has_files else NO_FILES)
     origin = {"git": "%s, branch %s" % (src, branch), "folder": "folder %s" % src, "new": "new here"}[kind]
     path = re.sub(r"\.git$", "", re.split(r"[:/]", src.split("://")[-1], maxsplit=1)[-1])
     short = {"git": "%s @%s" % (path, branch), "folder": src, "new": "(new here)"}[kind]
     p = {"from": origin, "short": short, "vm": "stopped", "human": "stopped", "config": repo["config"],
          "dockerfile": repo["dockerfile"], "compose": repo["compose"], "compose_up": False, "compose_up_human": False,
          "approved": None, "human_env": None, "env": None, "restart_pending": False, "paused": None,
-         "changed_files": 0 if has_files else 2, "folder_gone": False}
+         "changed_files": 0, "folder_gone": False, "on": None, "resume": False}
     st["projects"][name] = p
     if kind == "git":
         say("%s: cloned %s (branch %s) onto a new VM disk" % (name, src, branch))
@@ -615,12 +670,17 @@ def cmd_add(st, args):
     else:
         say("%s: new empty project (git init) on a new VM disk" % name)
     if not has_files:
-        allows = "allows %s only" % git_host if git_host else "allows nothing yet"
-        say("%s: no .sekimore/ there, so starter files were written (not committed): config.yml %s, Dockerfile is Debian with git" % (name, allows))
-    try:
-        approve(st, name, yes=yes, first=True)
-    except Refuse as e:
-        say(str(e))
+        # nothing to see, so nothing to ask: the app's own parts are all there is
+        p["approved"] = {"id": hid(rules_of(p["config"])), "config": copy.deepcopy(rules_of(p["config"]))}
+        p["human_env"] = {"id": hid([]), "lines": []}
+        say("%s: no .sekimore/ there, and nothing is written into it. It runs on what the app brings:" % name,
+            "  the default environment, and the built-in rules (%s)." % ", ".join(APPS[st["app"]]["rules"]),
+            "  For more, the project adds its own %s or %s." % (RULES_FILE, ENV_FILE))
+    else:
+        try:
+            approve(st, name, yes=yes, first=True)
+        except Refuse as e:
+            say(str(e))
     # no value is asked for a destination that was not approved
     for s in missing_secrets(st, name) if p["approved"] else []:
         value = "" if yes else ask_hidden("%s: secret %s is not on this computer. Value (not shown; Enter to skip): " % (name, s))
@@ -631,7 +691,8 @@ def cmd_add(st, args):
             say("%s: secret %s is missing: sekimore-vm secret set %s" % (name, s, s))
     try:
         start(st, name, quiet=True)
-        say("%s: built the dev container from %s" % (name, ENV_FILE),
+        say("%s: built the dev container: %s" % (name, "%s, then the app's layer (%s)" % (ENV_FILE, APP_LAYER) if p["dockerfile"]
+                                                 else "the app's default environment"),
             "%s: running (%dG, %d CPU)" % (name, setting(st, name, "memory")[0], setting(st, name, "cpus")[0]))
     except Refuse as e:
         say(str(e), "%s: added, but stopped. When there is room: sekimore-vm start %s" % (name, name))
@@ -806,6 +867,12 @@ def cmd_set(st, args):
     elif scope == "ceiling" and key == "deny_domains":
         host["ceiling"]["deny_domains"] = [d for d in value.split(",") if d]
         say("ceiling.deny_domains = %s (%s). No project file can open these." % (", ".join(host["ceiling"]["deny_domains"]), HOST_CONFIG))
+    elif scope == "updates" and key == "auto" and value in ("on", "off"):
+        host["updates"]["auto"] = value == "on"
+        say("updates.auto = %s (%s). %s" % (value, HOST_CONFIG, "The app updates itself when that cuts no running work."
+                                           if value == "on" else "Nothing changes until: sekimore-vm update"))
+        if value == "on" and idle(st):
+            update_itself(st)
     elif scope == "defaults" and key in ("memory", "cpus"):
         host["defaults"][key] = gb(value) if key == "memory" else whole(value)
         say("defaults.%s = %s (%s). Running VMs take it at their next restart." % (key, value, HOST_CONFIG))
@@ -824,7 +891,7 @@ def cmd_set(st, args):
             say("In effect after: sekimore-vm restart %s" % scope)
     else:
         raise Refuse("%s: not a setting. Settings: <project>.memory, <project>.cpus, <project>.folder, "
-                     "defaults.memory, defaults.cpus, limits.memory, ceiling.deny_domains." % args[0])
+                     "defaults.memory, defaults.cpus, limits.memory, ceiling.deny_domains, updates.auto (on|off)." % args[0])
 
 
 def cmd_where(st, args):
@@ -832,34 +899,37 @@ def cmd_where(st, args):
         raise Refuse("usage: sekimore-vm where <project> [key]")
     name = args[0]
     p = project(st, name)
-    state = rules_state(st, p)
     cfg = running_config(p)
-    src = "%s:%s, approved %s" % (name, RULES_FILE, p["approved"]["id"]) if p["approved"] else "%s:%s, NOT approved: not in effect" % (name, RULES_FILE)
-    rows = []
-    if state == "blocked":
-        rows.append(("rules", "(none in effect)", "approved copy is schema %d; this app reads %s" % (cfg["schema"], reads(st))))
+    deny = st["host"]["ceiling"]["deny_domains"]
+    src = "project: %s, %s" % (RULES_FILE, "approved " + p["approved"]["id"] if p["approved"] else "NOT approved, not in effect")
+    rows = [("allow", d, "app %s, built in" % st["app"]) for d in APPS[st["app"]]["rules"]]
+    if rules_state(st, p) == "blocked":
+        rows.append(("rules", "(the project's are not in effect)", "approved copy is schema %d; this app reads %s" % (cfg["schema"], reads(st))))
     else:
-        rows.append(("schema", cfg["schema"], src))
-        rows.append(("allow_domains", ", ".join(cfg.get("allow_domains", [])), src))
-        if cfg.get("allow_urls"):
-            rows.append(("allow_urls", ", ".join(cfg["allow_urls"]), src))
+        rows += [("image", i, src) for i in cfg.get("base_images", [])]
+        rows += [("allow", d, src + ("; cut by the ceiling" if d in deny else "")) for d in cfg.get("allow_domains", [])]
+        rows += [("allow", u + " (URL prefix)", src) for u in cfg.get("allow_urls", [])]
+        rows += [("allow", d + " (human VM only)", src) for d in cfg.get("human", {}).get("allow_domains", [])]
         for s, d in sorted(cfg.get("secrets", {}).items()):
             rows.append(("secrets.%s.to" % s, "%s (%s wire)" % (d["to"], d["wire"]), src))
+    rows += [("deny", d, "ceiling: host config [ceiling]") for d in deny]
     for s in sorted(cfg.get("secrets", {})):
         key = secret_key(st, name, s)
         rows.append(("secrets.%s" % s, "(set)" if key else "(missing)",
                      "keychain, %s" % ("this project's own value" if key and "/" in key else "shared value") if key else "sekimore-vm secret set %s" % s))
     for n, port in sorted(p["config"].get("ports", {}).items()):
-        rows.append(("ports.%s" % n, port, "%s:%s (port names need no approval)" % (name, RULES_FILE)))
-    rows.append(("environment", "Dockerfile " + hid(p["dockerfile"]), "%s:%s (built in the VM)" % (name, ENV_FILE)))
+        rows.append(("ports.%s" % n, port, "project: %s (port names need no approval)" % RULES_FILE))
+    if p["dockerfile"]:
+        rows.append(("environment", "Dockerfile " + hid(p["dockerfile"]), "project: %s" % ENV_FILE))
+    else:
+        rows.append(("environment", "default", "app %s, built in" % st["app"]))
+    rows.append(("environment", APP_LAYER, "app %s, added on top at build" % (p["on"] or st["app"])))
     for key in ("memory", "cpus"):
         v, frm = setting(st, name, key)
         rows.append((key, "%dG" % v if key == "memory" else v, frm))
     folder = st["host"]["projects"].get(name, {}).get("folder")
     rows.append(("folder", folder or "(not synced to the host)", "host config [projects.%s]" % name if folder else "built in"))
     rows.append(("limits.memory", "%dG" % st["host"]["limits"]["memory"], "host config [limits]"))
-    deny = st["host"]["ceiling"]["deny_domains"]
-    rows.append(("ceiling.deny_domains", ", ".join(deny) or "(none)", "host config [ceiling]"))
     if len(args) == 2:
         rows = [r for r in rows if r[0] == args[1] or r[0].startswith(args[1] + ".")]
         if not rows:
@@ -920,19 +990,35 @@ def cmd_update(st, args):
     to, yes, rollback = flag(args, "--to", True), flag(args, "--yes"), flag(args, "--rollback")
     cur = st["app"]
     if rollback:
+        failed = st["rolled_back_from"]
+        if failed:
+            older = [v for v in st["released"] if ver(v) < ver(cur)]
+            say("Already done: %s failed its health check and sekimore-vm went back to %s by itself." % (failed, cur),
+                "You are on %s. Nothing changed now." % cur)
+            if older:
+                say("For an older version, name it: sekimore-vm update --to %s" % max(older, key=ver))
+            return
         if not st["previous"]:
             raise Refuse("Nothing to roll back to: no earlier version is kept on this computer.")
         to = st["previous"]
-    target = to or newest(st)
-    if target not in st["released"]:
+    target = to or pending(st, manual=True) or cur
+    if target not in APPS or target not in st["released"]:
         raise Refuse("%s: no such release. Released: %s." % (target, ", ".join(sorted(st["released"], key=ver))))
-    if target == cur:
+    stale = [n for n, p in st["projects"].items() if p["vm"] == "running" and p["on"] != target]
+    if target == cur and not stale:
         say("sekimore-vm %s is %s." % (cur, "what runs now" if to else "the newest"))
         return
     down = ver(target) < ver(cur)
     hi = APPS[target]["schemas"][1]
-    say("sekimore-vm %s -> %s%s" % (cur, target, " (older)" if down else ""),
-        "  together, as one version: %s" % OWNED)
+    if target == cur:
+        say("sekimore-vm %s: some projects still run an older version" % cur)
+    else:
+        say("sekimore-vm %s -> %s%s" % (cur, target, " (older)" if down else ""),
+            "  together, as one version: %s" % OWNED)
+        was, now = APPS[cur]["rules"], APPS[target]["rules"]
+        diff = ["+ " + d for d in now if d not in was] + ["- " + d for d in was if d not in now]
+        if diff:
+            say("  the app's built-in rules: %s" % ", ".join(diff))
     plan, rows = {}, []
     if st["gateway"] == "running":
         rows.append(("gateway", "running", "restarts"))
@@ -941,10 +1027,16 @@ def cmd_update(st, args):
         if p["approved"] and p["approved"]["config"]["schema"] > hi:
             why = "its approved rules are schema %d, %s reads %s" % (p["approved"]["config"]["schema"], target, reads(st, target))
             plan[n] = "stop" if on else "none"
-            rows.append((n, p["vm"], ("stops and stays stopped: " if on else "will not start: ") + why))
-        elif on:
+            rows.append((n, p["vm"], "stops: %s. It starts again when the app is updated" % why if on else "will not start: " + why))
+        elif on and (target != cur or n in stale):
             plan[n] = "restart"
             rows.append((n, p["vm"], "restarts (about 10 s; ssh and VS Code reconnect)"))
+        elif on:
+            plan[n] = "none"
+            rows.append((n, p["vm"], "already on %s" % target))
+        elif p["resume"]:
+            plan[n] = "resume"
+            rows.append((n, p["vm"], "starts again: it was running when the app went back"))
         else:
             plan[n] = "none"
             note = "nothing now; uses %s at its next start" % target
@@ -959,30 +1051,40 @@ def cmd_update(st, args):
         say("  host config: format %d -> %d, rewritten in one step; %s" % (
             old_f, new_f, "nothing is lost" if down else "the old one is kept as config.toml.%s" % cur))
     say("  not touched: disks, approvals, secrets, and every file in your projects")
-    if not yes and ask("%s and restart what runs? [y/N] " % ("Go back" if down else "Update")).lower() not in ("y", "yes"):
-        say("Nothing changed.")
+    # going back always asks; going forward asks only when it would cut running work
+    question = "Go back to %s? [y/N] " % target if down else "Restart what runs now? [y/N] " if st["gateway"] == "running" else None
+    if question and not yes and ask(question).lower() not in ("y", "yes"):
+        say("Nothing changed." + ("" if down or not st["host"]["updates"]["auto"] else " %s is used from the next start anyway." % target))
         return
     restarted = [n for n, what in plan.items() if what == "restart"]
     if target in st["broken"]:
+        st["skipped"].append(target)
+        st["rolled_back_from"] = target
         say("gateway: did not start on %s (no answer to the health check in 30 s)" % target,
-            "Rolled back to %s by itself. Nothing changed; running again on %s: %s." % (
+            "Went back to %s by itself: you are on %s, and nothing else changed. Running again: %s." % (
                 cur, cur, ", ".join(["gateway"] + restarted) if st["gateway"] == "running" else "nothing was running"),
-            "%s is skipped until a newer version is out. Details for a report: sekimore-vm doctor" % target)
-        st["released"].remove(target)
+            "%s is skipped; a later version is tried as usual." % target)
         return
-    if old_f != new_f and not down:
-        st["host"]["kept"].append("config.toml.%s" % cur)
-    st["host"]["format"], st["app"], st["previous"] = new_f, target, cur
+    if target != cur:
+        switch(st, target)
+        st["hold"] = cur if down else None
     for n, what in plan.items():
         p = st["projects"][n]
         if what == "stop":
             p["vm"] = p["human"] = "stopped"
             p["compose_up"] = p["compose_up_human"] = False
+            p["resume"] = True
         elif what == "restart":
-            p["env"], p["restart_pending"] = hid(p["dockerfile"]), False
-    stop_gateway_if_idle(st)
-    back = "" if down else " To go back: sekimore-vm update --rollback (%s is kept)." % cur
-    say("Done: sekimore-vm %s (reads project config %s).%s Every project now:" % (target, reads(st), back))
+            p["env"], p["restart_pending"], p["on"] = hid(p["dockerfile"]), False, target
+        elif what == "resume":
+            try:
+                start(st, n, quiet=True)
+            except Refuse as e:
+                say(str(e))
+    if idle(st) and st["gateway"] == "running":
+        st["gateway"] = "stopped"
+    back = " Automatic updates wait for a version newer than %s." % cur if down else " To go back: sekimore-vm update --rollback" if target != cur else ""
+    say("Done: sekimore-vm %s (reads project config %s).%s" % (target, reads(st), back))
     cmd_status(st, [])
 
 
@@ -1018,6 +1120,9 @@ def gateway_answer(st, name, p, human, url):
     """What a request from one of the project's two VMs gets from the gateway."""
     host = re.sub(r"^https?://", "", url).split("/")[0]
     cfg = p["approved"]["config"] if p["approved"] else {}
+    if host in APPS[st["app"]]["rules"]:
+        say("HTTP/2 200")
+        return
     if host in st["host"]["ceiling"]["deny_domains"]:
         raise Refuse("curl: (56) CONNECT tunnel failed, response 403\nsekimore-gw: %s is over this computer's ceiling" % host)
     if host in cfg.get("human", {}).get("allow_domains", []) and not human:
@@ -1092,6 +1197,8 @@ def mock_edit(st, args):
             cfg["allow_domains"].append(host)
         done = "%s: secrets: %s: to: %s" % (RULES_FILE, n, host)
     elif what == "--dockerfile":
+        if not p["dockerfile"] and not value.startswith("FROM "):
+            raise Refuse("(mock) %s has no Dockerfile yet: its first line must be FROM <image>." % name)
         p["dockerfile"].append(value)
         done = "%s: + %s" % (ENV_FILE, value)
     else:
@@ -1105,7 +1212,10 @@ def mock_show(st, args):
         raise Refuse("usage: mock show <project>")
     p = project(st, args[0])
     cfg = p["config"]
-    say("# %s" % RULES_FILE, "schema: %d" % cfg["schema"], "allow_domains:")
+    say("# %s" % RULES_FILE, "schema: %d" % cfg["schema"])
+    if cfg.get("base_images"):
+        say("base_images:", *["  - %s" % i for i in cfg["base_images"]])
+    say("allow_domains:")
     say(*["  - %s" % d for d in cfg["allow_domains"]])
     if cfg.get("allow_urls"):
         say("allow_urls:", *["  - %s" % u for u in cfg["allow_urls"]])
@@ -1117,7 +1227,7 @@ def mock_show(st, args):
             say("  %s:" % n, "    to: %s" % s["to"], "    header: %s" % s["header"], "    wire: %s" % s["wire"])
     if cfg.get("ports"):
         say("ports:", *["  %s: %d" % kv for kv in sorted(cfg["ports"].items())])
-    say("# %s" % ENV_FILE, *p["dockerfile"])
+    say("# %s" % ENV_FILE, *(p["dockerfile"] or ["# (none: the app's default environment)"]))
     say("# compose.yaml (services: published port)", *["#   %s: %s" % (s, port or "-") for s, port in p["compose"].items()])
 
 
@@ -1127,6 +1237,8 @@ def mock_release(st, args):
     if args[0] not in st["released"]:
         st["released"].append(args[0])
     say("(mock) sekimore-vm %s is published (reads project config %s)" % (args[0], reads(st, args[0])))
+    if idle(st):
+        update_itself(st)
 
 
 def mock_folder_gone(st, args):
@@ -1188,7 +1300,7 @@ HELP = """sekimore-vm (mock)
   set <scope>.<key> <value>       the host config
   where <project> [key]           each value and the file it comes from
   rename <project> <new-name> / remove <project> | --all
-  update [--to VERSION | --rollback]
+  update [--to VERSION | --rollback]    now; left alone, the app updates itself (set updates.auto off)
   version
 mock only: demo, reset, mock ... (see the top of this file)"""
 
@@ -1290,9 +1402,11 @@ JOURNEYS = [
         ("$ sekimore-vm status", ""),
         ("$ sekimore-vm approve shop-fix", ""),
     ]),
-    ("10. Update the app", [
-        ("$ sekimore-vm update", "y"),
+    ("10. The app updates itself", [
+        ("$ sekimore-vm restart shop-fix", ""),
+        ("$ sekimore-vm status", ""),
         ("$ sekimore-vm approve shop-fix", "y"),
+        ("$ sekimore-vm update", "y"),
     ]),
     ("11. Teammates on older and newer apps, same repo", [
         ("$ sekimore-vm mock edit shop --allow-url https://api.example.com/v2/", ""),
@@ -1309,9 +1423,10 @@ JOURNEYS = [
         ("$ sekimore-vm mock release 0.5.1", ""),
         ("$ sekimore-vm mock break 0.5.1", ""),
         ("$ sekimore-vm update", "y"),
-        ("$ sekimore-vm update --rollback", "y"),
+        ("$ sekimore-vm update --rollback", ""),
+        ("$ sekimore-vm update --to 0.4.0", "y"),
         ("$ sekimore-vm start shop", ""),
-        ("$ sekimore-vm update", "y"),
+        ("$ sekimore-vm update", ""),
     ]),
 ]
 
