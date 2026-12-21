@@ -316,6 +316,8 @@ state of its own per pair (`sync-state/<name>/`: `base.json`, `history/`, `statu
 
 No network-share driver: the NFS code under `SHARE=1` stays as the record of #4.
 
+`options.git` (`exclude` by default: `.git` is never synced; `plain`, `aware`): see GITSYNC=1 below.
+
 **vm-to-host**: the host copy is read-only (files 444, folders 555; made writable only for the
 moment of a write). A host edit, or a file made on the host, never reaches the VM: the VM's
 version is put back on the next pass and the host's goes to history.

@@ -550,7 +550,7 @@ def trial(i, scenario, rnd):
         wl.go()
         settled, paused = settle(A.settle)
         stuck = {} if settled is not None else {s: {k: v for k, v in link_status(s).items()
-                                                     if k in ("pending", "paused", "skipped", "connected")} for s in SIDES}
+                                                     if k in ("pending", "pending_paths", "paused", "skipped", "connected")} for s in SIDES}
     finally:
         stop_links(ps)
     conv = None
@@ -716,6 +716,7 @@ def main():
     ap.add_argument("--scenario", choices=("realistic", "branches", "worst", "both", "all"), default="all",
                     help="both: realistic and worst; all: realistic, branches and worst")
     ap.add_argument("--trials", type=int, default=10)
+    ap.add_argument("--from-trial", type=int, default=0, help="skip the trials before this one (same seeds)")
     ap.add_argument("--seconds", type=float, default=60, help="realistic: how long the AI agent and the person work")
     ap.add_argument("--rounds", type=int, default=8, help="worst: rounds of simultaneous git operations")
     ap.add_argument("--background", choices=("both", "sandbox"), default="both", help="where an editor runs git status every 2 s")
@@ -754,8 +755,11 @@ def main():
     for scenario in {"both": ("realistic", "worst"), "all": ("realistic", "branches", "worst")}.get(A.scenario, (A.scenario,)):
         recs = []
         for i in range(A.trials):
+            seed = rnd.random()
+            if i < A.from_trial:
+                continue  # the same seeds as a full run
             try:
-                r = trial(i, scenario, random.Random(rnd.random()))
+                r = trial(i, scenario, random.Random(seed))
             except (RuntimeError, OSError, subprocess.SubprocessError) as e:
                 row("gitsync.%s.%s.trial%d" % (A.variant, scenario, i), "FAIL", "the trial did not run: %s" % e)
                 continue

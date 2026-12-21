@@ -163,6 +163,7 @@ class Sync(Driver):
         self.last_sync = None
         self._src = {}  # git-aware: a VM path written from another host path (refs/sync-conflict/)
         self._ff_tries = {}
+        self.pending_paths = []  # some of what is pending, for status.json
         self._ff = {}  # git-aware: (path, vm key, host key) -> the act a fast-forward check gave, or None
         self.git_diverged = []
 
@@ -418,6 +419,7 @@ class Sync(Driver):
                 log("%s: paused: %d deletes or rewrites on the host, %d in the VM" % (
                     self.name, len(total["host"]), len(total["vm"])))
             self.pending = len(acts)
+            self.pending_paths = sorted(a[1] for a in acts)[:10]
             self.dirty = True
             self.next_due = mono + self.interval  # to see the approval
             self._write_status()
@@ -431,6 +433,7 @@ class Sync(Driver):
             deferred += extra  # diverged refs are a reported state, not pending: negative here
         done, gone = self._apply(ready)
         self.pending = max(0, len(acts) - done + deferred)
+        self.pending_paths = sorted(a[1] for a in acts if a[1] not in self._done)[:10]
         self.dirty = self.pending > 0
         # the next scan: when the first pending change has been quiet long enough; a change that
         # was ready but failed (retry later) after an interval
@@ -445,7 +448,8 @@ class Sync(Driver):
         if deferred:
             due.append(mono + self.interval)
         self.next_due = min(due) if due else None
-        if approve is not None and not any(a[1] in allowed and a[1] not in self._done for a in acts):
+        if approve is not None and not any(a[1] in allowed and a[1] not in self._done and a[1] not in self.report for a in acts):
+            # (a path reported instead of synced, a diverged ref, is not waited for)
             self._unpause()
             self.window = {"host": {}, "vm": {}}
         for k in gone:
@@ -1003,7 +1007,7 @@ class Sync(Driver):
                 "connected": self.link is not None, "paused": self.paused, "pending": self.pending,
                 "last_sync": self.last_sync, "conflicts": self.conflicts,
                 "skipped": dict(sorted(self.report.items())[:500]), "files": len(self.base), "watch": self.watching,
-                "git": self.git, "git_diverged": self.git_diverged}
+                "git": self.git, "git_diverged": self.git_diverged, "pending_paths": self.pending_paths}
 
     def _write_status(self):
         s = self.status()
