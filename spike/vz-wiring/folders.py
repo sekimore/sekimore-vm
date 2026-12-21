@@ -545,6 +545,12 @@ class Sync(Driver):
                         packed[k] = self._packed_names(other, gd + "/packed-refs")
                     if p[len(gd) + 1:] in packed[k]:
                         continue
+                if a[0] == "vm" and g[0] == "ref" and a[3] is None and self.base.get(p) is not None and \
+                        p != g[1] + "/HEAD" and self._vm_packed_has(p, gv) and self._try(("loose-again", p)):
+                    # gone in the VM only because a gc packed it there: the packed value may be a
+                    # commit of the VM's own; its guest agent makes it loose again at the next scan
+                    wait += 1
+                    continue
                 if g[0] in ("ref", "packed") and isfile and (g[2] in gv["locked"] or g[2] in objs):
                     wait += 1
                     continue
@@ -596,6 +602,21 @@ class Sync(Driver):
         h = core.git_class(rel + "/HEAD")
         return None if h and h[1] == rel else "git-pointer-outside"
 
+    def _try(self, key, limit=20):
+        """True for the first `limit` passes that ask for key (a wait that must not last forever)."""
+        n = self._ff_tries.get(key, 0) + 1
+        self._ff_tries[key] = n
+        return n <= limit
+
+    def _vm_packed_has(self, p, gv):
+        gd = core.git_common(p)
+        if gd + "/packed-refs" not in gv["vm_raw"]:
+            return False
+        names = gv.setdefault("vm_packed", {})
+        if gd not in names:
+            names[gd] = self._packed_names("vm", gd + "/packed-refs")
+        return p[len(gd) + 1:] in names[gd]
+
     def _git_packed_only(self, p, gv):
         """A loose ref gone on both sides since base: in the VM it may only be packed (a gc there)."""
         g = gv["cls"].get(p)
@@ -604,14 +625,9 @@ class Sync(Driver):
         gd = core.git_common(p)
         if gd + "/packed-refs" not in gv["vm_raw"] or gd + "/HEAD" not in gv["vm_raw"]:
             return False  # no packed-refs, or a repository on its way out
-        names = gv.setdefault("vm_packed", {})
-        if gd not in names:
-            names[gd] = self._packed_names("vm", gd + "/packed-refs")
-        if p[len(gd) + 1:] not in names[gd]:
+        if not self._vm_packed_has(p, gv):
             return False
-        n = self._ff_tries.get(("packed-only", p), 0)  # a delete the guest agent keeps refusing
-        self._ff_tries[("packed-only", p)] = n + 1
-        if n >= 20:
+        if not self._try(("packed-only", p)):  # a delete the guest agent keeps refusing
             self._note(p, "git-ref-packed-delete-failed")
             return False
         return True
@@ -677,8 +693,7 @@ class Sync(Driver):
             key = (p, V, H)
             r = self._ff[key] if key in self._ff else self._fast_forward(p, V, H)
             if r == "unknown":
-                self._ff_tries[key] = self._ff_tries.get(key, 0) + 1
-                if self._ff_tries[key] < 20:
+                if self._try(key):
                     continue  # still in acts: pending counts it
                 r = None  # git cannot tell: reported as diverged
             self._ff[key] = r
