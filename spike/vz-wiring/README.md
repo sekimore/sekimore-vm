@@ -35,6 +35,7 @@ in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` 
 
 With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder share](#share1-the-work-folder-over-nfs-issue-4).
 With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the Mac](#sync1-the-work-folder-synced-to-a-folder-on-the-mac-issue-14).
+With `HUMAN=1` (instead), Issue #9: [the human VM's environment from the agent's reviewed definition](#human1-the-human-vms-environment-from-the-agents-definition-issue-9).
 
 ## Run
 
@@ -370,6 +371,144 @@ version is put back on the next pass and the host's goes to history.
 Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folders.log` and
 `sync-check.out` next to it.
 
+## HUMAN=1: the human VM's environment from the agent's definition (Issue #9)
+
+```
+HUMAN=1 ./run.sh                        # everything above, then step 11; asks you twice (y/N)
+HUMAN=1 HUMAN_AUTO_APPROVE=1 ./run.sh   # TEST ONLY: approves without asking (marked in the summary)
+```
+
+**The definition is a Dockerfile only** (the person's decision): no `devcontainer.json`, whose
+`initializeCommand` runs on the host and whose features are fetched scripts; dev is reached over
+Remote-SSH, so the Dev Containers extension is not needed. A `devcontainer.json` in the definition is refused.
+
+```
+app-a  agent VM    /srv/work/.sekimore/env/   Dockerfile (+ the files it copies), written by the agent
+   |  ssh over vsock: tar -c; the Mac reads it as data (nothing is extracted), into a private dir
+Mac    human.py    defcheck.py (rules) -> HUMAN_SUMMARY_CMD (advice) -> you: y/N
+                   -> ~/sekimore-vm-spike/human/approved/<sha256>/  the bytes you saw; nothing else is built
+   |  the approved copy as the build context (hashed again first)
+app-c  build VM    docker build --no-cache --pull, under gw-c (the agent's rules) -> docker save | gzip
+   |  through the Mac (its sha256 recorded in images.jsonl)
+app-b  human VM    docker load; docker run human-env, under gw-b (the agent's rules + the person's domains)
+```
+
+| Question | Rows in summary.md |
+|---|---|
+| The definition leaves the agent VM, is checked, summarised and approved; its hash is recorded | `human.v1.fetch`, `.rules`, `.summary`, `.approve` |
+| It is built in the build VM from the approved copy and runs in the human VM | `human.v1.build`, `.deploy`, `.marker` |
+| A build step gets the agent's network, the running container the person's: `www.debian.org` (`HUMAN_PROBE_URL`) is blocked during the build in app-c and reached from the container in app-b | `human.net.build`, `human.net.run` |
+| A change (v2) goes through the checks again and the human VM is rebuilt | `human.v2.*` |
+| TOCTOU: the agent changes its folder after the approval, before the build; the human VM runs the approved v2 | `human.toctou.*` |
+| Nothing unapproved is built: the agent's current folder (never reviewed), and v3 (`wget -O- … \| sh` split over line continuations), refused by the rules; the human VM keeps its image | `human.unreviewed.build`, `human.v3.*`, `human.unapproved.*` |
+| The approved copy edited on the host after approval: refused | `human.store.tampered` |
+
+The approval screens are saved as `human/review-v*.txt` next to `summary.md`, with the build logs.
+
+### Where the build runs
+
+| | The agent VM (app-a) | A new container in the agent VM | **A build VM (app-c)** |
+|---|---|---|---|
+| Who can change the output | the agent: its dev container is privileged, so it is root over app-a's dockerd. It can tag its own image as `debian:trixie`, change layers, or swap the image before `docker save` | the same: root in the VM reaches every container | only the build steps of the approved definition; the agent has no way into app-c |
+| Is it "copying the agent VM's image" (design item 4) | yes | yes | no: built from the approved copy, sent by the Mac |
+| Cost | nothing extra; warm cache | nothing extra | one more VM; a cold cache on every build |
+
+**Chosen: a build VM.** The image the person runs must come from the reviewed definition and
+nothing else, and anything the agent's VM produces fails that. Trade-offs, written down:
+
+- A cold build each time (`--no-cache --pull`): slower, and an unpinned base image or package can
+  change between the review and the build (the `base-unpinned` warning).
+- The build steps themselves are the agent's code, so they can still do anything a build step
+  can, but only to the image (which the person approved as a definition) and only with the agent's
+  network rules. The build VM holds no secrets.
+- In the kit, app-c boots once and builds every version (the kit cannot restart a VM: its cable
+  end is gone). The product would boot a fresh build VM from a cloned disk per build and drop it after.
+- Wire c has the agent's rules because every wire here has the same allow list, not because it is
+  the agent's gateway. The product would give the build VM a wire on the agent's gateway (or the
+  same approved `config.yml`).
+- The image crosses the Mac as a file; the Mac records its sha256 with the definition's hash.
+
+### The rules (step 2): `defcheck.py`
+
+`defcheck.py DIR` prints `path:line: REFUSE|WARN rule: reason`. REFUSE cannot be approved, not even
+by `HUMAN_AUTO_APPROVE=1`; WARN is shown to the person. Allow lists: `human-rules.json`. The checker is
+default-deny where it can be: an instruction, flag or shell construct it does not model is refused,
+not guessed.
+
+| Rule | REFUSE / WARN | What it blocks | What it cannot catch |
+|---|---|---|---|
+| `base-image` | REFUSE | `FROM` and `COPY --from=<image>` outside the image allow list, or with a variable (`FROM $BASE`) | what the allowed image contains |
+| `base-unpinned` | WARN | a base image without `@sha256:` | |
+| `fetch-exec` | REFUSE | a download piped into an interpreter (`curl \| sh`, `wget -O- \| bash`, `\| python3 -`, through `tee`/`gunzip`/`xargs`/`busybox`), a download in `$(...)`, `` `...` `` or `<(...)` (`sh -c "$(curl …)"`, `bash <(curl …)`), `/dev/tcp`; a downloaded file (curl `-o`/`-O`, wget's default name, `> file`, `tee`, `git clone`, `ADD <url>`, also after `cp`/`mv`) that is run, sourced or `chmod +x`ed in any later RUN; anything run or built after a download is unpacked; inline code (`python -c`, `perl -e`, `node -e`) that both downloads and runs code | a download run under a name the checker cannot link to it (another path, a computed one), or run by code in another language; network code it has no marker for |
+| `stdin-program` | REFUSE | an interpreter that reads its program from a pipe (`... \| sh`, `(...) \| sh`, `xargs sh -c`) | |
+| `opaque` | REFUSE | what hides the command: a computed, quoted or glob command name (`$C`, `$a$b`, `c''url`, `\curl`, `c{u,}rl`), `eval`, `alias`, functions, `source`/`.` (except `/etc/os-release`), `trap`, `$IFS`, `${!x}`, `env -S`, `>(...)`, `case`, `sh -c "$X"`, an awk program with `system()`, `sed …/e`, git aliases and `core.sshCommand`, `tar --to-command`, `BASH_ENV` / `LD_PRELOAD` / `PROMPT_COMMAND` and the like; a downloader or interpreter copied or linked under another name; a file the build wrote (`echo … > f`, `sed -i`) that is then run | the same tricks inside a context script in a language other than shell; a renamed binary the checker has no name for (`cp /usr/bin/x /y` where x is not in its lists) |
+| `decode` | REFUSE | `base64 -d`, `xxd -r`, `openssl`, `rev`, `printf '\x..'`, `echo -e '\NNN'`, `$'\x..'`, `pwsh -EncodedCommand`, `b64decode`/`fromhex`/`__import__` in inline code | an encoding it has no marker for |
+| `heredoc` | REFUSE | `RUN <<EOF`, `COPY <<EOF`, `<<<`: BuildKit reads here-documents, the legacy builder in the VMs does not, so the two would read the file differently (the body is checked too, for the reason) | |
+| `package-source` | REFUSE | `pip -i/--index-url/--extra-index-url/--find-links`, `git+`, URLs and `name @ url`; `npm` `github:`, `user/repo`, URLs, `.tgz`, `--registry`; `gem --source`, `cargo --git`, `conda -c`; apt sources (`sources.list*`, `add-apt-repository`, `apt-key`, keyrings), `.npmrc`, `pip.conf` (written by RUN or a `COPY` destination); `PIP_INDEX_URL` and the like; a computed package argument; the same in `requirements*.txt` and `package.json` | install scripts of packages from the allowed sources: `setup.py` of an sdist, npm `postinstall`, apt maintainer scripts run code by design (`package.json`'s own install scripts are a WARN) |
+| `package-file` | REFUSE | `dpkg -i`, `apt-get install ./x.deb`, `rpm -i`, `apk --allow-untrusted`, `pip install x.whl` | |
+| `add-remote` | REFUSE | `ADD https://…`, `ADD git@…`: content that is not in the definition | |
+| `source` | REFUSE | `COPY`/`ADD` sources outside the definition or with a variable | |
+| `secret-arg`, `secret-value`, `secret-env` | REFUSE / REFUSE / WARN | `ARG` names like `*_TOKEN`, `*PASSWORD*`, `*_KEY` (build arguments stay in the image's history); values that look like credentials (`ghp_`, `AKIA`, private keys) in `ARG` or `ENV`; `ENV` with a secret-like name | a secret under an innocent name |
+| `directive`, `instruction`, `flag`, `parse` | REFUSE | `# syntax=` (fetches and runs a frontend image), `# escape=`; `SHELL`, `ONBUILD`, unknown instructions; `RUN --mount/--network/--security`, unknown flags; JSON forms that are not JSON; shell it cannot lex | |
+| `devcontainer` | REFUSE | a `devcontainer.json` anywhere in the definition | |
+| `context`, `text` | REFUSE | links, devices, FIFOs, more than 200 files or 1 MiB, a second Dockerfile; non-UTF-8 files (a binary cannot be reviewed); control characters (a terminal could hide text) and bidirectional or invisible Unicode | |
+| `download`, `url-host`, `env-path`, `startup-file`, `inline-code` | WARN | a fetch at build time; a URL outside the package sources; `PATH` and the like; writing `.bashrc`, `/etc/profile`, cron, systemd, git hooks (they run in the human VM); inline code that runs commands | |
+
+Every file of the definition is checked, not only the Dockerfile: shell scripts get the same shell
+rules, other languages the markers, `requirements*.txt` and `package.json` the package rules.
+`CMD`, `ENTRYPOINT` and `HEALTHCHECK` get the RUN rules: they run in the human VM.
+
+**What a pattern check can never prove.** Shell (and every interpreter a build can install) is a
+full programming language. The checker refuses the constructs it cannot read, and the fixtures
+show it catching the usual tricks, but a clean result only means "no known pattern". It does not
+mean the definition is harmless: a C or Go file in the definition that the build compiles and runs
+can download and run anything; an allowed package can run any install script; an unpinned base image
+is whatever the registry serves on the day of the build; and there will be obfuscations it has no
+pattern for. That is why the design does not rest on step 2:
+
+- step 3: the build runs in a build VM under the agent's gateway rules, so nothing the build runs
+  gets the person's network rights or anything of the person's;
+- the person reads the whole diff (every file of the build context) before approving;
+- step 4: only the approved bytes are built, by hash, from the Mac's copy.
+
+### The LLM summary (step 2): an interface only
+
+`HUMAN_SUMMARY_CMD` (default `human-summary-stub.sh`) gets the unified diff on stdin and prints
+`{"summary": "...", "flags": ["..."]}` (plain text is taken as the summary). It runs with an empty
+environment and working directory and a 120 s limit; its output is capped and escaped like the diff.
+The stub prints "no LLM configured"; nothing in the kit calls an API. A real command must run the
+model **with no tools** and nothing but the diff. Its answer is shown as advice, under the rule
+hits: the diff is the agent's text and may be written to mislead the model, so it is never a gate.
+
+### Approval (step 2) and the store
+
+- `human.py approve` reads the fetched definition **once** into memory, writes those bytes into a
+  private directory and runs the rules on that, prints the diff against the last approved version,
+  the rule hits and the summary, and asks `Approve this definition (sha256 …)? [y/N]`. On yes,
+  that directory becomes `approved/<sha256>/` and the hash goes into `approvals.jsonl`. A change to
+  the fetched copy while you read changes nothing (`test/human_test.py` checks it).
+- Everything agent-written that reaches the terminal is escaped: control characters and bidirectional
+  or invisible Unicode are shown as `\x1b` / `<U+202E>`, so an escape sequence cannot hide a line.
+- No terminal and no `HUMAN_AUTO_APPROVE=1`: the answer is N. `HUMAN_AUTO_APPROVE=1` is for tests: it
+  prints `*** TEST ONLY ***`, is recorded as `by: auto-test`, and still cannot approve a REFUSE.
+- `human.py build --hash H` refuses a hash that is not in `approvals.jsonl` and a stored copy that
+  no longer hashes to it; it sends the bytes it just hashed. The live folder in the agent VM is never
+  built from.
+- The fetch reads `tar -c` from the agent VM (root there is hostile) as data: only regular files and
+  directories, relative names of `[A-Za-z0-9._+@-]`, no duplicates (also up to case), 200 files, 1 MiB.
+- Not in the spike: signing the approval with a host key and binding it to the project (the design's
+  `config.yml` approval does that); a store the person's other processes cannot write.
+
+Knobs: `HUMAN_AUTO_APPROVE=1` (tests only), `HUMAN_SUMMARY_CMD`, `HUMAN_PROBE_URL`
+(`https://www.debian.org/`), `HUMAN_PERSON_DOMAINS` (`www.debian.org`: added to gw-b's allow list
+only), `HUMAN_BUILD_PULL=0`. Not with `SHARE=1` or `SYNC=1`; needs all three app VMs.
+
+Only the Mac run can tell: the builds in app-c through gw-c (the base image pull and apt), the
+`www.debian.org` rows on both sides, the image's size and how long the transfer over ssh on vsock
+takes, and the approval prompt in the terminal while `run.sh` logs.
+
+Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the approval screen showed).
+
 ## Files
 
 | File | Role |
@@ -388,6 +527,11 @@ Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folde
 | `sync_check.py` | SYNC=1: the checks, on the Mac and in `test/sync-in-docker.sh` |
 | `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, the agent unit), `evil.py` (a hostile agent) |
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
+| `human.sh` | HUMAN=1, on the Mac: runs `human_check.py` and turns its lines into rows (sourced by run.sh) |
+| `human.py` | HUMAN=1, on the Mac: fetch, approve, build, deploy; the store |
+| `defcheck.py`, `human-rules.json` | HUMAN=1: the rules of step 2 and their allow lists |
+| `human-summary-stub.sh` | HUMAN=1: the LLM summary's interface, a stub |
+| `human_check.py` | HUMAN=1: the scenario (v1, v2, TOCTOU, refused changes), on the Mac and in `test/human-in-docker.sh` |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
@@ -400,6 +544,7 @@ bash test/dev-in-docker.sh                             # dev: app-setup.sh's clo
 bash test/share-in-docker.sh                           # SHARE=1: the VM side and the forwarder, Linux client
 bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
 bash test/sync-in-docker.sh                            # SYNC=1: a container as the VM, folders.py here
+bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
 ```
 
 `sync-in-docker.sh` runs `sync_check.py` (the Mac's checks) with a container as the VM: the real

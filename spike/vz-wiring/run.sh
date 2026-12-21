@@ -6,6 +6,7 @@
 #   ./run.sh         run the spike, write results/<timestamp>/summary.md (next to this script)
 #   SHARE=1 ./run.sh also mount app-a's work folder over NFS as this user (Issue #4, share.sh)
 #   SYNC=1 ./run.sh  instead sync app-a's work folder with a folder on the Mac (Issue #14, sync.sh)
+#   HUMAN=1 ./run.sh also build the human VM's environment from the agent's reviewed definition (Issue #9, human.sh)
 #   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
 #   ./run.sh clean   unmount, stop the VMs and delete the work dir (results/ stays)
 #
@@ -36,7 +37,7 @@ export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
-export SHARE=${SHARE:-0} SYNC=${SYNC:-0}
+export SHARE=${SHARE:-0} SYNC=${SYNC:-0} HUMAN=${HUMAN:-0}
 # The gw VM's WAN (Issue #12): gvproxy, a user-space NAT whose flows leave from a process on the
 # Mac and so follow the Mac's routes (a VPN's too), or vznat, vz's built-in NAT.
 WAN=${WAN:-gvproxy}
@@ -49,6 +50,8 @@ MAC_LO_PORT=18081
 . "$HERE/share.sh"
 # shellcheck source=sync.sh
 . "$HERE/sync.sh"
+# shellcheck source=human.sh
+. "$HERE/human.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
 VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
 WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
@@ -207,6 +210,7 @@ summary() {
   {
     if [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
     elif [ "$SYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder sync (Issues #3, #7, #14)"
+    elif [ "$HUMAN" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the human VM's environment (Issues #3, #7, #9)"
     else echo "# sekimore-vm spike: vz wiring (Issues #3, #7)"; fi
     echo
     echo "- run: $TS ($(elapsed)s)"
@@ -240,6 +244,7 @@ finish() {
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
   if [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
   elif [ "$SYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #14 (and #7)."
+  elif [ "$HUMAN" = 1 ]; then echo "Paste $R/summary.md into Issue #9 (and #7)."
   else echo "Paste $R/summary.md into Issue #7."; fi
   [ "$WAN" = gvproxy ] && echo "For Issue #12 (a VPN on the Mac): the same summary.md and $R/gvproxy.log, and whether the VPN was up."
   exit $rc
@@ -322,6 +327,7 @@ if [ "$SYNC" = 1 ]; then
   case " $APPS " in *" app-a "*) ;; *) die "SYNC=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
   hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"
 fi
+[ "$HUMAN" = 1 ] && human_prereq
 # vfkit binds its own end of gvproxy's socket as run/vfkit-<pid>-<rand>.sock (at most this long)
 for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.sock"; do
   [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
@@ -669,6 +675,7 @@ done
 
 [ "$SHARE" = 1 ] && share_run
 [ "$SYNC" = 1 ] && sync_run
+[ "$HUMAN" = 1 ] && human_run
 
 summary
 finished=1

@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Stand-in for docker in the build VM and the human VM (dry-run.sh, HUMAN=1). An "image" is
+the JSON of what the Dockerfile's marker lines say; state in $FAKE_DOCKER_STATE."""
+import gzip
+import hashlib
+import json
+import os
+import re
+import sys
+
+st = os.environ["FAKE_DOCKER_STATE"]
+os.makedirs(os.path.join(st, "images"), exist_ok=True)
+a = sys.argv[1:]
+
+
+def img_path(tag):
+    return os.path.join(st, "images", tag.replace("/", "_").replace(":", "_"))
+
+
+def ctr_path(name):
+    return os.path.join(st, "ctr-" + name)
+
+
+if a[0] == "build":
+    tag = a[a.index("-t") + 1]
+    ctx = a[-1]
+    df = open(os.path.join(ctx, "Dockerfile")).read()
+    m = re.search(r"echo (\S+) > /etc/human-env-version", df)
+    img = {"tag": tag, "marker": m.group(1) if m else "", "build-net": "blocked" if "human-env-build-net" in df else ""}
+    json.dump(img, open(img_path(tag), "w"))
+    print("Successfully built (fake) %s" % tag)
+elif a[0] == "save":
+    out = a[a.index("-o") + 1]
+    open(out, "wb").write(open(img_path(a[-1]), "rb").read())
+elif a[0] == "load":
+    data = sys.stdin.buffer.read()
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    img = json.loads(data)
+    open(img_path(img["tag"]), "wb").write(data)
+    print("Loaded image: %s" % img["tag"])
+elif a[0] == "rmi":
+    pass
+elif a[0] == "rm":
+    for n in a[1:]:
+        if os.path.exists(ctr_path(n)):
+            os.unlink(ctr_path(n))
+elif a[0] == "run":
+    name = a[a.index("--name") + 1]
+    tag = [x for x in a if ":" in x and not x.startswith("-")][-1]
+    data = open(img_path(tag), "rb").read()
+    open(ctr_path(name), "w").write(json.dumps({"tag": tag, "id": "sha256:" + hashlib.sha256(data).hexdigest()}))
+    print("0123456789ab")
+elif a[0] == "inspect":
+    c = json.load(open(ctr_path(a[-1])))
+    print(c["id"])
+elif a[0] == "exec":
+    c = json.load(open(ctr_path(a[1])))
+    img = json.load(open(img_path(c["tag"])))
+    if a[2:] == ["cat", "/etc/human-env-version"]:
+        print(img["marker"])
+    elif a[2:] == ["cat", "/etc/human-env-build-net"]:
+        print(img["build-net"])
+    elif a[2] == "curl":
+        print("200")
+    else:
+        sys.exit(1)
+else:
+    sys.exit("fake docker: %s" % " ".join(a))

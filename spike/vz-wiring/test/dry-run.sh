@@ -213,6 +213,41 @@ check "sync: logs kept, no host process left" '[ -s "$R7/sync-folders.log" ] && 
 chmod 555 "$W/sync/app-a-build" 2>/dev/null
 check "sync: the agent left no temp files" '! find "$fv" -name ".sekimore-sync-*" | grep -q .'
 
+# HUMAN=1 (Issue #9): stand-ins for the three VMs: a local directory as the agent's work folder
+# (sh -c), test/human-shims/docker for the build VM's and the human VM's docker
+bash "$kit/run.sh" clean > /dev/null 2>&1
+hs=$here/human-shims
+human_env() {
+  env FAKE_NO_SPIKE_LOG=1 HUMAN=1 HUMAN_DEF_PATH="$tmp/agent/env" HUMAN_AGENT_EXEC="sh -c" \
+    HUMAN_BUILD_EXEC="env PATH=$hs:$PATH FAKE_DOCKER_STATE=$tmp/fd-build sh -c" \
+    HUMAN_HUMAN_EXEC="env PATH=$hs:$PATH FAKE_DOCKER_STATE=$tmp/fd-human sh -c" "$@"
+}
+set +e
+human_env HUMAN_AUTO_APPROVE=1 bash "$kit/run.sh" < /dev/null > "$tmp/out8.log" 2>&1
+set -e
+S8=$(find "$RS" -name summary.md | sort | tail -1)
+R8=$(dirname "$S8")
+gw_env() { python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print(base64.b64decode([f for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/env\"][0][\"content\"]).decode())" "$W/vm/gw/seed/user-data"; }
+check "human: title and paste line name Issue #9" 'grep -q "^# .*human VM.s environment (Issues #3, #7, #9)" "$S8" && grep -q "into Issue #9" "$tmp/out8.log"'
+check "human: auto-approval is marked in the summary" 'grep -q "^| prereq.human | INFO | .*WITHOUT ASKING (HUMAN_AUTO_APPROVE=1, for tests only)" "$S8" && grep -q "^| human.v1.approve | PASS | approved by HUMAN_AUTO_APPROVE=1 (TEST ONLY)" "$S8"'
+check "human: wire b's gateway gets the person's domain" 'gw_env | grep -q "^WIRE_b_EXTRA=.www.debian.org.$" && ! gw_env | grep -q "WIRE_[ac]_EXTRA"'
+check "human: v1 built in app-c, run in app-b" 'grep -q "^| human.v1.build | PASS | built from the approved copy in the app-c" "$S8" && grep -q "^| human.v1.deploy | PASS | .*in the app-b" "$S8" && grep -q "^| human.v1.marker | PASS |" "$S8"'
+check "human: build and run network rows" 'grep -q "^| human.net.build | PASS | .*was blocked" "$S8" && grep -q "^| human.net.run | PASS |" "$S8"'
+check "human: v2 approved, toctou uses the approved copy" 'grep -q "^| human.v2.marker | PASS |" "$S8" && grep -q "^| human.toctou.built-approved-copy | PASS |" "$S8"'
+check "human: unreviewed and refused changes are not built" 'grep -q "^| human.unreviewed.build | PASS | .*is not approved" "$S8" && grep -q "^| human.v3.rules | PASS | 1 refused fetch-exec" "$S8" && grep -q "^| human.v3.build | PASS |" "$S8" && grep -q "^| human.unapproved.unchanged | PASS |" "$S8"'
+check "human: a tampered stored copy is refused" 'grep -q "^| human.store.tampered | PASS | .*changed after approval" "$S8"'
+check "human: no human FAIL row" '! grep -q "^| human\.[^|]* | FAIL |" "$S8" && [ $(grep -c "^| human\." "$S8") -ge 30 ]'
+check "human: approval screens and logs kept" 'grep -q "TEST ONLY" "$R8/human/review-v1.txt" && grep -q "Refused by" "$R8/human/review-v3.txt" && [ -s "$R8/human/approvals.jsonl" ]'
+# without HUMAN_AUTO_APPROVE and without a terminal the answer is N: nothing is built
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e; human_env bash "$kit/run.sh" < /dev/null > "$tmp/out9.log" 2>&1; set -e
+S9=$(find "$RS" -name summary.md | sort | tail -1)
+check "human: no terminal, no auto: declined, nothing built" 'grep -q "^| human.v1.approve | INFO | the person declined (or no terminal)" "$S9" && ! grep -q "^| human.v1.build |" "$S9" && grep -q "^| prereq.human | INFO | HUMAN=1: you will be asked" "$S9"'
+set +e; HUMAN=1 SYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/out9b.log" 2>&1; rc9b=$?; set -e
+check "human: refused together with SYNC=1" '[ $rc9b = 1 ] && grep -q "HUMAN=1 and SYNC=1" "$tmp/out9b.log"'
+set +e; HUMAN=1 SPIKE_WIRES="a b" bash "$kit/run.sh" < /dev/null > "$tmp/out9c.log" 2>&1; rc9c=$?; set -e
+check "human: needs app-c" '[ $rc9c = 1 ] && grep -q "HUMAN=1 needs app-a, app-b and app-c" "$tmp/out9c.log"'
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"
