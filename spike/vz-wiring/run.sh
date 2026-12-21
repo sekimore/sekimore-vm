@@ -37,7 +37,7 @@ export SHARE=${SHARE:-0}
 WAN=${WAN:-gvproxy}
 # gvisor-tap-vsock release; gvproxy-darwin is a universal binary. sha256 from the release's sha256sums.
 GVPROXY_VERSION=v0.9.1
-GVPROXY_SHA256=25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3
+GVPROXY_SHA256=${GVPROXY_SHA256:-25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3}
 GVPROXY_URL=https://github.com/containers/gvisor-tap-vsock/releases/download/$GVPROXY_VERSION/gvproxy-darwin
 MAC_LO_PORT=18081
 # shellcheck source=share.sh
@@ -175,6 +175,19 @@ fetch_spike_logs() {
   done
 }
 
+# mask: summary.md goes into a public issue. Under gvproxy the Mac's listener address is that of
+# its default route (a LAN's or a VPN's): <mac-addr>. The home directory: ~.
+mask() {
+  _a=; [ "$WAN" = gvproxy ] && _a=${MAC_ADDR:-}
+  awk -v a="$_a" -v h="$HOME" '
+    function sub_all(s, x, y,   i, o) {
+      o = ""
+      while (x != "" && (i = index(s, x)) > 0) { o = o substr(s, 1, i - 1) y; s = substr(s, i + length(x)) }
+      return o s
+    }
+    { print sub_all(sub_all($0, h "/", "~/"), a, "<mac-addr>") }'
+}
+
 summary() {
   collect
   fetch_spike_logs
@@ -192,7 +205,7 @@ summary() {
     echo "|---|---|---|"
     [ -f "$R/host-results.txt" ] && rows < "$R/host-results.txt"
     for vm in $VMS; do guest_rows "$vm"; done
-  } > "$R/summary.md"
+  } | mask > "$R/summary.md"
   P=$(grep -c '^| [^|]* | PASS |' "$R/summary.md")
   F=$(grep -c '^| [^|]* | FAIL |' "$R/summary.md")
   I=$(grep -c '^| [^|]* | INFO |' "$R/summary.md")
@@ -446,7 +459,7 @@ can_connect() { "$PY" -c 'import socket, sys; socket.create_connection((sys.argv
 
 # Positive control for the deny.host checks against the Mac: a listener bound only to one of
 # the Mac's addresses. The gw VM must reach it; the app VMs must not (wiring.deny.host.tcp18080).
-# vz NAT: its host side (bridge100). gvproxy has no address on the Mac: the gw VM's flows are
+# vz NAT: its host side. gvproxy has no address on the Mac: the gw VM's flows are
 # dialled by gvproxy, so use the address of the Mac's default route (the VPN's, when the VPN
 # takes the default route). That address is on a real network: for this run, peers there can
 # connect to the listener too (it accepts and closes).
@@ -473,7 +486,9 @@ else
 fi
 if [ "$WAN" = gvproxy ]; then
   # gvproxy's own listener (its API on the gateway's port 80): the control for deny.host.tcp80@GV_GATEWAY
+  gw80=
   if rsh spike-gw "nc -z -w 5 $GV_GATEWAY 80" >/dev/null 2>&1; then
+    gw80=1
     hres control.gvproxy-gateway PASS "the gw VM reaches gvproxy's $GV_GATEWAY:80"
   else
     hres control.gvproxy-gateway FAIL "the gw VM cannot reach $GV_GATEWAY:80: the deny.host rows for $GV_GATEWAY prove nothing"
@@ -488,6 +503,8 @@ if [ "$WAN" = gvproxy ]; then
   sleep 1
   if ! can_connect 127.0.0.1 "$MAC_LO_PORT"; then
     hres gvproxy.host-loopback INFO "not measured: the Mac's own 127.0.0.1:$MAC_LO_PORT listener did not answer"
+  elif [ -z "$gw80" ]; then
+    hres gvproxy.host-loopback INFO "not measured: the gw VM did not reach gvproxy's gateway either (ssh or the WAN is down)"
   elif rsh spike-gw "nc -z -w 5 $GV_HOST $MAC_LO_PORT" >/dev/null 2>&1; then
     hres gvproxy.host-loopback FAIL "the gw VM reaches the Mac's 127.0.0.1:$MAC_LO_PORT via $GV_HOST"
   else

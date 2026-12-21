@@ -18,6 +18,9 @@ mkdir -p "$tmp/dl/img"
 truncate -s 64M "$tmp/dl/img/disk.raw"
 tar -cJf "$tmp/dl/debian-13-genericcloud-arm64.tar.xz" -C "$tmp/dl/img" disk.raw
 (cd "$tmp/dl" && sha512sum debian-13-genericcloud-arm64.tar.xz > SHA512SUMS)
+# the "release" gvproxy-darwin run.sh downloads when the one on PATH is too old (FAKE_GV_OLD)
+printf '#!/bin/sh\nexec python3 %s/fake-gvproxy.py "$@"\n' "$here" > "$tmp/dl/gvproxy-darwin"
+gv_sum=$(sha256sum "$tmp/dl/gvproxy-darwin" | cut -d' ' -f1)
 
 export PATH="${DRY_PATH_PREFIX:-}$here/shims:$PATH" FAKE_DL="$tmp/dl" SPIKE_WORK="$tmp/work"
 export DISK_GB=1 GW_TIMEOUT=30 APP_TIMEOUT=30
@@ -64,7 +67,7 @@ check "no dev vsock on app-b, app-c" '! grep -q "port=2222" "$R/vfkit-app-b.cmd"
 check "every VM stopped by SIGTERM" '[ $(cat "$R"/vfkit-*.log | grep -c "stopped by SIGTERM") = 4 ]'
 check "no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
 check "boot rows" 'grep -q "^| gw.boot | PASS |" "$S" && grep -q "^| app-b.boot | PASS |" "$S"'
-check "listener control PASS (real connect, the default route's address)" 'grep -q "^| control.mac-listener | PASS | the gw VM reaches 127.0.0.2:18080" "$S"'
+check "listener control PASS (real connect, the default route's address, masked)" 'grep -q "^| control.mac-listener | PASS | the gw VM reaches <mac-addr>:18080" "$S" && ! grep -q "127\.0\.0\.2" "$S"'
 check "listeners stopped" '! pgrep -f "kit.py listen 127.0.0." >/dev/null'
 # gvproxy, the default WAN (Issue #12)
 check "gvproxy: WAN line in the summary" 'grep -q "^- gw VM WAN: gvproxy v0.9.1 (user-space NAT, $here/shims/gvproxy)" "$S"'
@@ -119,12 +122,16 @@ check "an unknown WAN is refused" '[ $rc4b = 1 ] && grep -q "WAN must be gvproxy
 set +e; GVPROXY=/bin/false bash "$kit/run.sh" < /dev/null > "$tmp/out4c.log" 2>&1; rc4c=$?; set -e
 check "GVPROXY= that is not a gvproxy is refused" '[ $rc4c = 1 ] && grep -q "is not a gvproxy v0.9.0 or later" "$tmp/out4c.log"'
 
+# gvproxy on PATH too old: the pinned release is downloaded; a wrong sha256 is refused
+set +e; FAKE_GV_OLD=1 GVPROXY_SHA256=0000 FAKE_NOBOOT=1 BOOT_TIMEOUT=6 bash "$kit/run.sh" < /dev/null > "$tmp/out5a.log" 2>&1; rc5a=$?; set -e
+check "gvproxy download: sha256 mismatch refused" '[ $rc5a = 1 ] && grep -q "gvproxy sha256 mismatch" "$tmp/out5a.log" && [ ! -e "$W/bin/gvproxy-v0.9.1" ] && [ ! -e "$W/bin/gvproxy-v0.9.1.part" ]'
 # nothing on the serial console: FAIL after BOOT_TIMEOUT with the SPIKE_GUI hint, not after GW_TIMEOUT
 t=$(date +%s)
-set +e; FAKE_NOBOOT=1 BOOT_TIMEOUT=6 GW_TIMEOUT=300 bash "$kit/run.sh" < /dev/null > "$tmp/out5.log" 2>&1; rc5=$?; set -e
+set +e; FAKE_GV_OLD=1 GVPROXY_SHA256=$gv_sum FAKE_NOBOOT=1 BOOT_TIMEOUT=6 GW_TIMEOUT=300 bash "$kit/run.sh" < /dev/null > "$tmp/out5.log" 2>&1; rc5=$?; set -e
 S5=$(find "$W/results" -name summary.md | sort | tail -1)
 check "no boot: fails within BOOT_TIMEOUT" '[ $rc5 = 1 ] && [ $(( $(date +%s) - t )) -lt 120 ]'
 check "no boot: gw.boot FAIL with the SPIKE_GUI hint" 'grep -q "^| gw.boot | FAIL | .*SPIKE_GUI=1" "$S5"'
+check "gvproxy download: pinned release used" 'grep -q "^| prereq.wan | INFO | gw VM WAN: gvproxy v0.9.1 (user-space NAT, $W/bin/gvproxy-v0.9.1)" "$S5" && grep -q "downloading gvproxy v0.9.1" "$tmp/out5.log"'
 check "no boot: no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
 
 # SHARE=1 (Issue #4), one app VM: the stand-in mount_nfs (test/shims) refuses resvport and

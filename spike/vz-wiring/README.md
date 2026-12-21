@@ -45,9 +45,11 @@ With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder s
   (`xcode-select --install` if it asks), about 20 GB free and 11 GB of RAM for the VMs
   (gw 2 GiB + 3 app VMs × 3 GiB; `APP_MEM=2048` brings it to 8 GiB).
 - gvproxy (the gw VM's WAN): `GVPROXY=`, else `gvproxy` on PATH, else podman's copy
-  (`/opt/homebrew/opt/podman/libexec/podman/gvproxy`, `/opt/podman/bin/gvproxy`), v0.9.0 or
-  later; else run.sh downloads the pinned release (v0.9.1 `gvproxy-darwin`, sha256 checked) into
-  `~/sekimore-vm-spike/bin`. Homebrew has no gvproxy formula of its own. No admin rights needed.
+  (Homebrew's podman formula installs `/opt/homebrew/opt/podman/libexec/podman/gvproxy`; podman's
+  installer `/opt/podman/bin/gvproxy`, from memory), each only if `-version` says v0.9.0 or later;
+  else run.sh downloads the pinned release (v0.9.1 `gvproxy-darwin`, sha256 checked; a universal
+  binary with a signed arm64 slice) into `~/sekimore-vm-spike/bin`. Homebrew has no gvproxy
+  formula of its own. No admin rights needed.
 - Takes about 25–35 minutes; the first run downloads the Debian image (~0.5 GB).
 - Everything goes under `~/sekimore-vm-spike` (`SPIKE_WORK=` to change). Nothing else is installed.
 - While the app VMs run, a listener on one of the Mac's addresses (port 18080) serves as a
@@ -138,7 +140,7 @@ gw VM WAN NIC (02:5e:c0:00:00:01) -- vfkit virtio-net,unixSocketPath=run/gw-wan.
 |---|---|---|
 | gw VM | 192.168.127.2 (static lease for its MAC) | DHCP from vz, 192.168.64.x |
 | router, DNS | 192.168.127.1 (gvproxy; DNS forwarded to the Mac's resolver) | 192.168.64.1 |
-| the Mac, from the gw VM | its own addresses, dialled by gvproxy | 192.168.64.1 (bridge100) and its addresses |
+| the Mac, from the gw VM | its own addresses, dialled by gvproxy | vz NAT's host side (192.168.64.1) and its addresses |
 | `HOSTS` for `deny.host.*` | Mac's default-route address, 192.168.127.1, 192.168.127.254, gw VM, wan-<x> | 192.168.64.1, gw VM, wan-<x> |
 | ssh to the gw VM | vsock 22 (both) | vsock 22 (both) |
 
@@ -157,6 +159,11 @@ Choices (vfkit 0.6.4 and gvproxy v0.9.1 read from their sources, not from memory
   (dialled by gvproxy: the Mac connects to itself) and gvproxy's 192.168.127.1:80; the app VMs reach
   neither (`deny.host.tcp18080@<mac>`, `deny.host.tcp80@192.168.127.1`).
 - `gw.wan.dns` and `gw.wan.https` (in the gw VM, before apt) tell name lookup and the connection apart.
+- `summary.md` shows the Mac's listener address as `<mac-addr>` (under gvproxy it is a LAN's or a
+  VPN's) and the home directory as `~`. The other files next to it do not mask anything.
+- From memory, to be confirmed by the Mac run: the shape of `route -n get default` (`interface:`)
+  and `ifconfig` (`inet <addr>`) that run.sh reads (the shims copy the same memory), and that curl
+  sets no quarantine flag on the downloaded gvproxy.
 - gvproxy starts before the gw VM (vfkit connects at start) and stops after the vfkits on finish
   and `clean` (a Ctrl-C in the terminal reaches it directly). Its log is `gvproxy.log` next to the summary. MTU 1500, as vz NAT.
 - Elsewhere: gvproxy also ships for Linux and Windows. On Linux QEMU attaches with
