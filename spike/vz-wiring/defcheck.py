@@ -535,7 +535,12 @@ def written(w, state, report):
 READ_ONLY = {"sha256sum", "sha512sum", "sha384sum", "sha224sum", "sha1sum", "md5sum", "b2sum", "cksum",
              "cat", "rm", "ls", "test", "[", "[[", "wc", "stat", "file", "head", "tail", "cmp", "diff",
              "du", "echo", "printf", "true", "chown", "touch", "mkdir", "rmdir", "cp", "mv", "ln",
-             "dd", "rsync", "install", "chmod", "grep"}
+             "dd", "rsync", "install", "chmod", "grep", "cut", "sort", "uniq", "tr", "comm", "join", "nl",
+             "fold", "od", "hexdump"}
+# commands that only read: find -exec may run them on what it finds, and they may take patterns
+PURE_READ = {"sha256sum", "sha512sum", "sha384sum", "sha224sum", "sha1sum", "md5sum", "b2sum", "cksum",
+             "cat", "ls", "test", "[", "[[", "wc", "stat", "file", "head", "tail", "cmp", "diff", "du",
+             "echo", "printf", "true", "grep", "cut", "sort", "uniq", "comm", "nl", "od", "rm", "rmdir"}
 
 
 def word_report(report, w):
@@ -607,7 +612,7 @@ def analyze_command(cmd, idx, pipe, down_at, report, rules, state, depth, in_sub
                 words = words[k + 1:]
                 words = words[:next((j for j, x in enumerate(words) if x.text in (";", "+")), len(words))]
                 if words and any("{}" in x.text for x in words) and \
-                        (words[0].text == "{}" or is_interp(basename(words[0].text)) or basename(words[0].text) in WRAPPERS):
+                        (words[0].text == "{}" or basename(words[0].text) not in PURE_READ):
                     report(w0.off, REFUSE, "opaque", "find -exec runs the files it finds ({})")
                     return None
                 continue
@@ -684,6 +689,12 @@ def analyze_command(cmd, idx, pipe, down_at, report, rules, state, depth, in_sub
     # a downloaded file is default-deny: only reading, checksumming, copying, moving or removing it
     # (copies stay tracked) is allowed; anything else that names it (make -f, awk -f, bash --rcfile,
     # node --require, tar -x, an interpreter) is refused
+    if (state.downloads or state.written or state.tainted) and name not in PURE_READ:
+        # a pattern cannot be matched against what was downloaded or written: /tmp/d* may be it
+        for a in list(args) + [t for op, t in cmd.redirs if op in ("<", "<>")]:
+            if a.glob and not a.quoted:
+                rep(REFUSE, "opaque", "%s %s: a pattern after a download or a written file may name it" % (name, a.text))
+                return None
     if name not in DOWNLOADERS and name != "git" and name not in READ_ONLY and state.downloads:
         for a in list(args) + [t for op, t in cmd.redirs if op in ("<", "<>")]:
             hit = next((part for part in re.split(r"[=,:]", a.text) if basename(part) in state.downloads), None)
