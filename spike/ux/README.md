@@ -825,8 +825,9 @@ tool     team/tool @main  stopped  approved f53ee1a  current  -
   | Prompt | `agent@shop:/work$` | `human@shop:/work$` |
   | Service URL | `http://web.shop.localhost:8800/` | `http://web.shop.human.localhost:8800/` |
 
-- The human VM's names are beside the agent VM's, not under them: a page served from the
-  agent VM cannot set a cookie for `shop.human.localhost`. `human` is reserved as a project,
+- The human VM's names are beside the agent VM's, not under them, so a cookie a page from the
+  agent VM sets for `shop.localhost` is not sent to `shop.human.localhost`. Whether browsers
+  also refuse a cookie for `localhost` itself is for Issue #5 to check. `human` is reserved as a project,
   service and port name.
 - `sekimore-vm rename <project> <new-name>` keeps the disk, approvals, settings and secrets.
 - A synced host folder that was moved: sync pauses, the VMs are not affected, and `status`
@@ -880,7 +881,8 @@ and under NEXT the exact command for whatever needs action. `-` means nothing to
 | 12 Remove | 1 | the name | type the name; unpushed work listed; no secret left |
 | 13 Going back | 0 or 1 | the previous version is kept | a project never runs on rules the app cannot read |
 
-Journey 6 is the only one above one step, and by design: the agent's environment and yours are
+Install is two steps because the download is shown rather than hidden in the installer.
+Journey 6 is the only other one above one step, and by design: the agent's environment and yours are
 approved separately, so that what the agent wrote does not run with your rights unseen.
 
 ## Open questions for a person
@@ -902,7 +904,8 @@ approved separately, so that what the agent wrote does not run with your rights 
 | 13 | The project a command acts on | (a) always named; (b) taken from the current folder when it is a synced project folder | (a): no hidden state. Shell completion keeps it short |
 | 14 | A secret already on this computer, named by a new project with a new destination | (a) flagged at approval, as in the mock; (b) a value is bound to the destinations approved so far, and a new one needs the value typed again; (c) no special handling | (b): a quick `y` cannot send an existing secret somewhere new. The mock shows (a) |
 | 15 | The human VM's service names | (a) beside the agent's: `<svc>.<project>.human.localhost`; (b) under them: `<svc>.human.<project>.localhost` | (a): with (b) a page from the agent VM can set a cookie the human VM's service receives |
-| 16 | What `add` clones with, before any rule is approved | (a) the host fetches the repo with the person's own git credentials and hands it to the VM; (b) the VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
+| 16 | One `approve` when several things wait (rules, the Dockerfile, a paused mass delete) | (a) all shown, one question; (b) one question per kind | (b) when a mass delete is among them, (a) otherwise: a delete should not ride along with a rule change. The mock shows (a) |
+| 17 | What `add` clones with, before any rule is approved | (a) the host fetches the repo with the person's own git credentials and hands it to the VM; (b) the VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
 
 ## The mock
 

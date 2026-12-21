@@ -93,8 +93,10 @@ class Mock(unittest.TestCase):
         self.assertIn("sekimore-vm secret set npm_token", out)   # missing secret: named, no value
 
     def test_add_sets_up_first_and_declined_rules_mean_no_network(self):
-        code, out = self.sv("add git@git.example.com:team/shop.git", "n|")
+        code, out = self.sv("add git@git.example.com:team/shop.git", "n|typed-too-early")
         self.assertIn("First run", out)
+        self.assertNotIn("Value (not shown", out)      # no secret is asked for unapproved rules
+        self.assertIn("npm_token     no", self.sv("secret ls")[1])
         self.assertIn("It has no network until: sekimore-vm approve shop", out)
         self.assertIn("none approved", self.sv("status")[1])
 

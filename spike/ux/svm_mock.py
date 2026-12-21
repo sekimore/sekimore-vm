@@ -621,7 +621,8 @@ def cmd_add(st, args):
         approve(st, name, yes=yes, first=True)
     except Refuse as e:
         say(str(e))
-    for s in missing_secrets(st, name):
+    # no value is asked for a destination that was not approved
+    for s in missing_secrets(st, name) if p["approved"] else []:
         value = "" if yes else ask_hidden("%s: secret %s is not on this computer. Value (not shown; Enter to skip): " % (name, s))
         if value:
             st["secrets"][s] = value
