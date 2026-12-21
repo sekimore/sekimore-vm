@@ -40,7 +40,8 @@ check "app-a.done PASS" 'grep -q "^| app-a.done | PASS |" "$S"'
 check "app-b.done FAIL (status=failed)" 'grep -q "^| app-b.done | FAIL |" "$S"'
 check "app-b guest FAIL row" 'grep -q "^| app-b.dev.nested.allow | FAIL |" "$S"'
 check "remote-ssh PASS" 'grep -q "^| remote-ssh.docker-info | PASS |" "$S"'
-check "hosts passed to app seeds" 'grep -q "HOSTS=.127.0.0.1 192.168.64.5 172.31.1.1." <(base64 -d <<<"$(python3 -c "import json,sys;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print([f for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/env\"][0][\"content\"])" "$W/vm/app-a/seed/user-data")")'
+app_env() { base64 -d <<<"$(python3 -c "import json,sys;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print([f for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/env\"][0][\"content\"])" "$W/vm/app-a/seed/user-data")"; }
+check "hosts passed to app seeds (gvproxy: the Mac, its gateway and host address, the gw VM, wan-a)" 'app_env | grep -q "HOSTS=.127.0.0.2 192.168.127.1 192.168.127.254 192.168.127.2 172.31.1.1."'
 check "totals line" 'grep -q "^\*\*[0-9]* PASS, [1-9][0-9]* FAIL, [0-9]* INFO\*\*" "$S"'
 check "one-line summary printed" 'grep -q "^SUMMARY: .* PASS, .* FAIL, .* INFO -- $S" "$tmp/out.log"'
 check "run.log kept" 'grep -q "1. prerequisites" "$R/run.log"'
@@ -63,8 +64,19 @@ check "no dev vsock on app-b, app-c" '! grep -q "port=2222" "$R/vfkit-app-b.cmd"
 check "every VM stopped by SIGTERM" '[ $(cat "$R"/vfkit-*.log | grep -c "stopped by SIGTERM") = 4 ]'
 check "no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
 check "boot rows" 'grep -q "^| gw.boot | PASS |" "$S" && grep -q "^| app-b.boot | PASS |" "$S"'
-check "listener control PASS (real connect)" 'grep -q "^| control.mac-listener | PASS |" "$S"'
-check "listener stopped" '! pgrep -f "kit.py listen 127.0.0.1" >/dev/null'
+check "listener control PASS (real connect, the default route's address)" 'grep -q "^| control.mac-listener | PASS | the gw VM reaches 127.0.0.2:18080" "$S"'
+check "listeners stopped" '! pgrep -f "kit.py listen 127.0.0." >/dev/null'
+# gvproxy, the default WAN (Issue #12)
+check "gvproxy: WAN line in the summary" 'grep -q "^- gw VM WAN: gvproxy v0.9.1 (user-space NAT, $here/shims/gvproxy)" "$S"'
+check "gvproxy: started before the gw VM" 'grep -q "^| gvproxy.start | PASS | listening on $W/run/gw-wan.sock" "$S"'
+check "gvproxy: the gw VM's WAN NIC is its socket" 'grep -q "virtio-net,unixSocketPath=$W/run/gw-wan.sock,mac=02:5e:c0:00:00:01" "$R/vfkit-gw.cmd" && ! grep -q "virtio-net,nat" "$R/vfkit-gw.cmd"'
+check "gvproxy: got VFKT and a frame from the gw vfkit" 'grep -q "received b.VFKT. from vfkit-" "$R/gvproxy.log" && grep -q "frame from gw 02:5e:c0:00:00:01" "$R/gvproxy.log"'
+check "gvproxy: config has the token file, no loopback mapping" 'python3 -c "import json,sys;c=json.load(open(sys.argv[1]));assert c[\"api-token-file\"].endswith(\"/run/gvproxy.token\");assert c[\"stack\"][\"nat\"]=={\"192.168.127.254\":\"192.168.127.254\"};assert c[\"stack\"][\"gatewayVirtualIPs\"]==[\"192.168.127.1\"]" "$R/gvproxy.json"'
+check "gvproxy: control rows (canned answers from shims/ssh)" 'grep -q "^| control.gvproxy-gateway | PASS |" "$S" && grep -q "^| gvproxy.api | PASS |" "$S" && grep -q "^| gvproxy.host-loopback | PASS | the gw VM does not reach" "$S"'
+check "gvproxy: stopped by SIGTERM, socket gone (stand-ins)" 'grep -q "stopped by SIGTERM" "$R/gvproxy.log" && [ ! -e "$W/run/gw-wan.sock" ] && ! ls "$W"/run/vfkit-*.sock >/dev/null 2>&1'
+check "no gvproxy left" '! pgrep -f "fake-gvproxy.py -config $W" >/dev/null'
+check "gw VM over vsock 22" 'grep -q "virtio-vsock,port=22,socketURL=$W/run/gw-22.sock,connect" "$R/vfkit-gw.cmd" && grep -q "ProxyCommand nc -U \"$W/run/gw-22.sock\"" "$W/ssh/config"'
+check "download row names the WAN" 'grep -q "^| net.download.gw | INFO | .*: gw VM, gvproxy (user-space NAT) only" "$S"'
 check "ssh config written" 'grep -q "ProxyCommand nc -U \"$W/run/app-a-2222.sock\"" "$W/ssh/config"'
 check "ssh config has every app VM" '[ $(grep -c "^Host spike-app-[abc]$" "$W/ssh/config") = 3 ] && grep -q "app-c-22.sock" "$W/ssh/config"'
 check "download rows in Mbit/s" 'grep -q "^| net.download.gw | INFO | 100 Mbit/s (38.2 MB in 3.1s): gw VM" "$S" && grep -q "^| net.download.app-a | INFO | 100 Mbit/s" "$S"'
@@ -92,11 +104,20 @@ check "Ctrl-C: exit 130" '[ $rc3 = 130 ]'
 check "Ctrl-C: summary written" 'grep -q "^SUMMARY: " "$tmp/out3.log"'
 check "Ctrl-C: no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
 check "Ctrl-C: launcher gone" '! pgrep -f "kit.py launch --work $W" >/dev/null'
+check "Ctrl-C: no gvproxy left" '! pgrep -f "fake-gvproxy.py -config $W" >/dev/null'
 
-# the guests' spike.log, when it can be fetched, replaces the serial rows
-set +e; bash "$kit/run.sh" < /dev/null > "$tmp/out4.log" 2>&1; set -e
+# the guests' spike.log, when it can be fetched, replaces the serial rows; WAN=vznat
+set +e; WAN=vznat bash "$kit/run.sh" < /dev/null > "$tmp/out4.log" 2>&1; set -e
 S4=$(find "$W/results" -name summary.md | sort | tail -1)
+R4=$(dirname "$S4")
 check "spike.log preferred over serial" 'grep -q "^| app-a.from-spike-log | PASS |" "$S4" && ! grep -q "^| app-a.cable |" "$S4"'
+check "vznat: the gw VM's WAN NIC is vz NAT, no gvproxy" 'grep -q "virtio-net,nat,mac=02:5e:c0:00:00:01" "$R4/vfkit-gw.cmd" && [ ! -e "$R4/gvproxy.json" ] && ! grep -q "gvproxy" "$S4" && grep -q "^- gw VM WAN: vz NAT" "$S4"'
+check "vznat: hosts are the vz NAT host side, the gw VM, wan-a" 'app_env | grep -q "HOSTS=.127.0.0.1 192.168.64.5 172.31.1.1."'
+check "vznat: listener on the vz NAT host side" 'grep -q "^| control.mac-listener | PASS | the gw VM reaches 127.0.0.1:18080" "$S4"'
+set +e; WAN=slirp bash "$kit/run.sh" < /dev/null > "$tmp/out4b.log" 2>&1; rc4b=$?; set -e
+check "an unknown WAN is refused" '[ $rc4b = 1 ] && grep -q "WAN must be gvproxy or vznat" "$tmp/out4b.log"'
+set +e; GVPROXY=/bin/false bash "$kit/run.sh" < /dev/null > "$tmp/out4c.log" 2>&1; rc4c=$?; set -e
+check "GVPROXY= that is not a gvproxy is refused" '[ $rc4c = 1 ] && grep -q "is not a gvproxy v0.9.0 or later" "$tmp/out4c.log"'
 
 # nothing on the serial console: FAIL after BOOT_TIMEOUT with the SPIKE_GUI hint, not after GW_TIMEOUT
 t=$(date +%s)
@@ -109,12 +130,13 @@ check "no boot: no vfkit left" '! pgrep -f "fake-vfkit.py.*$W" >/dev/null'
 # SHARE=1 (Issue #4), one app VM: the stand-in mount_nfs (test/shims) refuses resvport and
 # nosymfollow; plain umount is "busy" so the -f step is used; ls of <mount>/repo hangs after the VM stops
 set +e
-FAKE_NO_SPIKE_LOG=1 SHARE=1 SPIKE_WIRES=a SHARE_FILES=20 SHARE_HANG_TIMEOUT=3 FAKE_UMOUNT_STUCK=1 FAKE_LS_HANG=1 \
+FAKE_NO_ADDR=1 FAKE_NO_SPIKE_LOG=1 SHARE=1 SPIKE_WIRES=a SHARE_FILES=20 SHARE_HANG_TIMEOUT=3 FAKE_UMOUNT_STUCK=1 FAKE_LS_HANG=1 \
   bash "$kit/run.sh" < /dev/null > "$tmp/out6.log" 2>&1
 rc6=$?
 set -e
 S6=$(find "$W/results" -name summary.md | sort | tail -1)
 R6=$(dirname "$S6")
+check "no Mac address: control FAIL, no listener, hosts without it" 'grep -q "^| control.mac-listener | FAIL | no IPv4 address" "$S6" && app_env | grep -q "HOSTS=.192.168.127.1 192.168.127.254 192.168.127.2 172.31.1.1."'
 check "share: title names Issue #4" 'grep -q "^# .*work folder share (Issues #3, #7, #4)" "$S6"'
 check "share: paste line names Issue #4" 'grep -q "into Issue #4" "$tmp/out6.log"'
 check "share: one app VM (SPIKE_WIRES=a)" 'grep -q "^| prereq.memory | INFO | .*(1 app VMs)" "$S6" && [ ! -e "$R6/vfkit-app-b.cmd" ]'

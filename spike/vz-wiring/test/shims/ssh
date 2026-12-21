@@ -14,6 +14,11 @@ case "$*" in
   *"iperf3 -c"*)
     echo "[  5]   0.00-10.00  sec  1.09 GBytes   935 Mbits/sec   12             sender"
     echo "[  5]   0.00-10.00  sec  1.09 GBytes   934 Mbits/sec                  receiver" ;;
+  # gvproxy (Issue #12): its gateway's port 80 answers, its host address is not mapped,
+  # its API wants the token
+  *"nc -z -w 5 192.168.127.1 80"*) exit 0 ;;
+  *"nc -z -w 5 192.168.127.254 "*) exit 1 ;;
+  *services/forwarder*) echo 401 ;;
   *"nc -z"*)
     # shellcheck disable=SC2048,SC2086 # split the remote command into words
     set -- $*

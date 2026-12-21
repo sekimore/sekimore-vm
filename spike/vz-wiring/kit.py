@@ -7,13 +7,18 @@ Runs on the macOS system python3 (3.9), standard library only.
   kit.py seed --work W --vm app-a --pubkey F --hosts "IP IP ..."
   kit.py grow FILE GIB
   kit.py listen ADDR PORT
-  kit.py launch --work W --vfkit PATH
+  kit.py gvproxy-config --sock S --token F --log-file F
+  kit.py gvproxy-addrs   192.168.127.1 192.168.127.2 192.168.127.254 (gateway, gw VM, host)
+  kit.py launch --work W --vfkit PATH [--wan-sock S]
   kit.py vms      gw app-a app-b ...
   kit.py wires    a:1 b:2 ... (wire:N, LAN 10.100.N.0/24)
 
 SPIKE_WIRES="a" (env) keeps only those wires. SHARE=1 (env, Issue #4): app-a also gets the work
 folder share: vsock 2049 (nfsd) and 20048 (mountd), a virtio-fs dir (vm/app-a/vfs) for the timing
 comparison (not with SHARE_VIRTIOFS=0), guest/share/ and SHARE_* in its env.
+
+The gw VM's WAN NIC (Issue #12) is either gvproxy's user-space NAT (launch --wan-sock: vfkit
+virtio-net,unixSocketPath= to gvproxy's unixgram socket) or vz NAT (no --wan-sock).
 
 The launcher is the one parent of every vfkit. A cable is one socketpair(AF_UNIX, SOCK_DGRAM):
 one end goes to the gw VM's vfkit as virtio-net fd=, the other to the app VM's vfkit. It starts
@@ -47,6 +52,15 @@ SHARE_PORTS = [2049, 20048]
 SHARE_REPO_URL = os.environ.get("SHARE_REPO_URL", "https://github.com/git/git.git")
 # Locally administered, fixed, so each guest finds its NICs by MAC.
 MAC_WAN = "02:5e:c0:00:00:01"
+
+# gvproxy's virtual network for the gw VM's WAN (its defaults, written out). The gateway answers
+# DHCP and DNS and forwards every other TCP/UDP flow from a socket of the gvproxy process on the
+# Mac. GV_HOST is the address gvproxy by default maps to the Mac's 127.0.0.1; gvproxy_config()
+# turns that mapping off.
+GV_SUBNET = "192.168.127.0/24"
+GV_GATEWAY = "192.168.127.1"
+GV_GW_VM = "192.168.127.2"
+GV_HOST = "192.168.127.254"
 
 
 def mac_gw(wire):
@@ -89,7 +103,7 @@ def sock_path(work, vm, port):
 
 def vsock_ports(vm):
     if vm == "gw":
-        return []
+        return [22]  # ssh to the gw VM whatever its WAN is (gvproxy's network is not routable from the Mac)
     ports = [22, 2222] if vm == "app-a" else [22]
     if SHARE and vm == SHARE_VM:
         ports += SHARE_PORTS
@@ -225,8 +239,37 @@ def listen(args):
         c.close()
 
 
-def vfkit_argv(vfkit, work, vm, nic_fds):
-    """nic_fds: [(mac, fd or None)] in NIC order; None means the vz NAT."""
+def gvproxy_config(sock, token, log_file):
+    """gvproxy -config: JSON (valid YAML), checked against gvproxy v0.9.1 cmd/gvproxy/config.go.
+
+    With a config file gvproxy adds no ssh forward (127.0.0.1:2222 on the Mac), no DNS zones and
+    no static lease of its own. nat and gatewayVirtualIPs fall back to their defaults
+    (GV_HOST -> 127.0.0.1, ARP for GV_HOST) only when empty, so both get a harmless entry: GV_HOST
+    maps to itself and gets no ARP reply, which leaves the gw VM no path to the Mac's loopback.
+    The token closes the API gvproxy serves to the guest on GV_GATEWAY:80 (/services/forwarder/
+    expose would let the gw VM open listeners on the Mac)."""
+    return {
+        "log-level": "info",
+        "stack": {
+            "mtu": 1500,
+            "subnet": GV_SUBNET,
+            "gatewayIP": GV_GATEWAY,
+            "deviceIP": GV_GW_VM,
+            "hostIP": GV_HOST,
+            "gatewayMacAddress": "5a:94:ef:e4:0c:dd",
+            "nat": {GV_HOST: GV_HOST},
+            "gatewayVirtualIPs": [GV_GATEWAY],
+            "dhcpStaticLeases": {GV_GW_VM: MAC_WAN},
+        },
+        "interfaces": {"vfkit": "unixgram://" + sock},
+        "log-file": log_file,
+        "api-token-file": token,
+    }
+
+
+def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock=""):
+    """nic_fds: [(mac, fd or None)] in NIC order; None is the WAN: gvproxy's socket (wan_sock)
+    or else vz NAT."""
     d = os.path.join(work, "vm", vm)
     is_gw = vm == "gw"
     cpus = os.environ.get("GW_CPUS" if is_gw else "APP_CPUS", "2")
@@ -236,7 +279,10 @@ def vfkit_argv(vfkit, work, vm, nic_fds):
             "--device", "virtio-blk,path=%s" % os.path.join(d, "disk.raw"),
             "--device", "virtio-blk,path=%s" % os.path.join(d, "seed.iso")]
     for mac, fd in nic_fds:
-        if fd is None:
+        if fd is None and wan_sock:
+            # vfkit binds its own end (vfkit-<pid>-<rand>.sock) next to wan_sock and sends "VFKT"
+            argv += ["--device", "virtio-net,unixSocketPath=%s,mac=%s" % (wan_sock, mac)]
+        elif fd is None:
             argv += ["--device", "virtio-net,nat,mac=%s" % mac]
         else:
             argv += ["--device", "virtio-net,fd=%d,mac=%s" % (fd, mac)]
@@ -297,7 +343,7 @@ def launch(args):
             ends = [(mac_app(w), cables[w][1])]
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
         fds = [fd for _, fd in nic_fds if fd is not None]
-        argv = vfkit_argv(args.vfkit, work, vm, nic_fds)
+        argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock)
         with open(os.path.join(run, vm + ".cmd"), "w") as f:
             f.write(" ".join(argv) + "\n")
         out = open(os.path.join(run, vm + ".vfkit.log"), "ab")
@@ -359,9 +405,14 @@ def main():
     lp = sub.add_parser("launch")
     lp.add_argument("--work", required=True)
     lp.add_argument("--vfkit", required=True)
+    lp.add_argument("--wan-sock", default="")
+    gc = sub.add_parser("gvproxy-config")
+    for a in ("--sock", "--token", "--log-file"):
+        gc.add_argument(a, required=True)
     li = sub.add_parser("listen")
     li.add_argument("addr")
     li.add_argument("port")
+    sub.add_parser("gvproxy-addrs")
     sub.add_parser("vms")
     sub.add_parser("wires")
     args = ap.parse_args()
@@ -373,6 +424,10 @@ def main():
         launch(args)
     elif args.cmd == "listen":
         listen(args)
+    elif args.cmd == "gvproxy-config":
+        print(json.dumps(gvproxy_config(args.sock, args.token, args.log_file), indent=1))
+    elif args.cmd == "gvproxy-addrs":
+        print(GV_GATEWAY, GV_GW_VM, GV_HOST)
     elif args.cmd == "vms":
         print(" ".join(vm_names()))
     elif args.cmd == "wires":

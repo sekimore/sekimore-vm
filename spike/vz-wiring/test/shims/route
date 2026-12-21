@@ -1,0 +1,3 @@
+#!/bin/sh
+# route -n get default
+echo "  interface: lo0"
