@@ -55,7 +55,8 @@ sync_run() {
     --kill-agent "${SYNC_KILL_AGENT-$SY_SSH sudo systemctl kill -s KILL spike-sync-agent}" \
     --evil "${SYNC_EVIL-$SY_SSH sudo python3 /opt/spike/sync/evil.py --stdio}" \
     --stop-vm "${SYNC_STOP_VM-kill -KILL $_p}" \
-    --files "${SYNC_FILES:-2000}" --big-mb "${SYNC_BIG_MB:-512}" --interval "${SYNC_INTERVAL:-1}" --idle "${SYNC_IDLE:-30}"
+    --files "${SYNC_FILES:-2000}" --big-mb "${SYNC_BIG_MB:-512}" --interval "${SYNC_INTERVAL:-1}" --idle "${SYNC_IDLE:-30}" \
+    ${SYNC_QUIET:+--quiet "$SYNC_QUIET"} ${SYNC_POLL:+--poll "$SYNC_POLL"}
   _crc=$?
   _n=0
   while read -r _s _st _d; do

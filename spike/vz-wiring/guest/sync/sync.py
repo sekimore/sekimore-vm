@@ -11,14 +11,18 @@ The same file runs in the VM (the agent) and is imported by the host process (fo
     deleted file is moved into a history directory, never unlinked.
   * Conn: length-prefixed JSON frames plus raw byte streams of a declared size, over any pair of
     fds (a vsock / unix socket, or a child's stdin/stdout), with a time limit on every read.
-  * agent: serves one VM's folders to the host: scan (with sha256), get, put, delete, mkdir, rmdir.
-    It is untrusted by the host: folders.py validates everything it sends.
+  * agent: serves one VM's folders to the host: scan (with sha256), get, puts, delete, mkdir, rmdir,
+    and wait (answered on a change notification, a timeout, or the host's next request). It is
+    untrusted by the host: folders.py validates everything it sends.
+  * Inotify: change notifications on Linux (ctypes, no package), a hint to scan now: every decision
+    still comes from a scan.
 
   sync.py agent --base /srv/work --trash /srv/sync-trash (--vsock PORT | --unix PATH | --stdio) [--timeout S]
   sync.py manifest DIR [--exclude NAME ...]   JSON {path: [type, sha256, exec]} (the tests' oracle)
 """
 
 import argparse
+import ctypes
 import errno
 import functools
 import hashlib
@@ -34,7 +38,7 @@ import threading
 import time
 import unicodedata
 
-PROTO = 1
+PROTO = 2
 TMP_PREFIX = ".sekimore-sync-"
 MAX_FRAME = 64 << 20
 # deeper JSON is refused whether or not this Python's json can parse it (a protocol frame is at
@@ -234,8 +238,10 @@ class Tree:
     # -- reading
 
     def _hash(self, dfd, name, st):
-        """sha256 of a regular file, or None when it changed while being read. PermissionError
-        when it cannot be read at all."""
+        """sha256 of a regular file, or None when it changed since st (the scan's stat) or while
+        being read: its size, mtime and ctime must be the same before, at the open and after, so a
+        record never pairs one version's ctime with another's contents. PermissionError when it
+        cannot be read at all."""
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC, dir_fd=dfd)
         except PermissionError:
@@ -244,7 +250,8 @@ class Tree:
             return None
         try:
             st1 = os.fstat(fd)
-            if not stat.S_ISREG(st1.st_mode) or st1.st_ino != st.st_ino:
+            ver = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if not stat.S_ISREG(st1.st_mode) or (st1.st_ino, st1.st_size, st1.st_mtime_ns, st1.st_ctime_ns) != ver:
                 return None
             h = hashlib.sha256()
             while True:
@@ -253,7 +260,7 @@ class Tree:
                     break
                 h.update(b)
             st2 = os.fstat(fd)
-            if (st2.st_size, st2.st_mtime_ns) != (st1.st_size, st1.st_mtime_ns):
+            if (st2.st_ino, st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns) != ver:
                 return None
             return h.hexdigest()
         finally:
@@ -262,7 +269,7 @@ class Tree:
     def _rec(self, dfd, name, path, st):
         m = st.st_mode
         if stat.S_ISDIR(m):
-            return ["d", 0, 0, 0, False, None]
+            return ["d", 0, 0, 0, False, None, 0]
         if stat.S_ISREG(m):
             ck = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             c = self.cache.get(path)
@@ -272,23 +279,26 @@ class Tree:
                 try:
                     sha = self._hash(dfd, name, st)
                 except PermissionError:
-                    return ["u", 0, st.st_mtime_ns, st.st_ino, False, None]
+                    return ["u", 0, st.st_mtime_ns, st.st_ino, False, None, st.st_ctime_ns]
                 if sha is not None:
                     self.cache[path] = (ck, sha)
-            return ["f", st.st_size, st.st_mtime_ns, st.st_ino, bool(m & 0o100), sha]
+            return ["f", st.st_size, st.st_mtime_ns, st.st_ino, bool(m & 0o100), sha, st.st_ctime_ns]
         if stat.S_ISLNK(m):
-            return ["l", 0, st.st_mtime_ns, st.st_ino, False, None]
-        return ["o", 0, st.st_mtime_ns, st.st_ino, bool(m & 0o7000), None]
+            return ["l", 0, st.st_mtime_ns, st.st_ino, False, None, st.st_ctime_ns]
+        return ["o", 0, st.st_mtime_ns, st.st_ino, bool(m & 0o7000), None, st.st_ctime_ns]
 
-    def scan(self, names=DEFAULT_EXCLUDE, subtrees=(), limit=2000000):
-        """{path: [type, size, mtime_ns, ino, exec, sha256]}: f file, d dir, l link, o other,
-        u unreadable. Links are listed, never followed; a file whose sha256 is None was changing."""
+    def scan(self, names=DEFAULT_EXCLUDE, subtrees=(), limit=2000000, on_dir=None):
+        """{path: [type, size, mtime_ns, ino, exec, sha256, ctime_ns]}: f file, d dir, l link, o
+        other, u unreadable. Links are listed, never followed; a file whose sha256 is None was
+        changing. on_dir(dfd) is called for every directory listed (a change-notification watch)."""
         out = {}
         todo = [[]]
         while todo:
             comps = todo.pop()
             try:
                 dfd = self.opendir(comps)
+                if on_dir is not None:
+                    on_dir(dfd)
             except OSError as e:
                 if not comps:
                     raise
@@ -371,8 +381,10 @@ class Tree:
 
     # -- writing (every one compare-and-swap against expect, a key or None)
 
-    def write(self, path, chunks, size, sha, exe, expect, hist):
-        """Install a file atomically. chunks is consumed to the end in every case."""
+    def write(self, path, chunks, size, sha, exe, expect, hist, dirs=None):
+        """Install a file atomically. chunks is consumed to the end in every case. With dirs (a
+        set), the directory is not fsynced here but added to it: the caller fsyncs each once
+        (fsync_dirs) before it reports the batch done."""
         comps = path.split("/")
         dfd = None
         tmp = None
@@ -419,7 +431,9 @@ class Tree:
                         raise Changed("the target was written meanwhile")
                     os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
             tmp = None
-            if self.fsync:
+            if dirs is not None:
+                dirs.add(tuple(comps[:-1]))
+            elif self.fsync:
                 os.fsync(dfd)
         finally:
             for _ in chunks:  # drain: the stream must stay in step
@@ -432,6 +446,20 @@ class Tree:
                     pass
             if dfd is not None:
                 os.close(dfd)
+
+    def fsync_dirs(self, dirs):
+        """fsync each directory written by a batch (see write), once."""
+        if self.fsync:
+            for comps in dirs:
+                try:
+                    dfd = self.opendir(list(comps))
+                except OSError:
+                    continue  # gone since: nothing of it left to make durable
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+        dirs.clear()
 
     def delete(self, path, expect, hist):
         comps = path.split("/")
@@ -645,6 +673,123 @@ class Conn:
             self._write(c)
 
 
+def readable(conn, extra, timeout):
+    """Which of conn and the fds in extra have input, waiting up to timeout seconds (None: no
+    limit): (conn ready, [extra fds ready]). Bytes conn already buffered count as input."""
+    if conn.buf:
+        return True, []
+    r = select.select([conn.rfd] + list(extra), [], [], timeout)[0]
+    return conn.rfd in r, [fd for fd in extra if fd in r]
+
+
+# ---- change notifications -------------------------------------------------------------------------
+
+class Inotify:
+    """Linux change notifications, through ctypes (no package to install). Only a hint that something
+    changed: the caller then scans, and every decision comes from the scan. A watch is added for each
+    directory a scan lists (through /proc/self/fd/N of the fd the scan opened without following a
+    link, so the watch is on that very directory; IN_DONT_FOLLOW would refuse the /proc link itself),
+    and removed when a scan no longer lists it. Events are kept per folder (key) until that folder's
+    next scan: one folder's scan never swallows another's change. Excluded names (.git, temp files)
+    do not count; IN_Q_OVERFLOW counts for every folder."""
+
+    MASK = (0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800)  # MODIFY ATTRIB CLOSE_WRITE MOVED_FROM/TO CREATE DELETE DELETE_SELF MOVE_SELF
+    ONLYDIR = 0x01000000
+    OVERFLOW = 0x4000
+    IGNORED = 0x8000
+    EV = struct.Struct("iIII")
+    ANY = None  # a pending event whose folder is not known (yet): any scan clears it
+
+    def __init__(self, names=DEFAULT_EXCLUDE):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        fd = self.libc.inotify_init1(os.O_NONBLOCK | O_CLOEXEC)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.fd = fd
+        self.names = tuple(names)
+        self.wds = {}  # key (a folder): set of watch descriptors its last scan listed
+        self.owner = {}  # watch descriptor: keys
+        self.pending = set()  # keys with an event since their last scan began
+        self.scanning = None
+        self.seen = None
+        self.failed = {}  # key: a directory of its last scan got no watch (ENOSPC: keep polling)
+
+    def close(self):
+        os.close(self.fd)
+
+    def begin(self, key):
+        """Before a scan of key: what is queued for it happened before the scan, so the scan sees it."""
+        self.drain()
+        self.pending.discard(key)
+        self.pending.discard(self.ANY)
+        self.scanning = key
+        self.seen = set()
+        self.failed[key] = False
+
+    def adder(self, key):
+        def add(dfd):
+            wd = self.libc.inotify_add_watch(self.fd, b"/proc/self/fd/%d" % dfd, self.MASK | self.ONLYDIR)
+            if wd < 0:
+                self.failed[key] = True
+            else:
+                self.seen.add(wd)
+        return add
+
+    @property
+    def ok(self):
+        """Every folder scanned so far has a watch on each of its directories."""
+        return bool(self.wds) and not any(self.failed.values())
+
+    def end(self, key):
+        """After a scan of key: drop the watches of directories it no longer has."""
+        self.drain()  # events of watches this scan added are attributed while it is the scanning one
+        old = self.wds.get(key, set())
+        self.wds[key] = self.seen
+        self.owner = {}
+        for k, v in self.wds.items():
+            for wd in v:
+                self.owner.setdefault(wd, set()).add(k)
+        for wd in old - self.seen:
+            if wd not in self.owner:
+                self.libc.inotify_rm_watch(self.fd, wd)
+        self.scanning = None
+        self.seen = None
+
+    def drain(self):
+        """Reads the queued events; True when a folder has one pending."""
+        while True:
+            try:
+                b = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            if not b:
+                break
+            i = 0
+            while i + self.EV.size <= len(b):
+                wd, mask, _, n = self.EV.unpack_from(b, i)
+                name = b[i + self.EV.size:i + self.EV.size + n].rstrip(b"\0").decode("utf-8", "surrogateescape")
+                i += self.EV.size + n
+                if mask & self.OVERFLOW:
+                    self.pending |= set(self.wds) | {self.ANY}
+                elif not mask & self.IGNORED and not (name and excluded_name(name, self.names)):
+                    keys = self.owner.get(wd)
+                    if keys is None:
+                        keys = {self.scanning} if self.scanning is not None else (set(self.wds) or {self.ANY})
+                    self.pending |= keys
+        return bool(self.pending)
+
+
+def watcher(names=DEFAULT_EXCLUDE):
+    """An Inotify on Linux, else None (the caller polls)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        return Inotify(names)
+    except (OSError, AttributeError):
+        return None
+
+
 def shallow(obj, limit=MAX_DEPTH):
     """True when no list or dict in obj is nested deeper than limit (without recursing)."""
     todo = [(obj, 1)]
@@ -665,9 +810,12 @@ def shallow(obj, limit=MAX_DEPTH):
 class Agent:
     """One connection's view of the VM's folders, all under --base."""
 
+    MAX_WAIT = 300
+
     def __init__(self, base, trash, fsync=True):
         self.base, self.trash, self.fsync = base, trash, fsync
         self.trees = {}
+        self.watch = watcher()
 
     def tree(self, root):
         if not isinstance(root, str) or not (root == self.base or root.startswith(self.base.rstrip("/") + "/")):
@@ -688,16 +836,29 @@ class Agent:
         op = m.get("op")
         if op == "hello":
             return conn.send({"ok": True, "v": PROTO})
+        if op == "wait":
+            return self.wait(conn, m.get("timeout"))
         t, hist, last = self.tree(m.get("root"))
         path = m.get("path")
-        if op not in ("scan", "get") and path_problem(path):
+        if op not in ("scan", "get", "puts") and path_problem(path):
             raise ProtoError("bad path %r" % (path,))
         if op == "scan":
-            lst = t.scan(tuple(m.get("names", DEFAULT_EXCLUDE)), tuple(m.get("subtrees", ())))
+            w = self.watch
+            if w is not None:
+                w.begin(t.root)
+            t0 = time.time_ns()  # before any stat: a file's age (t0 - ctime) is never overstated
+            try:
+                lst = t.scan(tuple(m.get("names", DEFAULT_EXCLUDE)), tuple(m.get("subtrees", ())),
+                             on_dir=w.adder(t.root) if w is not None else None)
+            finally:
+                if w is not None:
+                    w.end(t.root)
             d = hashlib.sha256(json.dumps(lst, sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()
             if m.get("prev") == d:
-                return conn.send({"same": True, "digest": d})
-            return conn.send({"digest": d, "entries": lst})
+                return conn.send({"same": True, "digest": d, "t0": t0})
+            return conn.send({"digest": d, "entries": lst, "t0": t0})
+        if op == "puts":
+            return self.puts(conn, t, hist, m.get("files"))
         if op == "get":
             for p in m.get("paths", []):
                 try:
@@ -713,10 +874,7 @@ class Agent:
         try:
             expect = m.get("expect")
             expect = tuple(expect) if expect is not None else None
-            if op == "put":
-                size = int(m["size"])
-                t.write(path, conn.stream(size), size, m["sha"], bool(m.get("exec")), expect, hist)
-            elif op == "delete":
+            if op == "delete":
                 t.delete(path, expect, hist)
             elif op == "mkdir":
                 t.mkdir(path)
@@ -730,6 +888,53 @@ class Agent:
             conn.send({"r": "changed", "why": str(e)})
         except OSError as e:
             conn.send({"r": "error", "why": str(e)})
+
+    def wait(self, conn, timeout):
+        """Answer when a watched folder changes, after timeout, or as soon as the host sends its next
+        request (it then reads this answer first): {"changed": bool, "watching": bool}."""
+        if not isinstance(timeout, (int, float)) or timeout != timeout:
+            raise ProtoError("wait: bad timeout")
+        timeout = min(max(float(timeout), 0.0), self.MAX_WAIT)
+        w = self.watch
+        watching = w is not None and w.ok
+        end = time.monotonic() + timeout
+        while True:
+            if w is not None and w.drain():
+                return conn.send({"changed": True, "watching": watching})
+            left = end - time.monotonic()
+            if left <= 0:
+                return conn.send({"changed": False, "watching": watching})
+            host, _ = readable(conn, [w.fd] if w is not None else [], left)
+            if host:
+                return conn.send({"changed": False, "watching": watching})
+
+    def puts(self, conn, t, hist, files):
+        """A batch of files from the host: {"op": "puts", "files": [{path, size, sha, exec, expect}]},
+        then each file's bytes in that order. Nothing is sent back until all of them are read (so
+        neither side waits on the other's reading), then {"results": ["ok" | "changed" | "error"]}."""
+        if not isinstance(files, list) or not files or len(files) > 4096:
+            raise ProtoError("puts: bad files")
+        for f in files:
+            if not (isinstance(f, dict) and not path_problem(f.get("path")) and isinstance(f.get("size"), int)
+                    and 0 <= f["size"] and isinstance(f.get("sha"), str) and isinstance(f.get("exec"), bool)
+                    and (f.get("expect") is None or isinstance(f["expect"], list))):
+                raise ProtoError("puts: bad entry %r" % (f.get("path") if isinstance(f, dict) else None,))
+        out = []
+        dirs = set()
+        for f in files:
+            expect = tuple(f["expect"]) if f.get("expect") is not None else None
+            try:
+                t.write(f["path"], conn.stream(f["size"]), f["size"], f["sha"], f["exec"], expect, hist, dirs)
+                out.append("ok")
+            except Changed:
+                out.append("changed")
+            except OSError:
+                out.append("error")
+        try:
+            t.fsync_dirs(dirs)
+        except OSError:
+            out = ["error" if r == "ok" else r for r in out]
+        conn.send({"results": out})
 
 
 def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0):
@@ -747,6 +952,8 @@ def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0):
     finally:
         for t, _, _ in agent.trees.values():
             t.close()
+        if agent.watch is not None:
+            agent.watch.close()
 
 
 def agent_main(a):

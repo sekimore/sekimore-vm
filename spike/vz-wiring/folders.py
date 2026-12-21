@@ -34,6 +34,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 
@@ -90,7 +91,7 @@ class Driver:
     def start(self, link):
         pass
 
-    def step(self):
+    def step(self, hw=None):
         pass
 
     def stop(self):
@@ -126,10 +127,18 @@ class Sync(Driver):
         self.names = tuple(opts.get("exclude") or core.DEFAULT_EXCLUDE)
         self.max_file = opts.get("max_file", 2 << 30)
         self.mass = opts.get("mass", 200)
+        # a change is acted on once it has looked the same for this long (see step)
+        self.quiet = opts.get("quiet", 1.0)
+        self.interval = opts.get("interval", 1.0)
+        self.since = {}  # path: ((vm record, host record), first seen (monotonic), scan number)
+        self.scans = 0
+        self.next_due = None  # when a pending change needs the next scan (monotonic), or None
+        self.scan_time = 0.0  # seconds the last scan of both sides took
+        self.watching = {}
         self.tree = None
         self.link = None
         self.base = {}
-        self.prev_vm = self.prev_host = None
+        self.prev_host = None
         self.vm_list = {}
         self.digest = None
         self.dirty = True
@@ -171,9 +180,9 @@ class Sync(Driver):
 
     def start(self, link):
         self.link = link
-        self.prev_vm = None
         self.digest = None
         self.dirty = True
+        self.since = {}
 
     def stop(self):
         self.link = None
@@ -186,27 +195,60 @@ class Sync(Driver):
             self.reported.add((path, why))
             log("%s: skip %r: %s" % (self.name, path, why))
 
-    def _scan_vm(self):
+    def _ask_vm(self):
+        """Send the scan request and read its answer on a thread while the host scans its side:
+        returns a function that gives (entries, new, t0) or raises what the reading raised."""
         self.link.send({"op": "scan", "root": self.vm, "names": list(self.names),
                         "subtrees": list(self.subtrees), "prev": self.digest})
+        box = {}
+
+        def read():
+            try:
+                box["r"] = self._read_vm()
+            except BaseException as e:  # handed to the main thread as is
+                box["e"] = e
+
+        th = threading.Thread(target=read, daemon=True)
+        th.start()
+
+        def result():
+            th.join()
+            if "e" in box:
+                raise box["e"]
+            return box["r"]
+        return result
+
+    def _read_vm(self):
         m = self.link.recv()
+        t0 = m.get("t0")
+        if not isinstance(t0, int) or isinstance(t0, bool):
+            raise core.ProtoError("scan: bad t0")
         if m.get("same") and self.digest is not None and m.get("digest") == self.digest:
-            return self.vm_list, False
+            return self.vm_list, False, t0
         ent = m.get("entries")
         if not isinstance(ent, dict):
             raise core.ProtoError("scan: no entries")
         # the agent was asked to leave these out; it may not have
         ent = {p: r for p, r in ent.items() if not (isinstance(p, str) and core.excluded(p, self.names, self.subtrees))}
         for p, r in ent.items():
-            if not (isinstance(r, list) and len(r) == 6 and r[0] in ("f", "d", "l", "o", "u")
-                    and all(isinstance(r[i], int) for i in (1, 2, 3)) and r[1] >= 0 and isinstance(r[4], bool)
+            if not (isinstance(r, list) and len(r) == 7 and r[0] in ("f", "d", "l", "o", "u")
+                    and all(isinstance(r[i], int) for i in (1, 2, 3, 6)) and r[1] >= 0 and isinstance(r[4], bool)
                     and (r[5] is None or (isinstance(r[5], str) and re.fullmatch(r"[0-9a-f]{64}", r[5])))):
                 raise core.ProtoError("scan: bad entry for %r" % (p,))
         d = m.get("digest")
         if not (isinstance(d, str) and len(d) <= 128):
             raise core.ProtoError("scan: bad digest")
         self.digest = d
-        return ent, True
+        return ent, True, t0
+
+    def _scan_host(self, hw):
+        if isinstance(hw, core.Inotify):
+            hw.begin(self.name)
+            try:
+                return self.tree.scan(self.names, self.subtrees, on_dir=hw.adder(self.name))
+            finally:
+                hw.end(self.name)
+        return self.tree.scan(self.names, self.subtrees)
 
     def _skipped(self, p, skip):
         while p:
@@ -217,13 +259,23 @@ class Sync(Driver):
 
     WINDOW = 600  # seconds over which deletes and rewrites add up toward --mass
 
-    def step(self):
-        vm, vm_new = self._scan_vm()
-        host = self.tree.scan(self.names, self.subtrees)
-        prev_vm, prev_host = self.prev_vm, self.prev_host
-        self.prev_vm, self.prev_host, self.vm_list = vm, host, vm
+    def step(self, hw=None):
+        """One scan of both sides (the VM scans while the host does) and what follows from it."""
+        t = time.monotonic()
+        reply = self._ask_vm()
+        th0 = time.time_ns()  # before any stat: a file's age (th0 - ctime) is never overstated
+        try:
+            host = self._scan_host(hw)
+        finally:
+            vm, vm_new, tv0 = reply()
+        mono = time.monotonic()
+        self.scan_time = mono - t
+        self.scans += 1
+        prev_host = self.prev_host
+        self.prev_host, self.vm_list = host, vm
         approve = self._approval()
         if not vm_new and host == prev_host and not self.dirty and not approve:
+            self.next_due = None
             return
         self.report = {}
         for p, r in vm.items():
@@ -241,12 +293,29 @@ class Sync(Driver):
             self._note(p, why)
         skip = set(self.report)
 
-        def stable(p):
-            for cur, prev in ((vm, prev_vm), (host, prev_host)):
-                r = cur.get(p)
-                if prev is None or prev.get(p) != r or (r is not None and r[0] == "f" and r[5] is None):
+        quiet_ns = int(self.quiet * 1e9)
+
+        def settled(p):
+            """The path has not changed for --quiet seconds on either side, by the clock of that
+            side: it is a file whose inode (ctime, which no tool can set back) is that old where it
+            exists, and absent only where it was never synced (a deletion always waits). A ctime in
+            whole seconds may be a coarse file system's (FAT, SMB): two seconds more."""
+            for r, t0 in zip(self.since[p][0], (tv0, th0)):
+                if r is None:
+                    if p in self.base:
+                        return False
+                elif r[0] != "f" or t0 - r[6] < quiet_ns + (2 * 10**9 if r[6] % 10**9 == 0 else 0):
                     return False
             return True
+
+        def stable(p):
+            """Acted on only when a writer is done with it: a file that changed while being hashed
+            never is; otherwise the path must look the same in two scans in a row (MIN_GAP apart
+            at least) and have looked so for --quiet seconds, or have settled (above) already."""
+            cur, t, n = self.since[p]
+            if any(r is not None and r[0] == "f" and r[5] is None for r in cur):
+                return False
+            return n < self.scans and (mono - t >= self.quiet or settled(p))
 
         # an approval covers exactly the paths its pause listed
         allowed = set(self.paused.get("paths", [])) if approve is not None else set()
@@ -283,6 +352,13 @@ class Sync(Driver):
             else:
                 self._note(p, "type-conflict")
 
+        since = {}
+        for a in acts:
+            cur = (vm.get(a[1]), host.get(a[1]))
+            s = self.since.get(a[1])
+            since[a[1]] = s if s is not None and s[0] == cur else (cur, mono, self.scans)
+        self.since = since
+
         # a mass delete or rewrite aimed at one side (in one pass, or added up over WINDOW
         # seconds, counting each path once) pauses the folder until approved for those paths
         now = time.time()
@@ -305,6 +381,7 @@ class Sync(Driver):
                     self.name, len(total["host"]), len(total["vm"])))
             self.pending = len(acts)
             self.dirty = True
+            self.next_due = mono + self.interval  # to see the approval
             self._write_status()
             return
         if self.paused and approve is None:
@@ -314,6 +391,17 @@ class Sync(Driver):
         done, gone = self._apply(ready)
         self.pending = len(acts) - done
         self.dirty = self.pending > 0
+        # the next scan: when the first pending change has been quiet long enough; a change that
+        # was ready but failed (retry later) after an interval
+        due = []
+        ready_paths = {a[1] for a in ready}
+        for a in acts:
+            if a[1] in self._done:
+                continue
+            _, t, _ = self.since[a[1]]
+            # a settled path needs only the second scan (the loop keeps MIN_GAP)
+            due.append(mono + self.interval if a[1] in ready_paths else mono if settled(a[1]) else max(t + self.quiet, mono))
+        self.next_due = min(due) if due else None
         if approve is not None and not any(a[1] in allowed and a[1] not in self._done for a in acts):
             self._unpause()
             self.window = {"host": {}, "vm": {}}
@@ -385,14 +473,17 @@ class Sync(Driver):
         done = 0
         self.gone = {"host": set(), "vm": set()}  # paths deleted / replaced (into history or trash)
         self._done = set()
-        gets = []
+        gets, puts = [], []
         for a in first:
             side, p, new, old = a
-            if new[0] == "d" or side == "vm":
+            if new[0] == "d":
                 done += self._did(a, self._do(a))
+            elif side == "vm":
+                puts.append(a)
             else:
                 gets.append(a)
         done += self._fetch(gets)
+        done += self._put(puts)
         for a in files_out:
             done += self._did(a, self._do(a))
         for a in sorted(dirs_out, key=lambda a: a[1], reverse=True):
@@ -436,13 +527,7 @@ class Sync(Driver):
                 if self._vm({"op": "mkdir", "path": p}) != "ok":
                     return 0
             else:
-                fd, st = self.tree.open_read(p)
-                r = self._vm({"op": "put", "path": p, "size": st.st_size, "sha": new[1], "exec": new[2],
-                              "expect": list(old) if old else None}, core.Tree.chunks(fd, st.st_size), st.st_size)
-                if r != "ok":
-                    return 0
-                if old is not None:
-                    self.gone["vm"].add(p)
+                return self._put([("vm", p, new, old)])
             self._set_base(p, new)
             return 1
         except core.Changed as e:
@@ -459,8 +544,66 @@ class Sync(Driver):
             log("%s: vm %s %r: %s" % (self.name, m["op"], m.get("path"), r))
         return r
 
+    def _put(self, acts):
+        """host -> VM file writes, sent in batches (128 files / 64 MiB) of one "puts" each: the
+        files' bytes follow the request back to back and the agent answers once, after reading them
+        all, so neither side ever waits for the other to read. A file is sent at the size and sha256
+        its scan saw (it is read again here: a file that changed since fails the agent's check and
+        is retried)."""
+        done = 0
+        i = 0
+        while i < len(acts):
+            batch, size = [], 0
+            while i < len(acts) and len(batch) < 128 and size < (64 << 20):
+                n = self.prev_host[acts[i][1]][1]
+                batch.append((acts[i], n))
+                size += n
+                i += 1
+            files = [{"path": p, "size": n, "sha": new[1], "exec": new[2], "expect": list(old) if old else None}
+                     for (side, p, new, old), n in batch]
+
+            def chunks(batch=batch):
+                for (side, p, new, old), n in batch:
+                    try:
+                        fd, _ = self.tree.open_read(p)
+                    except OSError as e:
+                        log("%s: vm put %r: %s (sent as zeros: the agent refuses it)" % (self.name, p, e))
+                        fd = os.open(os.devnull, os.O_RDONLY)
+                    for c in core.Tree.chunks(fd, n):  # exactly n bytes, whatever the file holds now
+                        yield c
+
+            try:
+                self.link.send({"op": "puts", "root": self.vm, "files": files}, chunks(), size)
+                res = self.link.recv().get("results")
+            except core.LinkError as e:
+                raise core.LinkError("puts: %s" % e)
+            if not (isinstance(res, list) and len(res) == len(batch) and all(r in ("ok", "changed", "error") for r in res)):
+                raise core.ProtoError("puts: bad reply")
+            for ((side, p, new, old), n), r in zip(batch, res):
+                if r != "ok":
+                    log("%s: vm put %r: %s" % (self.name, p, r))
+                    continue
+                self._set_base(p, new)
+                self._done.add(p)
+                done += 1
+                if old is not None:
+                    self.gone["vm"].add(p)
+        return done
+
     def _fetch(self, acts):
         """VM -> host file writes (and conflicts), fetched in batches over one get each."""
+        dirs = set()  # written to: fsynced once per batch, before base.json says so
+        try:
+            return self._fetch_batches(acts, dirs)
+        finally:
+            # also when the link broke mid-batch: base (saved later) already has those files
+            try:
+                self.tree.fsync_dirs(dirs)
+            except OSError as e:
+                log("%s: fsync of the written directories: %s" % (self.name, e))
+                raise
+
+    def _fetch_batches(self, acts, dirs):
         done = 0
         i = 0
         while i < len(acts):
@@ -504,7 +647,7 @@ class Sync(Driver):
                         for _ in self.link.stream(n):
                             pass
                         raise core.Changed("size %d, the scan said %d" % (n, want))
-                    self.tree.write(p, self.link.stream(n), n, new[1], new[2], old, self.hist)
+                    self.tree.write(p, self.link.stream(n), n, new[1], new[2], old, self.hist, dirs)
                     self._set_base(p, new)
                     self._done.add(p)
                     done += 1
@@ -516,13 +659,14 @@ class Sync(Driver):
                     self._note(p, "host-error: %s" % e)
             if not self.link.recv().get("end"):
                 raise core.ProtoError("get: no end")
+            self.tree.fsync_dirs(dirs)
         return done
 
     def status(self):
         return {"driver": self.NAME, "direction": self.direction, "vm": self.vm, "host": self.folder["host"],
                 "connected": self.link is not None, "paused": self.paused, "pending": self.pending,
                 "last_sync": self.last_sync, "conflicts": self.conflicts,
-                "skipped": dict(sorted(self.report.items())[:500]), "files": len(self.base)}
+                "skipped": dict(sorted(self.report.items())[:500]), "files": len(self.base), "watch": self.watching}
 
     def _write_status(self):
         s = self.status()
@@ -606,8 +750,157 @@ def connect(spec, timeout):
     raise ValueError("--connect must be unix:PATH or cmd:COMMAND")
 
 
+# ---- change notifications on the host ---------------------------------------------------------------
+
+class FSEvents:
+    """macOS change notifications for the host folders, through ctypes (standard library only): one
+    FSEvents stream with per-file events, delivered on a dispatch queue; its callback only writes a
+    byte to a pipe the main loop waits on. A hint to scan now, never a list of what to do: every
+    decision comes from the scan, as with polling."""
+
+    UTF8 = 0x08000100
+    SINCE_NOW = 0xFFFFFFFFFFFFFFFF
+    # kFSEventStreamCreateFlagNoDefer | IgnoreSelf (this process's own writes) | FileEvents
+    FLAGS = 0x2 | 0x8 | 0x10
+    LATENCY = 0.05
+
+    def __init__(self, paths):
+        import ctypes
+        c = ctypes
+        cf = c.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cs = c.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+        libsys = c.CDLL("/usr/lib/libSystem.B.dylib")
+        self.fd, self.w = os.pipe()
+        os.set_blocking(self.fd, False)
+        os.set_blocking(self.w, False)
+        cb_t = c.CFUNCTYPE(None, c.c_void_p, c.c_void_p, c.c_size_t, c.c_void_p, c.c_void_p, c.c_void_p)
+
+        def cb(*_):
+            try:
+                os.write(self.w, b"x")
+            except OSError:
+                pass  # the pipe is full: a wake-up is already waiting
+
+        self._cb = cb_t(cb)  # kept: the stream calls it for as long as this process runs
+        cf.CFStringCreateWithCString.restype = c.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [c.c_void_p, c.c_char_p, c.c_uint32]
+        cf.CFArrayCreate.restype = c.c_void_p
+        cf.CFArrayCreate.argtypes = [c.c_void_p, c.POINTER(c.c_void_p), c.c_long, c.c_void_p]
+        cs.FSEventStreamCreate.restype = c.c_void_p
+        cs.FSEventStreamCreate.argtypes = [c.c_void_p, cb_t, c.c_void_p, c.c_void_p, c.c_uint64, c.c_double, c.c_uint32]
+        cs.FSEventStreamSetDispatchQueue.restype = None
+        cs.FSEventStreamSetDispatchQueue.argtypes = [c.c_void_p, c.c_void_p]
+        cs.FSEventStreamStart.restype = c.c_ubyte
+        cs.FSEventStreamStart.argtypes = [c.c_void_p]
+        for f in ("FSEventStreamStop", "FSEventStreamInvalidate", "FSEventStreamRelease"):
+            getattr(cs, f).restype = None
+            getattr(cs, f).argtypes = [c.c_void_p]
+        self.cs = cs
+        libsys.dispatch_queue_create.restype = c.c_void_p
+        libsys.dispatch_queue_create.argtypes = [c.c_char_p, c.c_void_p]
+        strs = [cf.CFStringCreateWithCString(None, os.path.realpath(p).encode("utf-8"), self.UTF8) for p in paths]
+        if not all(strs):
+            raise OSError("CFStringCreateWithCString failed")
+        arr = cf.CFArrayCreate(None, (c.c_void_p * len(strs))(*strs), len(strs),
+                               c.addressof(c.c_void_p.in_dll(cf, "kCFTypeArrayCallBacks")))
+        if not arr:
+            raise OSError("CFArrayCreate failed")
+        stream = cs.FSEventStreamCreate(None, self._cb, None, arr, self.SINCE_NOW, self.LATENCY, self.FLAGS)
+        if not stream:
+            raise OSError("FSEventStreamCreate failed")
+        queue = libsys.dispatch_queue_create(b"sekimore.sync.fsevents", None)
+        if not queue:
+            raise OSError("dispatch_queue_create failed")
+        cs.FSEventStreamSetDispatchQueue(stream, queue)
+        self.stream = stream
+        if not cs.FSEventStreamStart(stream):
+            self.close()
+            raise OSError("FSEventStreamStart failed")
+        self.ok = True
+
+    def close(self):
+        """Stop the callbacks before the interpreter goes away."""
+        if self.stream:
+            self.cs.FSEventStreamStop(self.stream)
+            self.cs.FSEventStreamInvalidate(self.stream)
+            self.cs.FSEventStreamRelease(self.stream)
+            self.stream = None
+
+    def drain(self):
+        hit = False
+        while True:
+            try:
+                b = os.read(self.fd, 4096)
+            except BlockingIOError:
+                return hit
+            if not b:
+                return hit
+            hit = True
+
+
+def host_watcher(drivers):
+    """(watcher, kind): FSEvents on macOS, inotify on Linux, or (None, "poll")."""
+    try:
+        if sys.platform == "darwin":
+            return FSEvents([d.folder["host"] for d in drivers]), "fsevents"
+        w = core.watcher()
+        if w is not None:
+            return w, "inotify"
+    except (OSError, AttributeError, ValueError) as e:
+        log("change notifications unavailable, polling: %s" % e)
+    return None, "poll"
+
+
+MIN_GAP = 0.1  # seconds between two scans at least, however often a side says it changed
+
+
+def wait_change(conn, hw, until, wake, io_timeout):
+    """Until monotonic time until, or a change on either side: the agent is asked to wait (it answers
+    on a change, at the timeout, or when the next request arrives), the host's watcher and the signal
+    pipe are watched meanwhile. Returns the agent's "watching" (False when it cannot notify), or None
+    when the host's notifier already holds a change (read during the last scan): no wait then."""
+    if hw is not None and hw.drain():
+        return None
+    left = max(0.0, until - time.monotonic())
+    conn.send({"op": "wait", "timeout": round(left, 3)})
+    limit = time.monotonic() + left + io_timeout
+    extra = [wake] + ([hw.fd] if hw is not None else [])
+    while True:
+        ready, fds = core.readable(conn, extra, max(0.0, limit - time.monotonic()))
+        if ready:
+            break
+        if not fds:
+            raise core.LinkError("no answer to wait for %.1fs" % (left + io_timeout))
+        if wake in fds or hw.drain():
+            if wake in fds:
+                try:
+                    os.read(wake, 512)
+                except OSError:
+                    pass
+            # end the agent's wait: it answers it first, then this hello
+            conn.send({"op": "hello", "v": core.PROTO})
+            try:
+                m = check_wait(conn.recv())
+            except core.LinkError as e:
+                raise core.LinkError("no answer to wait: %s" % e)
+            if conn.recv().get("v") != core.PROTO:
+                raise core.ProtoError("hello: bad reply")
+            return m["watching"]
+    return check_wait(conn.recv())["watching"]
+
+
+def check_wait(m):
+    if not (isinstance(m.get("changed"), bool) and isinstance(m.get("watching"), bool)):
+        raise core.ProtoError("wait: bad reply")
+    return m
+
+
 def run(a):
-    opts = {"max_file": a.max_file_mb << 20, "mass": a.mass, "fsync": not a.no_fsync}
+    if min(a.interval, a.poll, a.interval if a.quiet is None else a.quiet) < MIN_GAP:
+        log("refused: --interval, --poll and --quiet must be at least %.1fs" % MIN_GAP)
+        return 2
+    opts = {"max_file": a.max_file_mb << 20, "mass": a.mass, "fsync": not a.no_fsync,
+            "interval": a.interval, "quiet": a.interval if a.quiet is None else a.quiet}
     try:
         drivers = load(a.config, a.state, opts)
         for d in drivers:
@@ -619,6 +912,21 @@ def run(a):
                {d.name: dict(d.PROPS, driver=d.NAME, guest=d.guest()) for d in drivers})
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    wake, wake_w = os.pipe()  # a signal ends a wait at once
+    os.set_blocking(wake, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w)
+    hw, kind = host_watcher(drivers)
+    try:
+        return loop(a, drivers, hw, kind, opts, stop, wake)
+    finally:
+        if hw is not None:
+            hw.close()
+
+
+def loop(a, drivers, hw, kind, opts, stop, wake):
+    log("host change notifications: %s; poll every %.1fs (%.1fs while both sides notify), quiet %.1fs" % (
+        kind, a.interval, a.poll, opts["quiet"]))
     cycles = 0
     while not stop:
         close = None
@@ -630,14 +938,28 @@ def run(a):
             log("connected")
             for d in drivers:
                 d.start(conn)
+            vm_watch = False
             while not stop:
-                t = time.time()
                 for d in drivers:
-                    d.step()
+                    d.watching = {"host": kind, "vm": "inotify" if vm_watch else "poll"}
+                    d.step(hw)
                 cycles += 1
                 if a.once and (cycles >= a.max_cycles or (cycles > 1 and not any(d.dirty for d in drivers))):
                     return 0 if not any(d.dirty for d in drivers) else 4
-                time.sleep(max(0.05, a.interval - (time.time() - t)))
+                now = time.monotonic()
+                # scanning at most half the time, however often a side says it changed (the time
+                # spent moving files does not count)
+                gap = max(MIN_GAP, sum(d.scan_time for d in drivers))
+                # without a notifier on both sides, poll every --interval; with them, only as a
+                # fallback (a missed event) every --poll
+                until = now + (a.poll if hw is not None and hw.ok and vm_watch else a.interval)
+                for d in drivers:
+                    if d.next_due is not None:
+                        until = min(until, d.next_due)
+                w = wait_change(conn, hw, max(until, now + gap), wake, a.io_timeout)
+                if w is not None:
+                    vm_watch = w
+                time.sleep(max(0.0, now + gap - time.monotonic()))
         except (OSError, core.LinkError, core.ProtoError) as e:
             log("link: %s: %s" % (type(e).__name__, e))
             for d in drivers:
@@ -661,7 +983,12 @@ def main():
         p.add_argument("--config", required=True)
         p.add_argument("--state", required=True)
     r.add_argument("--connect", required=True)
-    r.add_argument("--interval", type=float, default=1.0)
+    r.add_argument("--interval", type=float, default=1.0,
+                   help="seconds between scans when a side has no change notifications")
+    r.add_argument("--poll", type=float, default=10.0,
+                   help="seconds between scans while both sides notify (a fallback for a missed event)")
+    r.add_argument("--quiet", type=float, default=None,
+                   help="seconds a change must look the same before it is synced (default: --interval)")
     r.add_argument("--io-timeout", type=float, default=20.0)
     r.add_argument("--retry", type=float, default=2.0)
     r.add_argument("--mass", type=int, default=200, help="deletes or rewrites on one side that pause the folder")

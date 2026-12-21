@@ -322,7 +322,7 @@ version is put back on the next pass and the host's goes to history.
 |---|---|---|
 | The host gets only regular files and directories | only types file and dir are applied; modes are 644 / 755 (444 / 555 for vm-to-host) whatever the VM says; links, devices, FIFOs, sockets in the VM are reported and skipped | `sync.hostile.*`, `sync.evil.lies.mode`, `sync.final.host-tree` |
 | Names stay inside the folder | every path from the VM is checked per component (not empty, `.`, `..`; no `/`, NUL, control characters; ≤ 255 bytes; UTF-8); every operation walks from the folder's directory fd with `O_NOFOLLOW` at each step, so no link is followed, the VM's or one the host user made | `sync.evil.*`, `sync.hostile.host-link`, `sync.hostile.canary` |
-| Atomic writes; a file being written waits | temp file in the same directory (`.sekimore-sync-*`), fsync, sha256 checked against the scan, compare-and-swap against the target as it was scanned, then a hard link into place (a file saved there in between is never replaced) and the directory fsynced. Temp files are removed on any error and swept at start (by the host, and by the agent on vsock); the agent drops a link that stalls mid-frame or mid-file for `--timeout` (30 s), and on vsock a new connection replaces the one before it, so a put the host gave up on leaves nothing behind even when the close never reaches the VM. A path is acted on only when it looks the same in two scans in a row on both sides: a writer that pauses longer than one interval can still be caught half-way (the product's change notifications and a longer quiet time would narrow this) | `sync.editor.*`, `sync.cut.*` |
+| Atomic writes; a file being written waits | temp file in the same directory (`.sekimore-sync-*`), fsync, sha256 checked against the scan, compare-and-swap against the target as it was scanned, then a hard link into place (a file saved there in between is never replaced) and the directory fsynced (once per batch). Temp files are removed on any error and swept at start (by the host, and by the agent on vsock); the agent drops a link that stalls mid-frame or mid-file for `--timeout` (30 s), and on vsock a new connection replaces the one before it, so a put the host gave up on leaves nothing behind even when the close never reaches the VM. A path is acted on only when it looks the same in two scans in a row on both sides and has looked so for `--quiet` seconds (default: `--interval`, 1 s), or had already settled: a file whose inode has not changed for that long (its ctime, which no tool can set back, against the clock of its own side at the start of the scan; 2 s more when the ctime is in whole seconds, as on FAT or SMB) on each side where it exists, and absent only where it never was synced (a deletion always waits). A file whose size, mtime or ctime moved between the scan's stat and the end of its hash is not acted on. A writer that pauses longer than `--quiet` can still be caught half-way, as before with one interval | `sync.editor.*`, `sync.cut.*` |
 | Three-way, never overwrite | `base.json` holds the last synced (type, sha256, exec bit) of each path; mtimes are never compared across sides. A change on one side is applied; a change on both keeps both: the name holds the VM's version, `<stem>.sync-conflict-<time>-host<ext>` the host's (both sides get both). Deleted on one side and edited on the other: the edit wins | `sync.conflict.*` |
 | History instead of loss | a replaced or deleted file on the host moves to `sync-state/<name>/history/<time>/<path>`; the agent does the same in the VM (`/srv/sync-trash`). Not pruned in the spike | `sync.mass.approved-to-history`, `sync.vm-to-host.history` |
 | A mass delete or rewrite pauses | more than `--mass` (200) deletes or rewrites aimed at one side, in one pass or added up over 10 minutes (each path counted once): that pair stops and `paused.json` says why, until `folders.py approve --state … --folder work` (apply: into history) or `--restore` (undo it: the side that still has the synced version wins, so deleted files come back and rewritten ones are put back, the rewritten copies kept in history or the VM's trash). An approval is bound to that pause and the paths it listed: anything else, or more, pauses again (the new pause lists the whole change, approved paths included) | `sync.mass.*` |
@@ -334,14 +334,34 @@ version is put back on the next pass and the host's goes to history.
 - **The agent is not trusted.** A VM root can replace it (the lesson of #4), so the host checks
   every listing entry, path, size and hash, and drops the link on a protocol breach, an oversized
   frame, a stall (`--io-timeout`, for reads and writes alike: the link is non-blocking) or a
-  trickle (every frame and file must also arrive at 1 MiB/s overall), then reconnects. `evil.py` plays that root nine ways:
+  trickle (every frame and file must also arrive at 1 MiB/s overall), then reconnects. `evil.py` plays that root twelve ways:
   a listing of bad names and types (and `.GIT/hooks`, `sub/.Git/config`, `.g<U+200C>it`) with contents
   that do not match it, a reply for another
   path, a 1 TiB size, a 2 GiB frame, non-JSON, deeply nested JSON (100,000 levels, and 20: refused past 16 whether or not
-  that Python's json can parse it), silence, another protocol version.
-- **Polling** on both sides (1 s), and two equal scans before acting: a change shows on the other
-  side in about two intervals. The agent answers "same" when its listing has not changed. The
-  product would use the OS's change notifications (FSEvents, inotify, ReadDirectoryChangesW).
+  that Python's json can parse it), silence, another protocol version, a `wait` never answered, a
+  batch of puts it stops reading, an answer to puts with one result too many (and every behaviour
+  answers `wait` at once with "changed", a flood).
+- **Change notifications start a scan** (Issue #17): FSEvents on the Mac and inotify in the VM (and
+  on a Linux host), both through `ctypes`, so no package and no helper binary. They are only a hint:
+  every decision still comes from a scan, so a missed or forged event can delay a change, never
+  write anything. The host asks the agent to `wait`; the agent answers on an event, at the timeout,
+  or as soon as the host sends its next request (so there is still one answer per request, in
+  order), and the host waits on that answer and its own notifier together. Scans are at least
+  apart by 0.1 s or the time the last scan took, whichever is more, however often a side says it
+  changed (an agent that always says so keeps the host scanning at most half the time). Polling stays as the fallback: every `--interval` (1 s) when a side
+  cannot notify, every `--poll` (10 s) when both do. The agent answers "same" when its listing has
+  not changed. kqueue was not used: it needs a file descriptor per directory and does not see a
+  file rewritten in place.
+- **The latency floor is `--quiet`**: a change is synced about `--quiet` after it was made (plus a
+  scan and the transfer), down from about two intervals. Lowering it is a trade: a writer pausing
+  longer than it can be caught half-way (`sync.editor.no-partial` pauses 0.4 s).
+- **Batched puts**: host -> VM files go like `get`, 128 files / 64 MiB per `puts` request with the
+  files' bytes after it; the agent answers once, after reading all of them, so neither side ever
+  waits for the other to read (the write and read timeouts still apply). Each file keeps its own
+  sha256 and compare-and-swap; a file whose bytes no longer match is retried.
+- **Overlap**: the host scans its side while the agent scans the VM's (the answer is read on a
+  thread, so the agent never waits on a long host scan). Directories are fsynced once per batch
+  instead of once per file, before `base.json` or the agent's answer says the files are there.
 - **One link per VM**, every sync pair over it (on a socket, the agent keeps only the newest). `--connect unix:PATH` (vfkit's vsock socket) or
   `cmd:COMMAND` (a child's stdin/stdout: the Linux tests, the hostile agent over ssh).
 - History is a rename, so the state dir must be on the host folder's file system (refused otherwise).
@@ -364,8 +384,12 @@ version is put back on the next pass and the host's goes to history.
   vfkit. Each time: no partial file on the host, the temp file gone. After the first two the file
   then arrives whole. A resume after a real VM restart is not covered: the kit cannot restart a VM
   (its cable end is gone).
-- Knobs: `SYNC_FILES` (2000), `SYNC_BIG_MB` (512), `SYNC_INTERVAL` (1 s), `SYNC_IDLE` (30 s),
-  `SYNC_REPO_URL` (git/git), `SYNC_TIMEOUT` (5400 s for all the checks).
+- **Throughput**: `sync.throughput.*` times one `SYNC_BIG_MB` file each way from the moment it is
+  renamed into place to the moment it is whole on the other side (both sides install a file
+  atomically), so the quiet time and both sides' sha256 are in it.
+- Knobs: `SYNC_FILES` (2000), `SYNC_BIG_MB` (512), `SYNC_INTERVAL` (1 s), `SYNC_QUIET` (= the
+  interval), `SYNC_POLL` (10 s), `SYNC_IDLE` (30 s), `SYNC_REPO_URL` (git/git), `SYNC_TIMEOUT`
+  (5400 s for all the checks).
 
 Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folders.log` and
 `sync-check.out` next to it.
@@ -475,6 +499,8 @@ Only the Mac run can tell, for SYNC=1: whether macOS's python3 has `dir_fd` for 
 list an NFD name as stored: `sync.names.nfd-only`; a case collision can only be seen by name, as
 here), the agent on vsock (Python's `AF_VSOCK` in the guest) through vfkit's socket, whether
 `kill -STOP` of vfkit stalls that link (from memory), timings over vsock (initial sync of git/git,
-latency both ways, 2,000 files), and the idle CPU and RSS of `folders.py` on macOS. The git/git
-clone needs the gateway, as in SHARE=1.
+latency both ways, 2,000 files, 512 MiB each way), and the idle CPU and RSS of `folders.py` on
+macOS. Whether FSEvents through `ctypes` starts and wakes the host (`sync.watch` says `fsevents`;
+`sync.latency.host-to-vm*` near `--quiet`, not `--poll`): its function signatures are from memory
+and nothing here runs it. The git/git clone needs the gateway, as in SHARE=1.
 
