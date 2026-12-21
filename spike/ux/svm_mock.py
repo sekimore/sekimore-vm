@@ -178,6 +178,19 @@ def gb(text):
     return int(m.group(1))
 
 
+def whole(text):
+    if not re.match(r"^[1-9]\d{0,3}$", str(text)):
+        raise Refuse("%s: not a number (1 or more)." % text)
+    return int(text)
+
+
+def pair(text):
+    """NAME=VALUE from a mock option."""
+    if text.count("=") != 1 or not all(text.split("=")):
+        raise Refuse("(mock) %s: write it as NAME=VALUE." % text)
+    return text.split("=")
+
+
 def setting(st, name, key):
     """(value, where it comes from) for a per-project host setting."""
     own = st["host"]["projects"].get(name, {})
@@ -793,7 +806,7 @@ def cmd_set(st, args):
         host["ceiling"]["deny_domains"] = [d for d in value.split(",") if d]
         say("ceiling.deny_domains = %s (%s). No project file can open these." % (", ".join(host["ceiling"]["deny_domains"]), HOST_CONFIG))
     elif scope == "defaults" and key in ("memory", "cpus"):
-        host["defaults"][key] = gb(value) if key == "memory" else int(value)
+        host["defaults"][key] = gb(value) if key == "memory" else whole(value)
         say("defaults.%s = %s (%s). Running VMs take it at their next restart." % (key, value, HOST_CONFIG))
     elif scope in st["projects"] and key in ("memory", "cpus", "folder"):
         own = host["projects"].setdefault(scope, {})
@@ -802,7 +815,7 @@ def cmd_set(st, args):
             own["folder"], p["folder_gone"] = value, False
             say("%s.folder = %s (%s). The work folder is synced there, without .git." % (scope, value, HOST_CONFIG))
             return
-        own[key] = gb(value) if key == "memory" else int(value)
+        own[key] = gb(value) if key == "memory" else whole(value)
         shown = "%dG" % own[key] if key == "memory" else own[key]
         say("%s.%s = %s (%s)." % (scope, key, shown, HOST_CONFIG))
         if p["vm"] == "running":
@@ -1028,7 +1041,7 @@ def mock_in(st, args):
     name, cmd = args[0][:-6] if human else args[0], " ".join(args[1:])
     p = project(st, name)
     if p["human" if human else "vm"] != "running":
-        raise Refuse("(mock) %s is not running there: ssh %s%s.sekimore first." % (name, ".human" if human else ""))
+        raise Refuse("(mock) %s is not running there: ssh %s%s.sekimore first." % (name, name, ".human" if human else ""))
     if cmd == "docker compose up -d":
         if not p["compose"]:
             raise Refuse("no configuration file provided: not found")
@@ -1038,7 +1051,7 @@ def mock_in(st, args):
     elif cmd == "docker compose down":
         p["compose_up_human" if human else "compose_up"] = False
         say(" Network work_default  Removed")
-    elif args[1] == "curl":
+    elif args[1] == "curl" and re.match(r"^https?://", args[-1]):
         gateway_answer(st, name, p, human, args[-1])
     elif args[1:3] == ["git", "commit"]:
         say("[release 4b1e7c2] %s" % args[-1])
@@ -1063,16 +1076,16 @@ def mock_edit(st, args):
         cfg.setdefault("allow_urls", []).append(value)
         done = "%s: + allow_urls: %s" % (RULES_FILE, value)
     elif what == "--schema":
-        cfg["schema"] = int(value)
+        cfg["schema"] = whole(value)
         done = "%s: schema: %s" % (RULES_FILE, value)
     elif what == "--port":
-        n, port = value.split("=")
+        n, port = pair(value)
         if n in RESERVED:
             raise Refuse("(mock) %s cannot be a port name: it would collide with the human VM's names." % n)
-        cfg["ports"][n] = int(port)
+        cfg["ports"][n] = whole(port)
         done = "%s: + ports: %s: %s" % (RULES_FILE, n, port)
     elif what == "--secret-to":
-        n, host = value.split("=")
+        n, host = pair(value)
         cfg["secrets"].setdefault(n, {"header": "Authorization", "wire": "agent"})["to"] = host
         if host not in cfg["allow_domains"]:
             cfg["allow_domains"].append(host)

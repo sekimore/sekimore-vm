@@ -132,6 +132,15 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("mock ssh human.blog.sekimore")[0], 1)
         self.assertEqual(self.sv("mock edit blog --port human=1")[0], 1)
 
+    def test_bad_input_is_refused_in_one_line_not_a_traceback(self):
+        self.sv("add notes --yes")
+        for line in ("set notes.cpus abc", "set notes.memory 0", "set defaults.cpus x", "mock edit notes --port bad",
+                     "mock edit notes --schema x", "mock edit notes --secret-to x", "mock in notes.human ls",
+                     "mock in notes curl", "where notes nope", "update --to 9", "rename notes notes", "add Bad_Name"):
+            code, out = self.sv(line)
+            self.assertEqual(code, 1, line)
+            self.assertNotIn("Traceback", out, line)
+
     def test_remove_needs_the_name(self):
         self.sv("add notes", "y")
         self.assertIn("Nothing removed.", self.sv("remove notes", "y")[1])
