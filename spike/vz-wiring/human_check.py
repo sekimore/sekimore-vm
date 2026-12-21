@@ -70,6 +70,7 @@ def main():
     answer = "yes" if o.auto_approve else "ask"
     q = shlex.quote(o.def_path)
     seq = [0]
+    shas = {}
 
     def agent_writes(step, tree, what):
         rc, _, err = human.run_in(o.agent_exec, "rm -rf %s && mkdir -p %s && tar -x -C %s -f -" % (q, q, q),
@@ -120,6 +121,7 @@ def main():
                               pull=not o.no_pull, where=o.build_where)
         except human.Refused as e:
             return None, str(e)
+        shas[img] = sha
         row(step + ".build", "PASS", "built from the approved copy in the %s in %ds, image %.1f MB sha256 %s"
             % (o.build_where, time.time() - t, os.path.getsize(img) / 1e6, sha[:12]))
         return img, None
@@ -127,7 +129,7 @@ def main():
     def deploy(step, h, img):
         t = time.time()
         try:
-            iid = human.deploy(img, o.human_exec, human.image_tag(h), o.run_args)
+            iid = human.deploy(img, o.human_exec, human.image_tag(h), o.run_args, sha=shas.get(img))
         except human.Refused as e:
             row(step + ".deploy", "FAIL", e)
             return None

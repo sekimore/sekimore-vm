@@ -422,13 +422,16 @@ def build(store, h, prefix, out_path, log_path, pull=True, timeout=1800, where="
         raise Refused("the build failed (rc %d): %s" % (rc, err.strip().splitlines()[-1][-200:] if err.strip() else ""))
     with open(out_path, "rb") as f:
         sha = hashlib.sha256(f.read()).hexdigest()
+    if sha == hashlib.sha256(b"").hexdigest():
+        raise Refused("the build produced no image")
     append_jsonl(store, "images.jsonl", {"hash": h, "image_sha256": sha, "tag": tag, "built_in": where,
                                          "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
     return sha
 
 
-def deploy(image_path, prefix, tag, run_args="", timeout=900):
-    """Load the image into the human VM and (re)start it as the container human-env. -> its image id."""
+def deploy(image_path, prefix, tag, run_args="", timeout=900, sha=None):
+    """Load the image into the human VM and (re)start it as the container human-env. -> its image id.
+    sha: the image tar's sha256 recorded at build time; the file is refused if it differs."""
     script = """set -eu
 docker load >&2
 docker rm -f human-env >/dev/null 2>&1 || true
@@ -437,6 +440,8 @@ docker inspect -f '{{.Image}}' human-env
 """ % (run_args, shlex.quote(tag))
     with open(image_path, "rb") as f:
         data = f.read()
+    if sha and hashlib.sha256(data).hexdigest() != sha:
+        raise Refused("the image file changed after the build (want %s)" % sha[:12])
     rc, out, err = run_in(prefix, script, stdin=data, timeout=timeout, limit=4096)
     if rc != 0:
         raise Refused("deploy failed (rc %d): %s" % (rc, err.strip()[-200:]))
@@ -470,6 +475,7 @@ def main():
     d.add_argument("--exec", required=True)
     d.add_argument("--tag", required=True)
     d.add_argument("--run-args", default="")
+    d.add_argument("--sha256", help="the image tar's sha256 from images.jsonl")
     hh = sub.add_parser("hash")
     hh.add_argument("dir")
     s = sub.add_parser("status")
@@ -486,7 +492,7 @@ def main():
         elif o.cmd == "build":
             print(build(o.store, o.hash, o.exec, o.out, o.log, pull=not o.no_pull))
         elif o.cmd == "deploy":
-            print(deploy(o.image, o.exec, o.tag, o.run_args))
+            print(deploy(o.image, o.exec, o.tag, o.run_args, o.sha256))
         elif o.cmd == "hash":
             print(tree_hash(read_tree(o.dir)))
         elif o.cmd == "status":

@@ -598,6 +598,10 @@ def analyze_command(cmd, idx, pipe, down_at, report, rules, state, depth, in_sub
                     return None
                 words = words[k + 1:]
                 words = words[:next((j for j, x in enumerate(words) if x.text in (";", "+")), len(words))]
+                if words and any("{}" in x.text for x in words) and \
+                        (words[0].text == "{}" or is_interp(basename(words[0].text)) or basename(words[0].text) in WRAPPERS):
+                    report(w0.off, REFUSE, "opaque", "find -exec runs the files it finds ({})")
+                    return None
                 continue
             # the wrapper's own options and arguments
             while words and (words[0].text.startswith("-") or assignment(words[0])
@@ -721,16 +725,20 @@ def analyze_command(cmd, idx, pipe, down_at, report, rules, state, depth, in_sub
         return basename(w.text) in state.written
 
     execbit = any("x" in a.text or re.fullmatch(r"[0-7]*[1357][0-7]*", a.text) for a in args)
-    if path_exec and (tracked(w0) or state.tainted):
+    # by path or by a bare name found on PATH (curl -o /usr/local/bin/tool …; tool)
+    if (path_exec and (tracked(w0) or state.tainted)) or (not path_exec and name in state.downloads):
         rep(REFUSE, "fetch-exec", "runs %s, which came from a download" % w0.text)
         return None
-    if path_exec and made(w0):
+    if made(w0):
         rep(REFUSE, "opaque", "runs %s, which the build wrote: its content is not a file of the definition" % w0.text)
         return None
-    if name == "chmod" and execbit and any(tracked(a) for a in args):
+    # install sets mode 755 unless told otherwise
+    if name == "install" and not any(a.text in ("-d", "--directory") for a in args):
+        execbit = not any(re.fullmatch(r"(-m|--mode=?)?[0-7]*[0246][0246][0246]", a.text) for a in args) or execbit
+    if name in ("chmod", "install") and execbit and any(tracked(a) for a in args):
         rep(REFUSE, "fetch-exec", "makes a downloaded file executable")
         return None
-    if name == "chmod" and execbit and any(made(a) for a in args):
+    if name in ("chmod", "install") and execbit and any(made(a) for a in args):
         rep(REFUSE, "opaque", "makes a file the build wrote executable: its content is not a file of the definition")
         return None
     if name == "cd" and any(tracked(a) for a in args):
@@ -740,7 +748,7 @@ def analyze_command(cmd, idx, pipe, down_at, report, rules, state, depth, in_sub
         return None
     if name in ("tar", "bsdtar", "unzip", "7z", "7za", "gunzip", "unxz", "bunzip2", "zstd", "cpio", "busybox"):
         if any(tracked(a) for a in args) or (idx > 0 and down_at is not None):
-            rep(WARN, "download", "%s unpacks a download; anything run from it later is refused" % name)
+            rep(REFUSE, "fetch-exec", "%s unpacks a download: the checker cannot follow what in it runs later" % name)
             state.tainted = True
         if any(a.text.startswith(("--to-command", "--checkpoint-action", "--use-compress-program", "-I", "--info-script", "--new-volume-script", "-F")) for a in args):
             rep(REFUSE, "opaque", "%s with an option that runs a command" % name)
@@ -757,8 +765,9 @@ def analyze_command(cmd, idx, pipe, down_at, report, rules, state, depth, in_sub
                                    or "hooksPath" in a.text or "url." in a.text for a in args):
             rep(REFUSE, "opaque", "git config that runs commands or rewrites URLs")
             return None
+        if sub in ("clone", "fetch", "pull", "archive", "submodule"):
+            rep(REFUSE, "fetch-exec", "git %s fetches a tree of files at build time: the checker cannot follow what in it runs later" % sub)
         if sub in GIT_FETCH:
-            rep(WARN, "download", "git %s fetches at build time; the contents are not reviewed" % sub)
             pos = [a for a in args if not a.text.startswith("-") and a.text != sub]
             if sub == "clone" and pos:
                 dest = pos[1].text if len(pos) > 1 else basename(pos[0].text)
@@ -935,8 +944,13 @@ def interp_command(name, args, cmd, idx, down_at, stdin_from_xargs, rep, report,
             analyze_shell(code.text, sub, rules, state, depth + 1)
         else:
             # the whole command line: modules (-MLWP::Simple, -r) count as well as the code
-            for lv, r, why in inline_code(" ".join(a.text for a in args)):
+            line = " ".join(a.text for a in args)
+            for lv, r, why in inline_code(line):
                 sub(0, lv, r, "%s: %s" % (name, why))
+            for b in sorted(state.downloads | state.written):
+                if b and re.search(r"(?<![\w.-])%s(?![\w.-])" % re.escape(b), line):
+                    sub(0, REFUSE, "fetch-exec", "%s: the code reads %s, a file that came from a download or that the build wrote" % (name, b))
+                    break
         return
     if script is not None:
         if not script.literal:
@@ -1409,6 +1423,12 @@ def check_dir(root, rules):
         if b.endswith((".sh", ".bash", ".py", ".pl", ".rb", ".js", ".mjs", ".cjs", ".ps1", ".php", ".lua")) or text.startswith("#!"):
             for ln, lv, r, why in script_hits(text, rules, ShellState(), b):
                 hits.add(rel, ln, lv, r, why)
+        else:
+            # any other file can still be run (RUN sh notes.txt): read it as shell, keeping only
+            # what is clearly a fetch-and-exec or decoding (the rest may be data)
+            for ln, lv, r, why in script_hits(text, rules, ShellState(), "x.sh"):
+                if lv == REFUSE and r in ("fetch-exec", "decode", "stdin-program"):
+                    hits.add(rel, ln, lv, r, "(read as shell) " + why)
     return hits
 
 

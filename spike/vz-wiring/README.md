@@ -378,6 +378,9 @@ HUMAN=1 ./run.sh                        # everything above, then step 11; asks y
 HUMAN=1 HUMAN_AUTO_APPROVE=1 ./run.sh   # TEST ONLY: approves without asking (marked in the summary)
 ```
 
+Step 11 adds about 5–10 minutes to the run (estimated: two cold builds in app-c with a base image pull
+and apt, two image transfers of some 50 MB through the Mac), plus the time you take to read.
+
 **The definition is a Dockerfile only** (the person's decision): no `devcontainer.json`, whose
 `initializeCommand` runs on the host and whose features are fetched scripts; dev is reached over
 Remote-SSH, so the Dev Containers extension is not needed. A `devcontainer.json` in the definition is refused.
@@ -439,9 +442,9 @@ not guessed.
 |---|---|---|---|
 | `base-image` | REFUSE | `FROM` and `COPY --from=<image>` outside the image allow list, or with a variable (`FROM $BASE`) | what the allowed image contains |
 | `base-unpinned` | WARN | a base image without `@sha256:` | |
-| `fetch-exec` | REFUSE | a download piped into an interpreter (`curl \| sh`, `wget -O- \| bash`, `\| python3 -`, through `tee`/`gunzip`/`xargs`/`busybox`), a download in `$(...)`, `` `...` `` or `<(...)` (`sh -c "$(curl …)"`, `bash <(curl …)`), `/dev/tcp`; a downloaded file (curl `-o`/`-O`, wget's default name, `> file`, `tee`, `git clone`, `ADD <url>`, also after `cp`/`mv`) that is run, sourced or `chmod +x`ed in any later RUN; anything run or built after a download is unpacked; inline code (`python -c`, `perl -e`, `node -e`) that both downloads and runs code | a download run under a name the checker cannot link to it (another path, a computed one), or run by code in another language; network code it has no marker for |
+| `fetch-exec` | REFUSE | a download piped into an interpreter (`curl \| sh`, `wget -O- \| bash`, `\| python3 -`, through `tee`/`gunzip`/`xargs`/`busybox`), a download in `$(...)`, `` `...` `` or `<(...)` (`sh -c "$(curl …)"`, `bash <(curl …)`), `/dev/tcp`; a downloaded file (curl `-o`/`-O`, wget's default name, `> file`, `tee`, `ADD <url>`, also after `cp`/`mv`/`dd`) that is run (by path or by bare name), given to an interpreter, `chmod +x`ed or `install`ed in any later RUN; unpacking a download, and `git clone`/`fetch`/`pull` (a fetched tree cannot be followed); inline code (`python -c`, `perl -e`, `node -e`) that downloads and runs code, or that names a downloaded or build-written file | a download whose name the checker cannot link to it (built from pieces, or moved by code in another language and then run under a new name); network code it has no marker for |
 | `stdin-program` | REFUSE | an interpreter that reads its program from a pipe (`... \| sh`, `(...) \| sh`, `xargs sh -c`) | |
-| `opaque` | REFUSE | what hides the command: a computed, quoted or glob command name (`$C`, `$a$b`, `c''url`, `\curl`, `c{u,}rl`), `eval`, `alias`, functions, `source`/`.` (except `/etc/os-release`), `trap`, `$IFS`, `${!x}`, `env -S`, `>(...)`, `case`, `sh -c "$X"`, an awk program with `system()`, `sed …/e`, git aliases and `core.sshCommand`, `tar --to-command`, `BASH_ENV` / `LD_PRELOAD` / `PROMPT_COMMAND` and the like; a downloader or interpreter copied or linked under another name; a file the build wrote (`echo … > f`, `sed -i`) that is then run | the same tricks inside a context script in a language other than shell; a renamed binary the checker has no name for (`cp /usr/bin/x /y` where x is not in its lists) |
+| `opaque` | REFUSE | what hides the command: `find -exec sh {}`; a computed, quoted or glob command name (`$C`, `$a$b`, `c''url`, `\curl`, `c{u,}rl`), `eval`, `alias`, functions, `source`/`.` (except `/etc/os-release`), `trap`, `$IFS`, `${!x}`, `env -S`, `>(...)`, `case`, `sh -c "$X"`, an awk program with `system()`, `sed …/e`, git aliases and `core.sshCommand`, `tar --to-command`, `BASH_ENV` / `LD_PRELOAD` / `PROMPT_COMMAND` and the like; a downloader or interpreter copied or linked under another name; a file the build wrote (`echo … > f`, `sed -i`) that is then run | the same tricks inside a context script in a language other than shell; a renamed binary the checker has no name for (`cp /usr/bin/x /y` where x is not in its lists) |
 | `decode` | REFUSE | `base64 -d`, `xxd -r`, `openssl`, `rev`, `printf '\x..'`, `echo -e '\NNN'`, `$'\x..'`, `pwsh -EncodedCommand`, `b64decode`/`fromhex`/`__import__` in inline code | an encoding it has no marker for |
 | `heredoc` | REFUSE | `RUN <<EOF`, `COPY <<EOF`, `<<<`: BuildKit reads here-documents, the legacy builder in the VMs does not, so the two would read the file differently (the body is checked too, for the reason) | |
 | `package-source` | REFUSE | `pip -i/--index-url/--extra-index-url/--find-links`, `git+`, URLs and `name @ url`; `npm` `github:`, `user/repo`, URLs, `.tgz`, `--registry`; `gem --source`, `cargo --git`, `conda -c`; apt sources (`sources.list*`, `add-apt-repository`, `apt-key`, keyrings), `.npmrc`, `pip.conf` (written by RUN or a `COPY` destination); `PIP_INDEX_URL` and the like; a computed package argument; the same in `requirements*.txt` and `package.json` | install scripts of packages from the allowed sources: `setup.py` of an sdist, npm `postinstall`, apt maintainer scripts run code by design (`package.json`'s own install scripts are a WARN) |
@@ -455,7 +458,9 @@ not guessed.
 | `download`, `url-host`, `env-path`, `startup-file`, `inline-code` | WARN | a fetch at build time; a URL outside the package sources; `PATH` and the like; writing `.bashrc`, `/etc/profile`, cron, systemd, git hooks (they run in the human VM); inline code that runs commands | |
 
 Every file of the definition is checked, not only the Dockerfile: shell scripts get the same shell
-rules, other languages the markers, `requirements*.txt` and `package.json` the package rules.
+rules, other languages the markers, `requirements*.txt` and `package.json` the package rules, and
+every other file is also read as shell for `fetch-exec`, `decode` and `stdin-program` (it may be run
+with `sh file`): a README that tells you to `curl … | sh` is refused too.
 `CMD`, `ENTRYPOINT` and `HEALTHCHECK` get the RUN rules: they run in the human VM.
 
 **What a pattern check can never prove.** Shell (and every interpreter a build can install) is a
