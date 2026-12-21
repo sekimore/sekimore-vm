@@ -4,6 +4,7 @@
 # "SPIKE <vm>.done ..." whatever happened.
 # Env (/etc/spike/env): SPIKE_VM LAN_MAC GW OTHER_APP OTHER_GW (lists) HOSTS MAC_LISTEN_PORT ALLOWED DENIED
 #   DEV_VSOCK CLONE_URL COMPOSE SHARE (and SHARE_*: share/share-setup.sh) SYNC (and SYNC_*: sync/sync-setup.sh)
+#   NAMES (and NAMES_*: names/names-setup.sh)
 #   MEM MEM_ZRAM MEM_ZRAM_MIB (Issue #8: mem-guest.sh)
 # shellcheck source=SCRIPTDIR/common.sh
 . /opt/spike/common.sh
@@ -180,6 +181,11 @@ if [ "${COMPOSE:-0}" = 1 ]; then
   fi
 fi
 # <<< clone-compose
+
+# NAMES=1 (Issue #5): the listener watcher, the vsock door for the host's proxy, the services
+if [ "${NAMES:-0}" = 1 ]; then
+  bash /opt/spike/names/names-setup.sh
+fi
 
 while read -r name usage; do
   res "mem.$name" INFO "$usage"

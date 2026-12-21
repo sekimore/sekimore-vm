@@ -6,6 +6,7 @@
 #   ./run.sh         run the spike, write results/<timestamp>/summary.md (next to this script)
 #   SHARE=1 ./run.sh also mount app-a's work folder over NFS as this user (Issue #4, share.sh)
 #   SYNC=1 ./run.sh  instead sync app-a's work folder with a folder on the Mac (Issue #14, sync.sh)
+#   NAMES=1 ./run.sh also open the VMs' services from the Mac by name (Issue #5, names.sh)
 #   HUMAN=1 ./run.sh also build the human VM's environment from the agent's reviewed definition (Issue #9, human.sh)
 #   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
 #   MEM=1 ./run.sh   also measure what macOS gets back from idle app VMs: balloon, drop_caches,
@@ -32,6 +33,8 @@ APP_TIMEOUT=${APP_TIMEOUT:-4200}
 [ "${SHARE:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SHARE:-10800}
 # SYNC=1 adds sync/sync-setup.sh's own worst case (~1900s)
 [ "${SYNC:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SYNC:-6400}
+# NAMES=1 adds names/names-setup.sh's own worst case (~700s)
+[ "${NAMES:-0}" = 1 ] && APP_TIMEOUT=$((APP_TIMEOUT + 900))
 LISTEN_PORT=18080
 # a large file on an allowed domain for the throughput rows (~38 MB; changes only at point releases)
 NET_URL=${NET_URL:-https://deb.debian.org/debian/dists/trixie/main/Contents-all.gz}
@@ -39,7 +42,7 @@ export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
-export SHARE=${SHARE:-0} SYNC=${SYNC:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0}
+export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0}
 # MEM=1: app-c's memory (less memory + zram), also read by kit.py
 export MEM_SMALL_MEM=${MEM_SMALL_MEM:-1536}
 # The gw VM's WAN (Issue #12): gvproxy, a user-space NAT whose flows leave from a process on the
@@ -54,6 +57,8 @@ MAC_LO_PORT=18081
 . "$HERE/share.sh"
 # shellcheck source=sync.sh
 . "$HERE/sync.sh"
+# shellcheck source=names.sh
+. "$HERE/names.sh"
 # shellcheck source=mem.sh
 . "$HERE/mem.sh"
 # shellcheck source=human.sh
@@ -111,6 +116,7 @@ stop_vms() {
 clean() {
   share_cleanup
   sync_cleanup
+  names_cleanup
   mem_cleanup
   stop_vms
   if [ -d "$W" ]; then
@@ -226,6 +232,7 @@ summary() {
     echo "- gateway image: $GW_IMAGE"
     echo "- gw VM WAN: ${WAN_DESC:-$WAN_WHAT}"
     echo "- VM image: $(cat "$W/image/image.txt" 2>/dev/null)"
+    [ "$NAMES" = 1 ] && echo "- NAMES=1 (Issue #5): services in the app VMs by name, proxy on 127.0.0.1"
     echo
     echo "| step | result | detail |"
     echo "|---|---|---|"
@@ -246,6 +253,7 @@ finish() {
   note "stopping the VMs"
   share_cleanup   # before the VMs: a mount whose server is gone hangs
   sync_cleanup
+  names_cleanup
   mem_cleanup
   stop_vms
   collect
@@ -256,6 +264,7 @@ finish() {
   elif [ "$MEM" = 1 ]; then echo "Paste $R/summary.md into Issue #8 (and #7); $R/mem-samples.tsv has every sample."
   elif [ "$HUMAN" = 1 ]; then echo "Paste $R/summary.md into Issue #9 (and #7)."
   else echo "Paste $R/summary.md into Issue #7."; fi
+  [ "$NAMES" = 1 ] && echo "For Issue #5: the same summary.md, and what the browsers did ($R/names-browser.md)."
   [ "$WAN" = gvproxy ] && echo "For Issue #12 (a VPN on the Mac): the same summary.md and $R/gvproxy.log, and whether the VPN was up."
   exit $rc
 }
@@ -338,9 +347,10 @@ if [ "$SYNC" = 1 ]; then
   case " $APPS " in *" app-a "*) ;; *) die "SYNC=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
   hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"
 fi
+[ "$NAMES" = 1 ] && hres prereq.names INFO "NAMES=1: $NAMES_PORTS in each app VM, proxy on 127.0.0.1:$NAMES_PROXY_PORT and the service ports"
 [ "$HUMAN" = 1 ] && human_prereq
 if [ "$MEM" = 1 ]; then
-  [ "$SHARE" = 1 ] || [ "$SYNC" = 1 ] && die "MEM=1 runs alone (not with SHARE=1 or SYNC=1)"
+  [ "$SHARE" = 1 ] || [ "$SYNC" = 1 ] || [ "$NAMES" = 1 ] && die "MEM=1 runs alone (not with SHARE=1, SYNC=1 or NAMES=1)"
   mem_prepare
 fi
 # vfkit binds its own end of gvproxy's socket as run/vfkit-<pid>-<rand>.sock (at most this long)
@@ -348,7 +358,7 @@ for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.so
   [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
 done
 for vm in $APPS; do
-  for port in 22 2222 2049 20048 7000; do
+  for port in 22 2222 2049 20048 7000 "$NAMES_VSOCK"; do
     s="$W/run/$vm-$port.sock"
     [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
   done
@@ -568,6 +578,7 @@ fi
 note "5. starting the app VMs"
 [ "$SHARE" = 1 ] && share_prepare
 [ "$SYNC" = 1 ] && sync_prepare
+[ "$NAMES" = 1 ] && names_prepare
 for wn in $WIRES; do
   vm=app-${wn%%:*}; n=${wn#*:}
   extra=
@@ -697,6 +708,8 @@ for vm in $VMS; do
   fi
 done
 
+# before share / sync: those stop app-a at their end
+[ "$NAMES" = 1 ] && names_run
 [ "$SHARE" = 1 ] && share_run
 [ "$SYNC" = 1 ] && sync_run
 [ "$MEM" = 1 ] && mem_run
@@ -720,6 +733,7 @@ echo
 echo "Remote-SSH: add this line at the top of ~/.ssh/config, then connect VS Code to spike-dev-a"
 echo "(set \"remote.SSH.localServerDownload\": \"always\"; the gateway does not allow the VS Code server download):"
 echo "  Include $W/ssh/config"
+[ "$NAMES" = 1 ] && { echo; names_browser_note; }
 if [ -t 0 ]; then
   printf '\nThe VMs are still running. Press Enter to stop them. '
   read -r _

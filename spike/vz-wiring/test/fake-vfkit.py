@@ -173,6 +173,15 @@ for d in devs:
         agent = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "guest", "sync", "sync.py"),
                                   "agent", "--unix", d.split("socketURL=", 1)[1].split(",")[0], "--base", base,
                                   "--trash", base + "-trash"])
+names_agent = None
+for d in devs:
+    if os.environ.get("NAMES") == "1" and d.startswith("virtio-vsock,port=%s," % os.environ.get("NAMES_VSOCK", "7100")):
+        # NAMES=1: a stand-in names-agent.py on the socket (test/fake-names-agent.py)
+        import subprocess
+        sock = d.split("socketURL=", 1)[1].split(",")[0]
+        names_agent = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake-names-agent.py"),
+                                        "--unix", sock, "--vm", vm, "--late-file", os.path.join(os.path.dirname(sock), "names-late-" + vm),
+                                        "--log", os.path.join(os.path.dirname(sock), "names-requests-" + vm)])
 
 
 def say(f, line):
@@ -211,6 +220,9 @@ with open(serial, "ab") as f:
         if os.environ.get("SYNC") == "1" and vm == "app-a":
             say(f, "RESULT app-a.sync.agent PASS sync.py agent on a unix socket (fake)")
             say(f, "app-a.sync.ready status=ok")
+        if os.environ.get("NAMES") == "1":
+            say(f, "RESULT %s.names.detect.web PASS seen 0.20s after docker run returned (fake)" % vm)
+            say(f, "%s.names.ready status=ok" % vm)
         if vm == "app-b":
             say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
         if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish
@@ -225,6 +237,8 @@ while not stop:
     time.sleep(0.2)
 if agent:
     agent.kill()
+if names_agent:
+    names_agent.kill()
 if wan:
     os.unlink(wan.getsockname())
 if rest_sock:

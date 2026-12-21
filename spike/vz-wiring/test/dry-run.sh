@@ -213,6 +213,34 @@ check "sync: logs kept, no host process left" '[ -s "$R7/sync-folders.log" ] && 
 chmod 555 "$W/sync/app-a-build" 2>/dev/null
 check "sync: the agent left no temp files" '! find "$fv" -name ".sekimore-sync-*" | grep -q .'
 
+# NAMES=1 (Issue #5), two app VMs: the stand-in vfkit serves test/fake-names-agent.py on each
+# app VM's vsock 7100 socket; the proxy, curl (the real one) and names.py check run for real
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e
+FAKE_NO_SPIKE_LOG=1 NAMES=1 SPIKE_WIRES="a b" bash "$kit/run.sh" < /dev/null > "$tmp/outn.log" 2>&1
+set -e
+SN=$(find "$RS" -name summary.md | sort | tail -1)
+RN=$(dirname "$SN")
+check "names: summary line" 'grep -q "^- NAMES=1 (Issue #5)" "$SN" && grep -q "For Issue #5" "$tmp/outn.log"'
+check "names: vsock 7100 on each app VM, not on gw" 'grep -q "virtio-vsock,port=7100,socketURL=$W/run/app-a-7100.sock,connect" "$RN/vfkit-app-a.cmd" && grep -q "port=7100" "$RN/vfkit-app-b.cmd" && ! grep -q "port=7100" "$RN/vfkit-gw.cmd"'
+check "names: app seed carries names/ and NAMES_*" 'python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);f={x[\"path\"]:base64.b64decode(x[\"content\"]).decode() for x in d[\"write_files\"]};assert \"/opt/spike/names/names-agent.py\" in f and \"/opt/spike/names/web.conf\" in f;e=f[\"/etc/spike/env\"];assert \"NAMES=\x271\x27\" in e and \"NAMES_VSOCK=\x277100\x27\" in e and \"NAMES_PORTS=\x27web:18480\" in e, e" "$W/vm/app-b/seed/user-data"'
+check "names: proxy started on 127.0.0.1" 'grep -q "^| names.proxy.start | PASS | listening on 127.0.0.1:18479 127.0.0.1:18480" "$SN"'
+check "names: each name of each project by Host header" '[ $(grep -c "^| names.curl.app-[ab].\(web\|dev\|v6\) | PASS |" "$SN") = 6 ]'
+check "names: routed to the right VM" 'grep -q "^| names.curl.app-b.web | PASS | .*web on app-b 18480 host=web.app-b.localhost:18480" "$SN"'
+check "names: .test through the PAC proxy" '[ $(grep -c "^| names.pac.app-[ab].\(web\|dev\|v6\) | PASS |" "$SN") = 6 ] && grep -q "^| names.pac.file | PASS |" "$SN"'
+check "names: refusals" 'for s in unknown-host unknown-project unknown-name wrong-port ip-host userinfo no-host two-hosts connect connect-other connect-service-port absolute-ip absolute-other absolute-on-service-port chunked two-lengths vmroot; do grep -q "^| names.deny.$s | PASS |" "$SN" || exit 1; done'
+check "names: one request per proxy connection: the second never reached a VM" 'grep -q "^| names.one-request-per-connection | PASS | .*1 response(s)" "$SN" && grep -q "^GET /?one-request-check-1 " "$W/run/names-requests-app-a" && ! grep -q "one-request-check-2" "$W"/run/names-requests-*'
+check "names: not on the LAN address" '[ $(grep -c "^| names.lan.[0-9]* | PASS | refused" "$SN") = 6 ]'
+check "names: gw VM does not reach the proxy (gvproxy)" 'grep -q "^| names.gw-loopback | PASS |" "$SN"'
+check "names: a late listener seen from the Mac" 'grep -q "^| names.detect.late | PASS | app-a: a new listener in dev on 18485 seen" "$SN" && grep -q "^| names.curl.app-a.late | PASS |" "$SN"'
+check "names: parallel requests and throughput" 'grep -q "^| names.parallel | PASS | 16 requests" "$SN" && grep -q "^| names.throughput | INFO | [0-9]* Mbit/s (2.1 MB" "$SN"'
+check "names: the proxy connected only to the VMs sockets, bound 127.0.0.1 only" 'grep -q "^| names.audit.connect | PASS |" "$SN" && grep -q "^| names.audit.bind | PASS | 6 binds" "$SN"'
+check "names: Domain= dropped from /set by default" '[ $(grep -c "^| names.cookie-domain.app-[ab] | PASS | Set-Cookie from /set: hdr_host_only_app-[ab]=1; Path=/ hdr_project_app-[ab]=1; Path=/ hdr_domain_app-[ab]=1; Path=/ |" "$SN") = 2 ]'
+check "names: guest rows and ready" 'grep -q "^| app-b.names.detect.web | PASS |" "$SN" && grep -q "^| names.app-b.ready | PASS |" "$SN"'
+check "names: no FAIL in the names rows" '! grep -q "^| names\.[^|]* | FAIL |" "$SN"'
+check "names: browser note written, proxy stopped" 'grep -q "web.app-b.localhost:18480/" "$RN/names-browser.md" && ! pgrep -f "names.py proxy --config $W/" >/dev/null'
+check "names: no stand-in agent left" '! pgrep -f "fake-names-agent.py --unix $W" >/dev/null'
+grep "^| names\.[^|]* | FAIL |" "$SN" > "$tmp/names-fails.txt" || true
 # MEM=1 (Issue #8): vfkit's source (a stand-in tree with the lines vfkit-balloon.patch touches)
 # is "downloaded", patched and built with shims/go; app-a runs that build with a balloon and a
 # REST socket (fake-vfkit.py serves /vm/balloon), app-c gets less memory and zram; mem.py samples
@@ -291,6 +319,8 @@ S11=$(find "$RS" -name summary.md | sort | tail -1)
 check "mem: a failed go build is an INFO row with go's last line" 'grep -q "^| mem.balloon.vfkit | INFO | no balloon target control (go build failed: pkg/rest/vf/balloon.go:9:2: fake compile error)" "$S11"'
 set +e; MEM=1 SYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/out12.log" 2>&1; rc12=$?; set -e
 check "mem: not together with SYNC=1" '[ $rc12 = 1 ] && grep -q "MEM=1 runs alone" "$tmp/out12.log"'
+set +e; MEM=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/out13.log" 2>&1; rc13=$?; set -e
+check "mem: not together with NAMES=1" '[ $rc13 = 1 ] && grep -q "MEM=1 runs alone" "$tmp/out13.log"'
 
 # HUMAN=1 (Issue #9): stand-ins for the three VMs: a local directory as the agent's work folder
 # (sh -c), test/human-shims/docker for the build VM's and the human VM's docker
@@ -328,6 +358,8 @@ set +e; HUMAN=1 SPIKE_WIRES="a b" bash "$kit/run.sh" < /dev/null > "$tmp/outh4.l
 check "human: needs app-c" '[ $rch4 = 1 ] && grep -q "HUMAN=1 needs app-a, app-b and app-c" "$tmp/outh4.log"'
 set +e; HUMAN=1 MEM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh5.log" 2>&1; rch5=$?; set -e
 check "human: refused together with MEM=1" '[ $rch5 = 1 ] && grep -q "HUMAN=1 and MEM=1" "$tmp/outh5.log"'
+set +e; HUMAN=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh6.log" 2>&1; rch6=$?; set -e
+check "human: refused together with NAMES=1" '[ $rch6 = 1 ] && grep -q "HUMAN=1 and NAMES=1" "$tmp/outh6.log"'
 
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
@@ -335,7 +367,7 @@ mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"
 set +e; SPIKE_WORK=$tmp/notours bash "$kit/run.sh" clean > /dev/null 2>&1; set -e
 check "clean refuses a dir without the marker" '[ -f "$tmp/notours/keep" ]'
 
-if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null
+if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null; echo "--- names FAIL rows"; cat "$tmp/names-fails.txt" 2>/dev/null
   echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null; fi
 echo "dry run: $fails failed"
 [ $fails = 0 ]

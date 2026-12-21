@@ -18,6 +18,7 @@ human_prereq() {
   [ "$SHARE" = 1 ] && die "HUMAN=1 and SHARE=1: run one at a time"
   [ "$SYNC" = 1 ] && die "HUMAN=1 and SYNC=1: run one at a time"
   [ "${MEM:-0}" = 1 ] && die "HUMAN=1 and MEM=1: run one at a time"
+  [ "${NAMES:-0}" = 1 ] && die "HUMAN=1 and NAMES=1: run one at a time"
   for _v in $HU_AGENT $HU_HUMAN $HU_BUILD; do
     case " $APPS " in *" $_v "*) ;; *) die "HUMAN=1 needs $HU_AGENT, $HU_HUMAN and $HU_BUILD (SPIKE_WIRES unset or \"a b c\")" ;; esac
   done
