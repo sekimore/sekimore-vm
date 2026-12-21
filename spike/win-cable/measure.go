@@ -301,7 +301,7 @@ func (m *measurer) isolation(vms []vmRef, probes string) {
 			// do enter the cable: without it they fail in the guest with "network unreachable"
 			// and a relay that leaked to the LAN would still pass
 			o, _, err := m.exec(v, fmt.Sprintf(
-				"command -v ping >/dev/null || echo no-ping; ip route add default via %s dev cable0 && echo route-added; "+
+				"command -v ping >/dev/null || echo no-ping; ip route replace default via %s dev cable0 && echo route-added; "+
 					"ping -c 1 -W 2 %s >/dev/null 2>&1 && echo ping-ok; timeout 4 bash -c 'exec 3<>/dev/tcp/%s/%s' 2>/dev/null && echo tcp-ok; "+
 					"ip route del default via %s dev cable0; echo done",
 				peerOf(m, v).ip, ip, ip, port, peerOf(m, v).ip), 20*time.Second)

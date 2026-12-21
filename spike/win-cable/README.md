@@ -45,7 +45,9 @@ cable the VMs' only link?
 
 ## Run
 
-Once, as admin: turn on the Windows Hypervisor Platform (OpenVMM's WHP backend), then reboot.
+Once, as admin: turn on the Windows Hypervisor Platform (OpenVMM's WHP backend), then reboot. The
+feature name is unverified; the run records `VirtualMachinePlatform`, `HypervisorPlatform` and
+Hyper-V as `host.feature.*` rows.
 
 ```
 Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform

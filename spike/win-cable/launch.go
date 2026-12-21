@@ -51,7 +51,12 @@ func runLaunch(args []string) (int, error) {
 	}
 	r.Close()
 	if *pidfile != "" {
-		if err := os.WriteFile(*pidfile, []byte(fmt.Sprintf("%d\n", cmd.Process.Pid)), 0o644); err != nil {
+		// written whole, then renamed: the reader polls for the file and must not see it half-written
+		err := os.WriteFile(*pidfile+".tmp", []byte(fmt.Sprintf("%d\n", cmd.Process.Pid)), 0o644)
+		if err == nil {
+			err = os.Rename(*pidfile+".tmp", *pidfile)
+		}
+		if err != nil {
 			cmd.Process.Kill()
 			return -1, err
 		}
