@@ -76,6 +76,17 @@ def inspect(root, markers):
             rc, out, err = git(cwd, "fsck", "--full", "--no-dangling", "--no-progress", timeout=900)
             fscked[common] = None if rc == 0 else first(err + " " + out, 300) or "rc %d" % rc
             e["fsck"] = fscked[common]
+            if e["fsck"]:
+                # which packs do not verify (a .pack and an .idx of different gc runs)
+                bad = []
+                pd = os.path.join(common, "objects", "pack")
+                for f in sorted(os.listdir(pd)) if os.path.isdir(pd) else []:
+                    if f.endswith(".idx"):
+                        rc2, _, err2 = git(cwd, "verify-pack", os.path.join(pd, f))
+                        if rc2 != 0:
+                            bad.append("%s: %s" % (f[:16], first(err2, 80)))
+                e["packs_bad"] = bad
+                e["packs"] = sorted(os.listdir(pd)) if os.path.isdir(pd) else []
             rc, out, err = git(cwd, "worktree", "prune", "--dry-run", "-v")
             e["prune"] = first(out + err, 300)
         rc, out, err = git(cwd, "ls-files", "-s")

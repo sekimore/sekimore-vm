@@ -16,6 +16,11 @@ timed commands drop to --uid (the folder's user); cold-cache commands (remount, 
   gitshare-bench.py poll (--file F | --cmd C) [--timeout 90]
                                                  print the wall time at which the output changes
   gitshare-bench.py evict ROOT                   drop ROOT's files from the page cache (fadvise)
+  two VMs on one folder (run on both at once; the host compares):
+  gitshare-bench.py churn ROOT --side S [--seconds 60]   random commit/checkout/rebase/gc/worktree
+  gitshare-bench.py verify ROOT                  fsck, refs that do not resolve, leftover *.lock
+  gitshare-bench.py excl PATH --start T [--rounds 50]    O_EXCL creates at agreed moments
+  gitshare-bench.py inotify-wait DIR [--timeout 5]       does a write by the other VM fire inotify
 
 Rows: "<prefix>.time.<op>.<label> INFO median=<ms>ms runs=<ms,...>" (--prefix, default gitshare).
 The fsmonitor hook must be the trusted side's own config (-c / GIT_CONFIG_COUNT), never the
@@ -292,10 +297,17 @@ def cmd_watcher(a):
 HOOK = """#!/bin/bash
 # fsmonitor hook, protocol v2: $1 = 2, $2 = token. Asks the watcher on the side that owns the
 # files what changed under this working tree (git runs the hook at the top of the working tree).
+# Each reported file is opened once: on NFS, open() revalidates the client's cached attributes
+# (close-to-open), so git's lstat sees the new size and mtime even with a long actimeo.
 [ "$1" = 2 ] || exit 1
 exec 3<>/dev/tcp/%s/%d || exit 1
 printf 'since %%s %%s\\n' "$2" "$PWD" >&3
-cat <&3
+IFS= read -r -d '' tok <&3 || exit 1
+printf '%%s\\0' "$tok"
+while IFS= read -r -d '' p <&3; do
+  case $p in /|*/) ;; *) : < "$p" 2>/dev/null ;; esac
+  printf '%%s\\0' "$p"
+done
 """
 
 
@@ -306,9 +318,75 @@ def cmd_write_hook(a):
     print(a.path)
 
 
+# --- two VMs on one folder (virtio-fs): run on both at once, the host compares --------------------
+CHURN = [
+    "echo c$RANDOM >> app/p1/f1.txt && git commit -qam churn",
+    "git checkout -q -B churn-$SIDE && echo s$RANDOM >> app/p2/f2.txt && git commit -qam side && git checkout -q main",
+    "git rebase -q main churn-$SIDE 2>/dev/null; git checkout -q main",
+    "git gc -q",
+    "git worktree add -q -f .work/worktrees/churn-$SIDE-$RANDOM 2>/dev/null; "
+    "for w in .work/worktrees/churn-$SIDE-*; do git worktree remove --force $w; done",
+    "git status --porcelain >/dev/null",
+]
+
+
+def cmd_churn(a):
+    env = user_env(a.uid, ["SIDE=%s" % a.side])
+    end, n, errs, kinds = time.time() + a.seconds, 0, 0, {}
+    while time.time() < end:
+        c = random.choice(CHURN)
+        p = sh(c, a.root, env, a.uid)
+        n += 1
+        if p.returncode != 0:
+            errs += 1
+            e = p.stderr.decode("utf-8", "replace")
+            k = "index.lock" if "index.lock" in e else "ref lock" if "lock" in e else "other"
+            kinds[k] = kinds.get(k, 0) + 1
+    print("ops=%d errors=%d %s" % (n, errs, " ".join("%s=%d" % kv for kv in sorted(kinds.items()))))
+
+
+def cmd_verify(a):
+    """fsck, refs that do not resolve, leftover *.lock files under .git."""
+    env = user_env(a.uid, [])
+    p = sh("git fsck --full --no-dangling --no-progress", a.root, env, a.uid)
+    q = sh("git for-each-ref --format='%(objectname) %(refname)' | while read o r; do "
+           "git cat-file -e $o 2>/dev/null || echo $r; done", a.root, env, a.uid)
+    locks = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(a.root, ".git")) for f in fs if f.endswith(".lock")]
+    bad = q.stdout.decode().split()
+    print("fsck=%s wrong_refs=%d locks=%d %s" % (
+        "ok" if p.returncode == 0 else "errors", len(bad), len(locks),
+        (p.stderr.decode()[-120:] + " " + " ".join(bad[:3] + locks[:3])).strip().replace("\n", " ")))
+
+
+def cmd_excl(a):
+    """O_CREAT|O_EXCL on the same names at the same moments from both VMs: 1 = this side won."""
+    out = []
+    for i in range(a.rounds):
+        t = a.start + i * a.gap
+        while time.time() < t:
+            pass
+        try:
+            os.close(os.open("%s.%d" % (a.path, i), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            out.append("1")
+        except OSError:
+            out.append("0")
+    print("".join(out))
+
+
+def cmd_inotify_wait(a):
+    """Wait for any event on DIR (one level); print the delay from --since, or none."""
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    fd = libc.inotify_init1(0)
+    libc.inotify_add_watch(fd, a.dir.encode(), MASK)
+    print("ready", flush=True)
+    import select
+    r, _, _ = select.select([fd], [], [], a.timeout)
+    print("event %.3f" % time.time() if r else "none", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="sub", required=True)
     p = sub.add_parser("suite")
     p.add_argument("root")
     p.add_argument("--label", required=True)
@@ -340,14 +418,31 @@ def main():
     p.add_argument("path")
     p.add_argument("host")
     p.add_argument("port", type=int, nargs="?", default=7999)
+    p = sub.add_parser("churn")
+    p.add_argument("root")
+    p.add_argument("--side", required=True)
+    p.add_argument("--seconds", type=float, default=60)
+    p.add_argument("--uid", type=int, default=1000)
+    p = sub.add_parser("verify")
+    p.add_argument("root")
+    p.add_argument("--uid", type=int, default=1000)
+    p = sub.add_parser("excl")
+    p.add_argument("path")
+    p.add_argument("--start", type=float, required=True)
+    p.add_argument("--rounds", type=int, default=50)
+    p.add_argument("--gap", type=float, default=0.2)
+    p = sub.add_parser("inotify-wait")
+    p.add_argument("dir")
+    p.add_argument("--timeout", type=float, default=5)
     p = sub.add_parser("evict")
     p.add_argument("root")
     a = ap.parse_args()
-    if a.cmd == "evict":
+    if a.sub == "evict":
         print("evicted %d files" % evict(a.root))
     else:
         {"suite": cmd_suite, "prepare": cmd_prepare, "mktar": cmd_mktar, "poll": cmd_poll,
-         "watcher": cmd_watcher, "write-hook": cmd_write_hook}[a.cmd](a)
+         "watcher": cmd_watcher, "write-hook": cmd_write_hook, "churn": cmd_churn, "verify": cmd_verify,
+         "excl": cmd_excl, "inotify-wait": cmd_inotify_wait}[a.sub](a)
 
 
 if __name__ == "__main__":

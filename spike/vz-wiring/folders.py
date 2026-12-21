@@ -346,10 +346,19 @@ class Sync(Driver):
                 continue
             g = gv["cls"].get(p) if gv else None
             if g and g[0] == "object" and not self._git_gone(p, gv):
-                # objects are immutable: the same name holds the same object, whatever its bytes; a
-                # deletion (gc) stays on its side, so no ref anywhere loses its object
-                if V is not None and H is not None or B is not None:
+                # objects are immutable: the same name holds the same object, whatever its bytes.
+                # A union: one missing on a side is copied there, also after a gc deleted it (packed
+                # or pruned it): a ref on its way may still need it (a gc --prune=now there before
+                # the ref arrived). The copy is harmless; that side's next gc drops it again.
+                if V is not None and H is not None:
                     continue
+                if V is not None and V[0] == "f":
+                    acts.append(("host", p, V, None))
+                elif H is not None and H[0] == "f":
+                    acts.append(("vm", p, H, None))
+                continue
+            if g and g[0] == "packed" and not self._git_gone(p, gv) and (V is not None and H is not None or B is not None):
+                continue  # each side's own, once both have one
             if self.direction == "vm-to-host":
                 acts.append(("host", p, V, H))
                 continue
@@ -495,12 +504,22 @@ class Sync(Driver):
         objs = {cls[a[1]][2] for a in acts if a[1] in cls and cls[a[1]][0] == "object"}
         paths = {a[1] for a in acts}
         out, wait = [], 0
+        packed = {}  # (side, git dir): the ref names in its packed-refs
         for a in acts:
             p = a[1]
             g = cls.get(p)
             if g and not self._git_gone(p, gv):
                 isfile = any(x is not None and x[0] == "f" for x in a[2:4])
-                if g[0] == "ref" and isfile and (g[2] in gv["locked"] or g[2] in objs):
+                if g[0] == "ref" and a[2] is None and a[3] is not None and a[3][0] == "f" and p != g[1] + "/HEAD":
+                    # a loose ref gone on the other side: deleted, or only packed there (gc)
+                    other = "vm" if a[0] == "host" else "host"
+                    gd = core.git_common(p)
+                    k = (other, gd)
+                    if k not in packed:
+                        packed[k] = self._packed_names(other, gd + "/packed-refs")
+                    if p[len(gd) + 1:] in packed[k]:
+                        continue
+                if g[0] in ("ref", "packed") and isfile and (g[2] in gv["locked"] or g[2] in objs):
                     wait += 1
                     continue
                 if g[0] == "object" and p.endswith(".idx") and p[:-4] + ".pack" in paths:
@@ -510,6 +529,16 @@ class Sync(Driver):
         for p, (side, k) in sorted(gv["local_gone"].items()):
             out.append((side, p, None, k))
         return out, wait
+
+    def _packed_names(self, side, p):
+        """The ref names in one side's packed-refs (a set; empty when there is none)."""
+        b = self._vm_read(p, 64 << 20) if side == "vm" else self._host_read(p, 64 << 20)
+        out = set()
+        for line in (b or b"").decode("utf-8", "replace").splitlines():
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and not line.startswith(("#", "^")):
+                out.add(parts[1].strip())
+        return out
 
     def _vm_read(self, p, limit=4096):
         self.link.send({"op": "get", "root": self.vm, "paths": [p]})
@@ -543,7 +572,7 @@ class Sync(Driver):
         Returns (ready, a correction of the pending count)."""
         cls = gv["cls"]
         out, wait = [], 0
-        packing = {cls[a[1]][2] for a in acts if a[1] in cls and a[1].endswith("/packed-refs") and a not in ready}
+        packing = {cls[a[1]][2] for a in acts if a[1] in cls and cls[a[1]][0] == "packed" and a not in ready}
         diverged = []
         for a in ready:
             side, p, V, H = a
@@ -750,7 +779,7 @@ class Sync(Driver):
             if self.git == "aware":
                 for f in files:
                     g = core.git_class(f["path"])
-                    if g and (g[0] == "ref" or f["path"] in self._src):
+                    if g and (g[0] in ("ref", "packed") or f["path"] in self._src):
                         f["git"] = True  # written under git's lock, then the indexes follow HEAD
 
             def chunks(batch=batch):

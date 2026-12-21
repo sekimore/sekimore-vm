@@ -114,6 +114,8 @@ class Workload:
         self.dropped = set()    # common dirs deleted on purpose (a clone removed)
         self.stop = threading.Event()
         self.n = 0
+        self.oplog = []
+        self.t0 = time.time()
 
     def uid(self, who):
         with self.lock:
@@ -122,9 +124,12 @@ class Workload:
 
     def run(self, side, cmd, repo=None, common=None, marker=None, timeout=120):
         who = "ai" if side == "sandbox" else "person"
+        t0 = time.time()
         rc, out, err = vm(side, GITENV % (who, who, who, who) + "cd %s && %s" % (shlex.quote(W()), cmd), timeout)
         with self.lock:
             self.ops += 1
+            if "status --porcelain" not in cmd:
+                self.oplog.append("%.1f-%.1f %s rc%d %s" % (t0 - self.t0, time.time() - self.t0, side, rc, cmd[-90:]))
             if rc != 0:
                 key = " ".join(err.strip().splitlines()[-1].split()[:6]) if err.strip() else "rc %d" % rc
                 self.errors[key] = self.errors.get(key, 0) + 1
@@ -461,7 +466,7 @@ def judge(wl, ins, settled, paused, conv):
                 hit("open", "%s %s: %s" % (s, r, e["open"]))
                 continue
             if e.get("fsck"):
-                hit("fsck", "%s %s: %s" % (s, r, e["fsck"]))
+                hit("fsck", "%s %s: %s%s" % (s, r, e["fsck"], " packs that do not verify: %s" % e["packs_bad"] if e.get("packs_bad") else ""))
             if e.get("index"):
                 hit("index", "%s %s: %s" % (s, r, e["index"]))
             if e.get("prune") and "Removing" in e["prune"]:
@@ -501,7 +506,7 @@ def judge(wl, ins, settled, paused, conv):
             hit("diverged-visible", "%s: %d refs, e.g. %s" % (r or ".", len(vis), vis[0]))
         diff = [x for x in diff if x not in vis]
         if diff:
-            hit("refs-differ", "%s: %d refs, e.g. %s" % (r or ".", len(diff), diff[0]))
+            hit("refs-differ", "%s: %d refs, e.g. %s %s / %s" % (r or ".", len(diff), diff[0], ra.get(diff[0]), rb.get(diff[0])))
     for common, ms in wl.markers.items():
         if common in wl.dropped:
             continue
@@ -548,11 +553,21 @@ def trial(i, scenario, rnd):
         conv = str(e)
     ins = {s: inspect(s, wl.markers) for s in SIDES}
     kinds = judge(wl, ins, settled, paused, conv)
+    diag = {}
+    if "fsck" in kinds or "lost-commit" in kinds:
+        # what the sync replaced or deleted inside .git: the relay's history, each VM's trash
+        for s in SIDES:
+            h = os.path.join(state(s), "work", "history")
+            diag["history-" + s] = sorted(os.path.relpath(os.path.join(d, f), h) for d, _, fs in os.walk(h)
+                                          for f in fs if "/.git/" in "/" + os.path.relpath(os.path.join(d, f), h))[:200]
+            rc, out, _ = vm(s, "cd %s 2>/dev/null && find . -path '*.git/*' -type f | sort | head -200" % shlex.quote(A.vm_trash))
+            diag["trash-" + s] = out.split()
     rec = {"trial": i, "variant": A.variant, "scenario": scenario, "seconds": round(time.time() - t0, 1),
            "settle": None if settled is None else round(settled, 1), "ops": wl.ops,
            "commits": sum(len(v) for v in wl.markers.values()), "git_errors": wl.errors,
            "kinds": {k: v[:5] for k, v in kinds.items()}, "counts": {k: len(v) for k, v in kinds.items()},
-           "conflict_copies": conflict_kinds(kinds.get("conflict-copy", [])),
+           "conflict_copies": conflict_kinds(kinds.get("conflict-copy", [])), "diag": diag,
+           "ops_log": wl.oplog[-80:] if diag else [],
            "base_entries": nbase}
     return rec
 

@@ -167,10 +167,14 @@ def git_class(path):
     """How the git-aware sync treats a path: None (not inside a .git directory: synced as any file),
     or (kind, root, top): root is the git directory holding it (".git", ".git/modules/<name>",
     ".git/worktrees/<id>", at any depth), top the outermost of those (".../.git"). Kinds:
-      object  a loose object or a pack (.pack, .idx): immutable, copied, never deleted (each side
-              gc's its own), except when the repository itself goes
-      ref     HEAD, packed-refs, refs/**: synced only when the objects are and no lock is held; when
-              both sides moved one, a fast-forward wins and anything else is reported, not overwritten
+      object  a loose object or a pack (.pack, .idx): immutable, copied to the side that lacks it
+              (also after a gc there), never deleted (each side gc's its own), except when the
+              repository itself goes
+      ref     HEAD, refs/** (loose refs): synced only when the objects are and no lock is held; when
+              both sides moved one, a fast-forward wins and anything else is reported, not
+              overwritten; a loose ref gone on one side because it was packed there (gc) stays
+      packed  packed-refs: copied only to a side that has none (a new clone); after that each side
+              keeps its own (a whole-file sync of it moved refs back and let gc prune commits)
       meta    directories, a worktree's commondir and gitdir, shallow: synced as any file
       local   everything else (index, *.lock, config, hooks, logs, info, FETCH_HEAD, ORIG_HEAD, rebase
               state, temp objects, commit-graph, refs/sync-conflict/**, refs/stash): never synced,
@@ -221,8 +225,10 @@ def git_class(path):
         if len(rest) > 1 and rest[1] == "sync-conflict" or rest == ["refs", "stash"]:
             return ("local", r, top)
         return ("ref", r, top)
-    if rest in (["HEAD"], ["packed-refs"]):
+    if rest == ["HEAD"]:
         return ("ref", r, top)
+    if rest == ["packed-refs"]:
+        return ("packed", r, top)
     if rest == ["shallow"]:
         return ("meta", r, top)
     return ("local", r, top)

@@ -21,10 +21,12 @@ out=${GITNFS_OUT:-$tmp/out}
 mkdir -p "$out"
 # shellcheck disable=SC2329 # run by the EXIT trap
 cleanup() {
-  # before the server goes: a hard mount whose server vanished can leave the container unkillable
-  docker exec "$c-trusted" sh -c 'grep " nfs4 \| /srv/work/" /proc/mounts | cut -d" " -f2 | sort -r | xargs -r -n1 umount -l' >/dev/null 2>&1 || true
+  # the trusted side first, while the server is up: a process in a call on a hard mount whose
+  # server is gone hangs in the kernel and keeps its container from being removed
+  docker exec "$c-trusted" sh -c 'pkill -9 -f "gitshare-bench|git |tar |find |cp "; sleep 1
+    grep " nfs4 \| /srv/work/" /proc/mounts | cut -d" " -f2 | sort -r | while read -r m; do umount -f "$m" || umount -l "$m"; done' >/dev/null 2>&1 || true
   docker exec "$c-sandbox" sh -c 'echo 1 > /proc/sys/fs/leases-enable' >/dev/null 2>&1 || true
-  for s in sandbox trusted hub; do
+  for s in trusted hub sandbox; do
     docker rm -f "$c-$s" >/dev/null 2>&1 || true
     docker volume rm "$c-$s" >/dev/null 2>&1 || true
   done
@@ -32,6 +34,7 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+trap "exit 143" TERM INT
 py=${GITNFS_PY:-$(command -v python3.9 || command -v python3)}
 
 docker build -q -t "$img" - >/dev/null <<'DOCKERFILE'

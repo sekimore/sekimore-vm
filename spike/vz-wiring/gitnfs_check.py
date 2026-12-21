@@ -66,22 +66,27 @@ def first(s, n=160):
 BASE = "vers=4.2,rsize=1048576,wsize=1048576,nconnect=8"
 GITOPT = ["git:core.untrackedCache=true", "git:feature.manyFiles=true"]
 FSMON = GITOPT + ["git:core.fsmonitor=/opt/gitnfs/fsmon-hook", "git:core.fsmonitorHookVersion=2"]
-# column, mount options, trusted-side env, generated dirs local, delegations off, visibility test
+VIS = ("edit", "status", "add", "commit")
+# column, mount options, trusted-side env, generated dirs local, delegations off, visibility kinds
 PROFILES = [
-    ("nfs-default", "vers=4.2", [], False, False, True),
-    ("nfs-nodeleg", "vers=4.2", [], False, True, True),
-    ("nfs-nconnect8", BASE, [], False, False, True),
-    ("nfs-actimeo60", BASE + ",actimeo=60", [], False, False, True),
-    ("nfs-nocto", BASE + ",actimeo=60,nocto", [], False, False, True),
-    ("+git", BASE + ",actimeo=60", GITOPT, False, False, False),
-    ("+fsmonitor", BASE + ",actimeo=60", FSMON, False, False, False),
-    ("+local-gen", BASE + ",actimeo=60", FSMON, True, False, False),
+    ("nfs-default", "vers=4.2", [], False, False, VIS),
+    ("nfs-nodeleg", "vers=4.2", [], False, True, VIS),
+    ("nfs-nconnect8", BASE, [], False, False, ()),
+    ("nfs-noac", BASE + ",actimeo=0", [], False, False, VIS),
+    ("nfs-actimeo60", BASE + ",actimeo=60", [], False, False, VIS),
+    ("nfs-async", BASE + ",actimeo=60", [], False, False, ()),  # the export async (server side)
+    ("nfs-nocto", BASE + ",actimeo=60,nocto", [], False, False, VIS),
+    ("+git", BASE + ",actimeo=60", GITOPT, False, False, ()),
+    ("+fsmonitor", BASE + ",actimeo=60", FSMON, False, False, ("status",)),
+    ("+local-gen", BASE + ",actimeo=60", FSMON, True, False, ()),
 ]
 GEN = ["node_modules", "target"]
 ALLOPS = ["status-top-cold", "status-top-warm", "status-big-cold", "status-big-warm", "commit", "checkout",
           "worktree-add", "install", "install-rm", "build"]
 HEAVY = ("install", "install-rm", "build")
-HEAVY_COLS = ("nfs-default", "nfs-actimeo60", "nfs-nocto")  # minutes each over NFS: not every column
+HEAVY_COLS = ("nfs-default", "nfs-actimeo60", "nfs-nocto", "nfs-async")
+ASYNC_COLS = ("nfs-async", "+git", "+fsmonitor", "+local-gen")  # the levers add up from nfs-async
+EXPORT = "/srv/work *(rw,insecure,no_subtree_check,all_squash,anonuid=1000,anongid=1000,fsid=0,%s)"  # minutes each over NFS: not every column
 
 
 def mount_cmd(opts, gen):
@@ -120,9 +125,12 @@ def suite(side, col, cold=None, env=(), ops=None, root=W, npm="/srv/local/npm.ta
         row("suite.%s" % col, "FAIL", first(err, 300))
 
 
-def visible(col, kind):
+def visible(col, kind, env=(), run=0):
     """ms from the sandbox's change to the trusted side seeing it (a fresh read each 10 ms)."""
-    if kind == "edit":
+    if kind == "status":  # an in-place edit, as git status sees it (lstat: the attribute cache)
+        poll = "--cmd 'git -C %s status --porcelain'" % W + "".join(" --env '%s'" % e for e in env)
+        act = "echo vis$RANDOM >> app/p5/f%d.txt" % (5 + 12 * run)  # a clean file each run
+    elif kind == "edit":  # an in-place edit, as cat sees it (open: close-to-open)
         poll = "--file %s/app/p2/f2.txt" % W
         act = "echo vis$RANDOM >> app/p2/f2.txt"
     elif kind == "add":
@@ -154,12 +162,13 @@ def phase_levers():
             if A.only and col not in A.only.split(","):
                 continue
             sbx("echo %s > /proc/sys/fs/leases-enable" % ("0" if nodeleg else leases), user="0")
+            sbx("echo '%s' > /etc/exports && exportfs -ra" % (EXPORT % ("async" if col in ASYNC_COLS else "sync")), user="0")
             tr(umount_cmd() + " && " + mount_cmd(opts, gen), user="0", check=True)
             _, mline, _ = tr("grep ' %s nfs' /proc/mounts" % W, user="0")
             row("mount.%s" % col, "INFO", mline.split()[3] if mline.split() else "?")
             if vis:
-                for kind in ("edit", "add", "commit"):
-                    ds = [visible(col, kind) for _ in range(A.vis_runs)]
+                for kind in vis:
+                    ds = [visible(col, kind, env, r) for r in range(A.vis_runs)]
                     late = sum(1 for d in ds if d is None or d > 1000)
                     row("visible.%s.%s" % (kind, col), "INFO" if late == 0 else "FAIL",
                         "delay_ms=%s stale>1s=%d/%d (trusted polls every 10 ms after warming its cache)" % (
@@ -167,6 +176,7 @@ def phase_levers():
                     MED[("visible-" + kind, col)] = (
                         "stale" if late else "%.0f" % max(d for d in ds))
             sbx("cd %s && git reset -q --hard HEAD" % W)
+            time.sleep(A.settle)
             ops = ",".join(o for o in ALLOPS if (o in HEAVY) == bool(gen) or (o in HEAVY and col in HEAVY_COLS))
             suite(A.trusted, col, cold=umount_cmd() + " && " + mount_cmd(opts, gen), env=env, ops=ops)
             _, out, _ = sbx("cat /proc/fs/nfsd/clients/*/states 2>/dev/null | grep -c 'type: deleg'", user="0")
@@ -179,21 +189,27 @@ def phase_levers():
 
 
 def fsmon_correct(env):
-    """The trusted side's fsmonitor status must still see the sandbox's edits, and skip lstat."""
+    """The trusted side's fsmonitor status must still see the sandbox's edits, and skip lstat.
+    The trusted side lists the directories first (its caches warm), then the sandbox modifies a
+    file in place, creates a file and a directory, deletes a tracked file and renames one."""
     cfg = " ".join("-c %s" % e[4:] for e in env)
-    st = "cd %s/%s && GIT_TRACE2_PERF=/tmp/t2 git %s status --porcelain; grep -o 'sum_lstat:[0-9]*' /tmp/t2 | tail -1" % (W, BIG, cfg)
+    st = ("cd %s/%s && GIT_TRACE2_PERF=/tmp/t2 git %s status --porcelain; grep -o 'sum_lstat:[0-9]*' /tmp/t2 | tail -1"
+          % (W, BIG, cfg))
     tr(st)
-    tr(st)
-    sbx("cd %s/%s && echo fsmon >> pkg1/sub1/file1.go && mkdir -p pkg1/newdir && echo n > pkg1/newdir/x.go && echo n > pkg1/new.go" % (W, BIG))
+    tr("ls -l %s/%s/pkg1 %s/%s/pkg1/sub1 %s/%s/pkg2/sub2 >/dev/null; %s" % (W, BIG, W, BIG, W, BIG, st))
+    _, files, _ = sbx("cd %s/%s && git ls-files pkg2/sub2 | head -2" % (W, BIG))
+    f1, f2 = files.split()[:2]
+    sbx("cd %s/%s && echo fsmon >> pkg1/sub1/file1.go && mkdir -p pkg1/newdir && echo n > pkg1/newdir/x.go && "
+        "echo n > pkg1/new.go && rm %s && mv %s pkg2/sub2/renamed.go" % (W, BIG, f1, f2))
     time.sleep(0.3)
     _, out, _ = tr(st)
-    want = ["M pkg1/sub1/file1.go", "?? pkg1/new.go", "?? pkg1/newdir/"]
-    ok = all(w in out for w in want)
+    want = ["M pkg1/sub1/file1.go", "?? pkg1/new.go", "?? pkg1/newdir/", "D %s" % f1, "D %s" % f2, "?? pkg2/sub2/renamed.go"]
+    miss = [w for w in want if w not in out]
     lst = re.findall(r"sum_lstat:(\d+)", out)
-    row("fsmonitor.sees-sandbox-edits", "PASS" if ok else "FAIL",
-        "status shows the sandbox's modify, new file, new dir: %s; lstat calls %s of ~6000 files" % (
-            "yes" if ok else "no (%s)" % first(out), lst[-1] if lst else "?"))
-    sbx("cd %s/%s && git checkout -q pkg1/sub1/file1.go && rm -rf pkg1/newdir pkg1/new.go" % (W, BIG))
+    row("fsmonitor.sees-sandbox-edits", "FAIL" if miss else "PASS",
+        "after the trusted side listed the dirs: modify, new file, new dir, delete, rename by the sandbox %s; "
+        "lstat calls %s of ~6000 files" % ("all seen" if not miss else "MISSED %s" % miss, lst[-1] if lst else "?"))
+    sbx("cd %s/%s && rm -rf pkg1/newdir pkg1/new.go pkg2/sub2/renamed.go && git checkout -q -- ." % (W, BIG))
 
 
 # --- hybrid ------------------------------------------------------------------------------------
@@ -251,26 +267,29 @@ def pingpong(repo, setting):
            else "git config --unset core.checkStat; git config --unset core.trustctime; true")
     sbx("cd %s/%s && %s" % (W, repo, cfg))
     call = ("cd %s/%s && i=$(git rev-parse --git-path index) && a=$(sha1sum < $i) && t=$(date +%%s%%N) && "
-            "git status --porcelain >/dev/null && e=$(date +%%s%%N) && b=$(sha1sum < $i) && "
-            "echo $(( (e - t) / 1000000 )) $([ \"$a\" = \"$b\" ] && echo same || echo rewritten)" % (W, repo))
+            "GIT_TRACE2_PERF=/tmp/t2pp git status --porcelain >/dev/null && e=$(date +%%s%%N) && b=$(sha1sum < $i) && "
+            "echo $(( (e - t) / 1000000 )) $([ \"$a\" = \"$b\" ] && echo same || echo rewritten) "
+            "$(grep -o 'refresh/sum_scan:[0-9]*' /tmp/t2pp | head -1 | cut -d: -f2)" % (W, repo))
     res = {"sandbox": [], "trusted": []}
     for _ in range(A.pingpong):
         for side, c in (("sandbox", A.sandbox), ("trusted", A.trusted)):
             _, out, _ = dx(c, call)
-            ms, what = out.split()
-            res[side].append((int(ms), what))
-    n = sum(1 for s in res.values() for _, w in s if w == "rewritten")
-    med = {s: sorted(m for m, _ in v)[len(v) // 2] for s, v in res.items()}
+            parts = out.split() + ["?"]
+            res[side].append((int(parts[0]), parts[1], parts[2]))
+    n = sum(1 for s in res.values() for x in s if x[1] == "rewritten")
+    med = {s: sorted(x[0] for x in v)[len(v) // 2] for s, v in res.items()}
+    scans = [x[2] for s in ("sandbox", "trusted") for x in res[s]]
     row("hybrid.pingpong.%s.%s" % (repo.replace("/", "-") or "top", setting), "INFO",
-        "index rewritten %d/%d calls; median sandbox %dms trusted %dms; per call (sandbox/trusted ms): %s" % (
+        "index rewritten %d/%d calls; median sandbox %dms trusted %dms; per call (sandbox/trusted ms): %s; "
+        "trace2 refresh/sum_scan (entries re-checked) per call: %s" % (
             n, 2 * A.pingpong, med["sandbox"], med["trusted"],
-            " ".join("%d/%d" % (a[0], b[0]) for a, b in zip(res["sandbox"], res["trusted"]))))
+            " ".join("%d/%d" % (a[0], b[0]) for a, b in zip(res["sandbox"], res["trusted"])), ",".join(scans)))
     MED[("pingpong-%s-%s" % (repo or "top", setting), "hybrid")] = "%d/%d" % (n, 2 * A.pingpong)
 
 
 def revert_rounds():
     """The AI agent commits; the person's commit -a in the sync lag records a revert of it."""
-    k, example, errs = 0, None, 0
+    k, example, errs, inlag, k_in = 0, None, 0, 0, 0
     for i in range(A.rounds):
         ai = "app/p7/f%d.txt" % (7 + 12 * (i % 10))
         me = "app/p8/f%d.txt" % (8 + 12 * (i % 10))
@@ -293,15 +312,20 @@ def revert_rounds():
             errs += 1
         mirror(me, A.trusted, A.sandbox)
         _, out, _ = sbx("cd %s && git show HEAD:%s" % (W, ai))
+        if at < lag:
+            inlag += 1
         if "ai-%d" % i not in out:
             k += 1
+            k_in += at < lag
             if example is None:
                 example = sbx("cd %s && git show --stat --format='%%h %%s' HEAD" % W)[1]
         # what the sync would do next: both working trees get each other's files again
         mirror(ai, A.sandbox, A.trusted)
     row("hybrid.commit-a-revert", "FAIL" if k else "PASS",
         "the person's commit -a reverted the AI agent's just-made commit in %d/%d rounds "
-        "(sync lag 0.5-3 s, person commits 0-3 s after the AI agent; %d commit errors)" % (k, A.rounds, errs))
+        "(sync lag 0.5-3 s, person commits 0-3 s after the AI agent; %d commit errors); the person committed "
+        "inside the lag in %d rounds: reverted %d/%d of those, %d/%d of the rest" % (
+            k, A.rounds, errs, inlag, k_in, inlag, k - k_in, A.rounds - inlag))
     MED[("commit-a-revert", "hybrid")] = "%d/%d" % (k, A.rounds)
     if example:
         row("hybrid.commit-a-revert.example", "INFO", " | ".join(l.strip() for l in example.splitlines() if l.strip()))
@@ -412,7 +436,7 @@ def bind_variant():
             s.append("rm -rf '%s' && mkdir '%s' && mount --bind '%s/%s' '%s'" % (p, p, MNT, rel, p))
             n += 1
         else:
-            s.append("rm -rf '%s'; printf '%%s' '%s' > '%s'" % (p, content, p))
+            s.append("rm -rf '%s'; printf '%%s' '%s' > '%s'; chown 1000:1000 '%s'" % (p, content, p, p))
     rc, _, err = tr("\n".join(s) + "\n", user="0")
     row("hybrid.bind.setup", "PASS" if rc == 0 else "FAIL",
         "%d bind mounts (one per .git directory; the %d .git files keep their own paths) in %.1fs %s" % (
@@ -484,14 +508,14 @@ def phase_hybrid():
 def phase_bare():
     sbx("rm -rf /srv/top.git && git clone -q --bare %s /srv/top.git" % W, check=True)
     p1 = subprocess.Popen(["docker", "exec", A.sandbox, "tar", "-C", "/srv", "-cf", "-", "top.git"], stdout=subprocess.PIPE)
-    p2 = subprocess.Popen(["docker", "exec", "-i", A.hub, "tar", "-C", "/srv/hub", "-xf", "-"], stdin=p1.stdout)
+    p2 = subprocess.Popen(["docker", "exec", "-i", "-u", "1000", A.hub, "tar", "-C", "/srv/hub", "-xf", "-"], stdin=p1.stdout)
     p1.stdout.close()
     p2.wait()
     p1.wait()
     dx(A.hub, "cd /srv/hub/top.git && git config daemon.receivepack true && "
        "printf '#!/bin/sh\\nwhile read o n r; do case $r in refs/heads/ai/*) ;; *) echo \"only ai/* may be pushed\"; exit 1;; esac; done\\n' > hooks/pre-receive && "
        "chmod +x hooks/pre-receive && (git daemon --reuseaddr --base-path=/srv/hub --export-all --enable=receive-pack "
-       "--listen=0.0.0.0 --detach --pid-file=/tmp/gd.pid)", user="0", check=True)
+       "--listen=0.0.0.0 --detach --pid-file=/tmp/gd.pid)", check=True)
     time.sleep(1)
     url = "git://%s/top.git" % A.hub
     for c in (A.sandbox, A.trusted):
@@ -510,8 +534,9 @@ def phase_bare():
         def person():
             res["me"] = tr("cd /srv/cwork && echo me-%d >> app/p8/f8.txt && git commit -qam me-%d && %s"
                            "s=$(date +%%s%%N); git fetch -q origin && e=$(date +%%s%%N) && "
-                           "(git merge -q --no-edit origin/ai/work 2>&1 >/dev/null || true) && echo $(( (e - s) / 1000000 )) && "
-                           "git log -1 --format=%%s origin/ai/work 2>/dev/null" % (i, i, wait))
+                           "m=ok; git merge -q --no-edit origin/ai/work >/dev/null 2>&1 || { [ -n \"$(git rev-parse -q --verify origin/ai/work)\" ] && m=fail && git merge --abort; }; "
+                           "echo $(( (e - s) / 1000000 )) $m && "
+                           "(git log -1 --format=%%s origin/ai/work 2>/dev/null || true)" % (i, i, wait))
         ts = [threading.Thread(target=ai), threading.Thread(target=person)]
         [t.start() for t in ts]
         [t.join() for t in ts]
@@ -523,15 +548,21 @@ def phase_bare():
                 lst.append(int(out.split()[0]))
         if res["me"][1].split()[-1:] == ["ai-%d" % i]:
             fresh += 1
-    rcs = [dx(c, "git -C %s fsck --no-dangling --no-progress" % d, user="0")[0]
+        if " fail" in res["me"][1]:
+            fails.append("me round %d: merge failed" % i)
+    rcs = [dx(c, "git -C %s fsck --no-dangling --no-progress" % d)[0]
            for c, d in ((A.sandbox, "/srv/cwork"), (A.trusted, "/srv/cwork"), (A.hub, "/srv/hub/top.git"))]
-    _, m, _ = tr("cd /srv/cwork && git log --oneline origin/ai/work | grep -c ' ai-'; git log --oneline | grep -c ' ai-'")
+    tr("cd /srv/cwork && git fetch -q origin && git merge -q --no-edit origin/ai/work")
+    _, m, _ = tr("cd /srv/cwork && git log --format=%s | grep -c '^ai-'")
+    have = int(m.strip() or 0)
+    if have != A.rounds:
+        fails.append("after a last fetch and merge the person's branch holds %d of %d ai-* commits" % (have, A.rounds))
     med = lambda v: sorted(v)[len(v) // 2] if v else -1
     row("bare.rounds", "PASS" if not fails and rcs == [0, 0, 0] else "FAIL",
         "N=%d concurrent rounds: push median %dms (max %d), fetch median %dms (max %d); errors %d %s; fsck rc sandbox/trusted/hub %s; "
-        "the person's fetch already had this round's commit in %d/%d" % (
+        "the person's fetch already had this round's commit in %d/%d; all %d ai-* commits in the person's branch at the end: %s" % (
             A.rounds, med(push), max(push or [-1]), med(fetch), max(fetch or [-1]), len(fails), "; ".join(fails[:2]),
-            "/".join(map(str, rcs)), fresh, A.rounds))
+            "/".join(map(str, rcs)), fresh, A.rounds, A.rounds, "yes" if have == A.rounds else "no (%d)" % have))
     rc, _, err = sbx("cd /srv/cwork && git push -q origin HEAD:refs/heads/main")
     row("bare.hub-refuses-main", "PASS" if rc != 0 else "FAIL", "the AI agent's push to main: rc %d %s" % (rc, first(err, 80)))
     row("bare.workflow", "INFO", "the person sees the AI agent's work only as pushed commits (git fetch; review; merge or "
@@ -543,7 +574,7 @@ def phase_bare():
 
 def table():
     ops = ["status-top-cold", "status-top-warm", "status-big-cold", "status-big-warm", "commit", "checkout",
-           "worktree-add", "install", "install-rm", "build", "visible-edit", "visible-add", "visible-commit"]
+           "worktree-add", "install", "install-rm", "build", "visible-edit", "visible-status", "visible-add", "visible-commit"]
     cols = ["local"] + [p[0] for p in PROFILES] + ["hybrid"]
     lines = ["| operation (ms, median of %d) | %s |" % (A.runs, " | ".join(cols)),
              "|---|" + "---|" * len(cols)]
@@ -570,6 +601,7 @@ def main():
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--vis-runs", type=int, default=3)
     ap.add_argument("--vis-timeout", type=int, default=75)
+    ap.add_argument("--settle", type=float, default=0, help="seconds to wait after resetting the sandbox tree")
     ap.add_argument("--pingpong", type=int, default=20)
     ap.add_argument("--rounds", type=int, default=20)
     ap.add_argument("--out", required=True)
