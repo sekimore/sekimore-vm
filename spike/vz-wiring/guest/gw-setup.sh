@@ -4,6 +4,7 @@
 # network namespace as lan0. Prints "SPIKE gw.ready=<uptime>" when every gateway has seeded its
 # allow list, "SPIKE gw.failed ..." otherwise.
 # Env (/etc/spike/env): SPIKE_VM GW_IMAGE WAN_MAC WIRES WIRE_<x>_N WIRE_<x>_MAC ALLOW_DOMAINS
+#   WIRE_<x>_EXTRA (optional: more domains for that wire only; HUMAN=1's person's rules)
 # shellcheck source=SCRIPTDIR/common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -70,7 +71,8 @@ res pull PASS "$GW_IMAGE in $(since "$t")s"
 conf() {
   echo "name: spike-$1"
   echo "allow_domains:"
-  for d in $ALLOW_DOMAINS; do echo "  - $d"; done
+  ev=WIRE_${1}_EXTRA
+  for d in $ALLOW_DOMAINS ${!ev:-}; do echo "  - $d"; done
   cat <<YML
 block_domains: []
 allow_ips: []

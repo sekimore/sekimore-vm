@@ -322,6 +322,45 @@ check "mem: not together with SYNC=1" '[ $rc12 = 1 ] && grep -q "MEM=1 runs alon
 set +e; MEM=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/out13.log" 2>&1; rc13=$?; set -e
 check "mem: not together with NAMES=1" '[ $rc13 = 1 ] && grep -q "MEM=1 runs alone" "$tmp/out13.log"'
 
+# HUMAN=1 (Issue #9): stand-ins for the three VMs: a local directory as the agent's work folder
+# (sh -c), test/human-shims/docker for the build VM's and the human VM's docker
+bash "$kit/run.sh" clean > /dev/null 2>&1
+hs=$here/human-shims
+human_env() {
+  env FAKE_NO_SPIKE_LOG=1 HUMAN=1 HUMAN_DEF_PATH="$tmp/agent/env" HUMAN_AGENT_EXEC="sh -c" \
+    HUMAN_BUILD_EXEC="env PATH=$hs:$PATH FAKE_DOCKER_STATE=$tmp/fd-build sh -c" \
+    HUMAN_HUMAN_EXEC="env PATH=$hs:$PATH FAKE_DOCKER_STATE=$tmp/fd-human sh -c" "$@"
+}
+set +e
+human_env HUMAN_AUTO_APPROVE=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh1.log" 2>&1
+set -e
+SH=$(find "$RS" -name summary.md | sort | tail -1)
+RH=$(dirname "$SH")
+gw_env() { python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print(base64.b64decode([f for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/env\"][0][\"content\"]).decode())" "$W/vm/gw/seed/user-data"; }
+check "human: title and paste line name Issue #9" 'grep -q "^# .*human VM.s environment (Issues #3, #7, #9)" "$SH" && grep -q "into Issue #9" "$tmp/outh1.log"'
+check "human: auto-approval is marked in the summary" 'grep -q "^| prereq.human | INFO | .*WITHOUT ASKING (HUMAN_AUTO_APPROVE=1, for tests only)" "$SH" && grep -q "^| human.v1.approve | PASS | approved by HUMAN_AUTO_APPROVE=1 (TEST ONLY)" "$SH"'
+check "human: wire b's gateway gets the person's domain" 'gw_env | grep -q "^WIRE_b_EXTRA=.www.debian.org.$" && ! gw_env | grep -q "WIRE_[ac]_EXTRA"'
+check "human: v1 built in app-c, run in app-b" 'grep -q "^| human.v1.build | PASS | built from the approved copy in the app-c" "$SH" && grep -q "^| human.v1.deploy | PASS | .*in the app-b" "$SH" && grep -q "^| human.v1.marker | PASS |" "$SH"'
+check "human: build and run network rows" 'grep -q "^| human.net.build | PASS | .*was blocked" "$SH" && grep -q "^| human.net.run | PASS |" "$SH"'
+check "human: v2 approved, toctou uses the approved copy" 'grep -q "^| human.v2.marker | PASS |" "$SH" && grep -q "^| human.toctou.built-approved-copy | PASS |" "$SH"'
+check "human: unreviewed and refused changes are not built" 'grep -q "^| human.unreviewed.build | PASS | .*is not approved" "$SH" && grep -q "^| human.v3.rules | PASS | 1 refused fetch-exec" "$SH" && grep -q "^| human.v3.build | PASS |" "$SH" && grep -q "^| human.unapproved.unchanged | PASS |" "$SH"'
+check "human: a tampered stored copy is refused" 'grep -q "^| human.store.tampered | PASS | .*changed after approval" "$SH"'
+check "human: no human FAIL row" '! grep -q "^| human\.[^|]* | FAIL |" "$SH" && [ $(grep -c "^| human\." "$SH") -ge 30 ]'
+check "human: approval screens and logs kept" 'grep -q "TEST ONLY" "$RH/human/review-v1.txt" && grep -q "Refused by" "$RH/human/review-v3.txt" && [ -s "$RH/human/approvals.jsonl" ]'
+# without HUMAN_AUTO_APPROVE and without a terminal the answer is N: nothing is built
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e; human_env bash "$kit/run.sh" < /dev/null > "$tmp/outh2.log" 2>&1; set -e
+SH2=$(find "$RS" -name summary.md | sort | tail -1)
+check "human: no terminal, no auto: declined, nothing built" 'grep -q "^| human.v1.approve | INFO | the person declined (or no terminal)" "$SH2" && ! grep -q "^| human.v1.build |" "$SH2" && grep -q "^| prereq.human | INFO | HUMAN=1: you will be asked" "$SH2"'
+set +e; HUMAN=1 SYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh3.log" 2>&1; rch3=$?; set -e
+check "human: refused together with SYNC=1" '[ $rch3 = 1 ] && grep -q "HUMAN=1 and SYNC=1" "$tmp/outh3.log"'
+set +e; HUMAN=1 SPIKE_WIRES="a b" bash "$kit/run.sh" < /dev/null > "$tmp/outh4.log" 2>&1; rch4=$?; set -e
+check "human: needs app-c" '[ $rch4 = 1 ] && grep -q "HUMAN=1 needs app-a, app-b and app-c" "$tmp/outh4.log"'
+set +e; HUMAN=1 MEM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh5.log" 2>&1; rch5=$?; set -e
+check "human: refused together with MEM=1" '[ $rch5 = 1 ] && grep -q "HUMAN=1 and MEM=1" "$tmp/outh5.log"'
+set +e; HUMAN=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh6.log" 2>&1; rch6=$?; set -e
+check "human: refused together with NAMES=1" '[ $rch6 = 1 ] && grep -q "HUMAN=1 and NAMES=1" "$tmp/outh6.log"'
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"

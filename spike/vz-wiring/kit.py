@@ -68,6 +68,10 @@ MEM_CONTROL_VM = "app-b"   # nothing: what the host keeps today
 MEM_SMALL_VM = "app-c"     # less memory, swap on zram in the guest
 # the macOS process that holds a vz VM's memory (one per VM, child of launchd)
 XPC_PATTERN = "com.apple.Virtualization.VirtualMachine"
+# HUMAN=1 (Issue #9): wire b is the human VM's; its gateway also allows the person's domains
+HUMAN = os.environ.get("HUMAN") == "1"
+HUMAN_WIRE = "b"
+HUMAN_DOMAINS = os.environ.get("HUMAN_PERSON_DOMAINS", "www.debian.org").split()
 # Mid-size, for the stat walk and git status timings (~4,700 entries at depth 1).
 SHARE_REPO_URL = os.environ.get("SHARE_REPO_URL", "https://github.com/git/git.git")
 # Locally administered, fixed, so each guest finds its NICs by MAC.
@@ -196,6 +200,8 @@ def seed(args):
                ("WIRES", " ".join(WIRES)), ("ALLOW_DOMAINS", " ".join(ALLOW_DOMAINS))]
         for w, n in WIRES.items():
             env += [("WIRE_%s_N" % w, n), ("WIRE_%s_MAC" % w, mac_gw(w))]
+        if HUMAN and HUMAN_WIRE in WIRES:
+            env += [("WIRE_%s_EXTRA" % HUMAN_WIRE, " ".join(HUMAN_DOMAINS))]
         files = [common, netdl,
                  file_entry("/opt/spike/gw-setup.sh", read(os.path.join(GUEST, "gw-setup.sh")), "0755"),
                  file_entry("/opt/spike/gw-iperf.sh", read(os.path.join(GUEST, "gw-iperf.sh")), "0755"),
