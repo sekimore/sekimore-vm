@@ -116,7 +116,8 @@ for d in devs:
         import subprocess
         sock = d.split("socketURL=", 1)[1].split(",")[0]
         names_agent = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake-names-agent.py"),
-                                        "--unix", sock, "--vm", vm, "--late-file", os.path.join(os.path.dirname(sock), "names-late-" + vm)])
+                                        "--unix", sock, "--vm", vm, "--late-file", os.path.join(os.path.dirname(sock), "names-late-" + vm),
+                                        "--log", os.path.join(os.path.dirname(sock), "names-requests-" + vm)])
 
 
 def say(f, line):

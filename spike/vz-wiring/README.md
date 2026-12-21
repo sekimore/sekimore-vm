@@ -404,7 +404,7 @@ browser that uses the PAC file (`http://web.app-a.test:18480/`).
 |---|---|
 | Does `/proc/net/tcp{,6}` polling see a new listener, `docker run -p` in dev included, and how fast? What does the polling cost? | `app-*.names.detect.*`, `app-*.names.watch.cpu`, `names.detect.late` (from the Mac) |
 | Each name of each project by Host header; `*.test` through the PAC proxy; curl's own lookup of `*.localhost` | `names.curl.*`, `names.pac.*`, `names.curl-resolve.*` |
-| Unknown names, a rebinding Host, another port, absolute form, CONNECT, chunked bodies, a VM-only listener: refused before or without reaching a VM | `names.deny.*` |
+| Unknown names, a rebinding Host, another port, absolute form, CONNECT elsewhere, chunked bodies, a VM-only listener: refused before or without reaching a VM | `names.deny.*` |
 | One request per connection: a second request (another project) on the same connection never reaches the first VM | `names.one-request-per-connection` |
 | The proxy is not on the LAN; the gw VM does not reach it through gvproxy | `names.lan.*`, `names.gw-loopback`, `names.lsof` |
 | The proxy connected only to the VMs' own sockets and bound only 127.0.0.1 (Python audit hooks) | `names.audit.*` |
@@ -420,7 +420,8 @@ Choices:
 - **One request per connection.** A browser that uses a proxy reuses its connection to the proxy for
   any host, so the proxy reads each request head, forwards the body by `Content-Length` only, sends
   `Connection: close` both ways and drops anything after the body. A WebSocket upgrade is joined both
-  ways after the 101.
+  ways after the 101; through the PAC file a browser sends `ws://` as CONNECT, which the proxy port
+  accepts for a configured name and port only. Per project at most 48 connections at once.
 - **Only dev's namespace is served.** The agent enters it (`setns`) per connection, so a dev server on
   127.0.0.1 in dev works, and the VM's own listeners (sshd, the forwarders) cannot be reached.
 - **Polling** every 0.25 s (`NAMES_POLL`); the product could use netlink sock_diag or eBPF instead.

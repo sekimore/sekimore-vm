@@ -6,7 +6,7 @@
 Benign: LIST says the configured ports listen in dev (late only once --late-file exists, vmroot
 never: it is in the VM, not dev); CONNECT <port> answers OK and serves one HTTP response itself,
 "<name> on <vm> <port> host=<Host>", or a 2 MiB body for /files/big.bin, two Domain cookies
-for /cookie, and an echo after a WebSocket upgrade.
+for /cookie, a 407 for /407, and an echo after a WebSocket upgrade.
 --evil: a VM whose root replaced the agent. LIST answers with lies (ports that are not
 configured, paths, an address); CONNECT answers by port, in order of the configured ports:
 "OK 10.0.0.1:22" (an address to go to), OK + something that is not HTTP, OK + a 100 KiB header
@@ -25,6 +25,7 @@ ap.add_argument("--vm", required=True)
 ap.add_argument("--ports", default=os.environ.get("NAMES_PORTS", "web:18480 dev:18482 v6:18483 vmroot:18484 late:18485"))
 ap.add_argument("--late-file", default="")
 ap.add_argument("--evil", action="store_true")
+ap.add_argument("--log", default="", help="append each request line that reaches this VM")
 args = ap.parse_args()
 names = {}
 for item in args.ports.split():
@@ -89,7 +90,11 @@ def serve(c):
             c.sendall(b"ERR nothing listens on %d in dev\n" % port)
             return
         c.sendall(b"OK\n")
-        head = read_head(c).decode("latin-1")
+        raw = read_head(c)
+        head = raw.decode("latin-1")
+        if args.log:
+            with open(args.log, "a") as f:
+                f.write(head.split("\r\n", 1)[0] + "\n")
         host = ""
         for h in head.split("\r\n")[1:]:
             if h.lower().startswith("host:"):
@@ -98,6 +103,9 @@ def serve(c):
         if "\r\nupgrade: websocket" in head.lower():
             # an echo after 101: what the proxy joins once the upgrade is done
             c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            early = raw.split(b"\r\n\r\n", 1)[1]
+            if early:
+                c.sendall(b"echo:" + early)
             while True:
                 data = c.recv(4096)
                 if not data:
@@ -106,7 +114,12 @@ def serve(c):
         if path == "/cookie":
             body = b"cookie\n"
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nSet-Cookie: a=1; Domain=localhost; Path=/\r\n"
-                      b"Set-Cookie: b=2;Path=/;domain=app-a.localhost\r\n\r\n%s" % (len(body), body))
+                      b"Set-Cookie: b=2;Path=/;domain=app-a.localhost\r\nSet-Cookie: c=3; Domain =localhost\r\n\r\n%s"
+                      % (len(body), body))
+            return
+        if path == "/407":
+            c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=x\r\n"
+                      b"Content-Length: 0\r\n\r\n")
             return
         if path == "/files/big.bin":
             body = b"\0" * (2 << 20)

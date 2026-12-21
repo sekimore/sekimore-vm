@@ -229,7 +229,8 @@ def serve(conn):
             pid = json.load(f).get("dev_pid")
     except (OSError, ValueError):
         pass
-    if not pid or netns(pid) is None:
+    # a pid from the state file may be stale (dev restarted, the number reused by a VM process)
+    if not pid or netns(pid) is None or netns(pid) == netns(1):
         pid = find_dev_pid()
     if not pid:
         reply("ERR dev is not running")

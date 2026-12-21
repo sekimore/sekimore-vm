@@ -87,8 +87,10 @@ names_run() {
   [ $_n -gt 0 ] || hres names.check FAIL "names.py check printed no rows: $(tail -n 1 "$W/run/names-check.out" | cut -c1-200)"
   [ -n "$lan" ] || hres names.lan INFO "not measured: no LAN address of the Mac"
   # gvproxy: the gw VM does not reach the Mac's loopback, where the proxy listens
+  # (the control: run.sh's gw80, the gw VM reaches gvproxy's gateway with the same nc)
   if [ "$WAN" = gvproxy ] && p=$(nm_port web); then
-    if rsh spike-gw "nc -z -w 5 $GV_HOST $p" >/dev/null 2>&1; then hres names.gw-loopback FAIL "the gw VM reaches the Mac's 127.0.0.1:$p via $GV_HOST"
+    if [ -z "${gw80:-}" ]; then hres names.gw-loopback INFO "not measured: the gw VM did not reach gvproxy's gateway either"
+    elif rsh spike-gw "nc -z -w 5 $GV_HOST $p" >/dev/null 2>&1; then hres names.gw-loopback FAIL "the gw VM reaches the Mac's 127.0.0.1:$p via $GV_HOST"
     else hres names.gw-loopback PASS "the gw VM does not reach the proxy on the Mac's 127.0.0.1:$p via $GV_HOST"; fi
   fi
   lp=$(pid_of names-proxy)

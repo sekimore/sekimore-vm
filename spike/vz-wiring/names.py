@@ -23,6 +23,8 @@ forwarded by Content-Length only (chunked request bodies are refused), and the r
 with "Connection: close". A second request on the same connection (a browser reusing its
 connection to a proxy for another project) is never forwarded to the first one's VM. An
 Upgrade (WebSocket) is the exception: after a 101 the two sides are joined until one closes.
+On the proxy port, CONNECT to a configured <name>.<project>.<domain>:<port> (how a browser that
+uses the PAC file sends ws://) is a tunnel to that one service; CONNECT to anything else is refused.
 
 macOS python3 (3.9), standard library only.
 """
@@ -44,6 +46,7 @@ DOOR_TIMEOUT = 10
 RESP_TIMEOUT = 120
 IDLE_TIMEOUT = 600
 MAX_CONN = 128
+MAX_CONN_PROJECT = 48  # one project's pages cannot take every slot
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 HOP = {"connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate",
@@ -168,7 +171,7 @@ class Bad(Exception):
         self.reason = reason
 
 
-REASONS = {400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+REASONS = {400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 408: "Request Timeout",
            413: "Payload Too Large", 421: "Misdirected Request", 431: "Request Header Fields Too Large",
            501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}
 
@@ -185,8 +188,8 @@ def respond(c, code, body, ctype="text/plain; charset=utf-8", extra=()):
 
 
 def read_head(sock, limit, timeout):
-    """bytes up to and including the blank line, and what came after it"""
-    sock.settimeout(timeout)
+    """bytes up to and including the blank line, and what came after it, within timeout in all"""
+    end = time.time() + timeout
     buf = b""
     while True:
         i = buf.find(b"\r\n\r\n")
@@ -194,7 +197,14 @@ def read_head(sock, limit, timeout):
             return buf[:i + 4], buf[i + 4:]
         if len(buf) > limit:
             raise Bad(431, "header too large")
-        chunk = sock.recv(16384)
+        left = end - time.time()
+        if left <= 0:
+            raise Bad(408, "request header not complete within %ds" % timeout)
+        sock.settimeout(left)
+        try:
+            chunk = sock.recv(16384)
+        except socket.timeout:
+            raise Bad(408, "request header not complete within %ds" % timeout)
         if not chunk:
             raise Bad(400, "connection closed in the header")
         buf += chunk
@@ -237,6 +247,7 @@ class Proxy:
         self.cfg = cfg
         self.strip = strip_domain_cookies
         self.slots = threading.BoundedSemaphore(MAX_CONN)
+        self.project_slots = {p: threading.BoundedSemaphore(MAX_CONN_PROJECT) for p in cfg["projects"]}
         self.pac = self.make_pac()
 
     def make_pac(self):
@@ -274,6 +285,9 @@ class Proxy:
             respond(c, e.code, "names proxy: %s\n" % e.reason)
         except OSError as e:
             log("connection error: %s" % e)
+        except Exception as e:  # noqa: BLE001 - one bad request must not end in a traceback only
+            log("error: %r" % e)
+            respond(c, 502, "names proxy: internal error\n")
         finally:
             try:
                 c.close()
@@ -288,12 +302,21 @@ class Proxy:
         if len(parts) != 3 or not TOKEN.match(parts[0]) or not re.match(r"^HTTP/1\.[01]$", parts[2]):
             raise Bad(400, "bad request line")
         method, target, version = parts
-        if method == "CONNECT":
-            raise Bad(405, "CONNECT is not supported (http only)")
         hosts = [v for k, v in headers if k.lower() == "host"]
         if len(hosts) > 1:
             raise Bad(400, "more than one Host header")
         proxy_port = local_port == self.cfg["proxy_port"]
+        c.settimeout(IDLE_TIMEOUT)
+        if method == "CONNECT":
+            # a browser that uses the PAC file sends ws:// this way: a tunnel to one configured
+            # name and port, nothing else (no https: the services are plain http)
+            if not proxy_port:
+                raise Bad(405, "CONNECT on a service port")
+            host, port = split_hostport(target, None)
+            if host is None or port is None:
+                raise Bad(400, "bad CONNECT target")
+            project, name, sock, vport = self.route(host, port)
+            return self.tunnel(c, project, name, sock, vport, after)
         if target.startswith("/"):
             if not hosts:
                 raise Bad(400, "no Host header")
@@ -325,22 +348,22 @@ class Proxy:
         if te:
             raise Bad(501, "Transfer-Encoding in a request is not supported")
         cls = {v for k, v in headers if k.lower() == "content-length"}
-        if len(cls) > 1 or any(not v.isdigit() for v in cls):
+        if len(cls) > 1 or any(not re.match(r"^[0-9]{1,15}$", v) for v in cls):
             raise Bad(400, "bad Content-Length")
         length = int(cls.pop()) if cls else 0
         conn_tokens = {t.strip().lower() for k, v in headers if k.lower() == "connection" for t in v.split(",")}
         upgrade = [v for k, v in headers if k.lower() == "upgrade"]
         is_upgrade = bool(upgrade) and "upgrade" in conn_tokens
 
+        if not self.project_slots[project].acquire(blocking=False):
+            raise Bad(503, "too many connections to %s" % project)
         try:
-            up, first, rest = door(sock, "CONNECT %d" % vport)
-        except OSError as e:
-            raise Bad(502, "%s.%s: the VM's socket: %s" % (name, project, e.strerror or e))
+            up, rest = self.open_door(project, name, sock, vport, method)
+        except Exception:
+            self.project_slots[project].release()
+            raise
+        pump = None
         try:
-            if first != "OK":
-                reason = re.sub(r"[^ -~]", "?", first[:120]) or "no answer"
-                raise Bad(502, "%s.%s (port %d): the VM says: %s" % (name, project, vport, reason))
-            log("%s %s.%s:%d -> %s CONNECT %d" % (method, name, project, port, os.path.basename(sock), vport))
             out = ["%s %s %s" % (method, path, version)]
             out += ["%s: %s" % (k, v) for k, v in headers
                     if k.lower() not in HOP and k.lower() != "host" and k.lower() not in conn_tokens]
@@ -357,17 +380,58 @@ class Proxy:
 
             body = after[:length]
             extra = after[length:]
-            pump = threading.Thread(target=self.send_body, args=(c, up, body, length - len(body)), daemon=True)
-            pump.start()
+            if is_upgrade:
+                # no second reader of c: the body (rare) goes inline, join() takes over after 101
+                self.send_body(c, up, body, length - len(body))
+            else:
+                pump = threading.Thread(target=self.send_body, args=(c, up, body, length - len(body)), daemon=True)
+                pump.start()
             self.relay_response(c, up, rest, is_upgrade, extra)
         finally:
+            # the pump must be gone before the sockets are closed (their fd numbers get reused);
+            # c keeps its sending side for an error response
+            for x, how in ((c, socket.SHUT_RD), (up, socket.SHUT_RDWR)):
+                try:
+                    x.shutdown(how)
+                except OSError:
+                    pass
+            if pump is not None:
+                pump.join(5)
             up.close()
+            self.project_slots[project].release()
+
+    def open_door(self, project, name, sock, vport, what):
+        """the VM's socket, after its "OK"; the socket and what came after the OK line"""
+        try:
+            up, first, rest = door(sock, "CONNECT %d" % vport)
+        except OSError as e:
+            raise Bad(502, "%s.%s: the VM's socket: %s" % (name, project, e.strerror or e))
+        if first != "OK":
+            up.close()
+            reason = re.sub(r"[^ -~]", "?", first[:120]) or "no answer"
+            raise Bad(502, "%s.%s (port %d): the VM says: %s" % (name, project, vport, reason))
+        log("%s %s.%s:%d -> %s CONNECT %d" % (what, name, project, vport, os.path.basename(sock), vport))
+        return up, rest
+
+    def tunnel(self, c, project, name, sock, vport, after):
+        if not self.project_slots[project].acquire(blocking=False):
+            raise Bad(503, "too many connections to %s" % project)
+        try:
+            up, rest = self.open_door(project, name, sock, vport, "CONNECT")
+            try:
+                c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n" + rest)
+                if after:
+                    up.sendall(after)
+                self.join(c, up)
+            finally:
+                up.close()
+        finally:
+            self.project_slots[project].release()
 
     def send_body(self, c, up, first, left):
         try:
             if first:
                 up.sendall(first)
-            c.settimeout(IDLE_TIMEOUT)
             while left > 0:
                 chunk = c.recv(min(65536, left))
                 if not chunk:
@@ -412,14 +476,17 @@ class Proxy:
             if 100 <= code < 200:
                 c.sendall(head)
                 continue
+            if code == 407:
+                # the browser would ask for the proxy's password on behalf of the VM
+                raise Bad(502, "the service answered 407 (proxy authentication)")
             break
         out = [status_line]
         for k, v in headers:
             kl = k.lower()
-            if kl in ("connection", "keep-alive", "proxy-connection"):
+            if kl in ("connection", "keep-alive", "proxy-connection", "proxy-authenticate"):
                 continue
             if kl == "set-cookie" and self.strip:
-                v = "; ".join(a.strip() for a in v.split(";") if not a.strip().lower().startswith("domain="))
+                v = "; ".join(a.strip() for a in v.split(";") if a.split("=", 1)[0].strip().lower() != "domain")
             out.append("%s: %s" % (k, v))
         out.append("Connection: close")
         c.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin-1") + buf)
@@ -485,6 +552,15 @@ class Proxy:
         return "\n".join(lines) + "\n"
 
     def serve(self):
+        # two descriptors per connection; macOS starts a process at 256
+        try:
+            import resource
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            want = 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
+            if soft < want:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        except (ImportError, ValueError, OSError) as e:
+            log("fd limit unchanged: %s" % e)
         listeners = []
         for port in [self.cfg["proxy_port"]] + service_ports(self.cfg):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -508,7 +584,12 @@ class Proxy:
     def accept_loop(self, ls):
         port = ls.getsockname()[1]
         while True:
-            c, _ = ls.accept()
+            try:
+                c, _ = ls.accept()
+            except OSError as e:  # EMFILE and the like: wait, do not lose the port
+                log("accept on %d: %s" % (port, e))
+                time.sleep(0.5)
+                continue
             if not self.slots.acquire(blocking=False):
                 respond(c, 503, "names proxy: too many connections\n")
                 c.close()
@@ -558,14 +639,16 @@ def check(args):
     d0 = cfg["domains"][0]
     host0 = "%s.%s.%s" % (name0, p0, d0)
 
-    def expect(step, data, want, what, port=port0):
+    def expect(step, data, want, what, port=port0, body_has=""):
         try:
             rep = raw_request(port, data)
         except OSError as e:
             return row(step, "FAIL", "%s: %s" % (what, e))
         st = status_of(rep)
-        body = rep.split(b"\r\n\r\n", 1)[-1][:100].decode("utf-8", "replace").strip().replace("\n", " ")
-        row(step, "PASS" if st == want else "FAIL", "%s: %s (want %d) %s" % (what, st, want, body))
+        body = rep.split(b"\r\n\r\n", 1)[-1][:120].decode("utf-8", "replace").strip().replace("\n", " ")
+        ok = st == want and body_has in body
+        row(step, "PASS" if ok else "FAIL", "%s: %s (want %d%s) %s" % (
+            what, st, want, (", '%s'" % body_has) if body_has else "", body))
 
     # the proxy's own pages
     expect("own.pac", b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % pp, 200, "GET /proxy.pac", pp)
@@ -584,8 +667,12 @@ def check(args):
     expect("deny.no-host", b"GET / HTTP/1.0\r\n\r\n", 400, "no Host header")
     expect("deny.two-hosts", b"GET / HTTP/1.1\r\nHost: %s:%d\r\nHost: attacker.example\r\n\r\n" % (host0.encode(), port0),
            400, "two Host headers")
-    expect("deny.connect", b"CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n" % (host0.encode(), host0.encode()), 405,
-           "CONNECT on the proxy port", pp)
+    expect("deny.connect", b"CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n" % (host0.encode(), host0.encode()), 421,
+           "CONNECT to a configured name on another port (https)", pp)
+    expect("deny.connect-other", b"CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n", 404,
+           "CONNECT to 127.0.0.1:22", pp)
+    expect("deny.connect-service-port", b"CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n" % (
+        host0.encode(), port0, host0.encode(), port0), 405, "CONNECT on a service port")
     expect("deny.absolute-ip", b"GET http://127.0.0.1:22/ HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n", 404,
            "absolute form to 127.0.0.1:22 on the proxy port", pp)
     expect("deny.absolute-other", b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 404,
@@ -599,14 +686,16 @@ def check(args):
     if "vmroot" in ports0:
         h = "vmroot.%s.%s:%d" % (p0, d0, ports0["vmroot"])
         expect("deny.vmroot", b"GET / HTTP/1.1\r\nHost: %s\r\n\r\n" % h.encode(), 502,
-               "a listener in the VM, not in dev (only dev's namespace is served)", ports0["vmroot"])
+               "a listener in the VM, not in dev (only dev's namespace is served)", ports0["vmroot"],
+               body_has="nothing listens on %d in dev" % ports0["vmroot"])
 
     # one request per connection: a second request on the same connection, for another project,
     # gets no answer (it is not forwarded to the first one's VM)
     if len(projects) > 1:
         p1 = projects[1]
-        a = "http://%s.%s.%s:%d/" % (name0, p0, d0, port0)
-        b = "http://%s.%s.%s:%d/" % (name0, p1, d0, port0)
+        # the paths let the stand-in agents (tests) record which requests reached them
+        a = "http://%s.%s.%s:%d/?one-request-check-1" % (name0, p0, d0, port0)
+        b = "http://%s.%s.%s:%d/?one-request-check-2" % (name0, p1, d0, port0)
         data = (b"GET %s HTTP/1.1\r\nHost: x\r\n\r\nGET %s HTTP/1.1\r\nHost: x\r\n\r\n" % (a.encode(), b.encode()))
         try:
             rep = raw_request(pp, data, timeout=15)
@@ -624,8 +713,10 @@ def check(args):
             try:
                 socket.create_connection((args.lan, port), 3).close()
                 row("lan.%d" % port, "FAIL", "connected to %s:%d" % ("<lan>", port))
+            except ConnectionRefusedError:
+                row("lan.%d" % port, "PASS", "refused on the Mac's LAN address")
             except OSError as e:
-                row("lan.%d" % port, "PASS", "refused on the Mac's LAN address: %s" % (e.strerror or e))
+                row("lan.%d" % port, "INFO", "not measured: %s (want a refusal)" % (e.strerror or e))
 
 
 def main():
