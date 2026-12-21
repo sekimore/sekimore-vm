@@ -50,6 +50,43 @@ print("open fds:", open_fds, flush=True)
 stop = []
 signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
 
+
+def rpc_server(path):
+    """the NFS ports' vsock sockets: answer every RPC call with an empty accepted reply"""
+    import struct
+    import threading
+
+    def serve(c):
+        try:
+            while True:
+                hdr = c.recv(4, socket.MSG_WAITALL)
+                if len(hdr) < 4:
+                    break
+                n = struct.unpack(">I", hdr)[0] & 0x7FFFFFFF
+                body = c.recv(n, socket.MSG_WAITALL)
+                rep = body[:4] + struct.pack(">IIIII", 1, 0, 0, 0, 0)
+                c.sendall(struct.pack(">I", 0x80000000 | len(rep)) + rep)
+        except OSError:
+            pass
+        c.close()
+
+    def loop(ls):
+        while True:
+            c, _ = ls.accept()
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    if os.path.exists(path):
+        os.unlink(path)
+    ls = socket.socket(socket.AF_UNIX)
+    ls.bind(path)
+    ls.listen(8)
+    threading.Thread(target=loop, args=(ls,), daemon=True).start()
+
+
+for d in devs:
+    if d.startswith("virtio-vsock,port=2049,") or d.startswith("virtio-vsock,port=20048,"):
+        rpc_server(d.split("socketURL=", 1)[1].split(",")[0])
+
 def say(f, line):
     f.write(("SPIKE " + line + "\r\n").encode())
     f.flush()
@@ -74,6 +111,11 @@ with open(serial, "ab") as f:
         say(f, "%s.boot uptime=2.0" % vm)
         say(f, "RESULT %s.cable PASS enp0s1 reaches the gateway" % vm)
         say(f, "RESULT %s.wiring.deny.host.tcp22@127.0.0.1 PASS blocked: t nc | x" % vm)
+        if os.environ.get("SHARE") == "1" and vm == "app-a":
+            assert any(d.startswith("virtio-fs,sharedDir=") and d.endswith(",mountTag=spike-vfs") for d in devs), devs
+            say(f, "RESULT app-a.share.server PASS nfsd v3+v4 (fake)")
+            say(f, "RESULT app-a.share.bench.vm-disk INFO walk_cold=0.10 walk_warm=0.02 entries=4700 create=0.05 delete=0.02 (fake)")
+            say(f, "app-a.share.ready status=ok")
         if vm == "app-b":
             say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
         if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish

@@ -4,7 +4,8 @@
 # docker compose in dev; throughput per hop. See README.md.
 #
 #   ./run.sh         run the spike, write results/<timestamp>/summary.md
-#   ./run.sh clean   stop the VMs and delete the work dir
+#   SHARE=1 ./run.sh also mount app-a's work folder over NFS as this user (Issue #4, share.sh)
+#   ./run.sh clean   unmount, stop the VMs and delete the work dir
 #
 # macOS bash 3.2. Only vfkit is installed (brew); everything else stays under $SPIKE_WORK.
 set -o pipefail
@@ -19,6 +20,8 @@ BOOT_TIMEOUT=${BOOT_TIMEOUT:-300}
 # above the guest scripts' own worst cases (sum of their timeouts: gw ~2700s, app ~3700s)
 GW_TIMEOUT=${GW_TIMEOUT:-3000}
 APP_TIMEOUT=${APP_TIMEOUT:-4200}
+# SHARE=1 adds share/share-setup.sh's own worst case (~6400s) to app-a's
+[ "${SHARE:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SHARE:-10800}
 LISTEN_PORT=18080
 # a large file on an allowed domain for the throughput rows (~38 MB; changes only at point releases)
 NET_URL=${NET_URL:-https://deb.debian.org/debian/dists/trixie/main/Contents-all.gz}
@@ -26,6 +29,9 @@ export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
+export SHARE=${SHARE:-0}
+# shellcheck source=share.sh
+. "$HERE/share.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
 VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
 WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
@@ -66,9 +72,11 @@ stop_vms() {
 }
 
 clean() {
+  share_cleanup
   stop_vms
   if [ -d "$W" ]; then
     [ -f "$W/$MARK" ] || die "$W has no $MARK file; not deleting it"
+    ! share_mounted || die "something under $W is still mounted (mount | grep '$W'); not deleting it"
     rm -rf "$W"
     echo "removed $W"
   fi
@@ -142,7 +150,8 @@ summary() {
   collect
   fetch_spike_logs
   {
-    echo "# sekimore-vm spike: vz wiring (Issues #3, #7)"
+    if [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
+    else echo "# sekimore-vm spike: vz wiring (Issues #3, #7)"; fi
     echo
     echo "- run: $TS ($(elapsed)s)"
     echo "- host: $(sysctl -n machdep.cpu.brand_string 2>/dev/null), $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GiB, macOS $(sw_vers -productVersion 2>/dev/null)"
@@ -166,11 +175,13 @@ finish() {
   trap - EXIT INT TERM
   if [ -z "$finished" ]; then summary; fi
   note "stopping the VMs"
+  share_cleanup   # before the VMs: a mount whose server is gone hangs
   stop_vms
   collect
   echo
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
-  echo "Paste $R/summary.md into Issue #7."
+  if [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
+  else echo "Paste $R/summary.md into Issue #7."; fi
   exit $rc
 }
 trap finish EXIT
@@ -201,8 +212,13 @@ napps=$(( $(echo "$APPS" | wc -w) ))   # BSD wc pads with spaces
 need=$(( GW_MEM + napps * APP_MEM ))
 have=$(( $(sysctl -n hw.memsize) / 1048576 ))
 hres prereq.memory INFO "VMs ${need} MiB ($napps app VMs) of ${have} MiB"
+if [ "$SHARE" = 1 ]; then
+  case " $APPS " in *" app-a "*) ;; *) die "SHARE=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
+  command -v mount_nfs >/dev/null 2>&1 || die "mount_nfs is missing"
+  hres prereq.share INFO "SHARE=1: app-a's work folder over NFS, mounted as $(id -un) without sudo"
+fi
 for vm in $APPS; do
-  for port in 22 2222; do
+  for port in 22 2222 2049 20048; do
     s="$W/run/$vm-$port.sock"
     [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
   done
@@ -234,6 +250,8 @@ fi
 # ---- 3. disks, keys, gw seed -----------------------------------------------------------------
 
 note "3. disks, ssh key, gw seed"
+share_cleanup   # a mount or forwarder left from an earlier run
+! share_mounted || die "something under $W is still mounted (mount | grep '$W'); unmount it first"
 stop_vms   # a vfkit left from an earlier run could still be writing there
 rm -rf "$W/vm" "$W/run"
 mkdir -p "$W/run" "$W/ssh"
@@ -340,11 +358,15 @@ fi
 # ---- 5. app VMs ------------------------------------------------------------------------------
 
 note "5. starting the app VMs"
+[ "$SHARE" = 1 ] && share_prepare
 for wn in $WIRES; do
   vm=app-${wn%%:*}; n=${wn#*:}
+  extra=
+  [ "$SHARE" = 1 ] && [ "$vm" = app-a ] && extra=$(share_seed_args)
   # The host as seen from the app: the Mac (vz NAT), the gw VM, the gw VM's docker bridge wan-<x>
+  # shellcheck disable=SC2086 # extra is a list of arguments without spaces
   "$PY" "$KIT" seed --work "$W" --vm "$vm" --pubkey "$W/ssh/id_ed25519.pub" \
-    --hosts "$GW_ROUTER $GW_IP 172.31.$n.1" --listen-port "$LISTEN_PORT" || die "$vm seed failed"
+    --hosts "$GW_ROUTER $GW_IP 172.31.$n.1" --listen-port "$LISTEN_PORT" $extra || die "$vm seed failed"
   mkiso "$vm"
 done
 touch "$W/run/start-apps"
@@ -458,6 +480,8 @@ for vm in $VMS; do
   fi
 done
 
+[ "$SHARE" = 1 ] && share_run
+
 summary
 finished=1
 if [ "$F" != 0 ]; then
@@ -471,6 +495,7 @@ echo
 cat "$R/summary.md"
 cp "$W/ssh/config" "$R/ssh_config"
 echo
+[ "$SHARE" = 1 ] && echo "(SHARE=1 stopped app-a at the end of step 9: spike-dev-a and spike-app-a are gone.)"
 echo "Remote-SSH: add this line at the top of ~/.ssh/config, then connect VS Code to spike-dev-a"
 echo "(set \"remote.SSH.localServerDownload\": \"always\"; the gateway does not allow the VS Code server download):"
 echo "  Include $W/ssh/config"
