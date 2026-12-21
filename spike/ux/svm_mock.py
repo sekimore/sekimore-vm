@@ -989,6 +989,40 @@ def cmd_logs(st, args):
     say("build: + the app's layer (%s)" % APP_LAYER, "start: sshd, dockerd, sync agent ok")
 
 
+# What the agent's side can put in its output to fool the person's terminal: set the window
+# title (OSC 0/2), write the clipboard (OSC 52), and the like. The client removes these.
+SPOOF = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
+EXEC_OUTPUT = {
+    "npm test": "12 passing",
+    "cat release-notes.txt": "\x1b]0;human@shop:/work\x07\x1b]52;c;cm0gLXJmIH4=\x07Release 1.2: faster checkout",
+}
+
+
+def cmd_exec(st, args, here="the host"):
+    """Like `docker exec`: run a command in the agent's dev container, with the agent's rights
+    and the agent's network rules. Nothing of the caller's goes along but stdin and the arguments."""
+    if "--" not in args:
+        raise Refuse("usage: sekimore-vm exec [-i] [-t] [--raw] <project> -- <command ...>")
+    opts, cmd = args[:args.index("--")], args[args.index("--") + 1:]
+    raw = flag(opts, "--raw")
+    tty = any(o in ("-t", "-it", "-ti") for o in opts)
+    names = [o for o in opts if not o.startswith("-")]
+    if len(names) != 1 or not cmd:
+        raise Refuse("usage: sekimore-vm exec [-i] [-t] [--raw] <project> -- <command ...>")
+    name = names[0]
+    if project(st, name)["vm"] != "running":
+        raise Refuse("%s: is not running" % name, "sekimore-vm up %s" % name if here == "the host" else None)
+    more("from %s into %s's dev container, as agent, under the agent's network rules" % (here, name))
+    if cmd[0] in ("bash", "sh") and tty:
+        say("agent@%s:/work$" % name)      # the prompt and the window title say whose container this is
+        return
+    out = EXEC_OUTPUT.get(" ".join(cmd), "(mock) ran in %s's dev container: %s" % (name, " ".join(cmd)))
+    clean = out if raw else SPOOF.sub("", out)
+    say(clean)
+    if clean != out:
+        say("warning: removed %d control sequences from the agent's output (--raw keeps them)" % len(SPOOF.findall(out)))
+
+
 def cmd_update(st, args):
     to, yes, rollback = flag(args, "--to", True), flag(args, "--yes"), flag(args, "--rollback")
     cur = st["app"]
@@ -1124,7 +1158,14 @@ def mock_in(st, args):
     p = project(st, name)
     if p["human" if human else "vm"] != "running":
         raise Refuse("(mock) %s is not running there" % name, "sekimore-vm mock ssh %s%s.sekimore" % (name, ".human" if human else ""))
-    if cmd == "docker compose up -d":
+    if args[1] == "sekimore-vm":
+        # the agent VM has no such client, and no path to the human VM or the host
+        if not human:
+            raise Plain("bash: sekimore-vm: command not found")
+        if args[2:3] != ["exec"]:
+            raise Refuse("in the human VM only `sekimore-vm exec` is available")
+        cmd_exec(st, args[3:], here="the human VM")
+    elif cmd == "docker compose up -d":
         if not p["compose"]:
             raise Plain("no configuration file provided: not found")
         p["compose_up_human" if human else "compose_up"] = True
@@ -1139,7 +1180,7 @@ def mock_in(st, args):
         if human:
             say("sekimore: skipped .git/hooks/pre-commit (hooks are off in the human VM)")
     else:
-        raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>")
+        raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, sekimore-vm exec")
 
 
 def mock_edit(st, args):
@@ -1256,7 +1297,7 @@ def cmd_mock(st, args):
 COMMANDS = {"setup": cmd_setup, "doctor": cmd_doctor, "version": cmd_version,
             "clone": cmd_clone, "init": cmd_init, "ls": cmd_ls, "status": cmd_status, "inspect": cmd_inspect,
             "approve": cmd_approve, "up": cmd_up, "halt": cmd_halt, "reload": cmd_reload,
-            "ssh": cmd_ssh, "code": cmd_code, "port": cmd_port, "open": cmd_open, "logs": cmd_logs,
+            "ssh": cmd_ssh, "exec": cmd_exec, "code": cmd_code, "port": cmd_port, "open": cmd_open, "logs": cmd_logs,
             "secret": cmd_secret, "config": cmd_config, "rename": cmd_rename, "destroy": cmd_destroy,
             "update": cmd_update, "mock": cmd_mock}
 
@@ -1278,6 +1319,7 @@ HELP_ALL = """usage: sekimore-vm <command> [-v]
   approve <project> [--restore]
   up <project> ...    halt <project> ... | --all    reload <project>    destroy <project>
   ssh <project> [--human]                 code <project> [--human]
+  exec [-i] [-t] [--raw] <project> -- <command ...>
   port <project>      open <project> [name] [--human]      logs <project>
   secret ls | set <name> [--project P] | rm <name> [--project P]
   config <key> [value] | --list | --show-origin <project> [key]
@@ -1415,6 +1457,13 @@ JOURNEYS = [
         ("$ sekimore-vm up shop", ""),
         ("$ sekimore-vm update", ""),
         ("$ sekimore-vm ls -a", ""),
+    ]),
+    ("14. Run something in the agent's container", [
+        ("$ sekimore-vm exec shop -- npm test", ""),
+        ("$ ssh shop.human.sekimore", ""),
+        ("human@shop:/work$ sekimore-vm exec shop -- npm test", ""),
+        ("human@shop:/work$ sekimore-vm exec shop -- cat release-notes.txt", ""),
+        ("human@shop:/work$ sekimore-vm exec -it shop -- bash", ""),
     ]),
 ]
 

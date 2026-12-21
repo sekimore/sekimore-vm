@@ -171,6 +171,24 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("status")[1], "nothing to do")
         self.assertNotIn("the-value", self.sv("inspect shop")[1])
 
+    def test_exec_runs_in_the_agents_container_and_cleans_its_output(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.assertEqual(self.sv("exec shop -- npm test"), (0, "12 passing"))
+        self.sv("mock ssh shop.human.sekimore")
+        self.assertEqual(self.sv("mock in shop.human sekimore-vm exec shop -- npm test"), (0, "12 passing"))
+        clean = self.sv("mock in shop.human sekimore-vm exec shop -- cat release-notes.txt")[1]
+        self.assertNotIn("\x1b", clean)
+        self.assertTrue(clean.startswith("Release 1.2: faster checkout\nwarning: removed 2 control sequences"), clean)
+        raw = self.sv("mock in shop.human sekimore-vm exec --raw shop -- cat release-notes.txt")[1]
+        self.assertIn("\x1b]52;", raw)                                          # only when asked for
+        self.assertEqual(self.sv("exec -it shop -- bash")[1], "agent@shop:/work$")
+        # one direction only: the agent VM has no client, and the human VM's client does nothing else
+        self.assertEqual(self.sv("mock in shop sekimore-vm exec shop -- id"), (1, "bash: sekimore-vm: command not found"))
+        self.assertEqual(self.sv("mock in shop.human sekimore-vm destroy shop")[0], 1)
+        self.assertEqual(self.sv("exec shop npm test")[0], 1)                    # no `--`
+        self.sv("halt shop")
+        self.assertEqual(self.sv("exec shop -- npm test"), (1, "error: shop: is not running\nhint: sekimore-vm up shop"))
+
     def test_a_skipped_secret_never_stops_a_project(self):
         out = self.sv("clone git@git.example.com:team/shop.git", "y|")[1]      # skipped at clone
         self.assertIn("==> shop: up (ssh shop.sekimore)", out)

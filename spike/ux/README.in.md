@@ -121,6 +121,7 @@ The verbs and the output are the ones people already know from git, Vagrant and 
 | `config --show-origin <project> [key]` | git | every value in effect with the layer it comes from |
 | `up` / `halt` / `reload <project>` | Vagrant | start, stop, restart; prints the name |
 | `ssh <project> [--human]` | Vagrant | the same as `ssh <project>.sekimore` |
+| `exec [-i] [-t] <project> -- <command>` | Docker | run a command in the agent's dev container; also available inside the human VM |
 | `destroy <project>` | Vagrant | delete the project's VMs and disk; the answer is its name |
 | `ls [-a] [-q] [--format T]` | Docker (`ps`) | the table of projects: running ones, `-a` all, `-q` names only |
 | `inspect <project>` | Docker | everything about one project, as JSON |
@@ -419,6 +420,22 @@ Updating again needs no question, since nothing runs, and starts what the step b
 
 <<13:8-9>>
 
+### 14. Run something in the agent's container
+
+**Steps: 1**, from the host or from inside the human VM, the way `docker exec` works.
+
+<<14:1-1>>
+
+Inside the human VM the same command is a small client. It reaches the host, and the host
+relays into the agent VM's dev container:
+
+<<14:2-5>>
+
+- The command runs with the agent's rights and under the agent's network rules, not yours.
+- The output comes from the AI's side. Sequences that could set the window title, write the
+  clipboard or redraw a fake prompt are removed, and the client says so. `--raw` keeps them.
+- With `-it` the prompt is the agent container's, `agent@shop`, as with `ssh shop.sekimore`.
+
 ## The rules
 
 ### Where each setting lives
@@ -516,6 +533,20 @@ Updating again needs no question, since nothing runs, and starts what the step b
 - The agent's dev container follows the Dockerfile as written. The human VM follows the
   Dockerfile as approved.
 
+### exec
+
+- `sekimore-vm exec <project> -- <command>` runs in the agent's dev container, from the host or
+  from the human VM. `-i` and `-t` mean what they mean for `docker exec`.
+- From the human VM the path is human VM → host (vsock) → agent VM. There is no path the other
+  way: the agent VM has no such client and cannot reach the human VM.
+- Only stdin and the arguments go along. No file, no environment variable and no credential of
+  the human VM does.
+- Output is cleaned of terminal control sequences that could spoof the prompt, set the title
+  or write the clipboard (OSC 52). With `-t`, colours and cursor movement pass so that a shell
+  works; title and clipboard writes are still removed. `--raw` passes everything, and only
+  when asked.
+- In the human VM the client offers `exec` and nothing else.
+
 ### Names and identity
 
 - A project is its name on this computer: `a-z`, `0-9`, `-`. Not a path and not a URL.
@@ -587,6 +618,7 @@ Host *.sekimore
 | 11 Teammates | 0 | one number | the file changes only with a shown diff |
 | 12 Destroy | 1 | the name | type the name; unpushed work listed; no secret left |
 | 13 Going back | 0 or 1 | the previous version is kept | going back always asks, and never two versions by accident |
+| 14 exec | 1 | `docker exec`, into the agent's container | agent's rights only; output cleaned; one direction |
 
 Install is two steps because the download is shown rather than hidden in the installer.
 Journey 6 is the only other one above one step, and by design: the agent's environment and yours are
