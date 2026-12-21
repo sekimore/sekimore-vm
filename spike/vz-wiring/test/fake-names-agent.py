@@ -118,6 +118,21 @@ def serve(c):
                       b"Set-Cookie: b=2;Path=/;domain=app-a.localhost\r\nSet-Cookie: c=3; Domain =localhost\r\n\r\n%s"
                       % (len(body), body))
             return
+        if path == "/set":
+            # as guest/names/web.conf
+            body = b"set\n"
+            c.sendall(("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nSet-Cookie: hdr_host_only_{vm}=1; Path=/\r\n"
+                       "Set-Cookie: hdr_project_{vm}=1; Domain={vm}.localhost; Path=/\r\n"
+                       "Set-Cookie: hdr_domain_{vm}=1; Domain=localhost; Path=/\r\n\r\n"
+                       % len(body)).replace("{vm}", args.vm).encode() + body)
+            return
+        if path == "/bare-cr":
+            c.sendall(b"HTTP/1.1 200 OK\rSet-Cookie: s=1; Domain=localhost\r\nContent-Length: 0\r\n\r\n")
+            return
+        if path == "/comma":
+            c.sendall(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Domain=localhost, b=x.app-a.localhost\r\n"
+                      b"Content-Length: 0\r\n\r\n")
+            return
         if path == "/407":
             c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=x\r\n"
                       b"Content-Length: 0\r\n\r\n")

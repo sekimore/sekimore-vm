@@ -42,9 +42,9 @@ names_run() {
   note "11. names in the host browser (NAMES=1)"
   pp=$NAMES_PROXY_PORT
   rm -f "$W/run/names-audit.log"
-  strip=; [ "${NAMES_STRIP_DOMAIN_COOKIES:-0}" = 1 ] && strip=--strip-domain-cookies
-  # shellcheck disable=SC2086 # strip is one flag or nothing
-  "$PY" "$HERE/names.py" proxy --config "$NM_CFG" --audit "$W/run/names-audit.log" $strip > "$W/run/names-proxy.log" 2>&1 &
+  keep=; [ "${NAMES_KEEP_DOMAIN_COOKIES:-0}" = 1 ] && keep=--keep-domain-cookies
+  # shellcheck disable=SC2086 # keep is one flag or nothing
+  "$PY" "$HERE/names.py" proxy --config "$NM_CFG" --audit "$W/run/names-audit.log" $keep > "$W/run/names-proxy.log" 2>&1 &
   echo $! > "$W/run/names-proxy.pid"
   i=0; while ! grep -q "listening on" "$W/run/names-proxy.log" 2>/dev/null && alive "$(pid_of names-proxy)" && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
   if grep -q "listening on" "$W/run/names-proxy.log"; then
@@ -76,6 +76,16 @@ names_run() {
   o=$(curl -s -m 5 "http://127.0.0.1:$pp/proxy.pac" | grep -c 'PROXY 127.0.0.1')
   if [ "$o" -ge 1 ]; then hres names.pac.file PASS "http://127.0.0.1:$pp/proxy.pac sends the configured domains to PROXY 127.0.0.1:$pp"
   else hres names.pac.file FAIL "http://127.0.0.1:$pp/proxy.pac has no PROXY line"; fi
+
+  # Set-Cookie's Domain= as the browser gets it (web.conf's /set)
+  for vm in $APPS; do
+    p=$(nm_port web) || break
+    h=$(curl -s -m 10 -D - -o /dev/null -H "Host: web.$vm.localhost:$p" "http://127.0.0.1:$p/set" | tr -d '\r' | grep -i '^set-cookie:')
+    if [ "$(echo "$h" | grep -c .)" != 3 ]; then hres "names.cookie-domain.$vm" FAIL "expected 3 Set-Cookie from /set, got: $(echo "$h" | tr '\n' ' ' | cut -c1-200)"
+    elif echo "$h" | grep -i "hdr_domain_" | grep -qi "domain *="; then hres "names.cookie-domain.$vm" FAIL "Domain=localhost reached the browser: $(echo "$h" | grep -i hdr_domain_)"
+    elif [ "${NAMES_KEEP_DOMAIN_COOKIES:-0}" != 1 ] && echo "$h" | grep -qi "domain *="; then hres "names.cookie-domain.$vm" FAIL "Domain= reached the browser: $(echo "$h" | grep -i "domain *=" | head -n 1)"
+    else hres "names.cookie-domain.$vm" PASS "Set-Cookie from /set: $(echo "$h" | sed 's/^[^:]*: *//' | tr '\n' '|' | cut -c1-200)"; fi
+  done
 
   # the refusals, one request per connection, the LAN address
   lan=; [ -n "${MAC_ADDR:-}" ] && [ "$MAC_ADDR" != 127.0.0.1 ] && lan=$MAC_ADDR
@@ -147,8 +157,10 @@ names_browser_note() {
 
 1. Safari, then Chrome: open http://web.$a.localhost:$p/ (and http://dev.$a.localhost:$(nm_port dev)/).
    Does it load? Report the browser and its version, and macOS's.
-2. Cookies, in each browser: open http://web.$a.localhost:$p/set, then http://web.$b.localhost:$p/
+2. Cookies, in each browser, in a new private window (Safari keeps Domain=localhost cookies from
+   an earlier run): open http://web.$a.localhost:$p/set, then http://web.$b.localhost:$p/
    and copy its "cookies received:" line. Any *_$a cookie there crossed from $a to $b.
+   The proxy drops Domain= from headers, so Safari is expected to show js_domain_$a only.
 3. Optional, .test through the PAC file without changing system settings (Chrome, a throwaway profile):
      open -na "Google Chrome" --args --user-data-dir="\$(mktemp -d)" --proxy-pac-url=http://127.0.0.1:$NAMES_PROXY_PORT/proxy.pac http://web.$a.test:$p/set
    then http://web.$b.test:$p/ in the same window. Safari uses only the system's proxy settings

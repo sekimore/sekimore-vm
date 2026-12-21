@@ -421,15 +421,19 @@ Choices:
   any host, so the proxy reads each request head, forwards the body by `Content-Length` only, sends
   `Connection: close` both ways and drops anything after the body. A WebSocket upgrade is joined both
   ways after the 101; through the PAC file a browser sends `ws://` as CONNECT, which the proxy port
-  accepts for a configured name and port only (not with `--strip-domain-cookies`, which cannot read
-  inside a tunnel). Each project gets an equal share of the 128 connections (at most 48), counted by
+  accepts for a configured name and port only. It is not a raw tunnel: the proxy reads the one
+  request inside it and forwards it like any other, to the CONNECT target whatever its `Host` says,
+  so the 101 gets the same cookie handling. Each project gets an equal share of the 128 connections (at most 48), counted by
   the project connected to: a page of one project can still use up another's share with its own
   requests, as any page can send requests to any name.
 - **Only dev's namespace is served.** The agent enters it (`setns`) per connection, so a dev server on
   127.0.0.1 in dev works, and the VM's own listeners (sshd, the forwarders) cannot be reached.
 - **Polling** every 0.25 s (`NAMES_POLL`); the product could use netlink sock_diag or eBPF instead.
-- `--strip-domain-cookies` (`NAMES_STRIP_DOMAIN_COOKIES=1`) drops `Domain=` from `Set-Cookie` in
-  responses (a fallback if a browser shares cookies across projects; it cannot touch `document.cookie`).
+- **`Domain=` is dropped from every `Set-Cookie`** (101 and 1xx included), so a cookie set by a
+  response stays with the host that set it. Safari shares `Domain=localhost` cookies across projects
+  (below). `--keep-domain-cookies` (`NAMES_KEEP_DOMAIN_COOKIES=1`) is for an app that needs a
+  cookie for its whole project: it keeps a `Domain=` that names the request's own project
+  (`Domain=app-a.localhost`) or a name under it, and still drops `Domain=localhost` and any other.
 - No `/etc/resolver`, no system proxy settings: both need an admin password. `.test` is tried with
   a PAC file in a throwaway Chrome profile only (below).
 
@@ -438,8 +442,10 @@ Choices:
 run.sh prints these steps at the end and writes them to `results/<timestamp>/names-browser.md`:
 
 1. Safari, then Chrome: http://web.app-a.localhost:18480/ and http://dev.app-a.localhost:18482/
-2. Cookies: http://web.app-a.localhost:18480/set, then http://web.app-b.localhost:18480/: its
-   `cookies received:` line shows whether any of app-a's cookies crossed to app-b
+2. Cookies, in a new private window (Safari keeps `Domain=localhost` cookies from an earlier run):
+   http://web.app-a.localhost:18480/set, then http://web.app-b.localhost:18480/: its
+   `cookies received:` line shows whether any of app-a's cookies crossed to app-b. Expected in
+   Safari: `js_domain_app-a` only
 3. `.test` (optional, Chrome only, a throwaway profile, no system setting changed):
    `open -na "Google Chrome" --args --user-data-dir="$(mktemp -d)" --proxy-pac-url=http://127.0.0.1:18479/proxy.pac http://web.app-a.test:18480/set`
 
@@ -447,16 +453,33 @@ run.sh prints these steps at the end and writes them to `results/<timestamp>/nam
 
 | | Chromium | Firefox | Safari |
 |---|---|---|---|
-| `*.localhost` to loopback without DNS | yes ([url_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/url_util.cc#L582-L589), [host_resolver_manager.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/dns/host_resolver_manager.cc#L369-L377)) | yes ([DNS.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/DNS.cpp#L257-L270)) | by macOS; to be seen (the Mac run) |
-| `Domain=localhost` / `Domain=test` from `web.app-a.<domain>` | refused: an unknown TLD is a registry, so `app-a.<domain>` is the registrable domain and `.<domain>` has none ([registry_controlled_domain.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L204-L211), [L275-L283](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L275-L283), [cookie_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/cookies/cookie_util.cc#L497-L504)) | refused: the top label is the eTLD by default ([nsEffectiveTLDService.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/nsEffectiveTLDService.cpp#L297-L336)) | CFNetwork (closed): to be seen (step 2) |
+| `*.localhost` to loopback without DNS | yes, Mac run ([url_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/url_util.cc#L582-L589), [host_resolver_manager.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/dns/host_resolver_manager.cc#L369-L377)) | yes ([DNS.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/DNS.cpp#L257-L270)) | yes, Mac run (by macOS) |
+| `Domain=localhost` / `Domain=test` from `web.app-a.<domain>` | refused: an unknown TLD is a registry, so `app-a.<domain>` is the registrable domain and `.<domain>` has none ([registry_controlled_domain.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L204-L211), [L275-L283](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/base/registry_controlled_domains/registry_controlled_domain.cc#L275-L283), [cookie_util.cc](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/cookies/cookie_util.cc#L497-L504)) | refused: the top label is the eTLD by default ([nsEffectiveTLDService.cpp](https://github.com/mozilla-firefox/firefox/blob/9916acd6c27344b937bb7311902f6718f640a97d/netwerk/dns/nsEffectiveTLDService.cpp#L297-L336)) | **accepted**, Mac run: `web.app-b` received `hdr_domain_app-a=1; js_domain_app-a=1` (CFNetwork, closed source) |
 | `*.localhost` sent to a PAC proxy | never ([implicit bypass](https://github.com/chromium/chromium/blob/4ba975b4fd80c94d437953c7b60460180a9a99ed/net/proxy_resolution/proxy_host_matching_rules.cc#L255-L291)) | not by default (`network.proxy.allow_hijacking_localhost`) | to be seen |
 
 Neither `test` nor `localhost` is on the [Public Suffix List](https://github.com/publicsuffix/list/blob/main/public_suffix_list.dat).
 Ports do not separate cookies ([RFC 6265bis, Weak Confidentiality](https://github.com/httpwg/http-extensions/blob/cdc1ffe4b77770625e44da24461d150eeb1b54e7/draft-ietf-httpbis-rfc6265bis.md#weak-confidentiality)):
 projects are kept apart by their host names only.
 
+### Cookies across projects
+
+The Mac run (`Domain=` kept, as it was then): Chrome kept app-a's cookies to app-a. Safari sent
+app-b both `Domain=localhost` cookies of app-a, the one from a header and the one from JavaScript.
+
+- The proxy now drops `Domain=` from response headers by default, which closes the header case.
+- **Still open in Safari:** a page that sets `document.cookie = "x=1; domain=localhost"` from
+  JavaScript shares that cookie with every project. The proxy never sees it. A page of one project
+  can also read such a cookie set by another.
+- **Where projects must stay apart, use Chrome or Firefox.** Chrome sent app-b none of app-a's
+  cookies in the Mac run (header and JavaScript). Firefox refuses `Domain=localhost` and `Domain=test`
+  by its source (table above); not tried on the Mac.
+- **The later fix:** an own domain listed on the Public Suffix List (one name per project under it,
+  with loopback DNS). A browser that honors the PSL would refuse a cookie for the shared suffix, from
+  JavaScript too. Expected for all three, to be verified in Safari. It needs a domain, a PSL entry and
+  DNS: not part of this spike.
+
 Knobs: `NAMES_PORTS` (`name:port ...`), `NAMES_PROXY_PORT` (18479), `NAMES_VSOCK` (7100), `NAMES_POLL`
-(0.25 s), `NAMES_DOMAINS` (`localhost test`), `NAMES_STRIP_DOMAIN_COOKIES` (0).
+(0.25 s), `NAMES_DOMAINS` (`localhost test`), `NAMES_KEEP_DOMAIN_COOKIES` (0).
 
 Paste back into Issue #5: `summary.md`, and what each browser did in steps 1–3.
 

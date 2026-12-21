@@ -3,7 +3,7 @@
 
   names.py config --work W --projects "app-a app-b" --ports "web:18480 ..." --proxy-port P
                   [--domains "localhost test"] [--vsock 7100]      -> the config (JSON) on stdout
-  names.py proxy --config F [--strip-domain-cookies] [--audit FILE]
+  names.py proxy --config F [--keep-domain-cookies] [--audit FILE]
   names.py list --config F --project app-a                         -> what that VM says listens
   names.py check --config F [--lan ADDR]                           -> rows "names.<step> PASS|FAIL|INFO <detail>"
   names.py audit --config F --file FILE                            -> rows: whom the proxy connected to, where it bound
@@ -24,7 +24,13 @@ with "Connection: close". A second request on the same connection (a browser reu
 connection to a proxy for another project) is never forwarded to the first one's VM. An
 Upgrade (WebSocket) is the exception: after a 101 the two sides are joined until one closes.
 On the proxy port, CONNECT to a configured <name>.<project>.<domain>:<port> (how a browser that
-uses the PAC file sends ws://) is a tunnel to that one service; CONNECT to anything else is refused.
+uses the PAC file sends ws://) carries one request to that one service, read and forwarded like the
+others; CONNECT to anything else is refused.
+
+Set-Cookie loses its Domain= attribute in every response (101 and 1xx included), so a cookie stays
+with the host that set it: Safari shares Domain=localhost cookies across projects (#5).
+--keep-domain-cookies keeps a Domain= that names the request's own <project>.<domain> or a name under
+it. A cookie set from JavaScript (document.cookie) is out of reach.
 
 macOS python3 (3.9), standard library only.
 """
@@ -192,10 +198,9 @@ def respond(c, code, body, ctype="text/plain; charset=utf-8", extra=()):
         pass
 
 
-def read_head(sock, limit, timeout):
+def read_head(sock, limit, timeout, buf=b""):
     """bytes up to and including the blank line, and what came after it, within timeout in all"""
     end = time.time() + timeout
-    buf = b""
     while True:
         i = buf.find(b"\r\n\r\n")
         if i >= 0:
@@ -234,8 +239,9 @@ def parse_headers(lines):
 
 def split_head(raw):
     text = raw.decode("latin-1")
-    if "\n" in text.replace("\r\n", ""):
-        raise Bad(400, "bare LF")
+    rest = text.replace("\r\n", "")
+    if "\n" in rest or "\r" in rest:
+        raise Bad(400, "bare CR or LF")
     lines = text[:-4].split("\r\n")
     return lines[0], parse_headers(lines[1:])
 
@@ -248,7 +254,7 @@ def split_hostport(value, default_port):
 
 
 class Proxy:
-    def __init__(self, cfg, strip_domain_cookies=False):
+    def __init__(self, cfg, strip_domain_cookies=True):
         self.cfg = cfg
         self.strip = strip_domain_cookies
         self.slots = threading.BoundedSemaphore(MAX_CONN)
@@ -319,14 +325,11 @@ class Proxy:
             # name and port, nothing else (no https: the services are plain http)
             if not proxy_port:
                 raise Bad(405, "CONNECT on a service port")
-            if self.strip:
-                # the tunnel's responses are not parsed, so their cookies could not be stripped
-                raise Bad(405, "CONNECT is off with --strip-domain-cookies")
             host, port = split_hostport(target, None)
             if host is None or port is None:
                 raise Bad(400, "bad CONNECT target")
             project, name, sock, vport = self.route(host, port)
-            return self.tunnel(c, project, name, sock, vport, after)
+            return self.tunnel(c, project, name, sock, vport, host, port, after)
         if target.startswith("/"):
             if not hosts:
                 raise Bad(400, "no Host header")
@@ -353,7 +356,10 @@ class Proxy:
         if not proxy_port and port != local_port:
             raise Bad(421, "Host port %d on port %d" % (port, local_port))
         project, name, sock, vport = self.route(host, port)
+        return self.forward(c, after, project, name, sock, vport, host, port, method, path, version, headers)
 
+    def forward(self, c, after, project, name, sock, vport, host, port, method, path, version, headers):
+        """one request to the VM; its response (cookies stripped) back; joined after a 101"""
         te = [v for k, v in headers if k.lower() == "transfer-encoding"]
         if te:
             raise Bad(501, "Transfer-Encoding in a request is not supported")
@@ -396,7 +402,7 @@ class Proxy:
             else:
                 pump = threading.Thread(target=self.send_body, args=(c, up, body, length - len(body)), daemon=True)
                 pump.start()
-            self.relay_response(c, up, rest, is_upgrade, extra)
+            self.relay_response(c, up, rest, is_upgrade, extra, host.split(".", 1)[1])
         finally:
             # the pump must be gone before the sockets are closed (their fd numbers get reused);
             # c keeps its sending side for an error response
@@ -423,21 +429,24 @@ class Proxy:
         log("%s %s.%s:%d -> %s CONNECT %d" % (what, name, project, vport, os.path.basename(sock), vport))
         return up, rest
 
-    def tunnel(self, c, project, name, sock, vport, after):
-        if not self.project_slots[project].acquire(blocking=False):
-            raise Bad(503, "too many connections to %s" % project)
-        try:
-            up, rest = self.open_door(project, name, sock, vport, "CONNECT")
-            up.settimeout(IDLE_TIMEOUT)
-            try:
-                c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n" + rest)
-                if after:
-                    up.sendall(after)
-                self.join(c, up)
-            finally:
-                up.close()
-        finally:
-            self.project_slots[project].release()
+    def tunnel(self, c, project, name, sock, vport, host, port, after):
+        """CONNECT to a configured name (ws:// from a browser that uses the PAC file). Not a raw
+        tunnel: the one request inside it is read and forwarded like any other, pinned to the
+        CONNECT target, so its response (the 101) gets the same cookie stripping."""
+        c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        raw, after = read_head(c, HEAD_LIMIT, HEAD_TIMEOUT, after)
+        reqline, headers = split_head(raw)
+        parts = reqline.split(" ")
+        if len(parts) != 3 or not TOKEN.match(parts[0]) or parts[0] == "CONNECT" \
+                or not re.match(r"^HTTP/1\.[01]$", parts[2]):
+            raise Bad(400, "bad request line in the tunnel")
+        method, target, version = parts
+        m = re.match(r"^(?:[A-Za-z]+://[^/?#]*)?(/.*)?$", target)
+        if not m:
+            raise Bad(400, "bad request target in the tunnel")
+        path = m.group(1) or "/"
+        c.settimeout(IDLE_TIMEOUT)
+        return self.forward(c, after, project, name, sock, vport, host, port, method, path, version, headers)
 
     def send_body(self, c, up, first, left):
         try:
@@ -452,7 +461,8 @@ class Proxy:
         except OSError:
             pass
 
-    def relay_response(self, c, up, rest, is_upgrade, extra):
+    def relay_response(self, c, up, rest, is_upgrade, extra, scope):
+        """scope: <project>.<domain>, the most a Domain= may name with --keep-domain-cookies"""
         buf = rest
         while True:
             # the response head from the VM, rewritten; 1xx heads are passed on as they are
@@ -475,17 +485,17 @@ class Proxy:
                 status_line, headers = split_head(head)
             except Bad:
                 raise Bad(502, "bad response header")
-            m = re.match(r"^HTTP/1\.[01] ([0-9]{3})", status_line)
+            m = re.match(r"^HTTP/1\.[01] ([0-9]{3})(?: [\t -~\x80-\xff]*)?$", status_line)
             if not m:
                 raise Bad(502, "not an HTTP response")
             code = int(m.group(1))
             if code == 101 and is_upgrade:
-                c.sendall(self.strip_head(status_line, headers, head) + buf)
+                c.sendall(self.strip_head(status_line, headers, head, scope) + buf)
                 if extra:
                     up.sendall(extra)
                 return self.join(c, up)
             if 100 <= code < 200:
-                c.sendall(self.strip_head(status_line, headers, head))
+                c.sendall(self.strip_head(status_line, headers, head, scope))
                 continue
             if code == 407:
                 # the browser would ask for the proxy's password on behalf of the VM
@@ -496,8 +506,8 @@ class Proxy:
             kl = k.lower()
             if kl in ("connection", "keep-alive", "proxy-connection", "proxy-authenticate"):
                 continue
-            if kl == "set-cookie" and self.strip:
-                v = self.strip_cookie(v)
+            if kl == "set-cookie":
+                v = self.strip_cookie(v, None if self.strip else scope)
             out.append("%s: %s" % (k, v))
         out.append("Connection: close")
         c.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin-1") + buf)
@@ -516,17 +526,27 @@ class Proxy:
         except OSError:
             pass
 
-    def strip_head(self, status_line, headers, head):
-        """a 1xx head as it came, but with Set-Cookie's Domain= dropped under --strip-domain-cookies"""
-        if not self.strip or not any(k.lower() == "set-cookie" for k, _ in headers):
+    def strip_head(self, status_line, headers, head, scope):
+        """a 1xx head as it came, but with Set-Cookie's Domain= handled as in a final response"""
+        if not any(k.lower() == "set-cookie" for k, _ in headers):
             return head
-        out = [status_line] + ["%s: %s" % (k, self.strip_cookie(v) if k.lower() == "set-cookie" else v)
+        keep = None if self.strip else scope
+        out = [status_line] + ["%s: %s" % (k, self.strip_cookie(v, keep) if k.lower() == "set-cookie" else v)
                                for k, v in headers]
         return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1")
 
     @staticmethod
-    def strip_cookie(v):
-        return "; ".join(a.strip() for a in v.split(";") if a.split("=", 1)[0].strip().lower() != "domain")
+    def strip_cookie(v, keep_under=None):
+        """Set-Cookie without its Domain= attributes; with keep_under, one that names keep_under or a
+        name under it stays (a cookie for the whole project, never for another or for all)"""
+        def domain(a):
+            return a.partition("=")[0].strip().lower() == "domain"
+        first, *attrs = v.split(";")  # the first is name=value, even for a cookie named "domain"
+        doms = [a.partition("=")[2].strip().lstrip(".").lower() for a in attrs if domain(a)]
+        if keep_under is not None and doms and all(
+                re.match(r"^(?:%s\.)*%s$" % (LABEL, re.escape(keep_under)), d) for d in doms):
+            return v
+        return "; ".join([first.strip()] + [a.strip() for a in attrs if not domain(a)])
 
     def join(self, c, up):
         socks = [c, up]
@@ -754,7 +774,9 @@ def main():
     c.add_argument("--vsock", type=int, default=7100)
     p = sub.add_parser("proxy")
     p.add_argument("--config", required=True)
-    p.add_argument("--strip-domain-cookies", action="store_true")
+    p.add_argument("--keep-domain-cookies", action="store_true",
+                   help="keep Set-Cookie's Domain= when it names the project (<project>.<domain>) or "
+                        "a name under it: a cookie for the whole project; Domain=<domain> is still dropped")
     p.add_argument("--audit", default="", help="append every connect and bind of this process to this file")
     au = sub.add_parser("audit")
     au.add_argument("--config", required=True)
@@ -773,7 +795,7 @@ def main():
     elif args.cmd == "proxy":
         if args.audit:
             audit_to(args.audit)
-        Proxy(load(args.config), args.strip_domain_cookies).serve()
+        Proxy(load(args.config), not args.keep_domain_cookies).serve()
     elif args.cmd == "list":
         try:
             up = vm_list(load(args.config), args.project)

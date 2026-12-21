@@ -51,7 +51,24 @@ check "status page lists both projects" 'r=$(req 28479 "GET / HTTP/1.1\r\nHost: 
 check "PAC file" 'req 28479 "GET /proxy.pac HTTP/1.1\r\nHost: localhost:28479\r\n\r\n" | grep -q "dnsDomainIs(h, \".test\")"'
 check "a late listener shows in list" 'touch "$tmp/late-app-a"; "$py" "$kit/names.py" list --config "$tmp/names.json" --project app-a | grep -qw 28485'
 check "a second request on the connection is not forwarded" 'r=$(req 28479 "GET http://web.app-a.test:28480/first HTTP/1.1\r\nHost: x\r\n\r\nGET http://web.app-b.test:28480/second HTTP/1.1\r\nHost: x\r\n\r\n"); [ $(echo "$r" | grep -c "^HTTP/1.1") = 1 ] && grep -q "^GET /first " "$tmp/req-app-a" && ! grep -q "/second" "$tmp/req-app-a" "$tmp/req-app-b"'
-check "WebSocket through the PAC proxy: CONNECT to a configured name" 'req 28479 "CONNECT web.app-a.test:28480 HTTP/1.1\r\nHost: web.app-a.test:28480\r\n\r\nGET /ws HTTP/1.1\r\nHost: web.app-a.test:28480\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nping" | grep -q "^echo:ping"'
+check "WebSocket through the PAC proxy: CONNECT to a configured name, Domain= dropped from the 101" 'r=$(req 28479 "CONNECT web.app-a.test:28480 HTTP/1.1\r\nHost: web.app-a.test:28480\r\n\r\nGET /ws HTTP/1.1\r\nHost: web.app-a.test:28480\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nping"); echo "$r" | grep -q "^echo:ping" && echo "$r" | grep -q "^Set-Cookie: w=1$(printf "\r")$"'
+check "CONNECT: the request inside goes to the CONNECT target, whatever its Host says" 'r=$(req 28479 "CONNECT web.app-a.test:28480 HTTP/1.1\r\nHost: web.app-a.test:28480\r\n\r\nGET /pinned HTTP/1.1\r\nHost: web.app-b.test:28480\r\n\r\n"); echo "$r" | grep -q "web on app-a 28480 host=web.app-a.test:28480" && ! grep -q "/pinned" "$tmp/req-app-b"'
+check "CONNECT: Domain= dropped from a plain response inside" 'r=$(req 28479 "CONNECT web.app-a.test:28480 HTTP/1.1\r\nHost: web.app-a.test:28480\r\n\r\nGET /cookie HTTP/1.1\r\nHost: web.app-a.test:28480\r\n\r\n"); [ $(echo "$r" | grep -ci "^set-cookie:") = 3 ] && ! echo "$r" | grep -qi "domain *="'
+check "CONNECT as a browser sends it: the upgrade only after the 200" 'r=$("$py" -c "
+import socket, sys, time
+s = socket.create_connection((\"127.0.0.1\", 28479)); s.settimeout(5)
+s.sendall(b\"CONNECT web.app-a.test:28480 HTTP/1.1\\r\\nHost: web.app-a.test:28480\\r\\n\\r\\n\")
+b = b\"\"
+while b\"\\r\\n\\r\\n\" not in b: b += s.recv(1)
+sys.stdout.write(b.decode())
+time.sleep(0.3)
+s.sendall(b\"GET /ws HTTP/1.1\\r\\nHost: web.app-a.test:28480\\r\\nConnection: Upgrade\\r\\nUpgrade: websocket\\r\\n\\r\\n\")
+o = b\"\"
+while b\"\\r\\n\\r\\n\" not in o: o += s.recv(4096)
+time.sleep(0.3); s.sendall(b\"ping\"); t = time.time() + 3
+while b\"echo:ping\" not in o and time.time() < t: o += s.recv(4096)
+sys.stdout.write(o.decode())"); echo "$r" | head -n 1 | grep -q "^HTTP/1.1 200" && echo "$r" | grep -q "^HTTP/1.1 101" && echo "$r" | grep -q "^Set-Cookie: w=1$(printf "\r")$" && echo "$r" | grep -q "echo:ping"'
+check "CONNECT: one request per tunnel, no CONNECT inside" 'r=$(req 28479 "CONNECT web.app-a.test:28480 HTTP/1.1\r\nHost: x\r\n\r\nGET /t1 HTTP/1.1\r\nHost: x\r\n\r\nGET /t2 HTTP/1.1\r\nHost: x\r\n\r\n"); [ $(echo "$r" | grep -c "^HTTP/1.1 2") = 2 ] && ! grep -q "/t2" "$tmp/req-app-a" && req 28479 "CONNECT web.app-a.test:28480 HTTP/1.1\r\nHost: x\r\n\r\nCONNECT web.app-b.test:28480 HTTP/1.1\r\nHost: x\r\n\r\n" | grep -q "^HTTP/1.1 400"'
 check "CONNECT to anything else: refused" '[ "$(req 28479 "CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n" | head -n 1 | cut -c1-12)" = "HTTP/1.1 404" ]'
 check "Content-Length that is a digit to Python only: 400" 'req 28480 "POST / HTTP/1.1\r\nHost: web.app-a.localhost:28480\r\nContent-Length: \xb2\r\n\r\n" | grep -q "^HTTP/1.1 400"'
 check "a 407 from a VM becomes 502 (no proxy password prompt)" 'r=$(req 28480 "GET /407 HTTP/1.1\r\nHost: web.app-a.localhost:28480\r\n\r\n"); echo "$r" | grep -q "^HTTP/1.1 502" && ! echo "$r" | grep -qi "proxy-authenticate"'
@@ -64,7 +81,8 @@ for i in range(40):
 s.settimeout(5); print(s.recv(100).decode(\"latin-1\").split(chr(13))[0], int(time.time()-t))"); echo "$r" | grep -q "^HTTP/1.1 408 Request Timeout 1[5-7]$"'
 check "a request body by Content-Length" 'req 28480 "POST / HTTP/1.1\r\nHost: web.app-a.localhost:28480\r\nContent-Length: 5\r\n\r\nhello" | grep -q "web on app-a"'
 check "WebSocket: 101, then both ways" 'req 28480 "GET /ws HTTP/1.1\r\nHost: web.app-a.localhost:28480\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nping" | grep -q "^echo:ping"'
-check "Domain cookies pass unchanged by default" '[ $(req 28480 "GET /cookie HTTP/1.1\r\nHost: web.app-a.localhost:28480\r\n\r\n" | grep -ci "^set-cookie:.*domain *=") = 3 ]'
+check "Domain= dropped from Set-Cookie by default" 'r=$(req 28480 "GET /cookie HTTP/1.1\r\nHost: web.app-a.localhost:28480\r\n\r\n"); [ $(echo "$r" | grep -ci "^set-cookie:") = 3 ] && ! echo "$r" | grep -qi "domain *=" && echo "$r" | grep -q "^Set-Cookie: b=2; Path=/"'
+check "Domain= dropped from a 101 by default" 'r=$(req 28480 "GET /ws HTTP/1.1\r\nHost: web.app-a.localhost:28480\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nping"); echo "$r" | grep -q "^Set-Cookie: w=1$(printf "\r")$" && echo "$r" | grep -q "^echo:ping"'
 
 # the VM whose root replaced the agent: every answer becomes a 502/504, nothing else happens
 check "evil: \"OK 10.0.0.1:22\" is not OK" 'req 28480 "GET / HTTP/1.1\r\nHost: web.app-x.localhost:28480\r\n\r\n" | grep -q "^HTTP/1.1 502 .*" '
@@ -91,17 +109,18 @@ check "audit: connects went to all three sockets" 'grep -q "app-x-7100.sock" "$t
 check "names.py check: no FAIL" '! grep -q " FAIL " "$tmp/check.out" && [ $(grep -c " PASS " "$tmp/check.out") -ge 17 ]'
 grep " FAIL " "$tmp/check.out"
 
-# --strip-domain-cookies: a second proxy and agent on other ports
+# --keep-domain-cookies: a second proxy and agent on other ports
 mkdir -p "$tmp/s2/run"
 "$py" "$kit/names.py" config --work "$tmp/s2" --projects app-a --ports "web:28580" --proxy-port 28579 > "$tmp/names2.json"
 "$py" "$here/fake-names-agent.py" --unix "$tmp/s2/run/app-a-7100.sock" --vm app-a --ports "web:28580" &
 pids="$pids $!"
-"$py" "$kit/names.py" proxy --config "$tmp/names2.json" --strip-domain-cookies > "$tmp/proxy2.log" 2>&1 &
+"$py" "$kit/names.py" proxy --config "$tmp/names2.json" --keep-domain-cookies > "$tmp/proxy2.log" 2>&1 &
 pids="$pids $!"
 for _ in $(seq 50); do grep -q "listening on" "$tmp/proxy2.log" 2>/dev/null && break; sleep 0.1; done
-check "--strip-domain-cookies drops Domain= from Set-Cookie" 'r=$(req 28580 "GET /cookie HTTP/1.1\r\nHost: web.app-a.localhost:28580\r\n\r\n"); [ $(echo "$r" | grep -ci "^set-cookie:") = 3 ] && ! echo "$r" | grep -qi "domain=" && echo "$r" | grep -q "^Set-Cookie: b=2; Path=/"'
-check "--strip-domain-cookies: also on a 101" 'r=$(req 28580 "GET /ws HTTP/1.1\r\nHost: web.app-a.localhost:28580\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nping"); echo "$r" | grep -q "^Set-Cookie: w=1$(printf "\r")$" && echo "$r" | grep -q "^echo:ping"'
-check "--strip-domain-cookies: CONNECT refused (its responses are not read)" 'req 28579 "CONNECT web.app-a.test:28580 HTTP/1.1\r\nHost: web.app-a.test:28580\r\n\r\n" | grep -q "^HTTP/1.1 405"'
+check "--keep-domain-cookies: Domain=<project>.<domain> stays, Domain=localhost does not" 'r=$(req 28580 "GET /cookie HTTP/1.1\r\nHost: web.app-a.localhost:28580\r\n\r\n"); [ $(echo "$r" | grep -ci "^set-cookie:") = 3 ] && [ $(echo "$r" | grep -ci "^set-cookie:.*domain *=") = 1 ] && echo "$r" | grep -q "^Set-Cookie: b=2;Path=/;domain=app-a.localhost"'
+check "--keep-domain-cookies: a Domain= that only ends in the project is dropped" 'r=$(req 28580 "GET /comma HTTP/1.1\r\nHost: web.app-a.localhost:28580\r\n\r\n"); echo "$r" | grep -q "^Set-Cookie: a=1$(printf "\r")$"'
+check "a bare CR in a response head: 502" 'req 28580 "GET /bare-cr HTTP/1.1\r\nHost: web.app-a.localhost:28580\r\n\r\n" | grep -q "^HTTP/1.1 502"'
+check "--keep-domain-cookies: Domain=localhost dropped from a 101 through CONNECT" 'r=$(req 28579 "CONNECT web.app-a.test:28580 HTTP/1.1\r\nHost: x\r\n\r\nGET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nping"); echo "$r" | grep -q "^Set-Cookie: w=1$(printf "\r")$" && echo "$r" | grep -q "^echo:ping"'
 # a port in use: a clear message, exit 3
 "$py" "$kit/names.py" proxy --config "$tmp/names.json" > "$tmp/proxy3.log" 2>&1; rc=$?
 check "a port in use: exit 3 and a message" '[ $rc = 3 ] && grep -q "cannot listen on 127.0.0.1:28479" "$tmp/proxy3.log"'
