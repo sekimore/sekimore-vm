@@ -440,8 +440,9 @@ marker file in no ref's tree on either side), `not-propagated`, `refs-differ` (s
 `diverged-visible` (kept as `refs/sync-conflict/`), `phantom-status` (git status shows changes
 nobody made, or differs between the VMs), `staged-phantom` (index differs from HEAD: `commit -a`
 would revert), `conflict-copy` (inside `.git`), `repo-missing`, `worktree-prune`, `not-converged`,
-`never-settled`, `paused` (a mass delete, approved). Also: `security` (a hook and `core.fsmonitor`
-planted in the sandbox VM's `.git`: do they run in the trusted VM) and `scale` (the first sync of
+`never-settled`, `paused` (a mass delete, approved). Also: `security` (a hook, `core.fsmonitor`, and
+a clean filter in a config that a worktree's `commondir` and a `.git` file point to, all planted by the
+sandbox VM: do they cross, do they run in the trusted VM) and `scale` (the first sync of
 the fixture: time, CPU; then 30 s idle).
 
 Knobs: `GITSYNC_VARIANTS` (`plain aware`; `exclude` is the control), `GITSYNC_SCENARIO` (`all`),
