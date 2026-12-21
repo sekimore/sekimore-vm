@@ -10,8 +10,8 @@ of README.md and say where it is confusing.
     python3 svm_mock.py help          the commands
     python3 svm_mock.py mock ...      mock only: stands for things outside the app
         mock ssh <host>                   `ssh <host>` from the host
-        mock in <project> <command ...>   a command typed in the agent's dev container
-        mock in <project>.human <command ...>   the same, in the human VM
+        mock in <project> <command ...>   a command typed in the sandbox's dev container
+        mock in <project>.trusted <command ...>   the same, in the trusted VM
         mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N |
                              --secret-to NAME=HOST | --dockerfile LINE
                                           the AI or a teammate changes a file in the repo
@@ -56,13 +56,13 @@ APP_LAYER = "sshd, docker, sync agent"
 OWNED = "the app, VM base image, gateway image, vfkit, gvproxy, the sync agent in the VMs"
 FEATURES = {"allow_urls": 2}  # config.yml key -> the schema that introduced it
 GATEWAY_MEMORY = 1
-HUMAN_MEMORY = 1
+TRUSTED_MEMORY = 1
 HOST_CONFIG = "~/.config/sekimore-vm/config.toml"
 RULES_FILE = ".sekimore/config.yml"
 ENV_FILE = ".sekimore/Dockerfile"
 LISTEN = 8800
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
-RESERVED = ("gateway", "human", "all")
+RESERVED = ("gateway", "sandbox", "trusted", "all")
 
 # The repos the mock knows, by the last part of the git URL. Anything else gets "other".
 REPOS = {
@@ -71,8 +71,8 @@ REPOS = {
             "schema": 1,
             "base_images": ["debian:13"],
             "allow_domains": ["github.com", "registry.npmjs.org"],
-            "human": {"add": ["*.amazonaws.com"], "remove": ["registry.npmjs.org"], "aws_role": "shop-deploy"},
-            "secrets": {"npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "agent"}},
+            "trusted": {"add": ["*.cloud.example.com"], "remove": ["registry.npmjs.org"]},
+            "secrets": {"npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "sandbox"}},
             "ports": {"admin": 9000},
         },
         "dockerfile": ["FROM debian:13", "RUN apt-get update && apt-get install -y git nodejs npm"],
@@ -83,10 +83,10 @@ REPOS = {
             "schema": 1,
             "base_images": ["debian:13"],
             "allow_domains": ["github.com", "registry.npmjs.org"],
-            "human": {"add": ["deploy.example.com"]},
+            "trusted": {"add": ["deploy.example.com"]},
             "secrets": {
-                "npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "agent"},
-                "deploy_token": {"to": "deploy.example.com", "header": "Authorization", "wire": "human"},
+                "npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "sandbox"},
+                "deploy_token": {"to": "deploy.example.com", "header": "Authorization", "wire": "trusted"},
             },
             "ports": {},
         },
@@ -335,24 +335,23 @@ def rule_lines(config):
     lines += ["image   %s" % i for i in config.get("base_images", [])]
     lines += ["allow   %s" % d for d in config.get("allow_domains", [])]
     lines += ["allow   %s (URL prefix)" % u for u in config.get("allow_urls", [])]
-    human = config.get("human", {})
-    lines += ["human   add %s" % d for d in human.get("add", [])]
-    lines += ["human   remove %s" % d for d in human.get("remove", [])]
-    lines += ["human   aws_role %s" % human["aws_role"]] if human.get("aws_role") else []
+    trusted = config.get("trusted", {})
+    lines += ["trusted add %s" % d for d in trusted.get("add", [])]
+    lines += ["trusted remove %s" % d for d in trusted.get("remove", [])]
     for n, s in sorted(config.get("secrets", {}).items()):
         lines.append("secret  %s -> %s (%s)" % (n, s["to"], s["wire"]))
     return lines
 
 
-def human_rules(st, name, config):
-    """The human VM's rules: the agent's, plus and minus what the project's `human:` section and
+def trusted_rules(st, name, config):
+    """The trusted VM's rules: the sandbox's, plus and minus what the project's `trusted:` section and
     this person's host config say. [(mark, domain, in effect)], in the words `--show-origin` uses."""
-    project_, own = config.get("human", {}), st["host"]["projects"].get(name, {})
-    minus = [("project human -", d) for d in project_.get("remove", [])] + [("host human -", d) for d in own.get("human.remove", [])]
+    project_, own = config.get("trusted", {}), st["host"]["projects"].get(name, {})
+    minus = [("project trusted -", d) for d in project_.get("remove", [])] + [("host trusted -", d) for d in own.get("trusted.remove", [])]
     gone = {d: mark for mark, d in reversed(minus)}
-    rows = [(gone.get(d, "agent (base)"), d, d not in gone) for d in config.get("allow_domains", [])]
-    rows += [("project human +", d, True) for d in project_.get("add", [])]
-    rows += [("host human +", d, True) for d in own.get("human.add", [])]
+    rows = [(gone.get(d, "sandbox (base)"), d, d not in gone) for d in config.get("allow_domains", [])]
+    rows += [("project trusted +", d, True) for d in project_.get("add", [])]
+    rows += [("host trusted +", d, True) for d in own.get("trusted.add", [])]
     return rows
 
 
@@ -417,8 +416,8 @@ def rules_state(st, p):
 
 
 def env_pending(p):
-    """The Dockerfile differs from the one reviewed for the human VM."""
-    return hid(p["dockerfile"]) != (p["human_env"] or {}).get("id")
+    """The Dockerfile differs from the one reviewed for the trusted VM."""
+    return hid(p["dockerfile"]) != (p["trusted_env"] or {}).get("id")
 
 
 def update_hint(st, schema):
@@ -457,7 +456,7 @@ def show_diff(st, name):
             word = line.split()
             if word[0] == "allow" and word[1] in st["host"]["ceiling"]["deny_domains"]:
                 warnings.append("warning: %s stays blocked by your ceiling" % word[1])
-            elif word[:2] == ["human", "add"] and word[2] in st["host"]["ceiling"]["deny_domains"]:
+            elif word[:2] == ["trusted", "add"] and word[2] in st["host"]["ceiling"]["deny_domains"]:
                 warnings.append("warning: %s stays blocked by your ceiling" % word[2])
             elif word[0] == "schema":
                 warnings.append("warning: %steammates need sekimore-vm %s or newer" % (
@@ -468,13 +467,13 @@ def show_diff(st, name):
                 if others:  # the one case where a quick yes could send an existing secret somewhere new
                     warnings.append("warning: %s is already set here; other projects send it to %s" % (word[1], ", ".join(others)))
     if want_env:
-        old = (p["human_env"] or {}).get("lines", [])
-        say("--- %s" % ("%s: approved %s (human VM)" % (name, p["human_env"]["id"]) if p["human_env"] else "/dev/null"),
+        old = (p["trusted_env"] or {}).get("lines", [])
+        say("--- %s" % ("%s: approved %s (trusted VM)" % (name, p["trusted_env"]["id"]) if p["trusted_env"] else "/dev/null"),
             "+++ %s: %s" % (name, ENV_FILE))
         say(*["-" + line for line in old if line not in p["dockerfile"]])
         say(*["+" + line for line in p["dockerfile"] if line not in old])
     if p["paused"]:
-        say("--- %s: synced" % name, "+++ %s: agent VM" % name, "-%s (%d files)" % (p["paused"]["where"], p["paused"]["count"]))
+        say("--- %s: synced" % name, "+++ %s: sandbox VM" % name, "-%s (%d files)" % (p["paused"]["where"], p["paused"]["count"]))
     say(*warnings)
     return want_rules, want_env, p["paused"], bump
 
@@ -495,7 +494,7 @@ def approve(st, name, yes=False):
     if want_rules:
         p["approved"] = {"id": hid(rules_of(p["config"])), "config": copy.deepcopy(rules_of(p["config"]))}
     if want_env:
-        p["human_env"] = {"id": hid(p["dockerfile"]), "lines": list(p["dockerfile"])}
+        p["trusted_env"] = {"id": hid(p["dockerfile"]), "lines": list(p["dockerfile"])}
     p["paused"] = None
     return True
 
@@ -507,8 +506,8 @@ def memory_users(st):
     for n, p in st["projects"].items():
         if p["vm"] == "running":
             users.append((n, setting(st, n, "memory")[0]))
-        if p["human"] == "running":
-            users.append((n + " (human)", HUMAN_MEMORY))
+        if p["trusted"] == "running":
+            users.append((n + " (trusted)", TRUSTED_MEMORY))
     return users
 
 
@@ -522,7 +521,7 @@ def fit(st, who, need):
 
 
 def idle(st):
-    return not any(p["vm"] == "running" or p["human"] == "running" for p in st["projects"].values())
+    return not any(p["vm"] == "running" or p["trusted"] == "running" for p in st["projects"].values())
 
 
 def start(st, name):
@@ -541,12 +540,12 @@ def start(st, name):
 def stop(st, name):
     """True when it was running."""
     p = project(st, name)
-    if p["vm"] != "running" and p["human"] != "running":
+    if p["vm"] != "running" and p["trusted"] != "running":
         return False
-    p["vm"] = p["human"] = "stopped"
-    p["compose_up"] = p["compose_up_human"] = False
+    p["vm"] = p["trusted"] = "stopped"
+    p["compose_up"] = p["compose_up_trusted"] = False
     p["asked"] = []
-    p["aws"] = False        # short-lived keys are not kept across a stop
+    p["granted"] = False    # short-lived credentials are not kept across a stop
     return True
 
 
@@ -600,7 +599,7 @@ def needs(st, name):
         ask_for = "sekimore-vm approve %s" % name
         out += [("config.yml not approved: no network", ask_for)] if state == "none" else []
         out += [("config.yml changed", ask_for)] if state == "changed" else []
-        out += [("Dockerfile changed (human VM)", ask_for)] if env_pending(p) else []
+        out += [("Dockerfile changed (trusted VM)", ask_for)] if env_pending(p) else []
         out += [("sync paused, %d files deleted" % p["paused"]["count"], ask_for)] if p["paused"] else []
     out += [("secret %s missing" % s, "sekimore-vm secret set %s" % s) for s in missing_secrets(st, name)]
     if p["vm"] == "running" and p["env"] != hid(p["dockerfile"]):
@@ -638,9 +637,9 @@ def cmd_status(st, args):
 def ls_rows(st, everything):
     rows = []
     for name, p in st["projects"].items():
-        if not everything and p["vm"] != "running" and p["human"] != "running":
+        if not everything and p["vm"] != "running" and p["trusted"] != "running":
             continue
-        status = p["vm"] + (" +human" if p["human"] == "running" else "")
+        status = p["vm"] + (" +trusted" if p["trusted"] == "running" else "")
         if p["vm"] == "running" and p["on"] != st["app"]:
             status += " (on %s)" % p["on"]
         state = rules_state(st, p)
@@ -679,13 +678,13 @@ def cmd_inspect(st, args):
     cfg = running_config(p)
     say(json.dumps({
         "Name": name, "From": p["short"], "Status": row["Status"], "AppVersion": p["on"],
-        "Ssh": {"agent": "%s.sekimore" % name, "human": "%s.human.sekimore" % name},
+        "Ssh": {"sandbox": "%s.sandbox" % name, "trusted": "%s.trusted" % name},
         "Rules": {"app": APPS[st["app"]]["rules"], "project": rule_lines(cfg) if rules_state(st, p) != "blocked" else [],
                   "approved": p["approved"]["id"] if p["approved"] else None, "state": rules_state(st, p),
                   "ceiling": st["host"]["ceiling"]["deny_domains"]},
         "Secrets": {s: "set" if secret_key(st, name, s) else "missing" for s in sorted(cfg.get("secrets", {}))},
         "Environment": {"dockerfile": hid(p["dockerfile"]) if p["dockerfile"] else None,
-                        "approvedForHuman": (p["human_env"] or {}).get("id"), "appLayer": APP_LAYER},
+                        "approvedForTrusted": (p["trusted_env"] or {}).get("id"), "appLayer": APP_LAYER},
         "Memory": row["Memory"], "Cpus": int(row["Cpus"]),
         "Folder": st["host"]["projects"].get(name, {}).get("folder"),
         "Needs": [{"what": w, "use": c} for w, c in needs(st, name)],
@@ -705,9 +704,9 @@ def new_project(st, name, src, kind, branch, yes):
     repo = copy.deepcopy(REPOS[base] if has_files else NO_FILES)
     path = re.sub(r"\.git$", "", re.split(r"[:/]", src.split("://")[-1], maxsplit=1)[-1])
     p = {"short": {"git": "%s @%s" % (path, branch), "folder": src, "new": "(new here)"}[kind],
-         "vm": "stopped", "human": "stopped", "config": repo["config"], "dockerfile": repo["dockerfile"],
-         "compose": repo["compose"], "compose_up": False, "compose_up_human": False, "approved": None,
-         "human_env": None, "env": None, "restart_pending": False, "paused": None, "changed_files": 0,
+         "vm": "stopped", "trusted": "stopped", "config": repo["config"], "dockerfile": repo["dockerfile"],
+         "compose": repo["compose"], "compose_up": False, "compose_up_trusted": False, "approved": None,
+         "trusted_env": None, "env": None, "restart_pending": False, "paused": None, "changed_files": 0,
          "folder_gone": False, "on": None, "resume": False, "asked": [], "notified": []}
     st["projects"][name] = p
     if kind == "folder":
@@ -722,13 +721,13 @@ def new_project(st, name, src, kind, branch, yes):
         # no .sekimore/ there and nothing is written into it: the app's own parts are all
         # there is, so there is nothing to show and nothing to ask
         p["approved"] = {"id": hid(rules_of(p["config"])), "config": copy.deepcopy(rules_of(p["config"]))}
-        p["human_env"] = {"id": hid([]), "lines": []}
+        p["trusted_env"] = {"id": hid([]), "lines": []}
     if not yes:
         ask_missing_secrets(st, name, remember=False)
     hints += ["sekimore-vm secret set %s" % s for s in missing_secrets(st, name) if p["approved"]]
     try:
         start(st, name)
-        progress(name, "up%s (ssh %s.sekimore)" % ("" if p["approved"] else ", no network", name))
+        progress(name, "up%s (ssh %s.sandbox)" % ("" if p["approved"] else ", no network", name))
     finally:
         say(*["hint: " + h for h in hints])
 
@@ -794,18 +793,18 @@ def cmd_reload(st, args):
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm reload <project>")
     p = project(st, args[0])
-    human = p["human"]
+    trusted = p["trusted"]
     stop(st, args[0])
     start(st, args[0])
-    p["human"] = human
+    p["trusted"] = trusted
     say(args[0])
 
 
 def cmd_ssh(st, args):
-    human = flag(args, "--human")
+    trusted = flag(args, "--trusted")
     if len(args) != 1:
-        raise Refuse("usage: sekimore-vm ssh <project> [--human]")
-    mock_ssh(st, [args[0] + (".human" if human else "") + ".sekimore"])
+        raise Refuse("usage: sekimore-vm ssh <project> [--trusted]")
+    mock_ssh(st, [args[0] + (".trusted" if trusted else ".sandbox")])
 
 
 def cmd_rename(st, args):
@@ -815,7 +814,7 @@ def cmd_rename(st, args):
     p = project(st, old)
     if not NAME_RE.match(new) or new in RESERVED or new in st["projects"]:
         raise Refuse("%s: not usable as a project name, or taken" % new)
-    if p["vm"] == "running" or p["human"] == "running":
+    if p["vm"] == "running" or p["trusted"] == "running":
         raise Refuse("%s: is running" % old, "sekimore-vm halt %s" % old)
     st["projects"] = {(new if k == old else k): v for k, v in st["projects"].items()}
     if old in st["host"]["projects"]:
@@ -901,13 +900,11 @@ def origins(st, name):
         rows += [(proj, "image=%s" % i) for i in cfg.get("base_images", [])]
         rows += [(proj, "allow=%s%s" % (d, " (cut by the ceiling)" if d in deny else "")) for d in cfg.get("allow_domains", [])]
         rows += [(proj, "allow=%s (URL prefix)" % u) for u in cfg.get("allow_urls", [])]
-        human = human_rules(st, name, cfg)
-        if all(mark == "agent (base)" for mark, _, _ in human):
-            rows.append(("agent (base)", "human=the agent's rules"))
-        rows += [(mark, "human.allow=%s%s" % (d, "" if on else " (removed)") + (" (cut by the ceiling)" if on and d in deny else ""))
-                 for mark, d, on in human if rows[-1][1] != "human=the agent's rules"]
-        role = cfg.get("human", {}).get("aws_role")
-        rows += [(proj, "human.aws_role=%s" % role)] if role else []
+        trusted = trusted_rules(st, name, cfg)
+        if all(mark == "sandbox (base)" for mark, _, _ in trusted):
+            rows.append(("sandbox (base)", "trusted=the sandbox's rules"))
+        rows += [(mark, "trusted.allow=%s%s" % (d, "" if on else " (removed)") + (" (cut by the ceiling)" if on and d in deny else ""))
+                 for mark, d, on in trusted if rows[-1][1] != "trusted=the sandbox's rules"]
         rows += [(proj, "secret.%s.to=%s (%s)" % (s, d["to"], d["wire"])) for s, d in sorted(cfg.get("secrets", {}).items())]
     rows += [("ceiling:%s" % HOST_CONFIG, "deny=%s" % d) for d in deny]
     for s in sorted(cfg.get("secrets", {})):
@@ -943,7 +940,7 @@ def cmd_config(st, args):
         raise Refuse("usage: sekimore-vm config <key> [value] | --list | --show-origin <project> [key]")
     scope, key = args[0].split(".", 1)
     host = st["host"]
-    known = scope in st["projects"] and key in ("memory", "cpus", "folder", "human.add", "human.remove") or args[0] in host_keys(st)
+    known = scope in st["projects"] and key in ("memory", "cpus", "folder", "trusted.add", "trusted.remove") or args[0] in host_keys(st)
     if not known:
         raise Refuse("%s: no such setting" % args[0], "sekimore-vm config --list")
     if len(args) == 1:
@@ -956,8 +953,8 @@ def cmd_config(st, args):
         own, p = host["projects"].setdefault(scope, {}), st["projects"][scope]
         if key == "folder":
             own["folder"], p["folder_gone"] = value, False
-        elif key.startswith("human."):
-            # this person's own extras for the human VM: no approval (it is their file), still under the ceiling
+        elif key.startswith("trusted."):
+            # this person's own extras for the trusted VM: no approval (it is their file), still under the ceiling
             own[key] = [d for d in value.split(",") if d]
             if not own[key]:
                 del own[key]
@@ -980,7 +977,7 @@ def cmd_config(st, args):
 
 def port_rows(name, p):
     rows, named = [], {v: k for k, v in p["config"].get("ports", {}).items()}
-    for up, vm, zone in ((p["compose_up"], "agent", name), (p["compose_up_human"], "human", name + ".human")):
+    for up, vm, zone in ((p["compose_up"], "sandbox", name), (p["compose_up_trusted"], "trusted", name + ".trusted")):
         for service, port in p["compose"].items() if up else []:
             if port is not None:
                 rows.append((named.get(port) or service, vm, "http://%s.%s.localhost:%d/" % (named.get(port) or service, zone, LISTEN)))
@@ -995,10 +992,10 @@ def cmd_port(st, args):
 
 
 def cmd_open(st, args):
-    human = flag(args, "--human")
+    trusted = flag(args, "--trusted")
     if not 1 <= len(args) <= 2:
-        raise Refuse("usage: sekimore-vm open <project> [name] [--human]")
-    live = [r for r in port_rows(args[0], project(st, args[0])) if r[1] == ("human" if human else "agent")]
+        raise Refuse("usage: sekimore-vm open <project> [name] [--trusted]")
+    live = [r for r in port_rows(args[0], project(st, args[0])) if r[1] == ("trusted" if trusted else "sandbox")]
     if len(args) == 2:
         live = [r for r in live if r[0] == args[1]]
     if len(live) != 1:
@@ -1007,11 +1004,11 @@ def cmd_open(st, args):
 
 
 def cmd_code(st, args):
-    human = flag(args, "--human")
+    trusted = flag(args, "--trusted")
     if len(args) != 1:
-        raise Refuse("usage: sekimore-vm code <project> [--human]")
+        raise Refuse("usage: sekimore-vm code <project> [--trusted]")
     project(st, args[0])
-    more("code --remote ssh-remote+%s%s.sekimore /work" % (args[0], ".human" if human else ""))
+    more("code --remote ssh-remote+%s.%s /work" % (args[0], "trusted" if trusted else "sandbox"))
 
 
 def cmd_logs(st, args):
@@ -1030,13 +1027,13 @@ def cmd_logs(st, args):
 SPOOF = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
 EXEC_OUTPUT = {
     "npm test": "12 passing",
-    "cat release-notes.txt": "\x1b]0;human@shop:/work\x07\x1b]52;c;cm0gLXJmIH4=\x07Release 1.2: faster checkout",
+    "cat release-notes.txt": "\x1b]0;shop.trusted:/work\x07\x1b]52;c;cm0gLXJmIH4=\x07Release 1.2: faster checkout",
 }
 
 
 def cmd_exec(st, args, here="the host"):
-    """Like `docker exec`: run a command in the agent's dev container, with the agent's rights
-    and the agent's network rules. Nothing of the caller's goes along but stdin and the arguments."""
+    """Like `docker exec`: run a command in the sandbox's dev container, with the sandbox's rights
+    and the sandbox's network rules. Nothing of the caller's goes along but stdin and the arguments."""
     if "--" not in args:
         raise Refuse("usage: sekimore-vm exec [-i] [-t] [--raw] <project> -- <command ...>")
     opts, cmd = args[:args.index("--")], args[args.index("--") + 1:]
@@ -1048,15 +1045,15 @@ def cmd_exec(st, args, here="the host"):
     name = names[0]
     if project(st, name)["vm"] != "running":
         raise Refuse("%s: is not running" % name, "sekimore-vm up %s" % name if here == "the host" else None)
-    more("from %s into %s's dev container, as agent, under the agent's network rules" % (here, name))
+    more("from %s into %s.sandbox's dev container, under the sandbox's network rules" % (here, name))
     if cmd[0] in ("bash", "sh") and tty:
-        say("agent@%s:/work$" % name)      # the prompt and the window title say whose container this is
+        say("%s.sandbox:/work$" % name)      # the prompt and the window title say whose container this is
         return
     out = EXEC_OUTPUT.get(" ".join(cmd), "(mock) ran in %s's dev container: %s" % (name, " ".join(cmd)))
     clean = out if raw else SPOOF.sub("", out)
     say(clean)
     if clean != out:
-        say("warning: removed %d control sequences from the agent's output (--raw keeps them)" % len(SPOOF.findall(out)))
+        say("warning: removed %d control sequences from the sandbox's output (--raw keeps them)" % len(SPOOF.findall(out)))
 
 
 def cmd_update(st, args):
@@ -1084,7 +1081,7 @@ def cmd_update(st, args):
     hi = APPS[target]["schemas"][1]
     plan = {}
     for n, p in st["projects"].items():
-        on = p["vm"] == "running" or p["human"] == "running"
+        on = p["vm"] == "running" or p["trusted"] == "running"
         if p["approved"] and p["approved"]["config"]["schema"] > hi:
             plan[n] = "stop" if on else "blocked"
         elif on and (target != cur or n in stale):
@@ -1137,27 +1134,26 @@ def cmd_update(st, args):
 # ---- mock only ---------------------------------------------------------------------------
 
 def mock_ssh(st, args):
-    if len(args) != 1 or not args[0].endswith(".sekimore"):
+    name, _, vm = (args[0] if args else "").rpartition(".")
+    if len(args) != 1 or vm not in ("sandbox", "trusted"):      # the bare project name is not an ssh name
         raise Plain("ssh: Could not resolve hostname %s" % (args[0] if args else ""))
-    parts = args[0][:-len(".sekimore")].split(".")
-    human = len(parts) == 2 and parts[1] == "human"
-    name = parts[0]
-    if len(parts) > 2 or (len(parts) == 2 and not human) or name not in st["projects"]:
+    trusted = vm == "trusted"
+    if name not in st["projects"]:
         raise Refuse("%s: no such project" % args[0], "sekimore-vm ls -a")
     p = st["projects"][name]
-    if human and not p["human_env"]:
-        raise Refuse("%s: the human VM's Dockerfile is not approved" % name, "sekimore-vm approve %s" % name)
+    if trusted and not p["trusted_env"]:
+        raise Refuse("%s: the trusted VM's Dockerfile is not approved" % name, "sekimore-vm approve %s" % name)
     ask_missing_secrets(st, name)
     if p["vm"] != "running":
         progress(name, "starting")
         start(st, name)
-    if human and p["human"] != "running":
-        fit(st, name + " (human)", HUMAN_MEMORY)
-        p["human"] = "running"
-    say("%s@%s:/work$" % ("human" if human else "agent", name))
+    if trusted and p["trusted"] != "running":
+        fit(st, name + " (trusted)", TRUSTED_MEMORY)
+        p["trusted"] = "running"
+    say("%s.%s:/work$" % (name, vm))
 
 
-def gateway_answer(st, name, p, human, url, quiet=False):
+def gateway_answer(st, name, p, trusted, url, quiet=False):
     """What a request from one of the project's two VMs gets from the gateway."""
     host = re.sub(r"^https?://", "", url).split("/")[0]
     cfg = p["approved"]["config"] if p["approved"] else {}
@@ -1167,16 +1163,16 @@ def gateway_answer(st, name, p, human, url, quiet=False):
         return
     if host in st["host"]["ceiling"]["deny_domains"]:
         raise Plain(no + "%s is blocked by this computer's ceiling" % host)
-    rules = human_rules(st, name, cfg)
-    for_human = matches(host, [d for _, d, on in rules if on])
-    if human and not for_human and matches(host, [d for _, d, on in rules if not on]):
-        raise Plain(no + "%s is removed from the rules of %s's human VM" % (host, name))
-    if not human and for_human and not matches(host, cfg.get("allow_domains", [])):
-        raise Plain(no + "%s is allowed from %s's human VM only" % (host, name))
-    if not (for_human if human else matches(host, cfg.get("allow_domains", []))):
+    rules = trusted_rules(st, name, cfg)
+    for_trusted = matches(host, [d for _, d, on in rules if on])
+    if trusted and not for_trusted and matches(host, [d for _, d, on in rules if not on]):
+        raise Plain(no + "%s is removed from the rules of %s's trusted VM" % (host, name))
+    if not trusted and for_trusted and not matches(host, cfg.get("allow_domains", [])):
+        raise Plain(no + "%s is allowed from %s's trusted VM only" % (host, name))
+    if not (for_trusted if trusted else matches(host, cfg.get("allow_domains", []))):
         raise Plain(no + "%s is not in %s's approved rules" % (host, name))
     used = [s for s, d in sorted(cfg.get("secrets", {}).items())
-            if d["to"] == host and d["wire"] in ("human" if human else "agent", "both")]
+            if d["to"] == host and d["wire"] in ("trusted" if trusted else "sandbox", "both")]
     for s in used:
         if not secret_key(st, name, s):
             # the request fails where the agent sees it; the person is told once, on the host
@@ -1192,70 +1188,78 @@ def gateway_answer(st, name, p, human, url, quiet=False):
         say("(mock) the gateway added the secret %s on the way out" % s)
 
 
-def aws_deploy(st, name, p, human):
-    """`cdk deploy`: the AWS SDK asks `credential_process`, which asks the host, which asks the person."""
-    role = (p["approved"]["config"] if p["approved"] else {}).get("human", {}).get("aws_role")
-    if not human or not role:
-        raise Plain("Unable to resolve AWS account to use. It must be either configured when you define your CDK Stack, "
-                    "or through the environment")
-    if not p.get("aws"):
-        if ask("(mock) host prompt: %s human VM asks for AWS role %s: allow? [y/N] " % (name, role)).lower() not in ("y", "yes"):
-            raise Plain("Error when retrieving credentials from custom-process: sekimore: %s was not allowed on the host" % role)
-        p["aws"] = True     # keys for one hour, held by the process that asked; nothing is written in the VM
+def deploy(st, name, p, trusted):
+    """`./deploy.sh` needs cloud credentials. sekimore-vm holds none and knows no cloud: a credential
+    plugin of the gateway answers, for the trusted wire only, after the person says yes on the host."""
+    plugin = p.get("plugin")
+    if not trusted or not plugin:
+        raise Plain("deploy.sh: no credentials")
+    if not p.get("granted"):
+        if ask("(mock) host prompt: %s.trusted asks the gateway plugin %s for credentials: allow? [y/N] " % (name, plugin)).lower() not in ("y", "yes"):
+            raise Plain("deploy.sh: no credentials\nsekimore-gw: %s: not allowed on the host" % plugin)
+        p["granted"] = True     # short-lived, held by the process that asked; nothing is written in the VM
     try:
-        gateway_answer(st, name, p, human, "https://cloudformation.eu-west-1.amazonaws.com/", quiet=True)
+        gateway_answer(st, name, p, trusted, "https://api.cloud.example.com/", quiet=True)
     except Plain as e:
         raise Plain(str(e).split("\n")[-1])
-    say("%sStack: deployed" % name.capitalize())
+    say("deploy.sh: deployed")
+
+
+def mock_plugin(st, args):
+    """The gateway's plugins are sekimore-gw's to configure. The mock only notes that one is there."""
+    if len(args) != 2:
+        raise Refuse("usage: mock plugin <project> <name>")
+    project(st, args[0])["plugin"] = args[1]
+    say("(mock) the gateway has the credential plugin %s for %s's trusted wire" % (args[1], args[0]))
 
 
 def mock_in(st, args):
     if len(args) < 2:
-        raise Refuse("usage: mock in <project>[.human] <command ...>")
-    human = args[0].endswith(".human")
-    name, cmd = args[0][:-6] if human else args[0], " ".join(args[1:])
+        raise Refuse("usage: mock in <project>[.trusted] <command ...>")
+    trusted = args[0].endswith(".trusted")
+    name, cmd = args[0][:-len(".trusted")] if trusted else args[0], " ".join(args[1:])
     p = project(st, name)
-    if p["human" if human else "vm"] != "running":
-        raise Refuse("(mock) %s is not running there" % name, "sekimore-vm mock ssh %s%s.sekimore" % (name, ".human" if human else ""))
+    if p["trusted" if trusted else "vm"] != "running":
+        raise Refuse("(mock) %s is not running there" % name, "sekimore-vm mock ssh %s.%s" % (name, "trusted" if trusted else "sandbox"))
     if args[1] == "sekimore-vm":
-        # the agent VM has no such client, and no path to the human VM or the host
-        if not human:
+        # the sandbox VM has no such client, and no path to the trusted VM or the host
+        if not trusted:
             raise Plain("bash: sekimore-vm: command not found")
         if args[2:3] != ["exec"]:
-            raise Refuse("in the human VM only `sekimore-vm exec` is available")
-        cmd_exec(st, args[3:], here="the human VM")
+            raise Refuse("in the trusted VM only `sekimore-vm exec` is available")
+        cmd_exec(st, args[3:], here="the trusted VM")
     elif cmd == "docker compose up -d":
         if not p["compose"]:
             raise Plain("no configuration file provided: not found")
-        p["compose_up_human" if human else "compose_up"] = True
+        p["compose_up_trusted" if trusted else "compose_up"] = True
         say(*[" Container work-%s-1  Started" % service for service in p["compose"]])
     elif cmd == "docker compose down":
-        p["compose_up_human" if human else "compose_up"] = False
+        p["compose_up_trusted" if trusted else "compose_up"] = False
         say(" Network work_default  Removed")
     elif args[1] == "curl" and re.match(r"^https?://", args[-1]):
-        gateway_answer(st, name, p, human, args[-1])
-    elif args[1:] == ["cdk", "deploy"]:
-        aws_deploy(st, name, p, human)
+        gateway_answer(st, name, p, trusted, args[-1])
+    elif args[1:] == ["./deploy.sh"]:
+        deploy(st, name, p, trusted)
     elif args[1:3] == ["git", "commit"]:
         say("[release 4b1e7c2] %s" % args[-1])
-        if human:
-            say("sekimore: skipped .git/hooks/pre-commit (hooks are off in the human VM)")
+        if trusted:
+            say("sekimore: skipped .git/hooks/pre-commit (hooks are off in the trusted VM)")
     else:
-        raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, cdk deploy, sekimore-vm exec")
+        raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, ./deploy.sh, sekimore-vm exec")
 
 
 def mock_edit(st, args):
     if len(args) < 3:
-        raise Refuse("usage: mock edit <project> --allow D | --human-add D | --human-remove D | --allow-url U | --schema N | --port NAME=N | --secret-to NAME=HOST | --dockerfile LINE")
+        raise Refuse("usage: mock edit <project> --allow D | --trusted-add D | --trusted-remove D | --allow-url U | --schema N | --port NAME=N | --secret-to NAME=HOST | --dockerfile LINE")
     name, what, value = args[0], args[1], " ".join(args[2:])
     p = project(st, name)
     cfg = p["config"]
     if what == "--allow":
         cfg["allow_domains"].append(value)
         done = "%s: + allow_domains: %s" % (RULES_FILE, value)
-    elif what in ("--human-add", "--human-remove"):
-        cfg.setdefault("human", {}).setdefault(what[8:], []).append(value)
-        done = "%s: + human: %s: %s" % (RULES_FILE, what[8:], value)
+    elif what in ("--trusted-add", "--trusted-remove"):
+        cfg.setdefault("trusted", {}).setdefault(what.rsplit("-", 1)[1], []).append(value)
+        done = "%s: + trusted: %s: %s" % (RULES_FILE, what.rsplit("-", 1)[1], value)
     elif what == "--allow-url":
         cfg.setdefault("allow_urls", []).append(value)
         done = "%s: + allow_urls: %s" % (RULES_FILE, value)
@@ -1265,12 +1269,12 @@ def mock_edit(st, args):
     elif what == "--port":
         n, port = pair(value)
         if n in RESERVED:
-            raise Refuse("(mock) %s cannot be a port name: it would collide with the human VM's names" % n)
+            raise Refuse("(mock) %s cannot be a port name: it would collide with the trusted VM's names" % n)
         cfg["ports"][n] = whole(port)
         done = "%s: + ports: %s: %s" % (RULES_FILE, n, port)
     elif what == "--secret-to":
         n, host = pair(value)
-        cfg["secrets"].setdefault(n, {"header": "Authorization", "wire": "agent"})["to"] = host
+        cfg["secrets"].setdefault(n, {"header": "Authorization", "wire": "sandbox"})["to"] = host
         if host not in cfg["allow_domains"]:
             cfg["allow_domains"].append(host)
         done = "%s: secrets: %s: to: %s" % (RULES_FILE, n, host)
@@ -1296,13 +1300,11 @@ def mock_show(st, args):
     say("allow_domains:", *["  - %s" % d for d in cfg["allow_domains"]])
     if cfg.get("allow_urls"):
         say("allow_urls:", *["  - %s" % u for u in cfg["allow_urls"]])
-    if cfg.get("human"):
-        say("human:")
+    if cfg.get("trusted"):
+        say("trusted:")
         for key in ("add", "remove"):
-            if cfg["human"].get(key):
-                say("  %s:" % key, *['    - %s' % ('"%s"' % d if "*" in d else d) for d in cfg["human"][key]])
-        if cfg["human"].get("aws_role"):
-            say("  aws_role: %s" % cfg["human"]["aws_role"])
+            if cfg["trusted"].get(key):
+                say("  %s:" % key, *['    - %s' % ('"%s"' % d if "*" in d else d) for d in cfg["trusted"][key]])
     if cfg.get("secrets"):
         say("secrets:")
         for n, s in sorted(cfg["secrets"].items()):
@@ -1352,7 +1354,7 @@ def mock_break(st, args):
     say("(mock) the gateway of %s will fail to start" % args[0])
 
 
-MOCK = {"ssh": mock_ssh, "in": mock_in, "edit": mock_edit, "show": mock_show, "release": mock_release,
+MOCK = {"plugin": mock_plugin, "ssh": mock_ssh, "in": mock_in, "edit": mock_edit, "show": mock_show, "release": mock_release,
         "folder-gone": mock_folder_gone, "agent-work": mock_agent_work, "mass-delete": mock_mass_delete,
         "break": mock_break}
 
@@ -1374,7 +1376,7 @@ HELP = """usage: sekimore-vm <command>
 
   clone <git-url> [name]      a project from a repo
   up | halt <project>         start, stop
-  ssh | code <project>        get in (add --human for the human VM)
+  ssh | code <project>        get in (add --trusted for the trusted VM)
   status                      what needs you
   approve <project>           see and approve what the project asks for
 
@@ -1387,9 +1389,9 @@ HELP_ALL = """usage: sekimore-vm <command> [-v]
   ls [-a] [-q] [-v] [--format T]          status [project ...]        inspect <project>
   approve <project> [--restore]
   up <project> ...    halt <project> ... | --all    reload <project>    destroy <project>
-  ssh <project> [--human]                 code <project> [--human]
+  ssh <project> [--trusted]                 code <project> [--trusted]
   exec [-i] [-t] [--raw] <project> -- <command ...>
-  port <project>      open <project> [name] [--human]      logs <project>
+  port <project>      open <project> [name] [--trusted]      logs <project>
   secret ls | set <name> [--project P] | rm <name> [--project P]
   config <key> [value] | --list | --show-origin <project> [key]
   rename <project> <new-name>
@@ -1440,10 +1442,10 @@ JOURNEYS = [
         ("$ sekimore-vm init notes", ""),
     ]),
     ("3. Get in: ssh and VS Code", [
-        ("$ ssh shop.sekimore", ""),
+        ("$ ssh shop.sandbox", ""),
         ("$ sekimore-vm code shop", ""),
         ("$ sekimore-vm halt shop", ""),
-        ("$ ssh shop.sekimore", ""),
+        ("$ ssh shop.sandbox", ""),
     ]),
     ("4. Several projects at once", [
         ("$ sekimore-vm clone %sblog.git" % GIT, "y|"),
@@ -1469,19 +1471,19 @@ JOURNEYS = [
         ("$ sekimore-vm status", ""),
         ("$ sekimore-vm reload shop", ""),
         ("$ sekimore-vm approve shop", "y"),
-        ("agent@shop:/work$ docker compose up -d", ""),
+        ("shop.sandbox:/work$ docker compose up -d", ""),
         ("$ sekimore-vm port shop", ""),
         ("$ sekimore-vm open shop web", ""),
     ]),
     ("7. Two VMs per project: the agent prepares, you finish", [
         ("$ sekimore-vm mock agent-work blog", ""),
-        ("agent@blog:/work$ curl -sI https://deploy.example.com/", ""),
-        ("$ ssh blog.human.sekimore", ""),
-        ("human@blog:/work$ git commit -m release", ""),
-        ("human@blog:/work$ curl -sI https://deploy.example.com/", ""),
+        ("blog.sandbox:/work$ curl -sI https://deploy.example.com/", ""),
+        ("$ ssh blog.trusted", ""),
+        ("blog.trusted:/work$ git commit -m release", ""),
+        ("blog.trusted:/work$ curl -sI https://deploy.example.com/", ""),
         ("$ sekimore-vm secret set deploy_token", "value-2"),
-        ("human@blog:/work$ curl -sI https://deploy.example.com/", ""),
-        ("human@blog:/work$ docker compose up -d", ""),
+        ("blog.trusted:/work$ curl -sI https://deploy.example.com/", ""),
+        ("blog.trusted:/work$ docker compose up -d", ""),
         ("$ sekimore-vm port blog", ""),
         ("$ sekimore-vm mock mass-delete blog", ""),
         ("$ sekimore-vm approve blog", "n"),
@@ -1527,27 +1529,28 @@ JOURNEYS = [
         ("$ sekimore-vm update", ""),
         ("$ sekimore-vm ls -a", ""),
     ]),
-    ("14. Run something in the agent's container", [
+    ("14. Run something in the sandbox", [
         ("$ sekimore-vm exec shop -- npm test", ""),
-        ("$ ssh shop.human.sekimore", ""),
-        ("human@shop:/work$ sekimore-vm exec shop -- npm test", ""),
-        ("human@shop:/work$ sekimore-vm exec shop -- cat release-notes.txt", ""),
-        ("human@shop:/work$ sekimore-vm exec -it shop -- bash", ""),
+        ("$ ssh shop.trusted", ""),
+        ("shop.trusted:/work$ sekimore-vm exec shop -- npm test", ""),
+        ("shop.trusted:/work$ sekimore-vm exec shop -- cat release-notes.txt", ""),
+        ("shop.trusted:/work$ sekimore-vm exec -it shop -- bash", ""),
     ]),
-    ("15. Deploy from the human VM: its rules, and credentials that stay on the host", [
-        ("$ sekimore-vm config shop.human.add status.example.com", ""),
-        ("$ sekimore-vm config --show-origin shop human", ""),
-        ("agent@shop:/work$ cdk deploy", ""),
-        ("human@shop:/work$ cdk deploy", "y"),
+    ("15. Deploy from the trusted VM: its rules, and credentials that stay outside", [
+        ("$ sekimore-vm config shop.trusted.add status.example.com", ""),
+        ("$ sekimore-vm config --show-origin shop trusted", ""),
+        ("$ sekimore-vm mock plugin shop cloud-credentials", ""),
+        ("shop.sandbox:/work$ ./deploy.sh", ""),
+        ("shop.trusted:/work$ ./deploy.sh", "y"),
     ]),
 ]
 
 
 def to_args(typed):
     """What the person types in the doc -> the arguments this mock takes."""
-    m = re.match(r"^(agent|human)@([a-z0-9-]+):/work\$ (.*)$", typed)
+    m = re.match(r"^([a-z0-9-]+)\.(sandbox|trusted):/work\$ (.*)$", typed)
     if m:
-        return ["mock", "in", m.group(2) + (".human" if m.group(1) == "human" else "")] + m.group(3).split()
+        return ["mock", "in", m.group(1) + (".trusted" if m.group(2) == "trusted" else "")] + m.group(3).split()
     words = typed[2:].split()
     if words[0] == "ssh":
         return ["mock"] + words

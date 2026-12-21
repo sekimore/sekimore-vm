@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 import svm_mock  # noqa: E402
 
 MOCK = os.path.join(HERE, "svm_mock.py")
-PROMPT = re.compile(r"^(\$ |(agent|human)@[a-z0-9-]+:/work\$ \S)")
+PROMPT = re.compile(r"^(\$ |[a-z0-9-]+\.(sandbox|trusted):/work\$ \S)")
 
 
 def readme_steps():
@@ -87,7 +87,7 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("status"), (0, "nothing to do"))
         self.assertEqual(self.sv("ls -a"), (0, "NAME  STATUS"))
         out = self.sv("init notes")[1]
-        self.assertEqual(out, "==> notes: building\n==> notes: up (ssh notes.sekimore)")
+        self.assertEqual(out, "==> notes: building\n==> notes: up (ssh notes.sandbox)")
         for line in ("halt notes", "up notes", "reload notes"):
             self.assertEqual(self.sv(line), (0, "notes"), line)                # the name, as docker prints it
         self.sv("halt notes")
@@ -124,7 +124,7 @@ class Mock(unittest.TestCase):
     def test_bad_input_is_refused_not_a_traceback(self):
         self.sv("init notes")
         for line in ("config notes.cpus abc", "config notes.memory 0", "config defaults.cpus x", "mock edit notes --port bad",
-                     "mock edit notes --schema x", "mock edit notes --secret-to x", "mock in notes.human ls",
+                     "mock edit notes --schema x", "mock edit notes --secret-to x", "mock in notes.trusted ls",
                      "mock in notes curl", "config --show-origin notes nope", "update --to 9", "rename notes notes",
                      "init Bad_Name", "config updates.auto maybe", "destroy", "ls extra"):
             code, out = self.sv(line)
@@ -165,76 +165,88 @@ class Mock(unittest.TestCase):
         self.assertIn('shop: secret npm_token missing\n  (use "sekimore-vm secret set npm_token")', self.sv("status")[1])
         self.sv("halt shop")
         self.assertEqual(self.sv("up shop", "")[1], "secret npm_token (Enter to skip): \nshop")   # asked, skipped
-        self.assertEqual(self.sv("mock ssh shop.sekimore", "x")[1], "agent@shop:/work$")           # not asked twice
+        self.assertEqual(self.sv("mock ssh shop.sandbox", "x")[1], "shop.sandbox:/work$")           # not asked twice
         self.sv("halt shop")
-        self.assertEqual(self.sv("ssh shop", "the-value")[1], "secret npm_token (Enter to skip): \n==> shop: starting\nagent@shop:/work$")
+        self.assertEqual(self.sv("ssh shop", "the-value")[1], "secret npm_token (Enter to skip): \n==> shop: starting\nshop.sandbox:/work$")
         self.assertEqual(self.sv("status")[1], "nothing to do")
         self.assertNotIn("the-value", self.sv("inspect shop")[1])
 
-    def test_exec_runs_in_the_agents_container_and_cleans_its_output(self):
+    def test_exec_runs_in_the_sandbox_and_cleans_its_output(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")
         self.assertEqual(self.sv("exec shop -- npm test"), (0, "12 passing"))
-        self.sv("mock ssh shop.human.sekimore")
-        self.assertEqual(self.sv("mock in shop.human sekimore-vm exec shop -- npm test"), (0, "12 passing"))
-        clean = self.sv("mock in shop.human sekimore-vm exec shop -- cat release-notes.txt")[1]
+        self.sv("mock ssh shop.trusted")
+        self.assertEqual(self.sv("mock in shop.trusted sekimore-vm exec shop -- npm test"), (0, "12 passing"))
+        clean = self.sv("mock in shop.trusted sekimore-vm exec shop -- cat release-notes.txt")[1]
         self.assertNotIn("\x1b", clean)
         self.assertTrue(clean.startswith("Release 1.2: faster checkout\nwarning: removed 2 control sequences"), clean)
-        raw = self.sv("mock in shop.human sekimore-vm exec --raw shop -- cat release-notes.txt")[1]
+        raw = self.sv("mock in shop.trusted sekimore-vm exec --raw shop -- cat release-notes.txt")[1]
         self.assertIn("\x1b]52;", raw)                                          # only when asked for
-        self.assertEqual(self.sv("exec -it shop -- bash")[1], "agent@shop:/work$")
-        # one direction only: the agent VM has no client, and the human VM's client does nothing else
+        self.assertEqual(self.sv("exec -it shop -- bash")[1], "shop.sandbox:/work$")
+        # one direction only: the sandbox VM has no client, and the trusted VM's client does nothing else
         self.assertEqual(self.sv("mock in shop sekimore-vm exec shop -- id"), (1, "bash: sekimore-vm: command not found"))
-        self.assertEqual(self.sv("mock in shop.human sekimore-vm destroy shop")[0], 1)
+        self.assertEqual(self.sv("mock in shop.trusted sekimore-vm destroy shop")[0], 1)
         self.assertEqual(self.sv("exec shop npm test")[0], 1)                    # no `--`
         self.sv("halt shop")
         self.assertEqual(self.sv("exec shop -- npm test"), (1, "error: shop: is not running\nhint: sekimore-vm up shop"))
 
-    def test_human_rules_are_the_agents_plus_and_minus(self):
-        self.assertIn("+human   add *.amazonaws.com\n+human   remove registry.npmjs.org\n+human   aws_role shop-deploy",
+    def test_trusted_rules_are_the_sandboxes_plus_and_minus(self):
+        self.assertIn("+trusted add *.cloud.example.com\n+trusted remove registry.npmjs.org\n+secret",
                       self.sv("clone git@git.example.com:team/shop.git", "y|v")[1])
-        self.sv("mock ssh shop.human.sekimore")
+        self.sv("mock ssh shop.trusted")
         curl = "mock in shop%s curl -sI https://%s/"
-        self.assertEqual(self.sv(curl % (".human", "github.com")), (0, "HTTP/2 200"))            # the agent's rule
-        self.assertIn("removed from the rules of shop's human VM", self.sv(curl % (".human", "registry.npmjs.org"))[1])
-        self.assertEqual(self.sv(curl % (".human", "sts.amazonaws.com")), (0, "HTTP/2 200"))     # project human +
-        self.assertIn("human VM only", self.sv(curl % ("", "sts.amazonaws.com"))[1])
-        self.assertEqual(self.sv(curl % (".human", "status.example.com"))[0], 1)
-        self.assertEqual(self.sv("config shop.human.add status.example.com"), (0, ""))            # host human +, no approval
-        self.assertEqual(self.sv(curl % (".human", "status.example.com")), (0, "HTTP/2 200"))
+        self.assertEqual(self.sv(curl % (".trusted", "github.com")), (0, "HTTP/2 200"))            # the agent's rule
+        self.assertIn("removed from the rules of shop's trusted VM", self.sv(curl % (".trusted", "registry.npmjs.org"))[1])
+        self.assertEqual(self.sv(curl % (".trusted", "api.cloud.example.com")), (0, "HTTP/2 200"))     # project trusted +
+        self.assertIn("trusted VM only", self.sv(curl % ("", "api.cloud.example.com"))[1])
+        self.assertEqual(self.sv(curl % (".trusted", "status.example.com"))[0], 1)
+        self.assertEqual(self.sv("config shop.trusted.add status.example.com"), (0, ""))            # host trusted +, no approval
+        self.assertEqual(self.sv(curl % (".trusted", "status.example.com")), (0, "HTTP/2 200"))
         self.assertEqual(self.sv(curl % ("", "status.example.com"))[0], 1)
-        self.sv("config shop.human.remove github.com")
-        out = self.sv("config --show-origin shop human")[1]
-        for mark, rule in (("host human -", "github.com (removed)"), ("project human -", "registry.npmjs.org (removed)"),
-                           ("project human +", "*.amazonaws.com"), ("host human +", "status.example.com")):
-            self.assertRegex(out, r"(?m)^%s +human\.allow=%s$" % (re.escape(mark), re.escape(rule)))
+        self.sv("config shop.trusted.remove github.com")
+        out = self.sv("config --show-origin shop trusted")[1]
+        for mark, rule in (("host trusted -", "github.com (removed)"), ("project trusted -", "registry.npmjs.org (removed)"),
+                           ("project trusted +", "*.cloud.example.com"), ("host trusted +", "status.example.com")):
+            self.assertRegex(out, r"(?m)^%s +trusted\.allow=%s$" % (re.escape(mark), re.escape(rule)))
         self.sv("config ceiling.deny_domains status.example.com")                                 # the ceiling cuts all of it
-        self.assertIn("ceiling", self.sv(curl % (".human", "status.example.com"))[1])
-        # a change under human: waits for approval like any rule; no human: section means the agent's rules
-        self.sv("mock edit shop --human-add deploy.example.com")
-        self.assertEqual(self.sv(curl % (".human", "deploy.example.com"))[0], 1)
-        self.assertIn("+human   add deploy.example.com", self.sv("approve shop", "y")[1])
-        self.assertEqual(self.sv(curl % (".human", "deploy.example.com")), (0, "HTTP/2 200"))
+        self.assertIn("ceiling", self.sv(curl % (".trusted", "status.example.com"))[1])
+        # a change under trusted: waits for approval like any rule; no trusted: section means the agent's rules
+        self.sv("mock edit shop --trusted-add deploy.example.com")
+        self.assertEqual(self.sv(curl % (".trusted", "deploy.example.com"))[0], 1)
+        self.assertIn("+trusted add deploy.example.com", self.sv("approve shop", "y")[1])
+        self.assertEqual(self.sv(curl % (".trusted", "deploy.example.com")), (0, "HTTP/2 200"))
         self.sv("clone git@git.example.com:team/tool.git")
-        self.assertRegex(self.sv("config --show-origin tool human")[1], r"^agent \(base\) +human=the agent's rules$")
+        self.assertRegex(self.sv("config --show-origin tool trusted")[1], r"^sandbox \(base\) +trusted=the sandbox's rules$")
 
-    def test_aws_keys_come_from_the_host_after_a_prompt(self):
+    def test_cloud_credentials_come_from_a_gateway_plugin_after_a_host_prompt(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")
-        self.sv("mock ssh shop.human.sekimore")
-        self.assertEqual(self.sv("mock in shop cdk deploy")[0], 1)                                # the agent VM has no way to ask
-        self.assertNotIn("allow?", self.sv("mock in shop cdk deploy")[1])
-        code, out = self.sv("mock in shop.human cdk deploy", "n")
+        self.sv("mock ssh shop.trusted")
+        self.assertEqual(self.sv("mock in shop.trusted ./deploy.sh"), (1, "deploy.sh: no credentials"))      # no plugin, nothing asked
+        self.sv("mock plugin shop cloud-credentials")
+        self.assertEqual(self.sv("mock in shop ./deploy.sh"), (1, "deploy.sh: no credentials"))              # never for the sandbox
+        code, out = self.sv("mock in shop.trusted ./deploy.sh", "n")
         self.assertEqual(code, 1)
-        self.assertIn("shop human VM asks for AWS role shop-deploy: allow? [y/N] n", out)
+        self.assertIn("shop.trusted asks the gateway plugin cloud-credentials for credentials: allow? [y/N] n", out)
         self.assertIn("not allowed on the host", out)
-        self.assertTrue(self.sv("mock in shop.human cdk deploy", "y")[1].endswith("ShopStack: deployed"))
-        self.assertEqual(self.sv("mock in shop.human cdk deploy"), (0, "ShopStack: deployed"))    # not asked again
+        self.assertTrue(self.sv("mock in shop.trusted ./deploy.sh", "y")[1].endswith("deploy.sh: deployed"))
+        self.assertEqual(self.sv("mock in shop.trusted ./deploy.sh"), (0, "deploy.sh: deployed"))            # not asked again
         self.sv("halt shop")
-        self.sv("mock ssh shop.human.sekimore")
-        self.assertIn("allow?", self.sv("mock in shop.human cdk deploy", "y")[1])                 # until a halt
+        self.sv("mock ssh shop.trusted")
+        self.assertIn("allow?", self.sv("mock in shop.trusted ./deploy.sh", "y")[1])                         # until a halt
+        self.assertNotIn("aws", self.sv("mock show shop")[1])
+
+    def test_no_word_human_and_no_bare_ssh_name(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.assertEqual(self.sv("mock ssh shop"), (1, "ssh: Could not resolve hostname shop"))
+        self.assertEqual(self.sv("mock ssh shop.sekimore")[0], 1)
+        self.assertEqual(self.sv("ssh shop --human")[0], 1)
+        self.assertEqual(self.sv("ssh shop --trusted")[1], "shop.trusted:/work$")
+        for name in ("sandbox", "trusted"):
+            self.assertEqual(self.sv("init %s" % name)[0], 1)
+        self.assertNotIn("human", (self.sv("demo")[1] + self.sv("help --all")[1]).lower())
 
     def test_a_skipped_secret_never_stops_a_project(self):
         out = self.sv("clone git@git.example.com:team/shop.git", "y|")[1]      # skipped at clone
-        self.assertIn("==> shop: up (ssh shop.sekimore)", out)
+        self.assertIn("==> shop: up (ssh shop.sandbox)", out)
         self.sv("mock edit shop --secret-to other_token=api.example.com")
         self.assertEqual(self.sv("approve shop", "y|")[0], 0)                  # skipped at approve
         self.assertRegex(self.sv("ls")[1], r"shop +running")
@@ -280,19 +292,19 @@ class Mock(unittest.TestCase):
         self.sv("clone git@git.example.com:team/shop.git copy", "n")
         self.sv("mock edit copy --secret-to npm_token=elsewhere.example.net")
         out = self.sv("approve copy", "n")[1]
-        self.assertIn("+secret  npm_token -> elsewhere.example.net (agent)", out)
+        self.assertIn("+secret  npm_token -> elsewhere.example.net (sandbox)", out)
         self.assertIn("warning: npm_token is already set here; other projects send it to registry.npmjs.org", out)
 
-    def test_human_names(self):
+    def test_trusted_names(self):
         self.sv("clone git@git.example.com:team/blog.git", "y|v|v")
-        self.assertEqual(self.sv("mock ssh blog.human.sekimore")[1], "human@blog:/work$")
-        self.assertEqual(self.sv("ssh blog --human")[1], "human@blog:/work$")
-        self.assertEqual(self.sv("ssh blog")[1], "agent@blog:/work$")
-        self.sv("mock in blog.human docker compose up -d")
-        self.assertIn("http://web.blog.human.localhost:8800/", self.sv("port blog")[1])
-        self.assertIn("ssh-remote+blog.human.sekimore", self.sv("code blog --human -v")[1])
-        self.assertEqual(self.sv("mock ssh human.blog.sekimore")[0], 1)
-        self.assertEqual(self.sv("mock edit blog --port human=1")[0], 1)
+        self.assertEqual(self.sv("mock ssh blog.trusted")[1], "blog.trusted:/work$")
+        self.assertEqual(self.sv("ssh blog --trusted")[1], "blog.trusted:/work$")
+        self.assertEqual(self.sv("ssh blog")[1], "blog.sandbox:/work$")
+        self.sv("mock in blog.trusted docker compose up -d")
+        self.assertIn("http://web.blog.trusted.localhost:8800/", self.sv("port blog")[1])
+        self.assertIn("ssh-remote+blog.trusted", self.sv("code blog --trusted -v")[1])
+        self.assertEqual(self.sv("mock ssh blog")[0], 1)
+        self.assertEqual(self.sv("mock edit blog --port trusted=1")[0], 1)
 
     def test_the_app_updates_itself_only_where_no_running_work_is_cut(self):
         self.sv("init one")
@@ -348,7 +360,7 @@ class Mock(unittest.TestCase):
         self.sv("clone git@git.example.com:team/blog.git", "y|")
         info = json.loads(self.sv("inspect blog")[1])
         self.assertEqual(info["Secrets"], {"deploy_token": "missing", "npm_token": "missing"})
-        self.assertEqual(info["Ssh"]["human"], "blog.human.sekimore")
+        self.assertEqual(info["Ssh"]["trusted"], "blog.trusted")
         self.assertEqual(info["Rules"]["app"], ["deb.debian.org"])
         self.assertIn({"what": "secret npm_token missing", "use": "sekimore-vm secret set npm_token"}, info["Needs"])
         self.assertIn("build: FROM debian:13", self.sv("logs blog")[1])
