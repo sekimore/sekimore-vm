@@ -189,6 +189,49 @@ class Mock(unittest.TestCase):
         self.sv("halt shop")
         self.assertEqual(self.sv("exec shop -- npm test"), (1, "error: shop: is not running\nhint: sekimore-vm up shop"))
 
+    def test_human_rules_are_the_agents_plus_and_minus(self):
+        self.assertIn("+human   add *.amazonaws.com\n+human   remove registry.npmjs.org\n+human   aws_role shop-deploy",
+                      self.sv("clone git@git.example.com:team/shop.git", "y|v")[1])
+        self.sv("mock ssh shop.human.sekimore")
+        curl = "mock in shop%s curl -sI https://%s/"
+        self.assertEqual(self.sv(curl % (".human", "github.com")), (0, "HTTP/2 200"))            # the agent's rule
+        self.assertIn("removed from the rules of shop's human VM", self.sv(curl % (".human", "registry.npmjs.org"))[1])
+        self.assertEqual(self.sv(curl % (".human", "sts.amazonaws.com")), (0, "HTTP/2 200"))     # project human +
+        self.assertIn("human VM only", self.sv(curl % ("", "sts.amazonaws.com"))[1])
+        self.assertEqual(self.sv(curl % (".human", "status.example.com"))[0], 1)
+        self.assertEqual(self.sv("config shop.human.add status.example.com"), (0, ""))            # host human +, no approval
+        self.assertEqual(self.sv(curl % (".human", "status.example.com")), (0, "HTTP/2 200"))
+        self.assertEqual(self.sv(curl % ("", "status.example.com"))[0], 1)
+        self.sv("config shop.human.remove github.com")
+        out = self.sv("config --show-origin shop human")[1]
+        for mark, rule in (("host human -", "github.com (removed)"), ("project human -", "registry.npmjs.org (removed)"),
+                           ("project human +", "*.amazonaws.com"), ("host human +", "status.example.com")):
+            self.assertRegex(out, r"(?m)^%s +human\.allow=%s$" % (re.escape(mark), re.escape(rule)))
+        self.sv("config ceiling.deny_domains status.example.com")                                 # the ceiling cuts all of it
+        self.assertIn("ceiling", self.sv(curl % (".human", "status.example.com"))[1])
+        # a change under human: waits for approval like any rule; no human: section means the agent's rules
+        self.sv("mock edit shop --human-add deploy.example.com")
+        self.assertEqual(self.sv(curl % (".human", "deploy.example.com"))[0], 1)
+        self.assertIn("+human   add deploy.example.com", self.sv("approve shop", "y")[1])
+        self.assertEqual(self.sv(curl % (".human", "deploy.example.com")), (0, "HTTP/2 200"))
+        self.sv("clone git@git.example.com:team/tool.git")
+        self.assertRegex(self.sv("config --show-origin tool human")[1], r"^agent \(base\) +human=the agent's rules$")
+
+    def test_aws_keys_come_from_the_host_after_a_prompt(self):
+        self.sv("clone git@git.example.com:team/shop.git", "y|v")
+        self.sv("mock ssh shop.human.sekimore")
+        self.assertEqual(self.sv("mock in shop cdk deploy")[0], 1)                                # the agent VM has no way to ask
+        self.assertNotIn("allow?", self.sv("mock in shop cdk deploy")[1])
+        code, out = self.sv("mock in shop.human cdk deploy", "n")
+        self.assertEqual(code, 1)
+        self.assertIn("shop human VM asks for AWS role shop-deploy: allow? [y/N] n", out)
+        self.assertIn("not allowed on the host", out)
+        self.assertTrue(self.sv("mock in shop.human cdk deploy", "y")[1].endswith("ShopStack: deployed"))
+        self.assertEqual(self.sv("mock in shop.human cdk deploy"), (0, "ShopStack: deployed"))    # not asked again
+        self.sv("halt shop")
+        self.sv("mock ssh shop.human.sekimore")
+        self.assertIn("allow?", self.sv("mock in shop.human cdk deploy", "y")[1])                 # until a halt
+
     def test_a_skipped_secret_never_stops_a_project(self):
         out = self.sv("clone git@git.example.com:team/shop.git", "y|")[1]      # skipped at clone
         self.assertIn("==> shop: up (ssh shop.sekimore)", out)

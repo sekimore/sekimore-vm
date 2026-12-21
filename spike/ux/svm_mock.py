@@ -30,6 +30,7 @@ Project files are held as data, not parsed from YAML (the stdlib has no YAML rea
 change them with `mock edit`.
 """
 import copy
+import fnmatch
 import getpass
 import hashlib
 import io
@@ -70,6 +71,7 @@ REPOS = {
             "schema": 1,
             "base_images": ["debian:13"],
             "allow_domains": ["github.com", "registry.npmjs.org"],
+            "human": {"add": ["*.amazonaws.com"], "remove": ["registry.npmjs.org"], "aws_role": "shop-deploy"},
             "secrets": {"npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "agent"}},
             "ports": {"admin": 9000},
         },
@@ -81,7 +83,7 @@ REPOS = {
             "schema": 1,
             "base_images": ["debian:13"],
             "allow_domains": ["github.com", "registry.npmjs.org"],
-            "human": {"allow_domains": ["deploy.example.com"]},
+            "human": {"add": ["deploy.example.com"]},
             "secrets": {
                 "npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "agent"},
                 "deploy_token": {"to": "deploy.example.com", "header": "Authorization", "wire": "human"},
@@ -333,10 +335,29 @@ def rule_lines(config):
     lines += ["image   %s" % i for i in config.get("base_images", [])]
     lines += ["allow   %s" % d for d in config.get("allow_domains", [])]
     lines += ["allow   %s (URL prefix)" % u for u in config.get("allow_urls", [])]
-    lines += ["allow   %s (human VM only)" % d for d in config.get("human", {}).get("allow_domains", [])]
+    human = config.get("human", {})
+    lines += ["human   add %s" % d for d in human.get("add", [])]
+    lines += ["human   remove %s" % d for d in human.get("remove", [])]
+    lines += ["human   aws_role %s" % human["aws_role"]] if human.get("aws_role") else []
     for n, s in sorted(config.get("secrets", {}).items()):
         lines.append("secret  %s -> %s (%s)" % (n, s["to"], s["wire"]))
     return lines
+
+
+def human_rules(st, name, config):
+    """The human VM's rules: the agent's, plus and minus what the project's `human:` section and
+    this person's host config say. [(mark, domain, in effect)], in the words `--show-origin` uses."""
+    project_, own = config.get("human", {}), st["host"]["projects"].get(name, {})
+    minus = [("project human -", d) for d in project_.get("remove", [])] + [("host human -", d) for d in own.get("human.remove", [])]
+    gone = {d: mark for mark, d in reversed(minus)}
+    rows = [(gone.get(d, "agent (base)"), d, d not in gone) for d in config.get("allow_domains", [])]
+    rows += [("project human +", d, True) for d in project_.get("add", [])]
+    rows += [("host human +", d, True) for d in own.get("human.add", [])]
+    return rows
+
+
+def matches(host, domains):
+    return any(fnmatch.fnmatch(host, d) for d in domains)
 
 
 def secret_key(st, name, secret):
@@ -436,6 +457,8 @@ def show_diff(st, name):
             word = line.split()
             if word[0] == "allow" and word[1] in st["host"]["ceiling"]["deny_domains"]:
                 warnings.append("warning: %s stays blocked by your ceiling" % word[1])
+            elif word[:2] == ["human", "add"] and word[2] in st["host"]["ceiling"]["deny_domains"]:
+                warnings.append("warning: %s stays blocked by your ceiling" % word[2])
             elif word[0] == "schema":
                 warnings.append("warning: %steammates need sekimore-vm %s or newer" % (
                     "%s will be rewritten to schema %d; " % (RULES_FILE, need) if bump else "", first_app_reading(st, need)))
@@ -523,6 +546,7 @@ def stop(st, name):
     p["vm"] = p["human"] = "stopped"
     p["compose_up"] = p["compose_up_human"] = False
     p["asked"] = []
+    p["aws"] = False        # short-lived keys are not kept across a stop
     return True
 
 
@@ -859,7 +883,8 @@ def host_keys(st):
             "defaults.cpus": str(host["defaults"]["cpus"]), "ceiling.deny_domains": ",".join(host["ceiling"]["deny_domains"]),
             "updates.auto": "on" if host["updates"]["auto"] else "off"}
     for n, own in host["projects"].items():
-        keys.update({"%s.%s" % (n, k): "%dG" % v if k == "memory" else str(v) for k, v in own.items()})
+        keys.update({"%s.%s" % (n, k): "%dG" % v if k == "memory" else ",".join(v) if isinstance(v, list) else str(v)
+                     for k, v in own.items()})
     return keys
 
 
@@ -876,7 +901,13 @@ def origins(st, name):
         rows += [(proj, "image=%s" % i) for i in cfg.get("base_images", [])]
         rows += [(proj, "allow=%s%s" % (d, " (cut by the ceiling)" if d in deny else "")) for d in cfg.get("allow_domains", [])]
         rows += [(proj, "allow=%s (URL prefix)" % u) for u in cfg.get("allow_urls", [])]
-        rows += [(proj, "allow=%s (human VM only)" % d) for d in cfg.get("human", {}).get("allow_domains", [])]
+        human = human_rules(st, name, cfg)
+        if all(mark == "agent (base)" for mark, _, _ in human):
+            rows.append(("agent (base)", "human=the agent's rules"))
+        rows += [(mark, "human.allow=%s%s" % (d, "" if on else " (removed)") + (" (cut by the ceiling)" if on and d in deny else ""))
+                 for mark, d, on in human if rows[-1][1] != "human=the agent's rules"]
+        role = cfg.get("human", {}).get("aws_role")
+        rows += [(proj, "human.aws_role=%s" % role)] if role else []
         rows += [(proj, "secret.%s.to=%s (%s)" % (s, d["to"], d["wire"])) for s, d in sorted(cfg.get("secrets", {}).items())]
     rows += [("ceiling:%s" % HOST_CONFIG, "deny=%s" % d) for d in deny]
     for s in sorted(cfg.get("secrets", {})):
@@ -912,7 +943,7 @@ def cmd_config(st, args):
         raise Refuse("usage: sekimore-vm config <key> [value] | --list | --show-origin <project> [key]")
     scope, key = args[0].split(".", 1)
     host = st["host"]
-    known = scope in st["projects"] and key in ("memory", "cpus", "folder") or args[0] in host_keys(st)
+    known = scope in st["projects"] and key in ("memory", "cpus", "folder", "human.add", "human.remove") or args[0] in host_keys(st)
     if not known:
         raise Refuse("%s: no such setting" % args[0], "sekimore-vm config --list")
     if len(args) == 1:
@@ -925,6 +956,11 @@ def cmd_config(st, args):
         own, p = host["projects"].setdefault(scope, {}), st["projects"][scope]
         if key == "folder":
             own["folder"], p["folder_gone"] = value, False
+        elif key.startswith("human."):
+            # this person's own extras for the human VM: no approval (it is their file), still under the ceiling
+            own[key] = [d for d in value.split(",") if d]
+            if not own[key]:
+                del own[key]
         else:
             own[key] = gb(value) if key == "memory" else whole(value)
             if p["vm"] == "running":
@@ -1121,7 +1157,7 @@ def mock_ssh(st, args):
     say("%s@%s:/work$" % ("human" if human else "agent", name))
 
 
-def gateway_answer(st, name, p, human, url):
+def gateway_answer(st, name, p, human, url, quiet=False):
     """What a request from one of the project's two VMs gets from the gateway."""
     host = re.sub(r"^https?://", "", url).split("/")[0]
     cfg = p["approved"]["config"] if p["approved"] else {}
@@ -1131,9 +1167,13 @@ def gateway_answer(st, name, p, human, url):
         return
     if host in st["host"]["ceiling"]["deny_domains"]:
         raise Plain(no + "%s is blocked by this computer's ceiling" % host)
-    if host in cfg.get("human", {}).get("allow_domains", []) and not human:
+    rules = human_rules(st, name, cfg)
+    for_human = matches(host, [d for _, d, on in rules if on])
+    if human and not for_human and matches(host, [d for _, d, on in rules if not on]):
+        raise Plain(no + "%s is removed from the rules of %s's human VM" % (host, name))
+    if not human and for_human and not matches(host, cfg.get("allow_domains", [])):
         raise Plain(no + "%s is allowed from %s's human VM only" % (host, name))
-    if host not in cfg.get("allow_domains", []) + cfg.get("human", {}).get("allow_domains", []):
+    if not (for_human if human else matches(host, cfg.get("allow_domains", []))):
         raise Plain(no + "%s is not in %s's approved rules" % (host, name))
     used = [s for s, d in sorted(cfg.get("secrets", {}).items())
             if d["to"] == host and d["wire"] in ("human" if human else "agent", "both")]
@@ -1145,9 +1185,28 @@ def gateway_answer(st, name, p, human, url):
                 p["notified"].append(s)
                 note = "\n(mock) host notification: %s needs the secret %s. sekimore-vm secret set %s" % (name, s, s)
             raise Plain(no + "secret %s not set on the host" % s + note)
+    if quiet:
+        return
     say("HTTP/2 200")
     for s in used:
         say("(mock) the gateway added the secret %s on the way out" % s)
+
+
+def aws_deploy(st, name, p, human):
+    """`cdk deploy`: the AWS SDK asks `credential_process`, which asks the host, which asks the person."""
+    role = (p["approved"]["config"] if p["approved"] else {}).get("human", {}).get("aws_role")
+    if not human or not role:
+        raise Plain("Unable to resolve AWS account to use. It must be either configured when you define your CDK Stack, "
+                    "or through the environment")
+    if not p.get("aws"):
+        if ask("(mock) host prompt: %s human VM asks for AWS role %s: allow? [y/N] " % (name, role)).lower() not in ("y", "yes"):
+            raise Plain("Error when retrieving credentials from custom-process: sekimore: %s was not allowed on the host" % role)
+        p["aws"] = True     # keys for one hour, held by the process that asked; nothing is written in the VM
+    try:
+        gateway_answer(st, name, p, human, "https://cloudformation.eu-west-1.amazonaws.com/", quiet=True)
+    except Plain as e:
+        raise Plain(str(e).split("\n")[-1])
+    say("%sStack: deployed" % name.capitalize())
 
 
 def mock_in(st, args):
@@ -1175,23 +1234,28 @@ def mock_in(st, args):
         say(" Network work_default  Removed")
     elif args[1] == "curl" and re.match(r"^https?://", args[-1]):
         gateway_answer(st, name, p, human, args[-1])
+    elif args[1:] == ["cdk", "deploy"]:
+        aws_deploy(st, name, p, human)
     elif args[1:3] == ["git", "commit"]:
         say("[release 4b1e7c2] %s" % args[-1])
         if human:
             say("sekimore: skipped .git/hooks/pre-commit (hooks are off in the human VM)")
     else:
-        raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, sekimore-vm exec")
+        raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, cdk deploy, sekimore-vm exec")
 
 
 def mock_edit(st, args):
     if len(args) < 3:
-        raise Refuse("usage: mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N | --secret-to NAME=HOST | --dockerfile LINE")
+        raise Refuse("usage: mock edit <project> --allow D | --human-add D | --human-remove D | --allow-url U | --schema N | --port NAME=N | --secret-to NAME=HOST | --dockerfile LINE")
     name, what, value = args[0], args[1], " ".join(args[2:])
     p = project(st, name)
     cfg = p["config"]
     if what == "--allow":
         cfg["allow_domains"].append(value)
         done = "%s: + allow_domains: %s" % (RULES_FILE, value)
+    elif what in ("--human-add", "--human-remove"):
+        cfg.setdefault("human", {}).setdefault(what[8:], []).append(value)
+        done = "%s: + human: %s: %s" % (RULES_FILE, what[8:], value)
     elif what == "--allow-url":
         cfg.setdefault("allow_urls", []).append(value)
         done = "%s: + allow_urls: %s" % (RULES_FILE, value)
@@ -1233,7 +1297,12 @@ def mock_show(st, args):
     if cfg.get("allow_urls"):
         say("allow_urls:", *["  - %s" % u for u in cfg["allow_urls"]])
     if cfg.get("human"):
-        say("human:", "  allow_domains:", *["    - %s" % d for d in cfg["human"]["allow_domains"]])
+        say("human:")
+        for key in ("add", "remove"):
+            if cfg["human"].get(key):
+                say("  %s:" % key, *['    - %s' % ('"%s"' % d if "*" in d else d) for d in cfg["human"][key]])
+        if cfg["human"].get("aws_role"):
+            say("  aws_role: %s" % cfg["human"]["aws_role"])
     if cfg.get("secrets"):
         say("secrets:")
         for n, s in sorted(cfg["secrets"].items()):
@@ -1464,6 +1533,12 @@ JOURNEYS = [
         ("human@shop:/work$ sekimore-vm exec shop -- npm test", ""),
         ("human@shop:/work$ sekimore-vm exec shop -- cat release-notes.txt", ""),
         ("human@shop:/work$ sekimore-vm exec -it shop -- bash", ""),
+    ]),
+    ("15. Deploy from the human VM: its rules, and credentials that stay on the host", [
+        ("$ sekimore-vm config shop.human.add status.example.com", ""),
+        ("$ sekimore-vm config --show-origin shop human", ""),
+        ("agent@shop:/work$ cdk deploy", ""),
+        ("human@shop:/work$ cdk deploy", "y"),
     ]),
 ]
 

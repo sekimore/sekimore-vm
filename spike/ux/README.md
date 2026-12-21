@@ -210,6 +210,9 @@ $ sekimore-vm clone git@git.example.com:team/shop.git
 +image   debian:13
 +allow   github.com
 +allow   registry.npmjs.org
++human   add *.amazonaws.com
++human   remove registry.npmjs.org
++human   aws_role shop-deploy
 +secret  npm_token -> registry.npmjs.org (agent)
 --- /dev/null
 +++ shop: .sekimore/Dockerfile
@@ -288,7 +291,7 @@ $ sekimore-vm clone git@git.example.com:team/blog.git
 +image   debian:13
 +allow   github.com
 +allow   registry.npmjs.org
-+allow   deploy.example.com (human VM only)
++human   add deploy.example.com
 +secret  deploy_token -> deploy.example.com (human)
 +secret  npm_token -> registry.npmjs.org (agent)
 --- /dev/null
@@ -334,6 +337,9 @@ $ sekimore-vm clone git@git.example.com:team/shop.git shop-fix -b fix
 +image   debian:13
 +allow   github.com
 +allow   registry.npmjs.org
++human   add *.amazonaws.com
++human   remove registry.npmjs.org
++human   aws_role shop-deploy
 +secret  npm_token -> registry.npmjs.org (agent)
 --- /dev/null
 +++ shop-fix: .sekimore/Dockerfile
@@ -354,10 +360,10 @@ shop      running
 shop-fix  running
 $ sekimore-vm ls -a -v
 NAME      STATUS   FROM             RULES     ENV                 MEMORY  CPUS
-blog      running  team/blog @main  585dbf5   Dockerfile 0b35aaf  4G      2
+blog      running  team/blog @main  9ea4d3a   Dockerfile 0b35aaf  4G      2
 notes     stopped  (new here)       app only  app default         4G      2
-shop      running  team/shop @main  2e7e2bf   Dockerfile 99406e6  4G      2
-shop-fix  running  team/shop @fix   2e7e2bf   Dockerfile 99406e6  4G      2
+shop      running  team/shop @main  0ddf43e   Dockerfile 99406e6  4G      2
+shop-fix  running  team/shop @fix   0ddf43e   Dockerfile 99406e6  4G      2
 tool      stopped  team/tool @main  app only  app default         4G      2
 ```
 
@@ -374,7 +380,7 @@ blog: secret deploy_token missing
 shop: config.yml changed
   (use "sekimore-vm approve shop")
 $ sekimore-vm approve shop
---- shop: approved 2e7e2bf
+--- shop: approved 0ddf43e
 +++ shop: .sekimore/config.yml
 +allow   api.example.com
 approve? [y/N] y
@@ -385,11 +391,16 @@ Where a value comes from:
 ```console
 $ sekimore-vm config --show-origin shop
 app:0.4.0                                          allow=deb.debian.org
-project:.sekimore/config.yml@08b0e49               image=debian:13
-project:.sekimore/config.yml@08b0e49               allow=github.com
-project:.sekimore/config.yml@08b0e49               allow=registry.npmjs.org
-project:.sekimore/config.yml@08b0e49               allow=api.example.com
-project:.sekimore/config.yml@08b0e49               secret.npm_token.to=registry.npmjs.org (agent)
+project:.sekimore/config.yml@51ecdf5               image=debian:13
+project:.sekimore/config.yml@51ecdf5               allow=github.com
+project:.sekimore/config.yml@51ecdf5               allow=registry.npmjs.org
+project:.sekimore/config.yml@51ecdf5               allow=api.example.com
+agent (base)                                       human.allow=github.com
+project human -                                    human.allow=registry.npmjs.org (removed)
+agent (base)                                       human.allow=api.example.com
+project human +                                    human.allow=*.amazonaws.com
+project:.sekimore/config.yml@51ecdf5               human.aws_role=shop-deploy
+project:.sekimore/config.yml@51ecdf5               secret.npm_token.to=registry.npmjs.org (agent)
 keychain                                           secret.npm_token=(set, shared)
 project:.sekimore/config.yml                       port.admin=9000
 project:.sekimore/Dockerfile                       environment=99406e6
@@ -405,7 +416,7 @@ $ sekimore-vm config ceiling.deny_domains gist.github.com
 $ sekimore-vm mock edit blog --allow gist.github.com
 (mock) blog: .sekimore/config.yml: + allow_domains: gist.github.com
 $ sekimore-vm approve blog
---- blog: approved 585dbf5
+--- blog: approved 9ea4d3a
 +++ blog: .sekimore/config.yml
 +allow   gist.github.com
 warning: gist.github.com stays blocked by your ceiling
@@ -553,8 +564,8 @@ value:
 $ sekimore-vm secret set npm_token --project blog
 value:
 $ sekimore-vm config --show-origin blog secret
-project:.sekimore/config.yml@75fb2cc  secret.deploy_token.to=deploy.example.com (human)
-project:.sekimore/config.yml@75fb2cc  secret.npm_token.to=registry.npmjs.org (agent)
+project:.sekimore/config.yml@e881507  secret.deploy_token.to=deploy.example.com (human)
+project:.sekimore/config.yml@e881507  secret.npm_token.to=registry.npmjs.org (agent)
 keychain                              secret.deploy_token=(set, shared)
 keychain                              secret.npm_token=(set, own)
 ```
@@ -613,7 +624,7 @@ The file from journey 9 can now be read, and is approved like any other change:
 
 ```console
 $ sekimore-vm approve shop-fix
---- shop-fix: approved 2e7e2bf
+--- shop-fix: approved 0ddf43e
 +++ shop-fix: .sekimore/config.yml
 +schema  2
 +allow   https://api.example.com/v1/ (URL prefix)
@@ -650,7 +661,7 @@ change to the file and asks once:
 $ sekimore-vm mock edit shop --allow-url https://api.example.com/v2/
 (mock) shop: .sekimore/config.yml: + allow_urls: https://api.example.com/v2/
 $ sekimore-vm approve shop
---- shop: approved 08b0e49
+--- shop: approved 51ecdf5
 +++ shop: .sekimore/config.yml
 +schema  2
 +allow   https://api.example.com/v2/ (URL prefix)
@@ -763,6 +774,51 @@ agent@shop:/work$
   clipboard or redraw a fake prompt are removed, and the client says so. `--raw` keeps them.
 - With `-it` the prompt is the agent container's, `agent@shop`, as with `ssh shop.sekimore`.
 
+### 15. Deploy from the human VM
+
+**Steps: 1**, the answer to one prompt on the host. The human VM's rules are the agent's rules
+plus and minus a few lines, written in the same file:
+
+```yaml
+allow_domains:            # the agent's rules, and the base of the human VM's
+  - github.com
+  - registry.npmjs.org
+human:                    # only what differs for the human VM
+  add:
+    - "*.amazonaws.com"
+  remove:
+    - registry.npmjs.org
+  aws_role: shop-deploy
+```
+
+`approve` showed these lines with the rest (journey 2). A person can add their own extras in
+the host config, and `--show-origin` marks where each rule of the human VM comes from:
+
+```console
+$ sekimore-vm config shop.human.add status.example.com
+$ sekimore-vm config --show-origin shop human
+agent (base)                          human.allow=github.com
+project human -                       human.allow=registry.npmjs.org (removed)
+agent (base)                          human.allow=api.example.com
+project human +                       human.allow=*.amazonaws.com
+host human +                          human.allow=status.example.com
+project:.sekimore/config.yml@3abc8ee  human.aws_role=shop-deploy
+```
+
+No AWS key is stored in either VM. The agent VM has none to ask for; in the human VM the
+AWS SDK asks the host, and the host asks you:
+
+```console
+agent@shop:/work$ cdk deploy
+Unable to resolve AWS account to use. It must be either configured when you define your CDK Stack, or through the environment
+human@shop:/work$ cdk deploy
+(mock) host prompt: shop human VM asks for AWS role shop-deploy: allow? [y/N] y
+ShopStack: deployed
+```
+
+- The keys are short-lived, handed to the process that asked, and not written in the VM.
+- The prompt names the project, the VM and the role. The role is part of what you approved.
+
 ## The rules
 
 ### Where each setting lives
@@ -770,7 +826,8 @@ agent@shop:/work$
 | Setting | Place | Shared | Written with |
 |---|---|---|---|
 | Built-in rules, the dev container's app layer | the app | with the app | nobody: they change with the app |
-| The project's destinations, base images, secret destinations, port names | `.sekimore/config.yml` | git | an editor |
+| The project's destinations, base images, secret destinations, port names, what differs for the human VM (`human:`) | `.sekimore/config.yml` | git | an editor |
+| Your own extras for a project's human VM | host config `[projects.<name>]` | no | `sekimore-vm config <project>.human.add <domains>` |
 | Dev container | `.sekimore/Dockerfile` | git | an editor |
 | VM size, synced host folder, per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
 | Defaults, memory limit, ceiling, automatic updates | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` | no | `sekimore-vm config` or an editor |
@@ -860,6 +917,31 @@ agent@shop:/work$
 - The agent's dev container follows the Dockerfile as written. The human VM follows the
   Dockerfile as approved.
 
+### The human VM's rules
+
+- The top-level rules in `config.yml` are the agent's. `human:` lists only what differs:
+  `add:` and `remove:`. With no `human:` section the human VM has the agent's rules.
+- The host config can do the same for one person: `sekimore-vm config <project>.human.add
+  <domains>` and `<project>.human.remove`. It is your own file, so there is nothing to approve.
+- The ceiling cuts all of it.
+- `approve` shows a change under `human:` like any other rule change.
+- `config --show-origin <project> human` marks each rule `agent (base)`, `project human +`,
+  `project human -`, `host human +` or `host human -`.
+
+### Credentials
+
+Credentials never live in a VM. The host holds them and answers when asked.
+
+| For | How | The person sees |
+|---|---|---|
+| AWS | `credential_process` in the human VM asks the host, which issues short-lived keys for the role named in `human: aws_role:` | a host prompt: `shop human VM asks for AWS role shop-deploy: allow?` |
+| ssh | ssh-agent forwarding from the host into the human VM | optionally a confirmation on each use |
+| git push | a credential helper in the human VM that asks the host | nothing, or the host's own login prompt |
+| HTTP tokens | secrets, added by the gateway (above) | nothing |
+
+- All of it is for the human VM. The agent VM gets no credential and no agent forwarding.
+- An allowed AWS role is not asked for again until its keys expire or the project is halted.
+
 ### exec
 
 - `sekimore-vm exec <project> -- <command>` runs in the agent's dev container, from the host or
@@ -946,6 +1028,7 @@ Host *.sekimore
 | 12 Destroy | 1 | the name | type the name; unpushed work listed; no secret left |
 | 13 Going back | 0 or 1 | the previous version is kept | going back always asks, and never two versions by accident |
 | 14 exec | 1 | `docker exec`, into the agent's container | agent's rights only; output cleaned; one direction |
+| 15 Deploy | 1 | the human VM's rules are the agent's, plus and minus | no credential in a VM; the host asks before it issues keys |
 
 Install is two steps because the download is shown rather than hidden in the installer.
 Journey 6 is the only other one above one step, and by design: the agent's environment and yours are
@@ -957,6 +1040,9 @@ approved separately, so that what the agent wrote does not run with your rights 
 - `<project>.sekimore` is the agent VM, `<project>.human.sekimore` the human VM.
 - The app updates itself where no running work is cut; a manual update asks once.
 - No secret value enters any VM in the first version.
+- The human VM's rules are written as a difference from the agent's (`human: add: / remove:`).
+- Credentials never live in a VM: AWS keys are issued by the host after a prompt, ssh uses
+  agent forwarding, git push uses a host credential helper.
 - Nothing the app ships is copied into a repo; a repo without `.sekimore/` runs on the app's
   defaults.
 
@@ -977,7 +1063,9 @@ Smaller choices made in the mock, to overrule if wrong: `ssh` to a stopped proje
 every command names its project; a project that does not fit in memory is refused, nothing is
 stopped for it; secrets are in the OS keychain; VS Code extensions come from the repo's own
 `.vscode/extensions.json`; the human VM's service names sit beside the agent's
-(`<svc>.<project>.human.localhost`).
+(`<svc>.<project>.human.localhost`); the human VM's difference is spelled `add:` / `remove:`
+rather than `+` / `-` items, because `- - name` is a nested list in YAML and `- +name` reads
+like one; the AWS role is named in `config.yml` (`human: aws_role:`), so it is approved.
 
 ## The mock
 

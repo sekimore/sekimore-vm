@@ -436,6 +436,36 @@ relays into the agent VM's dev container:
   clipboard or redraw a fake prompt are removed, and the client says so. `--raw` keeps them.
 - With `-it` the prompt is the agent container's, `agent@shop`, as with `ssh shop.sekimore`.
 
+### 15. Deploy from the human VM
+
+**Steps: 1**, the answer to one prompt on the host. The human VM's rules are the agent's rules
+plus and minus a few lines, written in the same file:
+
+```yaml
+allow_domains:            # the agent's rules, and the base of the human VM's
+  - github.com
+  - registry.npmjs.org
+human:                    # only what differs for the human VM
+  add:
+    - "*.amazonaws.com"
+  remove:
+    - registry.npmjs.org
+  aws_role: shop-deploy
+```
+
+`approve` showed these lines with the rest (journey 2). A person can add their own extras in
+the host config, and `--show-origin` marks where each rule of the human VM comes from:
+
+<<15:1-2>>
+
+No AWS key is stored in either VM. The agent VM has none to ask for; in the human VM the
+AWS SDK asks the host, and the host asks you:
+
+<<15:3-4>>
+
+- The keys are short-lived, handed to the process that asked, and not written in the VM.
+- The prompt names the project, the VM and the role. The role is part of what you approved.
+
 ## The rules
 
 ### Where each setting lives
@@ -443,7 +473,8 @@ relays into the agent VM's dev container:
 | Setting | Place | Shared | Written with |
 |---|---|---|---|
 | Built-in rules, the dev container's app layer | the app | with the app | nobody: they change with the app |
-| The project's destinations, base images, secret destinations, port names | `.sekimore/config.yml` | git | an editor |
+| The project's destinations, base images, secret destinations, port names, what differs for the human VM (`human:`) | `.sekimore/config.yml` | git | an editor |
+| Your own extras for a project's human VM | host config `[projects.<name>]` | no | `sekimore-vm config <project>.human.add <domains>` |
 | Dev container | `.sekimore/Dockerfile` | git | an editor |
 | VM size, synced host folder, per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
 | Defaults, memory limit, ceiling, automatic updates | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` | no | `sekimore-vm config` or an editor |
@@ -533,6 +564,31 @@ relays into the agent VM's dev container:
 - The agent's dev container follows the Dockerfile as written. The human VM follows the
   Dockerfile as approved.
 
+### The human VM's rules
+
+- The top-level rules in `config.yml` are the agent's. `human:` lists only what differs:
+  `add:` and `remove:`. With no `human:` section the human VM has the agent's rules.
+- The host config can do the same for one person: `sekimore-vm config <project>.human.add
+  <domains>` and `<project>.human.remove`. It is your own file, so there is nothing to approve.
+- The ceiling cuts all of it.
+- `approve` shows a change under `human:` like any other rule change.
+- `config --show-origin <project> human` marks each rule `agent (base)`, `project human +`,
+  `project human -`, `host human +` or `host human -`.
+
+### Credentials
+
+Credentials never live in a VM. The host holds them and answers when asked.
+
+| For | How | The person sees |
+|---|---|---|
+| AWS | `credential_process` in the human VM asks the host, which issues short-lived keys for the role named in `human: aws_role:` | a host prompt: `shop human VM asks for AWS role shop-deploy: allow?` |
+| ssh | ssh-agent forwarding from the host into the human VM | optionally a confirmation on each use |
+| git push | a credential helper in the human VM that asks the host | nothing, or the host's own login prompt |
+| HTTP tokens | secrets, added by the gateway (above) | nothing |
+
+- All of it is for the human VM. The agent VM gets no credential and no agent forwarding.
+- An allowed AWS role is not asked for again until its keys expire or the project is halted.
+
 ### exec
 
 - `sekimore-vm exec <project> -- <command>` runs in the agent's dev container, from the host or
@@ -619,6 +675,7 @@ Host *.sekimore
 | 12 Destroy | 1 | the name | type the name; unpushed work listed; no secret left |
 | 13 Going back | 0 or 1 | the previous version is kept | going back always asks, and never two versions by accident |
 | 14 exec | 1 | `docker exec`, into the agent's container | agent's rights only; output cleaned; one direction |
+| 15 Deploy | 1 | the human VM's rules are the agent's, plus and minus | no credential in a VM; the host asks before it issues keys |
 
 Install is two steps because the download is shown rather than hidden in the installer.
 Journey 6 is the only other one above one step, and by design: the agent's environment and yours are
@@ -630,6 +687,9 @@ approved separately, so that what the agent wrote does not run with your rights 
 - `<project>.sekimore` is the agent VM, `<project>.human.sekimore` the human VM.
 - The app updates itself where no running work is cut; a manual update asks once.
 - No secret value enters any VM in the first version.
+- The human VM's rules are written as a difference from the agent's (`human: add: / remove:`).
+- Credentials never live in a VM: AWS keys are issued by the host after a prompt, ssh uses
+  agent forwarding, git push uses a host credential helper.
 - Nothing the app ships is copied into a repo; a repo without `.sekimore/` runs on the app's
   defaults.
 
@@ -650,7 +710,9 @@ Smaller choices made in the mock, to overrule if wrong: `ssh` to a stopped proje
 every command names its project; a project that does not fit in memory is refused, nothing is
 stopped for it; secrets are in the OS keychain; VS Code extensions come from the repo's own
 `.vscode/extensions.json`; the human VM's service names sit beside the agent's
-(`<svc>.<project>.human.localhost`).
+(`<svc>.<project>.human.localhost`); the human VM's difference is spelled `add:` / `remove:`
+rather than `+` / `-` items, because `- - name` is a nested list in YAML and `- +name` reads
+like one; the AWS role is named in `config.yml` (`human: aws_role:`), so it is approved.
 
 ## The mock
 
