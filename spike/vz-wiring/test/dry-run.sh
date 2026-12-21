@@ -361,6 +361,34 @@ check "human: refused together with MEM=1" '[ $rch5 = 1 ] && grep -q "HUMAN=1 an
 set +e; HUMAN=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh6.log" 2>&1; rch6=$?; set -e
 check "human: refused together with NAMES=1" '[ $rch6 = 1 ] && grep -q "HUMAN=1 and NAMES=1" "$tmp/outh6.log"'
 
+# GITSYNC=1 (Issue #25): the wiring only (gitsync_check.py itself runs in test/gitsync-in-docker.sh):
+# devices and seeds of app-a (sandbox VM) and app-b (trusted VM), the title, and the refusals.
+# The stand-in VMs never report gitsync ready unless test/fake-vfkit.py says so: then the rows
+# below need a fixture, which the stand-in exec (GITSYNC_*_EXEC) cannot give.
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e
+FAKE_NO_SPIKE_LOG=1 GITSYNC=1 SPIKE_WIRES="a b" GITSYNC_SANDBOX_EXEC="false" GITSYNC_TRUSTED_EXEC="false" \
+  bash "$kit/run.sh" < /dev/null > "$tmp/outg1.log" 2>&1
+set -e
+SG=$(find "$RS" -name summary.md | sort | tail -1)
+RG=$(dirname "$SG")
+seed_files() { python3 -c "import json,sys;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print(chr(10).join(f[\"path\"] for f in d[\"write_files\"]))" "$W/vm/$1/seed/user-data"; }
+seed_env() { python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print(base64.b64decode([f for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/env\"][0][\"content\"]).decode())" "$W/vm/$1/seed/user-data"; }
+check "gitsync: title and paste line name Issue #25" 'grep -q "^# .*git over the work folder sync (Issues #3, #7, #25)" "$SG" && grep -q "into Issue #25" "$tmp/outg1.log"'
+check "gitsync: prereq row" 'grep -q "^| prereq.gitsync | INFO | GITSYNC=1: app-a (sandbox VM) and app-b (trusted VM)" "$SG"'
+check "gitsync: one Mac folder over virtio-fs in both VMs" 'grep -q "virtio-fs,sharedDir=$W/vm/gitsync-vfs,mountTag=spike-gitvfs" "$RG/vfkit-app-a.cmd" && grep -q "virtio-fs,sharedDir=$W/vm/gitsync-vfs,mountTag=spike-gitvfs" "$RG/vfkit-app-b.cmd"'
+check "gitsync: nfsd vsock in app-a, the relay socket in app-b" 'grep -q "virtio-vsock,port=2049,socketURL=$W/run/app-a-2049.sock,connect" "$RG/vfkit-app-a.cmd" && grep -q "virtio-vsock,port=2049,socketURL=$W/run/app-b-nfs.sock\( \|$\)" "$RG/vfkit-app-b.cmd"'
+gs_seeded() { for f in gitsync-setup.sh gitsync-fixture.sh gitsync-inspect.py sync.py; do seed_files "$1" | grep -q "^/opt/spike/sync/$f$" || return 1; done; }
+check "gitsync: both seeds carry the guest scripts and their role" 'gs_seeded app-a && gs_seeded app-b && seed_env app-a | grep -q "^GITSYNC_ROLE=.sandbox.$" && seed_env app-b | grep -q "^GITSYNC_ROLE=.trusted.$"'
+check "gitsync: a VM not ready is a FAIL row, nothing else runs" 'grep -q "^| gitsync.setup | FAIL | app-a is not ready" "$SG" || grep -q "^| gitsync.fixture.copy | FAIL |" "$SG"'
+check "gitsync: no host process left" '! pgrep -f "folders.py run --config $W/gitsync/" >/dev/null && ! pgrep -f "gitsync_check.py" >/dev/null'
+for m in SHARE SYNC NAMES MEM HUMAN; do
+  set +e; env GITSYNC=1 "$m=1" bash "$kit/run.sh" < /dev/null > "$tmp/outg-$m.log" 2>&1; rcg=$?; set -e
+  check "gitsync: refused together with $m=1" '[ $rcg = 1 ] && grep -q "GITSYNC=1 and $m=1: run one at a time" "$tmp/outg-$m.log"'
+done
+set +e; GITSYNC=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outg2.log" 2>&1; rcg=$?; set -e
+check "gitsync: needs app-a and app-b" '[ $rcg = 1 ] && grep -q "GITSYNC=1 needs app-a (sandbox VM) and app-b (trusted VM)" "$tmp/outg2.log"'
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"

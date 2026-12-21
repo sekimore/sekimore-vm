@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""VM-side bench for a work folder shared between the sandbox VM and the trusted VM (Issue #25).
+
+The same file runs in a VM (run.sh GITSYNC=1, over ssh) and in a container standing in for one
+(test/gitnfs-in-docker.sh, over docker exec). Python 3.9+, standard library only. Run as root:
+timed commands drop to --uid (the folder's user); cold-cache commands (remount, evict) stay root.
+
+  gitshare-bench.py prepare ROOT                 once, on the side that owns the folder: a branch
+                                                 `other` in the large clone (3,000 files differ),
+                                                 node_modules/ and target/ excluded and created
+  gitshare-bench.py mktar PATH [--files 10000]   the install stand-in: a tar of small files
+  gitshare-bench.py suite ROOT --label L [--cold CMD] [--env K=V ...] [--ops a,b] [--runs 5]
+                                                 time the operations, print one row per operation
+  gitshare-bench.py watcher ROOT [--port 7999]   inotify watcher for the fsmonitor hook (sandbox side)
+  gitshare-bench.py write-hook PATH HOST [PORT]  the fsmonitor hook (protocol v2) that asks it
+  gitshare-bench.py poll (--file F | --cmd C) [--timeout 90]
+                                                 print the wall time at which the output changes
+  gitshare-bench.py evict ROOT                   drop ROOT's files from the page cache (fadvise)
+
+Rows: "<prefix>.time.<op>.<label> INFO median=<ms>ms runs=<ms,...>" (--prefix, default gitshare).
+The fsmonitor hook must be the trusted side's own config (-c / GIT_CONFIG_COUNT), never the
+shared .git/config: a hook named there is code the sandbox VM chose.
+"""
+import argparse
+import ctypes
+import json
+import os
+import random
+import socket
+import socketserver
+import statistics
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", "GIT_AUTHOR_NAME": "bench",
+           "GIT_AUTHOR_EMAIL": "bench@example.com", "GIT_COMMITTER_NAME": "bench",
+           "GIT_COMMITTER_EMAIL": "bench@example.com"}
+BIG = "third_party/big"
+HEAVY = ("install", "install-rm", "build")  # at most 3 runs, no warm-up: minutes each over NFS
+
+# name: (cwd relative to ROOT, prep, timed command, post, cold?)
+OPS = {
+    "status-top-cold": (".", None, "git status --porcelain >/dev/null", None, True),
+    "status-top-warm": (".", None, "git status --porcelain >/dev/null", None, False),
+    "status-big-cold": (BIG, None, "git status --porcelain >/dev/null", None, True),
+    "status-big-warm": (BIG, None, "git status --porcelain >/dev/null", None, False),
+    "commit": (".", "echo $RANDOM >> app/p1/f1.txt", "git commit -qam bench", None, False),
+    "checkout": (BIG, "git checkout -q main", "git checkout -q other", "git checkout -q main", False),
+    "worktree-add": (".", None, "git worktree add -q -b bench-$$ .work/worktrees/bench-$$",
+                     "for w in .work/worktrees/bench-*; do git worktree remove --force $w; done; "
+                     "git branch --list 'bench-*' | xargs -r git branch -q -D", False),
+    "install": (".", "find node_modules -mindepth 1 -delete", "tar -C node_modules -xf $NPM_TAR",
+                None, False),
+    "install-rm": (".", "tar -C node_modules -xf $NPM_TAR", "find node_modules -mindepth 1 -delete",
+                   None, False),
+    "build": (".", "find target -mindepth 1 -delete", "cp -r %s/pkg* target/" % BIG,
+              "find target -mindepth 1 -delete", False),
+}
+
+
+def sh(cmd, cwd="/", env=None, uid=None, check=False):
+    kw = {}
+    if uid is not None and os.getuid() == 0:
+        kw = dict(user=uid, group=uid, extra_groups=[])
+    p = subprocess.run(["bash", "-c", cmd], cwd=cwd, env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, **kw)
+    if check and p.returncode != 0:
+        raise SystemExit("failed (%d): %s: %s" % (p.returncode, cmd, p.stderr.decode()[-300:]))
+    return p
+
+
+def user_env(uid, extra):
+    import pwd
+    try:
+        home = pwd.getpwuid(uid).pw_dir
+    except KeyError:
+        home = "/tmp"
+    env = dict(PATH=os.environ.get("PATH", "/usr/bin:/bin"), HOME=home, **GIT_ENV)
+    # trusted-side git config: GIT_CONFIG_COUNT outranks the repository's .git/config
+    cfg = [kv.split("=", 1) for kv in extra if kv.startswith("git:")]
+    if cfg:
+        env["GIT_CONFIG_COUNT"] = str(len(cfg))
+        for i, (k, v) in enumerate(cfg):
+            env["GIT_CONFIG_KEY_%d" % i] = k[4:]
+            env["GIT_CONFIG_VALUE_%d" % i] = v
+    for kv in extra:
+        if not kv.startswith("git:"):
+            k, v = kv.split("=", 1)
+            env[k] = v
+    return env
+
+
+def evict(root):
+    n = 0
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            try:
+                fd = os.open(os.path.join(d, f), os.O_RDONLY | os.O_NOFOLLOW)
+            except OSError:
+                continue
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                n += 1
+            finally:
+                os.close(fd)
+    return n
+
+
+def cmd_suite(a):
+    env = user_env(a.uid, a.env)
+    ops = a.ops.split(",") if a.ops else list(OPS)
+    res = {}
+    for op in ops:
+        rel, prep, cmd, post, cold = OPS[op]
+        cwd = os.path.join(a.root, rel)
+        times, errs = [], []
+        heavy = op in HEAVY
+        if not cold and not heavy:  # one warm-up, untimed
+            if prep:
+                sh(prep, cwd, env, a.uid)
+            sh(cmd, cwd, env, a.uid)
+            if post:
+                sh(post, cwd, env, a.uid)
+        for _ in range(min(a.runs, 3) if heavy else a.runs):
+            if prep:
+                sh(prep, cwd, env, a.uid)
+            if cold:
+                if a.cold:
+                    sh(a.cold, "/", None, None, check=True)
+                else:
+                    evict(a.root)
+            t = time.monotonic()
+            p = sh(cmd, cwd, env, a.uid)
+            times.append(time.monotonic() - t)
+            if p.returncode != 0:
+                errs.append(p.stderr.decode("utf-8", "replace").strip()[-160:])
+            if post:
+                sh(post, cwd, env, a.uid)
+        med = statistics.median(times) * 1000
+        res[op] = {"median_ms": round(med, 1), "runs_ms": [round(x * 1000) for x in times], "errors": errs}
+        st = "FAIL" if errs else "INFO"
+        print("%s.time.%s.%s %s median=%.0fms runs=%s%s" % (
+            a.prefix, op, a.label, st, med, ",".join(str(round(x * 1000)) for x in times),
+            (" error=" + errs[0]) if errs else ""), flush=True)
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump(res, f)
+
+
+def cmd_prepare(a):
+    env = user_env(a.uid, [])
+    big = os.path.join(a.root, BIG)
+    sh("git checkout -q -b other && git ls-files | head -3000 | while read f; do echo other >> \"$f\"; done"
+       " && git commit -qam 'other: 3000 files differ' && git checkout -q main", big, env, a.uid, check=True)
+    sh("printf '%s\\n' /node_modules/ /target/ >> .git/info/exclude && mkdir -p node_modules target"
+       " && git config gc.auto 0 && git config maintenance.auto false", a.root, env, a.uid, check=True)
+    print("prepared %s" % a.root)
+
+
+def cmd_mktar(a):
+    import io
+    import tarfile
+    with tarfile.open(a.path, "w") as t:
+        for i in range(a.files):
+            data = ("module.exports = %d; // stand-in for a package file\n" % i).encode()
+            ti = tarfile.TarInfo("pkg%d/lib/sub%d/file%d.js" % (i // 40, i % 4, i))
+            ti.size = len(data)
+            ti.mtime = 1700000000
+            t.addfile(ti, io.BytesIO(data))
+    os.chmod(a.path, 0o644)
+    print("%s: %d files" % (a.path, a.files))
+
+
+def cmd_poll(a):
+    def read():
+        if a.file:
+            try:
+                with open(a.file, "rb") as f:
+                    return f.read()
+            except OSError as e:
+                return str(e).encode()
+        return sh(a.cmd, "/", user_env(a.uid, a.env), a.uid).stdout
+    first = read()
+    print("ready", flush=True)
+    end = time.time() + a.timeout
+    while time.time() < end:
+        if read() != first:
+            print("seen %.3f" % time.time(), flush=True)
+            return
+        time.sleep(a.interval)
+    print("timeout", flush=True)
+
+
+# --- fsmonitor: an inotify watcher on the side that owns the files, a v2 hook on the other ----
+IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE = 0x2, 0x4, 0x8
+IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x40, 0x80, 0x100, 0x200
+IN_DELETE_SELF, IN_MOVE_SELF, IN_Q_OVERFLOW, IN_IGNORED, IN_ISDIR = 0x400, 0x800, 0x4000, 0x8000, 0x40000000
+MASK = (IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE
+        | IN_DELETE_SELF | IN_MOVE_SELF)
+
+
+class Watcher:
+    def __init__(self, root):
+        self.libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        self.fd = self.libc.inotify_init1(0o4000)  # IN_NONBLOCK
+        self.lock = threading.Lock()
+        self.wds, self.log = {}, []
+        self.epoch = "%08x" % random.getrandbits(32)
+        self.add(root)
+
+    def add(self, path):
+        for d, ds, _ in os.walk(path):
+            ds[:] = [x for x in ds if x != ".git"]
+            wd = self.libc.inotify_add_watch(self.fd, d.encode(), MASK)
+            if wd >= 0:
+                self.wds[wd] = d
+
+    def drain(self):
+        """Read every queued event (caller holds the lock)."""
+        while True:
+            try:
+                buf = os.read(self.fd, 1 << 16)
+            except BlockingIOError:
+                return
+            i = 0
+            while i < len(buf):
+                wd, mask, _, ln = struct.unpack_from("iIII", buf, i)
+                name = buf[i + 16:i + 16 + ln].split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+                i += 16 + ln
+                if mask & IN_Q_OVERFLOW:
+                    self.epoch = "%08x" % random.getrandbits(32)  # every token is now unknown: "/"
+                    self.log = []
+                    continue
+                base = self.wds.get(wd)
+                if mask & IN_IGNORED:
+                    self.wds.pop(wd, None)
+                if base is None:
+                    continue
+                p = os.path.join(base, name) if name else base
+                if "/.git/" in p + "/" and not p.endswith("/.git"):
+                    continue
+                if mask & IN_ISDIR:
+                    if mask & (IN_CREATE | IN_MOVED_TO):
+                        self.add(p)
+                    self.log.append(p + "/")
+                else:
+                    self.log.append(p)
+
+    def since(self, token, root):
+        with self.lock:
+            self.drain()
+            now = "gitshare:%s:%d" % (self.epoch, len(self.log))
+            parts = token.split(":")
+            if len(parts) != 3 or parts[0] != "gitshare" or parts[1] != self.epoch:
+                return now, ["/"]
+            pre = root.rstrip("/") + "/"
+            seen = []
+            for p in self.log[int(parts[2]):]:
+                if p.startswith(pre) and p != pre:
+                    seen.append(p[len(pre):])
+            return now, sorted(set(seen))
+
+
+def cmd_watcher(a):
+    w = Watcher(os.path.abspath(a.root))
+
+    class H(socketserver.StreamRequestHandler):
+        def handle(self):
+            line = self.rfile.readline().decode("utf-8", "surrogateescape").rstrip("\n")
+            parts = line.split(" ", 2)
+            if len(parts) != 3 or parts[0] != "since":
+                return
+            tok, paths = w.since(parts[1], parts[2])
+            self.wfile.write(tok.encode() + b"\0" + b"".join(
+                p.encode("utf-8", "surrogateescape") + b"\0" for p in paths))
+
+    def pump():
+        while True:
+            time.sleep(0.2)
+            with w.lock:
+                w.drain()
+    threading.Thread(target=pump, daemon=True).start()
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    srv = socketserver.ThreadingTCPServer((a.bind, a.port), H)
+    print("watcher on %s:%d, %d directories" % (a.bind, a.port, len(w.wds)), flush=True)
+    srv.serve_forever()
+
+
+HOOK = """#!/bin/bash
+# fsmonitor hook, protocol v2: $1 = 2, $2 = token. Asks the watcher on the side that owns the
+# files what changed under this working tree (git runs the hook at the top of the working tree).
+[ "$1" = 2 ] || exit 1
+exec 3<>/dev/tcp/%s/%d || exit 1
+printf 'since %%s %%s\\n' "$2" "$PWD" >&3
+cat <&3
+"""
+
+
+def cmd_write_hook(a):
+    with open(a.path, "w") as f:
+        f.write(HOOK % (a.host, a.port))
+    os.chmod(a.path, 0o755)
+    print(a.path)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("suite")
+    p.add_argument("root")
+    p.add_argument("--label", required=True)
+    p.add_argument("--cold")
+    p.add_argument("--env", action="append", default=[], help="K=V, or git:KEY=VALUE for git config")
+    p.add_argument("--ops")
+    p.add_argument("--runs", type=int, default=5)
+    p.add_argument("--uid", type=int, default=1000)
+    p.add_argument("--prefix", default="gitshare")
+    p.add_argument("--json")
+    p = sub.add_parser("prepare")
+    p.add_argument("root")
+    p.add_argument("--uid", type=int, default=1000)
+    p = sub.add_parser("mktar")
+    p.add_argument("path")
+    p.add_argument("--files", type=int, default=10000)
+    p = sub.add_parser("poll")
+    p.add_argument("--file")
+    p.add_argument("--cmd")
+    p.add_argument("--env", action="append", default=[])
+    p.add_argument("--uid", type=int, default=1000)
+    p.add_argument("--timeout", type=float, default=90)
+    p.add_argument("--interval", type=float, default=0.01)
+    p = sub.add_parser("watcher")
+    p.add_argument("root")
+    p.add_argument("--bind", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=7999)
+    p = sub.add_parser("write-hook")
+    p.add_argument("path")
+    p.add_argument("host")
+    p.add_argument("port", type=int, nargs="?", default=7999)
+    p = sub.add_parser("evict")
+    p.add_argument("root")
+    a = ap.parse_args()
+    if a.cmd == "evict":
+        print("evicted %d files" % evict(a.root))
+    else:
+        {"suite": cmd_suite, "prepare": cmd_prepare, "mktar": cmd_mktar, "poll": cmd_poll,
+         "watcher": cmd_watcher, "write-hook": cmd_write_hook}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -37,6 +37,7 @@ With `SHARE=1`, the same run also answers Issue #4 for macOS: [the work folder s
 With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the Mac](#sync1-the-work-folder-synced-to-a-folder-on-the-mac-issue-14).
 With `NAMES=1` (alone or with either), Issue #5: [services in the VMs by name in the Mac's browser](#names1-services-in-the-vms-by-name-issue-5).
 With `MEM=1` (alone), Issue #8: [giving idle VM memory back to macOS](#mem1-giving-idle-vm-memory-back-to-macos-issue-8).
+With `GITSYNC=1` (alone), Issue #25: [git over the work folder sync, and the shared-folder candidates](#gitsync1-git-over-the-work-folder-sync-issue-25).
 With `HUMAN=1` (alone), Issue #9: [the human VM's environment from the agent's reviewed definition](#human1-the-human-vms-environment-from-the-agents-definition-issue-9).
 
 ## Run
@@ -396,6 +397,59 @@ version is put back on the next pass and the host's goes to history.
 
 Paste back into Issue #14: `summary.md`; when a sync row FAILs, also `sync-folders.log` and
 `sync-check.out` next to it.
+
+## GITSYNC=1: git over the work folder sync (Issue #25)
+
+```
+GITSYNC=1 SPIKE_WIRES="a b" ./run.sh     # gw + app-a (sandbox VM) + app-b (trusted VM), then step 10
+```
+
+The question: can `.git` go through the two-way sync when git runs on both sides? The product's
+topology is modelled as is: each VM syncs its `/srv/work` with one folder on the Mac (the relay),
+two `folders.py` processes, one per VM; git runs in the VMs only.
+
+```
+sandbox VM /srv/work  <-- sync.py guest agent (ssh, --stdio) -->  ~/sekimore-vm-spike/gitsync/w-<variant>/relay
+trusted VM /srv/work  <-- sync.py guest agent (ssh, --stdio) -->  (the same folder)
+```
+
+`options.git` of a sync folder (folders.py; default `exclude`, as before):
+
+| value | `.git` |
+|---|---|
+| `exclude` | never synced (the default) |
+| `plain` | synced as any other folder |
+| `aware` | by kind (`git_class` in `guest/sync/sync.py`), any `.git` at any depth (nested clones, submodules under `.git/modules`, `worktrees/<id>`): objects and packs are copied, never deleted (each side gc's its own; a pack's `.idx` after its `.pack`); `HEAD`, `packed-refs`, `refs/**` only once every object of that repository is across and no `*.lock` is held on either side, and written in the VM under git's own lock (`<ref>.lock`, created exclusively; not while an `index.lock` is held); a ref both sides moved: a fast-forward wins (the guest agent asks `git merge-base --is-ancestor`), otherwise nothing is overwritten: the VM gets the other commit as `refs/sync-conflict/<ref>` and `status.json` lists it under `git_diverged`. The index, config, hooks, logs, `*.lock`, rebase state, commit-graph stay local: after a ref write the guest agent moves each work tree's index to the new HEAD (`git read-tree -m old new`, then `update-index --refresh`; retried while git holds the index). A git directory removed on one side (its HEAD or itself gone) goes whole on the other, local files included. The Mac never runs git. |
+
+The trials (`gitsync_check.py`): each starts both VMs and the relay from one fixture
+(`guest/sync/gitsync-fixture.sh`: a workspace of the real shape, synthetic: a top repo with ~150
+files and a ~116 MB `.git`, a submodule with its own submodule, 7 nested clones (one of 6,000
+files), 55 worktrees under `.work/worktrees/`, 64 `.git` entries, ~400 MB), runs a workload, waits
+until both links have nothing pending and checks both VMs with `gitsync-inspect.py`:
+
+| scenario | workload |
+|---|---|
+| realistic | the AI agent commits every 2-5 s (top repo, clones, submodule, worktrees; adds and removes worktrees and clones); the person commits, branches, switches, runs status every 8-15 s; an editor's `git status` every 2 s on both sides |
+| branches | the same, but the AI agent only in its own worktrees and clones, the person only on main |
+| worst | rounds of git on both sides at the same moment: commit, switch, rebase, `gc --prune=now`, fetch, worktree add / remove |
+
+Kinds (one count per trial): `fsck`, `index` (does not read), `open`, `lost-commit` (a commit's
+marker file in no ref's tree on either side), `not-propagated`, `refs-differ` (silently),
+`diverged-visible` (kept as `refs/sync-conflict/`), `phantom-status` (git status shows changes
+nobody made, or differs between the VMs), `staged-phantom` (index differs from HEAD: `commit -a`
+would revert), `conflict-copy` (inside `.git`), `repo-missing`, `worktree-prune`, `not-converged`,
+`never-settled`, `paused` (a mass delete, approved). Also: `security` (a hook and `core.fsmonitor`
+planted in the sandbox VM's `.git`: do they run in the trusted VM) and `scale` (the first sync of
+the fixture: time, CPU; then 30 s idle).
+
+Knobs: `GITSYNC_VARIANTS` (`plain aware`; `exclude` is the control), `GITSYNC_SCENARIO` (`all`),
+`GITSYNC_TRIALS` (10), `GITSYNC_SECONDS` (60), `GITSYNC_ROUNDS` (8), `GITSYNC_FIXTURE` (`real` |
+`small`), `GITSYNC_ARGS` (more `gitsync_check.py` arguments), `GITSYNC_TIMEOUT` (7200 s per variant),
+`GITSYNC_NFS_RELAY=0` (leave out app-b's guest-initiated vsock if app-b will not start).
+Both VMs also mount one Mac folder over virtio-fs at `/work` (the single-copy candidate,
+`gitshare.sh` when present). Every trial's record: `results/<ts>/gitsync-trials-<variant>.jsonl`.
+
+Paste back into Issue #25: `summary.md`.
 
 ## NAMES=1: services in the VMs by name (Issue #5)
 
@@ -768,6 +822,9 @@ Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the appr
 | `sync_check.py` | SYNC=1: the checks, on the Mac and in `test/sync-in-docker.sh` |
 | `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, the agent unit), `evil.py` (a hostile agent) |
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
+| `gitsync.sh` | GITSYNC=1, on the Mac: copies the fixture, runs `gitsync_check.py` per variant, turns its lines into rows (sourced by run.sh) |
+| `gitsync_check.py` | GITSYNC=1: the trials, on the Mac and in `test/gitsync-in-docker.sh` |
+| `guest/sync/gitsync-*` | GITSYNC=1, in app-a and app-b: `gitsync-setup.sh` (apt, virtio-fs, the fixture), `gitsync-fixture.sh` (the workspace), `gitsync-inspect.py` (what git says about every repository) |
 | `names.sh` | NAMES=1, on the Mac: the proxy, the checks, the browser steps (sourced by run.sh) |
 | `names.py` | NAMES=1, on the Mac: the proxy (127.0.0.1 only), the checks, the audit of its sockets |
 | `guest/names/` | NAMES=1, in each app VM: `names-agent.py` (the watcher and the vsock door), `names-setup.sh` (the services, detection times), `tiny-http.pl`, `web.conf` + `set.html` (the cookie test) |
@@ -792,6 +849,7 @@ bash test/dev-in-docker.sh                             # dev: app-setup.sh's clo
 bash test/share-in-docker.sh                           # SHARE=1: the VM side and the forwarder, Linux client
 bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
 bash test/sync-in-docker.sh                            # SYNC=1: a container as the VM, folders.py here
+bash test/gitsync-in-docker.sh                         # GITSYNC=1: two containers as the VMs, the relay here
 bash test/names-proxy.sh                               # NAMES=1: names.py proxy against stand-in agents (one hostile)
 bash test/names-in-docker.sh                           # NAMES=1: the real agent, dev (DinD) and the proxy in containers
 bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container

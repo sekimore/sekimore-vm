@@ -114,6 +114,7 @@ class Sync(Driver):
     PROPS = {"source_of_truth": "vm", "protects_host": True, "needs_admin": False,
              "oses": ["macOS", "Windows", "Linux"], "doubles_disk": True}
     DIRECTIONS = ("two-way", "vm-to-host", "host-to-vm")
+    GIT_MODES = ("exclude", "plain", "aware")
 
     def __init__(self, folder, state, opts):
         Driver.__init__(self, folder, state, opts)
@@ -124,7 +125,13 @@ class Sync(Driver):
             raise ValueError("%s: direction host-to-vm is a stub in this spike" % self.name)
         self.vm = folder["vm"]
         self.subtrees = tuple(folder.get("_inner", ()))
-        self.names = tuple(opts.get("exclude") or core.DEFAULT_EXCLUDE)
+        # options.git (Issue #25): exclude (default: .git is never synced), plain (.git synced as
+        # any other folder) or aware (see core.git_class: objects add-only, refs only when settled)
+        self.git = folder.get("options", {}).get("git", "exclude")
+        if self.git not in self.GIT_MODES:
+            raise ValueError("%s: git must be one of %s" % (self.name, ", ".join(self.GIT_MODES)))
+        names = tuple(opts.get("exclude") or core.DEFAULT_EXCLUDE)
+        self.names = names if self.git == "exclude" else tuple(n for n in names if core.fold(n) != ".git")
         self.max_file = opts.get("max_file", 2 << 30)
         self.mass = opts.get("mass", 200)
         # a change is acted on once it has looked the same for this long (see step)
@@ -152,6 +159,9 @@ class Sync(Driver):
         self._done = set()
         self.last_status = None
         self.last_sync = None
+        self._src = {}  # git-aware: a VM path written from another host path (refs/sync-conflict/)
+        self._ff = {}  # git-aware: (path, vm key, host key) -> the act a fast-forward check gave, or None
+        self.git_diverged = []
 
     def guest(self):
         return "sync.py agent (vsock): %s" % self.vm
@@ -292,6 +302,9 @@ class Sync(Driver):
         for p, why in core.collisions(names).items():
             self._note(p, why)
         skip = set(self.report)
+        gv = self._git_view(vm, host) if self.git == "aware" else None
+        if gv:
+            vm, host = gv["vm"], gv["host"]
 
         quiet_ns = int(self.quiet * 1e9)
 
@@ -331,6 +344,12 @@ class Sync(Driver):
                     self._set_base(p, V)
                     base_changed = True
                 continue
+            g = gv["cls"].get(p) if gv else None
+            if g and g[0] == "object" and not self._git_gone(p, gv):
+                # objects are immutable: the same name holds the same object, whatever its bytes; a
+                # deletion (gc) stays on its side, so no ref anywhere loses its object
+                if V is not None and H is not None or B is not None:
+                    continue
             if self.direction == "vm-to-host":
                 acts.append(("host", p, V, H))
                 continue
@@ -351,6 +370,9 @@ class Sync(Driver):
                 acts.append(("conflict", p, V, H))
             else:
                 self._note(p, "type-conflict")
+        deferred = 0
+        if gv:
+            acts, deferred = self._git_order(acts, gv)
 
         since = {}
         for a in acts:
@@ -388,8 +410,11 @@ class Sync(Driver):
             self._unpause()  # back under the limit without an approval (the user undid it)
 
         ready = [a for a in acts if stable(a[1])]
+        if gv:
+            ready, extra = self._git_resolve(ready, acts, gv)
+            deferred += extra  # diverged refs are a reported state, not pending: negative here
         done, gone = self._apply(ready)
-        self.pending = len(acts) - done
+        self.pending = max(0, len(acts) - done + deferred)
         self.dirty = self.pending > 0
         # the next scan: when the first pending change has been quiet long enough; a change that
         # was ready but failed (retry later) after an interval
@@ -401,6 +426,8 @@ class Sync(Driver):
             _, t, _ = self.since[a[1]]
             # a settled path needs only the second scan (the loop keeps MIN_GAP)
             due.append(mono + self.interval if a[1] in ready_paths else mono if settled(a[1]) else max(t + self.quiet, mono))
+        if deferred:
+            due.append(mono + self.interval)
         self.next_due = min(due) if due else None
         if approve is not None and not any(a[1] in allowed and a[1] not in self._done for a in acts):
             self._unpause()
@@ -414,6 +441,165 @@ class Sync(Driver):
         if not self.dirty:
             self.last_sync = time.time()
         self._write_status()
+
+    # -- git-aware (options.git = aware, Issue #25; the kinds are core.git_class's)
+
+    def _git_view(self, vm, host):
+        """Both sides' lists without what stays local, and what the rules below need: each path's
+        class, the git directories with a lock held on either side, and those removed on one side
+        (their HEAD was synced and is gone there): {root: side it went from}."""
+        cls = {}
+        for p in set(vm) | set(host) | set(self.base):
+            g = core.git_class(p)
+            if g:
+                cls[p] = g
+        locked = {g[2] for p, g in cls.items() if g[0] == "local" and p.endswith(".lock")}
+        removed = {}
+        for p, g in cls.items():
+            # by its HEAD, or by the git directory itself (one removed before its HEAD got across)
+            for k in ((p, g[1] + "/HEAD"), (g[1], g[1])):
+                if k[0] == k[1] and k[0] in self.base:
+                    if k[0] not in vm and k[0] in host:
+                        removed[g[1]] = "vm"
+                    elif k[0] not in host and k[0] in vm:
+                        removed[g[1]] = "host"
+        # a removed git directory goes whole: what is local in it goes too (into history / trash)
+        local = {}
+        for side, lst in (("vm", vm), ("host", host)):
+            for p, r in lst.items():
+                g = cls.get(p)
+                if g and g[0] == "local" and self._git_gone(p, {"removed": removed}) and \
+                        removed.get(self._git_root_of(p, removed)) != side:
+                    local[p] = (side, core.key_of(r))
+        keep = lambda lst: {p: r for p, r in lst.items() if cls.get(p, ("",))[0] != "local"}
+        return {"cls": cls, "locked": locked, "removed": removed, "local_gone": local,
+                "vm": keep(vm), "host": keep(host), "vm_raw": vm, "host_raw": host}
+
+    @staticmethod
+    def _git_root_of(p, removed):
+        for r in removed:
+            if p.startswith(r + "/"):
+                return r
+        return None
+
+    @classmethod
+    def _git_gone(cls, p, gv):
+        return cls._git_root_of(p, gv["removed"]) is not None
+
+    def _git_order(self, acts, gv):
+        """Refs wait until every object of their repository is across and no lock is held on either
+        side (a ref never names an object the other side lacks, and never moves under git); a pack's
+        .idx waits for its .pack; a removed git directory's local files go too.
+        Returns (acts, how many wait)."""
+        cls = gv["cls"]
+        objs = {cls[a[1]][2] for a in acts if a[1] in cls and cls[a[1]][0] == "object"}
+        paths = {a[1] for a in acts}
+        out, wait = [], 0
+        for a in acts:
+            p = a[1]
+            g = cls.get(p)
+            if g and not self._git_gone(p, gv):
+                isfile = any(x is not None and x[0] == "f" for x in a[2:4])
+                if g[0] == "ref" and isfile and (g[2] in gv["locked"] or g[2] in objs):
+                    wait += 1
+                    continue
+                if g[0] == "object" and p.endswith(".idx") and p[:-4] + ".pack" in paths:
+                    wait += 1
+                    continue
+            out.append(a)
+        for p, (side, k) in sorted(gv["local_gone"].items()):
+            out.append((side, p, None, k))
+        return out, wait
+
+    def _vm_read(self, p, limit=4096):
+        self.link.send({"op": "get", "root": self.vm, "paths": [p]})
+        m = self.link.recv()
+        data = None
+        if "err" not in m:
+            n = m.get("size")
+            if not isinstance(n, int) or n < 0 or n > self.max_file:
+                raise core.ProtoError("get %r: size %r" % (p, n))
+            b = b"".join(self.link.stream(n))
+            data = b if n <= limit else None
+        if not self.link.recv().get("end"):
+            raise core.ProtoError("get: no end")
+        return data
+
+    def _host_read(self, p, limit=4096):
+        try:
+            fd, st = self.tree.open_read(p)
+        except OSError:
+            return None
+        try:
+            return os.read(fd, limit + 1) if st.st_size <= limit else None
+        finally:
+            os.close(fd)
+
+    def _git_resolve(self, ready, acts, gv):
+        """A ref both sides moved: a fast-forward wins (the guest agent asks git whether one commit
+        is the other's ancestor); otherwise nothing is overwritten: the VM gets the host's commit as
+        refs/sync-conflict/<ref> (git keeps its objects; the person can merge it), and the status
+        lists it. A loose ref's deletion waits while packed-refs is still on its way.
+        Returns (ready, a correction of the pending count)."""
+        cls = gv["cls"]
+        out, wait = [], 0
+        packing = {cls[a[1]][2] for a in acts if a[1] in cls and a[1].endswith("/packed-refs") and a not in ready}
+        diverged = []
+        for a in ready:
+            side, p, V, H = a
+            g = cls.get(p)
+            if not g or g[0] != "ref" or self._git_gone(p, gv):
+                out.append(a)
+                continue
+            if side != "conflict":
+                if a[2] is None and g[2] in packing:
+                    wait += 1
+                    continue
+                out.append(a)
+                continue
+            key = (p, V, H)
+            if key not in self._ff:
+                self._ff[key] = self._fast_forward(p, V, H)
+            r = self._ff[key]
+            if r is not None:
+                out.append(r)
+                continue
+            wait -= 1  # in acts, but nothing to do until a side moves it again
+            diverged.append(p)
+            self._note(p, "git-ref-diverged")
+            vb, hb = self._vm_read(p), self._host_read(p)
+            if vb and hb and core._hex(vb.strip().decode("ascii", "replace"), (40, 64)) and \
+                    core._hex(hb.strip().decode("ascii", "replace"), (40, 64)):
+                rel = p[len(g[1]) + 1:]
+                rel = rel[5:] if rel.startswith("refs/") else rel
+                if g[1] != core.git_common(p):
+                    rel = g[1][len(core.git_common(p)) + 1:] + "/" + rel  # worktrees/<id>/HEAD
+                dst = core.git_common(p) + "/refs/sync-conflict/" + rel
+                cur = core.key_of(gv["vm_raw"].get(dst))
+                if cur != H:
+                    self._src[dst] = p
+                    out.append(("vm", dst, H, cur))
+                    wait += 1  # not in acts; done counts it
+        self.git_diverged = diverged[:50]
+        if len(self._ff) > 10000:
+            self._ff = {}
+        return out, wait
+
+    def _fast_forward(self, p, V, H):
+        """("host", p, V, H) when the VM's commit descends from the host's, ("vm", p, H, V) for the
+        reverse, else None (diverged, or not a commit: a symbolic HEAD, packed-refs)."""
+        vb, hb = self._vm_read(p), self._host_read(p)
+        if not vb or not hb:
+            return None
+        v, h = vb.strip().decode("ascii", "replace"), hb.strip().decode("ascii", "replace")
+        if not (core._hex(v, (40, 64)) and core._hex(h, (40, 64))):
+            return None
+        g = core.git_common(p)
+        for a, b, act in ((h, v, ("host", p, V, H)), (v, h, ("vm", p, H, V))):
+            self.link.send({"op": "git-ancestor", "root": self.vm, "gitdir": g, "a": a, "b": b})
+            if self.link.recv().get("r") == "yes":
+                return act
+        return None
 
     @staticmethod
     def _destructive(acts):
@@ -555,17 +741,22 @@ class Sync(Driver):
         while i < len(acts):
             batch, size = [], 0
             while i < len(acts) and len(batch) < 128 and size < (64 << 20):
-                n = self.prev_host[acts[i][1]][1]
+                n = self.prev_host[self._src.get(acts[i][1], acts[i][1])][1]
                 batch.append((acts[i], n))
                 size += n
                 i += 1
             files = [{"path": p, "size": n, "sha": new[1], "exec": new[2], "expect": list(old) if old else None}
                      for (side, p, new, old), n in batch]
+            if self.git == "aware":
+                for f in files:
+                    g = core.git_class(f["path"])
+                    if g and (g[0] == "ref" or f["path"] in self._src):
+                        f["git"] = True  # written under git's lock, then the indexes follow HEAD
 
             def chunks(batch=batch):
                 for (side, p, new, old), n in batch:
                     try:
-                        fd, _ = self.tree.open_read(p)
+                        fd, _ = self.tree.open_read(self._src.get(p, p))
                     except OSError as e:
                         log("%s: vm put %r: %s (sent as zeros: the agent refuses it)" % (self.name, p, e))
                         fd = os.open(os.devnull, os.O_RDONLY)
@@ -666,7 +857,8 @@ class Sync(Driver):
         return {"driver": self.NAME, "direction": self.direction, "vm": self.vm, "host": self.folder["host"],
                 "connected": self.link is not None, "paused": self.paused, "pending": self.pending,
                 "last_sync": self.last_sync, "conflicts": self.conflicts,
-                "skipped": dict(sorted(self.report.items())[:500]), "files": len(self.base), "watch": self.watching}
+                "skipped": dict(sorted(self.report.items())[:500]), "files": len(self.base), "watch": self.watching,
+                "git": self.git, "git_diverged": self.git_diverged}
 
     def _write_status(self):
         s = self.status()
@@ -846,7 +1038,8 @@ def host_watcher(drivers, mode="auto"):
     try:
         if sys.platform == "darwin":
             return FSEvents([d.folder["host"] for d in drivers]), "fsevents"
-        w = core.watcher()
+        # only names every folder leaves out are ignored (a folder that syncs .git hears it)
+        w = core.watcher(tuple(set.intersection(*(set(getattr(d, "names", core.DEFAULT_EXCLUDE)) for d in drivers))) if drivers else core.DEFAULT_EXCLUDE)
         if w is not None:
             return w, "inotify"
     except Exception as e:  # ctypes.ArgumentError, a missing symbol...: poll instead

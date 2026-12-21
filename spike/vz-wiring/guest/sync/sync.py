@@ -33,6 +33,7 @@ import select
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -146,6 +147,107 @@ def excluded(path, names=DEFAULT_EXCLUDE, subtrees=()):
         if path == s or path.startswith(s + "/"):
             return True
     return False
+
+
+# ---- git directories (Issue #25, options.git = aware) -----------------------------------------------
+
+# what a git directory holds at its top level (a submodule's name under modules/ ends before one)
+GITDIR_NAMES = frozenset(("HEAD", "objects", "refs", "packed-refs", "index", "config", "hooks", "info", "logs",
+                          "description", "modules", "worktrees", "branches", "FETCH_HEAD", "ORIG_HEAD",
+                          "COMMIT_EDITMSG", "shallow", "commondir", "gitdir", "lfs", "MERGE_HEAD", "rebase-merge",
+                          "rebase-apply", "sequencer", "AUTO_MERGE", "REBASE_HEAD", "CHERRY_PICK_HEAD"))
+_HEX = frozenset("0123456789abcdef")
+
+
+def _hex(s, n):
+    return len(s) in n and set(s) <= _HEX
+
+
+def git_class(path):
+    """How the git-aware sync treats a path: None (not inside a .git directory: synced as any file),
+    or (kind, root, top): root is the git directory holding it (".git", ".git/modules/<name>",
+    ".git/worktrees/<id>", at any depth), top the outermost of those (".../.git"). Kinds:
+      object  a loose object or a pack (.pack, .idx): immutable, copied, never deleted (each side
+              gc's its own), except when the repository itself goes
+      ref     HEAD, packed-refs, refs/**: synced only when the objects are and no lock is held; when
+              both sides moved one, a fast-forward wins and anything else is reported, not overwritten
+      meta    directories, a worktree's commondir and gitdir, shallow: synced as any file
+      local   everything else (index, *.lock, config, hooks, logs, info, FETCH_HEAD, ORIG_HEAD, rebase
+              state, temp objects, commit-graph, refs/sync-conflict/**, refs/stash): never synced,
+              each side keeps its own. config and hooks never cross: they run commands.
+    A `.git` that is the last component (the directory itself, or a worktree's or submodule's .git
+    file) is None: synced as any entry."""
+    comps = path.split("/")
+    i = len(comps) - 2
+    while i >= 0 and fold(comps[i]) != ".git":
+        i -= 1
+    if i < 0:
+        return None
+    top = "/".join(comps[:i + 1])
+    root = list(comps[:i + 1])
+    rest = comps[i + 1:]
+    while rest and rest[0] in ("modules", "worktrees"):
+        if rest[0] == "worktrees":
+            if len(rest) < 3:
+                return ("meta", "/".join(root), top)
+            root += rest[:2]
+            rest = rest[2:]
+            if rest in (["commondir"], ["gitdir"]):
+                return ("meta", "/".join(root), top)
+            break
+        j = 1
+        while j < len(rest) and rest[j] not in GITDIR_NAMES:
+            j += 1
+        if j == 1 or j == len(rest):
+            return ("meta", "/".join(root), top)  # modules/, or a directory on the way to a module's
+        root += rest[:j]
+        rest = rest[j:]
+    r = "/".join(root)
+    last = rest[-1]
+    if last.endswith(".lock") or last.startswith("tmp_") or last.startswith("incoming-"):
+        return ("local", r, top)
+    if rest[0] == "objects":
+        if len(rest) == 1:
+            return ("meta", r, top)
+        if _hex(rest[1], (2,)):
+            return ("meta" if len(rest) == 2 else "object" if len(rest) == 3 and _hex(rest[2], (38, 62)) else "local", r, top)
+        if rest[1] == "pack":
+            if len(rest) == 2:
+                return ("meta", r, top)
+            if len(rest) == 3 and last.startswith("pack-") and (last.endswith(".pack") or last.endswith(".idx")):
+                return ("object", r, top)
+        return ("local", r, top)
+    if rest[0] == "refs":
+        if len(rest) > 1 and rest[1] == "sync-conflict" or rest == ["refs", "stash"]:
+            return ("local", r, top)
+        return ("ref", r, top)
+    if rest in (["HEAD"], ["packed-refs"]):
+        return ("ref", r, top)
+    if rest == ["shallow"]:
+        return ("meta", r, top)
+    return ("local", r, top)
+
+
+def git_common(path):
+    """The common git directory of a path's git directory (a worktree's is its repository's)."""
+    _, root, top = git_class(path)
+    return top if root.startswith(top + "/worktrees/") else root
+
+
+def git_run(args, gitdir, worktree=None, timeout=60):
+    """(rc, stdout) of git on one git directory, ignoring system and global config, with no
+    fsmonitor (it would run a command named in the repository's config)."""
+    env = dict(os.environ, GIT_DIR=gitdir, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", LC_ALL="C")
+    env.pop("GIT_WORK_TREE", None)
+    if worktree:
+        env["GIT_WORK_TREE"] = worktree
+    try:
+        p = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "safe.directory=*"] + list(args),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env=env, timeout=timeout, cwd=worktree or gitdir)
+        return p.returncode, p.stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
 
 
 # ---- the tree -------------------------------------------------------------------------------------
@@ -816,6 +918,8 @@ class Agent:
         self.base, self.trash, self.fsync = base, trash, fsync
         self.trees = {}
         self.watch = watcher()
+        self.stale = {}  # (git dir, work tree): HEAD before a ref write, while its index is not refreshed
+        self.module_trees = {}
 
     def tree(self, root):
         if not isinstance(root, str) or not (root == self.base or root.startswith(self.base.rstrip("/") + "/")):
@@ -840,12 +944,15 @@ class Agent:
             return self.wait(conn, m.get("timeout"))
         t, hist, last = self.tree(m.get("root"))
         path = m.get("path")
-        if op not in ("scan", "get", "puts") and path_problem(path):
+        if op not in ("scan", "get", "puts", "git-ancestor") and path_problem(path):
             raise ProtoError("bad path %r" % (path,))
         if op == "scan":
+            if self.stale:
+                self._refresh({}, {})
             w = self.watch
             if w is not None:
                 w.begin(t.root)
+                w.names = tuple(m.get("names", DEFAULT_EXCLUDE))  # events in what is scanned count
             t0 = time.time_ns()  # before any stat: a file's age (t0 - ctime) is never overstated
             try:
                 lst = t.scan(tuple(m.get("names", DEFAULT_EXCLUDE)), tuple(m.get("subtrees", ())),
@@ -859,6 +966,8 @@ class Agent:
             return conn.send({"digest": d, "entries": lst, "t0": t0})
         if op == "puts":
             return self.puts(conn, t, hist, m.get("files"))
+        if op == "git-ancestor":
+            return self.git_ancestor(conn, t, m)
         if op == "get":
             for p in m.get("paths", []):
                 try:
@@ -908,6 +1017,86 @@ class Agent:
             if host:
                 return conn.send({"changed": False, "watching": watching})
 
+    # -- git-aware writes (Issue #25): refs under git's own lock, then each worktree's index
+
+    def _worktrees(self, t, common):
+        """[(git dir, work tree)] (absolute) of a common git directory (path relative to t.root):
+        the repository's own (the directory holding .git, or a submodule's core.worktree / the .git
+        file that points to it) and each of its worktrees/<id> (their gitdir file). Only work trees
+        inside the folder."""
+        out = []
+        gd = os.path.join(t.root, common)
+        root = t.root.rstrip("/") + "/"
+        if os.path.basename(common) == ".git":
+            out.append((gd, os.path.dirname(gd)))
+        else:
+            wt = self.module_trees.get(gd)
+            if wt is None:
+                rc, v = git_run(["config", "--file", os.path.join(gd, "config"), "core.worktree"], gd)
+                wt = os.path.normpath(os.path.join(gd, v)) if rc == 0 and v else self._find_gitfile(t, gd)
+                self.module_trees[gd] = wt or ""
+            if wt:
+                out.append((gd, wt))
+        try:
+            ids = sorted(os.listdir(os.path.join(gd, "worktrees")))
+        except OSError:
+            ids = []
+        for i in ids:
+            g = os.path.join(gd, "worktrees", i)
+            try:
+                with open(os.path.join(g, "gitdir")) as f:
+                    wt = os.path.dirname(f.read().strip())
+            except OSError:
+                continue
+            out.append((g, wt))
+        return [(g, w) for g, w in out if w and (w + "/").startswith(root) and os.path.isdir(w)]
+
+    def _find_gitfile(self, t, gd):
+        """The work tree whose .git file points to gd (a submodule without core.worktree)."""
+        for d, ds, fs in os.walk(t.root):
+            if ".git" in ds:
+                ds.remove(".git")
+            if ".git" in fs:
+                try:
+                    with open(os.path.join(d, ".git")) as f:
+                        line = f.read(4096).strip()
+                except OSError:
+                    continue
+                if line.startswith("gitdir:") and os.path.normpath(os.path.join(d, line[7:].strip())) == gd:
+                    return d
+        return None
+
+    def _heads(self, t, commons):
+        return {(g, w): git_run(["rev-parse", "-q", "--verify", "HEAD"], g)[1]
+                for c in commons for g, w in self._worktrees(t, c)}
+
+    def _refresh(self, before, after):
+        """Each work tree whose HEAD moved: its index follows (a two-tree read-tree keeps what is staged
+        and the stat data of unchanged files); a refresh that fails (git holds index.lock) is retried."""
+        for k, new in after.items():
+            old = before.get(k, "")
+            if new and new != old:
+                self.stale[k] = old
+        for (g, w), old in list(self.stale.items()):
+            new = git_run(["rev-parse", "-q", "--verify", "HEAD"], g)[1]
+            if not new:
+                continue
+            has_index = os.path.exists(os.path.join(g, "index"))
+            rc, _ = git_run(["read-tree", "-m", old, new] if old and has_index else ["read-tree", new], g, w)
+            if rc != 0 and old and has_index and os.path.exists(os.path.join(g, "index.lock")) is False:
+                rc, _ = git_run(["read-tree", new], g, w)  # staged changes in the way: the index follows HEAD
+            if rc == 0:
+                git_run(["update-index", "-q", "--refresh"], g, w)
+                del self.stale[(g, w)]
+
+    def git_ancestor(self, conn, t, m):
+        """{"op": "git-ancestor", "gitdir": rel, "a": sha, "b": sha}: is a an ancestor of b there."""
+        g, a, b = m.get("gitdir"), m.get("a"), m.get("b")
+        if path_problem(g) or not all(isinstance(x, str) and _hex(x, (40, 64)) for x in (a, b)):
+            raise ProtoError("git-ancestor: bad request")
+        rc, _ = git_run(["merge-base", "--is-ancestor", a, b], os.path.join(t.root, g))
+        conn.send({"r": {0: "yes", 1: "no"}.get(rc, "unknown")})
+
     def puts(self, conn, t, hist, files):
         """A batch of files from the host: {"op": "puts", "files": [{path, size, sha, exec, expect}]},
         then each file's bytes in that order. Nothing is sent back until all of them are read (so
@@ -921,19 +1110,55 @@ class Agent:
                 raise ProtoError("puts: bad entry %r" % (f.get("path") if isinstance(f, dict) else None,))
         out = []
         dirs = set()
+        # refs (git: true) are written under git's lock (<ref>.lock, created exclusively), and not
+        # while git holds a lock on an index of that repository; then the indexes follow HEAD
+        commons = sorted({git_common(f["path"]) for f in files if f.get("git") and git_class(f["path"])})
+        before = self._heads(t, commons) if commons else {}
+        busy = {c for c in commons for g, _ in self._worktrees(t, c) if os.path.exists(os.path.join(g, "index.lock"))}
         for f in files:
             expect = tuple(f["expect"]) if f.get("expect") is not None else None
+            lock = None
+            data = conn.stream(f["size"])
             try:
-                t.write(f["path"], conn.stream(f["size"]), f["size"], f["sha"], f["exec"], expect, hist, dirs)
+                g = git_class(f["path"]) if f.get("git") else None
+                if g is not None:
+                    if git_common(f["path"]) in busy:
+                        raise Changed("git holds an index lock")
+                    lock = f["path"] + ".lock"
+                    lc = lock.split("/")
+                    dfd = t.opendir(lc[:-1], create=True)
+                    try:
+                        os.close(os.open(lc[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | O_CLOEXEC, 0o644, dir_fd=dfd))
+                    except FileExistsError:
+                        lock = None
+                        raise Changed("git holds the ref's lock")
+                    finally:
+                        os.close(dfd)
+                t.write(f["path"], data, f["size"], f["sha"], f["exec"], expect, hist, dirs)
                 out.append("ok")
             except Changed:
                 out.append("changed")
             except OSError:
                 out.append("error")
+            finally:
+                for _ in data:  # a file not written is still read off the link
+                    pass
+                if lock is not None:
+                    lc = lock.split("/")
+                    try:
+                        dfd = t.opendir(lc[:-1])
+                        try:
+                            os.unlink(lc[-1], dir_fd=dfd)
+                        finally:
+                            os.close(dfd)
+                    except OSError:
+                        pass
         try:
             t.fsync_dirs(dirs)
         except OSError:
             out = ["error" if r == "ok" else r for r in out]
+        if commons or self.stale:
+            self._refresh(before, self._heads(t, commons) if commons else {})
         conn.send({"results": out})
 
 
