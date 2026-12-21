@@ -549,6 +549,8 @@ def trial(i, scenario, rnd):
         wl = Workload(rnd, scenario)
         wl.go()
         settled, paused = settle(A.settle)
+        stuck = {} if settled is not None else {s: {k: v for k, v in link_status(s).items()
+                                                     if k in ("pending", "paused", "skipped", "connected")} for s in SIDES}
     finally:
         stop_links(ps)
     conv = None
@@ -561,7 +563,7 @@ def trial(i, scenario, rnd):
         conv = str(e)
     ins = {s: inspect(s, wl.markers) for s in SIDES}
     kinds = judge(wl, ins, settled, paused, conv)
-    diag = {}
+    diag = {"stuck": stuck} if stuck else {}
     if "fsck" in kinds or "lost-commit" in kinds:
         # what the sync replaced or deleted inside .git: the relay's history, each VM's trash
         for s in SIDES:

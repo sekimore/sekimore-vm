@@ -602,12 +602,19 @@ class Sync(Driver):
         if not g or g[0] != "ref" or p == g[1] + "/HEAD" or self._git_gone(p, gv):
             return False
         gd = core.git_common(p)
-        if gd + "/packed-refs" not in gv["vm_raw"]:
-            return False
+        if gd + "/packed-refs" not in gv["vm_raw"] or gd + "/HEAD" not in gv["vm_raw"]:
+            return False  # no packed-refs, or a repository on its way out
         names = gv.setdefault("vm_packed", {})
         if gd not in names:
             names[gd] = self._packed_names("vm", gd + "/packed-refs")
-        return p[len(gd) + 1:] in names[gd]
+        if p[len(gd) + 1:] not in names[gd]:
+            return False
+        n = self._ff_tries.get(("packed-only", p), 0)  # a delete the guest agent keeps refusing
+        self._ff_tries[("packed-only", p)] = n + 1
+        if n >= 20:
+            self._note(p, "git-ref-packed-delete-failed")
+            return False
+        return True
 
     def _packed_names(self, side, p):
         """The ref names in one side's packed-refs (a set; empty when there is none)."""
