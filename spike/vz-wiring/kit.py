@@ -23,6 +23,10 @@ NAMES_VSOCK (7100), guest/names/ and NAMES_* in its env. MEM=1 (env, Issue #8): 
 app-b stays as it is (the control), app-c gets MEM_SMALL_MEM MiB and swap on zram; every app VM
 gets guest/mem-guest.sh; the launcher starts the VMs one at a time and writes the pid of each
 one's VirtualMachine process to run/<vm>.xpc.
+ONEVM=1 (env, Issue #29): no app VMs; the zone VM gets wires a (its sandbox container) and b (its
+trusted container), the solo VM wire c (one container: the baseline); guest/onevm/ and ONEVM's
+env; wire b's gateway also allows TRUSTED_ONLY; the VirtualMachine processes are recorded as with
+MEM=1.
 
 The gw VM's WAN NIC (Issue #12) is either gvproxy's user-space NAT (launch --wan-sock: vfkit
 virtio-net,unixSocketPath= to gvproxy's unixgram socket) or vz NAT (no --wan-sock).
@@ -72,6 +76,14 @@ XPC_PATTERN = "com.apple.Virtualization.VirtualMachine"
 HUMAN = os.environ.get("HUMAN") == "1"
 HUMAN_WIRE = "b"
 HUMAN_DOMAINS = os.environ.get("HUMAN_PERSON_DOMAINS", "www.debian.org").split()
+# ONEVM=1 (Issue #29): one zone VM with two containers (one wire each) and a solo VM with one
+ONEVM = os.environ.get("ONEVM") == "1"
+ONEVM_VMS = {"zone": [("sandbox", "a"), ("trusted", "b")], "solo": [("solo", "c")]}
+# allowed on the trusted container's wire only: the gw VM tells the wires apart
+TRUSTED_WIRE = "b"
+TRUSTED_ONLY = os.environ.get("TRUSTED_ONLY", "www.debian.org")
+# the bench's npm install (guest/onevm/bench.sh)
+ONEVM_DOMAINS = ["registry.npmjs.org"]
 # Mid-size, for the stat walk and git status timings (~4,700 entries at depth 1).
 SHARE_REPO_URL = os.environ.get("SHARE_REPO_URL", "https://github.com/git/git.git")
 # Locally administered, fixed, so each guest finds its NICs by MAC.
@@ -118,7 +130,16 @@ DENIED = "cloud.debian.org"  # resolvable and reachable without the gateway
 
 
 def vm_names():
+    if ONEVM:
+        return ["gw"] + list(ONEVM_VMS)
     return ["gw"] + ["app-%s" % w for w in WIRES]
+
+
+def vm_wires(vm):
+    """the wires of a non-gw VM, in NIC order"""
+    if ONEVM:
+        return [w for _, w in ONEVM_VMS[vm]]
+    return [vm.split("-", 1)[1]]
 
 
 def sock_path(work, vm, port):
@@ -134,13 +155,15 @@ def vm_mem(vm):
         return os.environ.get("GW_MEM", "2048")
     if MEM and vm == MEM_SMALL_VM:
         return os.environ.get("MEM_SMALL_MEM", "1536")
+    if ONEVM:
+        return os.environ.get("ZONE_MEM" if vm == "zone" else "SOLO_MEM", "4096")
     return os.environ.get("APP_MEM", "3072")
 
 
 def vsock_ports(vm):
     if vm == "gw":
         return [22]  # ssh to the gw VM whatever its WAN is (gvproxy's network is not routable from the Mac)
-    ports = [22, 2222] if vm == "app-a" else [22]
+    ports = [22, 2222] if vm in ("app-a", "zone") else [22]
     if SHARE and vm == SHARE_VM:
         ports += SHARE_PORTS
     if SYNC and vm == SYNC_VM:
@@ -202,6 +225,9 @@ def seed(args):
             env += [("WIRE_%s_N" % w, n), ("WIRE_%s_MAC" % w, mac_gw(w))]
         if HUMAN and HUMAN_WIRE in WIRES:
             env += [("WIRE_%s_EXTRA" % HUMAN_WIRE, " ".join(HUMAN_DOMAINS))]
+        if ONEVM:
+            env = [(k, v + " " + " ".join(ONEVM_DOMAINS) if k == "ALLOW_DOMAINS" else v) for k, v in env]
+            env += [("WIRE_%s_EXTRA" % TRUSTED_WIRE, TRUSTED_ONLY)]
         files = [common, netdl,
                  file_entry("/opt/spike/gw-setup.sh", read(os.path.join(GUEST, "gw-setup.sh")), "0755"),
                  file_entry("/opt/spike/gw-iperf.sh", read(os.path.join(GUEST, "gw-iperf.sh")), "0755"),
@@ -210,6 +236,10 @@ def seed(args):
         net = {"version": 2, "ethernets": {
             # Only the WAN NIC: the cable NICs stay unconfigured until gw-setup.sh moves them.
             "wan": {"match": {"macaddress": MAC_WAN}, "dhcp4": True}}}
+    elif ONEVM:
+        if not args.hosts:
+            sys.exit("--hosts is required for the zone and solo VMs")
+        ud, net = onevm_seed(vm, pubkey, args, common)
     else:
         if not args.hosts:
             sys.exit("--hosts is required for app VMs")
@@ -282,6 +312,42 @@ def seed(args):
         f.write("instance-id: spike-%s-%s\nlocal-hostname: spike-%s\n" % (vm, uuid.uuid4().hex[:8], vm))
     with open(os.path.join(out, "network-config"), "w") as f:
         f.write(json.dumps(net, indent=1) + "\n")
+
+
+def onevm_seed(vm, pubkey, args, common):
+    """ONEVM=1: the zone VM (or the solo VM) and the containers it makes (guest/onevm/)"""
+    conts = ONEVM_VMS[vm]
+    w0 = conts[0][1]
+    n0 = WIRES[w0]
+    spec = " ".join("%s,%s,%d" % (c, mac_app(w), WIRES[w]) for c, w in conts)
+    env = [("SPIKE_VM", vm), ("ZONE_CONTAINERS", spec), ("GW", "10.100.%d.1" % n0),
+           ("ALL_WIRES", " ".join(str(n) for n in WIRES.values())),
+           ("HOSTS", args.hosts), ("MAC_LISTEN_PORT", args.listen_port),
+           ("ALLOWED", ALLOWED), ("DENIED", DENIED), ("TRUSTED_ONLY", TRUSTED_ONLY),
+           ("DEV_VSOCK", "1" if 2222 in vsock_ports(vm) else "0"),
+           ("NESTED_IMAGE", os.environ.get("NESTED_IMAGE", "alpine:3.20")),
+           ("STRESS_SECS", os.environ.get("STRESS_SECS", "60")),
+           ("ZONE_IDMAP", os.environ.get("ZONE_IDMAP", "isolated"))]
+    # each container's limits (the solo one's too, so the bench compares like with like)
+    env += [(k, os.environ.get(k, d)) for k, d in CT_LIMITS]
+    files = [common, file_entry("/opt/spike/wiring-test.sh", read(WIRING_TEST), "0755"),
+             file_entry("/opt/spike/onevm/authorized_keys", (pubkey + "\n").encode(), "0644"),
+             file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
+    for name in ONEVM_FILES:
+        files.append(file_entry("/opt/spike/onevm/" + name, read(os.path.join(GUEST, "onevm", name)), "0755"))
+    ud = user_data(vm, pubkey, files, "/opt/spike/onevm/zone-setup.sh")
+    # only the bootstrap wire: zone-setup.sh passes every wire's NIC to its container
+    net = {"version": 2, "ethernets": {
+        "lan": {"match": {"macaddress": mac_app(w0)},
+                "addresses": ["10.100.%d.2/24" % n0],
+                "routes": [{"to": "default", "via": "10.100.%d.1" % n0}],
+                "nameservers": {"addresses": ["10.100.%d.1" % n0]}}}}
+    return ud, net
+
+
+CT_LIMITS = [("CT_MEM", "1536MiB"), ("CT_CPUS", "1"), ("CT_PROCS", "4096"), ("CT_DISK", "8GiB")]
+ONEVM_FILES = ["zone-setup.sh", "zone-lib.sh", "zone-check.sh", "git-fixture.sh", "git-stress.sh",
+               "git-state.sh", "bench.sh"]
 
 
 def grow(args):
@@ -448,12 +514,11 @@ def launch(args):
         if vm == "gw":
             ends = [(MAC_WAN, None)] + [(mac_gw(w), cables[w][0]) for w in WIRES]
         else:
-            w = vm.split("-", 1)[1]
-            ends = [(mac_app(w), cables[w][1])]
+            ends = [(mac_app(w), cables[w][1]) for w in vm_wires(vm)]
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
         fds = [fd for _, fd in nic_fds if fd is not None]
         argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock, args.balloon_vfkit)
-        before = (xpc_pids() | claimed) if MEM else set()
+        before = (xpc_pids() | claimed) if MEM or ONEVM else set()
         with open(os.path.join(run, vm + ".cmd"), "w") as f:
             f.write(" ".join(argv) + "\n")
         out = open(os.path.join(run, vm + ".vfkit.log"), "ab")
@@ -467,7 +532,7 @@ def launch(args):
             if s is not None:
                 s.close()
         log("started %s pid %d fds %s" % (vm, p.pid, fds))
-        if MEM:
+        if MEM or ONEVM:
             if xpc_lost:
                 log("%s: not looking for its VirtualMachine process (an earlier VM's was not found)" % vm)
             elif not record_xpc(run, vm, before, p, claimed):

@@ -361,6 +361,33 @@ check "human: refused together with MEM=1" '[ $rch5 = 1 ] && grep -q "HUMAN=1 an
 set +e; HUMAN=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh6.log" 2>&1; rch6=$?; set -e
 check "human: refused together with NAMES=1" '[ $rch6 = 1 ] && grep -q "HUMAN=1 and NAMES=1" "$tmp/outh6.log"'
 
+# ONEVM=1 (Issue #29): the zone VM gets the cables of wires a and b, the solo VM wire c; the
+# stand-in ssh answers bench.sh (sandbox slower, its build x1.8) and the guests' memory
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e; FAKE_NO_SPIKE_LOG=1 ONEVM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outo1.log" 2>&1; rco1=$?; set -e
+RO=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
+SO=$RO/summary.md
+check "onevm: exit 1 (the bench row FAILs)" '[ $rco1 = 1 ]'
+check "onevm: title and prereq row" 'grep -q "^# sekimore-vm spike: both zones as two unprivileged containers in one VM (Issue #29)" "$SO" && grep -q "^| prereq.onevm | INFO |" "$SO" && grep -q "^| prereq.memory | INFO | VMs 10240 MiB (gw, zone 4096, solo 4096)" "$SO"'
+check "onevm: zone and solo boot and finish" 'grep -q "^| zone.boot | PASS |" "$SO" && grep -q "^| zone.done | PASS |" "$SO" && grep -q "^| solo.done | PASS |" "$SO"'
+check "onevm: no app VMs, no throughput rows" '! grep -q "^| app-\|^| net\.\|^| remote-ssh.docker-info" "$SO"'
+check "onevm: the zone VM has wires a and b, the solo VM wire c" '[ "$(grep -o "virtio-net,fd=" "$W/run/zone.cmd" | wc -l)" = 2 ] && grep -q "mac=02:5e:c0:00:01:02" "$W/run/zone.cmd" && grep -q "mac=02:5e:c0:00:02:02" "$W/run/zone.cmd" && grep -q "mac=02:5e:c0:00:03:02" "$W/run/solo.cmd" && grep -q "zone-2222.sock" "$W/run/zone.cmd" && ! grep -q "2222" "$W/run/solo.cmd"'
+check "onevm: memory per VM (4096 MiB each)" 'grep -q -- "--memory 4096" "$W/run/zone.cmd" && grep -q -- "--memory 4096" "$W/run/solo.cmd"'
+check "onevm: guest rows from the serial log" 'grep -q "^| zone.idmap | PASS |" "$SO" && grep -q "^| solo.git.fsck | PASS |" "$SO"'
+check "onevm: Remote-SSH into sandbox" 'grep -q "^| remote-ssh.sandbox | PASS | ssh dev@sandbox" "$SO" && grep -q "Host spike-dev-sandbox" "$RO/ssh_config"'
+check "onevm: bench rows with ratios to solo" 'grep -q "^| onevm.bench.git-status | INFO | git status .*sandbox 0.26s (x1.30), trusted 0.22s (x1.10); solo 0.20s" "$SO"'
+check "onevm: bench verdict FAILs on sandbox build x1.80" 'grep -q "^| onevm.bench.same | FAIL | .*sandbox build x1.80" "$SO"'
+check "onevm: bench outputs kept" '[ -s "$RO/onevm/bench-sandbox.txt" ] && [ -s "$RO/onevm/bench-solo.txt" ]'
+check "onevm: VirtualMachine processes recorded per VM" 'grep -q "^| mem.vz-xpc.zone | INFO |" "$SO" && grep -q "^| mem.vz-xpc.solo | INFO |" "$SO"'
+check "onevm: memory compared with two VMs" 'grep -q "^| onevm.mem.compare | INFO | footprint: one zone VM with two containers 1463 MB vs two VMs of one container ~ 2 x 1463 = 2926 MB" "$SO" && grep -q "^| onevm.mem.compare.guest | INFO | used in the guest (free): zone VM 1800 MiB vs 2 x 1100 = 2200 MiB" "$SO"'
+check "onevm: paste hint" 'grep -q "Paste .*summary.md into Issue #29" "$tmp/outo1.log"'
+for m in MEM HUMAN SHARE SYNC NAMES; do
+  set +e; env ONEVM=1 $m=1 bash "$kit/run.sh" < /dev/null > "$tmp/outo-$m.log" 2>&1; rc=$?; set -e
+  check "onevm: refused together with $m=1" '[ $rc = 1 ] && grep -q "ONEVM=1 runs alone (not with $m=1)" "$tmp/outo-$m.log"'
+done
+set +e; ONEVM=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outo-w.log" 2>&1; rcow=$?; set -e
+check "onevm: refused with SPIKE_WIRES" '[ $rcow = 1 ] && grep -q "ONEVM=1 uses wires a, b and c" "$tmp/outo-w.log"'
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"

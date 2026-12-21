@@ -38,6 +38,7 @@ With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the M
 With `NAMES=1` (alone or with either), Issue #5: [services in the VMs by name in the Mac's browser](#names1-services-in-the-vms-by-name-issue-5).
 With `MEM=1` (alone), Issue #8: [giving idle VM memory back to macOS](#mem1-giving-idle-vm-memory-back-to-macos-issue-8).
 With `HUMAN=1` (alone), Issue #9: [the human VM's environment from the agent's reviewed definition](#human1-the-human-vms-environment-from-the-agents-definition-issue-9).
+With `ONEVM=1` (alone, instead of the app VMs), Issue #29: [both zones as two containers in one VM](#onevm1-both-zones-as-two-containers-in-one-vm-issue-29).
 
 ## Run
 
@@ -750,6 +751,113 @@ takes, and the approval prompt in the terminal while `run.sh` logs.
 
 Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the approval screen showed).
 
+## ONEVM=1: both zones as two containers in one VM (Issue #29)
+
+```
+ONEVM=1 ./run.sh    # instead of the app VMs; about 45-60 minutes, 10 GiB of RAM for the VMs
+```
+
+Refuses to run with `SHARE`, `SYNC`, `NAMES`, `MEM`, `HUMAN` or `SPIKE_WIRES`.
+
+```
+   gw VM:  gw-a 10.100.1.1    gw-b 10.100.2.1 (+ TRUSTED_ONLY)    gw-c 10.100.3.1
+              | wire a           | wire b                             | wire c
+   +----------+------------------+-------------+            +---------+------------+
+   | zone VM (Incus; no network of its own)    |            | solo VM              |
+   |   sandbox: eth0 = NIC a, dockerd, sshd    |            |   solo: eth0 = NIC c |
+   |   trusted: eth0 = NIC b, dockerd, sshd    |            |   (the baseline)     |
+   |   /srv/work -> /work in both              |            |   /srv/work -> /work |
+   +-------------------------------------------+            +----------------------+
+   Mac --vsock 2222--> zone VM 127.0.0.1:2222 --Incus proxy device--> sshd in sandbox (spike-dev-sandbox)
+```
+
+| Question | Rows in summary.md |
+|---|---|
+| Both containers unprivileged, each with its own uid range; `/work` an idmapped mount (else the shared-map fallback) | `zone.<c>.unprivileged`, `zone.idmap`, `zone.work.shift` |
+| Confined: an enforced AppArmor profile and seccomp; no Incus API inside; memory, CPU, process and disk limits | `zone.<c>.confined`, `zone.<c>.incus-api`, `zone.<c>.limits` |
+| Ways out of sandbox: as sandbox's root uid outside its container, trusted's root filesystem is not writable (control: as trusted's); no Incus storage or VM process visible; no writes to the VM's `/proc/sys`; no trusted NIC; its own mount namespace; a setuid-root file from sandbox in `/work` runs as dev in trusted; a memory hog (8 GiB) and a process flood (6,000) in sandbox stop at its limits while trusted runs on | `zone.escape.*` |
+| Docker in each without `--privileged` (a nested container, pulled through the container's own wire; a `--privileged` nested one); storage driver | `zone.<c>.dind.*`, `zone.<c>.dockerd` |
+| Nested containers stay inside: their root is not the VM's root, same user namespace as their container; each container sees its own nested process and not the other's; `--privileged --pid=host` and `-v /:/host` in a nested container of sandbox reach sandbox, not the VM | `zone.nested.*` |
+| Ownership: dev's files from one container are `1000:1000 dev` in the other, both can write them, git works across without `safe.directory`; root's files and the VM's view | `zone.owner.*` |
+| One wire each: one NIC in each container, the VM keeps neither NIC nor an address; sandbox does not reach trusted's address or gateway (control: trusted reaches its own sshd); the wiring test in each container | `zone.<c>.wire*`, `zone.vm.no-wire`, `zone.sandbox.to-trusted-wire`, `zone.<c>.wiring.*` |
+| The gw VM tells the wires apart: `TRUSTED_ONLY` (`www.debian.org`) works from trusted and its nested containers only | `zone.gw.by-wire` |
+| From sandbox (as root), nothing of trusted: its processes, a file outside `/work`, its ssh-agent socket, a credential in a process environment and in a file; the VM's files and Incus socket. Each with a control in trusted | `zone.sandbox.sees-trusted.*`, `zone.sandbox.runtime` |
+| Git from both at once for `STRESS_SECS` (60) on top + submodule + 4 nested clones + 12 worktrees; then `git fsck --full` and `git status --porcelain` (+ HEADs, worktree list) as each container sees it. The solo VM does the same with both sides in one container: git's own races on one host | `zone.git.*`, `solo.git.*` |
+| Speed of sandbox and trusted against one container alone in its own VM (solo), one at a time: write 20,000 files + commit, `git status`, `git worktree add`, `npm ci --offline`, `tsc`; `npm install` shown, not judged | `onevm.bench.*` (PASS within x1.25, FAIL above x1.5) |
+| Memory: one zone VM with two containers against two VMs of one container (twice the solo VM): footprint, RSS, used in the guest | `mem.vz-xpc.*`, `onevm.mem.compare*` |
+| Remote-SSH into sandbox | `remote-ssh.sandbox` |
+
+`results/<ts>/onevm/bench-*.txt` keep bench.sh's own lines.
+
+Choices:
+
+- **Incus system containers** (Debian 13's `incus-base` 6.0.4; Apache 2.0, community-owned), not
+  Sysbox. Each container runs systemd, dockerd (`security.nesting=true`, plus the mknod and setxattr
+  syscall interception docker needs) and sshd. No Sysbox comparison: it needs its own package from
+  outside Debian, and adds nothing to the questions above.
+- **A uid range for each container** (`security.idmap.isolated=true`, 65536 ids each out of
+  `root:1000000:1000000000` in `/etc/subuid`), and **`/work` as an idmapped mount** (`shift=true`):
+  dev (1000) in either container writes uid 1000 on the VM disk, and both see 1000. `/work` is
+  remounted `nosuid,nodev` in each container (`zone-lib.sh` `work_nosuid`): through the idmapped
+  mount, root in one container is root in the other for files in `/work`, so a setuid-root file
+  sandbox's root leaves there must not run as root in trusted (`escape.suid-in-work`).
+- **Fallback, when the kernel refuses the idmapped mount** (`work.shift` FAIL, or `ZONE_IDMAP=shared`
+  to force it): one range for both, no `shift`, `/srv/work` owned by that range's 1000. What it
+  exposes: both containers' users are the same users to the VM's kernel, so a process of sandbox
+  that got out of its container is trusted's root or dev: it can write trusted's root filesystem
+  (`escape.uid-to-trusted-rootfs` FAILs then), signal or ptrace trusted's processes, connect to
+  trusted's unix sockets that check the peer's uid (ssh-agent does), and share per-uid limits.
+  `raw.idmap "both 1000 1000"` is not used either way: it would make dev in both containers the
+  VM's uid 1000, the cloud image's `debian` user, which has sudo.
+- **No Incus API inside** (`security.guestapi=false`: no `/dev/incus`) and **limits on each**
+  (`CT_MEM` 1536MiB, `CT_CPUS` 1, `CT_PROCS` 4096, root size `CT_DISK` 8GiB; the solo container
+  gets the same, so the bench compares like with like). On the `dir` pool the root size needs
+  project quotas on the VM's ext4: `zone.<c>.limits` shows what `df /` sees.
+- **AppArmor and seccomp stay at Incus's defaults** (`zone.<c>.confined`: an enforced profile and a
+  seccomp filter on each init). What nesting relaxes: the AppArmor profile allows the mounts a
+  nested runtime makes (proc, sysfs, overlay, bind) and stacked profiles; `/proc` and `/sys` are
+  mounted so that docker can mount its own; mknod (of the devices docker needs) and setxattr
+  (`trusted.overlay.*`) are done by incusd on the container's behalf.
+- **Each wire's NIC goes into one container** (`nictype=physical`): the gw VM sees two wires as
+  before, and the zone VM has no route between them. The zone VM bootstraps (apt, the image) over
+  wire a, then gives that NIC to sandbox; afterwards it has no network.
+- **The image is built in the VM with mmdebstrap** from `deb.debian.org` (allowed), so
+  `images.linuxcontainers.org` is not needed. The gateways also allow `registry.npmjs.org` for the
+  bench. All containers share one image (and its ssh host keys).
+- **The cloud kernel is enough**: the trixie `6.12 cloud-arm64` config has user, pid and net
+  namespaces, cgroup v2 controllers, seccomp, FUSE (lxcfs), overlayfs, veth, bridge, nf_tables and
+  the iptables NAT modules docker uses (checked here against the package's `/boot/config-*`; the
+  `zone.kernel` row checks the running one). Containers cannot load modules, so the VM loads them.
+- **The solo VM** has the same setup with one container: the speed baseline ("a single container
+  on the VM disk") and half of "two VMs" for memory. Both VMs get `ZONE_MEM` / `SOLO_MEM` (4096).
+
+### What crosses from sandbox to trusted
+
+The boundary between the zones is now the zone VM's kernel, not vz. The rows check the "not at
+all" column from sandbox; the second column is the accepted risk.
+
+| | Without a kernel bug | With a kernel bug (the accepted risk) |
+|---|---|---|
+| Network | nothing: each wire is a NIC in one container's namespace; sandbox's gateway blocks the other wires (`sandbox.to-trusted-wire`, `escape.nic`) | a process that leaves its network namespace reaches trusted's NIC |
+| Processes, signals, ptrace | nothing: separate pid namespaces, separate uid ranges (`sees-trusted.processes`, `nested.processes`) | anything the kernel bug gives |
+| Files | only `/work`, by design; setuid and device files in it do nothing (`escape.suid-in-work`); trusted's root filesystem and home are not reachable, and its owner is another uid (`sees-trusted.files`, `escape.uid-to-trusted-rootfs`, `escape.mounts`) | trusted's files, if the bug also gives root in the VM (another uid range alone does not: the fallback's shared map would) |
+| ssh-agent, credentials | nothing (`sees-trusted.ssh-agent`, `sees-trusted.credentials`) | readable once trusted's files or memory are |
+| The VM's control | nothing: no Incus socket or `/dev/incus`, no writes to the VM's `/proc/sys` (`incus-api`, `escape.paths`, `escape.proc-sys`) | the whole zone VM, both containers |
+| Memory, CPU, processes | bounded by each container's limits (`escape.hog`, `escape.pids`) | - |
+| Kernel attack surface | unprivileged user namespaces and nesting let root in a container (and in its nested containers) use kernel code that is root-only elsewhere: mounting overlay, proc and sysfs, netfilter, more syscalls. This is the main accepted risk: a bug there is a way from sandbox to everything in the zone VM | |
+
+Knobs: `ZONE_MEM`, `SOLO_MEM` (MiB), `CT_MEM`, `CT_CPUS`, `CT_PROCS`, `CT_DISK` (each container),
+`ZONE_IDMAP` (`isolated`, or `shared`), `TRUSTED_ONLY` (domain), `STRESS_SECS`, `NESTED_IMAGE`
+(`alpine:3.20`), `APP_TIMEOUT_ONEVM` (5400 s), `ONEVM_BENCH_TIMEOUT` (1800 s per container);
+in the guest: `BENCH_FILES`, `BENCH_TS`, `BENCH_NPM_DEPS`, `FIX_FILES`, `FIX_NESTED`, `FIX_WORKTREES`.
+
+Not known before the Mac run: whether Incus starts containers on this kernel with AppArmor on
+(docker inside wants its own profile), whether the idmapped `/work` (ext4 on 6.12) and the root
+size quota on the `dir` pool work, which storage driver the nested dockerd gets (overlay2
+expected on ext4), whether `incus exec`'s `--user` gives git a usable environment, and the timings.
+Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo incus list`,
+`sudo incus exec sandbox -- bash`.
+
 ## Files
 
 | File | Role |
@@ -780,6 +888,9 @@ Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the appr
 | `defcheck.py`, `human-rules.json` | HUMAN=1: the rules of step 2 and their allow lists |
 | `human-summary-stub.sh` | HUMAN=1: the LLM summary's interface, a stub |
 | `human_check.py` | HUMAN=1: the scenario (v1, v2, TOCTOU, refused changes), on the Mac and in `test/human-in-docker.sh` |
+| `onevm.sh` | ONEVM=1, on the Mac: seeds, Remote-SSH, the bench one container at a time, memory (sourced by run.sh) |
+| `onevm.py` | ONEVM=1, on the Mac: the bench and memory rows |
+| `guest/onevm/` | ONEVM=1, in the zone and solo VMs: `zone-setup.sh` (Incus, the image, the containers, their NICs), `zone-lib.sh` (into the containers), `zone-check.sh` (the checks across them), `git-fixture.sh` / `git-stress.sh` / `git-state.sh`, `bench.sh` |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
@@ -796,6 +907,8 @@ bash test/names-proxy.sh                               # NAMES=1: names.py proxy
 bash test/names-in-docker.sh                           # NAMES=1: the real agent, dev (DinD) and the proxy in containers
 bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container
 bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
+python3 test/onevm_test.py                             # ONEVM=1: onevm.py's rows, kit.py's topology
+bash test/onevm-in-docker.sh                           # ONEVM=1: zone-check.sh against privileged stand-ins (no Incus)
 ```
 
 `names-in-docker.sh` runs `names-setup.sh` for real in a privileged container with the host's pid and
