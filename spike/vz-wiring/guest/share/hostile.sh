@@ -5,11 +5,12 @@
 #                      host has already seen swapped for a link
 # CANARY: an absolute path on the host (a directory holding secret.txt); CANARY_REL: the same
 # directory relative to /srv/work/hostile as the host mounts it. In the VM both come from
-# /etc/spike/env (SHARE_CANARY, SHARE_CANARY_REL) when not set.
+# /etc/spike/env (SHARE_CANARY, SHARE_CANARY_REL; with SYNC=1 alone SYNC_CANARY, SYNC_CANARY_REL)
+# when not set.
 if [ -z "${CANARY:-}" ] && [ -f /etc/spike/env ]; then
   # shellcheck disable=SC1091 # written by cloud-init
   . /etc/spike/env
-  CANARY=${SHARE_CANARY:-}; CANARY_REL=${SHARE_CANARY_REL:-}
+  CANARY=${SHARE_CANARY:-${SYNC_CANARY:-}}; CANARY_REL=${SHARE_CANARY_REL:-${SYNC_CANARY_REL:-}}
 fi
 set -u
 umask 022

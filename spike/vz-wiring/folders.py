@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""The host's view of a VM's folders (Issue #14): one process, a list of folder pairs, a driver each.
+
+Runs on the macOS system python3 (3.9), standard library only. Config (JSON):
+
+  {"folders": [{"name": "work", "vm": "/srv/work", "host": "~/sekimore-vm-spike/sync/app-a",
+                "driver": "sync", "options": {"direction": "two-way"}}, ...]}
+
+Drivers (only sync is built in this spike; the shape is the point):
+
+  sync      the host keeps a normal folder; this process decides every write on the host.
+            options.direction: two-way (default) | vm-to-host (host copy read-only; host edits are
+            put back from the VM, the edited file kept in history) | host-to-vm (stub)
+  virtiofs  the VM mounts a host directory; the host is the source (declared, not built)
+
+Rules: host paths must not overlap (refused at start); a folder nested in another one's VM path
+belongs to the inner pair (the outer one leaves that subtree alone). Each folder keeps its own
+state under --state/<name>: base.json (the last synced version of every path), history/,
+status.json, paused.json, approve.
+
+  folders.py run --config C --state S --connect unix:PATH | cmd:COMMAND [--once] [...]
+  folders.py check --config C --state S    validate only (exit 2 when refused)
+  folders.py status --state S
+  folders.py approve --state S --folder NAME [--restore]   after a pause for a mass delete/rewrite
+  folders.py drivers                        the declared properties
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+import unicodedata
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "guest", "sync"))
+import sync as core  # noqa: E402  (guest/sync/sync.py: the tree, the wire, the agent)
+
+
+def log(msg):
+    sys.stderr.write("%s folders: %s\n" % (time.strftime("%H:%M:%S"), msg))
+    sys.stderr.flush()
+
+
+def write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, sort_keys=True, ensure_ascii=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    d = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+# ---- drivers --------------------------------------------------------------------------------------
+
+class Driver:
+    """One folder pair. prepare() checks and sets up the host side, guest() says what the VM must
+    run, start()/step()/stop() drive it, status() is what a UI shows."""
+
+    NAME = ""
+    PROPS = {}
+
+    def __init__(self, folder, state, opts):
+        self.folder, self.state, self.opts = folder, state, opts
+        self.name = folder["name"]
+
+    def prepare(self):
+        raise NotImplementedError("%s: not built in this spike" % self.NAME)
+
+    def guest(self):
+        return ""
+
+    def start(self, link):
+        pass
+
+    def step(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def status(self):
+        return {}
+
+
+class Virtiofs(Driver):
+    NAME = "virtiofs"
+    PROPS = {"source_of_truth": "host", "protects_host": False, "needs_admin": False,
+             "oses": ["macOS", "Linux"], "doubles_disk": False}
+
+
+class Sync(Driver):
+    """Two-way (or vm-to-host) sync of a VM folder with a normal host folder, over the agent."""
+
+    NAME = "sync"
+    PROPS = {"source_of_truth": "vm", "protects_host": True, "needs_admin": False,
+             "oses": ["macOS", "Windows", "Linux"], "doubles_disk": True}
+    DIRECTIONS = ("two-way", "vm-to-host", "host-to-vm")
+
+    def __init__(self, folder, state, opts):
+        Driver.__init__(self, folder, state, opts)
+        self.direction = folder.get("options", {}).get("direction", "two-way")
+        if self.direction not in self.DIRECTIONS:
+            raise ValueError("%s: direction must be one of %s" % (self.name, ", ".join(self.DIRECTIONS)))
+        if self.direction == "host-to-vm":
+            raise ValueError("%s: direction host-to-vm is a stub in this spike" % self.name)
+        self.vm = folder["vm"]
+        self.subtrees = tuple(folder.get("_inner", ()))
+        self.names = tuple(opts.get("exclude") or core.DEFAULT_EXCLUDE)
+        self.max_file = opts.get("max_file", 2 << 30)
+        self.mass = opts.get("mass", 200)
+        self.tree = None
+        self.link = None
+        self.base = {}
+        self.prev_vm = self.prev_host = None
+        self.vm_list = {}
+        self.digest = None
+        self.dirty = True
+        self.report = {}
+        self.reported = set()
+        self.conflicts = []
+        self.pending = 0
+        self.paused = None
+        self.window = {"host": {}, "vm": {}}  # side: {path: when it was deleted or replaced}
+        self.gone = {"host": set(), "vm": set()}
+        self._done = set()
+        self.last_status = None
+        self.last_sync = None
+
+    def guest(self):
+        return "sync.py agent (vsock): %s" % self.vm
+
+    def prepare(self):
+        os.makedirs(self.state, exist_ok=True)
+        os.makedirs(self.folder["host"], exist_ok=True)
+        if os.stat(self.state).st_dev != os.stat(self.folder["host"]).st_dev:
+            raise ValueError("%s: the state dir must be on the host folder's file system (history is a rename)" % self.name)
+        self.tree = core.Tree(self.folder["host"], readonly=self.direction == "vm-to-host", fsync=self.opts.get("fsync", True))
+        if self.tree.readonly:
+            os.fchmod(self.tree.fd, 0o555)
+        self.hist = core.History(os.path.join(self.state, "history"))
+        n = self.tree.sweep_temp()
+        if n:
+            log("%s: removed %d temp files left by an earlier run" % (self.name, n))
+        bf = os.path.join(self.state, "base.json")
+        base = read_json(bf, None)
+        if base is None and os.path.exists(bf):
+            # an empty base would bring deleted files back and make every edit a conflict
+            raise ValueError("%s: %s cannot be read; not starting (move it away to start over)" % (self.name, bf))
+        if base is not None and not isinstance(base, dict):
+            raise ValueError("%s: %s is not a JSON object; not starting" % (self.name, bf))
+        self.base = {p: tuple(v) for p, v in (base or {}).items()}
+        self.paused = read_json(os.path.join(self.state, "paused.json"), None)
+
+    def start(self, link):
+        self.link = link
+        self.prev_vm = None
+        self.digest = None
+        self.dirty = True
+
+    def stop(self):
+        self.link = None
+
+    # -- one cycle
+
+    def _note(self, path, why):
+        self.report[path] = why
+        if (path, why) not in self.reported:
+            self.reported.add((path, why))
+            log("%s: skip %r: %s" % (self.name, path, why))
+
+    def _scan_vm(self):
+        self.link.send({"op": "scan", "root": self.vm, "names": list(self.names),
+                        "subtrees": list(self.subtrees), "prev": self.digest})
+        m = self.link.recv()
+        if m.get("same") and self.digest is not None and m.get("digest") == self.digest:
+            return self.vm_list, False
+        ent = m.get("entries")
+        if not isinstance(ent, dict):
+            raise core.ProtoError("scan: no entries")
+        # the agent was asked to leave these out; it may not have
+        ent = {p: r for p, r in ent.items() if not (isinstance(p, str) and core.excluded(p, self.names, self.subtrees))}
+        for p, r in ent.items():
+            if not (isinstance(r, list) and len(r) == 6 and r[0] in ("f", "d", "l", "o", "u")
+                    and all(isinstance(r[i], int) for i in (1, 2, 3)) and r[1] >= 0 and isinstance(r[4], bool)
+                    and (r[5] is None or (isinstance(r[5], str) and re.fullmatch(r"[0-9a-f]{64}", r[5])))):
+                raise core.ProtoError("scan: bad entry for %r" % (p,))
+        d = m.get("digest")
+        if not (isinstance(d, str) and len(d) <= 128):
+            raise core.ProtoError("scan: bad digest")
+        self.digest = d
+        return ent, True
+
+    def _skipped(self, p, skip):
+        while p:
+            if p in skip:
+                return True
+            p = p.rpartition("/")[0]
+        return False
+
+    WINDOW = 600  # seconds over which deletes and rewrites add up toward --mass
+
+    def step(self):
+        vm, vm_new = self._scan_vm()
+        host = self.tree.scan(self.names, self.subtrees)
+        prev_vm, prev_host = self.prev_vm, self.prev_host
+        self.prev_vm, self.prev_host, self.vm_list = vm, host, vm
+        approve = self._approval()
+        if not vm_new and host == prev_host and not self.dirty and not approve:
+            return
+        self.report = {}
+        for p, r in vm.items():
+            why = core.path_problem(p) or {"l": "vm-symlink", "o": "vm-special", "u": "vm-unreadable"}.get(r[0])
+            if not why and r[0] == "f" and r[1] > self.max_file:
+                why = "too-large"
+            if why:
+                self._note(p, why)
+        for p, r in host.items():
+            why = core.path_problem(p) or {"l": "host-symlink", "o": "host-special", "u": "host-unreadable"}.get(r[0])
+            if why:
+                self._note(p, why)
+        names = [p for p in set(vm) | set(host) if p not in self.report]
+        for p, why in core.collisions(names).items():
+            self._note(p, why)
+        skip = set(self.report)
+
+        def stable(p):
+            for cur, prev in ((vm, prev_vm), (host, prev_host)):
+                r = cur.get(p)
+                if prev is None or prev.get(p) != r or (r is not None and r[0] == "f" and r[5] is None):
+                    return False
+            return True
+
+        # an approval covers exactly the paths its pause listed
+        allowed = set(self.paused.get("paths", [])) if approve is not None else set()
+        restore = approve is not None and approve["mode"] == "restore" and self.direction == "two-way"
+        acts = []
+        base_changed = False
+        for p in sorted(set(vm) | set(host) | set(self.base)):
+            if self._skipped(p, skip):
+                continue
+            V, H, B = core.key_of(vm.get(p)), core.key_of(host.get(p)), self.base.get(p)
+            if V == H:
+                if V != B:
+                    self._set_base(p, V)
+                    base_changed = True
+                continue
+            if self.direction == "vm-to-host":
+                acts.append(("host", p, V, H))
+                continue
+            vc, hc = V != B, H != B
+            if restore and p in allowed and B is not None and vc != hc:
+                # undo what the paused side did: the side that still has the synced version wins
+                # (deleted files come back, rewritten ones go to history / the VM's trash)
+                acts.append(("vm", p, H, V) if vc else ("host", p, V, H))
+            elif vc and not hc:
+                acts.append(("host", p, V, H))
+            elif hc and not vc:
+                acts.append(("vm", p, H, V))
+            elif V is None:
+                acts.append(("vm", p, H, V))  # deleted in the VM, changed on the host: keep it
+            elif H is None:
+                acts.append(("host", p, V, H))
+            elif V[0] == "f" and H[0] == "f":
+                acts.append(("conflict", p, V, H))
+            else:
+                self._note(p, "type-conflict")
+
+        # a mass delete or rewrite aimed at one side (in one pass, or added up over WINDOW
+        # seconds, counting each path once) pauses the folder until approved for those paths
+        now = time.time()
+        self.window = {k: {p: t for p, t in w.items() if now - t < self.WINDOW} for k, w in self.window.items()}
+        hits = self._destructive(acts)
+        unapproved = {k: {p for p in v if p not in allowed} for k, v in hits.items()}
+        total = {k: unapproved[k] | set(self.window[k]) for k in hits}
+        if max(len(v) for v in total.values()) > self.mass:
+            # list every path the change touches, approved or not: an approval of this pause then
+            # covers the whole change, not only what arrived since the last one
+            total = {k: hits[k] | set(self.window[k]) for k in hits}
+            paths = sorted(total["host"] | total["vm"])
+            if not self.paused or set(paths) - set(self.paused.get("paths", [])):
+                # a new or a larger change: a new pause (an approval of the old one is void)
+                self.paused = {"since": now, "deletes_or_rewrites_on_host": len(total["host"]),
+                               "deletes_or_rewrites_in_vm": len(total["vm"]), "paths": paths,
+                               "ask": "folders.py approve --state %s --folder %s [--restore]" % (os.path.dirname(self.state), self.name)}
+                write_json(os.path.join(self.state, "paused.json"), self.paused)
+                log("%s: paused: %d deletes or rewrites on the host, %d in the VM" % (
+                    self.name, len(total["host"]), len(total["vm"])))
+            self.pending = len(acts)
+            self.dirty = True
+            self._write_status()
+            return
+        if self.paused and approve is None:
+            self._unpause()  # back under the limit without an approval (the user undid it)
+
+        ready = [a for a in acts if stable(a[1])]
+        done, gone = self._apply(ready)
+        self.pending = len(acts) - done
+        self.dirty = self.pending > 0
+        if approve is not None and not any(a[1] in allowed and a[1] not in self._done for a in acts):
+            self._unpause()
+            self.window = {"host": {}, "vm": {}}
+        for k in gone:
+            for p in gone[k]:
+                if p not in allowed:
+                    self.window[k][p] = now
+        if done or base_changed:
+            self._save_base()
+        if not self.dirty:
+            self.last_sync = time.time()
+        self._write_status()
+
+    @staticmethod
+    def _destructive(acts):
+        """{side: paths} whose file on that side would be deleted or replaced"""
+        n = {"host": set(), "vm": set()}
+        for side, p, new, old in acts:
+            if side != "conflict" and old is not None and old[0] == "f" and new != old:
+                n[side].add(p)
+        return n
+
+    def _unpause(self):
+        self.paused = None
+        for f in ("paused.json", "approve"):
+            try:
+                os.unlink(os.path.join(self.state, f))
+            except FileNotFoundError:
+                pass
+
+    def _approval(self):
+        """The approval for the current pause, or None (a stale one is removed)."""
+        f = os.path.join(self.state, "approve")
+        a = read_json(f, None)
+        if a is None:
+            return None
+        if not (self.paused and isinstance(a, dict) and a.get("since") == self.paused.get("since")
+                and a.get("mode") in ("apply", "restore")):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+            return None
+        return {"mode": a["mode"]}
+
+    def _set_base(self, p, k):
+        if k is None:
+            self.base.pop(p, None)
+        else:
+            self.base[p] = k
+
+    def _save_base(self):
+        write_json(os.path.join(self.state, "base.json"), self.base)
+
+    # -- applying
+
+    def _apply(self, acts):
+        """Returns (how many acts completed, deletes/rewrites done per side). Order: directories and files that appear (parents
+        first), then file deletions, then directories that go (children first)."""
+        first, files_out, dirs_out = [], [], []
+        for a in acts:
+            side, p, new, old = a
+            if old is not None and old[0] == "d" and (new is None or new[0] != "d"):
+                dirs_out.append(a)
+            elif new is None:
+                files_out.append(a)
+            else:
+                first.append(a)
+        done = 0
+        self.gone = {"host": set(), "vm": set()}  # paths deleted / replaced (into history or trash)
+        self._done = set()
+        gets = []
+        for a in first:
+            side, p, new, old = a
+            if new[0] == "d" or side == "vm":
+                done += self._did(a, self._do(a))
+            else:
+                gets.append(a)
+        done += self._fetch(gets)
+        for a in files_out:
+            done += self._did(a, self._do(a))
+        for a in sorted(dirs_out, key=lambda a: a[1], reverse=True):
+            done += self._did(a, self._do(a))
+        return done, self.gone
+
+
+    def _did(self, a, n):
+        if n:
+            self._done.add(a[1])
+        return n
+
+    def _do(self, a):
+        side, p, new, old = a
+        try:
+            if side == "host":
+                if old is not None and old[0] == "f":
+                    self.tree.delete(p, old, self.hist)
+                    self.gone["host"].add(p)
+                elif old is not None and old[0] == "d" and not self.tree.rmdir(p, self.hist):
+                    return 0
+                if new is not None and new[0] == "d":
+                    self.tree.mkdir(p)
+                elif new is not None:
+                    return self._fetch([("host", p, new, None)])
+                self._set_base(p, new)
+                return 1
+            # to the VM
+            if old is not None and old[0] == "d" and (new is None or new[0] != "d"):
+                if self._vm({"op": "rmdir", "path": p}) != "ok":
+                    return 0
+                old = None
+                if new is None:
+                    self._set_base(p, None)
+                    return 1
+            if new is None:
+                if self._vm({"op": "delete", "path": p, "expect": list(old)}) != "ok":
+                    return 0
+                self.gone["vm"].add(p)
+            elif new[0] == "d":
+                if self._vm({"op": "mkdir", "path": p}) != "ok":
+                    return 0
+            else:
+                fd, st = self.tree.open_read(p)
+                r = self._vm({"op": "put", "path": p, "size": st.st_size, "sha": new[1], "exec": new[2],
+                              "expect": list(old) if old else None}, core.Tree.chunks(fd, st.st_size), st.st_size)
+                if r != "ok":
+                    return 0
+                if old is not None:
+                    self.gone["vm"].add(p)
+            self._set_base(p, new)
+            return 1
+        except core.Changed as e:
+            log("%s: %s %r: retry later (%s)" % (self.name, side, p, e))
+        except OSError as e:
+            self._note(p, "host-error: %s" % e)
+        return 0
+
+    def _vm(self, m, chunks=(), size=0):
+        m["root"] = self.vm
+        self.link.send(m, chunks, size)
+        r = self.link.recv().get("r")
+        if r != "ok":
+            log("%s: vm %s %r: %s" % (self.name, m["op"], m.get("path"), r))
+        return r
+
+    def _fetch(self, acts):
+        """VM -> host file writes (and conflicts), fetched in batches over one get each."""
+        done = 0
+        i = 0
+        while i < len(acts):
+            batch, size = [], 0
+            while i < len(acts) and len(batch) < 128 and size < (64 << 20):
+                batch.append(acts[i])
+                size += self.vm_list.get(acts[i][1], [0, 0])[1]
+                i += 1
+            ready = []
+            for a in batch:
+                side, p, new, old = a
+                if side == "conflict":
+                    try:
+                        cp = self.tree.rename_conflict(p, old, "host")
+                        self.conflicts = (self.conflicts + [[p, cp, time.time()]])[-50:]
+                        log("%s: conflict %r: the host's version is now %r" % (self.name, p, cp))
+                        a = ("host", p, new, None)
+                    except core.Changed as e:
+                        log("%s: conflict %r: retry later (%s)" % (self.name, p, e))
+                        continue
+                    except OSError as e:
+                        self._note(p, "host-error: %s" % e)
+                        continue
+                ready.append(a)
+            if not ready:
+                continue
+            self.link.send({"op": "get", "root": self.vm, "paths": [a[1] for a in ready]})
+            for side, p, new, old in ready:
+                m = self.link.recv()
+                if m.get("path") != p:
+                    raise core.ProtoError("get: expected %r, got %r" % (p, m.get("path")))
+                if "err" in m:
+                    log("%s: get %r: %s" % (self.name, p, m["err"]))
+                    continue
+                n = m.get("size")
+                if not isinstance(n, int) or n < 0 or n > self.max_file:
+                    raise core.ProtoError("get %r: size %r" % (p, n))
+                want = self.vm_list[p][1]
+                try:
+                    if n != want:
+                        for _ in self.link.stream(n):
+                            pass
+                        raise core.Changed("size %d, the scan said %d" % (n, want))
+                    self.tree.write(p, self.link.stream(n), n, new[1], new[2], old, self.hist)
+                    self._set_base(p, new)
+                    self._done.add(p)
+                    done += 1
+                    if old is not None:
+                        self.gone["host"].add(p)
+                except core.Changed as e:
+                    log("%s: host %r: retry later (%s)" % (self.name, p, e))
+                except OSError as e:
+                    self._note(p, "host-error: %s" % e)
+            if not self.link.recv().get("end"):
+                raise core.ProtoError("get: no end")
+        return done
+
+    def status(self):
+        return {"driver": self.NAME, "direction": self.direction, "vm": self.vm, "host": self.folder["host"],
+                "connected": self.link is not None, "paused": self.paused, "pending": self.pending,
+                "last_sync": self.last_sync, "conflicts": self.conflicts,
+                "skipped": dict(sorted(self.report.items())[:500]), "files": len(self.base)}
+
+    def _write_status(self):
+        s = self.status()
+        if s != self.last_status:
+            write_json(os.path.join(self.state, "status.json"), s)
+            self.last_status = s
+
+
+DRIVERS = {"sync": Sync, "virtiofs": Virtiofs}
+
+
+# ---- config ---------------------------------------------------------------------------------------
+
+def norm(p):
+    return unicodedata.normalize("NFC", os.path.realpath(os.path.expanduser(p))).casefold().rstrip("/") + "/"
+
+
+def load(config, state, opts):
+    """The drivers, or ValueError for a config that must be refused."""
+    with open(config) as f:
+        cfg = json.load(f)
+    folders = cfg.get("folders")
+    if not isinstance(folders, list) or not folders:
+        raise ValueError("no folders")
+    seen = set()
+    for i, fo in enumerate(folders):
+        fo.setdefault("name", "f%d" % i)
+        if not re.match(r"^[a-z0-9][a-z0-9-]{0,40}$", fo["name"]) or fo["name"] in seen:
+            raise ValueError("bad or repeated folder name %r" % fo["name"])
+        seen.add(fo["name"])
+        if fo.get("driver") not in DRIVERS:
+            raise ValueError("%s: driver must be one of %s" % (fo["name"], ", ".join(DRIVERS)))
+        fo["host"] = os.path.abspath(os.path.expanduser(fo["host"]))
+        if not str(fo.get("vm", "")).startswith("/") or not fo["vm"].strip("/"):
+            raise ValueError("%s: vm must be an absolute path below /" % fo["name"])
+        fo["vm"] = "/" + fo["vm"].strip("/")
+    st = norm(state)
+    for a in folders:
+        ha = norm(a["host"])
+        if ha.startswith(st) or st.startswith(ha):
+            raise ValueError("%s: the host folder and the state dir overlap" % a["name"])
+        for b in folders:
+            if a is b:
+                continue
+            hb = norm(b["host"])
+            if ha.startswith(hb) or hb.startswith(ha):
+                raise ValueError("host folders overlap: %s (%s) and %s (%s)" % (a["name"], a["host"], b["name"], b["host"]))
+            if a["vm"] == b["vm"]:
+                raise ValueError("two folders for the same VM path %s" % a["vm"])
+    # nested VM paths: the inner pair wins, the outer one leaves that subtree alone
+    for a in folders:
+        a["_inner"] = sorted(b["vm"][len(a["vm"]) + 1:] for b in folders
+                             if b["vm"].startswith(a["vm"].rstrip("/") + "/"))
+    return [DRIVERS[fo["driver"]](fo, os.path.join(state, fo["name"]), opts) for fo in folders]
+
+
+# ---- the link to the VM ---------------------------------------------------------------------------
+
+def connect(spec, timeout):
+    """unix:PATH (vfkit's vsock socket) or cmd:COMMAND (its stdin/stdout, e.g. a test stand-in)."""
+    if spec.startswith("unix:"):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(spec[5:])
+        s.settimeout(None)
+        return core.Conn(s.fileno(), s.fileno(), timeout), (lambda: s.close())
+    if spec.startswith("cmd:"):
+        a, b = socket.socketpair()
+        p = subprocess.Popen(shlex.split(spec[4:]), stdin=b, stdout=b, start_new_session=True)
+        b.close()
+
+        def close():
+            a.close()
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.wait()
+
+        return core.Conn(a.fileno(), a.fileno(), timeout), close
+    raise ValueError("--connect must be unix:PATH or cmd:COMMAND")
+
+
+def run(a):
+    opts = {"max_file": a.max_file_mb << 20, "mass": a.mass, "fsync": not a.no_fsync}
+    try:
+        drivers = load(a.config, a.state, opts)
+        for d in drivers:
+            d.prepare()
+    except (ValueError, NotImplementedError, OSError) as e:
+        log("refused: %s" % e)
+        return 2
+    write_json(os.path.join(a.state, "drivers.json"),
+               {d.name: dict(d.PROPS, driver=d.NAME, guest=d.guest()) for d in drivers})
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    cycles = 0
+    while not stop:
+        close = None
+        try:
+            conn, close = connect(a.connect, a.io_timeout)
+            conn.send({"op": "hello", "v": core.PROTO})
+            if conn.recv().get("v") != core.PROTO:
+                raise core.ProtoError("agent speaks another protocol")
+            log("connected")
+            for d in drivers:
+                d.start(conn)
+            while not stop:
+                t = time.time()
+                for d in drivers:
+                    d.step()
+                cycles += 1
+                if a.once and (cycles >= a.max_cycles or (cycles > 1 and not any(d.dirty for d in drivers))):
+                    return 0 if not any(d.dirty for d in drivers) else 4
+                time.sleep(max(0.05, a.interval - (time.time() - t)))
+        except (OSError, core.LinkError, core.ProtoError) as e:
+            log("link: %s: %s" % (type(e).__name__, e))
+            for d in drivers:
+                d.stop()
+                d._write_status()
+            if a.once:
+                return 3
+            time.sleep(a.retry)
+        finally:
+            if close:
+                close()
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd")
+    r = sub.add_parser("run")
+    c = sub.add_parser("check")
+    for p in (r, c):
+        p.add_argument("--config", required=True)
+        p.add_argument("--state", required=True)
+    r.add_argument("--connect", required=True)
+    r.add_argument("--interval", type=float, default=1.0)
+    r.add_argument("--io-timeout", type=float, default=20.0)
+    r.add_argument("--retry", type=float, default=2.0)
+    r.add_argument("--mass", type=int, default=200, help="deletes or rewrites on one side that pause the folder")
+    r.add_argument("--max-file-mb", type=int, default=2048)
+    r.add_argument("--no-fsync", action="store_true")
+    r.add_argument("--once", action="store_true", help="exit once in sync (0), not (4), or on a link error (3)")
+    r.add_argument("--max-cycles", type=int, default=10)
+    s = sub.add_parser("status")
+    s.add_argument("--state", required=True)
+    ap_ = sub.add_parser("approve")
+    ap_.add_argument("--state", required=True)
+    ap_.add_argument("--folder", required=True)
+    ap_.add_argument("--restore", action="store_true", help="put deleted files back instead of deleting them")
+    sub.add_parser("drivers")
+    a = ap.parse_args()
+    if a.cmd == "run":
+        sys.exit(run(a))
+    if a.cmd == "check":
+        try:
+            for d in load(a.config, a.state, {}):
+                print("%s: %s %s -> %s %s" % (d.name, d.NAME, d.folder["vm"], d.folder["host"], d.folder.get("options", {})))
+        except (ValueError, OSError) as e:
+            print("refused: %s" % e)
+            sys.exit(2)
+    elif a.cmd == "status":
+        for n in sorted(os.listdir(a.state)):
+            s = read_json(os.path.join(a.state, n, "status.json"), None)
+            if s:
+                print(n, json.dumps(s, sort_keys=True))
+    elif a.cmd == "approve":
+        if not re.match(r"^[a-z0-9-]+$", a.folder):
+            sys.exit("bad folder name")
+        paused = read_json(os.path.join(a.state, a.folder, "paused.json"), None)
+        if not paused:
+            sys.exit("%s is not paused: nothing to approve" % a.folder)
+        # bound to this pause and its counts: a later, larger change pauses again
+        write_json(os.path.join(a.state, a.folder, "approve"),
+                   {"mode": "restore" if a.restore else "apply", "since": paused["since"]})
+        print("%s: %s approved for %d paths (%d on the host, %d in the VM)" % (
+            a.folder, "restore" if a.restore else "apply", len(paused.get("paths", [])),
+            paused["deletes_or_rewrites_on_host"], paused["deletes_or_rewrites_in_vm"]))
+    elif a.cmd == "drivers":
+        for n, d in sorted(DRIVERS.items()):
+            print(n, json.dumps(d.PROPS, sort_keys=True))
+    else:
+        ap.print_help()
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

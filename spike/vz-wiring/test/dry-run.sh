@@ -22,7 +22,7 @@ tar -cJf "$tmp/dl/debian-13-genericcloud-arm64.tar.xz" -C "$tmp/dl/img" disk.raw
 printf '#!/bin/sh\nexec python3 %s/fake-gvproxy.py "$@"\n' "$here" > "$tmp/dl/gvproxy-darwin"
 gv_sum=$(sha256sum "$tmp/dl/gvproxy-darwin" | cut -d' ' -f1)
 
-export PATH="${DRY_PATH_PREFIX:-}$here/shims:$PATH" FAKE_DL="$tmp/dl" SPIKE_WORK="$tmp/work"
+export PATH="${DRY_PATH_PREFIX:-}$here/shims:$PATH" FAKE_DL="$tmp/dl" SPIKE_WORK="$tmp/work" SPIKE_RESULTS="$tmp/results"
 export DISK_GB=1 GW_TIMEOUT=30 APP_TIMEOUT=30
 set +e
 # first run: the guests' spike.log cannot be fetched, so the rows come from the serial logs
@@ -30,7 +30,8 @@ FAKE_NO_SPIKE_LOG=1 bash "$kit/run.sh" < /dev/null > "$tmp/out.log" 2>&1
 rc=$?
 set -e
 W=$tmp/work
-R=$(find "$W/results" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
+RS=$tmp/results   # run.sh's results/ (SPIKE_RESULTS: not the checkout's)
+R=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
 S=$R/summary.md
 
 check "exit 1 (app-b has a FAIL)" '[ $rc = 1 ]'
@@ -111,7 +112,7 @@ check "Ctrl-C: no gvproxy left" '! pgrep -f "fake-gvproxy.py -config $W" >/dev/n
 
 # the guests' spike.log, when it can be fetched, replaces the serial rows; WAN=vznat
 set +e; WAN=vznat bash "$kit/run.sh" < /dev/null > "$tmp/out4.log" 2>&1; set -e
-S4=$(find "$W/results" -name summary.md | sort | tail -1)
+S4=$(find "$RS" -name summary.md | sort | tail -1)
 R4=$(dirname "$S4")
 check "spike.log preferred over serial" 'grep -q "^| app-a.from-spike-log | PASS |" "$S4" && ! grep -q "^| app-a.cable |" "$S4"'
 check "vznat: the gw VM's WAN NIC is vz NAT, no gvproxy" 'grep -q "virtio-net,nat,mac=02:5e:c0:00:00:01" "$R4/vfkit-gw.cmd" && [ ! -e "$R4/gvproxy.json" ] && ! grep -q "gvproxy" "$S4" && grep -q "^- gw VM WAN: vz NAT" "$S4"'
@@ -128,7 +129,7 @@ check "gvproxy download: sha256 mismatch refused" '[ $rc5a = 1 ] && grep -q "gvp
 # nothing on the serial console: FAIL after BOOT_TIMEOUT with the SPIKE_GUI hint, not after GW_TIMEOUT
 t=$(date +%s)
 set +e; FAKE_GV_OLD=1 GVPROXY_SHA256=$gv_sum FAKE_NOBOOT=1 BOOT_TIMEOUT=6 GW_TIMEOUT=300 bash "$kit/run.sh" < /dev/null > "$tmp/out5.log" 2>&1; rc5=$?; set -e
-S5=$(find "$W/results" -name summary.md | sort | tail -1)
+S5=$(find "$RS" -name summary.md | sort | tail -1)
 check "no boot: fails within BOOT_TIMEOUT" '[ $rc5 = 1 ] && [ $(( $(date +%s) - t )) -lt 120 ]'
 check "no boot: gw.boot FAIL with the SPIKE_GUI hint" 'grep -q "^| gw.boot | FAIL | .*SPIKE_GUI=1" "$S5"'
 check "gvproxy download: pinned release used" 'grep -q "^| prereq.wan | INFO | gw VM WAN: gvproxy v0.9.1 (user-space NAT, $W/bin/gvproxy-v0.9.1)" "$S5" && grep -q "downloading gvproxy v0.9.1" "$tmp/out5.log"'
@@ -141,7 +142,7 @@ FAKE_NO_ADDR=1 FAKE_NO_SPIKE_LOG=1 SHARE=1 SPIKE_WIRES=a SHARE_FILES=20 SHARE_HA
   bash "$kit/run.sh" < /dev/null > "$tmp/out6.log" 2>&1
 rc6=$?
 set -e
-S6=$(find "$W/results" -name summary.md | sort | tail -1)
+S6=$(find "$RS" -name summary.md | sort | tail -1)
 R6=$(dirname "$S6")
 check "no Mac address: control FAIL, no listener, hosts without it" 'grep -q "^| control.mac-listener | FAIL | no IPv4 address" "$S6" && app_env | grep -q "HOSTS=.192.168.127.1 192.168.127.254 192.168.127.2 172.31.1.1."'
 check "share: title names Issue #4" 'grep -q "^# .*work folder share (Issues #3, #7, #4)" "$S6"'
@@ -178,12 +179,46 @@ echo "127.0.0.1:/guarded on $W/mnt/g4 (nfs, mounted by me)" >> "$W/fake-mounts"
 set +e; FAKE_UMOUNT_STUCK=all bash "$kit/run.sh" clean > "$tmp/clean-stuck.log" 2>&1; set -e
 check "clean refuses while something is mounted" '[ -d "$W" ] && grep -q "still mounted" "$tmp/clean-stuck.log"'
 
+# SYNC=1 (Issue #14), one app VM: the stand-in vfkit runs the real agent on app-a's vsock 7000
+# socket for a local directory; sync_check.py works on it directly (no ssh, no root: no hostile
+# fixtures, no cut checks), with small sizes
+bash "$kit/run.sh" clean > /dev/null 2>&1
+fv=$tmp/fakevm
+mkdir -p "$fv/work/repo/src" "$fv/work/repo/.git" "$fv/work/repo/node_modules/p"
+for i in $(seq 30); do echo "$i" > "$fv/work/repo/src/f$i.c"; done
+echo x > "$fv/work/repo/.git/HEAD"; echo x > "$fv/work/repo/node_modules/p/i.js"
+ln -s src/f1.c "$fv/work/repo/link-file"; ln -s src "$fv/work/repo/link-dir"; ln -s nowhere "$fv/work/repo/src/link-dangling"
+set +e
+FAKE_NO_SPIKE_LOG=1 SYNC=1 SPIKE_WIRES=a FAKE_SYNC_BASE="$fv/work" SYNC_VM_EXEC="sh -c" SYNC_VM_ROOT_EXEC="sh -c" \
+  SYNC_VM_ROOT="$fv/work" SYNC_VM_TRASH="$fv/work-trash" SYNC_VM_SYNC="$kit/guest/sync/sync.py" \
+  SYNC_EVIL="python3 $kit/guest/sync/evil.py --stdio" SYNC_FREEZE='' SYNC_KILL_AGENT='' SYNC_STOP_VM='' \
+  SYNC_FILES=250 SYNC_BIG_MB=8 SYNC_IDLE=2 bash "$kit/run.sh" < /dev/null > "$tmp/out7.log" 2>&1
+set -e
+S7=$(find "$RS" -name summary.md | sort | tail -1)
+R7=$(dirname "$S7")
+check "sync: title names Issue #14" 'grep -q "^# .*work folder sync (Issues #3, #7, #14)" "$S7" && grep -q "into Issue #14" "$tmp/out7.log"'
+check "sync: app-a has vsock 7000, no share devices" 'grep -q "virtio-vsock,port=7000,socketURL=$W/run/app-a-7000.sock,connect" "$R7/vfkit-app-a.cmd" && ! grep -q "port=2049\|virtio-fs" "$R7/vfkit-app-a.cmd"'
+check "sync: app-a seed carries sync/, hostile.sh and the canary" 'python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);f={x[\"path\"]:base64.b64decode(x[\"content\"]).decode() for x in d[\"write_files\"]};assert \"/opt/spike/sync/sync.py\" in f and \"/opt/spike/sync/evil.py\" in f and \"/opt/spike/share/hostile.sh\" in f;e=f[\"/etc/spike/env\"];assert \"SYNC=\x271\x27\" in e and \"SYNC_PORT=\x277000\x27\" in e and \"SYNC_CANARY=\x27$W/sync-canary\x27\" in e and \"SYNC_CANARY_REL=\x27../../../sync-canary\x27\" in e, e" "$W/vm/app-a/seed/user-data"'
+check "sync: initial sync and exclusions" 'grep -q "^| sync.initial | PASS | .*: 30 files" "$S7" && grep -q "^| sync.initial.skipped | PASS | 3 entries" "$S7" && grep -q "^| sync.exclude.git | PASS |" "$S7" && grep -q "^| sync.exclude.node_modules | PASS |" "$S7"'
+check "sync: conflict, mass delete, vm-to-host, evil rows" 'grep -q "^| sync.conflict.both-kept | PASS |" "$S7" && grep -q "^| sync.mass.approved-to-history | PASS |" "$S7" && grep -q "^| sync.vm-to-host.host-edit-restored | PASS |" "$S7" && grep -q "^| sync.evil.lies | PASS |" "$S7"'
+check "sync: config refusals" '[ $(grep -c "^| sync.config.[a-z-]* | PASS | refused at start" "$S7") = 6 ]'
+check "sync: no cut command: INFO, not FAIL" 'grep -q "^| sync.cut.freeze | INFO | not measured" "$S7"'
+check "sync: a stalled put's temp file goes (agent timeout, and a new link)" 'grep -q "^| sync.cut.stalled-put | PASS |" "$S7" && grep -q "^| sync.cut.stalled-put.replaced | PASS |" "$S7"'
+check "sync: deep frames refused" 'grep -q "^| sync.evil.deep | PASS |" "$S7" && grep -q "^| sync.evil.nested | PASS |" "$S7"'
+check "sync: home masked" '! grep -q "$HOME/" "$S7"'
+# no root here: the hostile fixtures cannot be made (hostile.* is the Mac's and sync-in-docker.sh's)
+check "sync: no other FAIL in the sync rows" '! grep "^| sync\.[^|]* | FAIL |" "$S7" | grep -qv "^| sync.hostile.fixtures |"'
+grep "^| sync\.[^|]* | FAIL |" "$S7" > "$tmp/sync-fails.txt" || true
+check "sync: logs kept, no host process left" '[ -s "$R7/sync-folders.log" ] && ! pgrep -f "folders.py run --config $W/" >/dev/null && ! pgrep -f "sync.py agent --unix $W" >/dev/null'
+chmod 555 "$W/sync/app-a-build" 2>/dev/null
+check "sync: the agent left no temp files" '! find "$fv" -name ".sekimore-sync-*" | grep -q .'
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
-check "clean removes the work dir" '[ ! -e "$W" ]'
+check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"
 set +e; SPIKE_WORK=$tmp/notours bash "$kit/run.sh" clean > /dev/null 2>&1; set -e
 check "clean refuses a dir without the marker" '[ -f "$tmp/notours/keep" ]'
 
-if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; fi
+if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null; fi
 echo "dry run: $fails failed"
 [ $fails = 0 ]
