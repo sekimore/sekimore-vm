@@ -10,13 +10,13 @@ of README.md and say where it is confusing.
     python3 svm_mock.py help          the commands
     python3 svm_mock.py mock ...      mock only: stands for things outside the app
         mock ssh <host>                   `ssh <host>` from the host
-        mock in <project> <command ...>   a command typed in the sandbox's dev container
+        mock in <project> <command ...>   a command typed in the sandbox's container
         mock in <project>.trusted <command ...>   the same, in the trusted VM
         mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N |
                              --secret-to NAME=HOST | --dockerfile LINE
                                           the AI or a teammate changes a file in the repo
-        mock agent-work <project>         the agent prepares something for the person
-        mock mass-delete <project>        the agent deletes many files at once
+        mock ai-work <project>         the AI agent prepares something for the person
+        mock mass-delete <project>        the AI agent deletes many files at once
         mock show <project>               the project's files as the mock holds them
         mock release <version>            a new version of the app is published
         mock break <version>              that version's gateway will fail to start
@@ -50,10 +50,10 @@ APPS = {
 }
 # "rules" are the gateway's built-in rules: they belong to the app and change with it. No
 # project file repeats them. The same goes for APP_LAYER, which the app puts on top of every
-# dev container at build time without the project's Dockerfile mentioning it.
-APP_LAYER = "sshd, docker, sync agent"
+# container at build time without the project's Dockerfile mentioning it.
+APP_LAYER = "sshd, docker, guest agent"
 # Everything the app owns has the app's version and moves with it in one update.
-OWNED = "the app, VM base image, gateway image, vfkit, gvproxy, the sync agent in the VMs"
+OWNED = "the app, VM base image, gateway image, vfkit, gvproxy, the guest agent in the VMs"
 FEATURES = {"allow_urls": 2}  # config.yml key -> the schema that introduced it
 GATEWAY_MEMORY = 1
 TRUSTED_MEMORY = 1
@@ -486,7 +486,7 @@ def approve(st, name, yes=False):
         return None
     if not yes and ask("write the file and approve? [y/N] " if bump else "approve? [y/N] ").lower() not in ("y", "yes"):
         if paused:
-            say("hint: sekimore-vm approve %s --restore" % name)
+            say("hint: sekimore-vm restore %s" % name)
         return False
     if bump:
         p["config"]["schema"] = schema_needed(p["config"])
@@ -607,7 +607,7 @@ def needs(st, name):
     if p["vm"] == "running" and p["restart_pending"]:
         out.append(("settings changed", "sekimore-vm reload %s" % name))
     if p["folder_gone"]:
-        out.append(("host folder is gone", "sekimore-vm config %s.folder <path>" % name))
+        out.append(("host folder is gone", "sekimore-vm config %s.folders.work <path>" % name))
     return out
 
 
@@ -686,7 +686,7 @@ def cmd_inspect(st, args):
         "Environment": {"dockerfile": hid(p["dockerfile"]) if p["dockerfile"] else None,
                         "approvedForTrusted": (p["trusted_env"] or {}).get("id"), "appLayer": APP_LAYER},
         "Memory": row["Memory"], "Cpus": int(row["Cpus"]),
-        "Folder": st["host"]["projects"].get(name, {}).get("folder"),
+        "Folders": {"work": st["host"]["projects"].get(name, {}).get("folders.work")},
         "Needs": [{"what": w, "use": c} for w, c in needs(st, name)],
     }, indent=2))
 
@@ -710,7 +710,7 @@ def new_project(st, name, src, kind, branch, yes):
          "folder_gone": False, "on": None, "resume": False, "asked": [], "notified": []}
     st["projects"][name] = p
     if kind == "folder":
-        st["host"]["projects"].setdefault(name, {})["folder"] = src
+        st["host"]["projects"].setdefault(name, {})["folders.work"] = src
     if kind != "new":
         progress(name, "cloning" if kind == "git" else "copying %s" % src)
     hints = []
@@ -754,16 +754,25 @@ def cmd_init(st, args):
         new_project(st, src, src, "new", "", yes)
 
 
-def cmd_approve(st, args):
-    yes, restore = flag(args, "--yes"), flag(args, "--restore")
+def cmd_restore(st, args):
+    """Like `git restore`: put back what a mass delete or rewrite removed. Prints the result only."""
     if len(args) != 1:
-        raise Refuse("usage: sekimore-vm approve <project> [--restore]")
-    if restore:
-        p = project(st, args[0])
-        if not p["paused"]:
-            raise Refuse("%s: sync is not paused" % args[0])
-        p["paused"] = None
-        return
+        raise Refuse("usage: sekimore-vm restore <project>")
+    p = project(st, args[0])
+    if not p["paused"]:
+        raise Refuse("%s: nothing to restore" % args[0])
+    say("%s: restored %s (%d files)" % (args[0], p["paused"]["where"], p["paused"]["count"]))
+    more("from the sandbox VM's snapshot taken before the delete; sync resumes",
+         "the trusted VM's copy was never changed")
+    p["paused"] = None
+
+
+def cmd_approve(st, args):
+    if "--restore" in args:
+        raise Refuse("unknown option '--restore'", "sekimore-vm restore <project>")
+    yes = flag(args, "--yes")
+    if len(args) != 1:
+        raise Refuse("usage: sekimore-vm approve <project>")
     done = approve(st, args[0], yes=yes)
     if done is None:
         say("nothing to approve")
@@ -890,7 +899,7 @@ def host_keys(st):
     host = st["host"]
     keys = {"limits.memory": "%dG" % host["limits"]["memory"], "defaults.memory": "%dG" % host["defaults"]["memory"],
             "defaults.cpus": str(host["defaults"]["cpus"]), "ceiling.deny_domains": ",".join(host["ceiling"]["deny_domains"]),
-            "updates.auto": "on" if host["updates"]["auto"] else "off"}
+            "updates.auto": "on" if host["updates"]["auto"] else "off", "names.port": str(LISTEN)}
     for n, own in host["projects"].items():
         keys.update({"%s.%s" % (n, k): "%dG" % v if k == "memory" else ",".join(v) if isinstance(v, list) else str(v)
                      for k, v in own.items()})
@@ -927,8 +936,8 @@ def origins(st, name):
         v, _ = setting(st, name, key)
         section = "[projects.%s]" % name if key in st["host"]["projects"].get(name, {}) else "[defaults]"
         rows.append(("%s %s" % (host, section), "%s=%s" % (key, "%dG" % v if key == "memory" else v)))
-    folder = st["host"]["projects"].get(name, {}).get("folder")
-    rows += [("%s [projects.%s]" % (host, name), "folder=%s" % folder)] if folder else []
+    folder = st["host"]["projects"].get(name, {}).get("folders.work")
+    rows += [("%s [projects.%s]" % (host, name), "folders.work=%s" % folder)] if folder else []
     return rows
 
 
@@ -950,7 +959,7 @@ def cmd_config(st, args):
         raise Refuse("usage: sekimore-vm config <key> [value] | --list | --show-origin <project> [key]")
     scope, key = args[0].split(".", 1)
     host = st["host"]
-    known = scope in st["projects"] and key in ("memory", "cpus", "folder", "trusted.add", "trusted.remove") or args[0] in host_keys(st)
+    known = scope in st["projects"] and key in ("memory", "cpus", "folders.work", "trusted.add", "trusted.remove") or args[0] in host_keys(st)
     if not known:
         raise Refuse("%s: no such setting" % args[0], "sekimore-vm config --list")
     if len(args) == 1:
@@ -961,8 +970,8 @@ def cmd_config(st, args):
     value = args[1]
     if scope in st["projects"]:
         own, p = host["projects"].setdefault(scope, {}), st["projects"][scope]
-        if key == "folder":
-            own["folder"], p["folder_gone"] = value, False
+        if key == "folders.work":
+            own["folders.work"], p["folder_gone"] = value, False
         elif key.startswith("trusted."):
             # this person's own extras for the trusted VM: no approval (it is their file), still under the ceiling
             own[key] = [d for d in value.split(",") if d]
@@ -981,6 +990,8 @@ def cmd_config(st, args):
         host["updates"]["auto"] = value == "on"
         if value == "on" and idle(st):
             update_itself(st)
+    elif args[0] == "names.port":
+        raise Refuse("names.port: edit [names] in %s" % HOST_CONFIG)
     else:
         host[scope][key] = gb(value) if key == "memory" else whole(value)
 
@@ -1022,14 +1033,14 @@ def cmd_code(st, args):
 
 
 def cmd_logs(st, args):
-    """Like `docker logs`: the dev container's build and start, for when something went wrong."""
+    """Like `docker logs`: the container's build and start, for when something went wrong."""
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm logs <project>")
     p = project(st, args[0])
     if p["env"] is None:
         return
     say(*["build: " + line for line in p["dockerfile"] or ["(the app's default environment)"]])
-    say("build: + the app's layer (%s)" % APP_LAYER, "start: sshd, dockerd, sync agent ok")
+    say("build: + the app's layer (%s)" % APP_LAYER, "start: sshd, dockerd, guest agent ok")
 
 
 # What the sandbox can put in its output to fool the person's terminal: set the window
@@ -1042,7 +1053,7 @@ EXEC_OUTPUT = {
 
 
 def cmd_exec(st, args, here="the host"):
-    """Like `docker exec`: run a command in the sandbox's dev container, with the sandbox's rights
+    """Like `docker exec`: run a command in the sandbox's container, with the sandbox's rights
     and the sandbox's network rules. Nothing of the caller's goes along but stdin and the arguments."""
     if "--" not in args:
         raise Refuse("usage: sekimore-vm exec [-i] [-t] [--raw] <project> -- <command ...>")
@@ -1055,11 +1066,11 @@ def cmd_exec(st, args, here="the host"):
     name = names[0]
     if project(st, name)["vm"] != "running":
         raise Refuse("%s: is not running" % name, "sekimore-vm up %s" % name if here == "the host" else None)
-    more("from %s into %s.sandbox's dev container, under the sandbox's network rules" % (here, name))
+    more("from %s into %s.sandbox's container, under the sandbox's network rules" % (here, name))
     if cmd[0] in ("bash", "sh") and tty:
         say("%s.sandbox:/work$" % name)      # the prompt and the window title say whose container this is
         return
-    out = EXEC_OUTPUT.get(" ".join(cmd), "(mock) ran in %s's dev container: %s" % (name, " ".join(cmd)))
+    out = EXEC_OUTPUT.get(" ".join(cmd), "(mock) ran in %s's container: %s" % (name, " ".join(cmd)))
     clean = out if raw else SPOOF.sub("", out)
     say(clean)
     if clean != out:
@@ -1185,7 +1196,7 @@ def gateway_answer(st, name, p, trusted, url, quiet=False):
             if d["to"] == host and d["wire"] in ("trusted" if trusted else "sandbox", "both")]
     for s in used:
         if not secret_key(st, name, s):
-            # the request fails where the agent sees it; the person is told once, on the host
+            # the request fails where the AI agent sees it; the person is told once, on the host
             note = ""
             if s not in p["notified"]:
                 p["notified"].append(s)
@@ -1336,25 +1347,25 @@ def mock_release(st, args):
 
 
 def mock_folder_gone(st, args):
-    if len(args) != 1 or "folder" not in st["host"]["projects"].get(args[0], {}):
-        raise Refuse("mock folder-gone: first sync a folder", "sekimore-vm config <project>.folder <path>")
+    if len(args) != 1 or "folders.work" not in st["host"]["projects"].get(args[0], {}):
+        raise Refuse("mock folder-gone: first sync a folder", "sekimore-vm config <project>.folders.work <path>")
     st["projects"][args[0]]["folder_gone"] = True
-    say("(mock) %s: the host folder %s is gone" % (args[0], st["host"]["projects"][args[0]]["folder"]))
+    say("(mock) %s: the host folder %s is gone" % (args[0], st["host"]["projects"][args[0]]["folders.work"]))
 
 
-def mock_agent_work(st, args):
+def mock_ai_work(st, args):
     if len(args) != 1:
-        raise Refuse("usage: mock agent-work <project>")
+        raise Refuse("usage: mock ai-work <project>")
     p = project(st, args[0])
     p["changed_files"] = max(1, p["changed_files"])
-    say("(mock) %s: the agent built the site into public/ on branch release" % args[0])
+    say("(mock) %s: the AI agent built the site into public/ on branch release" % args[0])
 
 
 def mock_mass_delete(st, args):
     if len(args) != 1:
         raise Refuse("usage: mock mass-delete <project>")
     project(st, args[0])["paused"] = {"count": 412, "where": "src/"}
-    say("(mock) %s: the agent ran `rm -rf src/` (412 files)" % args[0])
+    say("(mock) %s: the AI agent ran `rm -rf src/` (412 files)" % args[0])
 
 
 def mock_break(st, args):
@@ -1365,7 +1376,7 @@ def mock_break(st, args):
 
 
 MOCK = {"plugin": mock_plugin, "ssh": mock_ssh, "in": mock_in, "edit": mock_edit, "show": mock_show, "release": mock_release,
-        "folder-gone": mock_folder_gone, "agent-work": mock_agent_work, "mass-delete": mock_mass_delete,
+        "folder-gone": mock_folder_gone, "ai-work": mock_ai_work, "mass-delete": mock_mass_delete,
         "break": mock_break}
 
 
@@ -1377,7 +1388,7 @@ def cmd_mock(st, args):
 
 COMMANDS = {"setup": cmd_setup, "doctor": cmd_doctor, "version": cmd_version,
             "clone": cmd_clone, "init": cmd_init, "ls": cmd_ls, "status": cmd_status, "inspect": cmd_inspect,
-            "approve": cmd_approve, "up": cmd_up, "halt": cmd_halt, "reload": cmd_reload,
+            "approve": cmd_approve, "restore": cmd_restore, "up": cmd_up, "halt": cmd_halt, "reload": cmd_reload,
             "ssh": cmd_ssh, "exec": cmd_exec, "code": cmd_code, "port": cmd_port, "open": cmd_open, "logs": cmd_logs,
             "secret": cmd_secret, "config": cmd_config, "rename": cmd_rename, "destroy": cmd_destroy,
             "update": cmd_update, "mock": cmd_mock}
@@ -1397,7 +1408,7 @@ HELP_ALL = """usage: sekimore-vm <command> [-v]
   setup, doctor, version, update [--to VERSION | --rollback]
   clone <git-url> [name] [-b BRANCH]      init <name> | init <folder> [name]
   ls [-a] [-q] [-v] [--format T]          status [project ...]        inspect <project>
-  approve <project> [--restore]
+  approve <project>           restore <project>
   up <project> ...    halt <project> ... | --all    reload <project>    destroy <project>
   ssh <project> [--zone sandbox|trusted]                 code <project> [--zone sandbox|trusted]
   exec [-i] [-t] [--raw] <project> -- <command ...>
@@ -1485,8 +1496,8 @@ JOURNEYS = [
         ("$ sekimore-vm port shop", ""),
         ("$ sekimore-vm open shop web", ""),
     ]),
-    ("7. Two zones per project: the agent prepares, you finish", [
-        ("$ sekimore-vm mock agent-work blog", ""),
+    ("7. Two zones per project: the AI agent prepares, you finish", [
+        ("$ sekimore-vm mock ai-work blog", ""),
         ("blog.sandbox:/work$ curl -sI https://deploy.example.com/", ""),
         ("$ ssh blog.trusted", ""),
         ("blog.trusted:/work$ git commit -m release", ""),
@@ -1497,7 +1508,7 @@ JOURNEYS = [
         ("$ sekimore-vm port blog", ""),
         ("$ sekimore-vm mock mass-delete blog", ""),
         ("$ sekimore-vm approve blog", "n"),
-        ("$ sekimore-vm approve blog --restore", ""),
+        ("$ sekimore-vm restore blog", ""),
     ]),
     ("8. Secrets: see, rotate, separate", [
         ("$ sekimore-vm secret ls", ""),

@@ -194,7 +194,7 @@ class Mock(unittest.TestCase):
                       self.sv("clone git@git.example.com:team/shop.git", "y|v")[1])
         self.sv("mock ssh shop.trusted")
         curl = "mock in shop%s curl -sI https://%s/"
-        self.assertEqual(self.sv(curl % (".trusted", "github.com")), (0, "HTTP/2 200"))            # the agent's rule
+        self.assertEqual(self.sv(curl % (".trusted", "github.com")), (0, "HTTP/2 200"))            # the sandbox's rule
         self.assertIn("removed from the rules of shop's trusted VM", self.sv(curl % (".trusted", "registry.npmjs.org"))[1])
         self.assertEqual(self.sv(curl % (".trusted", "api.cloud.example.com")), (0, "HTTP/2 200"))     # project trusted +
         self.assertIn("trusted VM only", self.sv(curl % ("", "api.cloud.example.com"))[1])
@@ -209,7 +209,7 @@ class Mock(unittest.TestCase):
             self.assertRegex(out, r"(?m)^%s +trusted\.allow=%s$" % (re.escape(mark), re.escape(rule)))
         self.sv("config ceiling.deny_domains status.example.com")                                 # the ceiling cuts all of it
         self.assertIn("ceiling", self.sv(curl % (".trusted", "status.example.com"))[1])
-        # a change under trusted: waits for approval like any rule; no trusted: section means the agent's rules
+        # a change under trusted: waits for approval like any rule; no trusted: section means the sandbox's rules
         self.sv("mock edit shop --trusted-add deploy.example.com")
         self.assertEqual(self.sv(curl % (".trusted", "deploy.example.com"))[0], 1)
         self.assertIn("+trusted add deploy.example.com", self.sv("approve shop", "y")[1])
@@ -348,7 +348,7 @@ class Mock(unittest.TestCase):
         self.assertRegex(out, r"project:\.sekimore/config\.yml@\w{7} +allow=registry\.npmjs\.org\n")
         self.assertRegex(out, r"project:.* +allow=github\.com \(cut by the ceiling\)")
         self.assertRegex(out, r"ceiling:~/\.config/sekimore-vm/config\.toml +deny=github\.com")
-        self.assertRegex(out, r"app:0\.4\.0 +environment\.layer=sshd, docker, sync agent")
+        self.assertRegex(out, r"app:0\.4\.0 +environment\.layer=sshd, docker, guest agent")
         self.assertRegex(self.sv("config --show-origin shop memory")[1], r"^host:.*\[defaults\] +memory=4G$")
 
     def test_a_repo_without_our_files_gets_nothing_written_and_nothing_to_approve(self):
@@ -377,10 +377,10 @@ class Mock(unittest.TestCase):
 
     def test_folder_project_and_moved_folder(self):
         self.assertIn("==> tool: copying ~/code/Tool", self.sv("init ~/code/Tool")[1])
-        self.assertRegex(self.sv("config --show-origin tool folder")[1], r"\[projects\.tool\] +folder=~/code/Tool")
+        self.assertRegex(self.sv("config --show-origin tool folders")[1], r"\[projects\.tool\] +folders\.work=~/code/Tool")
         self.sv("mock folder-gone tool")
-        self.assertIn('(use "sekimore-vm config tool.folder <path>")', self.sv("status")[1])
-        self.sv("config tool.folder ~/work/tool")
+        self.assertIn('(use "sekimore-vm config tool.folders.work <path>")', self.sv("status")[1])
+        self.sv("config tool.folders.work ~/work/tool")
         self.assertEqual(self.sv("status")[1], "nothing to do")
 
     def test_setting_a_vm_size_hints_one_reload(self):
@@ -396,6 +396,48 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("destroy notes", "y"), (1, "type the project name to destroy it: y\nerror: notes: not destroyed"))
         self.assertEqual(self.sv("ls -q"), (0, "notes"))
         self.assertEqual(self.sv("update --rollback")[0], 1)
+
+    def test_restore_undoes_a_mass_delete_tersely(self):
+        self.sv("init notes")
+        self.assertEqual(self.sv("restore notes"), (1, "error: notes: nothing to restore"))
+        self.sv("mock mass-delete notes")
+        self.assertIn('(use "sekimore-vm approve notes")', self.sv("status")[1])
+        self.assertEqual(self.sv("approve notes", "n")[1].splitlines()[-1], "hint: sekimore-vm restore notes")
+        self.assertEqual(self.sv("restore notes"), (0, "notes: restored src/ (412 files)"))
+        self.assertEqual(self.sv("status"), (0, "nothing to do"))
+        self.sv("mock mass-delete notes")
+        code, out = self.sv("restore notes -v")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines()[0], "notes: restored src/ (412 files)")
+        self.assertGreater(len(out.splitlines()), 1)
+
+    def test_approve_restore_is_gone(self):
+        self.sv("init notes")
+        self.sv("mock mass-delete notes")
+        self.assertEqual(self.sv("approve notes --restore"),
+                         (1, "error: unknown option '--restore'\nhint: sekimore-vm restore <project>"))
+        self.assertIn("sync paused", self.sv("status")[1])
+        self.assertNotIn("--restore", self.sv("help --all")[1])
+        self.assertIn("restore <project>", self.sv("help --all")[1])
+
+    def test_glossary_names_in_what_the_user_sees(self):
+        self.sv("init notes")
+        self.sv("up notes")
+        text = "\n".join([self.sv("logs notes")[1], self.sv("exec notes -- ls -v")[1], self.sv("help --all")[1],
+                          self.sv("config --list")[1], self.sv("config --show-origin notes")[1]])
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as f:
+            text += f.read()
+        self.assertNotRegex(text, r"(?i)dev container|devcontainer\b(?!\.json)|sync agent")
+        self.assertIn("names.port=8800", self.sv("config --list")[1])
+        self.assertEqual(self.sv("config names.port 9000")[0], 1)
+        self.assertIn("guest agent", self.sv("logs notes")[1])
+        self.assertIn("notes's container", self.sv("exec notes -- true")[1])
+
+    def test_bare_agent_is_not_a_term(self):
+        with open(os.path.join(HERE, "README.md"), encoding="utf-8") as f:
+            text = f.read()
+        text = re.sub(r"AI agent|guest agent|ssh-agent|ForwardAgent", "", text)
+        self.assertNotRegex(text, r"(?i)\bagents?\b")
 
 
 if __name__ == "__main__":
