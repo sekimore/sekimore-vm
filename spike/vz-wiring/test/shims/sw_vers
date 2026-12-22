@@ -1,2 +1,2 @@
 #!/bin/sh
-echo 15.2
+echo "${FAKE_MACOS:-15.2}"

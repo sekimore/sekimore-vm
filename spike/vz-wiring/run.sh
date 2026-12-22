@@ -7,10 +7,17 @@
 #   SHARE=1 ./run.sh also mount app-a's work folder over NFS as this user (Issue #4, share.sh)
 #   SYNC=1 ./run.sh  instead sync app-a's work folder with a folder on the Mac (Issue #14, sync.sh)
 #   NAMES=1 ./run.sh also open the VMs' services from the Mac by name (Issue #5, names.sh)
+#   GITSYNC=1 ./run.sh  instead: git in a folder synced between the sandbox VM (app-a) and the trusted
+#                    VM (app-b) through the Mac, .git synced plain and git-aware, and the shared-folder
+#                    candidates (Issue #25, gitsync.sh)
 #   HUMAN=1 ./run.sh also build the human VM's environment from the agent's reviewed definition (Issue #9, human.sh)
 #   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
 #   MEM=1 ./run.sh   also measure what macOS gets back from idle app VMs: balloon, drop_caches,
 #                    less memory + zram (Issue #8, mem.sh)
+#   ONEVM=1 ./run.sh instead of the app VMs: both zones as two unprivileged containers in one zone
+#                    VM, and a solo VM with one container as the baseline (Issue #29, onevm.sh)
+#   SUSPEND=1 ./run.sh  one zone VM with the folder sync, suspended to a file and resumed twice
+#                    (Issue #26, suspend.sh); alone, not with the modes above
 #   IMAGE=1 ./run.sh instead boot the tuned image, assembled once and cached: boot-to-ready, the
 #                    guest agent, idle memory, then a second boot from the cache (Issue #24, image.sh)
 #   ./run.sh clean   unmount, stop the VMs and delete the work dir (results/ stays)
@@ -31,10 +38,27 @@ BOOT_TIMEOUT=${BOOT_TIMEOUT:-300}
 # above the guest scripts' own worst cases (sum of their timeouts: gw ~2700s, app ~3700s)
 GW_TIMEOUT=${GW_TIMEOUT:-3000}
 APP_TIMEOUT=${APP_TIMEOUT:-4200}
+# SUSPEND=1 (Issue #26) runs alone; it uses SYNC=1's guest setup (not its checks) on one wire
+SUSPEND=${SUSPEND:-0}
+if [ "$SUSPEND" = 1 ]; then
+  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM GITSYNC IMAGE; do
+    eval "_v=\${$_m:-0}"
+    [ "$_v" = 1 ] && { echo "run.sh: SUSPEND=1 runs alone (not with $_m=1)" >&2; exit 1; }
+  done
+  SYNC=1
+  SPIKE_WIRES=a
+  # a small repository in the work folder: the clone is not what this mode measures
+  SYNC_REPO_URL=${SYNC_REPO_URL:-https://github.com/octocat/Hello-World.git}
+  export SPIKE_WIRES SYNC_REPO_URL
+fi
 # SHARE=1 adds share/share-setup.sh's own worst case (~6400s) to app-a's
 [ "${SHARE:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SHARE:-10800}
 # SYNC=1 adds sync/sync-setup.sh's own worst case (~1900s)
 [ "${SYNC:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SYNC:-6400}
+# GITSYNC=1 adds gitsync-setup.sh's own worst case (apt, the fixture: ~2400s)
+[ "${GITSYNC:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_GITSYNC:-6800}
+# ONEVM=1: the zone VM's Incus setup, image build and checks (guest/onevm/zone-setup.sh)
+[ "${ONEVM:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_ONEVM:-5400}
 # NAMES=1 adds names/names-setup.sh's own worst case (~700s)
 [ "${NAMES:-0}" = 1 ] && APP_TIMEOUT=$((APP_TIMEOUT + 900))
 LISTEN_PORT=18080
@@ -44,7 +68,9 @@ export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
-export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0} IMAGE=${IMAGE:-0}
+export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0} GITSYNC=${GITSYNC:-0} ONEVM=${ONEVM:-0} SUSPEND IMAGE=${IMAGE:-0}
+# ONEVM=1: the zone VM's and the solo VM's memory (MiB, also read by kit.py)
+export ZONE_MEM=${ZONE_MEM:-4096} SOLO_MEM=${SOLO_MEM:-4096}
 # MEM=1: app-c's memory (less memory + zram), also read by kit.py
 export MEM_SMALL_MEM=${MEM_SMALL_MEM:-1536}
 # The gw VM's WAN (Issue #12): gvproxy, a user-space NAT whose flows leave from a process on the
@@ -59,6 +85,10 @@ MAC_LO_PORT=18081
 . "$HERE/share.sh"
 # shellcheck source=sync.sh
 . "$HERE/sync.sh"
+# shellcheck source=gitsync.sh
+. "$HERE/gitsync.sh"
+# shellcheck source=gitshare.sh
+[ -f "$HERE/gitshare.sh" ] && . "$HERE/gitshare.sh"
 # shellcheck source=names.sh
 . "$HERE/names.sh"
 # shellcheck source=mem.sh
@@ -67,6 +97,10 @@ MAC_LO_PORT=18081
 . "$HERE/human.sh"
 # shellcheck source=image.sh
 . "$HERE/image.sh"
+# shellcheck source=onevm.sh
+. "$HERE/onevm.sh"
+# shellcheck source=suspend.sh
+. "$HERE/suspend.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
 VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
 WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
@@ -98,7 +132,8 @@ stop_vms() {
     kill -TERM "$lp" 2>/dev/null
     i=0; while alive "$lp" && [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
   fi
-  for vm in $VMS; do
+  # every VM name of every mode: a run of another mode may have left its VMs
+  for vm in gw app-a app-b app-c zone solo; do
     p=$(pid_of "$vm")
     if is_ours "$p" vfkit; then
       kill -TERM "$p" 2>/dev/null; sleep 5
@@ -119,7 +154,9 @@ stop_vms() {
 
 clean() {
   share_cleanup
+  suspend_cleanup
   sync_cleanup
+  gitsync_cleanup
   names_cleanup
   mem_cleanup
   stop_vms
@@ -127,6 +164,7 @@ clean() {
     [ -f "$W/$MARK" ] || die "$W has no $MARK file; not deleting it"
     ! share_mounted || die "something under $W is still mounted (mount | grep '$W'); not deleting it"
     sync_wipe   # the vm-to-host folder is read-only
+    gitsync_wipe
     rm -rf "$W"
     echo "removed $W"
   fi
@@ -138,6 +176,7 @@ case "${1:-}" in
   *) echo "usage: $0 [clean]" >&2; exit 2 ;;
 esac
 
+[ "$ONEVM" = 1 ] && onevm_prereq
 case $W in
   /*) ;;
   *) die "SPIKE_WORK must be an absolute path: $W" ;;
@@ -208,6 +247,12 @@ fetch_spike_logs() {
     ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "sudo cat /var/log/spike.log" > "$R/spike-$vm.log" 2>/dev/null \
       || rm -f "$R/spike-$vm.log"
   done
+  # ONEVM=1: a container that did not start: Incus's log of it and its seccomp profile
+  [ "$ONEVM" = 1 ] || return 0
+  for vm in zone solo; do
+    ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "sudo sh -c 'cat /var/log/spike-start-*.log'" > "$R/spike-start-$vm.log" 2>/dev/null
+    [ -s "$R/spike-start-$vm.log" ] || rm -f "$R/spike-start-$vm.log"
+  done
 }
 
 # mask: summary.md goes into a public issue. Under gvproxy the Mac's listener address is that of
@@ -227,11 +272,14 @@ summary() {
   collect
   fetch_spike_logs
   {
-    if [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
+    if [ "$SUSPEND" = 1 ]; then echo "# sekimore-vm spike: suspend and resume a zone VM (Issues #3, #7, #26)"
+    elif [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
     elif [ "$SYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder sync (Issues #3, #7, #14)"
     elif [ "$MEM" = 1 ]; then echo "# sekimore-vm spike: vz wiring and giving idle VM memory back (Issues #3, #7, #8)"
     elif [ "$HUMAN" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the human VM's environment (Issues #3, #7, #9)"
     elif [ "$IMAGE" = 1 ]; then echo "# sekimore-vm spike: the tuned VM image, assembled once and cached (Issue #24)"
+    elif [ "$GITSYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and git over the work folder sync (Issues #3, #7, #25)"
+    elif [ "$ONEVM" = 1 ]; then echo "# sekimore-vm spike: both zones as two unprivileged containers in one VM (Issue #29)"
     else echo "# sekimore-vm spike: vz wiring (Issues #3, #7)"; fi
     echo
     echo "- run: $TS ($(elapsed)s)"
@@ -332,18 +380,23 @@ finish() {
   if [ -z "$finished" ]; then summary; fi
   note "stopping the VMs"
   share_cleanup   # before the VMs: a mount whose server is gone hangs
+  suspend_cleanup
   sync_cleanup
+  gitsync_cleanup
   names_cleanup
   mem_cleanup
   stop_vms
   collect
   echo
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
-  if [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
+  if [ "$SUSPEND" = 1 ]; then echo "Paste $R/summary.md into Issue #26."
+  elif [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
   elif [ "$SYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #14 (and #7)."
   elif [ "$MEM" = 1 ]; then echo "Paste $R/summary.md into Issue #8 (and #7); $R/mem-samples.tsv has every sample."
   elif [ "$HUMAN" = 1 ]; then echo "Paste $R/summary.md into Issue #9 (and #7)."
   elif [ "$IMAGE" = 1 ]; then echo "Paste $R/summary.md into Issue #24."
+  elif [ "$GITSYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #25; $R/gitsync-trials-*.jsonl has every trial."
+  elif [ "$ONEVM" = 1 ]; then echo "Paste $R/summary.md into Issue #29."
   else echo "Paste $R/summary.md into Issue #7."; fi
   [ "$NAMES" = 1 ] && echo "For Issue #5: the same summary.md, and what the browsers did ($R/names-browser.md)."
   [ "$WAN" = gvproxy ] && [ "$IMAGE" != 1 ] && echo "For Issue #12 (a VPN on the Mac): the same summary.md and $R/gvproxy.log, and whether the VPN was up."
@@ -415,9 +468,11 @@ for c in hdiutil curl ssh ssh-keygen nc shasum tar; do
 done
 napps=$(( $(echo "$APPS" | wc -w) ))   # BSD wc pads with spaces
 need=$(( GW_MEM + napps * APP_MEM ))
+[ "$ONEVM" = 1 ] && need=$(( GW_MEM + ZONE_MEM + SOLO_MEM ))
 case " $APPS " in *" app-c "*) [ "$MEM" = 1 ] && need=$(( need - APP_MEM + MEM_SMALL_MEM )) ;; esac
 have=$(( $(sysctl -n hw.memsize) / 1048576 ))
-hres prereq.memory INFO "VMs ${need} MiB ($napps app VMs) of ${have} MiB"
+if [ "$ONEVM" = 1 ]; then hres prereq.memory INFO "VMs ${need} MiB (gw, zone ${ZONE_MEM}, solo ${SOLO_MEM}) of ${have} MiB"; onevm_note
+else hres prereq.memory INFO "VMs ${need} MiB ($napps app VMs) of ${have} MiB"; fi
 if [ "$SHARE" = 1 ]; then
   case " $APPS " in *" app-a "*) ;; *) die "SHARE=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
   command -v mount_nfs >/dev/null 2>&1 || die "mount_nfs is missing"
@@ -427,7 +482,19 @@ if [ "$SYNC" = 1 ]; then
   [ "$SHARE" = 1 ] && die "SYNC=1 and SHARE=1 both use app-a's work folder: run one at a time"
   case $W in *"'"*) die "SPIKE_WORK must not contain a single quote with SYNC=1 (it goes into ssh command lines): $W" ;; esac
   case " $APPS " in *" app-a "*) ;; *) die "SYNC=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
-  hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"
+  if [ "$SUSPEND" = 1 ]; then hres prereq.sync INFO "SUSPEND=1: app-a's /srv/work synced with $W/sync/app-a (two-way) across the suspends"
+  else hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"; fi
+fi
+if [ "$GITSYNC" = 1 ]; then
+  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND IMAGE; do
+    eval "_on=\${$_m:-0}"
+    [ "$_on" = 1 ] && die "GITSYNC=1 and $_m=1: run one at a time"
+  done
+  case " $APPS " in *" app-a "*) ;; *) _ab=no ;; esac
+  case " $APPS " in *" app-b "*) ;; *) _ab=no ;; esac
+  case ${_ab:-} in "") ;; *) die "GITSYNC=1 needs app-a (sandbox VM) and app-b (trusted VM): SPIKE_WIRES unset or \"a b\"" ;; esac
+  case $W in *"'"*) die "SPIKE_WORK must not contain a single quote with GITSYNC=1 (it goes into ssh command lines): $W" ;; esac
+  hres prereq.gitsync INFO "GITSYNC=1: app-a (sandbox VM) and app-b (trusted VM) sync /srv/work with $W/gitsync/*/relay; .git ${GITSYNC_VARIANTS:-plain aware}"
 fi
 [ "$NAMES" = 1 ] && hres prereq.names INFO "NAMES=1: $NAMES_PORTS in each app VM, proxy on 127.0.0.1:$NAMES_PROXY_PORT and the service ports"
 [ "$HUMAN" = 1 ] && human_prereq
@@ -435,6 +502,7 @@ if [ "$MEM" = 1 ]; then
   [ "$SHARE" = 1 ] || [ "$SYNC" = 1 ] || [ "$NAMES" = 1 ] && die "MEM=1 runs alone (not with SHARE=1, SYNC=1 or NAMES=1)"
   mem_prepare
 fi
+[ "$SUSPEND" = 1 ] && suspend_prepare
 # vfkit binds its own end of gvproxy's socket as run/vfkit-<pid>-<rand>.sock (at most this long)
 for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.sock" "$W/run/app-a-rest.sock"; do
   [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
@@ -522,6 +590,7 @@ if [ "$WAN" = gvproxy ]; then
 fi
 mem_args=()
 [ "$MEM" = 1 ] && [ -n "$BALLOON_VFKIT" ] && mem_args=(--balloon-vfkit "$BALLOON_VFKIT")
+[ "$SUSPEND" = 1 ] && mem_args=(--suspend-vfkit "$SUSPEND_BIN")
 "$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" ${wan_args[@]+"${wan_args[@]}"} ${mem_args[@]+"${mem_args[@]}"} \
   > "$W/run/launcher.log" 2>&1 &
 echo $! > "$W/run/launcher.pid"
@@ -559,6 +628,9 @@ hres gw.wan INFO "gw VM $GW_IP via $GW_ROUTER ($WAN_WHAT)"
 Host spike-dev-a
   User root
   ProxyCommand nc -U "$W/run/app-a-2222.sock"
+Host spike-dev-sandbox
+  User dev
+  ProxyCommand nc -U "$W/run/zone-2222.sock"
 Host spike-*
   IdentityFile "$W/ssh/id_ed25519"
   IdentitiesOnly yes
@@ -637,8 +709,10 @@ fi
 note "5. starting the app VMs"
 [ "$SHARE" = 1 ] && share_prepare
 [ "$SYNC" = 1 ] && sync_prepare
+[ "$GITSYNC" = 1 ] && gitsync_prepare
 [ "$NAMES" = 1 ] && names_prepare
-for wn in $WIRES; do
+[ "$ONEVM" = 1 ] && onevm_seed
+[ "$ONEVM" = 1 ] || for wn in $WIRES; do
   vm=app-${wn%%:*}; n=${wn#*:}
   extra=
   [ "$SHARE" = 1 ] && [ "$vm" = app-a ] && extra=$(share_seed_args)
@@ -655,6 +729,7 @@ for wn in $WIRES; do
   mkiso "$vm"
 done
 touch "$W/run/start-apps"
+[ "$SUSPEND" = 1 ] && suspend_validate
 
 
 for vm in $APPS; do
@@ -669,56 +744,60 @@ for vm in $APPS; do
   esac
 done
 
-# ---- 6. Remote-SSH path: host -> vsock -> app-a -> 127.0.0.1:2222 -> sshd in dev ---------------
-
-note "6. ssh to dev over vsock"
-ok=
-i=0
-while [ $i -lt 6 ]; do
-  if out=$(ssh -F "$W/ssh/config" -o BatchMode=yes spike-dev-a "docker info --format '{{.ServerVersion}}'" 2>&1); then ok=1; break; fi
-  i=$((i + 1)); sleep 5
-done
-if [ -n "$ok" ]; then hres remote-ssh.docker-info PASS "ssh spike-dev-a docker info: server $out"
-else hres remote-ssh.docker-info FAIL "$(echo "$out" | tail -1)"; fi
-
-# ---- 7. throughput per hop, measured one at a time while the app VMs are idle -----------------
-
-note "7. network throughput"
-# dl <step> <host> <vm|dev|nested> <what>: one download of NET_URL (guest/net-download.sh)
-dl() {
-  if out=$(rsh "$2" "sudo sh /opt/spike/net-download.sh $3 '$NET_URL'" 2>&1) \
-     && echo "$out" | awk 'NF >= 2 && $1 > 0 { ok = 1 } END { exit !ok }'; then
-    hres "$1" INFO "$(echo "$out" | awk 'NF >= 2 && $1 > 0 { printf "%.0f Mbit/s (%.1f MB in %.1fs%s)", $1 * 8 / 1e6, $2 / 1e6, $2 / $1, ($3 == "cut" ? ", cut at the time limit" : ""); exit }'): $4"
-  else
-    hres "$1" INFO "not measured ($4): $(echo "$out" | tail -n 1 | cut -c1-160)"
-  fi
-}
-hres net.url INFO "$NET_URL"
-dl net.download.gw spike-gw vm "gw VM, $WAN_WHAT only"
-dl net.download.app-a spike-app-a vm "app-a VM, + cable + gw-a"
-dl net.download.dev-a spike-app-a dev "dev in app-a, + docker bridge"
-dl net.download.nested-a spike-app-a nested "container in dev, + inner docker bridge"
-dl net.download.gw.again spike-gw vm "gw VM again, CDN cache warm"
-
-# The cable alone: iperf3 between app-a and an iperf3 server on lan0 in gw-a's netns. gw-iperf.sh
-# inserts an ACCEPT for tcp 5201 from app-a only and deletes it on stop.
-wa=${WIRES%% *}; xa=${wa%%:*}; na=${wa#*:}
-if s=$(rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh start $xa" 2>&1); then
-  hres net.iperf.server INFO "$s"
-  for d in up down; do
-    rev=; [ $d = down ] && rev=-R
-    out=$(rsh spike-app-a "timeout 40 iperf3 -c 10.100.$na.1 -t 10 -f m --connect-timeout 5000 $rev" 2>&1)
-    v=$(echo "$out" | awk '/receiver/ { for (i = 1; i < NF; i++) if ($(i + 1) == "Mbits/sec") v = $i } END { print v }')
-    rt=$(echo "$out" | awk '/sender/ { for (i = 1; i < NF; i++) if ($i == "Mbits/sec" && $(i + 1) ~ /^[0-9]+$/) r = $(i + 1) } END { print r }')
-    case $d in up) what="app-a -> gw-a" ;; *) what="gw-a -> app-a" ;; esac
-    if [ -n "$v" ]; then hres "net.iperf.$d" INFO "$v Mbit/s $what over the cable, 10s TCP, retransmits ${rt:-?}"
-    else hres "net.iperf.$d" INFO "not measured ($what): $(echo "$out" | tail -n 1 | cut -c1-160)"; fi
-  done
-  if s=$(rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh stop $xa" 2>&1); then hres net.iperf.cleanup PASS "$s"
-  else hres net.iperf.cleanup FAIL "$s"; fi
+if [ "$ONEVM" = 1 ]; then
+  onevm_run
 else
-  hres net.iperf.server INFO "not measured: $(echo "$s" | tail -n 1 | cut -c1-160)"
-  rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh stop $xa" >/dev/null 2>&1
+  # ---- 6. Remote-SSH path: host -> vsock -> app-a -> 127.0.0.1:2222 -> sshd in dev ---------------
+
+  note "6. ssh to dev over vsock"
+  ok=
+  i=0
+  while [ $i -lt 6 ]; do
+    if out=$(ssh -F "$W/ssh/config" -o BatchMode=yes spike-dev-a "docker info --format '{{.ServerVersion}}'" 2>&1); then ok=1; break; fi
+    i=$((i + 1)); sleep 5
+  done
+  if [ -n "$ok" ]; then hres remote-ssh.docker-info PASS "ssh spike-dev-a docker info: server $out"
+  else hres remote-ssh.docker-info FAIL "$(echo "$out" | tail -1)"; fi
+
+  # ---- 7. throughput per hop, measured one at a time while the app VMs are idle -----------------
+
+  note "7. network throughput"
+  # dl <step> <host> <vm|dev|nested> <what>: one download of NET_URL (guest/net-download.sh)
+  dl() {
+    if out=$(rsh "$2" "sudo sh /opt/spike/net-download.sh $3 '$NET_URL'" 2>&1) \
+       && echo "$out" | awk 'NF >= 2 && $1 > 0 { ok = 1 } END { exit !ok }'; then
+      hres "$1" INFO "$(echo "$out" | awk 'NF >= 2 && $1 > 0 { printf "%.0f Mbit/s (%.1f MB in %.1fs%s)", $1 * 8 / 1e6, $2 / 1e6, $2 / $1, ($3 == "cut" ? ", cut at the time limit" : ""); exit }'): $4"
+    else
+      hres "$1" INFO "not measured ($4): $(echo "$out" | tail -n 1 | cut -c1-160)"
+    fi
+  }
+  hres net.url INFO "$NET_URL"
+  dl net.download.gw spike-gw vm "gw VM, $WAN_WHAT only"
+  dl net.download.app-a spike-app-a vm "app-a VM, + cable + gw-a"
+  dl net.download.dev-a spike-app-a dev "dev in app-a, + docker bridge"
+  dl net.download.nested-a spike-app-a nested "container in dev, + inner docker bridge"
+  dl net.download.gw.again spike-gw vm "gw VM again, CDN cache warm"
+
+  # The cable alone: iperf3 between app-a and an iperf3 server on lan0 in gw-a's netns. gw-iperf.sh
+  # inserts an ACCEPT for tcp 5201 from app-a only and deletes it on stop.
+  wa=${WIRES%% *}; xa=${wa%%:*}; na=${wa#*:}
+  if s=$(rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh start $xa" 2>&1); then
+    hres net.iperf.server INFO "$s"
+    for d in up down; do
+      rev=; [ $d = down ] && rev=-R
+      out=$(rsh spike-app-a "timeout 40 iperf3 -c 10.100.$na.1 -t 10 -f m --connect-timeout 5000 $rev" 2>&1)
+      v=$(echo "$out" | awk '/receiver/ { for (i = 1; i < NF; i++) if ($(i + 1) == "Mbits/sec") v = $i } END { print v }')
+      rt=$(echo "$out" | awk '/sender/ { for (i = 1; i < NF; i++) if ($i == "Mbits/sec" && $(i + 1) ~ /^[0-9]+$/) r = $(i + 1) } END { print r }')
+      case $d in up) what="app-a -> gw-a" ;; *) what="gw-a -> app-a" ;; esac
+      if [ -n "$v" ]; then hres "net.iperf.$d" INFO "$v Mbit/s $what over the cable, 10s TCP, retransmits ${rt:-?}"
+      else hres "net.iperf.$d" INFO "not measured ($what): $(echo "$out" | tail -n 1 | cut -c1-160)"; fi
+    done
+    if s=$(rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh stop $xa" 2>&1); then hres net.iperf.cleanup PASS "$s"
+    else hres net.iperf.cleanup FAIL "$s"; fi
+  else
+    hres net.iperf.server INFO "not measured: $(echo "$s" | tail -n 1 | cut -c1-160)"
+    rsh spike-gw "sudo bash /opt/spike/gw-iperf.sh stop $xa" >/dev/null 2>&1
+  fi
 fi
 
 # ---- 8. memory -------------------------------------------------------------------------------
@@ -742,10 +821,13 @@ for vm in $VMS; do
   fi
 done
 
+[ "$ONEVM" = 1 ] && onevm_mem
 # before share / sync: those stop app-a at their end
 [ "$NAMES" = 1 ] && names_run
 [ "$SHARE" = 1 ] && share_run
-[ "$SYNC" = 1 ] && sync_run
+if [ "$SUSPEND" = 1 ]; then suspend_run
+elif [ "$SYNC" = 1 ]; then sync_run; fi
+[ "$GITSYNC" = 1 ] && gitsync_run
 [ "$MEM" = 1 ] && mem_run
 [ "$HUMAN" = 1 ] && human_run
 
@@ -763,8 +845,9 @@ cat "$R/summary.md"
 cp "$W/ssh/config" "$R/ssh_config"
 echo
 [ "$SHARE" = 1 ] && echo "(SHARE=1 stopped app-a at the end of step 9: spike-dev-a and spike-app-a are gone.)"
-[ "$SYNC" = 1 ] && echo "(SYNC=1 stopped app-a at the end of step 10: spike-dev-a and spike-app-a are gone.)"
-echo "Remote-SSH: add this line at the top of ~/.ssh/config, then connect VS Code to spike-dev-a"
+[ "$SYNC" = 1 ] && [ "$SUSPEND" != 1 ] && echo "(SYNC=1 stopped app-a at the end of step 10: spike-dev-a and spike-app-a are gone.)"
+_dev=spike-dev-a; [ "$ONEVM" = 1 ] && _dev=spike-dev-sandbox
+echo "Remote-SSH: add this line at the top of ~/.ssh/config, then connect VS Code to $_dev"
 echo "(set \"remote.SSH.localServerDownload\": \"always\"; the gateway does not allow the VS Code server download):"
 echo "  Include $W/ssh/config"
 [ "$NAMES" = 1 ] && { echo; names_browser_note; }
