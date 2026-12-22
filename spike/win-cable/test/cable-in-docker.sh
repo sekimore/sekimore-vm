@@ -68,7 +68,7 @@ measure() { # <rows file in /s> [extra flags]
     -probes "docker-host=172.17.0.1:22,public=1.1.1.1:443" -pids "relay=$(relay_pid)" "$@"
 }
 echo "== measure (MTU 1500, the zone's stream chopped)"
-measure rows.txt; rc=$?
+measure rows.txt -idle 5; rc=$?
 rows=$(docker exec $P-relay cat /s/rows.txt)
 check "measure exits 0 (no FAIL row)" '[ $rc = 0 ]'
 for s in gw.ctl zone.ctl gw.links zone.links gw.cable.fwd zone.cable.fwd relay.link cable.ping.zone-gw cable.ping.gw-zone \
@@ -77,6 +77,7 @@ for s in gw.ctl zone.ctl gw.links zone.links gw.cable.fwd zone.cable.fwd relay.l
   check "row $s PASS" 'echo "$rows" | grep -q "^$s PASS "'
 done
 check "relay cpu sampled" 'echo "$rows" | grep "^cable.tcp.zone-gw.1 " | grep -q "cpu relay [0-9]*%"'
+check "idle cpu sampled, with the cable's idle frames" 'echo "$rows" | grep "^idle.cpu INFO 5s" | grep -q "relay [0-9]*%.*frames over the cable meanwhile"'
 check "rtt measured" 'echo "$rows" | grep -q "^cable.rtt.zone-gw INFO .*p99"'
 
 ping_ok() { docker exec $P-zone ping -c 1 -W 1 10.9.0.1 >/dev/null 2>&1; }
@@ -96,7 +97,7 @@ sleep 1
 check "no ping while the relay is down" '! ping_ok'
 start_relay
 check "both forwarders redial; ping again" 'wait_ping'
-measure rows2.txt -udp-rates 100M -xfer-bytes 67108864 >/dev/null; rc=$?
+measure rows2.txt -idle 0 -udp-rates 100M -xfer-bytes 67108864 >/dev/null; rc=$?
 check "measure after the restarts: no FAIL row" '[ $rc = 0 ]'
 
 echo "== MTU 9000 (INFO)"

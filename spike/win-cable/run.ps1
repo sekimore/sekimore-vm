@@ -2,7 +2,7 @@
 sekimore-vm spike (Issue #2): two Debian VMs under OpenVMM on Windows, a gw VM and a zone VM,
 wired by a cable over vsock. No NIC in either VM during the measured boot; no admin rights.
 
-  powershell -ExecutionPolicy Bypass -File .\run.ps1 -OpenVmm C:\path\to\openvmm.exe
+  powershell -ExecutionPolicy Bypass -File .\run.ps1
   powershell -ExecutionPolicy Bypass -File .\run.ps1 -Clean
 
 Writes results\<timestamp>\summary.md next to this script. See README.md.
@@ -21,6 +21,7 @@ param(
   [int]$ProvisionTimeout = 1500,
   [int]$BootTimeout = 300,
   [int]$Dur = 10,
+  [int]$Idle = 60,
   [string]$VsockBus = 'pcie:vsock',
   [string[]]$ExtraArgs = @(),
   [switch]$Reprovision,
@@ -213,6 +214,36 @@ function Exec-Guest($vm, [string]$cmd, [int]$timeout = 20) {
   return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 
+# Find-OpenVmm: -OpenVmm (or OPENVMM) if given, else openvmm.exe on PATH, next to run.ps1, in the
+# work dir, or in Downloads: an unpacked one, or the upstream CI artifact's zip
+# (x64-windows-openvmm*.zip / aarch64-windows-openvmm*.zip), unpacked into the work dir.
+function Find-OpenVmm([string]$given, [string]$cpuArch) {
+  if ($given) {
+    if (-not (Test-Path -PathType Leaf $given)) { Die "no file $given (-OpenVmm)" }
+    return (Resolve-Path $given).Path
+  }
+  $onPath = Get-Command openvmm.exe -ErrorAction SilentlyContinue
+  if ($onPath) { return $onPath.Source }
+  $prefix = @{ amd64 = 'x64'; arm64 = 'aarch64' }[$cpuArch]
+  $dl = Join-Path $env:USERPROFILE 'Downloads'
+  $unpacked = Join-Path $Work 'openvmm'
+  $zips = @(Get-ChildItem -Path $dl -Filter "$prefix-windows-openvmm*.zip" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+  if ($zips.Count -gt 0) {
+    $dst = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($zips[0].Name))
+    if (-not (Test-Path $dst)) {
+      Note "unpacking $($zips[0].FullName)"
+      Expand-Archive -Path $zips[0].FullName -DestinationPath $dst -Force
+    }
+  }
+  foreach ($dir in @($Here, $unpacked, $dl)) {
+    if (-not (Test-Path $dir)) { continue }
+    $hit = Get-ChildItem -Path $dir -Recurse -Depth 3 -Filter 'openvmm.exe' -File -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+  }
+  Die "no openvmm.exe: download the upstream CI artifact $prefix-windows-openvmm into $dl (README), or give -OpenVmm"
+}
+
 $exitCode = 0
 try {
   New-Item -ItemType Directory -Force -Path $Work, $Run, (Join-Path $Work 'bin'), (Join-Path $Work 'dl') | Out-Null
@@ -257,8 +288,8 @@ try {
     } catch { Row "host.feature.$feat" 'INFO' "not readable without admin: $($_.Exception.Message)" }
   }
 
-  if (-not $OpenVmm) { Die 'give -OpenVmm <path to openvmm.exe> (or set OPENVMM)' }
-  $OpenVmm = (Resolve-Path $OpenVmm).Path
+  $OpenVmm = Find-OpenVmm $OpenVmm $arch
+  Note "openvmm: $OpenVmm"
   $ErrorActionPreference = 'Continue'
   $ovVer = (& $OpenVmm --version 2>&1 | Out-String).Trim()
   $ErrorActionPreference = 'Stop'
@@ -460,7 +491,7 @@ try {
     $pids = "openvmm-gw=$((Get-VmPids $Vms[0]) -join '+'),openvmm-zone=$((Get-VmPids $Vms[1]) -join '+'),relay=$($relay.Id)"
     Note 'measuring (sekivm-cable measure)'
     & $Tool measure -gw-sock (Join-Path $Run 'gw.sock') -zone-sock (Join-Path $Run 'zone.sock') `
-      -relay-stats $statsFile -out $MeasureRows -dur $Dur -wait $BootTimeout -probes ($probes -join ',') -pids $pids
+      -relay-stats $statsFile -out $MeasureRows -dur $Dur -idle $Idle -wait $BootTimeout -probes ($probes -join ',') -pids $pids
     if ($LASTEXITCODE -ne 0) { Row 'measure.exit' 'INFO' "sekivm-cable measure exited with $LASTEXITCODE (its FAIL rows say why)" }
     Row 'admin.none' 'PASS' 'OpenVMM (both VMs, both boots), the relay and every check ran from this non-elevated PowerShell'
   } else { $masks = @() }

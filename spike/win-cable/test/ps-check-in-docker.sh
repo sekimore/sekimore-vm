@@ -48,6 +48,30 @@ $new = $ast.FindAll({ param($a)
     ($a -is [System.Management.Automation.Language.MemberExpressionAst] -and $a.NullConditional) }, $true)
 if ($new.Count -gt 0) { $new | ForEach-Object { Write-Host "FAIL  not in 5.1: line $($_.Extent.StartLineNumber): $($_.Extent.Text)" }; $bad++ }
 else { Write-Host 'ok    no PowerShell 7-only syntax' }
+# PowerShell variables are case-insensitive: $r and $R are one variable (commit 94b9443 fixed one
+# that clobbered the results folder). Every name must be spelled one way.
+$vars = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)
+$spell = @{}
+foreach ($v in $vars) {
+  $n = $v.VariablePath.UserPath
+  if ($n -match ':') { continue }   # $env:X, $script:x
+  $k = $n.ToLowerInvariant()
+  if (-not $spell.ContainsKey($k)) { $spell[$k] = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal) }
+  $null = $spell[$k].Add($n)
+}
+$clash = @($spell.Keys | Where-Object { $spell[$_].Count -gt 1 } | ForEach-Object { ($spell[$_] | Sort-Object) -join '/' })
+if ($clash.Count -gt 0) { Write-Host "FAIL  one variable, several spellings (PowerShell ignores case): $($clash -join ', ')"; $bad++ }
+else { Write-Host "ok    every variable has one spelling ($($spell.Count) names)" }
+# assigning to an automatic variable ($input, $host, $args, $matches, ...) breaks it or fails
+$auto = @('args', 'input', 'host', 'pid', 'home', 'error', 'matches', 'this', 'psitem', 'event', 'sender', 'myinvocation',
+  'profile', 'pwd', 'psboundparameters', 'executioncontext', 'foreach', 'switch', 'ofs', 'stacktrace', 'iswindows', 'islinux', 'ismacos')
+$assigned = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) |
+  ForEach-Object { $_.Left.FindAll({ param($b) $b -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) }
+$assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ForEachStatementAst] }, $true) | ForEach-Object { $_.Variable }
+$assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ParameterAst] }, $true) | ForEach-Object { $_.Name }
+$hit = @($assigned | Where-Object { $_ -and $auto -contains $_.VariablePath.UserPath.ToLowerInvariant() } | ForEach-Object { "line $($_.Extent.StartLineNumber): `$$($_.VariablePath.UserPath)" })
+if ($hit.Count -gt 0) { Write-Host "FAIL  assigns an automatic variable: $($hit -join ', ')"; $bad++ }
+else { Write-Host 'ok    no automatic variable assigned' }
 $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Quote-Arg' }, $true)
 Invoke-Expression $f.Extent.Text
 # the reference: a C-runtime style parse of the quoted line (CommandLineToArgvW rules)

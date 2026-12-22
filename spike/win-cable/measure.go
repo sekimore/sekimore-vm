@@ -74,6 +74,7 @@ func cmdMeasure(args []string) error {
 	udpRates := fs.String("udp-rates", "100M,500M", "iperf3 -u -b rates")
 	scanTo := fs.Int("scan-to", 2048, "vsockscan host ports 1..N from each guest (0: skip)")
 	verbose := fs.Bool("v", false, "print every command and its output on stderr")
+	idle := fs.Int("idle", 60, "seconds of idle CPU sampling at the end, both VMs idle (0: skip)")
 	fs.Parse(args)
 	if *gwSock == "" || *znSock == "" || *out == "" {
 		return errors.New("measure: -gw-sock, -zone-sock and -out are required")
@@ -187,6 +188,7 @@ func cmdMeasure(args []string) error {
 	if pingOK == 0 {
 		m.row("cable.measure", "INFO", "not measured: no ping across the cable")
 		m.isolation(vms, *probes)
+		m.idleCPU(*idle)
 		m.relayCounters()
 		return m.result()
 	}
@@ -231,8 +233,32 @@ func cmdMeasure(args []string) error {
 	}
 
 	m.isolation(vms, *probes)
+	m.idleCPU(*idle)
 	m.relayCounters()
 	return m.result()
+}
+
+// idleCPU: the CPU of the host processes (both openvmm.exe, the relay) while both VMs sit idle,
+// with no traffic and no control command, and the frames that crossed the cable meanwhile.
+func (m *measurer) idleCPU(sec int) {
+	if sec <= 0 {
+		return
+	}
+	if len(m.pids) == 0 {
+		m.row("idle.cpu", "INFO", "not sampled: no -pids")
+		return
+	}
+	s0, err0 := readRelayStats(m.stats)
+	c0 := cpuSample(m.pids)
+	t0 := time.Now()
+	time.Sleep(time.Duration(sec) * time.Second)
+	cpu := cpuPercent(c0, cpuSample(m.pids), time.Since(t0))
+	frames := ""
+	if s1, err1 := readRelayStats(m.stats); err0 == nil && err1 == nil {
+		frames = fmt.Sprintf("; frames over the cable meanwhile: gw->zone %d, zone->gw %d",
+			s1.ABFrames-s0.ABFrames, s1.BAFrames-s0.BAFrames)
+	}
+	m.row("idle.cpu", "INFO", "%ds, both VMs idle: %s%s", sec, cpu, frames)
 }
 
 func (m *measurer) result() error {

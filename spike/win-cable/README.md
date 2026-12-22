@@ -40,6 +40,7 @@ cable the VMs' only link?
 | No NIC in either VM, and no route anywhere but the cable | `*.links`, `*.routes` |
 | Neither VM reaches this host's LAN address, the LAN gateway or a public IP, though the host reaches them. Each probe runs with a default route into the cable, so its packets do enter the cable | `*.deny.*`, `control.host-reaches.*` |
 | Over vsock, the only host port either VM can connect to is the cable's (ports 1-2048) | `*.vsock.scan`, `host.run-dir` |
+| CPU of both `openvmm.exe` and the relay with both VMs idle for 60 s, and the frames that crossed the cable meanwhile | `idle.cpu` |
 | The relay saw no malformed frame | `relay.bad-frames`, `relay.counters` |
 | What the machine has: edition, build, CPU, WHP / VMP / Hyper-V feature states, the OpenVMM version | header, `host.*`, `openvmm.version` |
 
@@ -53,18 +54,23 @@ Hyper-V as `host.feature.*` rows.
 Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 ```
 
+Get `openvmm.exe`: sign in to GitHub, open a green run of OpenVMM's CI on `main`
+(`github.com/microsoft/openvmm/actions`), and download the artifact `x64-windows-openvmm`
+(`aarch64-windows-openvmm` on arm64). Leave the zip in `Downloads`. Note the run's commit.
+
 Then, in a normal (non-elevated) PowerShell window:
 
 ```
 git clone https://github.com/sekimore/sekimore-vm.git
 cd sekimore-vm\spike\win-cable
 Set-ExecutionPolicy -Scope Process Bypass
-.\run.ps1 -OpenVmm C:\path\to\openvmm.exe
+.\run.ps1
 ```
 
 - You need Windows 11 x64 or arm64 (Home or Pro), git, and an `openvmm.exe` for the machine's
-  architecture, either from upstream CI or built yourself. Record its commit; the summary
-  records its `--version` and sha256.
+  architecture. The run finds it on `PATH`, next to `run.ps1`, or in `Downloads` (unpacked, or
+  the artifact's zip, which it unpacks into the work dir). `-OpenVmm` names another one. The
+  summary records its `--version` and sha256.
 - The run refuses to start in an elevated window.
 - It downloads into `%LOCALAPPDATA%\sekivm-spike` (`-Work` to change):
   - Go 1.25.14 (`go.dev/dl`, ~75 MB), unless `go.exe` is on PATH or `-Go` points to one. The
@@ -100,6 +106,7 @@ Knobs:
 | `-Mem` | 2G | memory per VM |
 | `-Cpus` | 2 | vCPUs per VM |
 | `-Dur` | 10 | seconds per iperf3 TCP run |
+| `-Idle` | 60 | seconds of idle CPU sampling at the end (0: skip) |
 | `-ProvisionTimeout` | 1500 | seconds for the provisioning boot |
 | `-BootTimeout` | 300 | seconds for the measured boot |
 | `-VsockBus` | `pcie:vsock` | OpenVMM's `--virtio-vsock-bus` |
