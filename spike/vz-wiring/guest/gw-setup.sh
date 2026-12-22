@@ -4,6 +4,10 @@
 # network namespace as lan0. Prints "SPIKE gw.ready=<uptime>" when every gateway has seeded its
 # allow list, "SPIKE gw.failed ..." otherwise.
 # Env (/etc/spike/env): SPIKE_VM GW_IMAGE WAN_MAC WIRES WIRE_<x>_N WIRE_<x>_MAC ALLOW_DOMAINS
+#   WIRE_<x>_EXTRA (optional: more domains for that wire only; HUMAN=1's person's rules)
+# SPIKE_TUNED=1 (IMAGE=1, Issue #24; set by the tuned image's sekimore-role.service): docker and
+# the gateway image are in the image already and vsock 22 is the image's own unit, so no apt, no
+# pull, no socat here; the WAN checks and the memory rows come after "ready".
 # shellcheck source=SCRIPTDIR/common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -16,12 +20,15 @@ finish() {
 trap finish EXIT
 fail() { res "$1" FAIL "$2"; exit 1; }
 
-say "gw.boot uptime=$(up)"
+TUNED=${SPIKE_TUNED:-0}
+[ "$TUNED" = 1 ] || say "gw.boot uptime=$(up)"   # tuned: sekimore-config said it, earlier
 
 # vsock 22 -> sshd: the Mac's way in (run.sh's spike-gw). gvproxy's network is not routable from
 # the Mac, and this works even when the WAN does not. socat is in the stock image.
 modprobe vmw_vsock_virtio_transport 2>/dev/null
-if systemd-run --unit=spike-vsock-22 -p Restart=always socat VSOCK-LISTEN:22,fork,reuseaddr TCP:127.0.0.1:22 >/dev/null 2>&1 \
+if [ "$TUNED" = 1 ]; then
+  :
+elif systemd-run --unit=spike-vsock-22 -p Restart=always socat VSOCK-LISTEN:22,fork,reuseaddr TCP:127.0.0.1:22 >/dev/null 2>&1 \
    && wait_for 10 systemctl is-active -q spike-vsock-22; then
   res vsock.listen PASS "socat on vsock 22"
 else
@@ -50,27 +57,38 @@ say "gw.wan_router=$wan_router"
 rconf=/run/systemd/resolve/resolv.conf; [ -f "$rconf" ] || rconf=/etc/resolv.conf
 res wan.dhcp PASS "$wan_if $wan_ip via $wan_router, mtu $(cat "/sys/class/net/$wan_if/mtu"), dns $(awk '/^nameserver/ { printf "%s ", $2 }' "$rconf")"
 # Name lookup and https apart, before apt: under a host VPN a failure here says which one broke
-if a=$(timeout 15 getent ahostsv4 deb.debian.org); then res wan.dns PASS "deb.debian.org -> $(echo "$a" | awk '{ print $1; exit }')"
-else res wan.dns FAIL "deb.debian.org did not resolve"; fi
-c=$(timeout 30 curl -sS -o /dev/null -w '%{http_code} in %{time_total}s' https://deb.debian.org/debian/ 2>&1 | tail -n 1)
-case $c in 200*) res wan.https PASS "https://deb.debian.org/debian/ $c" ;; *) res wan.https FAIL "https://deb.debian.org/debian/: $c" ;; esac
+wan_checks() {
+  if a=$(timeout 15 getent ahostsv4 deb.debian.org); then res wan.dns PASS "deb.debian.org -> $(echo "$a" | awk '{ print $1; exit }')"
+  else res wan.dns FAIL "deb.debian.org did not resolve"; fi
+  c=$(timeout 30 curl -sS -o /dev/null -w '%{http_code} in %{time_total}s' https://deb.debian.org/debian/ 2>&1 | tail -n 1)
+  case $c in 200*) res wan.https PASS "https://deb.debian.org/debian/ $c" ;; *) res wan.https FAIL "https://deb.debian.org/debian/: $c" ;; esac
+}
+[ "$TUNED" = 1 ] || wan_checks
 
-t=$(up)
-# iperf3: the server end of run.sh's cable measurement (gw-iperf.sh)
-apt_install docker.io docker-cli iperf3 || fail apt "apt-get install docker.io iperf3 failed"
-res apt PASS "docker.io iperf3 installed in $(since "$t")s"
+if [ "$TUNED" != 1 ]; then
+  t=$(up)
+  # iperf3: the server end of run.sh's cable measurement (gw-iperf.sh)
+  apt_install docker.io docker-cli iperf3 || fail apt "apt-get install docker.io iperf3 failed"
+  res apt PASS "docker.io iperf3 installed in $(since "$t")s"
+fi
 wait_for 120 docker info || fail dockerd "dockerd did not answer"
 res time.dockerd INFO "dockerd ready at $(up)s since boot"
 
 t=$(up)
-timeout 600 docker pull -q "$GW_IMAGE" >/dev/null || fail pull "docker pull $GW_IMAGE failed"
-res pull PASS "$GW_IMAGE in $(since "$t")s"
+if [ "$TUNED" = 1 ]; then
+  docker image inspect "$GW_IMAGE" >/dev/null 2>&1 || fail pull "$GW_IMAGE is not in the image's docker store"
+  res image PASS "$GW_IMAGE already in docker's store (no pull)"
+else
+  timeout 600 docker pull -q "$GW_IMAGE" >/dev/null || fail pull "docker pull $GW_IMAGE failed"
+  res pull PASS "$GW_IMAGE in $(since "$t")s"
+fi
 
 # conf <wire> <n>: the gateway config for one wire (same shape as spike/wiring/harness.sh)
 conf() {
   echo "name: spike-$1"
   echo "allow_domains:"
-  for d in $ALLOW_DOMAINS; do echo "  - $d"; done
+  ev=WIRE_${1}_EXTRA
+  for d in $ALLOW_DOMAINS ${!ev:-}; do echo "  - $d"; done
   cat <<YML
 block_domains: []
 allow_ips: []
@@ -106,6 +124,8 @@ for x in $WIRES; do
   res "wire.$x" PASS "$ifname ($mac) is lan0 10.100.$n.1/24 in gw-$x, $(nsenter -t "$pid" -n ip -o link show lan0 | grep -o 'mtu [0-9]*')"
 done
 
+res time.containers INFO "gateway containers started at $(up)s since boot"
+
 seeded() { docker logs "gw-$1" 2>&1 | grep -q 'Allow list seeded'; }
 for x in $WIRES; do
   t=$(up)
@@ -117,12 +137,22 @@ for x in $WIRES; do
   fi
 done
 
-while read -r name usage; do
-  res "mem.$name" INFO "$usage"
-done <<EOF
+mem_rows() {
+  while read -r name usage; do
+    res "mem.$name" INFO "$usage"
+  done <<EOF
 $(docker stats --no-stream --format '{{.Name}} {{.MemUsage}}')
 EOF
-res mem.vm INFO "$(free -m | awk '/^Mem:/ { print "used " $3 " MiB, buff/cache " $6 " MiB, available " $7 " MiB of " $2 }')"
+  res mem.vm INFO "$(free -m | awk '/^Mem:/ { print "used " $3 " MiB, buff/cache " $6 " MiB, available " $7 " MiB of " $2 }')"
+}
+[ "$TUNED" = 1 ] || mem_rows
 
 ready=1
-say "gw.ready=$(up)"
+if [ "$TUNED" = 1 ]; then
+  up > /run/sekimore/ready
+  say "gw.ready=$(up)"
+  wan_checks
+  mem_rows
+else
+  say "gw.ready=$(up)"
+fi

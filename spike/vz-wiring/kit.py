@@ -9,7 +9,7 @@ Runs on the macOS system python3 (3.9), standard library only.
   kit.py listen ADDR PORT
   kit.py gvproxy-config --sock S --token F --log-file F
   kit.py gvproxy-addrs   192.168.127.1 192.168.127.2 192.168.127.254 (gateway, gw VM, host)
-  kit.py launch --work W --vfkit PATH [--wan-sock S]
+  kit.py launch --work W --vfkit PATH [--wan-sock S] [--balloon-vfkit PATH] [--suspend-vfkit PATH]
   kit.py vms      gw app-a app-b ...
   kit.py wires    a:1 b:2 ... (wire:N, LAN 10.100.N.0/24)
 
@@ -17,7 +17,20 @@ SPIKE_WIRES="a" (env) keeps only those wires. SHARE=1 (env, Issue #4): app-a als
 folder share: vsock 2049 (nfsd) and 20048 (mountd), a virtio-fs dir (vm/app-a/vfs) for the timing
 comparison (not with SHARE_VIRTIOFS=0), guest/share/ and SHARE_* in its env. SYNC=1 (env, Issue
 #14): app-a also gets the sync agent on vsock 7000, guest/sync/ (and guest/share/hostile.sh) and
-SYNC_* in its env.
+SYNC_* in its env. NAMES=1 (env, Issue #5): every app VM also gets names-agent.py on vsock
+NAMES_VSOCK (7100), guest/names/ and NAMES_* in its env. MEM=1 (env, Issue #8): app-a gets a virtio-balloon device (and, with
+--balloon-vfkit, that vfkit and its REST socket run/app-a-rest.sock to set the balloon's target),
+app-b stays as it is (the control), app-c gets MEM_SMALL_MEM MiB and swap on zram; every app VM
+gets guest/mem-guest.sh; the launcher starts the VMs one at a time and writes the pid of each
+one's VirtualMachine process to run/<vm>.xpc.
+ONEVM=1 (env, Issue #29): no app VMs; the zone VM gets wires a (its sandbox container) and b (its
+trusted container), the solo VM wire c (one container: the baseline); guest/onevm/ and ONEVM's
+env; wire b's gateway also allows TRUSTED_ONLY; the VirtualMachine processes are recorded as with
+MEM=1. SUSPEND=1 (env, Issue #26): app-a runs the patched
+vfkit (--suspend-vfkit, vfkit-suspend.patch) with its REST socket run/app-a-rest.sock (POST
+/vm/save), its machine identifier in vm/app-a/machine-id and no virtio-rng (tart leaves the
+entropy device out of a VM it suspends; SUSPEND_RNG=1 keeps it); the launcher records each VM's
+VirtualMachine process as MEM=1 does.
 
 The gw VM's WAN NIC (Issue #12) is either gvproxy's user-space NAT (launch --wan-sock: vfkit
 virtio-net,unixSocketPath= to gvproxy's unixgram socket) or vz NAT (no --wan-sock).
@@ -26,6 +39,12 @@ The launcher is the one parent of every vfkit. A cable is one socketpair(AF_UNIX
 one end goes to the gw VM's vfkit as virtio-net fd=, the other to the app VM's vfkit. It starts
 the gw VM at once and the app VMs when run.sh creates run/start-apps; until then it holds the
 app ends of the cables. SIGTERM / SIGINT / SIGHUP stop every VM.
+
+SUSPEND=1: the launcher keeps its own copy of app-a's cable end. When app-a's vfkit has exited
+after a save and run/restore-app-a holds the path of the saved state, it starts app-a again with
+the same arguments (no ",create" on the EFI variable store), --restore-from that path and the same
+cable end, so the gw VM's NIC never sees a new cable. While app-a is suspended the launcher reads
+and drops what the gw VM sends on that cable (a cable with nobody at the far end).
 """
 
 import argparse
@@ -53,7 +72,45 @@ SHARE_PORTS = [2049, 20048]
 SYNC = os.environ.get("SYNC") == "1"
 SYNC_VM = "app-a"
 SYNC_PORT = 7000
+NAMES = os.environ.get("NAMES") == "1"
+# GITSYNC=1 (Issue #25): app-a is the sandbox VM, app-b the trusted VM; both get guest/sync/ (the
+# guest agent runs over ssh, --stdio) and one Mac folder over virtio-fs (vm/gitsync-vfs, mounted at
+# the same path in both); the sandbox VM serves NFS on vsock 2049 and the trusted VM reaches it
+# through the Mac (its own vsock 2049, guest-initiated, relayed to app-a's).
+GITSYNC = os.environ.get("GITSYNC") == "1"
+GITSYNC_ROLES = {"app-a": "sandbox", "app-b": "trusted"}
+GITSYNC_NFS = 2049
+GITSYNC_WATCH = 7999  # the fsmonitor hook's watcher in the sandbox VM, relayed the same way
+NAMES_VSOCK = int(os.environ.get("NAMES_VSOCK", "7100"))
 SYNC_REPO_URL = os.environ.get("SYNC_REPO_URL", "https://github.com/git/git.git")
+MEM = os.environ.get("MEM") == "1"
+# MEM=1: one VM per way of giving memory back, compared in the same run
+MEM_BALLOON_VM = "app-a"   # virtio-balloon (and free page reporting, if vz offers it)
+MEM_CONTROL_VM = "app-b"   # nothing: what the host keeps today
+MEM_SMALL_VM = "app-c"     # less memory, swap on zram in the guest
+# SUSPEND=1 (Issue #26): the zone VM that is suspended and resumed
+SUSPEND = os.environ.get("SUSPEND") == "1"
+SUSPEND_VM = "app-a"
+# the macOS process that holds a vz VM's memory (one per VM, child of launchd)
+XPC_PATTERN = "com.apple.Virtualization.VirtualMachine"
+# HUMAN=1 (Issue #9): wire b is the human VM's; its gateway also allows the person's domains
+HUMAN = os.environ.get("HUMAN") == "1"
+HUMAN_WIRE = "b"
+HUMAN_DOMAINS = os.environ.get("HUMAN_PERSON_DOMAINS", "www.debian.org").split()
+# IMAGE=1 (Issue #24): the VMs boot the tuned image directly (kernel + initrd from the image
+# cache, IMAGE_KERNEL and IMAGE_INITRD): root disk, config disk (a tar), data disk; no cloud-init.
+# Every VM gets the guest agent's vsock port.
+IMAGE = os.environ.get("IMAGE") == "1"
+GUEST_AGENT_VSOCK = 1024
+IMAGE_CMDLINE = "console=hvc0 root=/dev/vda rw quiet"
+# ONEVM=1 (Issue #29): one zone VM with two containers (one wire each) and a solo VM with one
+ONEVM = os.environ.get("ONEVM") == "1"
+ONEVM_VMS = {"zone": [("sandbox", "a"), ("trusted", "b")], "solo": [("solo", "c")]}
+# allowed on the trusted container's wire only: the gw VM tells the wires apart
+TRUSTED_WIRE = "b"
+TRUSTED_ONLY = os.environ.get("TRUSTED_ONLY", "www.debian.org")
+# the bench's npm install (guest/onevm/bench.sh)
+ONEVM_DOMAINS = ["registry.npmjs.org"]
 # Mid-size, for the stat walk and git status timings (~4,700 entries at depth 1).
 SHARE_REPO_URL = os.environ.get("SHARE_REPO_URL", "https://github.com/git/git.git")
 # Locally administered, fixed, so each guest finds its NICs by MAC.
@@ -100,22 +157,65 @@ DENIED = "cloud.debian.org"  # resolvable and reachable without the gateway
 
 
 def vm_names():
+    if ONEVM:
+        return ["gw"] + list(ONEVM_VMS)
     return ["gw"] + ["app-%s" % w for w in WIRES]
+
+
+def vm_wires(vm):
+    """the wires of a non-gw VM, in NIC order"""
+    if ONEVM:
+        return [w for _, w in ONEVM_VMS[vm]]
+    return [vm.split("-", 1)[1]]
 
 
 def sock_path(work, vm, port):
     return os.path.join(work, "run", "%s-%d.sock" % (vm, port))
 
 
+def restore_trigger(work, vm):
+    return os.path.join(work, "run", "restore-%s" % vm)
+
+
+def rest_sock(work, vm):
+    return os.path.join(work, "run", "%s-rest.sock" % vm)
+
+
+def vm_mem(vm):
+    if vm == "gw":
+        return os.environ.get("GW_MEM", "2048")
+    if MEM and vm == MEM_SMALL_VM:
+        return os.environ.get("MEM_SMALL_MEM", "1536")
+    if ONEVM:
+        return os.environ.get("ZONE_MEM" if vm == "zone" else "SOLO_MEM", "4096")
+    return os.environ.get("APP_MEM", "3072")
+
+
 def vsock_ports(vm):
+    if IMAGE:
+        return [22, GUEST_AGENT_VSOCK]
     if vm == "gw":
         return [22]  # ssh to the gw VM whatever its WAN is (gvproxy's network is not routable from the Mac)
-    ports = [22, 2222] if vm == "app-a" else [22]
+    ports = [22, 2222] if vm in ("app-a", "zone") else [22]
     if SHARE and vm == SHARE_VM:
         ports += SHARE_PORTS
     if SYNC and vm == SYNC_VM:
         ports += [SYNC_PORT]
+    if NAMES:
+        ports += [NAMES_VSOCK]
+    if GITSYNC and vm == "app-a":
+        ports += [GITSYNC_NFS, GITSYNC_WATCH]
     return ports
+
+
+def gitsync_vfs(work):
+    """The one Mac folder both GITSYNC VMs mount over virtio-fs."""
+    return os.path.join(work, "vm", "gitsync-vfs")
+
+
+def gitsync_relay_sock(work):
+    """Where the trusted VM's guest-initiated vsock 2049 arrives on the Mac (run.sh relays it)."""
+    return os.path.join(work, "run", "app-b-nfs.sock")
 
 
 def shell_env(pairs):
@@ -153,6 +253,53 @@ def user_data(vm, pubkey, files, script):
     return "#cloud-config\n" + json.dumps(cfg, indent=1) + "\n"
 
 
+def gw_env(gw_image):
+    """gw-setup.sh's env (/etc/spike/env)"""
+    env = [("SPIKE_VM", "gw"), ("GW_IMAGE", gw_image), ("WAN_MAC", MAC_WAN),
+           ("WIRES", " ".join(WIRES)), ("ALLOW_DOMAINS", " ".join(ALLOW_DOMAINS))]
+    for w, n in WIRES.items():
+        env += [("WIRE_%s_N" % w, n), ("WIRE_%s_MAC" % w, mac_gw(w))]
+    if HUMAN and HUMAN_WIRE in WIRES:
+        env += [("WIRE_%s_EXTRA" % HUMAN_WIRE, " ".join(HUMAN_DOMAINS))]
+    if ONEVM:
+        env = [(k, v + " " + " ".join(ONEVM_DOMAINS) if k == "ALLOW_DOMAINS" else v) for k, v in env]
+        env += [("WIRE_%s_EXTRA" % TRUSTED_WIRE, TRUSTED_ONLY)]
+    return env
+
+
+def image_config(args):
+    """IMAGE=1: the VM's config disk (vm/<vm>/config.tar), the tuned image's stand-in for the
+    cloud-init seed. vm.env: role, hostname, NICs by MAC (dhcp or a static address), DNS;
+    role.env: the role script's env; authorized_keys. See README "The contract"."""
+    vm = args.vm
+    if vm not in vm_names():
+        sys.exit("unknown vm %s" % vm)
+    d = os.path.join(args.work, "vm", vm, "config")
+    os.makedirs(d, exist_ok=True)
+    if vm == "gw":
+        # the WAN by DHCP (gvproxy or vz NAT); the cable NICs stay down until gw-setup.sh moves them
+        venv = [("SEKIMORE_ROLE", "gw"), ("SEKIMORE_HOSTNAME", "spike-gw"), ("SEKIMORE_NICS", "wan"),
+                ("SEKIMORE_NIC_wan_MAC", MAC_WAN), ("SEKIMORE_NIC_wan_ADDR", "dhcp"), ("SEKIMORE_DNS", "")]
+        renv = gw_env(args.gw_image)
+    else:
+        w = vm.split("-", 1)[1]
+        n = WIRES[w]
+        gw = "10.100.%d.1" % n
+        venv = [("SEKIMORE_ROLE", "app"), ("SEKIMORE_HOSTNAME", "spike-" + vm), ("SEKIMORE_NICS", "lan"),
+                ("SEKIMORE_NIC_lan_MAC", mac_app(w)), ("SEKIMORE_NIC_lan_ADDR", "10.100.%d.2/24" % n),
+                ("SEKIMORE_NIC_lan_GW", gw), ("SEKIMORE_DNS", gw)]
+        renv = [("SPIKE_VM", vm), ("LAN_MAC", mac_app(w)), ("GW", gw), ("ALLOWED", ALLOWED), ("DENIED", DENIED)]
+    with open(args.pubkey) as f:
+        pubkey = f.read().strip()
+    for name, data in (("vm.env", shell_env(venv)), ("role.env", shell_env(renv)), ("authorized_keys", pubkey + "\n")):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(data)
+    sys.path.insert(0, HERE)
+    import image  # noqa: E402 (only IMAGE=1 needs it)
+    image.write_config_disk(os.path.join(args.work, "vm", vm, "config.tar"),
+                            [(n, os.path.join(d, n)) for n in ("vm.env", "role.env", "authorized_keys")])
+
+
 def seed(args):
     vm = args.vm
     if vm not in vm_names():
@@ -164,10 +311,7 @@ def seed(args):
     common = file_entry("/opt/spike/common.sh", read(os.path.join(GUEST, "common.sh")), "0644")
     netdl = file_entry("/opt/spike/net-download.sh", read(os.path.join(GUEST, "net-download.sh")), "0755")
     if vm == "gw":
-        env = [("SPIKE_VM", "gw"), ("GW_IMAGE", args.gw_image), ("WAN_MAC", MAC_WAN),
-               ("WIRES", " ".join(WIRES)), ("ALLOW_DOMAINS", " ".join(ALLOW_DOMAINS))]
-        for w, n in WIRES.items():
-            env += [("WIRE_%s_N" % w, n), ("WIRE_%s_MAC" % w, mac_gw(w))]
+        env = gw_env(args.gw_image)
         files = [common, netdl,
                  file_entry("/opt/spike/gw-setup.sh", read(os.path.join(GUEST, "gw-setup.sh")), "0755"),
                  file_entry("/opt/spike/gw-iperf.sh", read(os.path.join(GUEST, "gw-iperf.sh")), "0755"),
@@ -176,6 +320,10 @@ def seed(args):
         net = {"version": 2, "ethernets": {
             # Only the WAN NIC: the cable NICs stay unconfigured until gw-setup.sh moves them.
             "wan": {"match": {"macaddress": MAC_WAN}, "dhcp4": True}}}
+    elif ONEVM:
+        if not args.hosts:
+            sys.exit("--hosts is required for the zone and solo VMs")
+        ud, net = onevm_seed(vm, pubkey, args, common)
     else:
         if not args.hosts:
             sys.exit("--hosts is required for app VMs")
@@ -207,6 +355,15 @@ def seed(args):
                 sys.exit("--sync-canary is required with SYNC=1")
             env += [("SYNC", "1"), ("SYNC_PORT", SYNC_PORT), ("SYNC_CANARY", args.sync_canary),
                     ("SYNC_CANARY_REL", args.sync_canary_rel), ("SYNC_REPO_URL", SYNC_REPO_URL)]
+        if GITSYNC and vm in GITSYNC_ROLES:
+            env += [("GITSYNC", "1"), ("GITSYNC_ROLE", GITSYNC_ROLES[vm]), ("GITSYNC_NFS", GITSYNC_NFS),
+                    ("GITSYNC_FIXTURE", os.environ.get("GITSYNC_FIXTURE", "real"))]
+        if NAMES:
+            env += [("NAMES", "1"), ("NAMES_VSOCK", NAMES_VSOCK), ("NAMES_PORTS", os.environ.get("NAMES_PORTS", "")),
+                    ("NAMES_POLL", os.environ.get("NAMES_POLL", "0.25"))]
+        if MEM:
+            env += [("MEM", "1"), ("MEM_ZRAM", "1" if vm == MEM_SMALL_VM else "0"),
+                    ("MEM_ZRAM_MIB", os.environ.get("MEM_ZRAM_MIB", "1024"))]
         files = [common, netdl,
                  file_entry("/opt/spike/app-setup.sh", read(os.path.join(GUEST, "app-setup.sh")), "0755"),
                  file_entry("/opt/spike/wiring-test.sh", read(WIRING_TEST), "0755"),
@@ -215,6 +372,10 @@ def seed(args):
                  file_entry("/opt/spike/dev/compose.yaml", read(os.path.join(GUEST, "dev", "compose.yaml")), "0644"),
                  file_entry("/opt/spike/dev/authorized_keys", (pubkey + "\n").encode(), "0644"),
                  file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
+        if NAMES:
+            for name, mode in (("names-agent.py", "0755"), ("names-setup.sh", "0755"), ("tiny-http.pl", "0644"),
+                               ("web.conf", "0644"), ("set.html", "0644")):
+                files.append(file_entry("/opt/spike/names/" + name, read(os.path.join(GUEST, "names", name)), mode))
         if share:
             for name, mode in (("share-setup.sh", "0755"), ("share-server.sh", "0755"), ("hostile.sh", "0755"),
                                ("workfs.c", "0644"), ("bench.py", "0755")):
@@ -224,6 +385,12 @@ def seed(args):
                 files.append(file_entry("/opt/spike/sync/" + name, read(os.path.join(GUEST, "sync", name)), mode))
             if not share:
                 files.append(file_entry("/opt/spike/share/hostile.sh", read(os.path.join(GUEST, "share", "hostile.sh")), "0755"))
+        if GITSYNC and vm in GITSYNC_ROLES:
+            for name in sorted(os.listdir(os.path.join(GUEST, "sync"))):
+                if name == "sync.py" or name.startswith("gitsync") or name.startswith("gitshare"):
+                    files.append(file_entry("/opt/spike/sync/" + name, read(os.path.join(GUEST, "sync", name)), "0755"))
+        if MEM:
+            files.append(file_entry("/opt/spike/mem-guest.sh", read(os.path.join(GUEST, "mem-guest.sh")), "0755"))
         ud = user_data(vm, pubkey, files, "/opt/spike/app-setup.sh")
         net = {"version": 2, "ethernets": {
             "lan": {"match": {"macaddress": mac_app(w)},
@@ -236,6 +403,45 @@ def seed(args):
         f.write("instance-id: spike-%s-%s\nlocal-hostname: spike-%s\n" % (vm, uuid.uuid4().hex[:8], vm))
     with open(os.path.join(out, "network-config"), "w") as f:
         f.write(json.dumps(net, indent=1) + "\n")
+
+
+def onevm_seed(vm, pubkey, args, common):
+    """ONEVM=1: the zone VM (or the solo VM) and the containers it makes (guest/onevm/)"""
+    conts = ONEVM_VMS[vm]
+    w0 = conts[0][1]
+    n0 = WIRES[w0]
+    spec = " ".join("%s,%s,%d" % (c, mac_app(w), WIRES[w]) for c, w in conts)
+    env = [("SPIKE_VM", vm), ("ZONE_CONTAINERS", spec), ("GW", "10.100.%d.1" % n0),
+           ("ALL_WIRES", " ".join(str(n) for n in WIRES.values())),
+           ("HOSTS", args.hosts), ("MAC_LISTEN_PORT", args.listen_port),
+           ("ALLOWED", ALLOWED), ("DENIED", DENIED), ("TRUSTED_ONLY", TRUSTED_ONLY),
+           ("DEV_VSOCK", "1" if 2222 in vsock_ports(vm) else "0"),
+           ("NESTED_IMAGE", os.environ.get("NESTED_IMAGE", "alpine:3.20")),
+           ("STRESS_SECS", os.environ.get("STRESS_SECS", "60")),
+           ("ZONE_IDMAP", os.environ.get("ZONE_IDMAP", "isolated"))]
+    # each container's limits (the solo one's too, so the bench compares like with like)
+    env += [(k, os.environ.get(k, d)) for k, d in CT_LIMITS]
+    files = [common, file_entry("/opt/spike/wiring-test.sh", read(WIRING_TEST), "0755"),
+             file_entry("/opt/spike/onevm/authorized_keys", (pubkey + "\n").encode(), "0644"),
+             file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
+    for name in ONEVM_FILES:
+        files.append(file_entry("/opt/spike/onevm/" + name, read(os.path.join(GUEST, "onevm", name)), "0755"))
+    ud = user_data(vm, pubkey, files, "/opt/spike/onevm/zone-setup.sh")
+    # only the bootstrap wire: zone-setup.sh passes every wire's NIC to its container
+    net = {"version": 2, "ethernets": {
+        "lan": {"match": {"macaddress": mac_app(w0)},
+                "addresses": ["10.100.%d.2/24" % n0],
+                "routes": [{"to": "default", "via": "10.100.%d.1" % n0}],
+                "nameservers": {"addresses": ["10.100.%d.1" % n0]}}}}
+    return ud, net
+
+
+# vCPUs of the zone and solo VMs; each container may use all of them (the same on all three, so
+# the bench compares the setups, not the CPU shares)
+ONEVM_CPUS = os.environ.get("ONEVM_CPUS", "4")
+CT_LIMITS = [("CT_MEM", "1536MiB"), ("CT_CPUS", ONEVM_CPUS), ("CT_PROCS", "4096"), ("CT_DISK", "4GiB")]
+ONEVM_FILES = ["zone-setup.sh", "zone-lib.sh", "zone-check.sh", "git-fixture.sh", "git-stress.sh",
+               "git-state.sh", "bench.sh"]
 
 
 def grow(args):
@@ -286,17 +492,36 @@ def gvproxy_config(sock, token, log_file):
     }
 
 
-def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock=""):
+def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit="", suspend_vfkit="", restore=""):
     """nic_fds: [(mac, fd or None)] in NIC order; None is the WAN: gvproxy's socket (wan_sock)
-    or else vz NAT."""
+    or else vz NAT. balloon_vfkit (MEM=1): the patched vfkit for the balloon VM. suspend_vfkit
+    (SUSPEND=1): the patched vfkit for the VM that is suspended; restore: its saved state."""
     d = os.path.join(work, "vm", vm)
     is_gw = vm == "gw"
     cpus = os.environ.get("GW_CPUS" if is_gw else "APP_CPUS", "2")
-    mem = os.environ.get("GW_MEM" if is_gw else "APP_MEM", "2048" if is_gw else "3072")
-    argv = [vfkit, "--cpus", cpus, "--memory", mem,
-            "--bootloader", "efi,variable-store=%s,create" % os.path.join(d, "efi-vars"),
-            "--device", "virtio-blk,path=%s" % os.path.join(d, "disk.raw"),
-            "--device", "virtio-blk,path=%s" % os.path.join(d, "seed.iso")]
+    if ONEVM and not is_gw:
+        cpus = ONEVM_CPUS
+    mem = vm_mem(vm)
+    balloon = MEM and vm == MEM_BALLOON_VM
+    if balloon and balloon_vfkit:
+        vfkit = balloon_vfkit
+    suspend = SUSPEND and vm == SUSPEND_VM
+    if suspend and suspend_vfkit:
+        vfkit = suspend_vfkit
+    if IMAGE:
+        # the kernel directly (no EFI, no GRUB); the disks in the contract's order, named for the guest
+        argv = [vfkit, "--cpus", cpus, "--memory", mem,
+                "--bootloader", "linux,kernel=%s,initrd=%s,cmdline=%s" % (
+                    os.environ["IMAGE_KERNEL"], os.environ["IMAGE_INITRD"], IMAGE_CMDLINE),
+                "--device", "virtio-blk,path=%s,deviceId=sekimore-root" % os.path.join(d, "root.raw"),
+                "--device", "virtio-blk,path=%s,deviceId=sekimore-config" % os.path.join(d, "config.tar"),
+                "--device", "virtio-blk,path=%s,deviceId=sekimore-data" % os.path.join(d, "data.raw")]
+    else:
+        # ",create" overwrites the store: a restore keeps the one the saved VM booted with
+        argv = [vfkit, "--cpus", cpus, "--memory", mem,
+                "--bootloader", "efi,variable-store=%s%s" % (os.path.join(d, "efi-vars"), "" if restore else ",create"),
+                "--device", "virtio-blk,path=%s" % os.path.join(d, "disk.raw"),
+                "--device", "virtio-blk,path=%s" % os.path.join(d, "seed.iso")]
     for mac, fd in nic_fds:
         if fd is None and wan_sock:
             # vfkit binds its own end (vfkit-<pid>-<rand>.sock) next to wan_sock and sends "VFKT"
@@ -305,8 +530,9 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock=""):
             argv += ["--device", "virtio-net,nat,mac=%s" % mac]
         else:
             argv += ["--device", "virtio-net,fd=%d,mac=%s" % (fd, mac)]
-    argv += ["--device", "virtio-serial,logFilePath=%s" % os.path.join(d, "serial.log"),
-             "--device", "virtio-rng"]
+    argv += ["--device", "virtio-serial,logFilePath=%s" % os.path.join(d, "serial.log")]
+    if not suspend or os.environ.get("SUSPEND_RNG") == "1":
+        argv += ["--device", "virtio-rng"]
     for port in vsock_ports(vm):
         # connect: the host connects to the unix socket, vfkit connects to the guest's port.
         argv += ["--device", "virtio-vsock,port=%d,socketURL=%s,connect" % (port, sock_path(work, vm, port))]
@@ -314,10 +540,64 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock=""):
         # only for the timing comparison: a Mac directory the VM mounts with virtio-fs
         # (vfkit's syntax from memory; SHARE_VIRTIOFS=0 leaves it out if app-a will not start)
         argv += ["--device", "virtio-fs,sharedDir=%s,mountTag=spike-vfs" % os.path.join(d, "vfs")]
+    if GITSYNC and vm in GITSYNC_ROLES:
+        # one Mac folder in both VMs (the single-copy candidate); vfkit's syntax as SHARE=1 uses it
+        argv += ["--device", "virtio-fs,sharedDir=%s,mountTag=spike-gitvfs" % gitsync_vfs(work)]
+        if vm == "app-b" and os.environ.get("GITSYNC_NFS_RELAY", "1") == "1":
+            # no "connect": the guest connects to the host's CID 2 port 2049 and vfkit connects to
+            # this socket, which run.sh relays to app-a's (from memory: the Mac run tells;
+            # GITSYNC_NFS_RELAY=0 leaves it out if app-b will not start)
+            argv += ["--device", "virtio-vsock,port=%d,socketURL=%s" % (GITSYNC_NFS, gitsync_relay_sock(work)),
+                     "--device", "virtio-vsock,port=%d,socketURL=%s" % (GITSYNC_WATCH, os.path.join(work, "run", "app-b-watch.sock"))]
+    if balloon:
+        # vfkit 0.6.4 adds the device but cannot change its target; the patched build
+        # (vfkit-balloon.patch) can, through its REST socket
+        argv += ["--device", "virtio-balloon"]
+        if balloon_vfkit:
+            argv += ["--restful-uri", "unix://" + rest_sock(work, vm)]
+    if suspend and suspend_vfkit:
+        # the patched vfkit (vfkit-suspend.patch): POST /vm/save on its REST socket; the same
+        # machine identifier at every start, which a restore needs
+        argv += ["--restful-uri", "unix://" + rest_sock(work, vm), "--machine-id", os.path.join(d, "machine-id")]
+        if restore:
+            argv += ["--restore-from", restore]
     if os.environ.get("SPIKE_GUI") == "1":
         argv += ["--device", "virtio-gpu,width=1024,height=768",
                  "--device", "virtio-input,keyboard", "--gui"]
     return argv
+
+
+def xpc_pids():
+    try:
+        out = subprocess.run(["pgrep", "-f", XPC_PATTERN], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=10).stdout.decode()
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return set(int(x) for x in out.split() if x.isdigit())
+
+
+def record_xpc(run, vm, before, proc, claimed, timeout=30):
+    """MEM=1, SUSPEND=1: the VirtualMachine process that appeared after starting this VM's vfkit (VMs are
+    started one at a time) -> run/<vm>.xpc and claimed. Nothing is written when none or several
+    appear (False)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline and proc.poll() is None:
+        new = sorted(xpc_pids() - before)
+        if len(new) == 1:
+            time.sleep(1)  # a second one appearing too makes it ambiguous
+            new = sorted(xpc_pids() - before)
+        if len(new) == 1:
+            with open(os.path.join(run, vm + ".xpc"), "w") as f:
+                f.write("%d\n" % new[0])
+            claimed.add(new[0])
+            log("%s: VirtualMachine process %d" % (vm, new[0]))
+            return True
+        if len(new) > 1:
+            log("%s: several new VirtualMachine processes %s, none recorded" % (vm, new))
+            return False
+        time.sleep(0.5)
+    log("%s: no new VirtualMachine process within %ds" % (vm, timeout))
+    return False
 
 
 def cable():
@@ -332,6 +612,28 @@ def cable():
     return a, b
 
 
+def drain(s):
+    """Reads and drops every frame waiting on the socket s, without blocking (MSG_DONTWAIT: the
+    socket's own flags stay as they are, its other copies are a vfkit's): the count."""
+    n = 0
+    while n < 100000:
+        try:
+            s.recv(65536, socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            break
+        except OSError:
+            break
+        n += 1
+    return n
+
+
+def unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 def log(msg):
     sys.stdout.write("%s kit.py: %s\n" % (time.strftime("%H:%M:%S"), msg))
     sys.stdout.flush()
@@ -343,6 +645,11 @@ def launch(args):
     os.makedirs(run, exist_ok=True)
     go = os.path.join(run, "start-apps")
     cables = {w: cable() for w in WIRES}  # (gw end, app end)
+    # SUSPEND=1: the launcher's own copy of the suspended VM's cable end, for its restarts
+    held = {}
+    if SUSPEND and SUSPEND_VM in vm_names():
+        held[SUSPEND_VM] = cables[SUSPEND_VM.split("-", 1)[1]][1].dup()
+    dropped = {}
     stop = []
 
     def on_signal(signum, _frame):
@@ -353,29 +660,44 @@ def launch(args):
         signal.signal(s, on_signal)
 
     procs = {}
+    claimed = set()  # MEM=1, SUSPEND=1, ONEVM=1, IMAGE=1: VirtualMachine processes recorded for earlier VMs
+    xpc_lost = []
+    track = MEM or SUSPEND or ONEVM or IMAGE
 
-    def start(vm):
+    def start(vm, restore=""):
         if vm == "gw":
             ends = [(MAC_WAN, None)] + [(mac_gw(w), cables[w][0]) for w in WIRES]
+        elif restore:
+            ends = [(mac_app(vm.split("-", 1)[1]), held[vm])]
         else:
-            w = vm.split("-", 1)[1]
-            ends = [(mac_app(w), cables[w][1])]
+            ends = [(mac_app(w), cables[w][1]) for w in vm_wires(vm)]
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
         fds = [fd for _, fd in nic_fds if fd is not None]
-        argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock)
-        with open(os.path.join(run, vm + ".cmd"), "w") as f:
+        argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock, args.balloon_vfkit, args.suspend_vfkit, restore)
+        before = (xpc_pids() | claimed) if track else set()
+        with open(os.path.join(run, vm + ".cmd"), "w" if not restore else "a") as f:
             f.write(" ".join(argv) + "\n")
         out = open(os.path.join(run, vm + ".vfkit.log"), "ab")
+        t0 = time.time()
         p = subprocess.Popen(argv, pass_fds=fds, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         out.close()
+        # IMAGE=1: boot-to-ready is measured from here (image.py wait --t0)
+        with open(os.path.join(run, vm + ".t0"), "w") as f:
+            f.write("%.3f\n" % t0)
         procs[vm] = p
         with open(os.path.join(run, vm + ".pid"), "w") as f:
             f.write("%d\n" % p.pid)
-        # The child has its own copies now.
+        # The child has its own copies now (the launcher keeps its copy of a held end).
         for _, s in ends:
-            if s is not None:
+            if s is not None and not restore:
                 s.close()
-        log("started %s pid %d fds %s" % (vm, p.pid, fds))
+        log("%s %s pid %d fds %s" % ("restored" if restore else "started", vm, p.pid, fds))
+        if track:
+            if xpc_lost:
+                log("%s: not looking for its VirtualMachine process (an earlier VM's was not found)" % vm)
+            elif not record_xpc(run, vm, before, p, claimed):
+                # its process may still appear, while the next VM starts: then no later VM is sure
+                xpc_lost.append(vm)
 
     start("gw")
     pending = [vm for vm in vm_names() if vm != "gw"]
@@ -389,6 +711,25 @@ def launch(args):
             if vm not in exited and p.poll() is not None:
                 exited.add(vm)
                 log("%s exited with %d" % (vm, p.returncode))
+        for vm in held:
+            if vm not in exited:
+                continue
+            # suspended (or stopped): drop what the gw VM sends, then restart when asked
+            dropped[vm] = dropped.get(vm, 0) + drain(held[vm])
+            trig = restore_trigger(work, vm)
+            if os.path.exists(trig):
+                state = read(trig).decode().strip()
+                os.unlink(trig)
+                if not state:
+                    # an empty path would boot it fresh: a new store and a closed cable end
+                    log("%s: %s is empty, not restored" % (vm, trig))
+                    continue
+                log("%s: restore from %s (%d frames from the gw VM dropped while it was down)" % (vm, state, dropped.pop(vm, 0)))
+                for port in vsock_ports(vm):
+                    unlink_quiet(sock_path(work, vm, port))  # a vfkit killed hard leaves them
+                unlink_quiet(rest_sock(work, vm))
+                exited.discard(vm)
+                start(vm, restore=state)
         if len(exited) == len(procs) and (not pending or "gw" in exited):
             break
         time.sleep(0.5)
@@ -427,6 +768,8 @@ def main():
     lp.add_argument("--work", required=True)
     lp.add_argument("--vfkit", required=True)
     lp.add_argument("--wan-sock", default="")
+    lp.add_argument("--balloon-vfkit", default="")
+    lp.add_argument("--suspend-vfkit", default="")
     gc = sub.add_parser("gvproxy-config")
     for a in ("--sock", "--token", "--log-file"):
         gc.add_argument(a, required=True)
@@ -434,11 +777,18 @@ def main():
     li.add_argument("addr")
     li.add_argument("port")
     sub.add_parser("gvproxy-addrs")
+    ic = sub.add_parser("image-config")
+    ic.add_argument("--work", required=True)
+    ic.add_argument("--vm", required=True)
+    ic.add_argument("--pubkey", required=True)
+    ic.add_argument("--gw-image", default="")
     sub.add_parser("vms")
     sub.add_parser("wires")
     args = ap.parse_args()
     if args.cmd == "seed":
         seed(args)
+    elif args.cmd == "image-config":
+        image_config(args)
     elif args.cmd == "grow":
         grow(args)
     elif args.cmd == "launch":

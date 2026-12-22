@@ -11,14 +11,19 @@ The same file runs in the VM (the agent) and is imported by the host process (fo
     deleted file is moved into a history directory, never unlinked.
   * Conn: length-prefixed JSON frames plus raw byte streams of a declared size, over any pair of
     fds (a vsock / unix socket, or a child's stdin/stdout), with a time limit on every read.
-  * agent: serves one VM's folders to the host: scan (with sha256), get, put, delete, mkdir, rmdir.
-    It is untrusted by the host: folders.py validates everything it sends.
+  * agent: serves one VM's folders to the host: scan (with sha256), get, puts, delete, mkdir, rmdir,
+    and wait (answered on a change notification, a timeout, or the host's next request). It is
+    untrusted by the host: folders.py validates everything it sends.
+  * Inotify: change notifications on Linux (ctypes, no package), a hint to scan now: every decision
+    still comes from a scan.
 
   sync.py agent --base /srv/work --trash /srv/sync-trash (--vsock PORT | --unix PATH | --stdio) [--timeout S]
   sync.py manifest DIR [--exclude NAME ...]   JSON {path: [type, sha256, exec]} (the tests' oracle)
 """
 
 import argparse
+import contextlib
+import ctypes
 import errno
 import functools
 import hashlib
@@ -29,12 +34,13 @@ import select
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
 import unicodedata
 
-PROTO = 1
+PROTO = 2
 TMP_PREFIX = ".sekimore-sync-"
 MAX_FRAME = 64 << 20
 # deeper JSON is refused whether or not this Python's json can parse it (a protocol frame is at
@@ -144,6 +150,147 @@ def excluded(path, names=DEFAULT_EXCLUDE, subtrees=()):
     return False
 
 
+# ---- git directories (Issue #25, options.git = aware) -----------------------------------------------
+
+# what a git directory holds at its top level (a submodule's name under modules/ ends before one)
+GITDIR_NAMES = frozenset(("HEAD", "objects", "refs", "packed-refs", "index", "config", "hooks", "info", "logs",
+                          "description", "modules", "worktrees", "branches", "FETCH_HEAD", "ORIG_HEAD",
+                          "COMMIT_EDITMSG", "shallow", "commondir", "gitdir", "lfs", "MERGE_HEAD", "rebase-merge",
+                          "rebase-apply", "sequencer", "AUTO_MERGE", "REBASE_HEAD", "CHERRY_PICK_HEAD"))
+_HEX = frozenset("0123456789abcdef")
+
+
+def _hex(s, n):
+    return len(s) in n and set(s) <= _HEX
+
+
+def git_class(path):
+    """How the git-aware sync treats a path: None (not inside a .git directory: synced as any file),
+    or (kind, root, top): root is the git directory holding it (".git", ".git/modules/<name>",
+    ".git/worktrees/<id>", at any depth), top the outermost of those (".../.git"). Kinds:
+      object  a loose object or a pack (.pack, .idx): immutable, copied to the side that lacks it
+              (also after a gc there), never deleted (each side gc's its own), except when the
+              repository itself goes
+      ref     HEAD, refs/** (loose refs): synced only when the objects are and no lock is held; when
+              both sides moved one, a fast-forward wins and anything else is reported, not
+              overwritten; a loose ref gone on one side because it was packed there (gc) stays
+      packed  packed-refs: copied only to a side that has none (a new clone); after that each side
+              keeps its own (a whole-file sync of it moved refs back and let gc prune commits)
+      meta    directories, a worktree's commondir and gitdir, shallow: synced as any file (the host
+              syncs commondir only when it is "../..", any other meta file not at all)
+      local   everything else (index, *.lock, config, hooks, logs, info, FETCH_HEAD, ORIG_HEAD, rebase
+              state, temp objects, commit-graph, refs/sync-conflict/**, refs/stash): never synced,
+              each side keeps its own. config and hooks never cross (at any depth): they run
+              commands; nor does a submodule named like a part of a git directory (config, hooks...)
+    A `.git` that is the last component is None: the directory is synced as any entry; the host
+    syncs a .git file (a worktree's or submodule's) only when it points to a git directory in the
+    folder."""
+    comps = path.split("/")
+    i = len(comps) - 2
+    while i >= 0 and fold(comps[i]) != ".git":
+        i -= 1
+    if i < 0:
+        return None
+    top = "/".join(comps[:i + 1])
+    root = list(comps[:i + 1])
+    rest = comps[i + 1:]
+    head = rest[:rest.index("refs")] if "refs" in rest else rest  # a branch may be named "config"
+    if head and head[-1] in ("config", "config.worktree", "commondir") or "hooks" in head:
+        if not (len(rest) == 3 and rest[0] == "worktrees" and rest[2] == "commondir"):
+            return ("local", top, top)  # they run commands, or point git at another config
+    while rest and rest[0] in ("modules", "worktrees"):
+        if rest[0] == "worktrees":
+            if len(rest) < 3:
+                return ("meta", "/".join(root), top)
+            root += rest[:2]
+            rest = rest[2:]
+            if rest in (["commondir"], ["gitdir"]):
+                return ("meta", "/".join(root), top)
+            break
+        j = 1
+        while j < len(rest) and rest[j] not in GITDIR_NAMES:
+            j += 1
+        if len(rest) == 1 or j == len(rest):
+            return ("meta", "/".join(root), top)  # modules/, or a directory on the way to a module's
+        if j == 1:
+            return ("local", "/".join(root), top)  # a module named like a part of a git directory
+        root += rest[:j]
+        rest = rest[j:]
+    r = "/".join(root)
+    last = rest[-1]
+    if last.endswith(".lock") or last.startswith("tmp_") or last.startswith("incoming-"):
+        return ("local", r, top)
+    if rest[0] == "objects":
+        if len(rest) == 1:
+            return ("meta", r, top)
+        if _hex(rest[1], (2,)):
+            return ("meta" if len(rest) == 2 else "object" if len(rest) == 3 and _hex(rest[2], (38, 62)) else "local", r, top)
+        if rest[1] == "pack":
+            if len(rest) == 2:
+                return ("meta", r, top)
+            if len(rest) == 3 and last.startswith("pack-") and (last.endswith(".pack") or last.endswith(".idx")):
+                return ("object", r, top)
+        return ("local", r, top)
+    if rest[0] == "refs":
+        if len(rest) > 1 and rest[1] == "sync-conflict" or rest == ["refs", "stash"]:
+            return ("local", r, top)
+        return ("ref", r, top)
+    if rest == ["HEAD"]:
+        return ("ref", r, top)
+    if rest == ["packed-refs"]:
+        return ("packed", r, top)
+    if rest == ["shallow"]:
+        return ("meta", r, top)
+    return ("local", r, top)
+
+
+def git_common(path):
+    """The common git directory of a path's git directory (a worktree's is its repository's)."""
+    _, root, top = git_class(path)
+    return top if root.startswith(top + "/worktrees/") else root
+
+
+def _packed(path, limit=64 << 20):
+    """{ref name: sha} of a packed-refs file (empty when it is missing or unreadable)."""
+    out = {}
+    try:
+        with open(path, "rb") as f:
+            b = f.read(limit)
+    except OSError:
+        return out
+    for line in b.decode("utf-8", "replace").splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and _hex(parts[0], (40, 64)) and parts[1].startswith("refs/"):
+            out[parts[1].strip()] = parts[0]
+    return out
+
+
+def _small(path, limit=4096):
+    """A small text file's content, stripped; None when it is missing, too big or not UTF-8."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(limit + 1)
+        return b.decode("utf-8").strip() if len(b) <= limit else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def git_run(args, gitdir, worktree=None, timeout=60):
+    """(rc, stdout) of git on one git directory, ignoring system and global config, with no
+    fsmonitor (it would run a command named in the repository's config)."""
+    env = dict(os.environ, GIT_DIR=gitdir, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", LC_ALL="C")
+    env.pop("GIT_WORK_TREE", None)
+    if worktree:
+        env["GIT_WORK_TREE"] = worktree
+    try:
+        p = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "safe.directory=*"] + list(args),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env=env, timeout=timeout, cwd=worktree or gitdir)
+        return p.returncode, p.stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 127, ""
+
+
 # ---- the tree -------------------------------------------------------------------------------------
 
 def key_of(rec):
@@ -193,6 +340,22 @@ class Tree:
         self.readonly = readonly
         self.fsync = fsync
         self.cache = {}
+        self.lock = None  # a lock file's path: every process that writes this tree holds it
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Check-then-replace as one step across processes (two host processes write one folder:
+        the relay between two VMs)."""
+        if self.lock is None:
+            yield
+            return
+        import fcntl
+        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT | O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
     def close(self):
         os.close(self.fd)
@@ -234,8 +397,10 @@ class Tree:
     # -- reading
 
     def _hash(self, dfd, name, st):
-        """sha256 of a regular file, or None when it changed while being read. PermissionError
-        when it cannot be read at all."""
+        """sha256 of a regular file, or None when it changed since st (the scan's stat) or while
+        being read: its size, mtime and ctime must be the same before, at the open and after, so a
+        record never pairs one version's ctime with another's contents. PermissionError when it
+        cannot be read at all."""
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC, dir_fd=dfd)
         except PermissionError:
@@ -244,7 +409,8 @@ class Tree:
             return None
         try:
             st1 = os.fstat(fd)
-            if not stat.S_ISREG(st1.st_mode) or st1.st_ino != st.st_ino:
+            ver = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if not stat.S_ISREG(st1.st_mode) or (st1.st_ino, st1.st_size, st1.st_mtime_ns, st1.st_ctime_ns) != ver:
                 return None
             h = hashlib.sha256()
             while True:
@@ -253,7 +419,7 @@ class Tree:
                     break
                 h.update(b)
             st2 = os.fstat(fd)
-            if (st2.st_size, st2.st_mtime_ns) != (st1.st_size, st1.st_mtime_ns):
+            if (st2.st_ino, st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns) != ver:
                 return None
             return h.hexdigest()
         finally:
@@ -262,7 +428,7 @@ class Tree:
     def _rec(self, dfd, name, path, st):
         m = st.st_mode
         if stat.S_ISDIR(m):
-            return ["d", 0, 0, 0, False, None]
+            return ["d", 0, 0, 0, False, None, 0]
         if stat.S_ISREG(m):
             ck = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             c = self.cache.get(path)
@@ -272,23 +438,26 @@ class Tree:
                 try:
                     sha = self._hash(dfd, name, st)
                 except PermissionError:
-                    return ["u", 0, st.st_mtime_ns, st.st_ino, False, None]
+                    return ["u", 0, st.st_mtime_ns, st.st_ino, False, None, st.st_ctime_ns]
                 if sha is not None:
                     self.cache[path] = (ck, sha)
-            return ["f", st.st_size, st.st_mtime_ns, st.st_ino, bool(m & 0o100), sha]
+            return ["f", st.st_size, st.st_mtime_ns, st.st_ino, bool(m & 0o100), sha, st.st_ctime_ns]
         if stat.S_ISLNK(m):
-            return ["l", 0, st.st_mtime_ns, st.st_ino, False, None]
-        return ["o", 0, st.st_mtime_ns, st.st_ino, bool(m & 0o7000), None]
+            return ["l", 0, st.st_mtime_ns, st.st_ino, False, None, st.st_ctime_ns]
+        return ["o", 0, st.st_mtime_ns, st.st_ino, bool(m & 0o7000), None, st.st_ctime_ns]
 
-    def scan(self, names=DEFAULT_EXCLUDE, subtrees=(), limit=2000000):
-        """{path: [type, size, mtime_ns, ino, exec, sha256]}: f file, d dir, l link, o other,
-        u unreadable. Links are listed, never followed; a file whose sha256 is None was changing."""
+    def scan(self, names=DEFAULT_EXCLUDE, subtrees=(), limit=2000000, on_dir=None):
+        """{path: [type, size, mtime_ns, ino, exec, sha256, ctime_ns]}: f file, d dir, l link, o
+        other, u unreadable. Links are listed, never followed; a file whose sha256 is None was
+        changing. on_dir(dfd) is called for every directory listed (a change-notification watch)."""
         out = {}
         todo = [[]]
         while todo:
             comps = todo.pop()
             try:
                 dfd = self.opendir(comps)
+                if on_dir is not None:
+                    on_dir(dfd)
             except OSError as e:
                 if not comps:
                     raise
@@ -371,8 +540,11 @@ class Tree:
 
     # -- writing (every one compare-and-swap against expect, a key or None)
 
-    def write(self, path, chunks, size, sha, exe, expect, hist):
-        """Install a file atomically. chunks is consumed to the end in every case."""
+    def write(self, path, chunks, size, sha, exe, expect, hist, dirs=None, replace=False):
+        """Install a file atomically. chunks is consumed to the end in every case. With dirs (a
+        set), the directory is not fsynced here but added to it: the caller fsyncs each once
+        (fsync_dirs) before it reports the batch done. replace (a git ref, its lock held): renamed
+        over the old one, as git does, so the ref is never missing; no copy kept."""
         comps = path.split("/")
         dfd = None
         tmp = None
@@ -400,26 +572,33 @@ class Tree:
                 os.close(fd)
             if n != size or h.hexdigest() != sha:
                 raise Changed("content does not match its sha256 (%d of %d bytes)" % (n, size))
-            if self.current(dfd, comps[-1]) != expect:
-                raise Changed("the target changed since the scan")
-            with self.writable(dfd):
-                if expect is not None:
-                    hist.keep(dfd, comps[-1], path)
-                # link, not rename: a file saved there since the check is never replaced
-                try:
-                    os.link(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
-                    os.unlink(tmp, dir_fd=dfd)
-                except FileExistsError:
-                    raise Changed("the target was written meanwhile")
-                except OSError as e:
-                    if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
-                        raise
-                    # no hard links on this file system: rename, after one more check
-                    if self.current(dfd, comps[-1]) is not None:
+            with self.locked():  # check and replace as one step for every writer
+                if self.current(dfd, comps[-1]) != expect:
+                    raise Changed("the target changed since the scan")
+                with self.writable(dfd):
+                    if replace:
+                        os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
+                        tmp = None
+                    elif expect is not None:
+                        hist.keep(dfd, comps[-1], path)
+                    # link, not rename: a file saved there since the check is never replaced
+                    try:
+                        if tmp is not None:
+                            os.link(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+                            os.unlink(tmp, dir_fd=dfd)
+                    except FileExistsError:
                         raise Changed("the target was written meanwhile")
-                    os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
+                    except OSError as e:
+                        if e.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+                            raise
+                        # no hard links on this file system: rename, after one more check
+                        if self.current(dfd, comps[-1]) is not None:
+                            raise Changed("the target was written meanwhile")
+                        os.rename(tmp, comps[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
             tmp = None
-            if self.fsync:
+            if dirs is not None:
+                dirs.add(tuple(comps[:-1]))
+            elif self.fsync:
                 os.fsync(dfd)
         finally:
             for _ in chunks:  # drain: the stream must stay in step
@@ -433,14 +612,29 @@ class Tree:
             if dfd is not None:
                 os.close(dfd)
 
+    def fsync_dirs(self, dirs):
+        """fsync each directory written by a batch (see write), once."""
+        if self.fsync:
+            for comps in dirs:
+                try:
+                    dfd = self.opendir(list(comps))
+                except OSError:
+                    continue  # gone since: nothing of it left to make durable
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+        dirs.clear()
+
     def delete(self, path, expect, hist):
         comps = path.split("/")
         dfd = self.opendir(comps[:-1])
         try:
-            if self.current(dfd, comps[-1]) != expect:
-                raise Changed("the target changed since the scan")
-            with self.writable(dfd):
-                hist.keep(dfd, comps[-1], path)
+            with self.locked():
+                if self.current(dfd, comps[-1]) != expect:
+                    raise Changed("the target changed since the scan")
+                with self.writable(dfd):
+                    hist.keep(dfd, comps[-1], path)
         finally:
             os.close(dfd)
 
@@ -448,6 +642,8 @@ class Tree:
         """path -> "<stem>.sync-conflict-<stamp>-<who><ext>" in the same directory."""
         comps = path.split("/")
         dfd = self.opendir(comps[:-1])
+        lk = self.locked()
+        lk.__enter__()
         try:
             if self.current(dfd, comps[-1]) != expect:
                 raise Changed("the target changed since the scan")
@@ -465,6 +661,7 @@ class Tree:
                 os.rename(comps[-1], new, src_dir_fd=dfd, dst_dir_fd=dfd)
             return "/".join(comps[:-1] + [new])
         finally:
+            lk.__exit__(None, None, None)
             os.close(dfd)
 
     def mkdir(self, path):
@@ -645,6 +842,124 @@ class Conn:
             self._write(c)
 
 
+def readable(conn, extra, timeout):
+    """Which of conn and the fds in extra have input, waiting up to timeout seconds (None: no
+    limit): (conn ready, [extra fds ready]). Bytes conn already buffered count as input."""
+    if conn.buf:
+        return True, []
+    r = select.select([conn.rfd] + list(extra), [], [], timeout)[0]
+    return conn.rfd in r, [fd for fd in extra if fd in r]
+
+
+# ---- change notifications -------------------------------------------------------------------------
+
+class Inotify:
+    """Linux change notifications, through ctypes (no package to install). Only a hint that something
+    changed: the caller then scans, and every decision comes from the scan. A watch is added for each
+    directory a scan lists (through /proc/self/fd/N of the fd the scan opened without following a
+    link, so the watch is on that very directory; IN_DONT_FOLLOW would refuse the /proc link itself),
+    and removed when a scan no longer lists it. Events are kept per folder (key) until that folder's
+    next scan: one folder's scan never swallows another's change. Excluded names (.git, temp files)
+    do not count; IN_Q_OVERFLOW counts for every folder."""
+
+    MASK = (0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800)  # MODIFY ATTRIB CLOSE_WRITE MOVED_FROM/TO CREATE DELETE DELETE_SELF MOVE_SELF
+    ONLYDIR = 0x01000000
+    OVERFLOW = 0x4000
+    IGNORED = 0x8000
+    EV = struct.Struct("iIII")
+    ANY = None  # a pending event whose folder is not known (yet): any scan clears it
+
+    def __init__(self, names=DEFAULT_EXCLUDE):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        fd = self.libc.inotify_init1(os.O_NONBLOCK | O_CLOEXEC)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.fd = fd
+        self.names = tuple(names)
+        self.key_names = {}  # key: the excluded names its scans use (a git-aware folder keeps .git)
+        self.wds = {}  # key (a folder): set of watch descriptors its last scan listed
+        self.owner = {}  # watch descriptor: keys
+        self.pending = set()  # keys with an event since their last scan began
+        self.scanning = None
+        self.seen = None
+        self.failed = {}  # key: a directory of its last scan got no watch (ENOSPC: keep polling)
+
+    def close(self):
+        os.close(self.fd)
+
+    def begin(self, key):
+        """Before a scan of key: what is queued for it happened before the scan, so the scan sees it."""
+        self.drain()
+        self.pending.discard(key)
+        self.pending.discard(self.ANY)
+        self.scanning = key
+        self.seen = set()
+        self.failed[key] = False
+
+    def adder(self, key):
+        def add(dfd):
+            wd = self.libc.inotify_add_watch(self.fd, b"/proc/self/fd/%d" % dfd, self.MASK | self.ONLYDIR)
+            if wd < 0:
+                self.failed[key] = True
+            else:
+                self.seen.add(wd)
+        return add
+
+    @property
+    def ok(self):
+        """Every folder scanned so far has a watch on each of its directories."""
+        return bool(self.wds) and not any(self.failed.values())
+
+    def end(self, key):
+        """After a scan of key: drop the watches of directories it no longer has."""
+        self.drain()  # events of watches this scan added are attributed while it is the scanning one
+        old = self.wds.get(key, set())
+        self.wds[key] = self.seen
+        self.owner = {}
+        for k, v in self.wds.items():
+            for wd in v:
+                self.owner.setdefault(wd, set()).add(k)
+        for wd in old - self.seen:
+            if wd not in self.owner:
+                self.libc.inotify_rm_watch(self.fd, wd)
+        self.scanning = None
+        self.seen = None
+
+    def drain(self):
+        """Reads the queued events; True when a folder has one pending."""
+        while True:
+            try:
+                b = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            if not b:
+                break
+            i = 0
+            while i + self.EV.size <= len(b):
+                wd, mask, _, n = self.EV.unpack_from(b, i)
+                name = b[i + self.EV.size:i + self.EV.size + n].rstrip(b"\0").decode("utf-8", "surrogateescape")
+                i += self.EV.size + n
+                if mask & self.OVERFLOW:
+                    self.pending |= set(self.wds) | {self.ANY}
+                elif not mask & self.IGNORED:
+                    keys = self.owner.get(wd)
+                    if keys is None:
+                        keys = {self.scanning} if self.scanning is not None else (set(self.wds) or {self.ANY})
+                    self.pending |= {k for k in keys if not (name and excluded_name(name, self.key_names.get(k, self.names)))}
+        return bool(self.pending)
+
+
+def watcher(names=DEFAULT_EXCLUDE):
+    """An Inotify on Linux, else None (the caller polls)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        return Inotify(names)
+    except (OSError, AttributeError):
+        return None
+
+
 def shallow(obj, limit=MAX_DEPTH):
     """True when no list or dict in obj is nested deeper than limit (without recursing)."""
     todo = [(obj, 1)]
@@ -665,9 +980,15 @@ def shallow(obj, limit=MAX_DEPTH):
 class Agent:
     """One connection's view of the VM's folders, all under --base."""
 
+    MAX_WAIT = 300
+
     def __init__(self, base, trash, fsync=True):
         self.base, self.trash, self.fsync = base, trash, fsync
         self.trees = {}
+        self.watch = watcher()
+        self.stale = {}  # (git dir, work tree): HEAD before a ref write, while its index is not refreshed
+        self.module_trees = {}
+        self.packed = {}  # root: the packed-refs files its last git-aware scan listed
 
     def tree(self, root):
         if not isinstance(root, str) or not (root == self.base or root.startswith(self.base.rstrip("/") + "/")):
@@ -688,16 +1009,39 @@ class Agent:
         op = m.get("op")
         if op == "hello":
             return conn.send({"ok": True, "v": PROTO})
+        if op == "wait":
+            return self.wait(conn, m.get("timeout"))
         t, hist, last = self.tree(m.get("root"))
         path = m.get("path")
-        if op not in ("scan", "get") and path_problem(path):
+        if op not in ("scan", "get", "puts", "git-ancestor") and path_problem(path):
             raise ProtoError("bad path %r" % (path,))
         if op == "scan":
-            lst = t.scan(tuple(m.get("names", DEFAULT_EXCLUDE)), tuple(m.get("subtrees", ())))
+            if self.stale:
+                self._refresh({}, {})
+            if m.get("git") is True:
+                self._loose_refs(t)
+            w = self.watch
+            if w is not None:
+                w.begin(t.root)
+                w.key_names[t.root] = tuple(m.get("names", DEFAULT_EXCLUDE))  # events in what is scanned count
+            t0 = time.time_ns()  # before any stat: a file's age (t0 - ctime) is never overstated
+            try:
+                lst = t.scan(tuple(m.get("names", DEFAULT_EXCLUDE)), tuple(m.get("subtrees", ())),
+                             on_dir=w.adder(t.root) if w is not None else None)
+            finally:
+                if w is not None:
+                    w.end(t.root)
+            if m.get("git") is True:
+                self.packed[t.root] = sorted(p for p in lst if p.rsplit("/", 1)[-1] == "packed-refs"
+                                             and (git_class(p) or ("",))[0] == "packed")
             d = hashlib.sha256(json.dumps(lst, sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()
             if m.get("prev") == d:
-                return conn.send({"same": True, "digest": d})
-            return conn.send({"digest": d, "entries": lst})
+                return conn.send({"same": True, "digest": d, "t0": t0})
+            return conn.send({"digest": d, "entries": lst, "t0": t0})
+        if op == "puts":
+            return self.puts(conn, t, hist, m.get("files"))
+        if op == "git-ancestor":
+            return self.git_ancestor(conn, t, m)
         if op == "get":
             for p in m.get("paths", []):
                 try:
@@ -713,10 +1057,9 @@ class Agent:
         try:
             expect = m.get("expect")
             expect = tuple(expect) if expect is not None else None
-            if op == "put":
-                size = int(m["size"])
-                t.write(path, conn.stream(size), size, m["sha"], bool(m.get("exec")), expect, hist)
-            elif op == "delete":
+            if op == "delete" and m.get("git") is True and (git_class(path) or ("",))[0] == "ref":
+                return self.git_delete(conn, t, hist, path, expect)
+            if op == "delete":
                 t.delete(path, expect, hist)
             elif op == "mkdir":
                 t.mkdir(path)
@@ -730,6 +1073,248 @@ class Agent:
             conn.send({"r": "changed", "why": str(e)})
         except OSError as e:
             conn.send({"r": "error", "why": str(e)})
+
+    def wait(self, conn, timeout):
+        """Answer when a watched folder changes, after timeout, or as soon as the host sends its next
+        request (it then reads this answer first): {"changed": bool, "watching": bool}."""
+        if not isinstance(timeout, (int, float)) or timeout != timeout:
+            raise ProtoError("wait: bad timeout")
+        timeout = min(max(float(timeout), 0.0), self.MAX_WAIT)
+        w = self.watch
+        watching = w is not None and w.ok
+        end = time.monotonic() + timeout
+        while True:
+            if w is not None and w.drain():
+                return conn.send({"changed": True, "watching": watching})
+            left = end - time.monotonic()
+            if left <= 0:
+                return conn.send({"changed": False, "watching": watching})
+            host, _ = readable(conn, [w.fd] if w is not None else [], left)
+            if host:
+                return conn.send({"changed": False, "watching": watching})
+
+    # -- git-aware writes (Issue #25): refs under git's own lock, then each worktree's index
+
+    def _worktrees(self, t, common):
+        """[(git dir, work tree)] (absolute) of a common git directory (path relative to t.root):
+        the repository's own (the directory holding .git, or a submodule's core.worktree / the .git
+        file that points to it) and each of its worktrees/<id> (their gitdir file). Only work trees
+        inside the folder."""
+        out = []
+        gd = os.path.join(t.root, common)
+        root = t.root.rstrip("/") + "/"
+        if os.path.basename(common) == ".git":
+            out.append((gd, os.path.dirname(gd)))
+        else:
+            wt = self.module_trees.get(gd)
+            if wt is None:
+                rc, v = git_run(["config", "--file", os.path.join(gd, "config"), "core.worktree"], gd)
+                wt = os.path.normpath(os.path.join(gd, v)) if rc == 0 and v else self._find_gitfile(t, gd)
+                self.module_trees[gd] = wt or ""
+            if wt:
+                out.append((gd, wt))
+        try:
+            ids = sorted(os.listdir(os.path.join(gd, "worktrees")))
+        except OSError:
+            ids = []
+        for i in ids:
+            g = os.path.join(gd, "worktrees", i)
+            if _small(os.path.join(g, "commondir")) not in ("../..", None):
+                continue  # git would read another directory's config: never run git there
+            wt = _small(os.path.join(g, "gitdir"))
+            if wt:
+                out.append((g, os.path.dirname(wt)))
+        real = os.path.realpath(root)
+        return [(g, w) for g, w in out if w and os.path.isabs(w) and os.path.isdir(w)
+                and os.path.commonpath([os.path.realpath(w), real]) == real
+                and os.path.commonpath([os.path.realpath(g), real]) == real]
+
+    def _find_gitfile(self, t, gd):
+        """The work tree whose .git file points to gd (a submodule without core.worktree)."""
+        for d, ds, fs in os.walk(t.root):
+            if ".git" in ds:
+                ds.remove(".git")
+            if ".git" in fs:
+                line = _small(os.path.join(d, ".git")) or ""
+                if line.startswith("gitdir:") and os.path.normpath(os.path.join(d, line[7:].strip())) == gd:
+                    return d
+        return None
+
+    def _heads(self, t, commons):
+        return {(g, w): git_run(["rev-parse", "-q", "--verify", "HEAD"], g)[1]
+                for c in commons for g, w in self._worktrees(t, c)}
+
+    def _refresh(self, before, after):
+        """Each work tree whose HEAD moved: its index follows (a two-tree read-tree keeps what is staged
+        and the stat data of unchanged files); a refresh that fails (git holds index.lock) is retried."""
+        for k, new in after.items():
+            old = before.get(k, "")
+            if new and new != old:
+                self.stale[k] = old
+        for (g, w), old in list(self.stale.items()):
+            new = git_run(["rev-parse", "-q", "--verify", "HEAD"], g)[1]
+            if not new:
+                continue
+            has_index = os.path.exists(os.path.join(g, "index"))
+            rc, _ = git_run(["read-tree", "-m", old, new] if old and has_index else ["read-tree", new], g, w)
+            if rc != 0 and old and has_index and os.path.exists(os.path.join(g, "index.lock")) is False:
+                rc, _ = git_run(["read-tree", new], g, w)  # staged changes in the way: the index follows HEAD
+            if rc == 0:
+                git_run(["update-index", "-q", "--refresh"], g, w)
+                del self.stale[(g, w)]
+
+    def _loose_refs(self, t):
+        """Git-aware: every ref in a packed-refs also has its loose file (the same value: nothing
+        changes for git), so a gc packing refs on one side never looks like deleting them to the
+        sync. Under the ref's lock, checked again once it is held (git deletes a ref holding it)."""
+        for pr in self.packed.get(t.root, ()):
+            common = pr.rsplit("/", 1)[0]
+            gd = os.path.join(t.root, common)
+            if os.path.exists(os.path.join(gd, "packed-refs.lock")):
+                continue
+            try:
+                st0 = os.stat(os.path.join(gd, "packed-refs"))
+            except OSError:
+                continue
+            for name, sha in _packed(os.path.join(gd, "packed-refs")).items():
+                p = common + "/" + name
+                if path_problem(p) or (git_class(p) or ("",))[0] != "ref" or os.path.lexists(os.path.join(t.root, p)):
+                    continue
+                c = p.split("/")
+                try:
+                    dfd = t.opendir(c[:-1], create=True)
+                except OSError:
+                    continue
+                try:
+                    lock = c[-1] + ".lock"
+                    try:
+                        fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | O_CLOEXEC, 0o644, dir_fd=dfd)
+                    except OSError:
+                        continue
+                    try:
+                        os.write(fd, (sha + "\n").encode("ascii"))
+                        os.close(fd)
+                        fd = None
+                        try:
+                            st1 = os.stat(os.path.join(gd, "packed-refs"))
+                        except OSError:
+                            st1 = None
+                        same = st1 is not None and (st1.st_ino, st1.st_size, st1.st_mtime_ns) == \
+                            (st0.st_ino, st0.st_size, st0.st_mtime_ns)
+                        if same and not os.path.lexists(os.path.join(t.root, p)):
+                            os.rename(lock, c[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+                        try:
+                            os.unlink(lock, dir_fd=dfd)
+                        except OSError:
+                            pass
+                finally:
+                    os.close(dfd)
+
+    def git_delete(self, conn, t, hist, path, expect):
+        """A ref the other side deleted: git update-ref -d, which also takes it out of packed-refs
+        (deleting the loose file alone would bring the packed value back)."""
+        common = git_common(path)
+        name = path[len(common) + 1:]
+        gd = os.path.join(t.root, common)
+        try:
+            fd, st = t.open_read(path)
+            try:
+                b = os.read(fd, 4097)
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            # no loose file: only packed here (a gc); deleted when it still holds what was synced
+            v = _packed(os.path.join(gd, "packed-refs")).get(name)
+            if not v or expect is None or hashlib.sha256((v + "\n").encode()).hexdigest() != expect[1]:
+                return conn.send({"r": "changed"})
+            rc, _ = git_run(["update-ref", "--no-deref", "-d", name, v], gd)
+            return conn.send({"r": "ok" if rc == 0 else "changed"})
+        except OSError:
+            return conn.send({"r": "changed"})
+        if expect is None or ("f", hashlib.sha256(b).hexdigest(), bool(st.st_mode & 0o100)) != tuple(expect):
+            return conn.send({"r": "changed"})
+        old = b.decode("ascii", "replace").strip()
+        if not name.startswith("refs/") or not _hex(old, (40, 64)) or \
+                not os.path.isfile(os.path.join(t.root, common, "HEAD")):  # the repository is going whole
+            t.delete(path, expect, hist)
+            return conn.send({"r": "ok"})
+        rc, _ = git_run(["update-ref", "--no-deref", "-d", name, old], os.path.join(t.root, common))
+        return conn.send({"r": "ok" if rc == 0 else "changed"})
+
+    def git_ancestor(self, conn, t, m):
+        """{"op": "git-ancestor", "gitdir": rel, "a": sha, "b": sha}: is a an ancestor of b there."""
+        g, a, b = m.get("gitdir"), m.get("a"), m.get("b")
+        if path_problem(g) or not all(isinstance(x, str) and _hex(x, (40, 64)) for x in (a, b)):
+            raise ProtoError("git-ancestor: bad request")
+        rc, _ = git_run(["merge-base", "--is-ancestor", a, b], os.path.join(t.root, g))
+        conn.send({"r": {0: "yes", 1: "no"}.get(rc, "unknown")})
+
+    def puts(self, conn, t, hist, files):
+        """A batch of files from the host: {"op": "puts", "files": [{path, size, sha, exec, expect}]},
+        then each file's bytes in that order. Nothing is sent back until all of them are read (so
+        neither side waits on the other's reading), then {"results": ["ok" | "changed" | "error"]}."""
+        if not isinstance(files, list) or not files or len(files) > 4096:
+            raise ProtoError("puts: bad files")
+        for f in files:
+            if not (isinstance(f, dict) and not path_problem(f.get("path")) and isinstance(f.get("size"), int)
+                    and 0 <= f["size"] and isinstance(f.get("sha"), str) and isinstance(f.get("exec"), bool)
+                    and (f.get("expect") is None or isinstance(f["expect"], list))):
+                raise ProtoError("puts: bad entry %r" % (f.get("path") if isinstance(f, dict) else None,))
+        out = []
+        dirs = set()
+        # refs (git: true) are written under git's lock (<ref>.lock, created exclusively), and not
+        # while git holds a lock on an index of that repository; then the indexes follow HEAD
+        commons = sorted({git_common(f["path"]) for f in files if f.get("git") and git_class(f["path"])})
+        before = self._heads(t, commons) if commons else {}
+        busy = {c for c in commons for g, _ in self._worktrees(t, c) if os.path.exists(os.path.join(g, "index.lock"))}
+        for f in files:
+            expect = tuple(f["expect"]) if f.get("expect") is not None else None
+            lock = None
+            data = conn.stream(f["size"])
+            try:
+                g = git_class(f["path"]) if f.get("git") else None
+                if g is not None:
+                    if git_common(f["path"]) in busy:
+                        raise Changed("git holds an index lock")
+                    lock = f["path"] + ".lock"
+                    lc = lock.split("/")
+                    dfd = t.opendir(lc[:-1], create=True)
+                    try:
+                        os.close(os.open(lc[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | O_CLOEXEC, 0o644, dir_fd=dfd))
+                    except FileExistsError:
+                        lock = None
+                        raise Changed("git holds the ref's lock")
+                    finally:
+                        os.close(dfd)
+                t.write(f["path"], data, f["size"], f["sha"], f["exec"], expect, hist, dirs, replace=lock is not None)
+                out.append("ok")
+            except Changed:
+                out.append("changed")
+            except OSError:
+                out.append("error")
+            finally:
+                for _ in data:  # a file not written is still read off the link
+                    pass
+                if lock is not None:
+                    lc = lock.split("/")
+                    try:
+                        dfd = t.opendir(lc[:-1])
+                        try:
+                            os.unlink(lc[-1], dir_fd=dfd)
+                        finally:
+                            os.close(dfd)
+                    except OSError:
+                        pass
+        try:
+            t.fsync_dirs(dirs)
+        except OSError:
+            out = ["error" if r == "ok" else r for r in out]
+        if commons or self.stale:
+            self._refresh(before, self._heads(t, commons) if commons else {})
+        conn.send({"results": out})
 
 
 def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0):
@@ -747,6 +1332,8 @@ def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0):
     finally:
         for t, _, _ in agent.trees.values():
             t.close()
+        if agent.watch is not None:
+            agent.watch.close()
 
 
 def agent_main(a):

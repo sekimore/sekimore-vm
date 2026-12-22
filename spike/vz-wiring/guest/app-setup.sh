@@ -4,6 +4,8 @@
 # "SPIKE <vm>.done ..." whatever happened.
 # Env (/etc/spike/env): SPIKE_VM LAN_MAC GW OTHER_APP OTHER_GW (lists) HOSTS MAC_LISTEN_PORT ALLOWED DENIED
 #   DEV_VSOCK CLONE_URL COMPOSE SHARE (and SHARE_*: share/share-setup.sh) SYNC (and SYNC_*: sync/sync-setup.sh)
+#   NAMES (and NAMES_*: names/names-setup.sh)
+#   MEM MEM_ZRAM MEM_ZRAM_MIB (Issue #8: mem-guest.sh)
 # shellcheck source=SCRIPTDIR/common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -26,6 +28,12 @@ fi
 ports=22; [ "$DEV_VSOCK" = 1 ] && ports="22 and 2222"
 if wait_for 10 systemctl is-active -q spike-vsock-22; then res vsock.listen PASS "socat on vsock $ports"
 else res vsock.listen FAIL "socat VSOCK-LISTEN did not start"; fi
+
+# MEM=1 (Issue #8): the small VM swaps to zram from the start, so its whole setup runs with it
+if [ "${MEM_ZRAM:-0}" = 1 ]; then
+  if z=$(bash /opt/spike/mem-guest.sh zram "$MEM_ZRAM_MIB" 2>&1); then res mem.zram INFO "$z"
+  else res mem.zram FAIL "$z"; fi
+fi
 
 # The cable: one socketpair between two vfkit processes. Check L2/L3 before blaming the gateway.
 lan_if=$(if_by_mac "$LAN_MAC") || fail cable "no NIC with MAC $LAN_MAC"
@@ -51,6 +59,10 @@ fi
 # SYNC=1 (Issue #14): the sync agent, a git/git clone and the hostile fixtures in the work folder
 if [ "${SYNC:-0}" = 1 ]; then
   bash /opt/spike/sync/sync-setup.sh
+fi
+# GITSYNC=1 (Issue #25): git, the fixture tools, the virtio-fs folder and (sandbox VM) nfsd on vsock
+if [ "${GITSYNC:-0}" = 1 ]; then
+  bash /opt/spike/sync/gitsync-setup.sh
 fi
 wait_for 120 docker info || fail dockerd "dockerd did not answer"
 res time.dockerd INFO "dockerd ready at $(up)s since boot"
@@ -173,6 +185,11 @@ if [ "${COMPOSE:-0}" = 1 ]; then
   fi
 fi
 # <<< clone-compose
+
+# NAMES=1 (Issue #5): the listener watcher, the vsock door for the host's proxy, the services
+if [ "${NAMES:-0}" = 1 ]; then
+  bash /opt/spike/names/names-setup.sh
+fi
 
 while read -r name usage; do
   res "mem.$name" INFO "$usage"
