@@ -376,6 +376,14 @@ with open(serial, "ab") as f:
         if os.environ.get("NAMES") == "1":
             say(f, "RESULT %s.names.detect.web PASS seen 0.20s after docker run returned (fake)" % vm)
             say(f, "%s.names.ready status=ok" % vm)
+        if vm == "zone":
+            # ONEVM=1: the zone VM has both wires' NICs (sandbox's and trusted's)
+            assert len(cables) == 2, cables
+            say(f, "RESULT zones.idmap PASS isolated maps: sandbox (0 1065536 65536), trusted (0 1131072 65536), no overlap")
+            say(f, "RESULT zones.gw.by-wire PASS https://www.debian.org/ allowed for trusted only (fake)")
+        if vm == "solo":
+            assert len(cables) == 1, cables
+            say(f, "RESULT solo.git.fsck PASS git fsck --full: repos 6 errors 0 (fake)")
         if vm == "app-b":
             say(f, "RESULT %s.dev.nested.allow FAIL dev -> alpine failed" % vm)
         if not os.environ.get("FAKE_HANG"):  # FAKE_HANG: the apps never finish
