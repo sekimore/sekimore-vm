@@ -1,4 +1,4 @@
-# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12, #4, #14, #8)
+# spike/vz-wiring: gateway and DinD dev in vz VMs (Issues #3, #7, #12, #4, #14, #8, #26)
 
 One run on an Apple-silicon Mac answers: does the [container wiring](../wiring/) work unchanged
 in VMs, can VS Code Remote-SSH reach a dev container inside one, do `git clone` and
@@ -38,6 +38,7 @@ With `SYNC=1` (instead), Issue #14: [the work folder synced to a folder on the M
 With `NAMES=1` (alone or with either), Issue #5: [services in the VMs by name in the Mac's browser](#names1-services-in-the-vms-by-name-issue-5).
 With `MEM=1` (alone), Issue #8: [giving idle VM memory back to macOS](#mem1-giving-idle-vm-memory-back-to-macos-issue-8).
 With `HUMAN=1` (alone), Issue #9: [the human VM's environment from the agent's reviewed definition](#human1-the-human-vms-environment-from-the-agents-definition-issue-9).
+With `SUSPEND=1` (alone, one zone VM), Issue #26: [suspend and resume a zone VM](#suspend1-suspend-and-resume-a-zone-vm-issue-26).
 
 ## Run
 
@@ -605,6 +606,149 @@ freed pages reach the host).
 Paste back into Issue #8: `summary.md`; when `mem.balloon.vfkit` is not PASS, also
 `mem-vfkit-build.log` next to it.
 
+## SUSPEND=1: suspend and resume a zone VM (Issue #26)
+
+```
+SUSPEND=1 ./run.sh   # the gw VM and app-a only, then step 9; about 10 minutes more (+ the first build)
+```
+
+- macOS 14 or newer (vz's save and restore). Runs alone: not with `SHARE`, `SYNC`, `NAMES`, `MEM`
+  or `HUMAN`.
+- One zone VM, app-a: dev with the compose project, and the folder sync. Its guest agent listens on
+  vsock 7000 and syncs two-way with `~/sekimore-vm-spike/sync/app-a`. The work folder holds a
+  small repository (`SYNC_REPO_URL`, octocat/Hello-World).
+- app-a runs a patched vfkit (below). Step 9 suspends app-a and resumes it twice (`SUSPEND_CYCLES`).
+  Each time it stays suspended for `SUSPEND_HOLD` seconds (60).
+
+| Question | Rows in summary.md |
+|---|---|
+| Can vz save this configuration (`ValidateSaveRestoreSupport`, its error verbatim)? | `suspend.validate` |
+| How long do pause and save take, and how long until vfkit exits? | `suspend.cN.save` |
+| How big is the state file, next to the VM's memory and what the guest used? | `suspend.cN.state-file` |
+| Does the VirtualMachine process exit, so macOS gets its memory back? Its footprint before; macOS free memory (`vm_stat`) before and after | `suspend.cN.memory` |
+| Can anything reach the VM while it is suspended? | `suspend.cN.suspended.ssh` |
+| Time from the restore request to ready (the first new ssh over vsock), and vz's restore and resume times | `suspend.cN.resume` |
+| Guest clock and its RTC (`rtc0`) right after the resume; 10 s later with nothing done; after a correction (from the RTC when it is right, else from the host) | `suspend.cN.clock.*` |
+| Does an ssh session opened before the suspend survive? | `suspend.cN.ssh.existing` |
+| Does the wire to the gw VM work (https through the gateway, from the VM and from a new nested container)? | `suspend.cN.wire`, `suspend.cN.nested.wire` |
+| Does a new ssh into dev (vsock 2222) work? | `suspend.cN.ssh.dev` |
+| Does the sync link (vsock 7000) reconnect? | `suspend.cN.vsock.sync` |
+| Do changes survive with nothing lost or doubled? Host changes made while suspended (3 new, 1 edited, 1 deleted), one in-flight change per side just before the save; both sides identical, no conflict copies | `suspend.cN.sync` |
+| Do dev and a nested container that ticks every second keep running? The largest tick gap, by the guest clock | `suspend.cN.docker` |
+
+### Save and restore in vfkit
+
+- **vfkit 0.6.4** (the latest release, 2026-07) cannot save or restore. Its REST `/vm/state`
+  takes `Pause`, `Resume`, `Stop` and `HardStop` only.
+  [crc-org/vfkit#449](https://github.com/crc-org/vfkit/issues/449) proposes `POST /vm/save` and
+  `/vm/restore`; it is open, with no PR.
+- **Code-Hex/vz v3.7.1** (the version vfkit 0.6.4 pins) has the calls, on Apple silicon and
+  macOS 14 only: `SaveMachineStateToPath`, `RestoreMachineStateFromURL` and
+  `(*VirtualMachineConfiguration).ValidateSaveRestoreSupport`.
+- **Chosen: a patch**, `vfkit-suspend.patch` (about 250 lines). It is built like the balloon
+  patch (`mem.sh`'s `vfkit_build`: v0.6.4 source with its sha256 pinned, Go 1.25.6+, ad hoc
+  signature).
+  - A Swift launcher would have to redo what vfkit already does: EFI, NICs from fds, the vsock
+    proxies and the serial log.
+  - No newer vfkit has save or restore.
+  - The patch cannot be combined with the balloon patch: both add a route to `pkg/rest/rest.go`.
+- **What the patch adds:**
+  - `POST /vm/save {"path": P}` pauses the VM, saves it and answers `{"pauseMs", "saveMs"}`.
+    It then stops the VM and vfkit exits. A failed save resumes the VM.
+  - `--restore-from P` restores and resumes the VM instead of booting it.
+  - `--machine-id FILE` keeps the machine identifier.
+  - A log line with `ValidateSaveRestoreSupport`'s answer.
+- **What a restore needs that vfkit 0.6.4 does not keep:**
+  - The same generic machine identifier. vfkit makes a new random one at every start; the patch
+    keeps it in `vm/app-a/machine-id`.
+  - The same EFI variable store. vfkit's `,create` overwrites it, so the restore leaves `create`
+    out.
+  - The same devices and MACs. The kit's MACs are fixed.
+  - The same cable. The launcher keeps its own copy of app-a's cable end and passes that fd to the
+    restored vfkit. The gw VM's NIC never sees a new cable. While app-a is down, the launcher
+    reads and drops what the gw VM sends on it.
+  - The serial log is appended to on a restore, not truncated.
+- **Devices.** Apple's documentation was not reachable from here. The `suspend.validate` row
+  is the answer. It is read right after the app VMs start, and the run stops there when vz says no.
+  - tart, in its suspendable mode
+    ([Run.swift](https://github.com/cirruslabs/tart/blob/main/Sources/tart/Commands/Run.swift),
+    [VM.swift](https://github.com/cirruslabs/tart/blob/main/Sources/tart/VM.swift)), leaves out
+    the entropy device and audio. It uses the platform's suspendable keyboard and pointer. It keeps
+    network, virtio-fs and serial.
+  - So app-a goes without `virtio-rng` (`SUSPEND_RNG=1` keeps it, to try).
+  - `SPIKE_GUI=1` adds a virtio keyboard, which is likely refused.
+  - Unconfirmed: file-handle network attachments, vsock and the file serial port.
+- **The state file**, from vz's header (`VZVirtualMachine.h`, as Code-Hex/vz quotes it):
+  - It is encrypted with a key tied to the host: another Mac or user cannot restore it.
+  - Disk images are not in it.
+  - A file from a newer macOS is refused, and some macOS updates make old files unusable (then the
+    VM boots instead).
+  - The kit writes it to `vm/app-a/suspend.vzstate`.
+
+### What a suspend does to the links
+
+- **vsock.** vfkit's unix sockets close with vfkit. The ssh session and the sync link that ran
+  through them end at the save; the restored vfkit serves new ones.
+  - The session row says whether a session survives (expected: no).
+  - For a session to survive, a host-side proxy outside vfkit would have to hold it, and the
+    guest's end would still be reset. Firecracker and OpenVMM both reset vsock on restore.
+- **The sync link.** folders.py retries every 2 s and scans both sides when it is back. It
+  compares with its base, so host edits made while the VM is suspended are sent once.
+- **A write whose answer the link lost.** The save can come between a put landing in the VM and
+  its answer. folders.py's base then still had the old version, and the host's next edit of that
+  file became a conflict copy, which is a doubled change. `test/suspend_test.py` showed this.
+  folders.py now remembers what it sent and has not had answered. On the next scan, a VM file
+  that matches what was sent is taken as the host's version.
+  - It remembers this in memory only. If folders.py restarts while the VM is suspended, the
+    conflict copy comes back. A product's `suspend` should stop the sync cleanly (no put in
+    flight) before it saves.
+- **The guest agent.** Its waits use `CLOCK_MONOTONIC` and its frames have deadlines. A jump in the
+  clock answers a wait at once or drops a half-read frame. A clock that stands still is ended by
+  the host's next request. A new link replaces the old one (unit-tested).
+- **The guest clock.** Rows `clock.*` measure it.
+  - Linux under vz has no time sync from the host.
+  - vfkit's `--timesync` (qemu-guest-agent `guest-set-time` over vsock) runs only when the Mac
+    wakes from sleep, not after a restore.
+  - The product will need a guest agent that sets the time on resume, from the host or from the
+    RTC if `clock.after-resume` shows the RTC is right.
+
+### Windows and Linux (research only)
+
+| Backend | Save and restore | Gaps for a zone VM |
+|---|---|---|
+| OpenVMM (Windows) | `SaveVM` / `RestoreVM` in the ttrpc API ([microsoft/openvmm#4553](https://github.com/microsoft/openvmm/pull/4553), merged 2026-11). Save pauses the VM and writes a manifest, the device state and a memory file. Tested on WHP and KVM | Needs file-backed guest memory. vsock: the host's connections drop and the guest gets a transport reset; reconnecting is [#4982](https://github.com/microsoft/openvmm/pull/4982) (open). Not checked: virtio-fs and the network backends |
+| Hyper-V (not OpenVMM) | Saved state (`Save-VM`), from memory | A Hyper-V VM, not the OpenVMM process the product would run |
+| QEMU / KVM | Migration to a file (`migrate` to `file:`; libvirt `save` / `managedsave`) | virtiofsd can migrate through vhost-user's device state ([virtiofsd doc/migration.md](https://docs.rs/crate/virtiofsd/latest/source/doc/migration.md)), but a managed save with vhost-user-fs has failed in practice ([RHEL-50542](https://issues.redhat.com/browse/RHEL-50542)). vhost-vsock resets connections after a migration (from memory) |
+| Firecracker | `PUT /snapshot/create`, `PUT /snapshot/load` after `PATCH /vm` Paused ([snapshot-support.md](https://github.com/firecracker-microvm/firecracker/blob/main/docs/snapshotting/snapshot-support.md)) | The same hardware on restore. vsock: a transport reset, so connections close and listeners stay. No vhost-user block |
+| Cloud Hypervisor | `ch-remote pause`, `snapshot file://…`, `--restore source_url=…`; the VM comes back paused ([snapshot_restore.md](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/snapshot_restore.md)) | The docs do not cover vsock or virtio-fs. Fds of network devices are given again at restore |
+
+Common to all: a restore needs the same configuration, vsock connections do not survive, and
+the guest clock has to be set after a resume. Other projects do it with qemu-guest-agent
+`guest-set-time`, chrony's `makestep`, Firecracker's `clock_realtime` or Cloud Hypervisor's
+`clock_restore_mode`. So the design is the same on the three OSes:
+- the host's tools reconnect;
+- the guest agent sets the clock;
+- the sync relies on its base and on the lost-answer rule above.
+
+### For the product (Issue #26, step 5)
+
+The kit is what `suspend <project>` and `resume` would do:
+- stop the sync cleanly, save, then let the process exit;
+- restore with the same identifier, store, MACs and cable;
+- reconnect the host's links, then set the guest clock.
+
+`resume` can also run on `ssh` or `open`. `status` can offer to suspend a VM left running for
+days. Not built here.
+
+### Knobs
+
+`SUSPEND_CYCLES` (2), `SUSPEND_HOLD` (60 s suspended), `SUSPEND_CLOCK_WAIT` (10 s),
+`SUSPEND_VFKIT=` (a build to use), `SUSPEND_RNG=1` (keep virtio-rng), `SUSPEND_TIMEOUT` (7200 s
+for step 9). The build also uses `MEM_GO_SHA256` and `MEM_GO_VERSION`.
+
+Paste back into Issue #26: `summary.md`. If `suspend.vfkit` is not PASS, also send
+`suspend-vfkit-build.log`. If `suspend.validate` or `suspend.c1.save` is FAIL, also send `vfkit-app-a.log`.
+
 ## HUMAN=1: the human VM's environment from the agent's definition (Issue #9)
 
 ```
@@ -775,6 +919,9 @@ Paste back into Issue #9: `summary.md`, and `human/review-v1.txt` (what the appr
 | `mem.py` | MEM=1, on the Mac: samples RSS and footprint of each VM's VirtualMachine process; the rows' numbers |
 | `vfkit-balloon.patch` | MEM=1: `GET` / `POST /vm/balloon` for vfkit v0.6.4 |
 | `guest/mem-guest.sh` | MEM=1, in the app VMs: balloon features, memory state, cache load, drop_caches, zram |
+| `suspend.sh` | SUSPEND=1, on the Mac: the patched vfkit's build, runs `suspend_check.py` and turns its lines into rows (sourced by run.sh) |
+| `suspend_check.py` | SUSPEND=1, on the Mac: setup, then each cycle: save, measure, host changes, restore, checks |
+| `vfkit-suspend.patch` | SUSPEND=1: `POST /vm/save`, `--restore-from`, `--machine-id` for vfkit v0.6.4 |
 | `human.sh` | HUMAN=1, on the Mac: runs `human_check.py` and turns its lines into rows (sourced by run.sh) |
 | `human.py` | HUMAN=1, on the Mac: fetch, approve, build, deploy; the store |
 | `defcheck.py`, `human-rules.json` | HUMAN=1: the rules of step 2 and their allow lists |
@@ -796,6 +943,7 @@ bash test/names-proxy.sh                               # NAMES=1: names.py proxy
 bash test/names-in-docker.sh                           # NAMES=1: the real agent, dev (DinD) and the proxy in containers
 bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container
 bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
+python3.9 test/suspend_test.py                         # SUSPEND=1: sync across a suspend, a lost answer, the guest agent's clock
 ```
 
 `names-in-docker.sh` runs `names-setup.sh` for real in a privileged container with the host's pid and
@@ -893,6 +1041,29 @@ latency both ways, 2,000 files, 512 MiB each way), and the idle CPU and RSS of `
 macOS. Whether FSEvents through `ctypes` starts and wakes the host (`sync.watch` says `fsevents`;
 `sync.latency.host-to-vm*` near `--quiet`, not `--poll`): its function signatures are from memory
 and nothing here runs it. The git/git clone needs the gateway, as in SHARE=1.
+
+`dry-run.sh` runs `SUSPEND=1` with the suspend patch applied to a stand-in source tree and built
+with `shims/go`. The stand-in vfkit serves `POST /vm/save`: it writes a state file, stops the
+real guest agent (SIGSTOP), removes its vsock socket and exits. The launcher restores it on the
+same cable end, and `--restore-from` continues the same guest agent. `test/fake-vm-exec.sh` stands
+in for ssh: it fails while app-a is down and ends a session when app-a goes. Two cycles pass with
+every row. `suspend_test.py` runs the real guest agent behind a proxy that goes away as vfkit's
+socket does:
+- a 24 MiB put cut by the suspend, host edits made meanwhile, and two suspends in a row: all
+  arrive once, with no conflict copies or temp files;
+- a put whose answer is lost: no conflict copy (it failed before folders.py's fix);
+- the guest clock an hour behind or ahead;
+- the guest agent with `CLOCK_MONOTONIC` jumping or standing still.
+
+Only the Mac run can tell, for SUSPEND=1:
+- whether the patched vfkit compiles (not compiled here: no Go and no macOS SDK). It applies to
+  the v0.6.4 tarball (`patch --dry-run`), and the Go calls are the ones in vz v3.7.1's source.
+- which devices `ValidateSaveRestoreSupport` refuses;
+- whether the restore takes the identifier, the store and the fd NIC;
+- whether the VirtualMachine process exits after the stop;
+- the state file's size, the times, and what the guest clock and its RTC show after a resume;
+- whether vz's vsock and the file-handle NIC come back;
+- whether docker and nested containers mind.
 
 Only the Mac run can tell, for MEM=1: whether the patched vfkit builds (Go, cgo with the command
 line tools, the module downloads) and runs signed ad hoc; whether vz's initial target equals the

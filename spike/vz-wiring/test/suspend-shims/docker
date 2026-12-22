@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stand-in for docker in the zone VM and in dev (SUSPEND=1 in dry-run.sh). The ticking nested
+# container: one line per second since its start.
+start=$SPIKE_WORK/run/fake-tick-start
+case "$*" in
+  "rm -f suspend-tick") exit 0 ;;
+  "run -d --name suspend-tick "*) date +%s > "$start"; echo 4f1e2d3c ;;
+  "run --rm alpine wget "*) exit 0 ;;
+  "info --format "*) echo 26.1.5+dfsg1 ;;
+  "inspect -f "*) echo true ;;
+  "logs suspend-tick") s=$(cat "$start"); n=$(date +%s); while [ "$s" -le "$n" ]; do echo "$s"; s=$((s + 1)); done ;;
+  *) echo "docker stand-in: unexpected $*" >&2; exit 1 ;;
+esac
