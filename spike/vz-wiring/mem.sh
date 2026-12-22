@@ -75,38 +75,49 @@ mem_go_build() {
     exec "$GO" build -ldflags "-X github.com/crc-org/vfkit/pkg/cmdline.gitVersion=$3" -o "$2" ./cmd/vfkit
 }
 
-# mem_build: vfkit v0.6.4 + vfkit-balloon.patch -> $W/bin (cached per patch), arm64 only,
-# signed ad hoc with vfkit's own entitlements (as its Makefile does). Log: mem-vfkit-build.log.
-mem_build() {
-  _ps=$(shasum -a 256 "$HERE/vfkit-balloon.patch" | cut -c1-8)
-  _out=$W/bin/vfkit-balloon-$MEM_VFKIT_VERSION-$_ps
-  if [ -x "$_out" ]; then BALLOON_VFKIT=$_out; MEM_BUILT="cached $_out"; return 0; fi
-  _log=$R/mem-vfkit-build.log
+# vfkit_build <patch> <name> <log>: vfkit v0.6.4 + the patch -> $W/bin/vfkit-<name>-v0.6.4-<patch
+# sha256, 8 chars> (cached per patch), arm64 only, signed ad hoc with vfkit's own entitlements (as
+# its Makefile does). Sets VFKIT_OUT and VFKIT_BUILT, or VFKIT_BUILD_ERR (MEM=1, SUSPEND=1).
+vfkit_build() {
+  VFKIT_OUT=; VFKIT_BUILT=; VFKIT_BUILD_ERR=
+  _ps=$(shasum -a 256 "$1" | cut -c1-8)
+  _out=$W/bin/vfkit-$2-$MEM_VFKIT_VERSION-$_ps
+  if [ -x "$_out" ]; then VFKIT_OUT=$_out; VFKIT_BUILT="cached $_out"; return 0; fi
+  _log=$3
   _t=$(date +%s)
-  note "building vfkit $MEM_VFKIT_VERSION with the balloon patch (log: $_log)"
-  GO=$(mem_go 2>>"$_log") || { MEM_BUILD_ERR="no go 1.25.6+: $(tail -n 1 "$_log")"; return 1; }
+  note "building vfkit $MEM_VFKIT_VERSION with $(basename "$1") (log: $_log)"
+  GO=$(mem_go 2>>"$_log") || { VFKIT_BUILD_ERR="no go 1.25.6+: $(tail -n 1 "$_log")"; return 1; }
   _src=$W/vfkit-src
-  if ! { rm -rf "$_src" && mkdir -p "$_src" "$W/bin"; }; then MEM_BUILD_ERR="cannot create $_src"; return 1; fi
+  if ! { rm -rf "$_src" && mkdir -p "$_src" "$W/bin"; }; then VFKIT_BUILD_ERR="cannot create $_src"; return 1; fi
   if ! curl -fsSL --retry 3 -o "$_src/src.tar.gz" "$MEM_VFKIT_URL" >> "$_log" 2>&1; then
-    MEM_BUILD_ERR="download failed: $MEM_VFKIT_URL"; return 1
+    VFKIT_BUILD_ERR="download failed: $MEM_VFKIT_URL"; return 1
   fi
   _got=$(shasum -a 256 "$_src/src.tar.gz" | cut -d' ' -f1)
-  [ "$_got" = "$MEM_VFKIT_SHA256" ] || { MEM_BUILD_ERR="vfkit source sha256 mismatch: $_got"; return 1; }
-  tar -xzf "$_src/src.tar.gz" -C "$_src" >> "$_log" 2>&1 || { MEM_BUILD_ERR="extracting the vfkit source failed"; return 1; }
+  [ "$_got" = "$MEM_VFKIT_SHA256" ] || { VFKIT_BUILD_ERR="vfkit source sha256 mismatch: $_got"; return 1; }
+  tar -xzf "$_src/src.tar.gz" -C "$_src" >> "$_log" 2>&1 || { VFKIT_BUILD_ERR="extracting the vfkit source failed"; return 1; }
   _d=$_src/vfkit-${MEM_VFKIT_VERSION#v}
-  (cd "$_d" && patch -p1 < "$HERE/vfkit-balloon.patch") >> "$_log" 2>&1 || { MEM_BUILD_ERR="the patch does not apply (see the log)"; return 1; }
-  if ! tmo 1800 "$W/bin/mem-go-build.out" mem_go_build "$_d" "$_out.part" "$MEM_VFKIT_VERSION-balloon-$_ps"; then
+  (cd "$_d" && patch -p1 < "$1") >> "$_log" 2>&1 || { VFKIT_BUILD_ERR="the patch does not apply (see the log)"; return 1; }
+  if ! tmo 1800 "$W/bin/mem-go-build.out" mem_go_build "$_d" "$_out.part" "$MEM_VFKIT_VERSION-$2-$_ps"; then
     cat "$W/bin/mem-go-build.out" >> "$_log"
-    MEM_BUILD_ERR="go build failed: $(grep -v '^go: downloading' "$W/bin/mem-go-build.out" | tail -n 1 | cut -c1-160)"
+    VFKIT_BUILD_ERR="go build failed: $(grep -v '^go: downloading' "$W/bin/mem-go-build.out" | tail -n 1 | cut -c1-160)"
     rm -f "$_out.part"; return 1
   fi
   cat "$W/bin/mem-go-build.out" >> "$_log"
   if ! codesign -f --entitlements "$_d/vf.entitlements" -s - "$_out.part" >> "$_log" 2>&1; then
-    MEM_BUILD_ERR="codesign failed (see the log)"; rm -f "$_out.part"; return 1
+    VFKIT_BUILD_ERR="codesign failed (see the log)"; rm -f "$_out.part"; return 1
   fi
   mv "$_out.part" "$_out" && rm -rf "$_src" "$W/bin/mem-go-build.out"
-  BALLOON_VFKIT=$_out
-  MEM_BUILT="built in $(( $(date +%s) - _t ))s with $("$GO" version | awk '{ print $3 }')"
+  VFKIT_OUT=$_out
+  VFKIT_BUILT="built in $(( $(date +%s) - _t ))s with $("$GO" version | awk '{ print $3 }')"
+}
+
+# mem_build: vfkit v0.6.4 + vfkit-balloon.patch. Log: mem-vfkit-build.log.
+mem_build() {
+  if vfkit_build "$HERE/vfkit-balloon.patch" balloon "$R/mem-vfkit-build.log"; then
+    BALLOON_VFKIT=$VFKIT_OUT; MEM_BUILT=$VFKIT_BUILT
+  else
+    MEM_BUILD_ERR=$VFKIT_BUILD_ERR; return 1
+  fi
 }
 
 # mem_prepare: run.sh step 1. MEM_BALLOON_VFKIT= uses a vfkit built earlier; MEM_BUILD=0 skips

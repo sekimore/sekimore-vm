@@ -160,6 +160,9 @@ class Sync(Driver):
         self.window = {"host": {}, "vm": {}}  # side: {path: when it was deleted or replaced}
         self.gone = {"host": set(), "vm": set()}
         self._done = set()
+        # path: what was sent to the VM (key, None for a delete) and not answered yet: a link cut
+        # mid-request (a suspend, a stopped VM) loses the answer of a write that may have landed
+        self.unacked = {}
         self.last_status = None
         self.last_sync = None
         self._src = {}  # git-aware: a VM path written from another host path (refs/sync-conflict/)
@@ -344,6 +347,14 @@ class Sync(Driver):
         restore = approve is not None and approve["mode"] == "restore" and self.direction == "two-way"
         acts = []
         base_changed = False
+        if self.unacked:
+            # a write the link lost the answer of, now in the VM as sent: the host's own version
+            # (not a change made in the VM, which would be a conflict with a later host edit)
+            for p, k in self.unacked.items():
+                if core.key_of(vm.get(p)) == k and self.base.get(p) != k:
+                    self._set_base(p, k)
+                    base_changed = True
+            self.unacked = {}
         for p in sorted(set(vm) | set(host) | set(self.base)):
             if self._skipped(p, skip):
                 continue
@@ -835,6 +846,14 @@ class Sync(Driver):
 
     def _do(self, a):
         side, p, new, old = a
+        if side == "vm":
+            self.unacked[p] = new
+        n = self._do_one(a)  # a LinkError leaves the entry: its answer was lost
+        self.unacked.pop(p, None)
+        return n
+
+    def _do_one(self, a):
+        side, p, new, old = a
         try:
             if side == "host":
                 if old is not None and old[0] == "f":
@@ -918,11 +937,15 @@ class Sync(Driver):
                     for c in core.Tree.chunks(fd, n):  # exactly n bytes, whatever the file holds now
                         yield c
 
+            for (side, p, new, old), n in batch:
+                self.unacked[p] = new
             try:
                 self.link.send({"op": "puts", "root": self.vm, "files": files}, chunks(), size)
                 res = self.link.recv().get("results")
             except core.LinkError as e:
                 raise core.LinkError("puts: %s" % e)
+            for (side, p, new, old), n in batch:
+                self.unacked.pop(p, None)
             if not (isinstance(res, list) and len(res) == len(batch) and all(r in ("ok", "changed", "error") for r in res)):
                 raise core.ProtoError("puts: bad reply")
             for ((side, p, new, old), n), r in zip(batch, res):

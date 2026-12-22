@@ -25,6 +25,9 @@ SRC = {
     "/opt/spike/wiring-test.sh": "../wiring/wiring-test.sh",
     "/opt/spike/mem-guest.sh": "guest/mem-guest.sh",  # MEM=1
 }
+ONEVM = os.environ.get("ONEVM") == "1"
+for _f in ("zone-setup.sh", "zone-lib.sh", "zone-check.sh", "git-fixture.sh", "git-stress.sh", "git-state.sh", "bench.sh"):
+    SRC["/opt/spike/onevm/" + _f] = "guest/onevm/" + _f  # ONEVM=1
 py = sys.argv[1] if len(sys.argv) > 1 else sys.executable
 
 with tempfile.TemporaryDirectory() as work:
@@ -34,7 +37,7 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.check_call([py, KIT, "seed", "--work", work, "--vm", "gw", "--pubkey", key,
                            "--gw-image", "ghcr.io/amakata/sekimore-gw:0.3.2-beta.15"])
     vms = subprocess.check_output([py, KIT, "vms"]).decode().split()
-    assert vms == ["gw", "app-a", "app-b", "app-c"], vms
+    assert vms == (["gw", "zone", "solo"] if ONEVM else ["gw", "app-a", "app-b", "app-c"]), vms
     for vm in vms[1:]:
         subprocess.check_call([py, KIT, "seed", "--work", work, "--vm", vm, "--pubkey", key,
                                "--hosts", "192.168.64.1 192.168.64.5 172.31.1.1"])
@@ -51,15 +54,26 @@ with tempfile.TemporaryDirectory() as work:
             if path in SRC:
                 with open(os.path.join(HERE, "..", SRC[path]), "rb") as f:
                     assert f.read() == data, (vm, path)
-        script = "/opt/spike/gw-setup.sh" if vm == "gw" else "/opt/spike/app-setup.sh"
+        script = "/opt/spike/gw-setup.sh" if vm == "gw" else "/opt/spike/onevm/zone-setup.sh" if ONEVM else "/opt/spike/app-setup.sh"
         assert cfg["runcmd"][0][1] == script and script in files, vm
-        assert "/opt/spike/net-download.sh" in files, vm
-        if vm != "gw":
+        assert "/opt/spike/net-download.sh" in files or (ONEVM and vm != "gw"), vm
+        if ONEVM and vm != "gw":
+            # zone: sandbox on wire a, trusted on wire b; solo: wire c; the first wire bootstraps
+            spec = {"zone": "sandbox,02:5e:c0:00:01:02,1 trusted,02:5e:c0:00:02:02,2", "solo": "solo,02:5e:c0:00:03:02,3"}[vm]
+            assert set(SRC) - {"/opt/spike/gw-setup.sh", "/opt/spike/app-setup.sh", "/opt/spike/gw-iperf.sh",
+                               "/opt/spike/net-download.sh", "/opt/spike/mem-guest.sh"} - {p for p in SRC if p.startswith("/opt/spike/dev/")} <= set(files), vm
+            assert files["/opt/spike/onevm/authorized_keys"].startswith(b"ssh-ed25519 ")
+        elif vm != "gw":
             assert files["/opt/spike/dev/authorized_keys"].startswith(b"ssh-ed25519 ")
             assert "/opt/spike/dev/compose.yaml" in files, vm
         env = files["/etc/spike/env"].decode()
         out = subprocess.check_output(["sh", "-c", 'set -e; eval "$1"; set', "sh", env]).decode()
-        if vm != "gw":
+        if vm == "gw" and ONEVM:
+            assert "registry.npmjs.org" in env and "WIRE_b_EXTRA='www.debian.org'" in env, env
+        elif ONEVM:
+            assert "ZONE_CONTAINERS='%s'" % spec in env and "GW='10.100.%s.1'" % spec.split(",")[2].split()[0] in env, env
+            assert "DEV_VSOCK='%d'" % (vm == "zone") in env, env
+        elif vm != "gw":
             # every other app and gateway, never its own
             n = vms.index(vm)
             assert "OTHER_APP='%s'" % " ".join("10.100.%d.2" % i for i in range(1, len(vms)) if i != n) in env, env
