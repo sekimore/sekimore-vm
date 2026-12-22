@@ -41,6 +41,8 @@ nf_conntrack nf_nat xt_state xt_conntrack xt_tcpudp xt_comment xt_multiport xt_a
 xt_MASQUERADE xt_nat xt_set xt_NFLOG xt_LOG nf_log_syslog ipt_REJECT
 ip_set ip_set_hash_ip ip_set_hash_net nfnetlink nfnetlink_log
 ip6_tables ip6table_filter ip6table_nat br_netfilter bridge veth overlay"
+# WIRE_GUARD: nftables' netdev ingress and inet tables in each gateway's namespace
+[ "${WIRE_GUARD:-off}" != off ] && MODULES="$MODULES nf_tables"
 missing=
 for m in $MODULES; do modprobe "$m" 2>/dev/null || missing="$missing $m"; done
 # shellcheck disable=SC2086 # one module per line
@@ -68,7 +70,9 @@ wan_checks() {
 if [ "$TUNED" != 1 ]; then
   t=$(up)
   # iperf3: the server end of run.sh's cable measurement (gw-iperf.sh)
-  apt_install docker.io docker-cli iperf3 || fail apt "apt-get install docker.io iperf3 failed"
+  # WIRE_GUARD (WIRE=1, Issue #43): nft for guest/wire/wire-guard.sh
+  # shellcheck disable=SC2046 # one package or none
+  apt_install docker.io docker-cli iperf3 $([ "${WIRE_GUARD:-off}" != off ] && echo nftables) || fail apt "apt-get install docker.io iperf3 failed"
   res apt PASS "docker.io iperf3 installed in $(since "$t")s"
 fi
 wait_for 120 docker info || fail dockerd "dockerd did not answer"
@@ -85,6 +89,26 @@ fi
 
 # shellcheck source=SCRIPTDIR/gw-wire.sh
 . /opt/spike/gw-wire.sh
+
+# WIRE=1 (Issue #43): ssh over vsock after a restart of this VM (cloud-init does not run again;
+# the socat above is a transient unit). Enabled only: the transient one has the port now.
+if [ -n "${WIRE_SPARES:-}" ] && [ -d /run/systemd/system ]; then
+  cat > /etc/systemd/system/spike-vsock-22b.service <<'U'
+[Unit]
+Description=ssh over vsock 22 (WIRE=1, survives a restart)
+[Service]
+ExecStartPre=-/sbin/modprobe vmw_vsock_virtio_transport
+ExecStart=/usr/bin/socat VSOCK-LISTEN:22,fork,reuseaddr TCP:127.0.0.1:22
+Restart=always
+RestartSec=1
+StartLimitIntervalSec=0
+[Install]
+WantedBy=multi-user.target
+U
+  if ! { systemctl daemon-reload && systemctl enable -q spike-vsock-22b.service; }; then
+    res vsock.persist FAIL "spike-vsock-22b.service not enabled: no ssh after a restart"
+  fi
+fi
 
 # WIRE=1 (Issue #43): the spare NICs (cables with no project yet) stay down in this namespace,
 # with no IPv6 and no address, until guest/wire/wire-adopt.sh moves one into a new gateway

@@ -634,6 +634,15 @@ IMAGE=1 GITSYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx6.log" 2>&1; rcx6=$
 check "modes: IMAGE=1 and SUSPEND=1, ONEVM=1, GITSYNC=1 refuse each other" '[ $rcx4 = 1 ] && grep -q "SUSPEND=1 runs alone (not with IMAGE=1)" "$tmp/outx4.log" && [ $rcx5 = 1 ] && grep -q "ONEVM=1 runs alone (not with IMAGE=1)" "$tmp/outx5.log" && [ $rcx6 = 1 ] && grep -q "IMAGE=1 runs alone (not with GITSYNC=1)" "$tmp/outx6.log"'
 # WIRE=1 (Issue #43) runs alone (the launcher and the frames: test/wire_test.py; the attacks with
 # the real gateway image: test/wire-in-docker.sh)
+# A faked run: the VMs do not answer ssh (every attack row FAILs), but the launcher's part is real:
+# the gw VM's spare NICs, the probes on a spare cable, the gw VM's restart on the same cables
+set +e; FAKE_NO_SPIKE_LOG=1 WIRE=1 WIRE_SPARES=3 WIRE_LISTEN=1 bash "$kit/run.sh" < /dev/null > "$tmp/outw1.log" 2>&1; rcw1=$?; set -e
+SW=$(ls -td "$RS"/*/ | head -n 1)summary.md
+check "wire: exit 1 (no guest answers), title and prereq rows" '[ $rcw1 = 1 ] && grep -q "^# sekimore-vm spike: attacks on a wire, wires for new projects (Issue #43)" "$SW" && grep -q "^| prereq.wire | INFO | WIRE=1: .* 3 spare NICs" "$SW"'
+check "wire: the gw VM has wires a, b and 3 spares; the zone VM wires a and b; no solo VM" '[ "$(head -n 1 "$W/run/gw.cmd" | grep -o "virtio-net,fd=" | wc -l)" = 5 ] && head -n 1 "$W/run/gw.cmd" | grep -q "mac=02:5e:c0:00:0d:01" && [ "$(grep -o "virtio-net,fd=" "$W/run/zone.cmd" | wc -l)" = 2 ] && [ ! -e "$W/run/solo.cmd" ]'
+check "wire: the probes on spare s1 (RA and DHCP sent; no gateway answers the ping)" 'grep -q "^| wire.spare.ping | FAIL | the far end of the adopted cable: no ARP reply" "$SW" && grep -q "probe s1 ra: sent 3 ra" "$W/run/launcher.log" && grep -q "probe s1 dhcp: sent 3 dhcp" "$W/run/launcher.log"'
+check "wire: the gw VM restarted on the same cables (no new EFI store)" '[ "$(wc -l < "$W/run/gw.cmd")" = 2 ] && tail -n 1 "$W/run/gw.cmd" | grep -q "variable-store=[^ ,]*efi-vars " && [ "$(tail -n 1 "$W/run/gw.cmd" | grep -o "virtio-net,fd=" | wc -l)" = 5 ] && grep -q "gw: boot again" "$W/run/launcher.log"'
+check "wire: an attack row without frames at the gateway FAILs (proves nothing)" 'grep -q "^| wire.open.ra | FAIL | the frames did not reach" "$SW"'
 for m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND GITSYNC IMAGE DISK; do
   set +e; env WIRE=1 $m=1 bash "$kit/run.sh" < /dev/null > "$tmp/outw-$m.log" 2>&1; rc=$?; set -e
   check "wire: refused together with $m=1" '[ $rc = 1 ] && grep -q "runs alone (not with \(WIRE\|$m\)=1)" "$tmp/outw-$m.log"'

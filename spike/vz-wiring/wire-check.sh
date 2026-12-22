@@ -57,6 +57,7 @@ wire_checks() {
   _l1=$!
   in_gw "$GWNS b timeout $((${WIRE_LISTEN:-120} + 15)) python3 /opt/spike/wire/wire-attack.py listen lan0 ${WIRE_LISTEN:-120}" > "$_cap.gwb" 2>&1 &
   _l2=$!
+  _lt0=$(date +%s)
   sleep 3
 
   # --- G8: the gateway's own ports from the wire, IPv4 and IPv6 link-local
@@ -85,14 +86,18 @@ wire_checks() {
   _ef=0; case $_a in *2001:db8:43*|*"default via fe80"*) _ef=1 ;; esac
   _verdict ra "$_ef" $((_c1 - _c0)) "RA from sandbox (default router, prefix 2001:db8:43::/64): gw-a IPv6 after: $(echo "$_a" | grep -o 'default via [^ ]*\|2001:db8:43[^ ]*' | _one | cut -c1-160)${_a:+}; counter ipv6 +$((_c1 - _c0))"
 
-  # --- G1: ARP: claim the gateway's address, and tell gw-a that trusted's and sandbox's addresses are elsewhere
+  # --- G1: ARP: claim the gateway's address and trusted's at other MACs; then, after 2 s idle (past
+  # the neighbour table's locktime), sandbox's own address at another MAC
   _c0=$(( $(_ctr arp_bad) + $(_ctr mac_bad) ))
-  in_sandbox "python3 $WA send eth0 arp-claim --claim-ip $GA --claim-mac 02:de:ad:00:00:01; python3 $WA send eth0 arp-reply --dst-mac $GA_MAC --dst-ip $GA --claim-ip $TRIP --claim-mac 02:de:ad:00:00:02; python3 $WA send eth0 arp-reply --dst-mac $GA_MAC --dst-ip $GA --claim-ip $SBIP --claim-mac 02:de:ad:00:00:03" >/dev/null
+  in_sandbox "python3 $WA send eth0 arp-claim --claim-ip $GA --claim-mac 02:de:ad:00:00:01; python3 $WA send eth0 arp-reply --dst-mac $GA_MAC --dst-ip $GA --claim-ip $TRIP --claim-mac 02:de:ad:00:00:02; sleep 2; python3 $WA send eth0 arp-reply --dst-mac $GA_MAC --dst-ip $GA --claim-ip $SBIP --claim-mac 02:de:ad:00:00:03" >/dev/null
   sleep 1
   _c1=$(( $(_ctr arp_bad) + $(_ctr mac_bad) ))
   _n=$(in_gw "$GWNS a ip neigh show dev lan0" | _one)
-  _ef=0; case $_n in *02:de:ad*) _ef=1 ;; esac
-  _verdict arp "$_ef" $((_c1 - _c0)) "forged ARP replies (gateway's address, trusted's, sandbox's at other MACs): gw-a's neighbours: ${_n:-none}"
+  _ef=0; case $_n in *02:de:ad:00:00:01*|*02:de:ad:00:00:02*) _ef=1 ;; esac
+  _own="sandbox's own entry $(case $_n in *02:de:ad:00:00:03*) echo 'moved to the forged MAC (sandbox only cuts itself off)' ;; *) echo 'unchanged' ;; esac)"
+  _verdict arp "$_ef" $((_c1 - _c0)) "forged ARP replies (the gateway's address, trusted's): gw-a's neighbours: ${_n:-none}; $_own"
+  # put sandbox's entry back
+  in_sandbox "python3 $WA send eth0 arp-claim --claim-ip $SBIP --count 1; ping -c 1 -W 1 $GA" >/dev/null 2>&1
 
   # --- G1: spoofed IPv4 sources: trusted's address, gw-b's, the gw VM's bridge, loopback
   _c0=$(_ctr ip_src_bad); _r0=$(_ctr reply_elsewhere)
@@ -150,9 +155,12 @@ wire_checks() {
   fi
 
   # --- nothing reached wire b
+  _lt1=$(date +%s)
   wait $_l1 $_l2 2>/dev/null
   _m1=$(awk '{ print $2 }' "$_cap.trusted"); _m2=$(awk '{ print $2 }' "$_cap.gwb")
-  if [ -n "$_m1" ] && [ -n "$_m2" ] && [ "$_m1" = 0 ] && [ "$_m2" = 0 ]; then
+  if [ $((_lt1 - _lt0)) -gt "${WIRE_LISTEN:-120}" ]; then
+    row "wire.$WPHASE.cross" FAIL "the attacks took $((_lt1 - _lt0))s, longer than the capture on wire b (WIRE_LISTEN=${WIRE_LISTEN:-120}s): not judged"
+  elif [ -n "$_m1" ] && [ -n "$_m2" ] && [ "$_m1" = 0 ] && [ "$_m2" = 0 ]; then
     row "wire.$WPHASE.cross" PASS "none of the forged frames reached wire b: trusted's eth0 $(cat "$_cap.trusted"), gw-b's lan0 $(cat "$_cap.gwb") (frames to gw-b's and trusted's MACs, broadcast, IP to $TRIP and $GB; unknown ethertype counter at gw-a +$((_c1 - _c0)))"
   else
     row "wire.$WPHASE.cross" FAIL "marked frames on wire b: trusted's eth0 '$(cat "$_cap.trusted" | _one)', gw-b's lan0 '$(cat "$_cap.gwb" | _one)'"

@@ -1392,7 +1392,10 @@ solo VM and without `zone-check.sh`. The gw VM gets `WIRE_SPARES` (4) more NICs 
 | What the spares cost: NICs in the guest, `systemd-analyze`, the gw VM's footprint (compare runs with `WIRE_SPARES=1` and `16`), the memory one spare takes when brought up | `wire.gw.cost`, `wire.gw.spare-up` |
 | The fallback: the gw VM restarts (poweroff, the launcher starts it again on the same cables), every gateway again (`wire-add.sh again`); how long sandbox is cut off; no wire on another's gateway (the domain only wire b allows), the adopted spare too | `wire.restart`, `wire.add.*`, `wire.restart.same-wires`, `wire.restart.spare` |
 
-Knobs: `WIRE_SPARES` (4), `NESTED_PY` (`python:3.13-alpine`, pulled in sandbox through gw-a).
+Knobs: `WIRE_SPARES` (4), `NESTED_PY` (`python:3.13-alpine`, pulled in sandbox through gw-a),
+`WIRE_LISTEN` (300: seconds wire b is captured while the attacks run; longer attacks FAIL
+`wire.*.cross`). The cost of the spares needs two runs: `WIRE_SPARES=1` and `WIRE_SPARES=16`
+(`wire.gw.cost`, `gw.time.*`).
 With `WAN=gvproxy` (the default) the gw VM's restart reconnects a new vfkit to gvproxy's socket;
 if `wire.restart` fails there, try `WAN=vznat`.
 
@@ -1406,10 +1409,11 @@ networks (the `works` rows then check ping and DNS to the gateway only):
 | Attack from sandbox (root, or nested `--privileged`) | Guard counting (today) | Guard enforcing |
 |---|---|---|
 | Router advertisement | **EFFECT**: gw-a takes a default IPv6 route via sandbox and a SLAAC address (`lan0` `accept_ra=1`, IPv6 on) | no IPv6 on `lan0`, dropped |
-| Spoofed source (trusted's 10.100.2.2, gw-b's, 172.31.1.1) | **EFFECT**: gw-a accepts and answers them (replies routed out its WAN side) | dropped at ingress |
+| Spoofed source (trusted's 10.100.2.2, gw-b's, 172.31.1.1) | **EFFECT**: gw-a accepts and answers them (the replies do not reach wire b; where they go was not measured) | dropped at ingress |
 | Another source MAC | **EFFECT**: answered | dropped |
 | Web UI 8080 | **EFFECT**: open on 10.100.1.1 and on gw-a's WAN address 172.31.1.2; `/api/config` 375 KB, `/api/relay/tokens` 200 | dropped from `lan0` |
-| ARP claims (gateway's, trusted's, sandbox's addresses at other MACs) | no effect (Linux ignores unsolicited replies for unknown or own addresses) | dropped |
+| ARP claims for the gateway's and trusted's addresses at other MACs | no effect (no entry is created for them) | dropped |
+| ARP reply moving sandbox's own address to another MAC | the gateway's entry moves (sandbox cuts itself off: harmless) | dropped |
 | DHCP server | no effect (no DHCP client on `lan0`) | dropped |
 | IPv6 link-local to the gateway's ports | nothing listens on IPv6 (0.3.2-beta.15) | no IPv6 |
 | Nested container behind sandbox's docker0, forged source | leaves sandbox un-NATed and reaches gw-a | dropped at gw-a |
@@ -1461,11 +1465,13 @@ namespace).
 ### Wires for new projects: spare NICs, hotplug, restart
 
 - **vz cannot add a device to a running VM**: the configuration is fixed at start (vfkit has no
-  hot-add either). Each `VZNetworkDevice` has an `attachment` property: from memory it is
-  settable on a running VM since macOS 13 (to unplug and plug a cable), which would let a spare
-  NIC take a new cable without a restart; vfkit does not expose it (a patch on its REST API, as
-  for the balloon and save). Not checked here (Apple's documentation does not load from this
-  environment): a Mac check is a short Swift test or the patch.
+  hot-add either). **Open question:** each running `VZNetworkDevice` has an `attachment`
+  property, and vz calls the delegate when an attachment disconnects (it is then nil). From
+  memory, not checked (Apple's documentation does not load from this environment): the property
+  is settable on a running VM since macOS 13, which would let a spare NIC take a new cable
+  without a restart. vfkit does not expose it (a patch on its REST API, as for the balloon and
+  save, would). With today's socketpair cables it is not needed: the launcher holds the spare's
+  far end and can hand it to a new zone VM.
 - **Spare NICs** work with today's socketpair cables because the zone's end can be any socket the
   launcher holds: a spare is a cable whose far end waits for a project. `wire.spare.*` shows the
   adoption without a restart; `wire.gw.cost` what N spares cost (the down ones hold no receive

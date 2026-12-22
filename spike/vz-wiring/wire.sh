@@ -9,9 +9,11 @@
 # Uses run.sh's W R PY HERE KIT and hres / note / rsh / alive / pid_of / footprint_of, wire-check.sh.
 
 WIRE_SPARES=${WIRE_SPARES:-4}
+# how long wire b is captured while the attacks run (over ssh they take a few minutes)
+WIRE_LISTEN=${WIRE_LISTEN:-300}
 # a nested container image with python3, pulled in sandbox through gw-a (Docker Hub is allowed)
 NESTED_PY=${NESTED_PY:-python:3.13-alpine}
-export WIRE_SPARES
+export WIRE_SPARES WIRE_LISTEN
 
 # wire_prereq: refuses the other modes (run.sh step 0)
 wire_prereq() {
@@ -71,15 +73,16 @@ wire_run() {
   done
   wire_checks guarded
 
-  note "   the zone VM: sandbox puts trusted's MAC on its NIC, then stops"
-  wire_nic_identity
-
   note "   a spare cable: before adoption, adoption, a ping from its far end"
   wire_spare_checks s1 11 02:5e:c0:00:0b:01
 
   note "   the spare NICs' cost; a gw VM restart"
   wire_cost
   wire_restart
+
+  # last: it stops sandbox, and a sandbox that does not come back would take the rows above along
+  note "   the zone VM: sandbox puts trusted's MAC on its NIC, then stops"
+  wire_nic_identity
 }
 
 # wire_nic_identity: Incus hands a physical NIC back to the zone VM when the container stops. If
