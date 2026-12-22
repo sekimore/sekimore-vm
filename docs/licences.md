@@ -46,11 +46,10 @@ number overstates it: Debian lists every licence of every file, build scripts in
 | Group | Packages (main licence) |
 |---|---|
 | Strong copyleft, GPL | bash, coreutils, tar, grep, sed, findutils, diffutils, gzip, mawk, e2fsprogs, util-linux (mixed), iproute2, iptables, kmod, socat (GPL-2 with OpenSSL exception), procps, sudo (ISC with GPL-2+ parts), runit-helper, dbus (GPL-2+ or AFL-2.1), perl-base (GPL-1+ or Artistic), systemd (LGPL-2.1+ mostly, GPL-2+ parts), the kernel, busybox-static (GPL-2, builder only), mmdebstrap (builder only) |
-| Weak copyleft, LGPL | libc6, libgcc-s1, libstdc++6 (GPL-3 with runtime exception), libsystemd0, libudev1, libcap2, libacl1, libattr1, libselinux1, libsepol2, libsemanage2, libgnutls30t64, libnettle8t64, libhogweed6t64, libgmp10, libidn2-0, libp11-kit0, libkrb5-3 and relatives (MIT), libbpf1, libelf1t64, libkmod2, libmount1, libblkid1, libuuid1, libsmartcols1, libaudit1, libapparmor1, libseccomp2, libsemanage2, libtirpc3t64 |
-| Permissive | docker.io, docker-cli, containerd, runc (all Apache-2.0), tini (MIT), openssl (Apache-2.0), openssh-client and -server (BSD/ISC), curl (curl licence, MIT-like), ca-certificates (MPL-2.0 for the Mozilla bundle, GPL-2+ for the scripts), libssh2, libcurl4t64, libexpat1, libpcre2, libzstd1, liblzma5, libsqlite3-0 (public domain), zlib1g, netbase, tzdata, python3.13 (PSF, builder only) |
-| Weak copyleft, MPL | ca-certificates (Mozilla CA bundle) |
+| Weak copyleft, LGPL | libc6, libgcc-s1, libstdc++6 (GPL-3 with runtime exception), libsystemd0, libudev1, libcap2, libacl1, libattr1, libselinux1, libsepol2, libsemanage2, libgnutls30t64, libnettle8t64, libhogweed6t64, libgmp10, libidn2-0, libp11-kit0,  libbpf1, libelf1t64, libkmod2, libmount1, libblkid1, libuuid1, libsmartcols1, libaudit1, libapparmor1, libseccomp2, libtirpc3t64 |
+| Permissive | docker.io, docker-cli, containerd, runc (all Apache-2.0), tini (MIT), openssl (Apache-2.0), openssh-client and -server (BSD/ISC), curl (curl licence, MIT-like), ca-certificates (Mozilla CA bundle is MPL-2.0, weak copyleft; scripts GPL-2+), libssh2, libcurl4t64, libexpat1, libpcre2, libzstd1, liblzma5, libsqlite3-0 (public domain), zlib1g, netbase, tzdata, python3.13 (PSF, builder only) |
 
-The grouping is by the package's main licence from memory of Debian's files; the exact list per package is in the
+The grouping is approximate (main licence, not checked file by file); the exact list per package is in the
 `copyright` file of each `.deb` and in `/usr/share/doc/<package>/copyright` of the finished image. Incus,
 LXC and lxcfs are not in the lock yet; when they are added, rerun the scan.
 
