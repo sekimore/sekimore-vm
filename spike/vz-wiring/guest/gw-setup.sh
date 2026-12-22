@@ -41,6 +41,8 @@ nf_conntrack nf_nat xt_state xt_conntrack xt_tcpudp xt_comment xt_multiport xt_a
 xt_MASQUERADE xt_nat xt_set xt_NFLOG xt_LOG nf_log_syslog ipt_REJECT
 ip_set ip_set_hash_ip ip_set_hash_net nfnetlink nfnetlink_log
 ip6_tables ip6table_filter ip6table_nat br_netfilter bridge veth overlay"
+# WIRE_GUARD: nftables' netdev ingress and inet tables in each gateway's namespace
+[ "${WIRE_GUARD:-off}" != off ] && MODULES="$MODULES nf_tables"
 missing=
 for m in $MODULES; do modprobe "$m" 2>/dev/null || missing="$missing $m"; done
 # shellcheck disable=SC2086 # one module per line
@@ -68,7 +70,9 @@ wan_checks() {
 if [ "$TUNED" != 1 ]; then
   t=$(up)
   # iperf3: the server end of run.sh's cable measurement (gw-iperf.sh)
-  apt_install docker.io docker-cli iperf3 || fail apt "apt-get install docker.io iperf3 failed"
+  # WIRE_GUARD (WIRE=1, Issue #43): nft for guest/wire/wire-guard.sh
+  # shellcheck disable=SC2046 # one package or none
+  apt_install docker.io docker-cli iperf3 $([ "${WIRE_GUARD:-off}" != off ] && echo nftables) || fail apt "apt-get install docker.io iperf3 failed"
   res apt PASS "docker.io iperf3 installed in $(since "$t")s"
 fi
 wait_for 120 docker info || fail dockerd "dockerd did not answer"
@@ -83,53 +87,51 @@ else
   res pull PASS "$GW_IMAGE in $(since "$t")s"
 fi
 
-# conf <wire> <n>: the gateway config for one wire (same shape as spike/wiring/harness.sh)
-conf() {
-  echo "name: spike-$1"
-  echo "allow_domains:"
-  ev=WIRE_${1}_EXTRA
-  for d in $ALLOW_DOMAINS ${!ev:-}; do echo "  - $d"; done
-  cat <<YML
-block_domains: []
-allow_ips: []
-network:
-  host_enforcement: false
-  lan_subnets:
-    - "10.100.$2.0/24"
-database_path: "/data/security_gateway.db"
-YML
-}
+# shellcheck source=SCRIPTDIR/gw-wire.sh
+. /opt/spike/gw-wire.sh
 
-zeros=$(printf '0%.0s' $(seq 64))
+# WIRE=1 (Issue #43): ssh over vsock after a restart of this VM (cloud-init does not run again;
+# the socat above is a transient unit). Enabled only: the transient one has the port now.
+if [ -n "${WIRE_SPARES:-}" ] && [ -d /run/systemd/system ]; then
+  cat > /etc/systemd/system/spike-vsock-22b.service <<'U'
+[Unit]
+Description=ssh over vsock 22 (WIRE=1, survives a restart)
+[Service]
+ExecStartPre=-/sbin/modprobe vmw_vsock_virtio_transport
+ExecStart=/usr/bin/socat VSOCK-LISTEN:22,fork,reuseaddr TCP:127.0.0.1:22
+Restart=always
+RestartSec=1
+StartLimitIntervalSec=0
+[Install]
+WantedBy=multi-user.target
+U
+  if ! { systemctl daemon-reload && systemctl enable -q spike-vsock-22b.service; }; then
+    res vsock.persist FAIL "spike-vsock-22b.service not enabled: no ssh after a restart"
+  fi
+fi
+
+# WIRE=1 (Issue #43): the spare NICs (cables with no project yet) stay down in this namespace,
+# with no IPv6 and no address, until guest/wire/wire-adopt.sh moves one into a new gateway
+for mac in ${WIRE_SPARES:-}; do
+  ifname=$(if_by_mac "$mac") || { res "spare.$mac" FAIL "no NIC with MAC $mac"; continue; }
+  sysctl -qw "net.ipv6.conf.$ifname.disable_ipv6=1" "net.ipv6.conf.$ifname.accept_ra=0" >/dev/null 2>&1
+  ip link set dev "$ifname" down
+done
+[ -n "${WIRE_SPARES:-}" ] && res spares INFO "$(echo "$WIRE_SPARES" | wc -w | tr -d ' ') spare NICs, down, IPv6 off; $(find /sys/class/net -mindepth 1 -maxdepth 1 ! -name lo | wc -l | tr -d ' ') NICs in the VM (with the WAN and the wires); guard on the wires: ${WIRE_GUARD:-off}"
+
 for x in $WIRES; do
   nv=WIRE_${x}_N; mv=WIRE_${x}_MAC
   n=${!nv}; mac=${!mv}
-  docker network create --subnet "172.31.$n.0/24" "wan-$x" >/dev/null || fail "wire.$x" "docker network create wan-$x"
-  conf "$x" "$n" | docker run --rm -i -v "spike-conf-$x:/c" --entrypoint sh "$GW_IMAGE" -c 'cat > /c/config.yml' \
-    || fail "wire.$x" "writing config.yml"
-  sha=$(conf "$x" "$n" | sha256sum | cut -d' ' -f1)
-  conf "$x" "$n" | docker run --rm -i -v "spike-gwdata-$x:/data" --entrypoint sekimore-relay "$GW_IMAGE" \
-    config-approvals add --version 1 --sha256 "$sha" --mac "$zeros" --by spike --project "spike-$x" >/dev/null \
-    || fail "wire.$x" "config-approvals add"
-  docker run -d --name "gw-$x" --network "wan-$x" \
-    --cap-add NET_ADMIN --cap-add NET_RAW --sysctl net.ipv4.ip_forward=1 \
-    -v "spike-gwdata-$x:/data" -v "spike-conf-$x:/etc/sekimore:ro" \
-    --entrypoint sh "$GW_IMAGE" -c 'until ip link show lan0 >/dev/null 2>&1; do sleep 0.2; done; exec /app/entrypoint.sh' >/dev/null \
-    || fail "wire.$x" "docker run gw-$x"
-  ifname=$(if_by_mac "$mac") || fail "wire.$x" "no NIC with MAC $mac (cable $x)"
-  pid=$(docker inspect -f '{{.State.Pid}}' "gw-$x")
-  ip link set dev "$ifname" netns "$pid" || fail "wire.$x" "moving $ifname into gw-$x"
-  nsenter -t "$pid" -n sh -ec "ip link set $ifname name lan0; ip addr add 10.100.$n.1/24 dev lan0; ip link set lan0 up" \
-    || fail "wire.$x" "configuring lan0 in gw-$x"
-  res "wire.$x" PASS "$ifname ($mac) is lan0 10.100.$n.1/24 in gw-$x, $(nsenter -t "$pid" -n ip -o link show lan0 | grep -o 'mtu [0-9]*')"
+  gw_wire_add "$x" "$n" "$mac" || fail "wire.$x" "$GW_WIRE_ERR"
+  pid=$(gw_pid "$x")
+  res "wire.$x" PASS "$GW_WIRE_IF ($mac) is lan0 10.100.$n.1/24 in gw-$x, $(nsenter -t "$pid" -n ip -o link show lan0 | grep -o 'mtu [0-9]*')"
 done
 
 res time.containers INFO "gateway containers started at $(up)s since boot"
 
-seeded() { docker logs "gw-$1" 2>&1 | grep -q 'Allow list seeded'; }
 for x in $WIRES; do
   t=$(up)
-  if wait_for 180 seeded "$x"; then
+  if wait_for 180 gw_seeded "$x"; then
     res "seeded.$x" PASS "gw-$x: Allow list seeded after $(since "$t")s"
   else
     docker logs --tail 30 "gw-$x" 2>&1 | sed 's/^/SPIKE log.gw-'"$x"' /' > /dev/hvc0

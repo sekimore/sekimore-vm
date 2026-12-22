@@ -4,8 +4,13 @@ host=
 for a in "$@"; do case $a in spike-*) host=${a#spike-} ;; esac; done
 case "$*" in
   # DISK=1: guest/disk/disk-check.sh (test/fake-disk-check.sh), while the zone VM's vfkit runs
+  # WIRE=1: the gw VM's poweroff (its vfkit exits; the launcher starts it again on restore-gw)
+  *systemctl*poweroff*)
+    [ "$host" = gw ] && kill "$(cat "$SPIKE_WORK/run/gw.pid" 2>/dev/null)" 2>/dev/null
+    exit 255 ;;
   *"disk-check.sh "*|*"echo spike-ready"*)
-    kill -0 "$(cat "$SPIKE_WORK/run/zone.pid" 2>/dev/null)" 2>/dev/null || exit 255
+    _h=zone; [ "$host" = gw ] && _h=gw
+    kill -0 "$(cat "$SPIKE_WORK/run/$_h.pid" 2>/dev/null)" 2>/dev/null || exit 255
     case $* in *"echo spike-ready"*) echo spike-ready; exit 0 ;; esac
     # disk.sh bounds each step in the guest too
     case $* in *"sudo timeout -k 10 "*" bash /opt/spike/disk/disk-check.sh "*) ;; *) echo "ssh: disk-check.sh without a bound: $*" >&2; exit 2 ;; esac

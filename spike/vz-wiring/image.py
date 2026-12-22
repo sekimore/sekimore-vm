@@ -522,7 +522,7 @@ def component_files():
             p = os.path.join(d, n)
             out["components/root/" + os.path.relpath(p, root)] = p
     # the gateway's start script and its helpers, as the cloud-init runs use them
-    for n in ("common.sh", "gw-setup.sh", "net-download.sh"):
+    for n in ("common.sh", "gw-setup.sh", "gw-wire.sh", "net-download.sh"):
         out["components/root/opt/spike/" + n] = os.path.join(GUEST, n)
     out["image.py"] = os.path.abspath(__file__)
     out["build.sh"] = os.path.join(IMG, "build.sh")

@@ -17,6 +17,7 @@ KIT = os.path.join(HERE, "..", "kit.py")
 SRC = {
     "/opt/spike/common.sh": "guest/common.sh",
     "/opt/spike/gw-setup.sh": "guest/gw-setup.sh",
+    "/opt/spike/gw-wire.sh": "guest/gw-wire.sh",
     "/opt/spike/app-setup.sh": "guest/app-setup.sh",
     "/opt/spike/dev/Dockerfile": "guest/dev/Dockerfile",
     "/opt/spike/dev/entry.sh": "guest/dev/entry.sh",
@@ -66,7 +67,7 @@ with tempfile.TemporaryDirectory() as work:
         if ONEVM and vm != "gw":
             # zone: sandbox on wire a, trusted on wire b; solo: wire c; the first wire bootstraps
             spec = {"zone": "sandbox,02:5e:c0:00:01:02,1 trusted,02:5e:c0:00:02:02,2", "solo": "solo,02:5e:c0:00:03:02,3"}[vm]
-            assert set(SRC) - {"/opt/spike/gw-setup.sh", "/opt/spike/app-setup.sh", "/opt/spike/gw-iperf.sh",
+            assert set(SRC) - {"/opt/spike/gw-setup.sh", "/opt/spike/gw-wire.sh", "/opt/spike/app-setup.sh", "/opt/spike/gw-iperf.sh",
                                "/opt/spike/net-download.sh", "/opt/spike/mem-guest.sh"} - {p for p in SRC if p.startswith("/opt/spike/dev/")} <= set(files), vm
             assert files["/opt/spike/onevm/authorized_keys"].startswith(b"ssh-ed25519 ")
         elif vm != "gw":
