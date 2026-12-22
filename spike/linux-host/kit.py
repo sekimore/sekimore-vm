@@ -201,8 +201,11 @@ class Kit:
                 self.row("prereq." + tool, "FAIL", "%s not found (Debian/Ubuntu: apt install %s)"
                          % (tool, "openssh-client" if tool == "ssh" else "passt"))
                 return False
-        out = subprocess.run([env("PASST", "passt"), "--version"], capture_output=True, text=True).stdout.split()
-        self.row("prereq.passt", "INFO", "passt " + next((w for w in out if re.match(r"\d", w)), "?"))
+        r = subprocess.run([env("PASST", "passt"), "--version"], capture_output=True, text=True)
+        v = next((w for w in (r.stdout + r.stderr).split() if re.match(r"\d", w)), "")
+        if not v and shutil.which("dpkg-query"):   # Debian 13's passt prints no version
+            v = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", "passt"], capture_output=True, text=True).stdout
+        self.row("prereq.passt", "INFO", "passt " + (v or "(version unknown)"))
         if self.vmm == "ch":
             return self.prereq_ch()
         return self.prereq_qemu()
@@ -636,7 +639,7 @@ class Kit:
         os.makedirs(self.work, exist_ok=True)
         try:
             if self.prereq() and self.image() and self.disks() and self.services() and self.step_boot():
-                steps = env("STEPS", "cable trim memory pause snapshot halt").split()
+                steps = env("STEPS", "cable trim memory pause snapshot halt").replace(",", " ").split()
                 for s in steps:
                     try:
                         getattr(self, "step_" + s)()

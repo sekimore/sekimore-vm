@@ -178,6 +178,16 @@ the tuned image from `../vz-wiring/image/lock.json`: **29 PASS, 0 FAIL**.
   768 MiB, and 861 MiB 30 s after it freed them.
 - Pause (QMP `stop` / `cont`): the cable worked after it.
 - QEMU's snapshot was refused: `State blocked by non-migratable device '…/vhost-user-vsock'`.
+- A second run, with the host's RSS and the host's `Shmem`: 1117 / 1206 MiB idle, 1614 / 1703 MiB
+  filled, 841 / 932 MiB freed. The pages really go back, not just out of the mapping. In that run
+  the container network's DNS was down, so the three WAN rows failed (`gw.wan.dns`,
+  `gw.wan.https`, `app-a.allow`), and so did they in the amd64 run below.
+
+amd64 here: the amd64 image (`lock-amd64.json`) was built by `image.py setup --builder
+qemu:qemu-system-x86_64` (the builder VM under TCG, 280 s) and booted by the kit with
+`ARCH=x86_64` (q35, Debian's bzImage). The steps `cable,trim,halt` gave 24 PASS. The only FAILs
+were the same three WAN rows (DNS down). Boot, guest agent, ssh over vsock, the cable and TRIM
+all passed.
 
 Also checked here:
 
@@ -233,5 +243,6 @@ Also changed in `../vz-wiring` for this spike:
 ```
 python3 test/relay_test.py
 CH=<cloud-hypervisor binary> bash test/ch-argv.sh      # e.g. the v55.0 static binary; no KVM needed
-IMAGE_DIR=<built image> VDV=<vhost-device-vsock> bash test/in-docker.sh   # ~10 min; builds both if unset
+IMAGE_DIR=<built image> VDV=<vhost-device-vsock> bash test/in-docker.sh   # ~15 min; builds both if unset
+# TEST_ENV='-e ARCH=x86_64 -e STEPS=cable,trim,halt' with an amd64 IMAGE_DIR: the amd64 image under TCG
 ```

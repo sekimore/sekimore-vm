@@ -110,10 +110,6 @@ class Vring:
     def ready(self):
         return self.enabled and self.desc is not None and self.num > 0
 
-    def pending(self):
-        mm, o = self.avail
-        return struct.unpack_from("<H", mm, o + 2)[0] != self.last_avail
-
     def pop(self):
         """the next available descriptor chain: (head, [(mmap, offset, length, writable)]) or None"""
         mm, o = self.avail
@@ -325,8 +321,12 @@ class End:
             if head is None:
                 break
             try:
-                buf = b"".join(bytes(mm[off:off + ln]) for mm, off, ln, w in q.chain(self.mem, head) if not w)
-                self.deliver(buf[hl:])
+                parts = [(mm, off, ln) for mm, off, ln, w in q.chain(self.mem, head) if not w]
+                # the guest sets the lengths: refuse before copying (up to all its memory otherwise)
+                if sum(ln for _, _, ln in parts) > hl + MAX_FRAME:
+                    self.c["bad_frames"] += 1
+                else:
+                    self.deliver(b"".join(bytes(mm[off:off + ln]) for mm, off, ln in parts)[hl:])
             except ValueError as e:
                 self.c["bad_descriptors"] += 1
                 log(self.name, "tx:", e)
@@ -413,7 +413,7 @@ class End:
         if flags & NEED_REPLY and self.protocol & PF_REPLY_ACK and not replied:
             self.reply(req, struct.pack("<Q", 0))
 
-    def set_fd(self, q, attr, p, fds):
+    def set_fd(self, attr, p, fds):
         idx = struct.unpack_from("<Q", p)[0]
         vq = self.vq[idx & 0xFF]
         old = getattr(vq, attr)
@@ -493,9 +493,9 @@ class End:
                 self.reply(req, struct.pack("<II", i, q.last_avail))
                 return True
             elif req == SET_VRING_KICK:
-                self.set_fd(None, "kick", p, fds)
+                self.set_fd("kick", p, fds)
             elif req == SET_VRING_CALL:
-                self.set_fd(None, "call", p, fds)
+                self.set_fd("call", p, fds)
             elif req == SET_VRING_ERR:
                 idx = struct.unpack_from("<Q", p)[0]
                 if not idx & 0x100 and fds:

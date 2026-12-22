@@ -246,6 +246,21 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(c["b"]["dropped_unplugged"], 1)
         self.assertEqual(c["a"]["bad_frames"], 1)
 
+    def test_oversized_chain(self):
+        """a transmit chain longer than the largest frame (the guest sets the lengths) is counted
+        bad and its buffer given back (that it is not copied first is not visible from here)"""
+        self.start("vhost-user", "vhost-user")
+        a, b = Frontend(self.pa), Frontend(self.pb)
+        b.give_rx(4)
+        addr = a._post(1, [(12 + 65536, False)])
+        a.m[addr:addr + 12] = b"\0" * 12
+        a.kick_q(1)
+        time.sleep(0.3)
+        self.assertEqual(len(a.used(1)), 1)   # given back all the same
+        c = self.counters()
+        self.assertEqual(c["a"]["bad_frames"], 1)
+        self.assertNotIn("frames_in", c["a"])
+
     def test_reconnect(self):
         """a VMM that comes back (restart, restore) replaces its old connection"""
         self.start("vhost-user", "vhost-user")
