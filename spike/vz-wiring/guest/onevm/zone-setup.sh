@@ -9,7 +9,8 @@
 # afterwards it has no network of its own.
 # Env (/etc/spike/env): SPIKE_VM ZONE_CONTAINERS ("name,mac,n ..."; the first is the bootstrap
 #   wire) GW (the first wire's gateway) DEV_VSOCK CT_MEM CT_CPUS CT_PROCS CT_DISK (each container's
-#   limits) ZONE_IDMAP (isolated, the default, or shared), and zone-check.sh's
+#   limits) ZONE_IDMAP (isolated, the default, or shared) ZONE_CHECKS (0: not zone-check.sh's checks,
+#   DISK=1) ZONE_EXTRA_PKGS (more packages, while the VM still has the network), and zone-check.sh's
 # shellcheck source=SCRIPTDIR/../common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -66,7 +67,8 @@ if [ -z "$missing" ]; then res modules PASS "loaded for the containers' dockerd"
 # (that is the "one map" for /work)
 for f in /etc/subuid /etc/subgid; do grep -q '^root:' "$f" 2>/dev/null || echo 'root:1000000:1000000000' >> "$f"; done
 t=$(up)
-if apt_install incus-base mmdebstrap apparmor jq btrfs-progs; then
+# shellcheck disable=SC2086 # a list of packages
+if apt_install incus-base mmdebstrap apparmor jq btrfs-progs ${ZONE_EXTRA_PKGS:-}; then
   res apt PASS "incus-base $(dpkg-query -W -f '${Version}' incus-base), mmdebstrap via the gateway in $(since "$t")s"
 else
   fail apt "apt-get install incus-base mmdebstrap failed"
@@ -227,7 +229,9 @@ for spec in $ZONE_CONTAINERS; do
 done
 vsock_row
 
-if [ "$SPIKE_VM" = zone ]; then
+if [ "$SPIKE_VM" = zone ] && [ "${ZONE_CHECKS:-1}" = 0 ]; then
+  res checks INFO "zone-check.sh's checks not run (ZONE_CHECKS=0)"
+elif [ "$SPIKE_VM" = zone ]; then
   bash /opt/spike/onevm/zone-check.sh checks
 else
   c=${first%%,*}

@@ -45,6 +45,13 @@ after a save and run/restore-app-a holds the path of the saved state, it starts 
 the same arguments (no ",create" on the EFI variable store), --restore-from that path and the same
 cable end, so the gw VM's NIC never sees a new cable. While app-a is suspended the launcher reads
 and drops what the gw VM sends on that cable (a cable with nobody at the far end).
+
+DISK=1 (env, Issue #34): ONEVM=1 with the zone VM only (wires a and b), two more disks on it
+(data_disks: virtio-blk and NVMe), ZONE_CHECKS=0 (no zone-check.sh checks), guest/disk/. The
+launcher keeps the zone VM's cable ends as SUSPEND=1 keeps app-a's: when the zone VM's vfkit has
+exited and run/restore-zone holds "boot", it starts it again on the same cables without
+",create" (a restart after the guest powered off); a path restores a saved state (the zone VM
+runs the suspend vfkit when launch gets --suspend-vfkit).
 """
 
 import argparse
@@ -64,7 +71,9 @@ WIRING_TEST = os.path.join(HERE, "..", "wiring", "wiring-test.sh")
 
 # Wire x: LAN 10.100.N.0/24, gateway 10.100.N.1 (lan0 in gw-x), app 10.100.N.2.
 ALL_WIRES = {"a": 1, "b": 2, "c": 3}
-_only = os.environ.get("SPIKE_WIRES", "").split()
+# DISK=1 (Issue #34): ONEVM=1's zone VM alone (wires a and b), no solo VM
+DISK = os.environ.get("DISK") == "1"
+_only = os.environ.get("SPIKE_WIRES", "").split() or (["a", "b"] if DISK else [])
 WIRES = {w: n for w, n in ALL_WIRES.items() if not _only or w in _only}
 SHARE = os.environ.get("SHARE") == "1"
 SHARE_VM = "app-a"
@@ -158,7 +167,7 @@ DENIED = "cloud.debian.org"  # resolvable and reachable without the gateway
 
 def vm_names():
     if ONEVM:
-        return ["gw"] + list(ONEVM_VMS)
+        return ["gw"] + [vm for vm in ONEVM_VMS if not DISK or vm == "zone"]
     return ["gw"] + ["app-%s" % w for w in WIRES]
 
 
@@ -171,6 +180,31 @@ def vm_wires(vm):
 
 def sock_path(work, vm, port):
     return os.path.join(work, "run", "%s-%d.sock" % (vm, port))
+
+
+def data_disks(work, vm):
+    """DISK=1: the zone VM's data disks, sparse raw files on the Mac: one on virtio-blk (the root
+    disk's device type), one on NVMe (vfkit 0.6.4's --device nvme), for the TRIM and the online
+    grow measurements side by side; DISK_CACHE=1: a third on virtio-blk, uncached"""
+    if not (DISK and vm == "zone"):
+        return []
+    d = os.path.join(work, "vm", vm)
+    disks = [("virtio-blk,path=%s,deviceId=sekimore-blk" % os.path.join(d, "data-blk.raw")),
+             ("nvme,path=%s" % os.path.join(d, "data-nvme.raw"))]
+    if os.environ.get("DISK_CACHE") == "1":
+        # vfkit-diskcache.patch (disk.sh exports DISK_CACHE=1 only with that build)
+        disks.append("virtio-blk,path=%s,deviceId=sekimore-unc,cache=uncached" % os.path.join(d, "data-unc.raw"))
+    return disks
+
+
+def restart_vm():
+    """the VM the launcher can start again on the same cables (SUSPEND=1: app-a, restored from
+    its saved state; DISK=1: the zone VM, after the guest powered off or a save)"""
+    if SUSPEND:
+        return SUSPEND_VM
+    if DISK:
+        return "zone"
+    return ""
 
 
 def restore_trigger(work, vm):
@@ -419,6 +453,10 @@ def onevm_seed(vm, pubkey, args, common):
            ("NESTED_IMAGE", os.environ.get("NESTED_IMAGE", "alpine:3.20")),
            ("STRESS_SECS", os.environ.get("STRESS_SECS", "60")),
            ("ZONE_IDMAP", os.environ.get("ZONE_IDMAP", "isolated"))]
+    if DISK:
+        # no zone-check.sh checks (DISK=1 measures the disks); growpart for the online grow
+        env += [("ZONE_CHECKS", "0"), ("ZONE_EXTRA_PKGS", "cloud-guest-utils")]
+        env += [(k, os.environ[k]) for k in DISK_ENV if k in os.environ]
     # each container's limits (the solo one's too, so the bench compares like with like)
     env += [(k, os.environ.get(k, d)) for k, d in CT_LIMITS]
     files = [common, file_entry("/opt/spike/wiring-test.sh", read(WIRING_TEST), "0755"),
@@ -426,6 +464,8 @@ def onevm_seed(vm, pubkey, args, common):
              file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
     for name in ONEVM_FILES:
         files.append(file_entry("/opt/spike/onevm/" + name, read(os.path.join(GUEST, "onevm", name)), "0755"))
+    if DISK:
+        files.append(file_entry("/opt/spike/disk/disk-check.sh", read(os.path.join(GUEST, "disk", "disk-check.sh")), "0755"))
     ud = user_data(vm, pubkey, files, "/opt/spike/onevm/zone-setup.sh")
     # only the bootstrap wire: zone-setup.sh passes every wire's NIC to its container
     net = {"version": 2, "ethernets": {
@@ -440,6 +480,8 @@ def onevm_seed(vm, pubkey, args, common):
 # the bench compares the setups, not the CPU shares)
 ONEVM_CPUS = os.environ.get("ONEVM_CPUS", "4")
 CT_LIMITS = [("CT_MEM", "1536MiB"), ("CT_CPUS", ONEVM_CPUS), ("CT_PROCS", "4096"), ("CT_DISK", "4GiB")]
+# DISK=1: disk-check.sh's knobs, passed into the zone VM's env when set
+DISK_ENV = ["DISK_CHATTY_LINES", "DISK_JOURNAL_MAX", "DISK_OVERFLOW_SECS", "DISK_BLOB_MIB", "DISK_ASYNC_WAIT"]
 ONEVM_FILES = ["zone-setup.sh", "zone-lib.sh", "zone-check.sh", "git-fixture.sh", "git-stress.sh",
                "git-state.sh", "bench.sh"]
 
@@ -505,7 +547,8 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit="", suspend_
     balloon = MEM and vm == MEM_BALLOON_VM
     if balloon and balloon_vfkit:
         vfkit = balloon_vfkit
-    suspend = SUSPEND and vm == SUSPEND_VM
+    # DISK=1: the zone VM runs the suspend vfkit when there is one (DISK_SUSPEND)
+    suspend = (SUSPEND and vm == SUSPEND_VM) or (DISK and vm == "zone" and bool(suspend_vfkit))
     if suspend and suspend_vfkit:
         vfkit = suspend_vfkit
     if IMAGE:
@@ -517,11 +560,14 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit="", suspend_
                 "--device", "virtio-blk,path=%s,deviceId=sekimore-config" % os.path.join(d, "config.tar"),
                 "--device", "virtio-blk,path=%s,deviceId=sekimore-data" % os.path.join(d, "data.raw")]
     else:
-        # ",create" overwrites the store: a restore keeps the one the saved VM booted with
+        # ",create" overwrites the store: a restore (or a restart, restore="boot") keeps the one
+        # the VM booted with
         argv = [vfkit, "--cpus", cpus, "--memory", mem,
                 "--bootloader", "efi,variable-store=%s%s" % (os.path.join(d, "efi-vars"), "" if restore else ",create"),
                 "--device", "virtio-blk,path=%s" % os.path.join(d, "disk.raw"),
                 "--device", "virtio-blk,path=%s" % os.path.join(d, "seed.iso")]
+        for dev in data_disks(work, vm):
+            argv += ["--device", dev]
     for mac, fd in nic_fds:
         if fd is None and wan_sock:
             # vfkit binds its own end (vfkit-<pid>-<rand>.sock) next to wan_sock and sends "VFKT"
@@ -559,7 +605,7 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit="", suspend_
         # the patched vfkit (vfkit-suspend.patch): POST /vm/save on its REST socket; the same
         # machine identifier at every start, which a restore needs
         argv += ["--restful-uri", "unix://" + rest_sock(work, vm), "--machine-id", os.path.join(d, "machine-id")]
-        if restore:
+        if restore and restore != "boot":
             argv += ["--restore-from", restore]
     if os.environ.get("SPIKE_GUI") == "1":
         argv += ["--device", "virtio-gpu,width=1024,height=768",
@@ -645,10 +691,11 @@ def launch(args):
     os.makedirs(run, exist_ok=True)
     go = os.path.join(run, "start-apps")
     cables = {w: cable() for w in WIRES}  # (gw end, app end)
-    # SUSPEND=1: the launcher's own copy of the suspended VM's cable end, for its restarts
+    # SUSPEND=1, DISK=1: the launcher's own copies of the restartable VM's cable ends (MAC, socket)
     held = {}
-    if SUSPEND and SUSPEND_VM in vm_names():
-        held[SUSPEND_VM] = cables[SUSPEND_VM.split("-", 1)[1]][1].dup()
+    rvm = restart_vm()
+    if rvm and rvm in vm_names():
+        held[rvm] = [(mac_app(w), cables[w][1].dup()) for w in vm_wires(rvm)]
     dropped = {}
     stop = []
 
@@ -668,7 +715,7 @@ def launch(args):
         if vm == "gw":
             ends = [(MAC_WAN, None)] + [(mac_gw(w), cables[w][0]) for w in WIRES]
         elif restore:
-            ends = [(mac_app(vm.split("-", 1)[1]), held[vm])]
+            ends = held[vm]
         else:
             ends = [(mac_app(w), cables[w][1]) for w in vm_wires(vm)]
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
@@ -691,7 +738,7 @@ def launch(args):
         for _, s in ends:
             if s is not None and not restore:
                 s.close()
-        log("%s %s pid %d fds %s" % ("restored" if restore else "started", vm, p.pid, fds))
+        log("%s %s pid %d fds %s" % ("restarted" if restore == "boot" else "restored" if restore else "started", vm, p.pid, fds))
         if track:
             if xpc_lost:
                 log("%s: not looking for its VirtualMachine process (an earlier VM's was not found)" % vm)
@@ -715,7 +762,7 @@ def launch(args):
             if vm not in exited:
                 continue
             # suspended (or stopped): drop what the gw VM sends, then restart when asked
-            dropped[vm] = dropped.get(vm, 0) + drain(held[vm])
+            dropped[vm] = dropped.get(vm, 0) + sum(drain(h) for _, h in held[vm])
             trig = restore_trigger(work, vm)
             if os.path.exists(trig):
                 state = read(trig).decode().strip()
@@ -724,7 +771,8 @@ def launch(args):
                     # an empty path would boot it fresh: a new store and a closed cable end
                     log("%s: %s is empty, not restored" % (vm, trig))
                     continue
-                log("%s: restore from %s (%d frames from the gw VM dropped while it was down)" % (vm, state, dropped.pop(vm, 0)))
+                log("%s: %s (%d frames from the gw VM dropped while it was down)" % (
+                    vm, "boot again" if state == "boot" else "restore from " + state, dropped.pop(vm, 0)))
                 for port in vsock_ports(vm):
                     unlink_quiet(sock_path(work, vm, port))  # a vfkit killed hard leaves them
                 unlink_quiet(rest_sock(work, vm))

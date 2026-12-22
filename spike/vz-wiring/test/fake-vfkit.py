@@ -39,8 +39,12 @@ elif machine_id:
             f.write(os.urandom(16))
     print("sekimore-vm: save/restore support: %s" % os.environ.get("FAKE_SAVE_SUPPORT", "true"), flush=True)
 disks = [d for d in devs if d.startswith("virtio-blk,")]
-for d in disks:
+for d in disks + [d for d in devs if d.startswith("nvme,")]:
     assert os.path.exists(d.split("path=", 1)[1].split(",")[0]), d
+if os.environ.get("DISK") == "1" and vm == "zone":
+    # DISK=1: the data disks after the root disk and the seed, a virtio-blk one by its id, an NVMe one
+    assert disks[2].endswith("/data-blk.raw,deviceId=sekimore-blk"), disks
+    assert [d for d in devs if d.startswith("nvme,")] == ["nvme,path=" + os.path.join(os.path.dirname(serial), "data-nvme.raw")], devs
 # IMAGE=1 (Issue #24): the kernel directly, as vfkit's linux bootloader takes it
 image = boot.startswith("linux,")
 if image:

@@ -558,6 +558,71 @@ for m in MEM HUMAN SHARE SYNC NAMES; do
 done
 set +e; ONEVM=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outo-w.log" 2>&1; rcow=$?; set -e
 check "onevm: refused with SPIKE_WIRES" '[ $rcow = 1 ] && grep -q "ONEVM=1 uses wires a, b and c" "$tmp/outo-w.log"'
+# DISK=1 (Issue #34): the zone VM alone with its data disks (virtio-blk, NVMe), the suspend vfkit
+# built as SUSPEND=1 builds it; test/fake-disk-check.sh writes to and punches the disk files as the
+# guest's fill and fstrim would (nvme without discard), the guest sees a file's size as at boot.
+# DISK_CACHE=1: vfkit-diskcache.patch on top (the stand-in tree gets the old side of its hunks too)
+# and a third, uncached, data disk
+bash "$kit/run.sh" clean > /dev/null 2>&1
+python3 - "$kit/vfkit-diskcache.patch" "$vs" <<'PY'
+import os, re, sys
+cur, out = None, {}
+for ln in open(sys.argv[1]).read().split("\n"):
+    m = re.match(r"^--- a/(\S+)", ln)
+    if m:
+        cur = m.group(1)
+        continue
+    if cur is None or ln.startswith("+++ ") or ln.startswith("@@"):
+        continue
+    if ln.startswith(" ") or ln.startswith("-"):
+        out.setdefault(cur, []).append(ln[1:])
+for f, lines in out.items():
+    p = os.path.join(sys.argv[2], f)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a") as fh:
+        fh.write("\n".join(lines) + "\n")
+PY
+tar -czf "$tmp/dl/v0.6.4.tar.gz" -C "$tmp/vfkit-src" vfkit-0.6.4
+vf_sum=$(sha256sum "$tmp/dl/v0.6.4.tar.gz" | cut -d' ' -f1)
+set +e; FAKE_NO_SPIKE_LOG=1 DISK=1 DISK_CACHE=1 MEM_VFKIT_SHA256=$vf_sum DISK_FILL_MIB=8 DISK_DATA_GB=1 DISK_GROW_GB=1 DISK_SETTLE=2 DISK_CAP_SECS=1 \
+  bash "$kit/run.sh" < /dev/null > "$tmp/outd1.log" 2>&1; rcd1=$?; set -e
+RD=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
+SD=$RD/summary.md
+db=$(find "$W/bin" -name "vfkit-suspend-diskcache-v0.6.4-*" 2>/dev/null | head -n 1)
+check "disk: exit 1 (nvme keeps its peak, the live grow is not seen), title, paste hint" '[ $rcd1 = 1 ] && grep -q "^# sekimore-vm spike: disk growth in a zone VM (Issue #34)" "$SD" && grep -q "Paste .*summary.md into Issue #34" "$tmp/outd1.log"'
+check "disk: gw and the zone VM only, wires a and b" 'grep -q "^| prereq.memory | INFO | VMs 6144 MiB (gw, zone 4096) of" "$SD" && [ ! -e "$RD/vfkit-solo.cmd" ] && [ "$(head -n 1 "$RD/vfkit-zone.cmd" | grep -o "virtio-net,fd=" | wc -l)" = 2 ] && ! grep -q "mac=02:5e:c0:00:03:01" "$RD/vfkit-gw.cmd"'
+check "disk: the zone VM has the data disks (virtio-blk by id, NVMe, DISK_CACHE=1: virtio-blk uncached), sparse" 'head -n 1 "$RD/vfkit-zone.cmd" | grep -q -- "--device virtio-blk,path=$W/vm/zone/data-blk.raw,deviceId=sekimore-blk --device nvme,path=$W/vm/zone/data-nvme.raw --device virtio-blk,path=$W/vm/zone/data-unc.raw,deviceId=sekimore-unc,cache=uncached"'
+check "disk: the zone seed: disk-check.sh, no zone-check.sh checks, growpart" 'python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);f={x[\"path\"]:base64.b64decode(x[\"content\"]).decode() for x in d[\"write_files\"]};assert \"/opt/spike/disk/disk-check.sh\" in f;e=f[\"/etc/spike/env\"];assert \"ZONE_CHECKS=\x270\x27\" in e and \"ZONE_EXTRA_PKGS=\x27cloud-guest-utils\x27\" in e, e" "$W/vm/zone/seed/user-data"'
+check "disk: the zone VM runs the suspend vfkit (built), gw the stock one" '[ -x "$db" ] && grep -q "^| disk.suspend.vfkit | PASS | the zone VM runs vfkit v0.6.4 + vfkit-suspend.patch + vfkit-diskcache.patch" "$SD" && head -n 1 "$RD/vfkit-zone.cmd" | grep -q "^$db .*--restful-uri unix://$W/run/zone-rest.sock --machine-id $W/vm/zone/machine-id" && ! grep -q "^$db" "$RD/vfkit-gw.cmd"'
+check "disk: guest rows (info, prep) come through" 'grep -q "^| disk.dev.nvme | INFO | /dev/nvme0n1: discard_max_bytes 0" "$SD" && grep -q "^| disk.prep.blk | PASS |" "$SD"'
+check "disk: TRIM back to the file: root, blk, loop PASS with the numbers" 'grep -q "^| disk.trim.root | PASS | 8 MiB written: the file [0-9]* -> [0-9]* MiB allocated (+8), [0-9]* after the delete, [0-9]* after fstrim (8 MiB back)" "$SD" && grep -q "^| disk.trim.blk | PASS | 8 MiB written: the file 0 -> 8 MiB allocated (+8), 8 after the delete, 0 after fstrim" "$SD" && grep -q "^| disk.trim.loop | PASS | .*; the loop file in the VM 1 -> 9 -> 9 -> 1 MiB" "$SD" && grep -q "^| disk.trim.unc | PASS | 8 MiB written: the file 0 -> 8" "$SD"'
+check "disk: TRIM: nvme stays at its peak (FAIL)" 'grep -q "^| disk.trim.nvme | FAIL | 8 MiB written: the file 0 -> 8 MiB allocated (+8), 8 after the delete, 8 after fstrim (0 MiB back): stays at its peak" "$SD"'
+check "disk: caps and overflow rows" 'grep -q "^| disk.caps.docker | PASS |" "$SD" && grep -q "^| disk.overflow.full | PASS |" "$SD" && grep -q "^| disk.overflow.recover | PASS |" "$SD"'
+check "disk: grow live: not seen (an answer, INFO); nvme after a rescan; no root rescan row" 'grep -q "^| disk.grow.blk.live | INFO | the guest sees 1024 MiB, the file is 2048 MiB" "$SD" && grep -q "^| disk.grow.nvme.rescan | PASS | the guest sees 2048 MiB" "$SD" && grep -q "^| disk.grow.blk.rescan | INFO |" "$SD" && ! grep -q "^| disk.grow.root.rescan " "$SD"'
+check "disk: restart on the same cables, without a new EFI store; then every size seen" 'grep -q "^| disk.restart | PASS | poweroff in the guest" "$SD" && grep -q "zone: boot again" "$RD/launcher.log" && grep -q "restarted zone pid" "$RD/launcher.log" && sed -n 2p "$RD/vfkit-zone.cmd" | grep -q "efi-vars --device" && ! sed -n 2p "$RD/vfkit-zone.cmd" | grep -q "restore-from" && for t in root blk nvme; do grep -q "^| disk.grow.$t.restart | PASS |" "$SD" || exit 1; done'
+check "disk: the restarted zone VM has both cables again" '[ $(grep -c "mac 02:5e:c0:00:02:02 ok" "$RD/vfkit-zone.log") -ge 2 ]'
+check "disk: grow-live rows (pool 20 GiB, sandbox root 6 GiB) before the restart, grow-fs after" 'grep -q "^| disk.grow.pool | PASS | incus storage set default size=20GiB" "$SD" && grep -q "^| disk.grow.container | PASS | root size=6GiB" "$SD" && grep -q "^| disk.grow.root | INFO |" "$SD" && [ "$(grep -n -e "^| disk.grow.container " -e "^| disk.restart " "$SD" | head -n 1 | grep -c container)" = 1 ]'
+check "disk: across a suspend: saved, grown, restored from the state file" 'grep -q "^| disk.suspend.validate | INFO | vz: true" "$SD" && grep -q "zone: restore from $W/vm/zone/saved.vzvmsave" "$RD/launcher.log" && grep -q "^| disk.grow.suspend | FAIL | saved, blk grown by 1 GiB, restored: the guest sees 2048 MiB, the file is 3072 MiB" "$SD"'
+check "disk: the Mac side allocation before and after, every step kept" 'grep -q "^| disk.host.setup | INFO | allocated on the Mac (du): disk.raw [0-9]* MiB of 1024; data-blk.raw 0 MiB of 1024; data-nvme.raw 0 MiB of 1024" "$SD" && grep -q "^| disk.host.end | INFO |" "$SD" && [ -s "$RD/disk/caps.txt" ] && [ -s "$RD/disk/trim-loop-fill.txt" ]'
+# a step that hangs is a FAIL row and the run goes on; a fill that fails skips that target; no suspend vfkit
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e; DISK=1 DISK_SUSPEND=0 FAKE_DISK_HANG=1 DISK_OVERFLOW_SECS=-895 FAKE_DISK_FILL_FAIL=blk DISK_FILL_MIB=8 DISK_DATA_GB=1 \
+  DISK_SETTLE=1 DISK_CAP_SECS=1 bash "$kit/run.sh" < /dev/null > "$tmp/outd2.log" 2>&1; rcd2=$?; set -e
+SD2=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)/summary.md
+check "disk: a hanging step is a FAIL row within its bound, the run goes on" '[ $rcd2 = 1 ] && grep -q "^| disk.overflow | FAIL | disk-check.sh overflow did not end within 5s" "$SD2" && grep -q "^| disk.restart | PASS |" "$SD2"'
+check "disk: a failed fill: its row, no trim row for it, the next target still measured" 'grep -q "^| disk.trim.blk.fill | FAIL | dd: No space left" "$SD2" && ! grep -q "^| disk.trim.blk |" "$SD2" && grep -q "^| disk.trim.loop | PASS |" "$SD2"'
+check "disk: the zone VM's setup log fetched (before the restart: a restart starts serial.log afresh)" '[ -s "$(dirname "$SD2")/spike-zone.log" ] && grep -q "^| zone.from-spike-log | PASS |" "$SD2"'
+check "disk: DISK_SUSPEND=0: stock vfkit for the zone VM, no suspend grow" 'grep -q "^| disk.suspend.vfkit | INFO | DISK_SUSPEND=0" "$SD2" && grep -q "^| disk.grow.suspend | INFO | not measured" "$SD2" && ! grep -q "machine-id\|restful" "$(dirname "$SD2")/vfkit-zone.cmd"'
+for m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND GITSYNC IMAGE; do
+  set +e; env DISK=1 $m=1 bash "$kit/run.sh" < /dev/null > "$tmp/outd-$m.log" 2>&1; rc=$?; set -e
+  check "disk: refused together with $m=1" '[ $rc = 1 ] && grep -q "DISK=1 runs alone (not with $m=1)" "$tmp/outd-$m.log"'
+done
+set +e; DISK=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outd-w.log" 2>&1; rcdw=$?; set -e
+check "disk: refused with SPIKE_WIRES" '[ $rcdw = 1 ] && grep -q "DISK=1 uses wires a and b" "$tmp/outd-w.log"'
+set +e; DISK=1 DISK_CACHE=1 DISK_SUSPEND=0 bash "$kit/run.sh" < /dev/null > "$tmp/outd-c.log" 2>&1; rcdc=$?; set -e
+check "disk: DISK_CACHE=1 needs the suspend build" '[ $rcdc = 1 ] && grep -q "DISK_CACHE=1 needs the suspend build" "$tmp/outd-c.log"'
+set +e; DISK=1 FAKE_MACOS=13.6 bash "$kit/run.sh" < /dev/null > "$tmp/outd-13.log" 2>&1; rcd13=$?; set -e
+check "disk: refused before macOS 14 (NVMe)" '[ $rcd13 = 1 ] && grep -q "DISK=1 needs macOS 14 or newer" "$tmp/outd-13.log"'
 # SUSPEND=1, ONEVM=1 and GITSYNC=1 refuse each other (the first check that runs names the other)
 set +e; SUSPEND=1 ONEVM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx1.log" 2>&1; rcx1=$?
 SUSPEND=1 GITSYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx2.log" 2>&1; rcx2=$?
@@ -577,6 +642,7 @@ check "clean refuses a dir without the marker" '[ -f "$tmp/notours/keep" ]'
 if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null; echo "--- names FAIL rows"; cat "$tmp/names-fails.txt" 2>/dev/null
   echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null
   echo "--- IMAGE=1 summary"; cat "$SI" 2>/dev/null; echo "--- IMAGE=1 run.sh output (tail)"; tail -n 40 "$tmp/outi.log" 2>/dev/null
-  echo "--- SUSPEND=1 summary"; cat "$SS" 2>/dev/null; echo "--- SUSPEND=1 run.sh output (tail)"; tail -n 60 "$tmp/outs.log" 2>/dev/null; fi
+  echo "--- SUSPEND=1 summary"; cat "$SS" 2>/dev/null; echo "--- SUSPEND=1 run.sh output (tail)"; tail -n 60 "$tmp/outs.log" 2>/dev/null
+  echo "--- DISK=1 summaries"; grep "^| disk\." "$SD" "$SD2" 2>/dev/null; echo "--- DISK=1 run.sh output (tail)"; tail -n 40 "$tmp/outd1.log" 2>/dev/null; fi
 echo "dry run: $fails failed"
 [ $fails = 0 ]

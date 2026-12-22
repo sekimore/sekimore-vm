@@ -42,6 +42,7 @@ With `HUMAN=1` (alone), Issue #9: [the human VM's environment from the agent's r
 With `IMAGE=1` (alone), Issue #24: [the tuned image, assembled once and cached](#image1-the-tuned-image-assembled-once-issue-24).
 With `ONEVM=1` (alone, instead of the app VMs), Issue #29: [both zones as two containers in one VM](#onevm1-both-zones-as-two-containers-in-one-vm-issue-29).
 With `SUSPEND=1` (alone, one zone VM), Issue #26: [suspend and resume a zone VM](#suspend1-suspend-and-resume-a-zone-vm-issue-26).
+With `DISK=1` (alone, ONEVM=1's zone VM), Issue #34: [disk growth in a zone VM](#disk1-disk-growth-in-a-zone-vm-issue-34).
 
 ## Run
 
@@ -1256,6 +1257,117 @@ Not known before the Mac run: whether Incus starts containers on this kernel wit
 Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo incus list`,
 `sudo incus exec sandbox -- bash`.
 
+## DISK=1: disk growth in a zone VM (Issue #34)
+
+```
+DISK=1 ./run.sh    # the gw VM and ONEVM=1's zone VM; about 50-70 minutes, 6 GiB of RAM for the VMs
+```
+
+Needs macOS 14 or newer (vz's NVMe controller). Runs alone (not with any other mode, nor
+`SPIKE_WIRES`). The zone VM is ONEVM=1's (sandbox and trusted, unprivileged Incus containers on a
+btrfs loop-file pool with root size quotas, docker in each), without the solo VM and without
+`zone-check.sh`'s checks. It gets two more disks, sparse raw files on the Mac next to `disk.raw`:
+`data-blk.raw` on virtio-blk (the root disk's device type) and `data-nvme.raw` on NVMe (vfkit
+0.6.4's `--device nvme`), `DISK_DATA_GB` (8) each. Then step 6, one guest step at a time
+(`guest/disk/disk-check.sh` over ssh), with the Mac measuring the files (`disk.py`, `st_blocks`:
+what `du` counts) between the steps. Every step has a time bound; one that does not end is a FAIL
+row and the run goes on (the guest stops the step 15 s before the Mac gives up on it). Each step's
+output is in `results/<ts>/disk/`.
+
+| Question | Rows in summary.md |
+|---|---|
+| What the guest is offered: each device's `discard_max_bytes` (0: no discard at all), the root's mount options (`discard` or the weekly `fstrim.timer`), the pool's loop device and btrfs mount options | `disk.dev.*`, `disk.mount.root`, `disk.pool` |
+| Space freed in the VM comes back on the Mac: write `DISK_FILL_MIB` (2048) of random data, delete, `fstrim`; the file's allocation before, after the write, after the delete, after the trim. Targets: the VM's root (ext4 on virtio-blk), the virtio-blk and NVMe data disks, and sandbox's root (btrfs, on the loop file, on the VM's ext4 root, on virtio-blk) | `disk.trim.{root,blk,nvme,loop}` (`unc` with `DISK_CACHE=1`) |
+| ... through the loop file: does the delete alone (btrfs's `discard=async`, about 2 minutes later) punch the loop file; does `fstrim` of the pool, then of `/`, reach the Mac | `disk.trim.loop` (the loop file's allocation in the VM at each step) |
+| The disk files grow (`DISK_GROW_GB`, 2) while the VM runs: does the guest see the new size at once, after a rescan (NVMe's `rescan_controller`; virtio-blk has none), after a restart (the guest powers off, the launcher starts it again on the same cables), after a suspend (saved, grown, restored) | `disk.grow.{root,blk,nvme}.{live,rescan,restart}` (not seen live or after a rescan: INFO, an answer; after the restart: FAIL), `disk.restart`, `disk.grow.suspend` |
+| Growing what is on them: the pool and sandbox's root size while the VM runs (before the restart), the root and data disks' filesystems after it. The root partition (cloud-init's growpart at boot, else `growpart`), ext4 on the data disks (`resize2fs`), the pool (`incus storage set default size=`), sandbox's root size (`incus config device set sandbox root size=`: its btrfs qgroup, then a write as big as the old limit) | `disk.grow.root*`, `disk.grow.{blk,nvme}.fs`, `disk.grow.pool`, `disk.grow.container` |
+| Caps: a chatty unit (`DISK_CHATTY_LINES` lines of ~100 bytes every 0.1 s) for `DISK_CAP_SECS` (60) with journald's defaults, then with `SystemMaxUse=DISK_JOURNAL_MAX` (32M), in the zone VM and in sandbox; a chatty nested container in sandbox's docker with the default json-file log, then with `log-opts` `max-size` 10m, `max-file` 3 | `disk.caps.journal.*`, `disk.caps.docker` |
+| Overflow: sandbox fills with logs (a chatty container without caps), image layers and build cache (builds of `DISK_BLOB_MIB`, 256, of random data each) until a build fails at its quota; meanwhile trusted writes and builds, the zone VM's root writes, incusd answers; then the fill's images, build cache and containers go and sandbox writes and builds again | `disk.overflow.*` |
+| The files on the Mac after the setup and at the end | `disk.host.setup`, `disk.host.end` |
+
+### TRIM in vz and vfkit
+
+- **vz has no discard switch.** Apple's storage API is `VZDiskImageStorageDeviceAttachment`
+  (`url`, `readOnly`, `cachingMode`, `synchronizationMode`), the device configurations
+  (`VZVirtioBlockDeviceConfiguration`, `VZNVMExpressControllerDeviceConfiguration` on macOS 14,
+  USB mass storage) and the block-device attachment; Code-Hex/vz v3.7.1 (vfkit's binding) has
+  nothing about discard, TRIM or resizing. Whether vz offers discard to the guest, and what it does
+  with one (punch a hole in the file, or nothing), is the device's own behavior: `disk.dev.*` shows
+  the offer (`discard_max_bytes`), `disk.trim.*` what reaches the file. Not checked here (Apple's
+  documentation does not load from this environment): reports on macOS guests say their disk images
+  in vz stay sparse because the guest trims, which would mean vz punches holes for TRIM.
+- **vfkit 0.6.4** attaches every image disk with `cachingMode` cached and `synchronizationMode`
+  fsync (`pkg/vf/virtio.go`), with no option to change either; NVMe (`--device nvme`) takes the
+  same attachment. `vfkit-diskcache.patch` adds `cache=automatic|cached|uncached` and
+  `sync=full|fsync|none` to the disk devices (`virtio-blk`, `nvme`, `usb-mass-storage`; without
+  them: as before). The API has no discard in it, so this can only matter if vz's caching mode
+  changes what a discard does. `DISK_CACHE=1` builds it on top of vfkit-suspend.patch (one build)
+  and adds a third data disk, `data-unc.raw` on virtio-blk with `cache=uncached`, measured as TRIM
+  target `unc` next to `blk`. The patch applies to the v0.6.4 tree (alone or after
+  vfkit-suspend.patch) and is gofmt-clean; it has not been compiled here (macOS, cgo).
+- **The chain to the Mac** for sandbox's files: btrfs frees the extent, btrfs's discard (async, by
+  default on a device that takes discards; or `fstrim` of the pool) makes the loop driver punch a
+  hole in the loop file, ext4 on the VM's root frees those blocks once its journal commits, and
+  `fstrim /` (Debian's root has no `discard` option; `fstrim.timer` runs weekly) sends the discard
+  to virtio-blk, which vz may or may not pass to `disk.raw`.
+
+### Online grow
+
+- vz has no API to resize a disk while the VM runs (nothing in Code-Hex/vz v3.7.1). Apple's
+  DiskImageKit (macOS 27) can truncate or extend a disk image (`truncate(blockCount:)`) and hands it
+  to vz as `VZDiskImageStorageDeviceAttachment(diskImage:)`; its documentation, as found by search,
+  does not say that a running VM sees the new size. A virtio-blk device tells the
+  guest about a new capacity with a configuration interrupt (Linux logs `new size`), an NVMe
+  controller with an asynchronous event or a rescan; whether vz does either for a file that grew is
+  what `disk.grow.*.live` and `.rescan` answer.
+- The restart needs no new cables: the launcher keeps a copy of the zone VM's cable ends (as
+  SUSPEND=1 does for app-a), and starts it again without `,create` on the EFI store when
+  `run/restore-zone` says `boot`. The zone VM's vsock ssh is a unit that survives the restart
+  (`spike-vsock-22b`); the data disks are in its fstab.
+- The suspend (`DISK_SUSPEND=1`, the default, macOS 14+): the zone VM runs the suspend vfkit from
+  the start (vfkit-suspend.patch, built and cached as SUSPEND=1 builds it; without virtio-rng).
+  `disk.suspend.validate` is vz's answer for this configuration (with an NVMe disk).
+
+### Checked here (Linux, no vz)
+
+`bash test/disk-incus-qemu.sh` (about 40 minutes): Debian 13 in QEMU (TCG) with Incus 6.0.4, the
+btrfs loop-file pool, sandbox and trusted (1 GiB root size), docker in both, and QEMU's disks passing
+discards to their files (`discard=unmap`): what the guest script measures and how, on a backend that
+does pass discards. `test/disk_test.py`: disk.py's rows. `test/dry-run.sh`: run.sh's DISK=1 flow
+with `test/fake-disk-check.sh` (it writes to and punches the disk files as the guest would).
+
+What the QEMU run showed (Incus 6.0.4, kernel 6.12 cloud-arm64; QEMU, not vz):
+
+- The guest side of the chain holds: the loop device takes discards (`discard_max_bytes` 4 GiB,
+  `dio` on), Incus mounts the pool with `discard=async`, and 150 s after the delete in sandbox the
+  loop file was back to its size before the fill. `fstrim /` then trimmed ~380 MiB and the host file
+  gave back all 256 MiB (and some). An `fstrim /` right after the pool's punch, without a `sync`,
+  gets only part of it (the frees wait for ext4's journal commit): disk-check.sh syncs first.
+- Each device in turn (the VM's root, virtio-blk, NVMe): the fill grew the file by 256 MiB, the
+  delete alone gave nothing back (no `discard` mount option), `fstrim` gave it all back.
+- journald's default cap is 10% of the filesystem, up to 4 GiB: 1.5 GiB on the VM's 16 GiB root,
+  and in a container 10% of the whole pool (614 MiB of a 6 GiB pool with a 1 GiB root size): the
+  container's df shows the pool, not its quota. 40 s of a chatty unit: the journal went 8 -> 24 MiB
+  with the defaults, and stayed at 6 MiB in the VM and 8 MiB in sandbox with `SystemMaxUse=8M`.
+- docker: 40 s of a chatty container made 61-63 MiB of json-file log by default, 24-26 MiB in 3 files with
+  `max-size` 10m, `max-file` 3 (set in daemon.json, for containers created after a dockerd restart).
+- Overflow: sandbox stopped at its 1 GiB qgroup (4 builds of 128 MiB, ~130 MiB of logs: `disk
+  quota exceeded`); its dockerd still answered; trusted wrote and built, the VM's root wrote, incusd
+  answered. Deleting the fill's images and containers was not refused at the quota, and sandbox wrote
+  and built again. The legacy builder (Debian's docker.io without buildx) keeps no separate build cache.
+- Grow: QEMU's live resize of a virtio-blk disk reached the guest at once (`resize2fs` online then
+  worked); QEMU's NVMe device refuses a live resize. `incus storage set default size=` grew the
+  loop file and btrfs live; `incus config device set sandbox root size=` raised the qgroup live and
+  sandbox wrote the old limit's worth at once.
+
+Knobs: `DISK_DATA_GB` (8), `DISK_FILL_MIB` (2048), `DISK_GROW_GB` (2), `DISK_CAP_SECS` (60),
+`DISK_SETTLE` (30 s: how long the Mac waits for a file's allocation to settle), `DISK_SUSPEND`
+(1; 0: stock vfkit, no suspend), `DISK_SUSPEND_VFKIT` (a suspend vfkit built earlier),
+`DISK_CACHE` (0; 1: vfkit-diskcache.patch and the uncached disk, needs `DISK_SUSPEND=1`); in the
+guest: `DISK_CHATTY_LINES` (1000), `DISK_JOURNAL_MAX` (32M), `DISK_OVERFLOW_SECS` (900),
+`DISK_BLOB_MIB` (256), `DISK_ASYNC_WAIT` (150 s); and ONEVM=1's `ZONE_MEM`, `CT_DISK` (4GiB; the
+pool is 16GiB).
+
 ## Files
 
 | File | Role |
@@ -1290,6 +1402,7 @@ Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo inc
 | `suspend.sh` | SUSPEND=1, on the Mac: the patched vfkit's build, runs `suspend_check.py` and turns its lines into rows (sourced by run.sh) |
 | `suspend_check.py` | SUSPEND=1, on the Mac: setup, then each cycle: save, measure, host changes, restore, checks |
 | `vfkit-suspend.patch` | SUSPEND=1: `POST /vm/save`, `--restore-from`, `--machine-id` for vfkit v0.6.4 |
+| `vfkit-diskcache.patch` | DISK_CACHE=1: `cache=` and `sync=` on vfkit v0.6.4's disk devices |
 | `human.sh` | HUMAN=1, on the Mac: runs `human_check.py` and turns its lines into rows (sourced by run.sh) |
 | `human.py` | HUMAN=1, on the Mac: fetch, approve, build, deploy; the store |
 | `defcheck.py`, `human-rules.json` | HUMAN=1: the rules of step 2 and their allow lists |
@@ -1301,6 +1414,9 @@ Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo inc
 | `guest/image/` | IMAGE=1, in the image: the config and role services, the guest agent, vsock 22 |
 | `onevm.sh` | ONEVM=1, on the Mac: seeds, Remote-SSH, the bench one container at a time, memory (sourced by run.sh) |
 | `onevm.py` | ONEVM=1, on the Mac: the bench and memory rows |
+| `disk.sh` | DISK=1, on the Mac: the data disks, each guest step bounded, the files' allocation, the grow, restart and suspend (sourced by run.sh) |
+| `disk.py` | DISK=1: a file's allocation once settled, grow, POST /vm/save, the TRIM rows |
+| `guest/disk/disk-check.sh` | DISK=1, in the zone VM: one step per call (info, prep, base/fill/free/trim, size, rescan, caps, overflow, grow-live, grow-fs, poweroff) |
 | `guest/onevm/` | ONEVM=1, in the zone and solo VMs: `zone-setup.sh` (Incus, the image, the containers, their NICs), `zone-lib.sh` (into the containers), `zone-check.sh` (the checks across them), `git-fixture.sh` / `git-stress.sh` / `git-state.sh`, `bench.sh` |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
@@ -1326,6 +1442,8 @@ python3 test/onevm_test.py                             # ONEVM=1: onevm.py's row
 bash test/onevm-in-docker.sh                           # ONEVM=1: zone-check.sh against privileged stand-ins (no Incus)
 bash test/onevm-incus-qemu.sh                          # ONEVM=1: the vsock seccomp rule on real Incus 6.0.4, in a QEMU VM (~10 min)
 python3.9 test/suspend_test.py                         # SUSPEND=1: sync across a suspend, a lost answer, the guest agent's clock
+python3 test/disk_test.py                              # DISK=1: disk.py's rows and measurements
+bash test/disk-incus-qemu.sh                           # DISK=1: disk-check.sh on real Incus with btrfs in QEMU, discards passed (~40 min)
 ```
 
 `names-in-docker.sh` runs `names-setup.sh` for real in a privileged container with the host's pid and

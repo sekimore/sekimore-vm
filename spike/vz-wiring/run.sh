@@ -20,6 +20,8 @@
 #                    (Issue #26, suspend.sh); alone, not with the modes above
 #   IMAGE=1 ./run.sh instead boot the tuned image, assembled once and cached: boot-to-ready, the
 #                    guest agent, idle memory, then a second boot from the cache (Issue #24, image.sh)
+#   DISK=1 ./run.sh  ONEVM=1's zone VM alone: TRIM back to the Mac, online grow, log caps, a zone
+#                    filled to its quota (Issue #34, disk.sh); alone, not with the modes above
 #   ./run.sh clean   unmount, stop the VMs and delete the work dir (results/ stays)
 #
 # macOS bash 3.2. Only vfkit is installed (brew); gvproxy, when not found, is downloaded into
@@ -38,10 +40,21 @@ BOOT_TIMEOUT=${BOOT_TIMEOUT:-300}
 # above the guest scripts' own worst cases (sum of their timeouts: gw ~2700s, app ~3700s)
 GW_TIMEOUT=${GW_TIMEOUT:-3000}
 APP_TIMEOUT=${APP_TIMEOUT:-4200}
+# DISK=1 (Issue #34) runs alone; it uses ONEVM=1's zone VM (not its checks), without the solo VM
+DISK=${DISK:-0}
+if [ "$DISK" = 1 ]; then
+  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND GITSYNC IMAGE; do
+    eval "_v=\${$_m:-0}"
+    [ "$_v" = 1 ] && { echo "run.sh: DISK=1 runs alone (not with $_m=1)" >&2; exit 1; }
+  done
+  [ -z "${SPIKE_WIRES:-}" ] || { echo "run.sh: DISK=1 uses wires a and b: unset SPIKE_WIRES" >&2; exit 1; }
+  ONEVM=1
+fi
+export DISK
 # SUSPEND=1 (Issue #26) runs alone; it uses SYNC=1's guest setup (not its checks) on one wire
 SUSPEND=${SUSPEND:-0}
 if [ "$SUSPEND" = 1 ]; then
-  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM GITSYNC IMAGE; do
+  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM GITSYNC IMAGE DISK; do
     eval "_v=\${$_m:-0}"
     [ "$_v" = 1 ] && { echo "run.sh: SUSPEND=1 runs alone (not with $_m=1)" >&2; exit 1; }
   done
@@ -101,6 +114,8 @@ MAC_LO_PORT=18081
 . "$HERE/onevm.sh"
 # shellcheck source=suspend.sh
 . "$HERE/suspend.sh"
+# shellcheck source=disk.sh
+. "$HERE/disk.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
 VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
 WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
@@ -155,6 +170,7 @@ stop_vms() {
 clean() {
   share_cleanup
   suspend_cleanup
+  disk_cleanup
   sync_cleanup
   gitsync_cleanup
   names_cleanup
@@ -176,7 +192,7 @@ case "${1:-}" in
   *) echo "usage: $0 [clean]" >&2; exit 2 ;;
 esac
 
-[ "$ONEVM" = 1 ] && onevm_prereq
+[ "$ONEVM" = 1 ] && [ "$DISK" != 1 ] && onevm_prereq
 case $W in
   /*) ;;
   *) die "SPIKE_WORK must be an absolute path: $W" ;;
@@ -249,7 +265,7 @@ fetch_spike_logs() {
   done
   # ONEVM=1: a container that did not start: Incus's log of it and its seccomp profile
   [ "$ONEVM" = 1 ] || return 0
-  for vm in zone solo; do
+  for vm in $APPS; do
     ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "sudo sh -c 'cat /var/log/spike-start-*.log'" > "$R/spike-start-$vm.log" 2>/dev/null
     [ -s "$R/spike-start-$vm.log" ] || rm -f "$R/spike-start-$vm.log"
   done
@@ -272,7 +288,8 @@ summary() {
   collect
   fetch_spike_logs
   {
-    if [ "$SUSPEND" = 1 ]; then echo "# sekimore-vm spike: suspend and resume a zone VM (Issues #3, #7, #26)"
+    if [ "$DISK" = 1 ]; then echo "# sekimore-vm spike: disk growth in a zone VM (Issue #34)"
+    elif [ "$SUSPEND" = 1 ]; then echo "# sekimore-vm spike: suspend and resume a zone VM (Issues #3, #7, #26)"
     elif [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
     elif [ "$SYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder sync (Issues #3, #7, #14)"
     elif [ "$MEM" = 1 ]; then echo "# sekimore-vm spike: vz wiring and giving idle VM memory back (Issues #3, #7, #8)"
@@ -381,6 +398,7 @@ finish() {
   note "stopping the VMs"
   share_cleanup   # before the VMs: a mount whose server is gone hangs
   suspend_cleanup
+  disk_cleanup
   sync_cleanup
   gitsync_cleanup
   names_cleanup
@@ -389,7 +407,8 @@ finish() {
   collect
   echo
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
-  if [ "$SUSPEND" = 1 ]; then echo "Paste $R/summary.md into Issue #26."
+  if [ "$DISK" = 1 ]; then echo "Paste $R/summary.md into Issue #34; $R/disk/ has every step's output."
+  elif [ "$SUSPEND" = 1 ]; then echo "Paste $R/summary.md into Issue #26."
   elif [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
   elif [ "$SYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #14 (and #7)."
   elif [ "$MEM" = 1 ]; then echo "Paste $R/summary.md into Issue #8 (and #7); $R/mem-samples.tsv has every sample."
@@ -469,9 +488,11 @@ done
 napps=$(( $(echo "$APPS" | wc -w) ))   # BSD wc pads with spaces
 need=$(( GW_MEM + napps * APP_MEM ))
 [ "$ONEVM" = 1 ] && need=$(( GW_MEM + ZONE_MEM + SOLO_MEM ))
+[ "$DISK" = 1 ] && need=$(( GW_MEM + ZONE_MEM ))
 case " $APPS " in *" app-c "*) [ "$MEM" = 1 ] && need=$(( need - APP_MEM + MEM_SMALL_MEM )) ;; esac
 have=$(( $(sysctl -n hw.memsize) / 1048576 ))
-if [ "$ONEVM" = 1 ]; then hres prereq.memory INFO "VMs ${need} MiB (gw, zone ${ZONE_MEM}, solo ${SOLO_MEM}) of ${have} MiB"; onevm_note
+if [ "$DISK" = 1 ]; then hres prereq.memory INFO "VMs ${need} MiB (gw, zone ${ZONE_MEM}) of ${have} MiB"
+elif [ "$ONEVM" = 1 ]; then hres prereq.memory INFO "VMs ${need} MiB (gw, zone ${ZONE_MEM}, solo ${SOLO_MEM}) of ${have} MiB"; onevm_note
 else hres prereq.memory INFO "VMs ${need} MiB ($napps app VMs) of ${have} MiB"; fi
 if [ "$SHARE" = 1 ]; then
   case " $APPS " in *" app-a "*) ;; *) die "SHARE=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
@@ -486,7 +507,7 @@ if [ "$SYNC" = 1 ]; then
   else hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"; fi
 fi
 if [ "$GITSYNC" = 1 ]; then
-  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND IMAGE; do
+  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND IMAGE DISK; do
     eval "_on=\${$_m:-0}"
     [ "$_on" = 1 ] && die "GITSYNC=1 and $_m=1: run one at a time"
   done
@@ -503,6 +524,7 @@ if [ "$MEM" = 1 ]; then
   mem_prepare
 fi
 [ "$SUSPEND" = 1 ] && suspend_prepare
+[ "$DISK" = 1 ] && disk_prepare
 # vfkit binds its own end of gvproxy's socket as run/vfkit-<pid>-<rand>.sock (at most this long)
 for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.sock" "$W/run/app-a-rest.sock"; do
   [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
@@ -564,6 +586,7 @@ for vm in $VMS; do
   cp -c "$W/image/base.raw" "$W/vm/$vm/disk.raw" 2>/dev/null || cp "$W/image/base.raw" "$W/vm/$vm/disk.raw" || die "disk copy failed"
   "$PY" "$KIT" grow "$W/vm/$vm/disk.raw" "$DISK_GB" || die "disk grow failed"
 done
+[ "$DISK" = 1 ] && disk_disks
 [ -f "$W/ssh/id_ed25519" ] || ssh-keygen -q -t ed25519 -N '' -C sekimore-vm-spike -f "$W/ssh/id_ed25519" || die "ssh-keygen failed"
 
 # mkiso <vm>: the NoCloud seed (volume label cidata) from vm/<vm>/seed/
@@ -591,6 +614,7 @@ fi
 mem_args=()
 [ "$MEM" = 1 ] && [ -n "$BALLOON_VFKIT" ] && mem_args=(--balloon-vfkit "$BALLOON_VFKIT")
 [ "$SUSPEND" = 1 ] && mem_args=(--suspend-vfkit "$SUSPEND_BIN")
+[ "$DISK" = 1 ] && [ -n "$DISK_SUSPEND_BIN" ] && mem_args=(--suspend-vfkit "$DISK_SUSPEND_BIN")
 "$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" ${wan_args[@]+"${wan_args[@]}"} ${mem_args[@]+"${mem_args[@]}"} \
   > "$W/run/launcher.log" 2>&1 &
 echo $! > "$W/run/launcher.pid"
@@ -744,7 +768,9 @@ for vm in $APPS; do
   esac
 done
 
-if [ "$ONEVM" = 1 ]; then
+if [ "$DISK" = 1 ]; then
+  disk_run
+elif [ "$ONEVM" = 1 ]; then
   onevm_run
 else
   # ---- 6. Remote-SSH path: host -> vsock -> app-a -> 127.0.0.1:2222 -> sshd in dev ---------------
@@ -821,7 +847,7 @@ for vm in $VMS; do
   fi
 done
 
-[ "$ONEVM" = 1 ] && onevm_mem
+[ "$ONEVM" = 1 ] && [ "$DISK" != 1 ] && onevm_mem
 # before share / sync: those stop app-a at their end
 [ "$NAMES" = 1 ] && names_run
 [ "$SHARE" = 1 ] && share_run
