@@ -373,6 +373,9 @@ with open(serial, "ab") as f:
         if os.environ.get("SYNC") == "1" and vm == "app-a":
             say(f, "RESULT app-a.sync.agent PASS sync.py agent on a unix socket (fake)")
             say(f, "app-a.sync.ready status=ok")
+        if os.environ.get("GITSYNC") == "1" and vm in ("app-a", "app-b"):
+            say(f, "RESULT %s.gitsync.apt PASS git python3 (fake)" % vm)
+            say(f, "%s.gitsync.ready status=ok" % vm)
         if os.environ.get("NAMES") == "1":
             say(f, "RESULT %s.names.detect.web PASS seen 0.20s after docker run returned (fake)" % vm)
             say(f, "%s.names.ready status=ok" % vm)

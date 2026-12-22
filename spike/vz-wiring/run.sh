@@ -7,6 +7,9 @@
 #   SHARE=1 ./run.sh also mount app-a's work folder over NFS as this user (Issue #4, share.sh)
 #   SYNC=1 ./run.sh  instead sync app-a's work folder with a folder on the Mac (Issue #14, sync.sh)
 #   NAMES=1 ./run.sh also open the VMs' services from the Mac by name (Issue #5, names.sh)
+#   GITSYNC=1 ./run.sh  instead: git in a folder synced between the sandbox VM (app-a) and the trusted
+#                    VM (app-b) through the Mac, .git synced plain and git-aware, and the shared-folder
+#                    candidates (Issue #25, gitsync.sh)
 #   HUMAN=1 ./run.sh also build the human VM's environment from the agent's reviewed definition (Issue #9, human.sh)
 #   WAN=vznat ./run.sh  the gw VM's WAN through vz NAT instead of gvproxy (Issue #12)
 #   MEM=1 ./run.sh   also measure what macOS gets back from idle app VMs: balloon, drop_caches,
@@ -36,7 +39,7 @@ APP_TIMEOUT=${APP_TIMEOUT:-4200}
 # SUSPEND=1 (Issue #26) runs alone; it uses SYNC=1's guest setup (not its checks) on one wire
 SUSPEND=${SUSPEND:-0}
 if [ "$SUSPEND" = 1 ]; then
-  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM; do
+  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM GITSYNC; do
     eval "_v=\${$_m:-0}"
     [ "$_v" = 1 ] && { echo "run.sh: SUSPEND=1 runs alone (not with $_m=1)" >&2; exit 1; }
   done
@@ -50,6 +53,8 @@ fi
 [ "${SHARE:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SHARE:-10800}
 # SYNC=1 adds sync/sync-setup.sh's own worst case (~1900s)
 [ "${SYNC:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_SYNC:-6400}
+# GITSYNC=1 adds gitsync-setup.sh's own worst case (apt, the fixture: ~2400s)
+[ "${GITSYNC:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_GITSYNC:-6800}
 # ONEVM=1: the zone VM's Incus setup, image build and checks (guest/onevm/zone-setup.sh)
 [ "${ONEVM:-0}" = 1 ] && APP_TIMEOUT=${APP_TIMEOUT_ONEVM:-5400}
 # NAMES=1 adds names/names-setup.sh's own worst case (~700s)
@@ -61,7 +66,7 @@ export GW_CPUS=${GW_CPUS:-2} GW_MEM=${GW_MEM:-2048} APP_CPUS=${APP_CPUS:-2} APP_
 MARK=.sekimore-vm-spike
 PY=${PYTHON:-python3}
 KIT=$HERE/kit.py
-export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0} ONEVM=${ONEVM:-0} SUSPEND
+export SHARE=${SHARE:-0} SYNC=${SYNC:-0} NAMES=${NAMES:-0} MEM=${MEM:-0} HUMAN=${HUMAN:-0} GITSYNC=${GITSYNC:-0} ONEVM=${ONEVM:-0} SUSPEND
 # ONEVM=1: the zone VM's and the solo VM's memory (MiB, also read by kit.py)
 export ZONE_MEM=${ZONE_MEM:-4096} SOLO_MEM=${SOLO_MEM:-4096}
 # MEM=1: app-c's memory (less memory + zram), also read by kit.py
@@ -78,6 +83,10 @@ MAC_LO_PORT=18081
 . "$HERE/share.sh"
 # shellcheck source=sync.sh
 . "$HERE/sync.sh"
+# shellcheck source=gitsync.sh
+. "$HERE/gitsync.sh"
+# shellcheck source=gitshare.sh
+[ -f "$HERE/gitshare.sh" ] && . "$HERE/gitshare.sh"
 # shellcheck source=names.sh
 . "$HERE/names.sh"
 # shellcheck source=mem.sh
@@ -143,6 +152,7 @@ clean() {
   share_cleanup
   suspend_cleanup
   sync_cleanup
+  gitsync_cleanup
   names_cleanup
   mem_cleanup
   stop_vms
@@ -150,6 +160,7 @@ clean() {
     [ -f "$W/$MARK" ] || die "$W has no $MARK file; not deleting it"
     ! share_mounted || die "something under $W is still mounted (mount | grep '$W'); not deleting it"
     sync_wipe   # the vm-to-host folder is read-only
+    gitsync_wipe
     rm -rf "$W"
     echo "removed $W"
   fi
@@ -260,6 +271,7 @@ summary() {
     elif [ "$SYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder sync (Issues #3, #7, #14)"
     elif [ "$MEM" = 1 ]; then echo "# sekimore-vm spike: vz wiring and giving idle VM memory back (Issues #3, #7, #8)"
     elif [ "$HUMAN" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the human VM's environment (Issues #3, #7, #9)"
+    elif [ "$GITSYNC" = 1 ]; then echo "# sekimore-vm spike: vz wiring and git over the work folder sync (Issues #3, #7, #25)"
     elif [ "$ONEVM" = 1 ]; then echo "# sekimore-vm spike: both zones as two unprivileged containers in one VM (Issue #29)"
     else echo "# sekimore-vm spike: vz wiring (Issues #3, #7)"; fi
     echo
@@ -290,6 +302,7 @@ finish() {
   share_cleanup   # before the VMs: a mount whose server is gone hangs
   suspend_cleanup
   sync_cleanup
+  gitsync_cleanup
   names_cleanup
   mem_cleanup
   stop_vms
@@ -301,6 +314,7 @@ finish() {
   elif [ "$SYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #14 (and #7)."
   elif [ "$MEM" = 1 ]; then echo "Paste $R/summary.md into Issue #8 (and #7); $R/mem-samples.tsv has every sample."
   elif [ "$HUMAN" = 1 ]; then echo "Paste $R/summary.md into Issue #9 (and #7)."
+  elif [ "$GITSYNC" = 1 ]; then echo "Paste $R/summary.md into Issue #25; $R/gitsync-trials-*.jsonl has every trial."
   elif [ "$ONEVM" = 1 ]; then echo "Paste $R/summary.md into Issue #29."
   else echo "Paste $R/summary.md into Issue #7."; fi
   [ "$NAMES" = 1 ] && echo "For Issue #5: the same summary.md, and what the browsers did ($R/names-browser.md)."
@@ -388,6 +402,17 @@ if [ "$SYNC" = 1 ]; then
   case " $APPS " in *" app-a "*) ;; *) die "SYNC=1 needs app-a (SPIKE_WIRES includes a)" ;; esac
   if [ "$SUSPEND" = 1 ]; then hres prereq.sync INFO "SUSPEND=1: app-a's /srv/work synced with $W/sync/app-a (two-way) across the suspends"
   else hres prereq.sync INFO "SYNC=1: app-a's /srv/work synced with $W/sync/app-a (two-way) and /srv/work/build with $W/sync/app-a-build (vm-to-host)"; fi
+fi
+if [ "$GITSYNC" = 1 ]; then
+  for _m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND; do
+    eval "_on=\${$_m:-0}"
+    [ "$_on" = 1 ] && die "GITSYNC=1 and $_m=1: run one at a time"
+  done
+  case " $APPS " in *" app-a "*) ;; *) _ab=no ;; esac
+  case " $APPS " in *" app-b "*) ;; *) _ab=no ;; esac
+  case ${_ab:-} in "") ;; *) die "GITSYNC=1 needs app-a (sandbox VM) and app-b (trusted VM): SPIKE_WIRES unset or \"a b\"" ;; esac
+  case $W in *"'"*) die "SPIKE_WORK must not contain a single quote with GITSYNC=1 (it goes into ssh command lines): $W" ;; esac
+  hres prereq.gitsync INFO "GITSYNC=1: app-a (sandbox VM) and app-b (trusted VM) sync /srv/work with $W/gitsync/*/relay; .git ${GITSYNC_VARIANTS:-plain aware}"
 fi
 [ "$NAMES" = 1 ] && hres prereq.names INFO "NAMES=1: $NAMES_PORTS in each app VM, proxy on 127.0.0.1:$NAMES_PROXY_PORT and the service ports"
 [ "$HUMAN" = 1 ] && human_prereq
@@ -625,6 +650,7 @@ fi
 note "5. starting the app VMs"
 [ "$SHARE" = 1 ] && share_prepare
 [ "$SYNC" = 1 ] && sync_prepare
+[ "$GITSYNC" = 1 ] && gitsync_prepare
 [ "$NAMES" = 1 ] && names_prepare
 [ "$ONEVM" = 1 ] && onevm_seed
 [ "$ONEVM" = 1 ] || for wn in $WIRES; do
@@ -767,6 +793,7 @@ done
 [ "$SHARE" = 1 ] && share_run
 if [ "$SUSPEND" = 1 ]; then suspend_run
 elif [ "$SYNC" = 1 ]; then sync_run; fi
+[ "$GITSYNC" = 1 ] && gitsync_run
 [ "$MEM" = 1 ] && mem_run
 [ "$HUMAN" = 1 ] && human_run
 

@@ -73,6 +73,14 @@ SYNC = os.environ.get("SYNC") == "1"
 SYNC_VM = "app-a"
 SYNC_PORT = 7000
 NAMES = os.environ.get("NAMES") == "1"
+# GITSYNC=1 (Issue #25): app-a is the sandbox VM, app-b the trusted VM; both get guest/sync/ (the
+# guest agent runs over ssh, --stdio) and one Mac folder over virtio-fs (vm/gitsync-vfs, mounted at
+# the same path in both); the sandbox VM serves NFS on vsock 2049 and the trusted VM reaches it
+# through the Mac (its own vsock 2049, guest-initiated, relayed to app-a's).
+GITSYNC = os.environ.get("GITSYNC") == "1"
+GITSYNC_ROLES = {"app-a": "sandbox", "app-b": "trusted"}
+GITSYNC_NFS = 2049
+GITSYNC_WATCH = 7999  # the fsmonitor hook's watcher in the sandbox VM, relayed the same way
 NAMES_VSOCK = int(os.environ.get("NAMES_VSOCK", "7100"))
 SYNC_REPO_URL = os.environ.get("SYNC_REPO_URL", "https://github.com/git/git.git")
 MEM = os.environ.get("MEM") == "1"
@@ -187,7 +195,19 @@ def vsock_ports(vm):
         ports += [SYNC_PORT]
     if NAMES:
         ports += [NAMES_VSOCK]
+    if GITSYNC and vm == "app-a":
+        ports += [GITSYNC_NFS, GITSYNC_WATCH]
     return ports
+
+
+def gitsync_vfs(work):
+    """The one Mac folder both GITSYNC VMs mount over virtio-fs."""
+    return os.path.join(work, "vm", "gitsync-vfs")
+
+
+def gitsync_relay_sock(work):
+    """Where the trusted VM's guest-initiated vsock 2049 arrives on the Mac (run.sh relays it)."""
+    return os.path.join(work, "run", "app-b-nfs.sock")
 
 
 def shell_env(pairs):
@@ -288,6 +308,9 @@ def seed(args):
                 sys.exit("--sync-canary is required with SYNC=1")
             env += [("SYNC", "1"), ("SYNC_PORT", SYNC_PORT), ("SYNC_CANARY", args.sync_canary),
                     ("SYNC_CANARY_REL", args.sync_canary_rel), ("SYNC_REPO_URL", SYNC_REPO_URL)]
+        if GITSYNC and vm in GITSYNC_ROLES:
+            env += [("GITSYNC", "1"), ("GITSYNC_ROLE", GITSYNC_ROLES[vm]), ("GITSYNC_NFS", GITSYNC_NFS),
+                    ("GITSYNC_FIXTURE", os.environ.get("GITSYNC_FIXTURE", "real"))]
         if NAMES:
             env += [("NAMES", "1"), ("NAMES_VSOCK", NAMES_VSOCK), ("NAMES_PORTS", os.environ.get("NAMES_PORTS", "")),
                     ("NAMES_POLL", os.environ.get("NAMES_POLL", "0.25"))]
@@ -315,6 +338,10 @@ def seed(args):
                 files.append(file_entry("/opt/spike/sync/" + name, read(os.path.join(GUEST, "sync", name)), mode))
             if not share:
                 files.append(file_entry("/opt/spike/share/hostile.sh", read(os.path.join(GUEST, "share", "hostile.sh")), "0755"))
+        if GITSYNC and vm in GITSYNC_ROLES:
+            for name in sorted(os.listdir(os.path.join(GUEST, "sync"))):
+                if name == "sync.py" or name.startswith("gitsync") or name.startswith("gitshare"):
+                    files.append(file_entry("/opt/spike/sync/" + name, read(os.path.join(GUEST, "sync", name)), "0755"))
         if MEM:
             files.append(file_entry("/opt/spike/mem-guest.sh", read(os.path.join(GUEST, "mem-guest.sh")), "0755"))
         ud = user_data(vm, pubkey, files, "/opt/spike/app-setup.sh")
@@ -457,6 +484,15 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit="", suspend_
         # only for the timing comparison: a Mac directory the VM mounts with virtio-fs
         # (vfkit's syntax from memory; SHARE_VIRTIOFS=0 leaves it out if app-a will not start)
         argv += ["--device", "virtio-fs,sharedDir=%s,mountTag=spike-vfs" % os.path.join(d, "vfs")]
+    if GITSYNC and vm in GITSYNC_ROLES:
+        # one Mac folder in both VMs (the single-copy candidate); vfkit's syntax as SHARE=1 uses it
+        argv += ["--device", "virtio-fs,sharedDir=%s,mountTag=spike-gitvfs" % gitsync_vfs(work)]
+        if vm == "app-b" and os.environ.get("GITSYNC_NFS_RELAY", "1") == "1":
+            # no "connect": the guest connects to the host's CID 2 port 2049 and vfkit connects to
+            # this socket, which run.sh relays to app-a's (from memory: the Mac run tells;
+            # GITSYNC_NFS_RELAY=0 leaves it out if app-b will not start)
+            argv += ["--device", "virtio-vsock,port=%d,socketURL=%s" % (GITSYNC_NFS, gitsync_relay_sock(work)),
+                     "--device", "virtio-vsock,port=%d,socketURL=%s" % (GITSYNC_WATCH, os.path.join(work, "run", "app-b-watch.sock"))]
     if balloon:
         # vfkit 0.6.4 adds the device but cannot change its target; the patched build
         # (vfkit-balloon.patch) can, through its REST socket

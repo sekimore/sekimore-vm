@@ -60,6 +60,10 @@ fi
 if [ "${SYNC:-0}" = 1 ]; then
   bash /opt/spike/sync/sync-setup.sh
 fi
+# GITSYNC=1 (Issue #25): git, the fixture tools, the virtio-fs folder and (sandbox VM) nfsd on vsock
+if [ "${GITSYNC:-0}" = 1 ]; then
+  bash /opt/spike/sync/gitsync-setup.sh
+fi
 wait_for 120 docker info || fail dockerd "dockerd did not answer"
 res time.dockerd INFO "dockerd ready at $(up)s since boot"
 
