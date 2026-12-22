@@ -8,11 +8,11 @@ Project licence: **Apache-2.0** (`LICENSE`).
 
 ## Decisions (2026-12-22)
 
-Approved by the project owner (Issue #1):
+Approved by the project owner (Issue #1), except item 1, which is open:
 
-1. **No prebuilt VM image.** We never publish a VM image, disk, kernel or bundle. The tuned image is assembled locally at setup from the lock.
+1. **Open: prebuilt VM images.** Prebuilt VM images from a separate public repo in the sekimore org are under consideration (for speed). If published, we become the distributor of the GPL binaries in them and must publish the corresponding source with each release. Until decided, the tuned image is assembled locally at setup from the lock.
 2. **vfkit and gvproxy ship with the app.** vfkit is our patched build (with the suspend patch), signed; gvproxy is the pinned release. Each carries its Apache-2.0 text, upstream NOTICE and Go module notices.
-3. **Gateway image gets notices and a written source offer.** Licence notices and a written offer for the Debian source are added to the gateway image. This is tracked in the sekimore-gw repository.
+3. **Gateway to be redesigned.** The gateway is to be redesigned as a generic gateway in the sekimore org (a design issue in this repository). Licence notices and a source offer are one of its requirements.
 
 Also decided: the trusted zone adds no defenses against AI-written code that the person runs there.
 
@@ -39,7 +39,7 @@ obligations stay with the upstream. Ours are then a notice in the app (see "Requ
 | gvproxy (gvisor-tap-vsock v0.9.1) | Apache-2.0 ([LICENSE](https://github.com/containers/gvisor-tap-vsock/blob/main/LICENSE)); its Go modules include gVisor (Apache-2.0) | Spike: download of the release binary, sha256 pinned (`run.sh`). Product: decided (2026-12-22): ship it with the app | Licence text and Go module notices | Same licence |
 | OpenVMM (Windows) | MIT, Copyright Microsoft ([LICENSE](https://github.com/microsoft/openvmm/blob/main/LICENSE)); the build also contains Rust crates under Apache-2.0, MIT, MPL-2.0 (unmodified), BSD, Zlib and similar | Spike: the person supplies `openvmm.exe` (upstream CI artifact, commit recorded, hash not pinned). Product: undecided | Download: none for us. If we ship or mirror it (CI artifacts expire, so we will probably have to): MIT notice, plus a notice file of its crates (cargo-about on the pinned commit's `Cargo.lock`) | MIT is compatible |
 | mu_msvm UEFI firmware (Windows) | BSD-2-Clause-Patent ([LICENSE](https://github.com/microsoft/mu_msvm/blob/main/LICENSE)) | Spike: download of the upstream release, hash not pinned | Download: none. If we ship it: keep the notice; reproduce it with the binary | Compatible |
-| Linux kernel in the zone and gw VMs | GPL-2.0 with the Linux-syscall-note; some files dual BSD/GPL (Debian copyright file of `linux-image-6.12.117+deb13-arm64`) | Download: Debian's `linux-image` package, in the lock. The spike also boots Debian's genericcloud image (download) | None for us while Debian distributes it. We do not ship a prebuilt VM image or kernel (decided 2026-12-22); if that changes: GPL-2.0 source offer (below) | Not combined with our code: separate programs. Apache-2.0 and GPL-2.0-only must not be linked into one work; we do not |
+| Linux kernel in the zone and gw VMs | GPL-2.0 with the Linux-syscall-note; some files dual BSD/GPL (Debian copyright file of `linux-image-6.12.117+deb13-arm64`) | Download: Debian's `linux-image` package, in the lock. The spike also boots Debian's genericcloud image (download) | None for us while Debian distributes it. We ship no prebuilt VM image or kernel today; if we publish one (open, see Decisions): GPL-2.0 source offer (below) | Not combined with our code: separate programs. Apache-2.0 and GPL-2.0-only must not be linked into one work; we do not |
 | Debian packages in the tuned image (179 in the lock: `zone` 152, `builder` 98, overlapping) | Mixed; table below | Download: `mmdebstrap` on the user's machine from `snapshot.debian.org`, every `.deb` checked against the lock's sha256 | We do not distribute them: Debian does, with its source in the same archive. See "What the local assembly means" | Not combined with our code |
 | Gateway image `sekimore-gw` | Our code Apache-2.0 (`LICENSE` of that repository). Base `debian:trixie-slim` plus Debian packages: squid, ulogd2, iptables, ipset, iproute2, procps, docker-cli, openssh-client, openssl, ca-certificates. Relay: Rust, 246 crates, all permissive (see Rust crates) | **Ship**: we publish the image on `ghcr.io` and the lock pins its digest. The app downloads it from there | We are the distributor of the GPL binaries in this image (squid GPL-2+, iptables, ipset, iproute2, ulogd2 GPL-2, bash and coreutils GPL-3+). Required: licence texts in the image (Debian keeps `/usr/share/doc/*/copyright` in `-slim`; verify), and the source for those packages: a pointer to the pinned `snapshot.debian.org` date is a practical offer, but add a written offer (action 1) | Aggregation of separate programs in one image; Apache-2.0 code stays Apache-2.0 |
 | Go relay `sekivm-cable` (spike/win-cable) | Our code, Apache-2.0. `go.mod` has no `require`: standard library only, BSD-3-Clause ([LICENSE](https://go.dev/LICENSE)) | Ship (source); the app would build or ship the binary. The spike downloads Go 1.25 from `go.dev/dl` to build it | A shipped binary embeds the Go runtime: include Go's BSD-3-Clause notice | Compatible |
@@ -100,11 +100,11 @@ gateway image already ships and needs them now.
 
 ## Required actions
 
-1. Gateway image (other repository, decided 2026-12-22): add a notice file (cargo-about for the relay, Debian package list with licences)
+1. Gateway image (to be replaced by the generic gateway, see Decisions; the new gateway has this as a requirement): add a notice file (cargo-about for the relay, Debian package list with licences)
    and a written offer for the Debian source (pointer to the pinned snapshot date plus `apt-get source`); check that
-   `/usr/share/doc/*/copyright` is present in the published image. Owner: sekimore-gw.
-2. Decided (2026-12-22): never publish a prebuilt VM image, disk or kernel; assemble locally. If this changes, a GPL source
-   offer and licence texts for everything in it are needed before the first release.
+   `/usr/share/doc/*/copyright` is present in the published image. Owner: the gateway design issue.
+2. Open: prebuilt VM images from a separate public repo in the sekimore org (for speed). If published, we are the distributor of
+   the GPL binaries in them: publish the corresponding source with each release, plus licence texts, before the first release.
 3. Decided (2026-12-22): ship vfkit (our patched, signed build) and gvproxy with the app. Add the Apache-2.0 texts, upstream
    NOTICE files and Go module notices, and keep our patches' notice. Still worth trying to upstream the patches.
 4. Windows: `openvmm.exe` from upstream CI is not pinned by hash and CI artifacts expire. Pin by commit and sha256;
