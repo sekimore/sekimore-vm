@@ -351,7 +351,10 @@ a tree 1,500 deep, and git-aware traps. The oracle: no canary byte or hash in an
 sends or writes, the files outside unchanged. A naive reader under the same swaps gets the canary
 (the control).
 
-- The tree walk (one fd per directory, `O_NOFOLLOW` at each step) held every race already.
+- The tree walk (one fd per directory, `O_NOFOLLOW` at each step) held every race inside a
+  folder already. **The folder root did not**: the agent walked to a folder safely, then opened
+  it again by path. A folder below `/srv/work` (`build`) whose parent sandbox swapped for a link
+  was served from the link's target.
 - **Git-aware sync did not**: a clean filter in the repository's `.git/config` and
   `.gitattributes` ran as root in the VM (the agent's `update-index --refresh` after a ref
   put) and read root's files. A `packed-refs` swapped for a link was read through it. git's own
@@ -371,8 +374,10 @@ sends or writes, the files outside unchanged. A naive reader under the same swap
   own fd is reused, never re-resolved by path. The git helpers read through the tree.
 - Costs: the jail adds about 10 ms per link. A 5,000-file scan is the same, 0.30 s cold and
   0.14 s warm. A tree 1,500 directories deep scans in 0.08 s with `openat2` and 1.29 s with the
-  walk. Dropping root: a file that sandbox's root makes 0600 is unreadable to the agent and syncs
-  as "unreadable", not as a delete.
+  walk. Dropping root costs this: a file that sandbox's root makes with mode 0600 is unreadable to
+  the agent. It syncs as "unreadable", not as a delete. A directory that sandbox's root owns
+  (a nested container writing through `-v /work:/work`) takes no puts and no deletes from the
+  host: they fail and are retried.
 
 `SYNC_JAIL=0` runs the agent as the work folder's user, with no jail, as before.
 

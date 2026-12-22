@@ -31,6 +31,6 @@ rc=0
 case $modes in both) modes="root jail" ;; esac
 for m in $modes; do
   echo "--- $m"
-  docker exec "$c" python3 /opt/spike/sync/g15-guest.py --sync /opt/spike/sync/sync.py --mode "$m" "$@" || rc=1
+  docker exec "$c" python3 /opt/spike/sync/g15-guest.py --sync /opt/spike/sync/sync.py --mode "$m" --prefix /srv "$@" || rc=1
 done
 exit "$rc"

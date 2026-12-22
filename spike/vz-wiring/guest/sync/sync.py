@@ -1627,12 +1627,23 @@ def agent_main(a):
         sys.stderr.write("agent: --jail needs root on Linux (and no --no-jail)\n")
         sys.exit(2)
 
-    def run(rfd, wfd):
+    def sweep(tree):
+        # the only agent process: temp files are of puts it never finished (killed, the VM stopped)
+        try:
+            n = tree.sweep_temp()
+        finally:
+            tree.close()
+        if n:
+            sys.stderr.write("agent: removed %d temp files left by an earlier run\n" % n)
+
+    def run(rfd, wfd, first=False):
         if jailed:
             b, t = jail(base, a.trash)
             # SIGTERM (a newer link replaces this one): shut the link down, so serve ends as on a
             # dropped link and a put in progress removes its temp file
             signal.signal(signal.SIGTERM, lambda *_: _shutdown(rfd))
+            if first:  # in the jail: root never walks /work
+                sweep(Tree(JAIL_WORK, fsync=False, fd=os.dup(b)))
             serve(base, a.trash, rfd, wfd, not a.no_fsync, a.timeout,
                   fds={"base_fd": b, "trash_fd": t, "path_base": JAIL_WORK})
         else:
@@ -1642,15 +1653,8 @@ def agent_main(a):
         # one process per link: another one may be in the middle of a put (it cleans up after
         # itself when its link ends or stalls)
         return run(0, 1)
-    if os.path.isdir(base):
-        # the only agent process: temp files are of puts it never finished (killed, the VM stopped)
-        t = Tree(base, fsync=False)
-        try:
-            n = t.sweep_temp()
-        finally:
-            t.close()
-        if n:
-            sys.stderr.write("agent: removed %d temp files left by an earlier run\n" % n)
+    if os.path.isdir(base) and not jailed:
+        sweep(Tree(base, fsync=False))
     if a.vsock is not None:
         ls = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
         ls.bind((socket.VMADDR_CID_ANY, a.vsock))
@@ -1701,6 +1705,7 @@ def listen_jailed(ls, run):
     holds the link (the host sees it close when the child ends). A new link replaces the one
     before it: a SIGTERM makes that child shut its link down, clean up and exit."""
     current = None  # the pid of the child serving the newest link
+    first = True  # its child sweeps the temp files (see agent_main)
     while True:
         c, _ = ls.accept()
         while True:  # reap the children that ended (a reaped pid is never signalled again)
@@ -1722,13 +1727,14 @@ def listen_jailed(ls, run):
         if pid == 0:
             ls.close()
             try:
-                run(c.fileno(), c.fileno())
+                run(c.fileno(), c.fileno(), first)
             except BaseException as e:  # noqa: BLE001 - the child reports and ends, the listener stays
                 sys.stderr.write("agent: %s\n" % e)
                 os._exit(1)
             os._exit(0)
         c.close()
         current = pid
+        first = False
 
 
 def manifest_main(a):

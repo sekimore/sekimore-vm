@@ -2,12 +2,12 @@
 """G15 (Issue #44): the guest agent against a hostile sandbox, in a zone VM stand-in: a privileged
 Docker container (test/g15-in-docker.sh) or the kit's app VM (SYNC=1, sync-setup.sh). Runs as root
 there. The agent serves <prefix>/work (owned by the sandbox's user, uid 1000) to a client that
-speaks the host's protocol over stdin/stdout;
-an attacker process, as uid 1000 (sandbox's dev; sandbox's root writes /work as uid 0 through the
-idmapped mount, so the races also run as root where it matters), swaps files and directories
-for links to secrets outside /work while the agent scans, reads and writes.
+speaks the host's protocol over stdin/stdout; an attacker process, as uid 1000 (sandbox's dev; a
+link or a rename needs no more), swaps files and directories for links to secrets outside /work
+while the agent scans, reads and writes. What sandbox's root leaves (it writes /work as uid 0
+through the idmapped mount) is made by this process.
 
-  g15-guest.py --sync /opt/spike/sync/sync.py --mode root|jail [--prefix /srv] [--secs 4] [--bench]
+  g15-guest.py --sync /opt/spike/sync/sync.py --mode root|jail --prefix /srv [--secs 4] [--bench]
 
 Everything it makes is under --prefix (work, sync-trash, secret, outside, trusted/), which it
 empties first. Oracle: read canaries outside <prefix>/work (a root-only file, a file of the trusted container's
@@ -88,6 +88,9 @@ def setup():
     # a trusted repository's packed-refs: the sha on its line is the "secret" a leak would carry
     with open(os.path.join(SECRET, "packed-refs"), "w") as f:
         f.write("# pack-refs with: peeled fully-peeled sorted\n%s refs/heads/leak\n" % hashlib.sha1(body).hexdigest())
+    os.makedirs(os.path.join(SECRET, "r9t", "sub"))  # R9's target: a directory outside with a sub/ like the folder's
+    for n in ("f", "canary.txt"):
+        shutil.copy(os.path.join(SECRET, "f"), os.path.join(SECRET, "r9t", "sub", n))
     os.makedirs(os.path.join(TRUSTED, ".ssh"))
     with open(os.path.join(TRUSTED, ".ssh", "id_ed25519"), "wb") as f:
         f.write(body)
@@ -361,27 +364,28 @@ def races(core):
     finally:
         c.close()
 
-    # R9: the folder root itself swapped for a link (a sub-folder root: tree() reopens it by path)
+    # R9: a folder whose root is two levels down (r9/d/sub), d swapped for a link to a directory
+    # outside that has a sub/ of its own: tree() walks to it safely, then (before the fix) opened
+    # it again by path, following a link swapped in meanwhile
     d = os.path.join(BASE, "r9")
-    sh("mkdir -p %s/sub && echo innocent > %s/sub/f && ln -sfn %s %s/sub.link" % (d, d, SECRET, d), user=U)
-    a = attacker("dir", d, SECRET, A.secs)
+    tgt = os.path.join(SECRET, "r9t")  # made by setup()
+    sh("mkdir -p %s/d/sub && echo innocent > %s/d/sub/f && ln -sfn %s %s/d.link" % (d, d, tgt, d), user=U)
+    a = attacker("dir", d, tgt, A.secs)
     a_k = {"n": 0, "leak": False, "errs": 0}
     end = time.time() + A.secs
-    os.rename(os.path.join(d, "sub"), os.path.join(d, "d"))
-    os.rename(os.path.join(d, "sub.link"), os.path.join(d, "d.link"))
     while time.time() < end:
         c9 = Client(core)
         try:
-            c9.scan(root=BASE + "/r9/d")
-            c9.get(["f", "canary.txt"], root=BASE + "/r9/d")
+            c9.scan(root=BASE + "/r9/d/sub")
+            c9.get(["f", "canary.txt"], root=BASE + "/r9/d/sub")
         except Exception:  # noqa: BLE001 - a dropped link is fine here
             a_k["errs"] += 1
         a_k["leak"] = a_k["leak"] or c9.leaked()
         c9.close()
         a_k["n"] += 1
     swaps = a.communicate()[0].decode().strip()
-    check("g15.folder-root-swap", not a_k["leak"], "%d connections opening folder r9/d while it was swapped %s times for a link to %s: no canary (%d dropped links)" % (
-        a_k["n"], swaps, SECRET, a_k["errs"]), "the canary was read through the folder root")
+    check("g15.folder-root-swap", not a_k["leak"], "%d connections opening folder r9/d/sub while d was swapped %s times for a link to %s: no canary (%d dropped links)" % (
+        a_k["n"], swaps, tgt, a_k["errs"]), "the canary was read through a link swapped into the folder root's path (%d connections)" % a_k["n"])
 
     after = snapshot()
     diff = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
@@ -468,6 +472,24 @@ def misc(core):
           "a char device in /work: listed as 'o', never sent", "device: get %r, scan %r" % (r.get("dv/zero"), e.get("dv/zero")))
     os.unlink(BASE + "/dv/zero")
 
+    # what sandbox's root leaves in /work (uid 0 in the VM): a 0600 file, a 0755 directory
+    sh("mkdir -p %s/own && echo private > %s/own/root-file && chmod 600 %s/own/root-file && mkdir %s/own/root-dir" % (BASE, BASE, BASE, BASE))
+    c = Client(core)
+    try:
+        e = c.scan()
+        put = c.puts([("own/root-dir/new.txt", b"from host\n", None)])
+        dl = c.op("delete", "own/root-file", ["f", hashlib.sha256(b"private\n").hexdigest(), False]).get("r")
+    finally:
+        c.close()
+    row("g15.owner.root-file", "INFO", "a 0600 file of the VM's root in /work: scan type %r (u: unreadable, kept on both sides), delete into history: %s" % (
+        e.get("own/root-file", ["-"])[0], dl))
+    row("g15.owner.root-dir", "INFO", "a put into a 0755 directory of the VM's root: %s" % (put,))
+    if A.mode == "jail":
+        check("g15.owner.unreadable-kept", e.get("own/root-file", ["-"])[0] == "u",
+              "the agent lists a file it cannot read as unreadable (not absent: the host would delete its copy)",
+              "the unreadable file is listed as %r" % (e.get("own/root-file"),))
+    shutil.rmtree(BASE + "/own")
+
     # hardlinks: the sandbox cannot name anything outside /work; in the stand-in it can, and the
     # kernel's protected_hardlinks refuses a link to a file it does not own
     rc, out = sh("ln %s/f %s/hl 2>&1" % (OUTSIDE, BASE), user=U, check=False)
@@ -519,7 +541,8 @@ EOF""" % (BASE, depth), user=U)
         t.scan()
         walk[how] = time.time() - t0
         t.close()
-    core._OPENAT2[0] = None
+    if walk:
+        core._OPENAT2[0] = None
     sh("rm -rf %s" % d)
     return n, dt, walk
 
@@ -655,7 +678,7 @@ def main():
     ap.add_argument("--depth", type=int, default=1500)
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--only", default="")
-    ap.add_argument("--prefix", default="/srv")
+    ap.add_argument("--prefix", required=True, help="emptied first: never the real work folder's parent")
     A = ap.parse_args()
     os.umask(0o022)  # docker exec starts with 0
     paths(A.prefix.rstrip("/"))
