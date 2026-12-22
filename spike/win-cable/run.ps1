@@ -1,8 +1,12 @@
 <#
 sekimore-vm spike (Issue #2): two Debian VMs under OpenVMM on Windows, a gw VM and a zone VM,
 wired by a cable over vsock. No NIC in either VM during the measured boot; no admin rights.
+-Mode onevm (Issue #38): the one-VM zone design: a zone VM with two Incus containers, one cable
+each to its gateway container in the gw VM, the folder sync, memory, TRIM, pause, snapshots.
 
   powershell -ExecutionPolicy Bypass -File .\run.ps1
+  powershell -ExecutionPolicy Bypass -File .\run.ps1 -Mode onevm
+  powershell -ExecutionPolicy Bypass -File .\run.ps1 -Mode onevm -OpenVmmFork
   powershell -ExecutionPolicy Bypass -File .\run.ps1 -Clean
 
 Writes results\<timestamp>\summary.md next to this script. See README.md.
@@ -10,7 +14,9 @@ Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads a file without a B
 #>
 [CmdletBinding()]
 param(
+  [ValidateSet('cable', 'onevm')][string]$Mode = 'cable',
   [string]$OpenVmm = $env:OPENVMM,
+  [switch]$OpenVmmFork,
   [string]$Work = $env:SPIKE_WORK,
   [string]$Results = $env:SPIKE_RESULTS,
   [string]$Go = $env:GO,
@@ -24,6 +30,10 @@ param(
   [int]$Idle = 60,
   [string]$VsockBus = 'pcie:vsock',
   [string[]]$ExtraArgs = @(),
+  [string]$ZoneMem = '6G',
+  [int]$ZoneCpus = 4,
+  [int]$SetupTimeout = 3600,
+  [string]$Skip = '',
   [switch]$Reprovision,
   [switch]$KeepVMs,
   [switch]$Clean
@@ -46,6 +56,17 @@ $Vms = @(
   @{ Name = 'gw';   Addr = '10.9.0.1/24'; Ip = '10.9.0.1'; Mac = '02:5e:c0:00:09:01' },
   @{ Name = 'zone'; Addr = '10.9.0.2/24'; Ip = '10.9.0.2'; Mac = '02:5e:c0:00:09:02' }
 )
+$VmRoot = Join-Path $Work 'vm'
+if ($Mode -eq 'onevm') {
+  # one cable per wire (a: sandbox, b: trusted), the TAP's MAC per side as spike/vz-wiring's kit.py;
+  # the zone VM bootstraps over wire a (10.100.1.2) until zone-setup.sh gives the TAP to sandbox.
+  # NicMac: the provisioning NIC's (the gw VM keeps it as its WAN in the measured boot)
+  $Vms = @(
+    @{ Name = 'gw';   DiskSize = '16G'; NicMac = '02:5e:c0:00:00:01'; Wires = 'a:1024:02:5e:c0:00:01:01,b:1026:02:5e:c0:00:02:01' },
+    @{ Name = 'zone'; DiskSize = '48G'; NicMac = '02:5e:c0:00:00:03'; Wires = 'a:1024:02:5e:c0:00:01:02:10.100.1.2/24,b:1026:02:5e:c0:00:02:02' }
+  )
+  $VmRoot = Join-Path $Work 'vm-onevm'
+}
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 
 function Note([string]$m) { Write-Host "== $m" }
@@ -83,7 +104,7 @@ function Stop-All {
     }
   }
   foreach ($vm in $Vms) { Stop-Ours "openvmm-$($vm.Name)" 30; Stop-Ours "launch-$($vm.Name)" 5 }
-  Stop-Ours 'relay'
+  foreach ($n in @('relay', 'relay-a', 'relay-b', 'onevm', 'folders', 'openvmm-probe')) { Stop-Ours $n }
 }
 
 if ($Clean) {
@@ -154,13 +175,15 @@ function Download([string]$url, [string]$out) {
 
 # --- OpenVMM command lines -----------------------------------------------------------------------
 function VmArgs($vm, [string]$phase) {
-  $d = Join-Path $Work "vm\$($vm.Name)"
+  $d = Join-Path $VmRoot $vm.Name
   $a = @('--uefi', "firmware=$Firmware,default_boot_always_attempt", '--no-vmbus', '-p', "$Cpus", '-m', $Mem,
     '--pcie-root-complex', 'rc0', '--pcie-root-port', 'rc0:rp0', '--pcie-root-port', 'rc0:vsock')
   if ($phase -eq 'provision') { $a += @('--pcie-root-port', 'rc0:rp1', '--pcie-root-port', 'rc0:net') }
   $a += @('--virtio-blk', "file:$d\disk.raw,pcie_port=rp0")
   if ($phase -eq 'provision') {
-    $a += @('--virtio-blk', "file:$d\seed.iso,ro,pcie_port=rp1", '--virtio-net', 'pcie_port=net:consomme')
+    $nic = 'pcie_port=net:consomme'
+    if ($vm.NicMac) { $nic = "mac=$($vm.NicMac -replace ':', '-'):$nic" }
+    $a += @('--virtio-blk', "file:$d\seed.iso,ro,pcie_port=rp1", '--virtio-net', $nic)
   }
   $a += @('--virtio-vsock-path', (Join-Path $Run "$($vm.Name).sock"), '--virtio-vsock-bus', $VsockBus,
     '--com1', "file=$d\com1-$phase.log", '--guest-shutdown-action', 'exit', '--guest-reset-action', 'exit')
@@ -169,7 +192,7 @@ function VmArgs($vm, [string]$phase) {
 # Start-Vm: openvmm.exe under "sekivm-cable launch", which holds its stdin open: OpenVMM's REPL
 # reads stdin and quits the VM at EOF. Returns the launcher's process (its exit code is openvmm's).
 function Start-Vm($vm, [string]$phase) {
-  $d = Join-Path $Work "vm\$($vm.Name)"
+  $d = Join-Path $VmRoot $vm.Name
   $argv = VmArgs $vm $phase
   Notes "openvmm ($($vm.Name), $phase):"
   Notes '```'
@@ -194,7 +217,7 @@ function Get-VmPids($vm) {
 # created the partition without admin), else FAIL with its stderr
 function Wait-Started($vm, $p, [string]$phase) {
   Start-Sleep -Seconds 5
-  $d = Join-Path $Work "vm\$($vm.Name)"
+  $d = Join-Path $VmRoot $vm.Name
   if ($p.HasExited) {
     Row "$($vm.Name).$phase.start" 'FAIL' "openvmm exited with $($p.ExitCode): $(Tail "$d\openvmm-$phase.err" 5) $(Tail "$d\launch-$phase.err" 3)"
     return $false
@@ -203,7 +226,7 @@ function Wait-Started($vm, $p, [string]$phase) {
   return $true
 }
 function Save-Logs($vm, [string]$phase) {
-  $d = Join-Path $Work "vm\$($vm.Name)"
+  $d = Join-Path $VmRoot $vm.Name
   foreach ($f in @("com1-$phase.log", "openvmm-$phase.out", "openvmm-$phase.err", "launch-$phase.err")) {
     if (Test-Path "$d\$f") { Copy-Item -Force "$d\$f" (Join-Path $R "$($vm.Name)-$f") }
   }
@@ -214,16 +237,48 @@ function Exec-Guest($vm, [string]$cmd, [int]$timeout = 20) {
   return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 
+# Get-SacState: Smart App Control from its registry value (HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy,
+# VerifiedAndReputablePolicyState): 0 off, 1 on (blocks unsigned programs), 2 evaluation (does not block yet)
+function Get-SacState($value) {
+  if ($null -eq $value) { return 'unknown' }
+  $v = -1
+  if (-not [int]::TryParse("$value", [ref]$v)) { return 'unknown' }
+  if ($v -eq 0) { return 'off' }
+  if ($v -eq 1) { return 'on' }
+  if ($v -eq 2) { return 'evaluation' }
+  return 'unknown'
+}
+
+# Get-Bundle: seed -bundle arguments: spike/vz-wiring's guest scripts that onevm runs in the VMs
+# (dest is the path under /opt/spike in the guest)
+function Get-Bundle {
+  $vz = Join-Path (Split-Path -Parent $Here) 'vz-wiring\guest'
+  $wiring = Join-Path (Split-Path -Parent $Here) 'wiring\wiring-test.sh'
+  $keys = Join-Path $Work 'authorized_keys'
+  # zone-setup.sh puts this file in the containers' authorized_keys; this kit has no Remote-SSH
+  [IO.File]::WriteAllText($keys, "# no key: the Windows kit does not ssh into the containers`n", $Utf8)
+  $pairs = @("common.sh=$vz\common.sh", "gw-setup.sh=$vz\gw-setup.sh", "wiring-test.sh=$wiring",
+    "sync/sync.py=$vz\sync\sync.py", "onevm/authorized_keys=$keys")
+  foreach ($f in @(Get-ChildItem -Path (Join-Path $vz 'onevm') -Filter '*.sh' -File)) { $pairs += "onevm/$($f.Name)=$($f.FullName)" }
+  $out = @()
+  foreach ($x in $pairs) { $out += '-bundle', $x }
+  return $out
+}
+
 # Find-OpenVmm: -OpenVmm (or OPENVMM) if given, else openvmm.exe on PATH, next to run.ps1, in the
 # work dir, or in Downloads: an unpacked one, or the upstream CI artifact's zip
 # (x64-windows-openvmm*.zip / aarch64-windows-openvmm*.zip), unpacked into the work dir.
-function Find-OpenVmm([string]$given, [string]$cpuArch) {
+# $fork (-OpenVmmFork): only the sekimore/openvmm fork's artifact (x64-windows-openvmm-sekimore*.zip),
+# never PATH; without it, never the fork's.
+function Find-OpenVmm([string]$given, [string]$cpuArch, [bool]$fork = $false) {
   if ($given) {
     if (-not (Test-Path -PathType Leaf $given)) { Die "no file $given (-OpenVmm)" }
     return (Resolve-Path $given).Path
   }
-  $onPath = Get-Command openvmm.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($onPath) { return $onPath.Source }
+  if (-not $fork) {
+    $onPath = Get-Command openvmm.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) { return $onPath.Source }
+  }
   $prefix = @{ amd64 = 'x64'; arm64 = 'aarch64' }[$cpuArch]
   # the Downloads folder may be moved (OneDrive): the shell's own entry, else the profile's
   $dl = Join-Path $env:USERPROFILE 'Downloads'
@@ -234,6 +289,7 @@ function Find-OpenVmm([string]$given, [string]$cpuArch) {
   } catch { }
   $unpacked = Join-Path $Work 'openvmm'
   $zip = Get-ChildItem -Path $dl -Filter "$prefix-windows-openvmm*.zip" -File -ErrorAction SilentlyContinue |
+    Where-Object { ($_.Name -like '*-openvmm-sekimore*') -eq $fork } |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
   if ($zip) {
     # unpacked into a fresh folder, renamed into place whole; redone when the zip changes
@@ -248,13 +304,18 @@ function Find-OpenVmm([string]$given, [string]$cpuArch) {
       [IO.File]::WriteAllText((Join-Path $tmp '.from-zip'), $stamp, $Utf8)
       Move-Item $tmp $dst
     }
+    # the zip just chosen wins over any other openvmm.exe lying around
+    $hit = Get-ChildItem -Path $dst -Recurse -Depth 3 -Filter 'openvmm.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
   }
   foreach ($dir in @($Here, $unpacked, $dl)) {
     if (-not (Test-Path $dir)) { continue }
     $hit = Get-ChildItem -Path $dir -Recurse -Depth 3 -Filter 'openvmm.exe' -File -ErrorAction SilentlyContinue |
+      Where-Object { ($_.FullName -like '*-openvmm-sekimore*') -eq $fork } |
       Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($hit) { return $hit.FullName }
   }
+  if ($fork) { Die "no openvmm.exe of the fork: download the artifact $prefix-windows-openvmm-sekimore (sekimore/openvmm, README) into $dl, or give -OpenVmm" }
   Die "no openvmm.exe: download the upstream CI artifact $prefix-windows-openvmm into $dl (README), or give -OpenVmm"
 }
 
@@ -282,6 +343,15 @@ try {
     Die 'elevated: the spike must show that no admin rights are needed'
   }
   Row 'admin.elevated' 'PASS' "not elevated: $label; the account is $acct; every process below is started from this one"
+  # Smart App Control blocks unsigned programs: this kit builds sekivm-cable.exe here, unsigned
+  $sacValue = $null
+  try { $sacValue = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name 'VerifiedAndReputablePolicyState' -ErrorAction Stop).VerifiedAndReputablePolicyState } catch { $sacValue = $null }
+  $sac = Get-SacState $sacValue
+  if ($sac -eq 'on') {
+    Row 'host.smart-app-control' 'FAIL' 'on: it blocks the unsigned sekivm-cable.exe this kit builds'
+    Die 'Smart App Control is on and blocks unsigned programs such as sekivm-cable.exe; run this kit on a machine where it is off (see README)'
+  }
+  Row 'host.smart-app-control' 'INFO' $sac
 
   $os = Get-CimInstance Win32_OperatingSystem
   $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -302,14 +372,28 @@ try {
     } catch { Row "host.feature.$feat" 'INFO' "not readable without admin: $($_.Exception.Message)" }
   }
 
-  $OpenVmm = Find-OpenVmm $OpenVmm $arch
+  $OpenVmm = Find-OpenVmm $OpenVmm $arch ([bool]$OpenVmmFork)
   Note "openvmm: $OpenVmm"
   $ErrorActionPreference = 'Continue'
   $ovVer = (& $OpenVmm --version 2>&1 | Out-String).Trim()
+  $ovHelp = (& $OpenVmm --help 2>&1 | Out-String)
   $ErrorActionPreference = 'Stop'
   $ovHash = (Get-FileHash -Algorithm SHA256 $OpenVmm).Hash.ToLower()
-  Row 'openvmm.version' 'INFO' "$ovVer; sha256 $ovHash"
-  Meta "openvmm: $ovVer (sha256 $ovHash)"
+  # the fork's artifact carries COMMIT.txt (the fork commit it was built from) next to openvmm.exe
+  $ovCommit = ''
+  $commitFile = Join-Path (Split-Path -Parent $OpenVmm) 'COMMIT.txt'
+  if (Test-Path -PathType Leaf $commitFile) { $ovCommit = "; sekimore/openvmm fork commit $(([IO.File]::ReadAllText($commitFile)).Trim())" }
+  Row 'openvmm.version' 'INFO' "$ovVer$ovCommit; sha256 $ovHash"
+  Meta "openvmm: $ovVer$ovCommit (sha256 $ovHash)"
+  # -OpenVmmFork: the fork's rows judge (snapshot with vsock, raw-disk TRIM); the balloon only when
+  # this openvmm.exe lists the flag (upstream's rejects unknown flags and the zone VM would not start)
+  $ovBalloon = $false
+  if ($OpenVmmFork) {
+    $ovBalloon = $ovHelp -match '--virtio-balloon'
+    if (-not $ovCommit) { Row 'openvmm.fork' 'INFO' 'no COMMIT.txt next to openvmm.exe: not the artifact x64-windows-openvmm-sekimore as downloaded' }
+    if ($ovBalloon) { Row 'openvmm.fork.balloon' 'PASS' 'openvmm.exe --help lists --virtio-balloon: the zone VM gets the balloon' }
+    else { Row 'openvmm.fork.balloon' 'FAIL' 'openvmm.exe --help does not list --virtio-balloon: no balloon, no mem.return.* rows' }
+  }
 
   # --- the tool: Go builds sekivm-cable for this host and for the guests --------------------
   if (-not $Go) {
@@ -410,13 +494,22 @@ try {
   # --- provisioning boot (consomme NIC + seed): install the cable's guest side, iperf3 -------
   $todo = @()
   foreach ($vm in $Vms) {
-    $d = Join-Path $Work "vm\$($vm.Name)"
+    $d = Join-Path $VmRoot $vm.Name
     New-Item -ItemType Directory -Force -Path $d | Out-Null
-    if ($Reprovision -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
-      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok"
+    # onevm: gw-setup.sh and zone-setup.sh set up once per disk (setup.ran), so those disks are redone
+    if ($Reprovision -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw") -or (Test-Path "$d\setup.ran")) {
+      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\setup.ran"
       Note "copying the image for $($vm.Name)"
-      Copy-Item -Force $base "$d\disk.raw"
-      & $Tool seed -out "$d\seed.iso" -vm $vm.Name -addr $vm.Addr -mac $vm.Mac -mtu $Mtu -bin $GuestBin
+      if ($Mode -eq 'onevm') {
+        # a sparse file: zeros take no space, the VM sees DiskSize (cloud-init grows the root at first boot)
+        & $Tool sparsecopy -size $vm.DiskSize $base "$d\disk.raw"
+        if ($LASTEXITCODE -ne 0) { Die "sparse copy for $($vm.Name) failed" }
+        $seedArgs = @('-wires', $vm.Wires) + (Get-Bundle)
+      } else {
+        Copy-Item -Force $base "$d\disk.raw"
+        $seedArgs = @('-addr', $vm.Addr, '-mac', $vm.Mac)
+      }
+      & $Tool seed -out "$d\seed.iso" -vm $vm.Name -mtu $Mtu -bin $GuestBin @seedArgs
       if ($LASTEXITCODE -ne 0) { Die "seed for $($vm.Name) failed" }
       $todo += $vm
     } else { Row "$($vm.Name).provision" 'INFO' "reused the provisioned disk ($d\disk.raw); -Reprovision to redo" }
@@ -432,7 +525,7 @@ try {
       Start-Sleep -Seconds 10
       foreach ($vm in @($pending)) {
         if ($procs[$vm.Name].HasExited) {
-          Row "$($vm.Name).provision" 'FAIL' "openvmm exited ($($procs[$vm.Name].ExitCode)) during provisioning; serial: $(Tail "$Work\vm\$($vm.Name)\com1-provision.log" 3)"
+          Row "$($vm.Name).provision" 'FAIL' "openvmm exited ($($procs[$vm.Name].ExitCode)) during provisioning; serial: $(Tail "$VmRoot\$($vm.Name)\com1-provision.log" 3)"
           $pending = @($pending | Where-Object { $_.Name -ne $vm.Name }); continue
         }
         $gr = Exec-Guest $vm 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10
@@ -440,7 +533,7 @@ try {
           $secs = [int]((Get-Date) - $t).TotalSeconds
           if ($gr.Out -match '^ok') {
             Row "$($vm.Name).provision" 'PASS' "${secs}s: vsock control channel up, $($gr.Out)"
-            [IO.File]::WriteAllText("$Work\vm\$($vm.Name)\provisioned.ok", $gr.Out, $Utf8)
+            [IO.File]::WriteAllText("$VmRoot\$($vm.Name)\provisioned.ok", $gr.Out, $Utf8)
           } else { Row "$($vm.Name).provision" 'FAIL' "${secs}s: $($gr.Out)" }
           $null = Exec-Guest $vm 'systemctl poweroff' 10
           $pending = @($pending | Where-Object { $_.Name -ne $vm.Name })
@@ -451,7 +544,7 @@ try {
       $gr = Exec-Guest $vm 'true' 5
       $ctl = 'no vsock control channel'
       if ($gr.Code -eq 0) { $ctl = 'control channel up' }
-      Row "$($vm.Name).provision" 'FAIL' "not done in ${ProvisionTimeout}s ($ctl); serial: $(Tail "$Work\vm\$($vm.Name)\com1-provision.log" 3)"
+      Row "$($vm.Name).provision" 'FAIL' "not done in ${ProvisionTimeout}s ($ctl); serial: $(Tail "$VmRoot\$($vm.Name)\com1-provision.log" 3)"
     }
     foreach ($vm in $todo) {
       $p = $procs[$vm.Name]
@@ -463,9 +556,41 @@ try {
       Save-Logs $vm 'provision'
     }
   }
-  $ready = @($Vms | Where-Object { Test-Path (Join-Path $Work "vm\$($_.Name)\provisioned.ok") })
+  $ready = @($Vms | Where-Object { Test-Path (Join-Path $VmRoot "$($_.Name)\provisioned.ok") })
   if ($ready.Count -lt 2) { Die 'provisioning failed; see the rows above and the *-com1-provision.log files' }
 
+  if ($Mode -eq 'onevm') {
+  # --- onevm: sekivm-cable onevm runs the measured boot and the probes (see onevm.go) -------------
+  # what the containers must not reach: this host on its LAN address (and its SMB port), the LAN gateway
+  $masks = @()
+  $hostList = @()
+  $cfg = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1
+  if ($cfg) {
+    $hostIp = ($cfg.IPv4Address | Select-Object -First 1).IPAddress
+    $gwIp = ($cfg.IPv4DefaultGateway | Select-Object -First 1).NextHop
+    $hostList += $hostIp, $gwIp
+    $masks += "-mask", "$hostIp=<host-lan>", "-mask", "$gwIp=<lan-gateway>"
+  }
+  Note "onevm: gw VM + zone VM (Incus, two cables), then the probes; up to $([int]($SetupTimeout / 60)) min for the setup"
+  # Windows PowerShell 5.1 drops an empty argument to a native command: add only what has a value
+  $ov = @('onevm', '-openvmm', $OpenVmm, '-firmware', $Firmware, '-work', $Work, '-vm-root', $VmRoot, '-results', $R,
+    '-out', $MeasureRows, '-notes', $NotesFile, '-gw-mem', $Mem, '-gw-cpus', "$Cpus", '-zone-mem', $ZoneMem,
+    '-zone-cpus', "$ZoneCpus", '-vsock-bus', $VsockBus, '-setup-timeout', "$SetupTimeout", '-idle', "$Idle", '-pid-dir', $Work)
+  if ($hostList.Count -gt 0) { $ov += '-hosts', ($hostList -join ' ') }
+  if ($Skip) { $ov += '-skip', $Skip }
+  if ($OpenVmmFork) { $ov += '-fork' }
+  if ($ovBalloon) { $ov += '-balloon' }
+  foreach ($x in $ExtraArgs) { $ov += '-extra', $x }
+  $ErrorActionPreference = 'Continue'
+  & $Tool @ov
+  $ovExit = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  if ($ovExit -ne 0) { Row 'onevm.exit' 'INFO' "sekivm-cable onevm exited with $ovExit (its FAIL rows say why)" }
+  $upBoth = @(Get-Content -ErrorAction SilentlyContinue $MeasureRows | Where-Object { $_ -match '^(gw|zone)\.ctl PASS ' }).Count -eq 2
+  if ($upBoth) {
+    Row 'admin.none' 'PASS' 'OpenVMM (every boot), the relays, the folder sync and every check ran from this non-elevated PowerShell'
+  } else { Row 'admin.none' 'FAIL' 'the VMs did not both come up (gw.ctl, zone.ctl): nothing to say about running without admin' }
+  } else {
   # --- measured boot: no NIC; the relay is the only link between the VMs --------------------------
   Note 'measured boot: no NIC, cable over vsock'
   $statsFile = Join-Path $R 'relay.json'
@@ -509,6 +634,7 @@ try {
     if ($LASTEXITCODE -ne 0) { Row 'measure.exit' 'INFO' "sekivm-cable measure exited with $LASTEXITCODE (its FAIL rows say why)" }
     Row 'admin.none' 'PASS' 'OpenVMM (both VMs, both boots), the relay and every check ran from this non-elevated PowerShell'
   } else { $masks = @() }
+  }
 
   if ($KeepVMs) {
     Write-Host ''
@@ -526,8 +652,11 @@ try {
     if ($env:COMPUTERNAME.Length -ge 4) { $mask += '-mask', "$env:COMPUTERNAME=<computer>" }
     if (Get-Variable masks -ErrorAction SilentlyContinue) { $mask += $masks }
     Meta "time: $([int]((Get-Date) - $T0).TotalSeconds)s"
-    & $Tool summary -out (Join-Path $R 'summary.md') -meta $MetaFile -rows $HostRows -rows $MeasureRows -notes $NotesFile @mask
-    Write-Host "Paste $(Join-Path $R 'summary.md') into Issue #2."
+    $issue = '#2'
+    $title = 'sekimore-vm spike: Windows vsock cable (Issue #2)'
+    if ($Mode -eq 'onevm') { $issue = '#38'; $title = 'sekimore-vm spike: the one-VM zone design on Windows (Issue #38)' }
+    & $Tool summary -out (Join-Path $R 'summary.md') -title $title -meta $MetaFile -rows $HostRows -rows $MeasureRows -notes $NotesFile @mask
+    Write-Host "Paste $(Join-Path $R 'summary.md') into Issue $issue."
   } else {
     Write-Host "No summary (the tool was not built). Rows: $HostRows"
   }

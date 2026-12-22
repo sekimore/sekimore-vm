@@ -111,7 +111,137 @@ Knobs:
 | `-BootTimeout` | 300 | seconds for the measured boot |
 | `-VsockBus` | `pcie:vsock` | OpenVMM's `--virtio-vsock-bus` |
 | `-ExtraArgs` | none | appended to every openvmm command line, e.g. `-ExtraArgs '--foo','bar'` |
+| `-Mode` | `cable` | `onevm`: the one-VM zone design (below) |
+| `-ZoneMem`, `-ZoneCpus` | 6G, 4 | the zone VM in `-Mode onevm` (the gw VM takes `-Mem`, `-Cpus`) |
+| `-SetupTimeout` | 3600 | seconds for the gw and zone setup in `-Mode onevm` |
+| `-Skip` | none | `-Mode onevm` probes to skip, comma-separated |
+| `-OpenVmmFork` | off | `-Mode onevm` with the sekimore/openvmm fork's build (below) |
 | `-Go`, `-Firmware`, `-Work`, `-Results` | | paths |
+
+## -Mode onevm: the one-VM zone design (Issue #38)
+
+The design of spike/vz-wiring's `ONEVM=1` on Windows. One gw VM runs one sekimore-gw gateway
+container per wire. One zone VM runs Incus with two unprivileged containers, `sandbox` and
+`trusted`. Each container has its own cable (TAP `wire-a` / `wire-b`, its own relay on the host)
+to its gateway container. The guest scripts are spike/vz-wiring's (`gw-setup.sh`,
+`onevm/zone-setup.sh`), unchanged, carried in the seed ISO.
+
+```
+.\run.ps1 -Mode onevm
+```
+
+- It needs about 70 GB free and 8 GiB of RAM for the VMs (`-Mem 2G` for the gw VM,
+  `-ZoneMem 6G`). The disks are sparse files: 16 GiB (gw) and 48 GiB (zone) as the VMs see them,
+  a few GB on the host.
+- It takes about 60-90 minutes. The gw VM pulls the gateway image, and the zone VM installs
+  Incus and Docker and builds both containers. `-SetupTimeout` (3600 s) bounds that part. The
+  setup runs once per disk, so every run provisions both VMs again (the base image is reused).
+- The gw VM keeps OpenVMM's consomme NIC as its WAN (the gateway containers need the internet).
+  The zone VM has no NIC; its only links are the two cables.
+- `-Skip folders,memreturn,trim,pause,direct,snapshot,mem-private,balloon-snap,vhdx` skips probes. `-Skip setup` leaves out the
+  gateway and Incus setup; the rows that need the containers then FAIL.
+
+| Question | Rows in summary.md |
+|---|---|
+| Both cables up, one per container, and the zone VM has no other link | `*.cable.a`, `*.cable.b`, `*.links`, `relay.*` |
+| Incus in the zone VM: btrfs pool, per-zone quotas, isolated idmaps, AF_VSOCK denied, DinD, the gateway's allow list per zone | `zone.*` (zone-check.sh, as on macOS) |
+| The folder sync over vsock, run by the host tool, not elevated: initial copy, host->VM and VM->host latency, names Windows cannot hold refused | `folders.*` |
+| Memory: each `openvmm.exe` (working set, private), the guests, each container | `mem.*` |
+| TRIM: does freeing space in the zone VM shrink the disk file on the host | `trim.raw`, `trim.vhdx` |
+| Pause/resume (OpenVMM's REPL): CPU while paused, time to answer again, guest clock | `pause.*` |
+| Snapshot (`save-snapshot`, `--restore`) without vsock, and with it | `snapshot.*` |
+| With `-OpenVmmFork`: the control channel reconnects to the same guest after a restore with vsock | `snapshot.vsock.reconnect` |
+| With `-OpenVmmFork`: freed guest memory goes back to Windows (balloon, free page reporting) on the zone VM, on file-backed RAM, on a restored VM | `mem.return.*`, `snapshot.balloon.*` |
+| Direct boot (`-k`/`-r`/`-c`) of Debian's own kernel against UEFI | `direct.*`, `image.tuned` |
+| Idle CPU with both VMs and both containers up | `idle.cpu` |
+
+What upstream OpenVMM's source says (main at 6432d34), which the run checks (the fork changes
+the first two: see the next section):
+
+- **Suspend**: OpenVMM has `save-snapshot <dir>` in its REPL and `--restore`. It needs the guest
+  memory in a file (`--memory size=..,file=..`) and every device to support save. virtio-vsock
+  does not (its `supports_save_restore` is false), so a VM with vsock, which is every sekimore
+  VM, cannot be saved. `snapshot.novsock` saves and restores a VM without vsock, as the
+  control; `snapshot.vsock` records the error. Pause and resume work with any device.
+- **TRIM**: a raw `file:` disk does not take discard (its backend ignores unmap), so virtio-blk
+  does not offer it and nothing reaches the NTFS file. `trim.raw` measures it. A `.vhdx` disk
+  goes through Windows' virtual disk service; whether a standard user can attach one, and
+  whether discard then frees space, is `trim.vhdx`. OpenVMM cannot create a VHDX; the host tool
+  does (`sekivm-cable mkvhdx`, virtdisk.dll).
+- **The tuned image**: spike/vz-wiring builds it for arm64 with the macOS builder. This kit boots
+  Debian's genericcloud image and measures direct kernel boot against UEFI (`direct.*`); the
+  amd64 tuned image is a follow-up.
+
+In the zone VM a container's NIC is the forwarder's TAP. If the forwarder restarts, the TAP goes
+with it, and the container has no NIC until the new TAP is handed over again (`incus config
+device remove` + `add`, or a container restart). A relay restart does not do this: the forwarder
+keeps its TAP and reconnects. `test/tap-incus-qemu.sh` shows both.
+
+Smart App Control blocks the unsigned `sekivm-cable.exe` this kit builds. The run checks it
+first (`host.smart-app-control`) and stops with one line when it is on. Turning it off cannot be
+undone without reinstalling Windows; use a machine where it is already off or in evaluation.
+
+Linux checks for this mode:
+
+```
+bash test/tap-incus-qemu.sh   # Incus takes the forwarder's TAP as a container's NIC (QEMU TCG, ~15 min)
+```
+
+## -OpenVmmFork: the sekimore/openvmm fork
+
+`github.com/sekimore/openvmm` is upstream OpenVMM (main ef9ac00) plus our patches, MIT like
+upstream:
+
+- **virtio-vsock save/restore**: `save-snapshot` works with vsock. On restore the device sends
+  `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`, so every vsock connection in the guest is reset and must
+  be opened again. The host-side relay connections are closed on save.
+- **virtio-balloon with free page reporting** (`--virtio-balloon`, on its own PCIe root port
+  `rc0:balloon`): pages the guest reports free are discarded on the host.
+- **Discard on raw disks**: a writable raw file is made sparse on open, and trimmed ranges are
+  punched (`FSCTL_SET_ZERO_DATA`, 64 KiB granularity). `.vhdx` goes through Windows' own VHD
+  driver and is unchanged.
+
+Get the build:
+
+1. Open `https://github.com/sekimore/openvmm/actions/workflows/sekimore-windows.yml`, then the
+   latest green run on the branch `sekimore/win-build`.
+2. Download the artifact `x64-windows-openvmm-sekimore` (openvmm.exe, openvmm.pdb,
+   COMMIT.txt). Leave the zip in `Downloads`, next to the upstream one if you have it.
+
+Run:
+
+```
+.\run.ps1 -Mode onevm -OpenVmmFork
+```
+
+- `-OpenVmmFork` takes only the fork's zip (`x64-windows-openvmm-sekimore*.zip`), never an
+  `openvmm.exe` on PATH. Without the switch the run never takes the fork's. `-OpenVmm <path>`
+  still wins over both.
+- `openvmm.version` adds the fork commit from `COMMIT.txt`. `openvmm.fork.balloon` says whether
+  this `openvmm.exe --help` lists `--virtio-balloon`. Only then does the zone VM get the balloon,
+  because an `openvmm.exe` without it rejects the flag.
+- These rows judge (PASS/FAIL) instead of INFO:
+
+| Row | PASS when |
+|---|---|
+| `snapshot.vsock.save`, `snapshot.vsock.restore` | the VM with vsock saves, and restores where it was (uptime past the save) |
+| `snapshot.vsock.reconnect` | a fresh vsock round trip over the control channel reads back a token written to the guest's `/run` before the save; the time is from openvmm's start |
+| `mem.return.zone` | after 1 GiB of page cache, `drop_caches` and `compact_memory` in the zone VM, openvmm's working set drops by at least half of what the guest freed within 60 s (INFO if the guest freed under 256 MiB) |
+| `mem.return.private` | the same in a zone-sized VM on private RAM (`--memory size=..,shared=off`), the only backing where `DiscardVirtualMemory` can release pages |
+| `mem.return.filebacked`, `mem.return.restored` | the same in a 2 GiB VM with file-backed RAM (`--memory size=..,file=..`), then in that VM restored from its snapshot |
+| `trim.raw` | after writing 1 GiB, deleting it and `fstrim /`, the allocated size of `disk.raw` drops by 768 MiB or more |
+
+- Each `mem.return.*` row also says why: working set and private bytes (commit) before and
+  after, so a working-set trim tells apart from a release; the balloon's counters
+  (`reported`, `discarded`, `unsupported`, `errors`, `inflated`, `deflated`) from `x -r` on
+  the REPL before and after; and the discard outcomes openvmm logged (`Released` =
+  `DiscardVirtualMemory`, `Reset` = `MEM_RESET`, `Trimmed` = only the working set trimmed).
+- INFO rows: `mem.return.*.balloon` (balloon device, driver bound, free page reporting
+  feature bit, `CONFIG_PAGE_REPORTING`), `trim.raw.sparse` (the NTFS sparse flag of
+  `disk.raw`), `snapshot.balloon.save` when a VM with the balloon cannot be saved.
+  `trim.vhdx` stays INFO.
+- The probes other than `mem.return.private` and `snapshot.balloon` boot without the balloon, so they compare with the
+  upstream runs.
 
 ## Paste back into Issue #2
 
@@ -166,7 +296,8 @@ Debug while the VMs are up (`-KeepVMs`):
 bash test/go.sh test ./...          # unit tests: framing, relay, control channel, seed ISO, parsers
 bash test/cable-in-docker.sh        # the cable and every measure row, containers in place of VMs
 bash test/seed-in-docker.sh         # the seed ISO: mount, label, names, cloud-init schema
-bash test/ps-check-in-docker.sh     # run.ps1: parses, 5.1 syntax only, ASCII, argument quoting
+bash test/ps-check-in-docker.sh     # run.ps1: parses, 5.1 syntax only, ASCII, one spelling per variable, Find-OpenVmm, Smart App Control
+bash test/folders-in-docker.sh      # folders (Issue #14 sync, host side) against the real sync.py agent
 ```
 
 - `cable-in-docker.sh` runs the real `fwd`, `relay`, `serve` and `measure` in containers.
