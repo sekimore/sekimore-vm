@@ -33,11 +33,31 @@ else
   res sync.hostile FAIL "hostile.sh setup failed"
 fi
 
-# the agent as the work folder's user, restarted when killed (the cut checks kill it)
-systemd-run --unit=spike-sync-agent --uid="$U" -p Restart=always -p RestartSec=1 \
-  python3 /opt/spike/sync/sync.py agent --vsock "$SYNC_PORT" --base /srv/work --trash /srv/sync-trash >/dev/null 2>&1
+# G15 (Issue #44): a hostile sandbox against the jailed agent, on this kernel and architecture
+# (g15-guest.py; the same as test/g15-in-docker.sh), under /srv/g15, before the real agent starts
+t=$(up)
+if out=$(timeout 900 python3 /opt/spike/sync/g15-guest.py --sync /opt/spike/sync/sync.py --mode jail \
+    --prefix /srv/g15 --secs 2 --bench 2>&1); then g15=PASS; else g15=FAIL; fi
+printf '%s\n' "$out" | while read -r _n _st _d; do
+  case $_st in PASS|FAIL|INFO) res "sync.$_n" "$_st" "$_d" ;; esac
+done
+res sync.g15 "$g15" "g15-guest.py --mode jail in $(since "$t")s: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
+rm -rf /srv/g15
+
+# the agent, restarted when killed (the cut checks kill it). SYNC_JAIL=1 (the default): as root,
+# as the zone VM's guest agent runs; each link is served by a process jailed to the work folder's
+# owner (G15). SYNC_JAIL=0: as the work folder's user, no jail (as before Issue #44).
+if [ "${SYNC_JAIL:-1}" = 1 ]; then
+  systemd-run --unit=spike-sync-agent -p Restart=always -p RestartSec=1 \
+    python3 /opt/spike/sync/sync.py agent --vsock "$SYNC_PORT" --base /srv/work --trash /srv/sync-trash --jail >/dev/null 2>&1
+  who="root, each link jailed to $U"
+else
+  systemd-run --unit=spike-sync-agent --uid="$U" -p Restart=always -p RestartSec=1 \
+    python3 /opt/spike/sync/sync.py agent --vsock "$SYNC_PORT" --base /srv/work --trash /srv/sync-trash >/dev/null 2>&1
+  who=$U
+fi
 if wait_for 10 systemctl is-active -q spike-sync-agent; then
-  res sync.agent PASS "sync.py agent on vsock $SYNC_PORT as $U, /srv/work ($(python3 --version 2>&1))"
+  res sync.agent PASS "sync.py agent on vsock $SYNC_PORT as $who, /srv/work ($(python3 --version 2>&1))"
 else
   res sync.agent FAIL "spike-sync-agent did not start: $(journalctl -u spike-sync-agent -n 2 --no-pager 2>&1 | tr '\n' ' ' | cut -c1-200)"
   exit 1

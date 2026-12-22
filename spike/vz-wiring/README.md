@@ -276,7 +276,7 @@ Mac, as you (no sudo)                                              app-a VM
 ~/sekimore-vm-spike/sync/app-a        two-way     <->  /srv/work         (git/git, hostile/, ...)
 ~/sekimore-vm-spike/sync/app-a-build  vm-to-host   <-  /srv/work/build   (read-only on the Mac)
    folders.py: one process, decides every write on the Mac
-      -> vfkit's socket (run/app-a-7000.sock) --vsock 7000--> sync.py agent (uid 1000, systemd unit)
+      -> vfkit's socket (run/app-a-7000.sock) --vsock 7000--> sync.py agent (root; each link jailed to uid 1000)
 ```
 
 The VM still has no route to the Mac: the Mac connects to the VM's vsock. #4 showed that a mount
@@ -294,6 +294,7 @@ operation is relative to the folder's directory fd, and a host process around a 
 | host process: folder pairs, drivers, the sync driver | `folders.py` | on the Mac, as you |
 | checks (rows) | `sync_check.py` | on the Mac (run.sh) and on Linux (test/) |
 | a hostile agent | `guest/sync/evil.py` | in the VM, as root (the checks start it over ssh) |
+| a hostile sandbox against the agent (G15) | `guest/sync/g15-guest.py` | in the VM before the agent starts; `test/g15-in-docker.sh`, `test/g15-incus-qemu.sh` |
 
 ### Folder pairs and drivers
 
@@ -338,6 +339,39 @@ version is put back on the next pass and the host's goes to history.
 | A mass delete or rewrite pauses | more than `--mass` (200) deletes or rewrites aimed at one side, in one pass or added up over 10 minutes (each path counted once): that pair stops and `paused.json` says why, until `folders.py approve --state … --folder work` (apply: into history) or `--restore` (undo it: the side that still has the synced version wins, so deleted files come back and rewritten ones are put back, the rewritten copies kept in history or the VM's trash). An approval is bound to that pause and the paths it listed: anything else, or more, pauses again (the new pause lists the whole change, approved paths included) | `sync.mass.*` |
 | Name collisions are reported | case (casefold), Unicode (NFC, and the code points HFS+ ignores), names Windows forbids (`CON`, `aux.txt`, `<>:"\|?*`, a trailing dot or space) and control characters: listed under `skipped` in `status.json`, not synced. A function of the names alone, so the same on every host OS | `sync.names.*` |
 | `.git`, `node_modules` not on the host | excluded on both sides, compared case-insensitively (`.GIT/hooks` would open the real `.git/hooks` on a Mac), also when an agent lists them anyway (with `.DS_Store`, `._*`). git runs in the VM only: `.git` (hooks, `core.fsmonitor`) would run commands on the host | `sync.exclude.*`, `sync.evil.lies` |
+
+### The agent against a hostile sandbox (G15, Issue #44)
+
+In the product the agent is the zone VM's guest agent: root, walking `/work`, which sandbox
+writes (sandbox's root writes it as the VM's root through the idmapped mount). `g15-guest.py`
+plays sandbox: it swaps files and directories for links to secrets outside `/work` (a root-only
+file, the trusted container's rootfs) while the agent scans, gets, puts, deletes and makes
+directories, renames directories mid-scan, swaps in FIFOs, plants device nodes, case collisions,
+a tree 1,500 deep, and git-aware traps. The oracle: no canary byte or hash in anything the agent
+sends or writes, the files outside unchanged. A naive reader under the same swaps gets the canary
+(the control).
+
+- The tree walk (one fd per directory, `O_NOFOLLOW` at each step) held every race already.
+- **Git-aware sync did not**: a clean filter in the repository's `.git/config` and
+  `.gitattributes` ran as root in the VM (the agent's `update-index --refresh` after a ref
+  put) and read root's files. A `packed-refs` swapped for a link was read through it. git's own
+  config, attributes and includes cannot be turned off from its command line.
+- So, as root, the agent serves each link from a **jailed process**: the work folder's owner
+  (uid 1000, the containers' dev through the idmapped mount), no capabilities, no_new_privs,
+  its own mount, pid, network, ipc and uts namespaces, a read-only `/usr`, the folder at `/work`
+  (nosuid, nodev, noexec), the folder and the trash as fds of one detached mount, and seccomp:
+  no `AF_VSOCK` (vsock ignores network namespaces), no io_uring. The listener stays root, for
+  vsock. `--no-jail` turns it off, for the tests. A filter planted in `/work` now runs with
+  what sandbox has already.
+- Directories open with one `openat2(RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV)`
+  where Linux has it, and fall back to the walk (macOS, very deep paths, seccomp). The folder's
+  own fd is reused, never re-resolved by path. The git helpers read through the tree.
+- Costs: the jail adds about 10 ms per link. A 5,000-file scan is the same, 0.30 s cold and
+  0.14 s warm. A tree 1,500 directories deep scans in 0.08 s with `openat2` and 1.29 s with the
+  walk. Dropping root: a file that sandbox's root makes 0600 is unreadable to the agent and syncs
+  as "unreadable", not as a delete.
+
+`SYNC_JAIL=0` runs the agent as the work folder's user, with no jail, as before.
 
 ### Choices
 
@@ -1386,7 +1420,7 @@ pool is 16GiB).
 | `sync.sh` | SYNC=1, on the Mac: runs `sync_check.py` and turns its lines into rows (sourced by run.sh) |
 | `folders.py` | SYNC=1, on the Mac: the host process (folder pairs, drivers, the sync driver) |
 | `sync_check.py` | SYNC=1: the checks, on the Mac and in `test/sync-in-docker.sh` |
-| `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, the agent unit), `evil.py` (a hostile agent) |
+| `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, G15, the agent unit), `evil.py` (a hostile agent), `g15-guest.py` (a hostile sandbox against the agent) |
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
 | `gitsync.sh` | GITSYNC=1, on the Mac: copies the fixture, runs `gitsync_check.py` per variant, turns its lines into rows (sourced by run.sh) |
 | `gitsync_check.py` | GITSYNC=1: the trials, on the Mac and in `test/gitsync-in-docker.sh` |
@@ -1432,6 +1466,8 @@ bash test/dev-in-docker.sh                             # dev: app-setup.sh's clo
 bash test/share-in-docker.sh                           # SHARE=1: the VM side and the forwarder, Linux client
 bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
 bash test/sync-in-docker.sh                            # SYNC=1: a container as the VM, folders.py here
+bash test/g15-in-docker.sh                             # G15: a hostile sandbox against the jailed agent (root: without the jail)
+bash test/g15-incus-qemu.sh                            # G15 on arm64 and Debian's kernel, Incus's mknod, in a QEMU VM (~15 min)
 bash test/gitsync-in-docker.sh                         # GITSYNC=1: two containers as the VMs, the relay here
 bash test/gitnfs-in-docker.sh                          # GITSYNC=1 shared copy: NFS levers, hybrid, bare repository
 bash test/names-proxy.sh                               # NAMES=1: names.py proxy against stand-in agents (one hostile)
