@@ -96,7 +96,7 @@ update is a manual, multi-step change per project. Here the line is drawn once:
 | Layer | Owner | Lives in | A change takes effect |
 |---|---|---|---|
 | Built-in rules, the container's app layer | the app | the app | with the app's update |
-| VM size, limits, ceiling, folders | host config | this computer | sizes: one `reload`. The rest: at once |
+| VM size, limits, ceiling, folders | host config | this computer | memory, cpus, the disk file: one `reload`. The rest, the disk quota included: at once |
 | Secret values | keychain | this computer | at the next request |
 | Destinations, base images, secret destinations | `.sekimore/config.yml` | repo | after `approve`, at once, no restart |
 | Port names (`ports:`) | `.sekimore/config.yml` | repo | at once, no approval: a name cannot widen access |
@@ -201,7 +201,7 @@ Conditions on top of a state, each one line in `status <project>` only while it 
 | a mass delete paused the sync to the host | `sync to the host paused, 412 files deleted: sekimore-vm restore shop` |
 | the host folder moved | `host folder is gone: sekimore-vm config shop.folders.work <path>` |
 | running for days | `zone VM running 9 days: sekimore-vm suspend shop` |
-| disk at 85% or more, or a zone's root at its half of the disk | `disk 34G/40G: sekimore-vm config shop.disk 60G, then reload` (no `reload` when stopped) |
+| disk quota at 85% or more, or a zone's root at its half of it | `disk 34G/40G: sekimore-vm config shop.disk 60G` (at once, no restart) |
 | an app update waits (any project) | `sekimore-vm 0.5.0 is out: sekimore-vm update` |
 
 Bare `status` is one line per project: its state, and only when something needs you the one
@@ -218,7 +218,7 @@ the one-zone-VM change. A journey that got longer is marked.
 | 2. New project | 3 | 22 | 3 / 22 |  |
 | 3. Get in | 5 | 6 | 4 / 4 | longer |
 | 4. Several projects at once | 8 | 55 | 8 / 53 | longer |
-| 5. Change a rule | 5 | 33 | 5 / 31 | longer |
+| 5. Change a rule | 5 | 34 | 5 / 31 | longer |
 | 6. The environment | 6 | 17 | 6 / 18 |  |
 | 7. Two zones per project | 10 | 22 | 10 / 22 |  |
 | 8. Secrets | 4 | 9 | 4 / 9 |  |
@@ -518,6 +518,7 @@ app:0.4.0                                          environment.layer=sshd, docke
 host:~/.config/sekimore-vm/config.toml [defaults]  memory=4G
 host:~/.config/sekimore-vm/config.toml [defaults]  cpus=2
 host:~/.config/sekimore-vm/config.toml [defaults]  disk=40G
+host:~/.config/sekimore-vm/config.toml [defaults]  disk_file=100G
 ```
 
 The ceiling is the host's last word. A project file cannot open what it denies:
@@ -1067,7 +1068,7 @@ tool   stopped
 | Which gateway plugin a project uses, and its rules | `.sekimore/config.yml` `plugins:` | git | an editor, then `approve` |
 | Your values for a plugin (role, keys) | host config `[plugins.<name>]` | no | `sekimore-vm config plugins.<name>.<key> <value>` |
 | Container | `.sekimore/Dockerfile` | git | an editor |
-| Zone VM size (memory, cpus, disk), the host side of a folder (`folders.work`), per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
+| Zone VM size (memory, cpus, disk quota, disk file), the host side of a folder (`folders.work`), per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
 | Defaults, memory limit, ceiling, automatic updates, the names proxy | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` `[names]` | no | `sekimore-vm config` or an editor |
 | Secret values | OS keychain | no | `sekimore-vm secret set` |
 | Approvals | the app's state | no | `sekimore-vm approve` |
@@ -1259,10 +1260,14 @@ Host *.sandbox *.trusted
 - `sekimore-vm ls` lists running and suspended projects, like `docker ps`; `-a` adds the
   stopped ones. With `-v`:
   where it came from, the approval in effect, the environment, memory and CPUs.
-- Disk: `ls -v` shows used/size per project (`4G/40G`); `inspect` splits it into the sandbox
-  root, the trusted root, `/work` and the nested containers' storage, and shows the app's
+- Disk: the zone VM's disk is a sparse file (`disk_file`, 100G; freed space returns to the
+  host). What a project may use is its quota, `disk` (40G), raised with `config <project>.disk`
+  at once, with no restart. Each zone's root may fill at most half of it, so one zone cannot fill
+  it for the other. Growing the file itself is rare: `config <project>.disk_file` takes effect
+  at the next start (`reload`) and is refused while suspended.
+- `ls -v` shows used/quota per project (`4G/40G`); `inspect` splits it into the sandbox root,
+  the trusted root, `/work` and the nested containers' storage, with the file size and the app's
   shared cache (images, the tuned image cache); `doctor` shows the app's total on this computer.
-  Each zone's root may fill at most half of the disk, so one zone cannot fill it for the other.
 - `sekimore-vm inspect <project>` is all of it for one project, as JSON.
 - No other command prints any of this.
 

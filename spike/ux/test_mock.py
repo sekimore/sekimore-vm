@@ -464,9 +464,8 @@ class Mock(unittest.TestCase):
             ("config shop.folders.work ~/shop", []),
             ("mock folder-gone shop", ["host folder is gone: sekimore-vm config shop.folders.work <path>"]),
             ("config shop.folders.work ~/shop2", []),
-            ("mock fill shop nested 30", ["disk 34G/40G: sekimore-vm config shop.disk 60G, then reload"]),
-            ("config shop.disk 60G", ["settings changed: sekimore-vm reload shop"]),
-            ("reload shop", []),
+            ("mock fill shop nested 30", ["disk 34G/40G: sekimore-vm config shop.disk 60G"]),
+            ("config shop.disk 60G", []),                                    # a quota applies at once
             ("mock wait %d" % svm_mock.STALE_DAYS, ["zone VM running 3 days: sekimore-vm suspend shop"]),
             ("suspend shop", ["shop: suspended", "resume: ssh shop.sandbox | sekimore-vm up shop"]),
             ("halt shop", ["shop: stopped", "start: ssh shop.sandbox | sekimore-vm up shop"]),
@@ -502,31 +501,44 @@ class Mock(unittest.TestCase):
     def test_disk_shows_in_ls_v_inspect_doctor_and_in_status_only_when_nearly_full(self):
         import json
         self.sv("init shop")
-        self.assertRegex(self.sv("ls -v")[1], r"DISK\nshop .* 4G/40G$")
+        self.assertRegex(self.sv("ls -v")[1], r"DISK\nshop .* 4G/40G$")                 # the quota, not the 100G file
         info = json.loads(self.sv("inspect shop")[1])
-        self.assertEqual(info["Disk"], {"limit": "40G", "used": "4G", "sandbox": "2G", "trusted": "1G", "work": "1G", "nested": "0G"})
+        self.assertEqual(info["Disk"], {"limit": "40G", "used": "4G", "file": "100G, sparse",
+                                        "sandbox": "2G", "trusted": "1G", "work": "1G", "nested": "0G"})
         self.assertEqual(info["SharedCache"], {"images": "0.4G", "tuned image cache": "1.6G"})
         self.assertEqual(self.sv("doctor")[1].splitlines()[-1], "ok  disk: 6.0G on this computer, the shared cache included")
         self.assertNotIn("disk", self.sv("status shop")[1])                       # not a line until it matters
         self.sv("mock fill shop work 29")                                           # 33G of 40G: under 85%
         self.assertNotIn("disk", self.sv("status shop")[1])
         self.sv("mock fill shop work 1")
-        self.assertEqual(self.sv("status")[1], "shop  running  disk 34G/40G: sekimore-vm config shop.disk 60G, then reload")
+        self.assertEqual(self.sv("status")[1], "shop  running  disk 34G/40G: sekimore-vm config shop.disk 60G")
         self.assertEqual(self.sv("config shop.disk 20G"), (1, "error: shop.disk: 34G is already used"))
-        self.sv("config shop.disk 60G")
-        self.sv("reload shop")
-        self.assertNotIn("disk", self.sv("status shop")[1])
-        self.sv("mock fill shop work 100")
-        self.sv("halt shop")
-        self.assertEqual(self.sv("status shop")[1].splitlines()[-1], "  disk 60G/60G: sekimore-vm config shop.disk 80G")  # stopped: no reload
+        self.assertEqual(self.sv("config shop.disk 60G"), (0, ""))                  # at once: no reload, no hint
+        self.assertEqual(self.sv("status shop")[1].splitlines()[1:], ["  ssh shop.sandbox | ssh shop.trusted | sekimore-vm code shop"])
         self.sv("init blog")
         self.assertEqual(self.sv("mock fill blog sandbox 100")[1], "(mock) blog: 18G more in sandbox")   # a zone's root stops at half
-        self.assertIn("  disk 22G/40G, sandbox zone at its half: sekimore-vm config blog.disk 60G, then reload", self.sv("status blog")[1])
+        self.assertIn("  disk 22G/40G, sandbox zone at its half: sekimore-vm config blog.disk 60G", self.sv("status blog")[1])
+
+    def test_the_disk_file_is_rare_and_needs_a_stop(self):
+        self.sv("init shop")
+        self.assertEqual(self.sv("config shop.disk 120G"),
+                         (1, "error: shop.disk: more than the disk file (100G)\nhint: sekimore-vm config shop.disk_file 120G"))
+        self.sv("config shop.disk 100G")
+        self.sv("mock fill shop work 90")
+        self.assertIn("disk 94G/100G: sekimore-vm config shop.disk_file 120G, then reload", self.sv("status shop")[1])
+        self.sv("suspend shop")
+        self.assertEqual(self.sv("config shop.disk_file 120G"), (1, "error: shop.disk_file: shop is suspended\nhint: sekimore-vm halt shop"))
+        self.sv("up shop")
+        self.assertEqual(self.sv("config shop.disk_file 120G")[1], "hint: sekimore-vm reload shop")
+        self.assertIn("settings changed: sekimore-vm reload shop", self.sv("status shop")[1])
+        self.assertEqual(self.sv("config shop.disk_file 50G"), (1, "error: shop.disk_file: less than the quota (100G)"))
+        self.sv("halt shop")
+        self.assertEqual(self.sv("config shop.disk_file 140G"), (0, ""))           # stopped: used at the next start
 
     def test_a_setting_changed_while_suspended_keeps_its_reload_line(self):
         self.sv("init shop")
         self.sv("suspend shop")
-        self.assertEqual(self.sv("config shop.disk 60G")[1], "hint: sekimore-vm reload shop")
+        self.assertEqual(self.sv("config shop.memory 2G")[1], "hint: sekimore-vm reload shop")
         self.assertIn("settings changed: sekimore-vm reload shop", self.sv("status shop")[1])
         self.sv("up shop")
         self.assertIn("settings changed: sekimore-vm reload shop", self.sv("status shop")[1])

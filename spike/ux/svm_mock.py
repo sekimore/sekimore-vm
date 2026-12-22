@@ -63,8 +63,10 @@ HOST_CONFIG = "~/.config/sekimore-vm/config.toml"
 RULES_FILE = ".sekimore/config.yml"
 ENV_FILE = ".sekimore/Dockerfile"
 LISTEN = 8800
-# Disk, in G. A project's zone VM has one disk (host setting `disk`); each zone's root may fill at
-# most half of it, so one zone cannot fill it for the other. The app's shared cache is apart from it.
+# Disk, in G. A project's zone VM has one sparse disk file (`disk_file`, 100G; freed space returns to
+# the host). What a project may use is its quota (`disk`), applied at once: each zone's root may fill
+# at most half of it, so one zone cannot fill it for the other. The app's shared cache is apart.
+SIZES = ("memory", "disk", "disk_file")
 DISK_NEW = {"sandbox": 2, "trusted": 1, "work": 1, "nested": 0}
 SHARED_CACHE = {"images": 0.4, "tuned image cache": 1.6}
 DISK_WARN = 0.85    # `status` says so from this share of the disk on
@@ -176,7 +178,7 @@ def load():
         "host": {
             "format": 1,
             "limits": {"memory": 16},
-            "defaults": {"memory": 4, "cpus": 2, "disk": 40},
+            "defaults": {"memory": 4, "cpus": 2, "disk": 40, "disk_file": 100},
             "projects": {},
             "ceiling": {"deny_domains": []},
             "updates": {"auto": True},
@@ -729,7 +731,10 @@ def disk_line(st, name):
     if used < DISK_WARN * limit and not full:
         return None
     what = "disk %dG/%dG" % (used, limit) + "".join(", %s zone at its half" % z for z in full)
-    return what, "sekimore-vm config %s.disk %dG%s" % (name, limit + 20, ", then reload" if p["vm"] != "stopped" else "")
+    more_ = min(limit + 20, setting(st, name, "disk_file")[0])
+    if more_ > limit:
+        return what, "sekimore-vm config %s.disk %dG" % (name, more_)
+    return what, "sekimore-vm config %s.disk_file %dG, then reload" % (name, limit + 20)
 
 
 def total_disk(st):
@@ -789,7 +794,8 @@ def cmd_inspect(st, args):
         "Environment": {"dockerfile": hid(p["dockerfile"]) if p["dockerfile"] else None,
                         "approvedForTrusted": (p["trusted_env"] or {}).get("id"), "appLayer": APP_LAYER},
         "Memory": row["Memory"], "Cpus": int(row["Cpus"]),
-        "Disk": dict({"limit": "%dG" % setting(st, name, "disk")[0], "used": "%dG" % disk_used(p)},
+        "Disk": dict({"limit": "%dG" % setting(st, name, "disk")[0], "used": "%dG" % disk_used(p),
+                      "file": "%dG, sparse" % setting(st, name, "disk_file")[0]},
                      **{k: "%dG" % v for k, v in p["disk"].items()}),
         "SharedCache": {k: "%.1fG" % v for k, v in SHARED_CACHE.items()},
         "Folders": {"work": st["host"]["projects"].get(name, {}).get("folders.work")},
@@ -1021,13 +1027,13 @@ def host_keys(st):
     """Every host setting as key -> shown value."""
     host = st["host"]
     keys = {"limits.memory": "%dG" % host["limits"]["memory"], "defaults.memory": "%dG" % host["defaults"]["memory"],
-            "defaults.disk": "%dG" % host["defaults"]["disk"],
+            "defaults.disk": "%dG" % host["defaults"]["disk"], "defaults.disk_file": "%dG" % host["defaults"]["disk_file"],
             "defaults.cpus": str(host["defaults"]["cpus"]), "ceiling.deny_domains": ",".join(host["ceiling"]["deny_domains"]),
             "updates.auto": "on" if host["updates"]["auto"] else "off", "names.port": str(LISTEN)}
     for n, own in host["plugins"].items():
         keys.update({"plugins.%s.%s" % (n, k): v for k, v in own.items()})
     for n, own in host["projects"].items():
-        keys.update({"%s.%s" % (n, k): "%dG" % v if k in ("memory", "disk") else ",".join(v) if isinstance(v, list) else str(v)
+        keys.update({"%s.%s" % (n, k): "%dG" % v if k in SIZES else ",".join(v) if isinstance(v, list) else str(v)
                      for k, v in own.items()})
     return keys
 
@@ -1062,10 +1068,10 @@ def origins(st, name):
     rows += [("project:%s" % RULES_FILE, "port.%s=%d" % kv) for kv in sorted(p["config"].get("ports", {}).items())]
     rows.append(("project:%s" % ENV_FILE, "environment=%s" % hid(p["dockerfile"])) if p["dockerfile"] else (app, "environment=default"))
     rows.append((app, "environment.layer=%s" % APP_LAYER))
-    for key in ("memory", "cpus", "disk"):
+    for key in ("memory", "cpus", "disk", "disk_file"):
         v, _ = setting(st, name, key)
         section = "[projects.%s]" % name if key in st["host"]["projects"].get(name, {}) else "[defaults]"
-        rows.append(("%s %s" % (host, section), "%s=%s" % (key, "%dG" % v if key in ("memory", "disk") else v)))
+        rows.append(("%s %s" % (host, section), "%s=%s" % (key, "%dG" % v if key in SIZES else v)))
     folder = st["host"]["projects"].get(name, {}).get("folders.work")
     rows += [("%s [projects.%s]" % (host, name), "folders.work=%s" % folder)] if folder else []
     return rows
@@ -1100,7 +1106,7 @@ def cmd_config(st, args):
         else:
             host["plugins"].setdefault(plugin, {})[value_name] = args[1]
         return
-    known = scope in st["projects"] and key in ("memory", "cpus", "disk", "folders.work", "trusted.add", "trusted.remove") or args[0] in host_keys(st)
+    known = scope in st["projects"] and key in ("memory", "cpus", "disk", "disk_file", "folders.work", "trusted.add", "trusted.remove") or args[0] in host_keys(st)
     if not known:
         raise Refuse("%s: no such setting" % args[0], "sekimore-vm config --list")
     if len(args) == 1:
@@ -1119,11 +1125,18 @@ def cmd_config(st, args):
             if not own[key]:
                 del own[key]
         else:
-            own[key] = gb(value) if key in ("memory", "disk") else whole(value)
-            if key == "disk" and own[key] < disk_used(p):
-                del own[key]
+            size = gb(value) if key in SIZES else whole(value)
+            if key == "disk" and size < disk_used(p):
                 raise Refuse("%s.disk: %dG is already used" % (scope, disk_used(p)))
-            if p["vm"] != "stopped":
+            if key == "disk" and size > setting(st, scope, "disk_file")[0]:
+                raise Refuse("%s.disk: more than the disk file (%dG)" % (scope, setting(st, scope, "disk_file")[0]),
+                             "sekimore-vm config %s.disk_file %dG" % (scope, size))
+            if key == "disk_file" and size < setting(st, scope, "disk")[0]:
+                raise Refuse("%s.disk_file: less than the quota (%dG)" % (scope, setting(st, scope, "disk")[0]))
+            if key == "disk_file" and p["vm"] == "suspended":
+                raise Refuse("%s.disk_file: %s is suspended" % (scope, scope), "sekimore-vm halt %s" % scope)
+            own[key] = size
+            if key != "disk" and p["vm"] != "stopped":       # the quota applies at once; the rest at the next start
                 p["restart_pending"] = True
                 say("hint: sekimore-vm reload %s" % scope)
     elif args[0] == "ceiling.deny_domains":
@@ -1137,7 +1150,7 @@ def cmd_config(st, args):
     elif args[0] == "names.port":
         raise Refuse("names.port: edit [names] in %s" % HOST_CONFIG)
     else:
-        host[scope][key] = gb(value) if key in ("memory", "disk") else whole(value)
+        host[scope][key] = gb(value) if key in SIZES else whole(value)
 
 
 def port_rows(name, p):
