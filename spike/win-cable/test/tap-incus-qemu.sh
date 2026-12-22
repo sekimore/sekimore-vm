@@ -1,7 +1,8 @@
 #!/bin/bash
 # The onevm mode's wiring in the zone VM, here, without Windows: does Incus take the forwarder's
 # TAP as a container's NIC (nictype=physical, as zone-setup.sh does with a wire), does it carry
-# frames there, does it survive "incus restart", and what happens when the forwarder restarts.
+# frames there, does it survive "incus restart", and what happens when the forwarder restarts
+# (the TAP goes with the process: the container loses its NIC until the new TAP is handed over).
 # Boots a Debian 13 VM in QEMU (TCG, no KVM) inside a container, with Incus and sekivm-cable;
 # unix sockets stand in for vsock (test/tap-incus/in-vm.sh). Needs docker and deb.debian.org.
 # About 15 minutes. Usage: bash test/tap-incus-qemu.sh
@@ -57,6 +58,7 @@ check "frames cross: sandbox pings the gw side over the TAP" 'r "physical tap ok
 check "the TAP left the zone VM's own netns" 'r "vm-netns: wire-a gone"'
 check "incus restart: the TAP comes back into the container" 'r "restart ok"'
 grep "^TEST fwd restart\|^TEST after fwd restart" "$W/test.log" | sed 's/^TEST /INFO  /'
+check "after a forwarder restart, handing the new TAP over again reconnects the running container" 'r "re-add ok"'
 r DONE || { echo "FAIL  the VM did not finish; console:"; tail -n 20 "$W/console.log"; fails=$((fails + 1)); }
 echo
 echo "tap-incus-qemu: $fails failed"

@@ -42,6 +42,12 @@ fwd_zone ""; sleep 3
 v=$(ip -br link show wire-a 2>&1 | tr -s ' ' | cut -c1-40)
 say "fwd restart: in sandbox eth0: ${e:-none}; in the VM: ${v:-none}"
 if ct_ping; then say "after fwd restart: sandbox still pings"; else say "after fwd restart: sandbox cut off"; fi
+# the way back without restarting the container: hand the new TAP over again
+ip link set wire-a down
+incus config device remove sandbox eth0 >/dev/null 2>&1
+if incus config device add sandbox eth0 nic nictype=physical parent=wire-a name=eth0 >/tmp/err 2>&1 && ct_ping; then
+  say "re-add ok: the new TAP handed over again (device remove + add), sandbox pings"
+else say "re-add FAILED $(tail -n 2 /tmp/err /tmp/ping | tr '\n' ' ')"; fi
 incus stop -f sandbox
 say DONE
 sync

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io"
 	"io/fs"
 	"math/rand"
 	"net"
@@ -170,6 +172,51 @@ func TestFoldersAgainstAgent(t *testing.T) {
 		}
 	})
 
+	// the command as Windows runs it: -sock/-port through OpenVMM's hybrid vsock handshake, here a
+	// shim that answers "CONNECT <port>" and pipes to the agent's socket
+	shim := d + "/h.sock"
+	ln, err := net.Listen("unix", shim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				line, err := br.ReadString('\n')
+				if err != nil || !strings.HasPrefix(line, "CONNECT ") {
+					return
+				}
+				a, err := net.Dial("unix", sock)
+				if err != nil {
+					return
+				}
+				defer a.Close()
+				fmt.Fprintf(c, "OK %s\n", strings.TrimSpace(line[8:]))
+				go func() { io.Copy(a, br); a.(*net.UnixConn).CloseWrite() }()
+				io.Copy(c, a)
+			}(c)
+		}
+	}()
+	t.Run("cmd folders -once -sock -port: the initial sync both ways", func(t *testing.T) {
+		if err := cmdFolders([]string{"-once", "-sock", shim, "-port", "5000", "-root", root, "-host", host, "-state", state}); err != nil {
+			t.Fatal(err)
+		}
+		if read(hp("vm1.txt")) != "vm1 v1" || read(hp("sub/vm2.txt")) != "vm2" || read(hp("run.sh")) == "" ||
+			read(vm("host1.txt")) != "host1 v1" || read(vm("hsub/host2.txt")) != "host2" {
+			t.Fatal("not synced in one round")
+		}
+		if s := readStats(); s.DownFiles != 3 || s.UpFiles != 2 || s.Rounds != 1 || len(s.Refused) != 6 || s.Errors != 0 {
+			t.Fatalf("stats (default <state>/stats.json): %+v", s)
+		}
+	})
+
 	start()
 	waitFor("initial sync both ways", 30*time.Second, func() bool {
 		return read(hp("vm1.txt")) == "vm1 v1" && read(hp("sub/vm2.txt")) == "vm2" && read(hp("run.sh")) != "" &&
@@ -202,7 +249,7 @@ func TestFoldersAgainstAgent(t *testing.T) {
 	if exists(hp(".git")) {
 		t.Error(".git synced")
 	}
-	if !s.Connected || s.DownFiles < 3 || s.UpFiles < 2 {
+	if !s.Connected {
 		t.Errorf("stats: %+v", s)
 	}
 

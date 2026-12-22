@@ -148,8 +148,20 @@ func collisions(paths []string) map[string]string {
 	return out
 }
 
+// ignorable: code points HFS+ ignores in names (sync.py IGNORABLE). Dropped before comparing with
+// the excluded names only, so a host name the agent sees as ".git" (".g\u200cit") is never put.
+func ignorable(r rune) bool {
+	return r >= 0x200B && r <= 0x200F || r >= 0x202A && r <= 0x202E || r >= 0x2060 && r <= 0x2064 ||
+		r >= 0x206A && r <= 0x206F || r == 0xFEFF
+}
+
 func excludedName(name string, names []string) bool {
-	f := fold(name)
+	f := fold(strings.Map(func(r rune) rune {
+		if ignorable(r) {
+			return -1
+		}
+		return r
+	}, name))
 	for _, n := range names {
 		if f == fold(n) {
 			return true
@@ -418,17 +430,19 @@ type foldersCfg struct {
 
 type folders struct {
 	foldersCfg
-	conn     *syncConn
-	base     map[string]key
-	hcache   map[string]hostRec
-	digest   string
-	vmList   map[string]vmRec
-	vmT0     int64
-	hostList map[string]hostRec
-	seen     map[string]string // path: what a pending action looked like last round
-	reported map[string]bool
-	st       folderStats
-	roundErr int
+	conn      *syncConn
+	base      map[string]key
+	hcache    map[string]hostRec
+	digest    string
+	vmList    map[string]vmRec
+	vmT0      int64
+	hostList  map[string]hostRec
+	seen      map[string]string // path: what a pending action looked like last round
+	reported  map[string]bool
+	st        folderStats
+	roundErr  int
+	roundEnd  time.Time
+	roundTook time.Duration
 }
 
 type action struct {
@@ -451,7 +465,10 @@ func newFolders(c foldersCfg) (*folders, error) {
 	if c.logf == nil {
 		c.logf = log.New(os.Stderr, "folders: ", log.LstdFlags).Printf
 	}
-	f := &folders{foldersCfg: c, base: map[string]key{}, hcache: map[string]hostRec{}, seen: map[string]string{}, reported: map[string]bool{}}
+	if c.names == nil {
+		c.names = []string{} // null would kill the agent's scan
+	}
+	f := &folders{st: folderStats{Refused: []refusal{}}, foldersCfg: c, base: map[string]key{}, hcache: map[string]hostRec{}, seen: map[string]string{}, reported: map[string]bool{}}
 	for _, d := range []string{c.host, filepath.Join(c.state, "history")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
@@ -567,6 +584,9 @@ func (f *folders) session(stop <-chan struct{}) error {
 			if f.roundErr > 0 {
 				return fmt.Errorf("%d errors in the round (last: %s)", f.roundErr, f.st.LastError)
 			}
+			if f.st.Pending > 0 {
+				return fmt.Errorf("%d paths left for a later round (changing, or changed meanwhile)", f.st.Pending)
+			}
 			return nil
 		}
 		select {
@@ -583,6 +603,14 @@ func (f *folders) session(stop <-chan struct{}) error {
 		}
 		if w.Changed == nil || w.Watching == nil {
 			return fmt.Errorf("%w: %w", errWasUp, linkErr{errors.New("wait: bad reply")})
+		}
+		// scanning at most about half the time, however often the VM says it changed
+		if gap := time.Until(f.roundEnd.Add(max(200*time.Millisecond, f.roundTook))); gap > 0 {
+			select {
+			case <-stop:
+				return nil
+			case <-time.After(gap):
+			}
 		}
 	}
 }
@@ -863,7 +891,9 @@ func (f *folders) round() error {
 	}
 	f.st.Pending = pending + len(acts) - done
 	f.st.Rounds++
-	f.st.LastRoundMs = time.Since(t0).Milliseconds()
+	f.roundEnd = time.Now()
+	f.roundTook = f.roundEnd.Sub(t0)
+	f.st.LastRoundMs = f.roundTook.Milliseconds()
 	f.writeStats()
 	return err
 }
@@ -1415,7 +1445,7 @@ func cmdFolders(args []string) error {
 	root := fs.String("root", "", "the VM folder (absolute, under the agent's --base)")
 	host := fs.String("host", "", "the host folder")
 	state := fs.String("state", "", "state dir (base.json, history/); on the host folder's volume")
-	statsF := fs.String("stats", "", "JSON stats written after each round")
+	statsF := fs.String("stats", "", "JSON stats written after each round (default <state>/stats.json)")
 	exclude := fs.String("exclude", strings.Join(defaultExclude, ","), "names never synced (comma-separated)")
 	once := fs.Bool("once", false, "one round, then exit (non-zero on an error)")
 	wait := fs.Duration("wait", time.Second, "the agent's wait between rounds (also the host's poll interval)")
@@ -1443,7 +1473,10 @@ func cmdFolders(args []string) error {
 		}
 		return &syncConn{c: c, r: bufio.NewReaderSize(c, 1<<20), w: c, dl: c, tmo: *ioTmo}, nil
 	}
-	var names []string
+	if *statsF == "" {
+		*statsF = filepath.Join(*state, "stats.json")
+	}
+	names := []string{}
 	for _, n := range strings.Split(*exclude, ",") {
 		if n = strings.TrimSpace(n); n != "" {
 			names = append(names, n)
