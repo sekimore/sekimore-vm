@@ -51,7 +51,7 @@ KINDS = [
     ("index", "an index does not read (git ls-files fails)"),
     ("open", "a repository no longer opens (rev-parse fails)"),
     ("lost-commit", "a commit's marker is in no ref's tree on either side"),
-    ("not-propagated", "a commit is reachable on one side only"),
+    ("not-propagated", "a commit is reachable on one side only (not explained by a diverged ref)"),
     ("refs-differ", "HEAD or a ref differs between the two VMs after settling, silently"),
     ("diverged-visible", "a ref both sides moved differs, the other side's commit kept as refs/sync-conflict/"),
     ("phantom-status", "git status shows changes nobody made, or differs between the two VMs"),
@@ -489,6 +489,7 @@ def judge(wl, ins, settled, paused, conv):
             if e.get("status") and r not in wl.failed_repos:
                 hit("phantom-status", "%s %s: %s" % (s, r or ".", "; ".join(e["status"][:3])))
     seen = set()
+    held = {}  # {common: sides that keep their own commits on a diverged ref (and hold the other's copy)}
     for r in sorted(set(rs["sandbox"]) | set(rs["trusted"])):
         a, b = rs["sandbox"].get(r), rs["trusted"].get(r)
         if a is None or b is None or ("open" in a) != ("open" in b):
@@ -516,11 +517,15 @@ def judge(wl, ins, settled, paused, conv):
         seen.add(a.get("common"))
         diff = sorted(x for x in set(ra) | set(rb) if ra.get(x) != rb.get(x) and not x.startswith("refs/sync-conflict/"))
         vis = [x for x in diff if visible(x)]
+        for x in vis:
+            c = "refs/sync-conflict/" + (x[5:] if x.startswith("refs/") else x)
+            held.setdefault(a.get("common"), set()).add("trusted" if rb.get(c) == ra.get(x) else "sandbox")
         if vis:
             hit("diverged-visible", "%s: %d refs, e.g. %s" % (r or ".", len(vis), vis[0]))
         diff = [x for x in diff if x not in vis]
         if diff:
             hit("refs-differ", "%s: %d refs, e.g. %s %s / %s" % (r or ".", len(diff), diff[0], ra.get(diff[0]), rb.get(diff[0])))
+    waiting = 0
     for common, ms in wl.markers.items():
         if common in wl.dropped:
             continue
@@ -528,8 +533,15 @@ def judge(wl, ins, settled, paused, conv):
             on = [s for s in SIDES if m in reach[s].get(common, ())]
             if not on:
                 hit("lost-commit", "%s %s" % (common, m))
+            elif len(on) == 1 and on[0] in held.get(common, ()):
+                # the side that kept its own commits on a diverged ref (it holds the other side's as
+                # refs/sync-conflict/): they reach the other VM once that side merges. Counted
+                # under diverged-visible, not as breakage.
+                waiting += 1
             elif len(on) == 1:
                 hit("not-propagated", "%s %s only in %s" % (common, m, on[0]))
+    if waiting:
+        hit("diverged-visible", "%d commits on the diverged side only, until it merges" % waiting)
     return k
 
 

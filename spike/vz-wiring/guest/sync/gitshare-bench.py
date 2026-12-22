@@ -34,9 +34,11 @@ import random
 import socket
 import socketserver
 import statistics
+import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -45,6 +47,7 @@ GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C", "GIT_AUTHOR_NAME": "bench"
            "GIT_COMMITTER_EMAIL": "bench@example.com"}
 BIG = "third_party/big"
 HEAVY = ("install", "install-rm", "build")  # at most 3 runs, no warm-up: minutes each over NFS
+OP_TIMEOUT = 120.0  # every command the bench runs: killed (with its children) after this
 
 # name: (cwd relative to ROOT, prep, timed command, post, cold?)
 OPS = {
@@ -67,11 +70,28 @@ OPS = {
 
 
 def sh(cmd, cwd="/", env=None, uid=None, check=False):
+    """bash -c CMD; after OP_TIMEOUT its whole process group is killed and it returns 124."""
     kw = {}
     if uid is not None and os.getuid() == 0:
         kw = dict(user=uid, group=uid, extra_groups=[])
-    p = subprocess.run(["bash", "-c", cmd], cwd=cwd, env=env, stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE, **kw)
+    q = subprocess.Popen(["bash", "-c", cmd], cwd=cwd, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True, **kw)
+    _CHILD[:] = [q.pid]
+    try:
+        out, err = q.communicate(timeout=OP_TIMEOUT)
+        rc = q.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(q.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:  # a process stuck in the kernel (a hard NFS mount) may not go: do not wait for it
+            out, err = q.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = b"", b""
+        rc, err = 124, err + (b"\ntimeout: killed after %ds" % OP_TIMEOUT)
+    _CHILD[:] = []
+    p = subprocess.CompletedProcess(q.args, rc, out, err)
     if check and p.returncode != 0:
         raise SystemExit("failed (%d): %s: %s" % (p.returncode, cmd, p.stderr.decode()[-300:]))
     return p
@@ -83,7 +103,8 @@ def user_env(uid, extra):
         home = pwd.getpwuid(uid).pw_dir
     except KeyError:
         home = "/tmp"
-    env = dict(PATH=os.environ.get("PATH", "/usr/bin:/bin"), HOME=home, **GIT_ENV)
+    env = dict(PATH=os.environ.get("PATH", "/usr/bin:/bin"), HOME=home, GIT_CONFIG_GLOBAL=safe_config(),
+               **GIT_ENV)
     # trusted-side git config: GIT_CONFIG_COUNT outranks the repository's .git/config
     cfg = [kv.split("=", 1) for kv in extra if kv.startswith("git:")]
     if cfg:
@@ -96,6 +117,37 @@ def user_env(uid, extra):
             k, v = kv.split("=", 1)
             env[k] = v
     return env
+
+
+_SAFE = []
+_CHILD = []  # the process group sh() runs now: killed with the bench (pkill after a suite timeout)
+
+
+def _on_term(signum, _frame):
+    for pid in _CHILD:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if _SAFE:
+        try:
+            os.unlink(_SAFE[0])
+        except OSError:
+            pass
+    os._exit(128 + signum)
+
+
+def safe_config():
+    """A global git config with safe.directory=*: on virtio-fs the files keep the Mac user's
+    owner, and git refuses a repository another uid owns ("dubious ownership"). Measurement only:
+    in real use that refusal is a guard the trusted VM keeps (the folder is the sandbox VM's)."""
+    if not _SAFE:
+        fd, path = tempfile.mkstemp(prefix="gitshare-", suffix=".gitconfig")
+        with os.fdopen(fd, "w") as f:
+            f.write("[safe]\n\tdirectory = *\n")
+        os.chmod(path, 0o644)
+        _SAFE.append(path)
+    return _SAFE[0]
 
 
 def evict(root):
@@ -123,36 +175,65 @@ def cmd_suite(a):
         cwd = os.path.join(a.root, rel)
         times, errs = [], []
         heavy = op in HEAVY
+        def run(c, step):  # an untimed step; a timeout there is this op's error too
+            t0 = time.time()
+            q = sh(c, cwd, env, a.uid)
+            if q.returncode == 124:
+                errs.append("%s: timeout after %ds" % (step, OP_TIMEOUT))
+                drop_locks(a.root, t0)
+            return q.returncode != 124
+        ok = True
         if not cold and not heavy:  # one warm-up, untimed
-            if prep:
-                sh(prep, cwd, env, a.uid)
-            sh(cmd, cwd, env, a.uid)
-            if post:
-                sh(post, cwd, env, a.uid)
+            ok = (not prep or run(prep, "prep")) and run(cmd, "warm-up") and (not post or run(post, "post"))
         for _ in range(min(a.runs, 3) if heavy else a.runs):
-            if prep:
-                sh(prep, cwd, env, a.uid)
+            if not ok:  # a step that hung once would hang again: the op is FAIL, the suite goes on
+                break
+            if prep and not run(prep, "prep"):
+                break
             if cold:
                 if a.cold:
-                    sh(a.cold, "/", None, None, check=True)
+                    q = sh(a.cold, "/", None, None)
+                    if q.returncode != 0:
+                        errs.append("cold: " + q.stderr.decode("utf-8", "replace").strip()[-120:])
+                        break
                 else:
                     evict(a.root)
-            t = time.monotonic()
+            t, t0 = time.monotonic(), time.time()
             p = sh(cmd, cwd, env, a.uid)
             times.append(time.monotonic() - t)
             if p.returncode != 0:
                 errs.append(p.stderr.decode("utf-8", "replace").strip()[-160:])
-            if post:
-                sh(post, cwd, env, a.uid)
-        med = statistics.median(times) * 1000
-        res[op] = {"median_ms": round(med, 1), "runs_ms": [round(x * 1000) for x in times], "errors": errs}
+            if p.returncode == 124:
+                drop_locks(a.root, t0)
+                break
+            if post and not run(post, "post"):
+                break
+        med = statistics.median(times) * 1000 if times else None
+        res[op] = {"median_ms": None if med is None else round(med, 1), "runs_ms": [round(x * 1000) for x in times],
+                   "errors": errs}
         st = "FAIL" if errs else "INFO"
-        print("%s.time.%s.%s %s median=%.0fms runs=%s%s" % (
-            a.prefix, op, a.label, st, med, ",".join(str(round(x * 1000)) for x in times),
-            (" error=" + errs[0]) if errs else ""), flush=True)
+        print("%s.time.%s.%s %s median=%s runs=%s%s" % (
+            a.prefix, op, a.label, st, "-" if med is None else "%.0fms" % med,
+            ",".join(str(round(x * 1000)) for x in times), (" error=" + errs[0]) if errs else ""), flush=True)
     if a.json:
         with open(a.json, "w") as f:
             json.dump(res, f)
+
+
+def drop_locks(root, since):
+    """*.lock files a killed git left in the repositories under ROOT (made after SINCE): the next
+    op would fail on them. Skips objects/ (large, never locked this way)."""
+    for d, ds, fs in os.walk(root):
+        ds[:] = [x for x in ds if x not in ("objects", "node_modules", "target")]
+        if "/.git" not in d + "/" and not d.endswith(".git"):
+            continue
+        for f in fs:
+            p = os.path.join(d, f)
+            try:
+                if f.endswith(".lock") and os.lstat(p).st_mtime >= since - 1:
+                    os.unlink(p)
+            except OSError:
+                pass
 
 
 def cmd_prepare(a):
@@ -283,8 +364,10 @@ def cmd_watcher(a):
             if len(parts) != 3 or parts[0] != "since":
                 return
             tok, paths = w.since(parts[1], parts[2])
+            # an empty entry ends the reply: the hook does not wait for EOF, which the vsock
+            # relays between the VMs need not pass on
             self.wfile.write(tok.encode() + b"\0" + b"".join(
-                p.encode("utf-8", "surrogateescape") + b"\0" for p in paths))
+                p.encode("utf-8", "surrogateescape") + b"\0" for p in paths) + b"\0")
 
     def pump():
         while True:
@@ -303,13 +386,17 @@ HOOK = """#!/bin/bash
 # files what changed under this working tree (git runs the hook at the top of the working tree).
 # Each reported file is opened once: on NFS, open() revalidates the client's cached attributes
 # (close-to-open), so git's lstat sees the new size and mtime even with a long actimeo.
+# The reply ends with an empty entry; every read is bounded: a failed hook (exit 1) makes git
+# scan the whole tree, never hang.
 [ "$1" = 2 ] || exit 1
 exec 3<>/dev/tcp/%s/%d || exit 1
 printf 'since %%s %%s\\n' "$2" "$PWD" >&3
-IFS= read -r -d '' tok <&3 || exit 1
+IFS= read -r -t 10 -d '' tok <&3 || exit 1
 printf '%%s\\0' "$tok"
-while IFS= read -r -d '' p <&3; do
-  case $p in /|*/) ;; *) : < "$p" 2>/dev/null ;; esac
+while :; do
+  IFS= read -r -t 10 -d '' p <&3 || exit 1
+  [ -n "$p" ] || exit 0
+  case $p in /|*/) ;; *) [ -f "$p" ] && : < "$p" 2>/dev/null ;; esac
   printf '%%s\\0' "$p"
 done
 """
@@ -357,9 +444,19 @@ def cmd_verify(a):
            "git cat-file -e $o 2>/dev/null || echo $r; done", a.root, env, a.uid)
     locks = [os.path.join(d, f) for d, _, fs in os.walk(os.path.join(a.root, ".git")) for f in fs if f.endswith(".lock")]
     bad = q.stdout.decode().split()
+    why = ""
+    if p.returncode != 0:  # the first line says what kind of failure; HEAD whether the repo is there
+        err = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        try:
+            with open(os.path.join(a.root, ".git", "HEAD"), "rb") as f:
+                head = f.read(80).decode("utf-8", "replace").strip()
+        except OSError as e:
+            head = "unreadable: %s" % e
+        why = "rc %d: %s ... %s; .git/HEAD: %s" % (p.returncode, err[0][:120] if err else "",
+                                                   err[-1][:120] if len(err) > 1 else "", head)
     print("fsck=%s wrong_refs=%d locks=%d %s" % (
         "ok" if p.returncode == 0 else "errors", len(bad), len(locks),
-        (p.stderr.decode()[-120:] + " " + " ".join(bad[:3] + locks[:3])).strip().replace("\n", " ")))
+        (why + " " + " ".join(bad[:3] + locks[:3])).strip().replace("\n", " ")))
 
 
 def cmd_excl(a):
@@ -383,7 +480,9 @@ def cmd_inotify_wait(a):
     """Wait for any event on DIR (one level); print the delay from --since, or none."""
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     fd = libc.inotify_init1(0)
-    libc.inotify_add_watch(fd, a.dir.encode(), MASK)
+    if fd < 0 or libc.inotify_add_watch(fd, a.dir.encode(), MASK) < 0:
+        print("error: no inotify watch on %s (errno %d)" % (a.dir, ctypes.get_errno()), flush=True)
+        return 1
     print("ready", flush=True)
     import select
     r, _, _ = select.select([fd], [], [], a.timeout)
@@ -391,6 +490,7 @@ def cmd_inotify_wait(a):
 
 
 def main():
+    global OP_TIMEOUT
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="sub", required=True)
     p = sub.add_parser("suite")
@@ -444,13 +544,23 @@ def main():
     p.add_argument("--timeout", type=float, default=5)
     p = sub.add_parser("evict")
     p.add_argument("root")
+    for p in sub.choices.values():
+        p.add_argument("--op-timeout", type=float, default=OP_TIMEOUT, help="seconds per command (120)")
     a = ap.parse_args()
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGHUP, _on_term)
+    OP_TIMEOUT = a.op_timeout
     if a.sub == "evict":
         print("evicted %d files" % evict(a.root))
     else:
         {"suite": cmd_suite, "prepare": cmd_prepare, "mktar": cmd_mktar, "poll": cmd_poll,
          "watcher": cmd_watcher, "write-hook": cmd_write_hook, "churn": cmd_churn, "verify": cmd_verify,
          "excl": cmd_excl, "inotify-wait": cmd_inotify_wait}[a.sub](a)
+    if _SAFE:
+        try:
+            os.unlink(_SAFE[0])
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

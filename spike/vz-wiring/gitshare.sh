@@ -10,7 +10,9 @@
 # Timings by guest/sync/gitshare-bench.py in the VMs (the code test/gitnfs-in-docker.sh runs), each
 # with its ratio to the same VM's own disk. Rows gitshare.*; every wait is bounded (tmo).
 # Knobs: GITSHARE (1; 0 skips all of this), GITSHARE_RUNS (5), GITSHARE_CHURN (60 s), GITSHARE_CASE_IMAGE (1: a case-sensitive APFS
-# disk image at vm/gitsync-vfs), GITSHARE_STOP (1: stop, then kill the sandbox VM at the end).
+# disk image at vm/gitsync-vfs), GITSHARE_STOP (1: stop, then kill the sandbox VM at the end),
+# GITSHARE_OP_TIMEOUT (120 s: any one command in a suite; a hung op is FAIL and the suite goes on),
+# GITSHARE_SUITE_TIMEOUT (1200 s: one suite; the ops it did not reach are FAIL).
 
 GSH_B="sudo python3 /opt/spike/sync/gitshare-bench.py"
 GSH_NFS="vers=4.2,port=2049,rsize=1048576,wsize=1048576,nconnect=8,hard"
@@ -110,8 +112,17 @@ EOF
 
 # _gs_suite <a|b> <label> <root> <disk label or ""> <extra args>: rows with the ratio to that disk
 _gs_suite() {
-  _out=$(_gs "$1" "${GITSHARE_SUITE_TIMEOUT:-5400}" "$GSH_B suite $3 --label $2 --prefix gitshare --runs ${GITSHARE_RUNS:-5} --env NPM_TAR=/srv/local/npm.tar --cold '$GSH_COLD' $5")
+  _out=$(_gs "$1" "${GITSHARE_SUITE_TIMEOUT:-1200}" "$GSH_B suite $3 --label $2 --prefix gitshare --runs ${GITSHARE_RUNS:-5} --op-timeout ${GITSHARE_OP_TIMEOUT:-120} --env NPM_TAR=/srv/local/npm.tar --cold '$GSH_COLD' $5")
+  _gsr2=$?
+  # a suite killed on the Mac side keeps running in the VM: stop it before the next one
+  [ "$_gsr2" -ge 124 ] && _gs "$1" 20 "sudo pkill -f 'gitshare-bench.py suite'" > /dev/null
   echo "$_out" | grep '^gitshare\.time\.' > "$W/run/gitshare-$2.rows"
+  # the ops the suite did not reach (it hit GITSHARE_SUITE_TIMEOUT or died): FAIL rows, then on
+  _ops=$(echo "$5" | sed -n 's/.*--ops \([^ ]*\).*/\1/p')
+  for _op in $(echo "${_ops:-$GSH_GITOPS,$GSH_HEAVY}" | tr ',' ' '); do
+    grep -q "^gitshare\.time\.$_op\.$2 " "$W/run/gitshare-$2.rows" || \
+      echo "gitshare.time.$_op.$2 FAIL not reached: the suite stopped (exit $_gsr2; 124 = killed after ${GITSHARE_SUITE_TIMEOUT:-1200}s): $(echo "$_out" | tail -n 1 | cut -c1-120)" >> "$W/run/gitshare-$2.rows"
+  done
   while read -r _n _st _d; do
     _op=$(echo "$_n" | cut -d. -f3)
     _m=$(echo "$_d" | sed -n 's/^median=\([0-9]*\)ms.*/\1/p')
@@ -189,26 +200,25 @@ _gs_same_path() {  # <label> <root>: the worktree's .git file and its target fro
   done
 }
 
+# _gs_vfs_owner: who owns /work/ws as each VM sees it, and whether git opens it, as debian (ssh),
+# as root, and as uid 1000 dropped from root with no groups (the way gitshare-bench.py runs git)
+_gs_vfs_owner() {
+  for _v in a b; do
+    _o=$(_gs "$_v" 60 "o() { stat -c %u:%g /work/ws /work/ws/.git | tr '\n' ' '; GIT_CONFIG_NOSYSTEM=1 git -C /work/ws rev-parse --git-dir 2>&1 | tail -n 1 | cut -c1-60; }; echo \"debian(\$(id -u)): \$(o)\"; echo \"root: \$(sudo bash -c \"\$(declare -f o); o\")\"; echo \"uid 1000 from root: \$(sudo setpriv --reuid=1000 --regid=1000 --clear-groups env HOME=/tmp bash -c \"\$(declare -f o); o\")\"" | tr '\n' ';')
+    hres "gitshare.vfs.owner.app-$_v" INFO "$(echo "$_o" | cut -c1-300)"
+  done
+}
+
 _gs_vfs_checks() {
-  _r=/work/ws
-  # concurrent git from both VMs on the one copy
-  _c=${GITSHARE_CHURN:-60}
+  _vr=/work/ws
   _oa="$W/run/gitshare-churn-a.out"; _ob="$W/run/gitshare-churn-b.out"
-  tmo $((_c + 300)) "$_oa" sh -c "$GS_SSH_A \"\$0\"" "$GSH_B churn $_r --side a --seconds $_c" &
-  _pa=$!
-  tmo $((_c + 300)) "$_ob" sh -c "$GS_SSH_B \"\$0\"" "$GSH_B churn $_r --side b --seconds $_c" &
-  _pb=$!
-  wait $_pa; wait $_pb
-  _v=$(_gs a 1800 "$GSH_B verify $_r" | tail -n 1)
-  _st=FAIL; case $_v in "fsck=ok wrong_refs=0 locks=0"*) _st=PASS ;; esac
-  hres gitshare.vfs.concurrent-git "$_st" "${_c}s from both VMs (commit, checkout, rebase, gc, worktree add/remove, status): $_v; app-a $(tail -n 1 "$_oa"); app-b $(tail -n 1 "$_ob")"
   # O_EXCL across the VMs (index.lock is made this way)
   _at=$(_gs a 20 "date +%s" | tail -n 1)
   _at=$((_at + 8))
-  _gs a 30 "mkdir -p $_r/.excl && rm -f $_r/.excl/*" > /dev/null
-  tmo 120 "$_oa" sh -c "$GS_SSH_A \"\$0\"" "python3 /opt/spike/sync/gitshare-bench.py excl $_r/.excl/lock --start $_at --rounds 50" &
+  _gs a 30 "mkdir -p $_vr/.excl && rm -f $_vr/.excl/*" > /dev/null
+  tmo 120 "$_oa" sh -c "$GS_SSH_A \"\$0\"" "python3 /opt/spike/sync/gitshare-bench.py excl $_vr/.excl/lock --start $_at --rounds 50" &
   _pa=$!
-  tmo 120 "$_ob" sh -c "$GS_SSH_B \"\$0\"" "python3 /opt/spike/sync/gitshare-bench.py excl $_r/.excl/lock --start $(awk -v a="$_at" -v k="${GSH_SKEW:-0}" 'BEGIN { printf "%.3f", a + k }') --rounds 50" &
+  tmo 120 "$_ob" sh -c "$GS_SSH_B \"\$0\"" "python3 /opt/spike/sync/gitshare-bench.py excl $_vr/.excl/lock --start $(awk -v a="$_at" -v k="${GSH_SKEW:-0}" 'BEGIN { printf "%.3f", a + k }') --rounds 50" &
   _pb=$!
   wait $_pa; wait $_pb
   _xa=$(tail -n 1 "$_oa"); _xb=$(tail -n 1 "$_ob")
@@ -216,33 +226,46 @@ _gs_vfs_checks() {
   _xboth=$(echo "$_both" | cut -d' ' -f1); _xnone=$(echo "$_both" | cut -d' ' -f2); _xn=$(echo "$_both" | cut -d' ' -f3)
   _st=FAIL; [ "$_xboth" = 0 ] && [ "$_xnone" = 0 ] && [ "$_xn" = 50 ] && [ "${#_xb}" = 50 ] && \
     case $_xa$_xb in *[!01]*) false ;; esac && _st=PASS
-  hres gitshare.vfs.excl-create "$_st" "O_CREAT|O_EXCL on 50 names from both VMs at once: both won ${_xboth:-?}, neither ${_xnone:-?} of ${_xn:-?}"
+  hres gitshare.vfs.excl-create "$_st" "O_CREAT|O_EXCL on 50 names from both VMs at once: app-a won $(echo "$_xa" | tr -cd 1 | wc -c | tr -d ' '), app-b $(echo "$_xb" | tr -cd 1 | wc -c | tr -d ' '), both ${_xboth:-?}, neither ${_xnone:-?}, errors $(echo "$_xa$_xb" | tr -cd E | wc -c | tr -d ' ') of ${_xn:-?}"
   # visibility of the other VM's writes
-  _gs_visible_rows vfs "$_r" "" edit status deleted commit
+  _gs_visible_rows vfs "$_vr" "" edit status deleted commit
   # inotify in app-b for app-a's write
   _ob2="$W/run/gitshare-inotify.out"
-  tmo 30 "$_ob2" sh -c "$GS_SSH_B \"\$0\"" "python3 /opt/spike/sync/gitshare-bench.py inotify-wait $_r/app/p1 --timeout 10" &
+  tmo 30 "$_ob2" sh -c "$GS_SSH_B \"\$0\"" "python3 /opt/spike/sync/gitshare-bench.py inotify-wait $_vr/app/p1 --timeout 10" &
   _pb=$!
   sleep 3
-  _gs a 20 "echo ino >> $_r/app/p1/f1.txt" > /dev/null
+  _gs a 20 "echo ino >> $_vr/app/p1/f1.txt" > /dev/null
   wait $_pb
   if grep -q '^event' "$_ob2"; then hres gitshare.vfs.inotify-other-vm PASS "inotify in app-b fired for app-a's write"
-  else hres gitshare.vfs.inotify-other-vm FAIL "inotify in app-b did not fire within 7 s of app-a's write (a watcher in one VM cannot serve the other)"; fi
+  elif grep -q '^none' "$_ob2"; then hres gitshare.vfs.inotify-other-vm FAIL "inotify in app-b did not fire within 7 s of app-a's write (a watcher in one VM cannot serve the other)"
+  else hres gitshare.vfs.inotify-other-vm FAIL "not measured: $(tail -n 1 "$_ob2" | cut -c1-150)"; fi
   # file system properties seen from the other VM
-  _gs a 30 "cd $_r && mkdir -p .props && cd .props && rm -rf ./* && echo a > Case && echo b > case; ls | wc -l; echo x > exe && chmod 755 exe && ln -s exe link && mkfifo fifo; python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.bind(\"sock\")'; ls -l" > "$W/run/gitshare-props-a.out"
-  _pb=$(_gs b 30 "cd $_r/.props && ls | wc -l && stat -c '%n %F %A' exe link fifo sock 2>&1; readlink link" | tr '\n' ' ')
-  _n=$(head -n 1 "$W/run/gitshare-props-a.out" | tr -d ' ')
+  _gs a 30 "set -e; cd $_vr; mkdir -p .props; cd .props; rm -rf ./*; echo a > Case; echo b > case; echo n=\$(ls | wc -l); set +e; echo x > exe && chmod 755 exe && ln -s exe link && mkfifo fifo; python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.bind(\"sock\")'; ls -l" > "$W/run/gitshare-props-a.out"
+  _pb=$(_gs b 30 "cd $_vr/.props && ls | wc -l && stat -c '%n %F %A' exe link fifo sock 2>&1; readlink link" | tr '\n' ' ')
+  _n=$(sed -n 's/^n= *//p' "$W/run/gitshare-props-a.out" | head -n 1)
   hres gitshare.vfs.case "$( [ "$_n" = 2 ] && echo PASS || echo FAIL)" "Case and case: $_n file(s) ($(cat "$W/run/gitshare-case.txt" 2>/dev/null || echo 'no case-sensitive image'))"
   hres gitshare.vfs.props INFO "seen from app-b: $(echo "$_pb" | cut -c1-250)"
   # flock across the VMs
-  _gs a 10 "touch $_r/.props/flk" > /dev/null
-  tmo 30 "$_oa" sh -c "$GS_SSH_A \"\$0\"" "flock -x $_r/.props/flk -c 'sleep 8'" &
+  _gs a 10 "touch $_vr/.props/flk" > /dev/null
+  tmo 30 "$_oa" sh -c "$GS_SSH_A \"\$0\"" "flock -x $_vr/.props/flk -c 'echo held; sleep 8'" &
   _pa=$!
   sleep 3
-  _gs b 10 "flock -n $_r/.props/flk -c true && echo got || echo refused" > "$_ob"
+  # -E 99: "refused" only when the lock is held, not when the file is missing
+  _gs b 10 "flock -n -E 99 $_vr/.props/flk -c true; echo rc=\$?" > "$_ob"
   wait $_pa
-  if grep -q refused "$_ob"; then hres gitshare.vfs.flock PASS "app-b's flock -n refused while app-a held it"
-  else hres gitshare.vfs.flock FAIL "app-b took the flock app-a held ($(tail -n 1 "$_ob"))"; fi
+  if grep -q held "$_oa" && grep -q 'rc=99' "$_ob"; then hres gitshare.vfs.flock PASS "app-b's flock -n refused while app-a held it"
+  elif grep -q held "$_oa" && grep -q 'rc=0' "$_ob"; then hres gitshare.vfs.flock FAIL "app-b took the flock app-a held"
+  else hres gitshare.vfs.flock FAIL "not measured: app-a $(tail -n 1 "$_oa" | cut -c1-80); app-b $(tail -n 1 "$_ob" | cut -c1-80)"; fi
+  # LAST (it may break the repository the checks above use): concurrent git from both VMs
+  _c=${GITSHARE_CHURN:-60}
+  tmo $((_c + 300)) "$_oa" sh -c "$GS_SSH_A \"\$0\"" "$GSH_B churn $_vr --side a --seconds $_c --op-timeout 240" &
+  _pa=$!
+  tmo $((_c + 300)) "$_ob" sh -c "$GS_SSH_B \"\$0\"" "$GSH_B churn $_vr --side b --seconds $_c --op-timeout 240" &
+  _pb=$!
+  wait $_pa; wait $_pb
+  _v=$(_gs a 360 "$GSH_B verify $_vr --op-timeout 300" | tail -n 1)
+  _st=FAIL; case $_v in "fsck=ok wrong_refs=0 locks=0"*) _st=PASS ;; esac
+  hres gitshare.vfs.concurrent-git "$_st" "${_c}s from both VMs (commit, checkout, rebase, gc, worktree add/remove, status): $_v; app-a $(tail -n 1 "$_oa"); app-b $(tail -n 1 "$_ob")"
 }
 
 _gs_nfs_mount() {  # <options>: (re)mount app-a's folder at /srv/work in app-b
@@ -255,7 +278,7 @@ gitshare_run() {
   _gs_skew
   # the VM disks: the fixture at /srv/work in both (the baseline of every ratio)
   for _v in a b; do
-    _gs "$_v" 1800 "sudo sh -c 'rm -rf /srv/work && mkdir /srv/work && chown debian: /srv/work' && tar -C /srv/work -xf /srv/pristine.tar && $GSH_B prepare /srv/work" > /dev/null \
+    _gs "$_v" 600 "sudo sh -c 'rm -rf /srv/work && mkdir /srv/work && chown debian: /srv/work' && tar -C /srv/work -xf /srv/pristine.tar && $GSH_B prepare /srv/work --op-timeout 600" > /dev/null \
       || hres "gitshare.disk.app-$_v" FAIL "could not restore /srv/work from /srv/pristine.tar"
   done
   _gs_suite a disk-a /srv/work "" ""
@@ -263,9 +286,10 @@ gitshare_run() {
 
   # virtio-fs: the fixture built at /work/ws (its path is in the worktrees' .git files)
   _t=$(date +%s)
-  if _gs a 3600 "rm -rf /work/ws && bash /opt/spike/sync/gitsync-fixture.sh /work/ws ${GITSYNC_FIXTURE:-real} && $GSH_B prepare /work/ws" > "$W/run/gitshare-vfs-fixture.out"; then
+  if _gs a 600 "rm -rf /work/ws && bash /opt/spike/sync/gitsync-fixture.sh /work/ws ${GITSYNC_FIXTURE:-real} && $GSH_B prepare /work/ws --op-timeout 600" > "$W/run/gitshare-vfs-fixture.out"; then
     hres gitshare.vfs.fixture PASS "$(grep '^fixture' "$W/run/gitshare-vfs-fixture.out") at /work/ws in $(( $(date +%s) - _t ))s"
     _gs_same_path vfs /work/ws
+    _gs_vfs_owner
     for _v in a b; do
       _gs_suite "$_v" "vfs-$_v" /work/ws "disk-$_v" "--ops $GSH_GITOPS,$GSH_HEAVY"
       _gs_suite "$_v" "vfs+git-$_v" /work/ws "disk-$_v" "--ops $GSH_GITOPS $GSH_GIT"
@@ -290,7 +314,11 @@ gitshare_run() {
     _gs_same_path nfs /srv/work
     _gs_suite b nfs-b /srv/work disk-b "--ops $GSH_GITOPS,$GSH_HEAVY"
     _gs_suite b nfs+git-b /srv/work disk-b "--ops $GSH_GITOPS $GSH_GIT"
-    if _gs b 10 "printf 'since x /\n' | timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/7999; cat >&3 <&0; cat <&3' | tr '\0' '\n' | head -n 1" | grep -q '^gitshare:'; then
+    # does the watcher's close reach app-b through socat, vfkit and the Mac's relay? (the hook no
+    # longer needs it: the reply ends with an empty entry)
+    _eof=$(_gs b 20 "printf 'since x /srv/work\n' | timeout 8 bash -c 'exec 3<>/dev/tcp/127.0.0.1/7999; cat >&3 <&0; cat <&3 > /dev/null'; echo rc=\$?" | tail -n 1)
+    hres gitshare.nfs.fsmonitor.eof INFO "the watcher's close seen in app-b through the relays: $_eof (rc=0 yes, rc=124 not within 8 s)"
+    if _gs b 20 "cd /srv/work && timeout 15 /opt/gitnfs/fsmon-hook 2 x | tr '\0' '\n' | head -n 1" | grep -q '^gitshare:'; then
       _gs_suite b nfs+fsmon-b /srv/work disk-b "--ops $GSH_GITOPS $GSH_FSMON"
     else
       hres gitshare.nfs.fsmonitor INFO "not measured: no watcher path from app-b to app-a (needs vsock 7999 relayed like 2049: run/app-a-7999.sock and run/app-b-watch.sock)"

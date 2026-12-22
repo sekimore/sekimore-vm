@@ -52,6 +52,7 @@ gitsync_run() {
   fi
   _agent="python3 /opt/spike/sync/sync.py agent --stdio --base /srv/work --trash /srv/sync-trash"
   for _v in ${GITSYNC_VARIANTS:-plain aware}; do
+    [ "$_v" = none ] && continue  # GITSYNC_VARIANTS=none: only the shared-copy part (gitshare.sh)
     tmo "${GITSYNC_TIMEOUT:-10800}" "$W/run/gitsync-$_v.out" "$PY" "$HERE/gitsync_check.py" --variant "$_v" \
       --scenario "${GITSYNC_SCENARIO:-all}" --trials "${GITSYNC_TRIALS:-10}" --seconds "${GITSYNC_SECONDS:-60}" \
       --rounds "${GITSYNC_ROUNDS:-8}" --work "$W/gitsync/w-$_v" --host-pristine "$W/gitsync/pristine.tar" \

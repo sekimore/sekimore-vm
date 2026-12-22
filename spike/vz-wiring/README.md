@@ -436,8 +436,9 @@ until both links have nothing pending and checks both VMs with `gitsync-inspect.
 | worst | rounds of git on both sides at the same moment: commit, switch, rebase, `gc --prune=now`, fetch, worktree add / remove |
 
 Kinds (one count per trial): `fsck`, `index` (does not read), `open`, `lost-commit` (a commit's
-marker file in no ref's tree on either side), `not-propagated`, `refs-differ` (silently),
-`diverged-visible` (kept as `refs/sync-conflict/`), `phantom-status` (git status shows changes
+marker file in no ref's tree on either side), `not-propagated` (on one side only, with no diverged
+ref to explain it), `refs-differ` (silently), `diverged-visible` (kept as `refs/sync-conflict/`; the
+diverged side's own commits reach the other VM once it merges), `phantom-status` (git status shows changes
 nobody made, or differs between the VMs), `staged-phantom` (index differs from HEAD: `commit -a`
 would revert), `conflict-copy` (inside `.git`), `repo-missing`, `worktree-prune`, `not-converged`,
 `never-settled`, `paused` (a mass delete, approved). Also: `security` (a hook, `core.fsmonitor`, and
@@ -445,7 +446,8 @@ a clean filter in a config that a worktree's `commondir` and a `.git` file point
 sandbox VM: do they cross, do they run in the trusted VM) and `scale` (the first sync of
 the fixture: time, CPU; then 30 s idle).
 
-Knobs: `GITSYNC_VARIANTS` (`plain aware`; `exclude` is the control), `GITSYNC_SCENARIO` (`all`),
+Knobs: `GITSYNC_VARIANTS` (`plain aware`; `exclude` is the control; `none` skips the trials and
+runs only the shared copy below), `GITSYNC_SCENARIO` (`all`),
 `GITSYNC_TRIALS` (10), `GITSYNC_SECONDS` (60), `GITSYNC_ROUNDS` (8), `GITSYNC_FIXTURE` (`real` |
 `small`), `GITSYNC_ARGS` (more `gitsync_check.py` arguments), `GITSYNC_TIMEOUT` (10800 s per variant),
 `GITSYNC_NFS_RELAY=0` (leave out app-b's guest-initiated vsock if app-b will not start).
@@ -461,8 +463,11 @@ from both zones, raw and with levers (untrackedCache, manyFiles, an fsmonitor ho
 inotify watcher in the sandbox VM over vsock 7999, generated directories on the VM's own disk); then
 correctness (concurrent git from both VMs, `index.lock` exclusivity, how soon the other VM's writes
 are seen, inotify, exec bit, links, FIFOs, flock); last, app-a's nfsd stopped, then app-a killed.
-Knobs: `GITSHARE=0` (skip), `GITSHARE_RUNS` (5), `GITSHARE_CHURN` (60 s), `GITSHARE_CASE_IMAGE`
-(1), `GITSHARE_STOP` (1). Docker stand-in: `bash test/gitnfs-in-docker.sh` (`gitnfs_check.py`:
+The bench runs git with `safe.directory=*` (on the Mac, git run by the bench refused the virtio-fs
+copy: "dubious ownership"; `gitshare.vfs.owner.*` shows who owns it as each VM sees it). Every
+command is bounded: a hung one is FAIL and the run goes on. Knobs: `GITSHARE=0` (skip),
+`GITSHARE_RUNS` (5), `GITSHARE_CHURN` (60 s), `GITSHARE_CASE_IMAGE` (1), `GITSHARE_STOP` (1),
+`GITSHARE_OP_TIMEOUT` (120 s per command), `GITSHARE_SUITE_TIMEOUT` (1200 s per suite). Docker stand-in: `bash test/gitnfs-in-docker.sh` (`gitnfs_check.py`:
 NFS levers, the hybrid with one `.git` over NFS, a bare repository on the host).
 
 Paste back into Issue #25: `summary.md`.
