@@ -132,10 +132,9 @@ to its gateway container. The guest scripts are spike/vz-wiring's (`gw-setup.sh`
 - It needs about 70 GB free and 8 GiB of RAM for the VMs (`-Mem 2G` for the gw VM,
   `-ZoneMem 6G`). The disks are sparse files: 16 GiB (gw) and 48 GiB (zone) as the VMs see them,
   a few GB on the host.
-- It takes about 60-90 minutes the first time. The gw VM pulls the gateway image, and the zone
-  VM installs Incus and Docker and builds both containers. `-SetupTimeout` (3600 s) bounds that
-  part. Later runs reuse the provisioned disks (`vm-onevm\` in the work dir); the setup itself
-  runs every time.
+- It takes about 60-90 minutes. The gw VM pulls the gateway image, and the zone VM installs
+  Incus and Docker and builds both containers. `-SetupTimeout` (3600 s) bounds that part. The
+  setup runs once per disk, so every run provisions both VMs again (the base image is reused).
 - The gw VM keeps OpenVMM's consomme NIC as its WAN (the gateway containers need the internet).
   The zone VM has no NIC; its only links are the two cables.
 - `-Skip folders,trim,pause,direct,snapshot,vhdx` skips probes. `-Skip setup` leaves out the
@@ -168,6 +167,11 @@ What the OpenVMM source says (main at 6432d34), which the run checks:
 - **The tuned image**: spike/vz-wiring builds it for arm64 with the macOS builder. This kit boots
   Debian's genericcloud image and measures direct kernel boot against UEFI (`direct.*`); the
   amd64 tuned image is a follow-up.
+
+In the zone VM a container's NIC is the forwarder's TAP. If the forwarder restarts, the TAP goes
+with it, and the container has no NIC until the new TAP is handed over again (`incus config
+device remove` + `add`, or a container restart). A relay restart does not do this: the forwarder
+keeps its TAP and reconnects. `test/tap-incus-qemu.sh` shows both.
 
 Smart App Control blocks the unsigned `sekivm-cable.exe` this kit builds. The run checks it
 first (`host.smart-app-control`) and stops with one line when it is on. Turning it off cannot be

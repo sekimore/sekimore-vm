@@ -39,7 +39,7 @@ EOF
 cp "$here/bin/sekivm-cable-linux-$A" "$ctx/sekivm-cable"
 cp "$here/bin/chop-linux-$A" "$ctx/chop"
 printf 'COPY sekivm-cable chop /usr/local/bin/\nRUN mkdir -p /var/lib/sekivm /run/sekivm && echo "ok test image" > /var/lib/sekivm/provisioned\n' >> "$ctx/Dockerfile"
-docker build -q -t $P "$ctx" >/dev/null || die "docker build"
+docker build --network host -q -t $P "$ctx" >/dev/null || die "docker build"
 
 docker volume create $P-sock >/dev/null
 docker run -d --name $P-relay -v $P-sock:/s $P sleep infinity >/dev/null || die "run relay"

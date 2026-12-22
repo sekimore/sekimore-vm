@@ -19,7 +19,13 @@ import (
 // ---- folder sync: sync.py's agent in the zone VM (vsock 1030), sekivm-cable folders on the host ----
 
 func (o *onevm) folders() {
-	setup := "mkdir -p /srv/work /srv/sync-trash && chown 1000:1000 /srv/work 2>/dev/null; systemctl restart sekivm-sync && sleep 1 && systemctl is-active sekivm-sync"
+	// as sync-setup.sh on macOS: the agent runs as the folder's owner, which zone-setup.sh set
+	// (1000, or the shared map's 1000); zone-check.sh's files go first, the fixture is the content
+	setup := "mkdir -p /srv/work /srv/sync-trash && find /srv/work /srv/sync-trash -mindepth 1 -delete && u=$(stat -c %u /srv/work) && " +
+		"chown \"$u:$u\" /srv/sync-trash && systemctl stop sekivm-sync 2>/dev/null; systemctl reset-failed sekivm-sync 2>/dev/null; " +
+		"systemd-run --unit=sekivm-sync --uid=\"$u\" --gid=\"$u\" -p Restart=always -p RestartSec=1 " +
+		"/usr/bin/python3 /opt/spike/sync/sync.py agent --vsock " + fmt.Sprint(syncPort) + " --base /srv/work --trash /srv/sync-trash >/dev/null && " +
+		"sleep 1 && systemctl is-active sekivm-sync"
 	if s, code, err := o.ex("zone", setup, 30*time.Second); err != nil || code != 0 {
 		o.m.row("folders.agent", "FAIL", "sync.py agent (vsock %d): exit %d %v %s", syncPort, code, errOr(err), firstLine(s))
 		return
@@ -242,7 +248,7 @@ func (o *onevm) memory() {
 		o.m.row("mem."+x.vm, "INFO", "host: openvmm working set %d MiB, private %d MiB (VM RAM %s); guest: %s",
 			ws>>20, priv>>20, x.v.spec.Mem, strings.TrimSpace(g))
 	}
-	c, _, _ := o.ex("zone", "for c in sandbox trusted; do printf '%s %s MiB; ' $c $(( $(incus query /1.0/instances/$c/state 2>/dev/null | jq -r '.memory.usage // 0') / 1048576 )); done", 30*time.Second)
+	c, _, _ := o.ex("zone", "for c in sandbox trusted; do v=$(incus query /1.0/instances/$c/state 2>/dev/null | jq -r '.memory.usage // 0'); printf '%s %s MiB; ' $c $(( ${v:-0} / 1048576 )); done", 30*time.Second)
 	o.m.row("mem.containers", "INFO", "%s", strings.TrimSpace(c))
 }
 
@@ -325,8 +331,8 @@ func (o *onevm) pause() {
 	if err == nil {
 		jump = fmt.Sprintf("guest clock %+.1fs against the host (before the pause %+.1fs)", off1, off0)
 	}
-	p, code, _ := o.ex("zone", "incus exec sandbox -- ping -c 3 -W 2 10.100.1.1 2>&1 | tail -n 2 | tr '\\n' ' '", 30*time.Second)
-	o.m.row("pause.resume", rowOK(code == 0), "control channel back %.1fs after resume; %s; sandbox -> its gateway: %s", back.Seconds(), jump, strings.TrimSpace(p))
+	p, _, _ := o.ex("zone", "incus exec sandbox -- ping -c 3 -W 2 10.100.1.1 >/tmp/ping 2>&1; r=$?; tail -n 2 /tmp/ping | tr '\\n' ' '; echo \"rc=$r\"", 30*time.Second)
+	o.m.row("pause.resume", rowOK(strings.HasSuffix(strings.TrimSpace(p), "rc=0")), "control channel back %.1fs after resume; %s; sandbox -> its gateway: %s", back.Seconds(), jump, strings.TrimSpace(p))
 }
 
 func (o *onevm) halt() {
@@ -342,11 +348,7 @@ func (o *onevm) halt() {
 			o.m.row(x.vm+".halt", "INFO", "openvmm still up 120s after poweroff: killed")
 		}
 	}
-	for _, r := range o.relays {
-		r.Process.Kill()
-		r.Wait()
-	}
-	o.relays = nil
+	o.stopRelays()
 	o.gw, o.zn = nil, nil
 }
 
@@ -438,8 +440,9 @@ func (o *onevm) snapshot(vsock bool) {
 	if !o.started(v, step+".start") {
 		return
 	}
-	if !o.poll(300*time.Second, func() bool { u, _, ok := lastHB(s.Com1); return ok && u > 5 }) {
-		o.m.row(step+".save", "FAIL", "no heartbeat on COM1 in 300s (file-backed RAM, %s)", name)
+	// saved at 60s of uptime or later: a VM that boots afresh instead of restoring shows a smaller one
+	if !o.poll(360*time.Second, func() bool { u, _, ok := lastHB(s.Com1); return ok && u > 60 }) {
+		o.m.row(step+".save", "FAIL", "no heartbeat past 60s of uptime on COM1 in 360s (file-backed RAM, %s)", name)
 		return
 	}
 	q, err := replPath(dir)

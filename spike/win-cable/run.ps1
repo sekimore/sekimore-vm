@@ -470,8 +470,9 @@ try {
   foreach ($vm in $Vms) {
     $d = Join-Path $VmRoot $vm.Name
     New-Item -ItemType Directory -Force -Path $d | Out-Null
-    if ($Reprovision -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
-      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok"
+    # onevm: gw-setup.sh and zone-setup.sh set up once per disk (setup.ran), so those disks are redone
+    if ($Reprovision -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw") -or (Test-Path "$d\setup.ran")) {
+      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\setup.ran"
       Note "copying the image for $($vm.Name)"
       if ($Mode -eq 'onevm') {
         # a sparse file: zeros take no space, the VM sees DiskSize (cloud-init grows the root at first boot)
@@ -557,7 +558,10 @@ try {
   $ovExit = $LASTEXITCODE
   $ErrorActionPreference = 'Stop'
   if ($ovExit -ne 0) { Row 'onevm.exit' 'INFO' "sekivm-cable onevm exited with $ovExit (its FAIL rows say why)" }
-  Row 'admin.none' 'PASS' 'OpenVMM (every boot), the relays, the folder sync and every check ran from this non-elevated PowerShell'
+  $upBoth = @(Get-Content -ErrorAction SilentlyContinue $MeasureRows | Where-Object { $_ -match '^(gw|zone)\.ctl PASS ' }).Count -eq 2
+  if ($upBoth) {
+    Row 'admin.none' 'PASS' 'OpenVMM (every boot), the relays, the folder sync and every check ran from this non-elevated PowerShell'
+  } else { Row 'admin.none' 'FAIL' 'the VMs did not both come up (gw.ctl, zone.ctl): nothing to say about running without admin' }
   } else {
   # --- measured boot: no NIC; the relay is the only link between the VMs --------------------------
   Note 'measured boot: no NIC, cable over vsock'

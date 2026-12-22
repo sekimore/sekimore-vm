@@ -91,7 +91,10 @@ EOW
   install -d /usr/local/lib/sekivm
   cat > /usr/local/lib/sekivm/heartbeat.sh <<'EOF'
 #!/bin/sh
-while :; do echo "SEKIVM-HB $(cut -d' ' -f1 /proc/uptime) $(date +%s)" > /dev/ttyS0; sleep 1; done
+# COM1: ttyS0 on x86_64, the PL011 (ttyAMA0) on arm64
+tty=/dev/ttyS0
+[ "$(uname -m)" = aarch64 ] && tty=/dev/ttyAMA0
+while :; do echo "SEKIVM-HB $(cut -d' ' -f1 /proc/uptime) $(date +%s)" > $tty; sleep 1; done
 EOF
   chmod 0755 /usr/local/lib/sekivm/heartbeat.sh
   cat > /etc/systemd/system/sekivm-heartbeat.service <<'EOF'
@@ -106,18 +109,7 @@ Restart=always
 WantedBy=multi-user.target
 EOF
   units="$units sekivm-heartbeat.service"
-  if [ -f /opt/spike/sync/sync.py ]; then
-    # the folder sync's agent (started by the host once /srv/work exists)
-    cat > /etc/systemd/system/sekivm-sync.service <<'EOF'
-[Unit]
-Description=sekimore-vm spike: folder sync agent (sync.py, vsock 1030)
-
-[Service]
-ExecStart=/usr/bin/python3 /opt/spike/sync/sync.py agent --vsock 1030 --base /srv/work --trash /srv/sync-trash
-Restart=always
-RestartSec=1
-EOF
-  fi
+  # the folder sync's agent: the host starts it (systemd-run, as /srv/work's owner) once Incus is set up
 fi
 
 systemctl daemon-reload

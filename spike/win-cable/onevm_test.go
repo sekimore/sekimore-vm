@@ -53,9 +53,12 @@ func TestReplPath(t *testing.T) {
 }
 
 func TestDirectCmdline(t *testing.T) {
-	got := directCmdline("BOOT_IMAGE=/boot/vmlinuz-6.12.0-cloud-amd64 root=PARTUUID=abc ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0\n")
+	got := directCmdline("BOOT_IMAGE=/boot/vmlinuz-6.12.0-cloud-amd64 root=PARTUUID=abc ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0\n", "x86_64")
 	if got != "root=PARTUUID=abc ro earlyprintk=ttyS0 console=ttyS0" {
 		t.Errorf("directCmdline: %q", got)
+	}
+	if got := directCmdline("root=/dev/vda1 console=tty0", "aarch64"); got != "root=/dev/vda1 console=ttyAMA0" {
+		t.Errorf("directCmdline arm64: %q", got)
 	}
 }
 

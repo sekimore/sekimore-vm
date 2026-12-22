@@ -75,7 +75,7 @@ type onevm struct {
 	skip      map[string]bool
 	notes     *os.File
 	gw, zn    *vmProc
-	relays    []*exec.Cmd
+	relays    []*bgProc
 	uefiCtl   time.Duration // the zone VM's UEFI boot, start to control channel
 	kernel    string        // pulled from the zone VM for the direct-boot probe
 	initrd    string
@@ -143,6 +143,42 @@ func cmdOnevm(args []string) error {
 		o.probes()
 	}
 	return o.m.result()
+}
+
+// bgProc: a started helper process (a relay) whose exit can be checked without blocking
+type bgProc struct {
+	cmd  *exec.Cmd
+	log  *os.File
+	done chan struct{}
+}
+
+func startedBg(c *exec.Cmd, log *os.File) *bgProc {
+	p := &bgProc{cmd: c, log: log, done: make(chan struct{})}
+	go func() { c.Wait(); close(p.done) }()
+	return p
+}
+
+func (p *bgProc) exited() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (o *onevm) stopRelays() {
+	for _, r := range o.relays {
+		r.cmd.Process.Kill()
+		select {
+		case <-r.done:
+		case <-time.After(10 * time.Second):
+		}
+		if r.log != nil {
+			r.log.Close()
+		}
+	}
+	o.relays = nil
 }
 
 func (o *onevm) vmDir(vm string) string { return filepath.Join(o.vmRoot, vm) }
@@ -226,11 +262,7 @@ func (o *onevm) cleanup() {
 			v.stop(20 * time.Second)
 		}
 	}
-	for _, r := range o.relays {
-		r.Process.Kill()
-		r.Wait()
-	}
-	o.relays = nil
+	o.stopRelays()
 }
 
 // ---- the measured boot ------------------------------------------------------------------------
@@ -246,11 +278,18 @@ func (o *onevm) measured() bool {
 			o.m.row("relay."+w.name+".start", "FAIL", "%v", err)
 			return false
 		}
-		o.relays = append(o.relays, r)
+		o.relays = append(o.relays, startedBg(r, lf))
 		o.savePid("relay-"+w.name, r.Process.Pid, o.self)
 		o.m.pids["relay-"+w.name] = []int{r.Process.Pid}
 	}
 	time.Sleep(time.Second)
+	for i, r := range o.relays {
+		if r.exited() {
+			b, _ := os.ReadFile(filepath.Join(o.res, "relay-"+onevmWires[i].name+".err"))
+			o.m.row("relay.start", "FAIL", "the relay for wire %s exited: %s", onevmWires[i].name, tail(string(b), 3))
+			return false
+		}
+	}
 	o.m.row("relay.start", "PASS", "one relay per wire: wire a (sandbox) on vsock %d, wire b (trusted) on vsock %d", onevmWires[0].port, onevmWires[1].port)
 	var err error
 	if o.gw, err = o.start(o.spec("gw", "measure"), "measure"); err != nil {
@@ -264,11 +303,20 @@ func (o *onevm) measured() bool {
 	if !o.started(o.gw, "gw.start") || !o.started(o.zn, "zone.start") {
 		return false
 	}
+	// both at once: each one's time is from its own start to its own first answer
+	type ctlRes struct {
+		d   time.Duration
+		err error
+	}
+	gwc, znc := make(chan ctlRes, 1), make(chan ctlRes, 1)
+	go func() { d, err := o.waitCtl("gw", o.gw, 300*time.Second); gwc <- ctlRes{d, err} }()
+	go func() { d, err := o.waitCtl("zone", o.zn, 300*time.Second); znc <- ctlRes{d, err} }()
+	ctl := map[string]ctlRes{"gw": <-gwc, "zone": <-znc}
 	for _, x := range []struct {
 		vm string
 		v  *vmProc
 	}{{"gw", o.gw}, {"zone", o.zn}} {
-		d, err := o.waitCtl(x.vm, x.v, 300*time.Second)
+		d, err := ctl[x.vm].d, ctl[x.vm].err
 		if err != nil {
 			o.m.row(x.vm+".ctl", "FAIL", "%v", err)
 			return false
@@ -340,7 +388,9 @@ func (o *onevm) pullKernel() {
 	d := filepath.Join(o.work, "direct")
 	os.MkdirAll(d, 0o755)
 	k, i := filepath.Join(d, "vmlinuz"), filepath.Join(d, "initrd.img")
-	err := pullTo(o.sock("zone"), 1025, "cat /boot/vmlinuz-$(uname -r)", k, 120*time.Second)
+	// zcat -f: arm64's vmlinuz is gzip and OpenVMM's arm64 loader takes only the raw Image;
+	// x86_64's bzImage passes through as it is
+	err := pullTo(o.sock("zone"), 1025, "zcat -f /boot/vmlinuz-$(uname -r)", k, 120*time.Second)
 	if err == nil {
 		err = pullTo(o.sock("zone"), 1025, "cat /boot/initrd.img-$(uname -r)", i, 300*time.Second)
 	}
@@ -352,12 +402,17 @@ func (o *onevm) pullKernel() {
 		o.m.row("direct.pull", "FAIL", "kernel and initrd from the zone VM: %v", err)
 		return
 	}
-	o.kernel, o.initrd, o.cmdline = k, i, directCmdline(c)
+	arch, _, _ := o.ex("zone", "uname -m", 10*time.Second)
+	o.kernel, o.initrd, o.cmdline = k, i, directCmdline(c, strings.TrimSpace(arch))
 }
 
 // directCmdline: the running kernel's command line for a direct boot: without the boot loader's
-// BOOT_IMAGE=, with the serial console (COM1) as console
-func directCmdline(c string) string {
+// BOOT_IMAGE=, with the serial console (COM1: ttyS0, or ttyAMA0 on aarch64) as console
+func directCmdline(c, arch string) string {
+	con := "console=ttyS0"
+	if arch == "aarch64" {
+		con = "console=ttyAMA0"
+	}
 	var out []string
 	for _, a := range strings.Fields(c) {
 		if strings.HasPrefix(a, "BOOT_IMAGE=") || strings.HasPrefix(a, "console=") {
@@ -365,7 +420,7 @@ func directCmdline(c string) string {
 		}
 		out = append(out, a)
 	}
-	return strings.Join(append(out, "console=ttyS0"), " ")
+	return strings.Join(append(out, con), " ")
 }
 
 // ---- gw-setup.sh and zone-setup.sh (spike/vz-wiring), started over the control channel --------
@@ -416,25 +471,28 @@ var reResult = regexp.MustCompile(`^SPIKE RESULT (\S+) (PASS|FAIL|INFO) ?(.*)$`)
 
 // runScript starts a script with systemd-run and copies its "SPIKE RESULT" rows (from
 // /var/log/spike.log) until a line matches done, or the unit ends, or the timeout
-func (o *onevm) runScript(vm, unit, script string, done *regexp.Regexp, tmo time.Duration) (string, bool) {
+// runScript: a guest script as a transient unit; its "SPIKE RESULT" lines become rows. Returns the
+// line that matched done, or why it did not come (the caller writes the row).
+func (o *onevm) runScript(vm string, v *vmProc, unit, script string, done *regexp.Regexp, tmo time.Duration) (string, bool) {
 	o.ex(vm, "systemctl reset-failed "+unit+" 2>/dev/null; touch /var/log/spike.log", 10*time.Second)
 	n0 := 0
 	if s, _, err := o.ex(vm, "wc -l < /var/log/spike.log", 10*time.Second); err == nil {
 		n0, _ = strconv.Atoi(strings.TrimSpace(s))
 	}
 	if s, code, err := o.ex(vm, fmt.Sprintf("systemd-run --unit %s --collect /bin/bash %s", unit, script), 20*time.Second); err != nil || code != 0 {
-		o.m.row(vm+".setup", "FAIL", "systemd-run %s: exit %d %v %s", script, code, errOr(err), firstLine(s))
-		return "", false
+		return fmt.Sprintf("systemd-run %s: exit %d %v %s", script, code, errOr(err), firstLine(s)), false
 	}
 	end := time.Now().Add(tmo)
 	seen := n0
 	for {
 		time.Sleep(5 * time.Second)
+		if v.exited() {
+			return fmt.Sprintf("%s: openvmm exited (%s)", script, v.exitText()), false
+		}
 		s, _, err := o.ex(vm, fmt.Sprintf("tail -n +%d /var/log/spike.log; echo \"@@ $(systemctl is-active %s)\"", seen+1, unit), 20*time.Second)
 		if err != nil {
 			if time.Now().After(end) {
-				o.m.row(vm+".setup", "FAIL", "%s: control channel lost: %v", script, err)
-				return "", false
+				return fmt.Sprintf("%s: control channel lost: %v", script, err), false
 			}
 			continue
 		}
@@ -456,18 +514,22 @@ func (o *onevm) runScript(vm, unit, script string, done *regexp.Regexp, tmo time
 			}
 		}
 		if state != "active" && state != "activating" {
-			o.m.row(vm+".setup", "FAIL", "%s ended (%s) without its last line", script, state)
-			return "", false
+			return fmt.Sprintf("%s ended (%s) without its last line", script, state), false
 		}
 		if time.Now().After(end) {
-			o.m.row(vm+".setup", "FAIL", "%s not done in %s", script, tmo)
-			return "", false
+			// stopped, so the probes after it do not measure a busy VM
+			o.ex(vm, "systemctl stop "+unit, 60*time.Second)
+			return fmt.Sprintf("%s not done in %s (stopped)", script, tmo), false
 		}
 	}
 }
 
 func (o *onevm) setup() {
 	t0 := time.Now()
+	// gw-setup.sh and zone-setup.sh set up once: run.ps1 provisions these disks again next time
+	for _, vm := range []string{"gw", "zone"} {
+		os.WriteFile(filepath.Join(o.vmDir(vm), "setup.ran"), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644)
+	}
 	wan, _, err := o.ex("gw", "for d in /sys/class/net/*; do [ -e $d/device ] && cat $d/address; done | head -n 1", 10*time.Second)
 	wan = strings.TrimSpace(wan)
 	if err != nil || wan == "" {
@@ -478,7 +540,7 @@ func (o *onevm) setup() {
 		o.m.row("gw.setup", "FAIL", "writing /etc/spike/env: %v", err)
 		return
 	}
-	l, ok := o.runScript("gw", "spike-gw-setup", "/opt/spike/gw-setup.sh", regexp.MustCompile(`^SPIKE gw\.(ready|failed)`), o.setupTmo)
+	l, ok := o.runScript("gw", o.gw, "spike-gw-setup", "/opt/spike/gw-setup.sh", regexp.MustCompile(`^SPIKE gw\.(ready|failed)`), o.setupTmo)
 	if !ok || !strings.Contains(l, "gw.ready") {
 		o.m.row("gw.setup", "FAIL", "gw-setup.sh: %s; zone-setup.sh needs the gateways: not run", strings.TrimPrefix(l, "SPIKE "))
 		return
@@ -497,7 +559,11 @@ func (o *onevm) setup() {
 	}
 	t1 := time.Now()
 	left := o.setupTmo - time.Since(t0)
-	l, ok = o.runScript("zone", "spike-zone-setup", "/opt/spike/onevm/zone-setup.sh", regexp.MustCompile(`^SPIKE zone\.done`), left)
+	if left < time.Minute {
+		o.m.row("zone.setup", "FAIL", "not run: gw-setup.sh took the -setup-timeout (%s)", o.setupTmo)
+		return
+	}
+	l, ok = o.runScript("zone", o.zn, "spike-zone-setup", "/opt/spike/onevm/zone-setup.sh", regexp.MustCompile(`^SPIKE zone\.done`), left)
 	if ok && strings.Contains(l, "status=ok") {
 		o.m.row("zone.setup", "PASS", "zone-setup.sh and zone-check.sh done in %.0fs", time.Since(t1).Seconds())
 	} else {
@@ -509,5 +575,6 @@ func (o *onevm) setup() {
 			filepath.Join(o.res, "zone-incus-"+c+".txt"), 60*time.Second)
 	}
 	pullTo(o.sock("zone"), 1025, "cat /var/log/spike.log", filepath.Join(o.res, "zone-spike.log"), 60*time.Second)
-	pullTo(o.sock("gw"), 1025, "cat /var/log/spike.log; docker ps -a", filepath.Join(o.res, "gw-spike.log"), 60*time.Second)
+	pullTo(o.sock("zone"), 1025, "cat /var/log/spike-mmdebstrap.log 2>/dev/null; true", filepath.Join(o.res, "zone-mmdebstrap.log"), 60*time.Second)
+	pullTo(o.sock("gw"), 1025, "cat /var/log/spike.log; docker ps -a; for c in gw-a gw-b; do echo \"== docker logs $c\"; docker logs --tail 200 $c 2>&1; done", filepath.Join(o.res, "gw-spike.log"), 60*time.Second)
 }
