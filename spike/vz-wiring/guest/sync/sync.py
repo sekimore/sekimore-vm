@@ -17,7 +17,11 @@ The same file runs in the VM (the agent) and is imported by the host process (fo
   * Inotify: change notifications on Linux (ctypes, no package), a hint to scan now: every decision
     still comes from a scan.
 
+  * jail: started as root (the zone VM's guest agent), the process that serves a link jails itself
+    first (G15, Issue #44): the folder owner's uid, its own namespaces with only /work, seccomp.
+
   sync.py agent --base /srv/work --trash /srv/sync-trash (--vsock PORT | --unix PATH | --stdio) [--timeout S]
+                [--jail | --no-jail]
   sync.py manifest DIR [--exclude NAME ...]   JSON {path: [type, sha256, exec]} (the tests' oracle)
 """
 
@@ -31,6 +35,7 @@ import json
 import os
 import secrets
 import select
+import signal
 import socket
 import stat
 import struct
@@ -51,6 +56,8 @@ CHUNK = 1 << 20
 DEFAULT_EXCLUDE = (".git", "node_modules", ".DS_Store")
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 O_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | O_CLOEXEC
+# a file is opened without blocking (a FIFO) and without becoming the controlling terminal (a tty)
+O_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0) | O_CLOEXEC
 WIN_BAD = set('<>:"\\|?*')
 WIN_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
 
@@ -250,29 +257,31 @@ def git_common(path):
     return top if root.startswith(top + "/worktrees/") else root
 
 
-def _packed(path, limit=64 << 20):
-    """{ref name: sha} of a packed-refs file (empty when it is missing or unreadable)."""
+def _packed(b):
+    """{ref name: sha} of a packed-refs file's bytes (empty for None: missing or unreadable)."""
     out = {}
-    try:
-        with open(path, "rb") as f:
-            b = f.read(limit)
-    except OSError:
-        return out
-    for line in b.decode("utf-8", "replace").splitlines():
+    for line in (b or b"").decode("utf-8", "replace").splitlines():
         parts = line.split(" ", 1)
         if len(parts) == 2 and _hex(parts[0], (40, 64)) and parts[1].startswith("refs/"):
             out[parts[1].strip()] = parts[0]
     return out
 
 
-def _small(path, limit=4096):
-    """A small text file's content, stripped; None when it is missing, too big or not UTF-8."""
+def _small(b, limit=4096):
+    """A small text file's content (its bytes, None when missing), stripped; None when too big or
+    not UTF-8."""
     try:
-        with open(path, "rb") as f:
-            b = f.read(limit + 1)
-        return b.decode("utf-8").strip() if len(b) <= limit else None
-    except (OSError, UnicodeDecodeError):
+        return b.decode("utf-8").strip() if b is not None and len(b) <= limit else None
+    except UnicodeDecodeError:
         return None
+
+
+def _absent(dfd, name):
+    try:
+        os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        return False
+    except FileNotFoundError:
+        return True
 
 
 def git_run(args, gitdir, worktree=None, timeout=60):
@@ -293,6 +302,42 @@ def git_run(args, gitdir, worktree=None, timeout=60):
 
 # ---- the tree -------------------------------------------------------------------------------------
 
+RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 0x01, 0x02, 0x04, 0x08
+RESOLVE = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV
+_OPENAT2 = [None]  # the syscall, False where there is none (macOS, Linux < 5.6, a seccomp that refuses it)
+
+
+class _OpenHow(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+
+
+def openat2(dfd, path, flags, resolve=RESOLVE):
+    """An fd of path under dfd, or None when this system has no openat2 (the caller walks instead).
+    With RESOLVE: no link anywhere on the way (ELOOP), nothing above dfd, no other mount (EXDEV)."""
+    if _OPENAT2[0] is None:
+        _OPENAT2[0] = False
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.syscall.restype = ctypes.c_long
+                _OPENAT2[0] = libc.syscall
+            except (OSError, AttributeError):
+                pass
+    if _OPENAT2[0] is False:
+        return None
+    how = _OpenHow(flags, 0, resolve)
+    fd = _OPENAT2[0](ctypes.c_long(437), ctypes.c_int(dfd), ctypes.c_char_p(os.fsencode(path)),
+                     ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))  # 437: the same on every arch
+    if fd >= 0:
+        return fd
+    e = ctypes.get_errno()
+    if e in (errno.ENOSYS, errno.EPERM, errno.E2BIG):
+        _OPENAT2[0] = False  # never there, or refused by a seccomp filter: walk from now on
+        return None
+    if e == errno.ENAMETOOLONG:
+        return None  # deeper than PATH_MAX: the walk has no limit
+    raise OSError(e, os.strerror(e), path)
+
 def key_of(rec):
     """What two sides compare: (type, sha256, exec) or None (absent). Never mtimes."""
     if rec is None:
@@ -309,34 +354,50 @@ def stamp():
 
 
 class History:
-    """Where replaced and deleted files go: <root>/<stamp>/<path>, never unlinked."""
+    """Where replaced and deleted files go: <root>/<stamp>/<path>, never unlinked. With fd (a
+    directory the caller opened; sub: the path under it), no path is resolved: the agent in its
+    jail has the trash only as an fd (rename needs it on the same mount as the folder)."""
 
-    def __init__(self, root):
-        os.makedirs(root, exist_ok=True)
+    def __init__(self, root, fd=None, sub=None):
+        if fd is None:
+            os.makedirs(root, exist_ok=True)
+            fd, sub = os.open(root, O_DIR), None
         self.root = root
+        self.tree = Tree(root, fd=fd)
+        self.sub = sub.split("/") if sub else []
 
     def keep(self, dfd, name, path):
-        d = os.path.join(self.root, stamp(), os.path.dirname(path))
-        os.makedirs(d, exist_ok=True)
-        dst = os.path.join(d, os.path.basename(path))
-        i = 0
-        while os.path.lexists(dst + ("" if i == 0 else ".%d" % i)):
-            i += 1
-        dst += "" if i == 0 else ".%d" % i
         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
         if stat.S_ISDIR(st.st_mode):
             raise OSError("refusing to keep a directory: %s" % path)
-        os.rename(name, dst, src_dir_fd=dfd)
-        return dst
+        comps = path.split("/")
+        where = self.sub + [stamp()] + comps[:-1]
+        hfd = self.tree.opendir(where, create=True)
+        try:
+            dst = comps[-1]
+            i = 0
+            while True:
+                try:
+                    os.stat(dst, dir_fd=hfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    break
+                i += 1
+                dst = "%s.%d" % (comps[-1], i)
+            os.rename(name, dst, src_dir_fd=dfd, dst_dir_fd=hfd)
+        finally:
+            os.close(hfd)
+        return os.path.join(self.root, *(where + [dst]))
 
 
 class Tree:
     """A directory tree reached only through its root fd. readonly: files 0444/0555 and
     directories 0555, made writable only for the moment of an operation (vm-to-host)."""
 
-    def __init__(self, root, readonly=False, fsync=True):
+    def __init__(self, root, readonly=False, fsync=True, fd=None):
+        """root: its path (for the git commands and as a key); fd: the directory, opened by the
+        caller without following a link (then root is never opened by path), else root is."""
         self.root = root
-        self.fd = os.open(root, O_DIR)
+        self.fd = os.open(root, O_DIR) if fd is None else fd
         self.readonly = readonly
         self.fsync = fsync
         self.cache = {}
@@ -361,6 +422,17 @@ class Tree:
         os.close(self.fd)
 
     def opendir(self, comps, create=False):
+        """An fd of the directory at comps, reached without following a link: one openat2 where
+        there is one, else one openat(O_NOFOLLOW) per component from the root fd."""
+        if comps:
+            try:
+                fd = openat2(self.fd, "/".join(comps), O_DIR)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                fd = None
+            if fd is not None:
+                return fd
         fd = os.dup(self.fd)
         try:
             for c in comps:
@@ -402,7 +474,7 @@ class Tree:
         record never pairs one version's ctime with another's contents. PermissionError when it
         cannot be read at all."""
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC, dir_fd=dfd)
+            fd = os.open(name, O_FILE, dir_fd=dfd)
         except PermissionError:
             raise
         except OSError:
@@ -507,7 +579,7 @@ class Tree:
         comps = path.split("/")
         dfd = self.opendir(comps[:-1])
         try:
-            fd = os.open(comps[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | O_CLOEXEC, dir_fd=dfd)
+            fd = os.open(comps[-1], O_FILE, dir_fd=dfd)
         finally:
             os.close(dfd)
         st = os.fstat(fd)
@@ -515,6 +587,50 @@ class Tree:
             os.close(fd)
             raise OSError("not a regular file: %s" % path)
         return fd, st
+
+    def read(self, path, limit=64 << 20):
+        """Up to limit + 1 bytes of a regular file (a link anywhere on the way is not followed), or
+        None."""
+        try:
+            fd, _ = self.open_read(path)
+        except (OSError, ValueError):
+            return None
+        try:
+            out = bytearray()
+            while len(out) <= limit:
+                b = os.read(fd, min(CHUNK, limit + 1 - len(out)))
+                if not b:
+                    break
+                out += b
+            return bytes(out)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    def lstat(self, path):
+        """The stat of path itself (a link is not followed, anywhere on the way), or None."""
+        comps = path.split("/")
+        try:
+            dfd = self.opendir(comps[:-1])
+        except (OSError, ValueError):
+            return None
+        try:
+            return os.stat(comps[-1], dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            return None
+        finally:
+            os.close(dfd)
+
+    def listdir(self, path):
+        try:
+            dfd = self.opendir(path.split("/") if path else [])
+        except (OSError, ValueError):
+            return []
+        try:
+            return os.listdir(dfd)
+        finally:
+            os.close(dfd)
 
     @staticmethod
     def chunks(fd, size):
@@ -982,8 +1098,18 @@ class Agent:
 
     MAX_WAIT = 300
 
-    def __init__(self, base, trash, fsync=True):
+    def __init__(self, base, trash, fsync=True, base_fd=None, trash_fd=None, path_base=None):
+        """base: the folders' parent as the host names it; base_fd, trash_fd: opened by the caller
+        (the jail: on one mount, which this process cannot name), else opened here; path_base: base
+        in this process's mount namespace (git runs on paths: /work in the jail)."""
         self.base, self.trash, self.fsync = base, trash, fsync
+        self.path_base = path_base or base
+        if base_fd is None:
+            base_fd = os.open(base, O_DIR)
+        if trash_fd is None:
+            os.makedirs(trash, exist_ok=True)
+            trash_fd = os.open(trash, O_DIR)
+        self.base_fd, self.trash_fd = base_fd, trash_fd
         self.trees = {}
         self.watch = watcher()
         self.stale = {}  # (git dir, work tree): HEAD before a ref write, while its index is not refreshed
@@ -997,12 +1123,17 @@ class Agent:
             rel = root[len(self.base):].strip("/")
             if rel and path_problem(rel):
                 raise ProtoError("bad folder %r" % root)
-            base = Tree(self.base, fsync=self.fsync)
+            # the folder's fd from this walk (no link followed) is the tree: its path is never
+            # opened again (a link swapped in after the walk would be followed)
+            base = Tree(self.path_base, fsync=self.fsync, fd=os.dup(self.base_fd))
             try:
-                os.close(base.opendir(rel.split("/") if rel else [], create=True))
+                fd = base.opendir(rel.split("/") if rel else [], create=True)
+            except OSError as e:
+                raise ProtoError("folder %r: %s" % (root, e))
             finally:
                 base.close()
-            self.trees[root] = (Tree(root, fsync=self.fsync), History(os.path.join(self.trash, rel or "_")), [None])
+            self.trees[root] = (Tree(os.path.join(self.path_base, rel) if rel else self.path_base, fsync=self.fsync, fd=fd),
+                                History(self.trash, fd=os.dup(self.trash_fd), sub=rel or "_"), [None])
         return self.trees[root]
 
     def handle(self, conn, m):
@@ -1032,7 +1163,7 @@ class Agent:
                 if w is not None:
                     w.end(t.root)
             if m.get("git") is True:
-                self.packed[t.root] = sorted(p for p in lst if p.rsplit("/", 1)[-1] == "packed-refs"
+                self.packed[t.root] = sorted(p for p in lst if p.rsplit("/", 1)[-1] == "packed-refs" and lst[p][0] == "f"
                                              and (git_class(p) or ("",))[0] == "packed")
             d = hashlib.sha256(json.dumps(lst, sort_keys=True).encode("utf-8", "surrogatepass")).hexdigest()
             if m.get("prev") == d:
@@ -1113,15 +1244,11 @@ class Agent:
                 self.module_trees[gd] = wt or ""
             if wt:
                 out.append((gd, wt))
-        try:
-            ids = sorted(os.listdir(os.path.join(gd, "worktrees")))
-        except OSError:
-            ids = []
-        for i in ids:
+        for i in sorted(t.listdir(common + "/worktrees")):
             g = os.path.join(gd, "worktrees", i)
-            if _small(os.path.join(g, "commondir")) not in ("../..", None):
+            if _small(t.read(common + "/worktrees/" + i + "/commondir", 4096)) not in ("../..", None):
                 continue  # git would read another directory's config: never run git there
-            wt = _small(os.path.join(g, "gitdir"))
+            wt = _small(t.read(common + "/worktrees/" + i + "/gitdir", 4096))
             if wt:
                 out.append((g, os.path.dirname(wt)))
         real = os.path.realpath(root)
@@ -1135,7 +1262,7 @@ class Agent:
             if ".git" in ds:
                 ds.remove(".git")
             if ".git" in fs:
-                line = _small(os.path.join(d, ".git")) or ""
+                line = _small(t.read(os.path.relpath(os.path.join(d, ".git"), t.root), 4096)) or ""
                 if line.startswith("gitdir:") and os.path.normpath(os.path.join(d, line[7:].strip())) == gd:
                     return d
         return None
@@ -1169,16 +1296,14 @@ class Agent:
         sync. Under the ref's lock, checked again once it is held (git deletes a ref holding it)."""
         for pr in self.packed.get(t.root, ()):
             common = pr.rsplit("/", 1)[0]
-            gd = os.path.join(t.root, common)
-            if os.path.exists(os.path.join(gd, "packed-refs.lock")):
+            if t.lstat(common + "/packed-refs.lock") is not None:
                 continue
-            try:
-                st0 = os.stat(os.path.join(gd, "packed-refs"))
-            except OSError:
+            st0 = t.lstat(pr)
+            if st0 is None or not stat.S_ISREG(st0.st_mode):
                 continue
-            for name, sha in _packed(os.path.join(gd, "packed-refs")).items():
+            for name, sha in _packed(t.read(pr)).items():
                 p = common + "/" + name
-                if path_problem(p) or (git_class(p) or ("",))[0] != "ref" or os.path.lexists(os.path.join(t.root, p)):
+                if path_problem(p) or (git_class(p) or ("",))[0] != "ref" or t.lstat(p) is not None:
                     continue
                 c = p.split("/")
                 try:
@@ -1195,13 +1320,10 @@ class Agent:
                         os.write(fd, (sha + "\n").encode("ascii"))
                         os.close(fd)
                         fd = None
-                        try:
-                            st1 = os.stat(os.path.join(gd, "packed-refs"))
-                        except OSError:
-                            st1 = None
+                        st1 = t.lstat(pr)
                         same = st1 is not None and (st1.st_ino, st1.st_size, st1.st_mtime_ns) == \
                             (st0.st_ino, st0.st_size, st0.st_mtime_ns)
-                        if same and not os.path.lexists(os.path.join(t.root, p)):
+                        if same and _absent(dfd, c[-1]):
                             os.rename(lock, c[-1], src_dir_fd=dfd, dst_dir_fd=dfd)
                     finally:
                         if fd is not None:
@@ -1227,7 +1349,7 @@ class Agent:
                 os.close(fd)
         except FileNotFoundError:
             # no loose file: only packed here (a gc); deleted when it still holds what was synced
-            v = _packed(os.path.join(gd, "packed-refs")).get(name)
+            v = _packed(t.read(common + "/packed-refs")).get(name)
             if not v or expect is None or hashlib.sha256((v + "\n").encode()).hexdigest() != expect[1]:
                 return conn.send({"r": "changed"})
             rc, _ = git_run(["update-ref", "--no-deref", "-d", name, v], gd)
@@ -1237,8 +1359,9 @@ class Agent:
         if expect is None or ("f", hashlib.sha256(b).hexdigest(), bool(st.st_mode & 0o100)) != tuple(expect):
             return conn.send({"r": "changed"})
         old = b.decode("ascii", "replace").strip()
+        head = t.lstat(common + "/HEAD")
         if not name.startswith("refs/") or not _hex(old, (40, 64)) or \
-                not os.path.isfile(os.path.join(t.root, common, "HEAD")):  # the repository is going whole
+                head is None or not stat.S_ISREG(head.st_mode):  # the repository is going whole
             t.delete(path, expect, hist)
             return conn.send({"r": "ok"})
         rc, _ = git_run(["update-ref", "--no-deref", "-d", name, old], os.path.join(t.root, common))
@@ -1317,11 +1440,11 @@ class Agent:
         conn.send({"results": out})
 
 
-def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0):
+def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0, fds=None):
     # a host that stops mid-frame or mid-file (it gave up, the link dropped without a close
     # reaching the VM) times out here, so a put's temp file is removed instead of left behind
     conn = Conn(rfd, wfd, timeout, idle_forever=True)
-    agent = Agent(base, trash, fsync)
+    agent = Agent(base, trash, fsync, **(fds or {}))
     try:
         while True:
             agent.handle(conn, conn.recv())
@@ -1330,27 +1453,208 @@ def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0):
     except ProtoError as e:
         sys.stderr.write("agent: %s\n" % e)
     finally:
-        for t, _, _ in agent.trees.values():
+        for t, h, _ in agent.trees.values():
             t.close()
+            h.tree.close()
+        os.close(agent.base_fd)
+        os.close(agent.trash_fd)
         if agent.watch is not None:
             agent.watch.close()
 
 
+# ---- the jail (G15: the agent started as root in the zone VM) -------------------------------------
+#
+# The agent walks /work, which the sandbox writes, and runs git on the repositories in it (git-aware
+# sync): a repository's config and attributes can make git run a command (a clean filter). So the
+# process that serves a link has nothing the sandbox does not have already: the folder's owner's
+# uid (the containers' dev through the idmapped mount), no capabilities, no_new_privs; its own
+# mount, pid, network, ipc and uts namespaces; a root with /usr read-only, the folder at /work
+# (nosuid, nodev, noexec), its own /proc, /tmp and a few /dev nodes; the folder and the trash
+# also as fds of one detached mount of their parent (rename between them); a seccomp filter
+# that refuses AF_VSOCK sockets (vsock is not per network namespace) and io_uring.
+
+JAIL_WORK = "/work"
+CLONE_NEWNS, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWPID, CLONE_NEWNET = 0x20000, 0x4000000, 0x8000000, 0x20000000, 0x40000000
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REMOUNT, MS_BIND, MS_REC, MS_PRIVATE = 1, 2, 4, 8, 32, 4096, 16384, 1 << 18
+# machine: (AUDIT_ARCH_*, socket, io_uring_setup, pivot_root)
+SYSCALLS = {"x86_64": (0xC000003E, 41, 425, 155), "aarch64": (0xC00000B7, 198, 425, 41)}
+
+
+def _check(r, what):
+    if r != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, "%s: %s" % (what, os.strerror(e)))
+
+
+def _mount(libc, src, dst, fstype, flags, data=None):
+    enc = (lambda v: None if v is None else os.fsencode(v))
+    _check(libc.mount(enc(src), enc(dst), enc(fstype), ctypes.c_ulong(flags), enc(data)), "mount %s" % dst)
+
+
+def seccomp_filter(machine):
+    """A classic BPF program: another architecture (x32 included) is killed, socket(AF_VSOCK)
+    fails with EAFNOSUPPORT, io_uring_setup with ENOSYS (its socket op would pass the filter)."""
+    arch, nr_socket, nr_uring, _ = SYSCALLS[machine]
+    ld, jeq, jge, ret = 0x20, 0x15, 0x35, 0x06
+    allow, kill, err = 0x7FFF0000, 0x80000000, 0x00050000
+    return [(ld, 0, 0, 4),                      # 0 arch
+            (jeq, 1, 0, arch),                  # 1
+            (ret, 0, 0, kill),                  # 2
+            (ld, 0, 0, 0),                      # 3 nr
+            (jge, 7, 0, 0x40000000),            # 4 x32 -> 12
+            (jeq, 5, 0, nr_uring),              # 5 -> 11
+            (jeq, 0, 3, nr_socket),             # 6 -> 7, else 10
+            (ld, 0, 0, 16),                     # 7 args[0] (low half)
+            (jeq, 0, 1, socket.AF_VSOCK if hasattr(socket, "AF_VSOCK") else 40),  # 8 -> 9, else 10
+            (ret, 0, 0, err | errno.EAFNOSUPPORT),  # 9
+            (ret, 0, 0, allow),                 # 10
+            (ret, 0, 0, err | errno.ENOSYS),    # 11
+            (ret, 0, 0, kill)]                  # 12
+
+
+def _seccomp(libc, machine):
+    class Filter(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8), ("k", ctypes.c_uint32)]
+
+    class Prog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Filter))]
+
+    ins = seccomp_filter(machine)
+    arr = (Filter * len(ins))(*[Filter(*i) for i in ins])
+    prog = Prog(len(ins), arr)
+    _check(libc.prctl(38, 1, 0, 0, 0), "PR_SET_NO_NEW_PRIVS")
+    _check(libc.prctl(22, 2, ctypes.byref(prog), 0, 0), "PR_SET_SECCOMP")
+
+
+def jail(base, trash):
+    """Enter the jail (above). Returns (fd of base, fd of trash) in the first process of a new pid
+    namespace; the caller's process stays outside and waits for it (and exits with its status),
+    and the jailed one dies with it. Linux, as root; base must belong to a user that is not root."""
+    machine = os.uname().machine
+    if machine not in SYSCALLS:
+        raise OSError(errno.ENOSYS, "jail: no seccomp filter for %s" % machine)
+    base, trash = os.path.realpath(base), os.path.realpath(trash)
+    st = os.stat(base)
+    if st.st_uid == 0:
+        raise OSError(errno.EPERM, "jail: %s belongs to root: the agent runs as the folder's owner" % base)
+    uid, gid = st.st_uid, st.st_gid
+    os.makedirs(trash, exist_ok=True)
+    top = os.path.commonpath([base, trash])
+    if top == "/" or top in (base, trash):
+        raise OSError(errno.EINVAL, "jail: %s and %s need a common parent other than / (and neither in the other)" % (base, trash))
+    try:
+        with open("/etc/localtime", "rb") as f:
+            localtime = f.read(1 << 20)
+    except OSError:
+        localtime = None
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    _check(libc.unshare(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNET), "unshare")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid:
+        # outside: wait for the jailed process, pass a SIGTERM on to it (it ends its link cleanly);
+        # if this one dies, the jailed one gets SIGKILL (its parent-death signal)
+        signal.signal(signal.SIGTERM, lambda *_: os.kill(pid, signal.SIGTERM))
+        while True:
+            try:
+                _, status = os.waitpid(pid, 0)
+                break
+            except InterruptedError:
+                continue
+        os._exit(os.waitstatus_to_exitcode(status) & 0xFF)
+    # pid 1 of the new namespace: it ignores signals it has no handler for
+    _check(libc.prctl(1, signal.SIGKILL, 0, 0, 0), "PR_SET_PDEATHSIG")
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(143))
+    _mount(libc, None, "/", None, MS_REC | MS_PRIVATE)
+    new = "/run/sekimore-sync-jail"
+    os.makedirs(new, exist_ok=True)
+    _mount(libc, "jail", new, "tmpfs", MS_NOSUID | MS_NODEV, "size=4m,mode=755")
+    for d in ("usr", "work", "proc", "dev", "tmp", "etc", ".old", ".top"):
+        os.mkdir(os.path.join(new, d))
+    ro = MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV
+    _mount(libc, "/usr", new + "/usr", None, MS_BIND | MS_REC)
+    _mount(libc, None, new + "/usr", None, ro)
+    for d in ("bin", "sbin", "lib", "lib32", "lib64"):  # merged /usr: links; else read-only binds
+        if os.path.islink("/" + d):
+            os.symlink(os.readlink("/" + d), os.path.join(new, d))
+        elif os.path.isdir("/" + d):
+            os.mkdir(os.path.join(new, d))
+            _mount(libc, "/" + d, os.path.join(new, d), None, MS_BIND | MS_REC)
+            _mount(libc, None, os.path.join(new, d), None, ro)
+    # the folder and the trash: fds of one mount of their parent (rename from one to the other),
+    # which is then detached; /work: the folder again, for git (it runs on paths)
+    jw = MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC
+    _mount(libc, top, new + "/.top", None, MS_BIND)
+    _mount(libc, None, new + "/.top", None, jw)
+    base_fd = os.open(os.path.join(new + "/.top", os.path.relpath(base, top)), O_DIR)
+    trash_fd = os.open(os.path.join(new + "/.top", os.path.relpath(trash, top)), O_DIR)
+    _mount(libc, os.path.join(new + "/.top", os.path.relpath(base, top)), new + JAIL_WORK, None, MS_BIND)
+    _mount(libc, None, new + JAIL_WORK, None, jw)
+    _check(libc.umount2(os.fsencode(new + "/.top"), 2), "umount .top")  # MNT_DETACH
+    os.rmdir(new + "/.top")
+    for n in ("null", "zero", "full", "random", "urandom"):
+        open(os.path.join(new, "dev", n), "w").close()
+        _mount(libc, "/dev/" + n, os.path.join(new, "dev", n), None, MS_BIND)
+    _mount(libc, "tmp", new + "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=1777")
+    _mount(libc, "proc", new + "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
+    with open(new + "/etc/passwd", "w") as f:
+        f.write("root:x:0:0::/:/usr/sbin/nologin\nsync:x:%d:%d::/tmp:/usr/sbin/nologin\n" % (uid, gid))
+    with open(new + "/etc/group", "w") as f:
+        f.write("root:x:0:\nsync:x:%d:\n" % gid)
+    if localtime is not None:
+        with open(new + "/etc/localtime", "wb") as f:
+            f.write(localtime)
+    os.chdir(new)
+    _check(libc.syscall(ctypes.c_long(SYSCALLS[machine][3]), b".", b".old"), "pivot_root")
+    os.chdir("/")
+    _check(libc.umount2(b"/.old", 2), "umount the old root")
+    os.rmdir("/.old")
+    _mount(libc, None, "/", None, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV)
+    os.setgroups([])
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)  # every uid not 0: the capabilities go
+    os.environ.update(HOME="/tmp", PATH="/usr/bin:/bin", USER="sync")
+    _seccomp(libc, machine)
+    return base_fd, trash_fd
+
+
 def agent_main(a):
     base = os.path.abspath(a.base)
+    jailed = not a.no_jail and os.geteuid() == 0 and sys.platform.startswith("linux")
+    if a.jail and not jailed:
+        sys.stderr.write("agent: --jail needs root on Linux (and no --no-jail)\n")
+        sys.exit(2)
+
+    def sweep(tree):
+        # the only agent process: temp files are of puts it never finished (killed, the VM stopped)
+        try:
+            n = tree.sweep_temp()
+        finally:
+            tree.close()
+        if n:
+            sys.stderr.write("agent: removed %d temp files left by an earlier run\n" % n)
+
+    def run(rfd, wfd, first=False):
+        if jailed:
+            b, t = jail(base, a.trash)
+            # SIGTERM (a newer link replaces this one): shut the link down, so serve ends as on a
+            # dropped link and a put in progress removes its temp file
+            signal.signal(signal.SIGTERM, lambda *_: _shutdown(rfd))
+            if first:  # in the jail: root never walks /work
+                sweep(Tree(JAIL_WORK, fsync=False, fd=os.dup(b)))
+            serve(base, a.trash, rfd, wfd, not a.no_fsync, a.timeout,
+                  fds={"base_fd": b, "trash_fd": t, "path_base": JAIL_WORK})
+        else:
+            serve(base, a.trash, rfd, wfd, not a.no_fsync, a.timeout)
+
     if a.stdio:
         # one process per link: another one may be in the middle of a put (it cleans up after
         # itself when its link ends or stalls)
-        return serve(base, a.trash, 0, 1, not a.no_fsync, a.timeout)
-    if os.path.isdir(base):
-        # the only agent process: temp files are of puts it never finished (killed, the VM stopped)
-        t = Tree(base, fsync=False)
-        try:
-            n = t.sweep_temp()
-        finally:
-            t.close()
-        if n:
-            sys.stderr.write("agent: removed %d temp files left by an earlier run\n" % n)
+        return run(0, 1)
+    if os.path.isdir(base) and not jailed:
+        sweep(Tree(base, fsync=False))
     if a.vsock is not None:
         ls = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
         ls.bind((socket.VMADDR_CID_ANY, a.vsock))
@@ -1360,6 +1664,8 @@ def agent_main(a):
         ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         ls.bind(a.unix)
     ls.listen(4)
+    if jailed:
+        return listen_jailed(ls, run)
     # one host process per VM: a new connection replaces the one before it, whose thread may be
     # waiting on a link the host already gave up on (shutdown wakes it; close would not)
     lock = threading.Lock()
@@ -1375,7 +1681,7 @@ def agent_main(a):
                     pass
             current[0] = c
 
-        def run(c=c):
+        def serve_thread(c=c):
             try:
                 serve(base, a.trash, c.fileno(), c.fileno(), not a.no_fsync, a.timeout)
             finally:
@@ -1384,7 +1690,51 @@ def agent_main(a):
                     if current[0] is c:
                         current[0] = None
 
-        threading.Thread(target=run, daemon=True).start()
+        threading.Thread(target=serve_thread, daemon=True).start()
+
+
+def _shutdown(fd):
+    try:
+        socket.socket(fileno=os.dup(fd)).shutdown(socket.SHUT_RDWR)
+    except OSError:
+        os._exit(143)  # not a socket (stdio): nothing to wake, end now
+
+
+def listen_jailed(ls, run):
+    """The listener stays root (vsock); each link is served by a jailed child, and only the child
+    holds the link (the host sees it close when the child ends). A new link replaces the one
+    before it: a SIGTERM makes that child shut its link down, clean up and exit."""
+    current = None  # the pid of the child serving the newest link
+    first = True  # its child sweeps the temp files (see agent_main)
+    while True:
+        c, _ = ls.accept()
+        while True:  # reap the children that ended (a reaped pid is never signalled again)
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if not pid:
+                break
+            if pid == current:
+                current = None
+        if current is not None:
+            sys.stderr.write("agent: a new link replaces the previous one\n")
+            try:
+                os.kill(current, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        pid = os.fork()
+        if pid == 0:
+            ls.close()
+            try:
+                run(c.fileno(), c.fileno(), first)
+            except BaseException as e:  # noqa: BLE001 - the child reports and ends, the listener stays
+                sys.stderr.write("agent: %s\n" % e)
+                os._exit(1)
+            os._exit(0)
+        c.close()
+        current = pid
+        first = False
 
 
 def manifest_main(a):
@@ -1401,6 +1751,9 @@ def main():
     g.add_argument("--base", required=True)
     g.add_argument("--trash", required=True)
     g.add_argument("--no-fsync", action="store_true")
+    j = g.add_mutually_exclusive_group()
+    j.add_argument("--jail", action="store_true", help="fail unless the agent can jail itself (the default as root on Linux)")
+    j.add_argument("--no-jail", action="store_true", help="as root: serve without the jail (tests only)")
     g.add_argument("--timeout", type=float, default=30.0,
                    help="seconds a frame or a file may stall (or the host not read) before the link is dropped")
     x = g.add_mutually_exclusive_group(required=True)
