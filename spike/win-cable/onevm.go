@@ -109,7 +109,7 @@ func cmdOnevm(args []string) error {
 	fs.IntVar(&o.hostPort, "host-port", 445, "a TCP port this host listens on (the containers must not reach it)")
 	setup := fs.Int("setup-timeout", 3600, "seconds for gw-setup.sh and zone-setup.sh (with zone-check.sh) together")
 	fs.IntVar(&o.idle, "idle", 60, "seconds of idle CPU sampling (0: skip)")
-	skip := fs.String("skip", "", "steps to skip: setup,folders,memreturn,trim,pause,direct,snapshot,balloon-snap,vhdx")
+	skip := fs.String("skip", "", "steps to skip: setup,folders,memreturn,trim,pause,direct,snapshot,mem-private,balloon-snap,vhdx")
 	fs.BoolVar(&o.fork, "fork", false, "openvmm.exe is the sekimore/openvmm fork: snapshot.vsock, trim.raw are PASS/FAIL")
 	fs.BoolVar(&o.balloon, "balloon", false, "give the zone VM --virtio-balloon (the fork's openvmm.exe; upstream rejects it)")
 	fs.Parse(args)

@@ -321,3 +321,43 @@ func TestReResult(t *testing.T) {
 		t.Error("a non-result line matched")
 	}
 }
+
+func TestBalloonCounters(t *testing.T) {
+	// inspect's pretty dump ({:#}); another device's errors counter must not be taken
+	dump := "{\n    chipset: {\n        errors: 99,\n    },\n" + strings.Repeat("    pad: 0,\n", 100) +
+		"    balloon: {\n        deflated_bytes: 0,\n        discarded_bytes: 1073741824,\n        errors: 0,\n" +
+		"        inflated_bytes: 0,\n        reported_bytes: 2147483648,\n        unsupported_bytes: 1073741824,\n    },\n}\n"
+	c := parseBalloonCounters(dump)
+	if c["reported_bytes"] != 2<<30 || c["discarded_bytes"] != 1<<30 || c["errors"] != 0 || c["unsupported_bytes"] != 1<<30 {
+		t.Errorf("parseBalloonCounters: %v", c)
+	}
+	if parseBalloonCounters("{ chipset: { errors: 3 } }") != nil {
+		t.Error("no balloon in the dump: nil")
+	}
+	got := counterDelta(map[string]uint64{"reported_bytes": 1 << 30}, c)
+	if !strings.Contains(got, "reported 2048 MiB (+1024)") || !strings.Contains(got, "errors 0 (+0)") {
+		t.Errorf("counterDelta: %s", got)
+	}
+	if counterDelta(nil, nil) != "no counters in openvmm's inspect output" {
+		t.Error("counterDelta without a dump")
+	}
+}
+
+func TestDiscardOutcomes(t *testing.T) {
+	log := "2026-12-22T10:00:00Z  INFO membacking: first guest memory discard of this kind outcome=Trimmed\n" +
+		"2026-12-22T10:00:01Z  INFO membacking: first guest memory discard of this kind outcome=Released\n" +
+		"2026-12-22T10:00:02Z  INFO membacking: outcome=Trimmed first guest memory discard of this kind\n"
+	if got := discardOutcomes(log); got != "Trimmed Released" {
+		t.Errorf("discardOutcomes: %q", got)
+	}
+	if discardOutcomes("INFO other outcome=Released\n") != "none logged" {
+		t.Error("an outcome on another line must not count")
+	}
+}
+
+func TestVmSpecPrivateMem(t *testing.T) {
+	s := vmSpec{Firmware: "f", Disks: []string{"d"}, Mem: "6G", Com1: "c", MemPriv: true}
+	if got := strings.Join(s.args(), " "); !strings.Contains(got, "--memory size=6G,shared=off") || strings.Contains(got, " -m ") {
+		t.Errorf("private memory args: %s", got)
+	}
+}

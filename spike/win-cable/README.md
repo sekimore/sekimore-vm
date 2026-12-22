@@ -138,7 +138,7 @@ to its gateway container. The guest scripts are spike/vz-wiring's (`gw-setup.sh`
   setup runs once per disk, so every run provisions both VMs again (the base image is reused).
 - The gw VM keeps OpenVMM's consomme NIC as its WAN (the gateway containers need the internet).
   The zone VM has no NIC; its only links are the two cables.
-- `-Skip folders,memreturn,trim,pause,direct,snapshot,balloon-snap,vhdx` skips probes. `-Skip setup` leaves out the
+- `-Skip folders,memreturn,trim,pause,direct,snapshot,mem-private,balloon-snap,vhdx` skips probes. `-Skip setup` leaves out the
   gateway and Incus setup; the rows that need the containers then FAIL.
 
 | Question | Rows in summary.md |
@@ -227,14 +227,20 @@ Run:
 | `snapshot.vsock.save`, `snapshot.vsock.restore` | the VM with vsock saves, and restores where it was (uptime past the save) |
 | `snapshot.vsock.reconnect` | a fresh vsock round trip over the control channel reads back a token written to the guest's `/run` before the save; the time is from openvmm's start |
 | `mem.return.zone` | after 1 GiB of page cache, `drop_caches` and `compact_memory` in the zone VM, openvmm's working set drops by at least half of what the guest freed within 60 s (INFO if the guest freed under 256 MiB) |
+| `mem.return.private` | the same in a zone-sized VM on private RAM (`--memory size=..,shared=off`), the only backing where `DiscardVirtualMemory` can release pages |
 | `mem.return.filebacked`, `mem.return.restored` | the same in a 2 GiB VM with file-backed RAM (`--memory size=..,file=..`), then in that VM restored from its snapshot |
 | `trim.raw` | after writing 1 GiB, deleting it and `fstrim /`, the allocated size of `disk.raw` drops by 768 MiB or more |
 
+- Each `mem.return.*` row also says why: working set and private bytes (commit) before and
+  after, so a working-set trim tells apart from a release; the balloon's counters
+  (`reported`, `discarded`, `unsupported`, `errors`, `inflated`, `deflated`) from `x -r` on
+  the REPL before and after; and the discard outcomes openvmm logged (`Released` =
+  `DiscardVirtualMemory`, `Reset` = `MEM_RESET`, `Trimmed` = only the working set trimmed).
 - INFO rows: `mem.return.*.balloon` (balloon device, driver bound, free page reporting
   feature bit, `CONFIG_PAGE_REPORTING`), `trim.raw.sparse` (the NTFS sparse flag of
   `disk.raw`), `snapshot.balloon.save` when a VM with the balloon cannot be saved.
   `trim.vhdx` stays INFO.
-- The probes other than `snapshot.balloon` boot without the balloon, so they compare with the
+- The probes other than `mem.return.private` and `snapshot.balloon` boot without the balloon, so they compare with the
   upstream runs.
 
 ## Paste back into Issue #2

@@ -25,6 +25,7 @@ type vmSpec struct {
 	Disks    []string // virtio-blk files, the first one boots
 	Mem      string   // e.g. 4G
 	MemFile  string   // file-backed guest RAM (needed by save-snapshot)
+	MemPriv  bool     // private guest RAM (--memory size=..,shared=off): DiscardVirtualMemory can release it
 	Restore  string   // a snapshot directory to restore from
 	Cpus     int
 	Vsock    string // --virtio-vsock-path; empty: no vsock device
@@ -48,6 +49,8 @@ func (s vmSpec) args() []string {
 		a = append(a, "--memory", s.Mem, "--restore", "path="+s.Restore+",kind=same-vm")
 	case s.MemFile != "":
 		a = append(a, "--memory", "size="+s.Mem+",file="+s.MemFile)
+	case s.MemPriv:
+		a = append(a, "--memory", "size="+s.Mem+",shared=off")
 	default:
 		a = append(a, "-m", s.Mem)
 	}
@@ -93,6 +96,7 @@ type vmProc struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	errPath string
+	outPath string
 	started time.Time
 	done    chan struct{}
 	mu      sync.Mutex
@@ -123,7 +127,7 @@ func startVM(s vmSpec, logBase string) (*vmProc, error) {
 		e.Close()
 		return nil, err
 	}
-	v := &vmProc{spec: s, cmd: cmd, stdin: in, errPath: logBase + ".err", started: time.Now(), done: make(chan struct{})}
+	v := &vmProc{spec: s, cmd: cmd, stdin: in, errPath: logBase + ".err", outPath: logBase + ".out", started: time.Now(), done: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
 		o.Close()

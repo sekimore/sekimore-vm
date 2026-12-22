@@ -312,6 +312,7 @@ func (o *onevm) memReturn(step, vm string, v *vmProc) {
 	}
 	time.Sleep(3 * time.Second)
 	ws0, pr0 := vmMem(v)
+	bc0 := v.balloonCounters()
 	out, code, err = o.ex(vm, "rm -f /var/tmp/sekivm-mem.bin; sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null; "+memFreeKB, 120*time.Second)
 	mf1, perr := parseKB(out)
 	if err != nil || code != 0 || perr != nil {
@@ -340,8 +341,129 @@ func (o *onevm) memReturn(step, vm string, v *vmProc) {
 	if st == "INFO" {
 		note = fmt.Sprintf("; the guest freed under %d MiB: nothing to judge", memMinFreed>>20)
 	}
-	o.m.row(step, st, "guest freed %d MiB (MemFree %d -> %d MiB) by drop_caches + compact; openvmm working set %d -> %d MiB (-%d MiB, want at least half of the freed), private %d -> %d MiB, %.0fs after%s",
-		freed>>20, mf0>>20, mf1>>20, ws0>>20, ws>>20, drop>>20, pr0>>20, pr>>20, time.Since(t0).Seconds(), note)
+	// why: what the balloon saw (its inspect counters) and how openvmm discarded (its log): a
+	// working set that drops while private (commit) stays is only a trim, not a release
+	el, eo := "", ""
+	if b, err := os.ReadFile(v.errPath); err == nil {
+		el = string(b)
+	}
+	if b, err := os.ReadFile(v.outPath); err == nil {
+		eo = string(b)
+	}
+	o.m.row(step, st, "guest freed %d MiB (MemFree %d -> %d MiB) by drop_caches + compact; openvmm working set %d -> %d MiB (-%d MiB, want at least half of the freed), private (commit) %d -> %d MiB, %.0fs after; balloon: %s; discard outcomes: %s%s",
+		freed>>20, mf0>>20, mf1>>20, ws0>>20, ws>>20, drop>>20, pr0>>20, pr>>20, time.Since(t0).Seconds(),
+		counterDelta(bc0, v.balloonCounters()), discardOutcomes(el+eo), note)
+}
+
+// the virtio-balloon device's inspect counters (the fork's), by name
+var balloonCounterNames = []string{"reported_bytes", "discarded_bytes", "unsupported_bytes", "errors", "inflated_bytes", "deflated_bytes"}
+
+var reInspectNum = regexp.MustCompile(`\b(reported_bytes|discarded_bytes|unsupported_bytes|errors|inflated_bytes|deflated_bytes)\s*:\s*(\d+)`)
+
+// parseBalloonCounters: the counters near reported_bytes in an inspect dump (its path in the
+// tree is not fixed, and other devices have an errors counter too: only the neighbourhood
+// of the balloon's own reported_bytes counts)
+func parseBalloonCounters(dump string) map[string]uint64 {
+	i := strings.LastIndex(dump, "reported_bytes")
+	if i < 0 {
+		return nil
+	}
+	lo, hi := max(i-800, 0), min(i+800, len(dump))
+	c := map[string]uint64{}
+	for _, m := range reInspectNum.FindAllStringSubmatch(dump[lo:hi], -1) {
+		n, _ := strconv.ParseUint(m[2], 10, 64)
+		c[m[1]] = n
+	}
+	return c
+}
+
+// balloonCounters: "x -r" (inspect, recursive) on the REPL; the dump goes to openvmm's stdout
+func (v *vmProc) balloonCounters() map[string]uint64 {
+	st, err := os.Stat(v.outPath)
+	if err != nil || v.repl("x -r") != nil {
+		return nil
+	}
+	off := st.Size()
+	var last int64 = -1
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
+		st, err := os.Stat(v.outPath)
+		if err != nil {
+			return nil
+		}
+		if st.Size() > off && st.Size() == last { // grown, then still for 500 ms: the dump is complete
+			break
+		}
+		last = st.Size()
+	}
+	b, err := os.ReadFile(v.outPath)
+	if err != nil || int64(len(b)) <= off {
+		return nil
+	}
+	return parseBalloonCounters(string(b[off:]))
+}
+
+// counterDelta: each counter after, and its change since before, in MiB for bytes
+func counterDelta(before, after map[string]uint64) string {
+	if after == nil {
+		return "no counters in openvmm's inspect output"
+	}
+	var out []string
+	for _, n := range balloonCounterNames {
+		a, ok := after[n]
+		if !ok {
+			continue
+		}
+		d := int64(a) - int64(before[n])
+		if strings.HasSuffix(n, "_bytes") {
+			out = append(out, fmt.Sprintf("%s %d MiB (%+d)", strings.TrimSuffix(n, "_bytes"), a>>20, d>>20))
+		} else {
+			out = append(out, fmt.Sprintf("%s %d (%+d)", n, a, d))
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+var reDiscard = regexp.MustCompile(`first guest memory discard of this kind.*?outcome=(\w+)|outcome=(\w+).*?first guest memory discard of this kind`)
+
+// discardOutcomes: openvmm logs the first discard of each kind: Released (DiscardVirtualMemory),
+// Reset (MEM_RESET), Trimmed (only the working set trimmed)
+func discardOutcomes(log string) string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range reDiscard.FindAllStringSubmatch(log, -1) {
+		k := m[1] + m[2]
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return "none logged"
+	}
+	return strings.Join(out, " ")
+}
+
+// memPrivate (the fork, with the balloon): the zone-sized VM on private guest RAM
+// (shared=off, no file), the only backing where DiscardVirtualMemory can release pages
+func (o *onevm) memPrivate() {
+	s := o.spec("zone", "mem-private")
+	s.MemPriv, s.Balloon = true, true
+	v, err := o.start(s, "mem-private")
+	if err != nil {
+		o.m.row("mem.return.private", "FAIL", "%v", err)
+		return
+	}
+	defer v.stop(20 * time.Second)
+	if !o.started(v, "mem.return.private.start") {
+		return
+	}
+	if _, err := o.waitCtl("zone", v, 300*time.Second); err != nil {
+		o.m.row("mem.return.private", "FAIL", "%v", err)
+		return
+	}
+	o.memReturn("mem.return.private", "zone", v)
+	o.ex("zone", "systemctl poweroff", 10*time.Second)
+	v.waitExit(120 * time.Second)
 }
 
 // ---- TRIM on the zone VM's own disk (a raw file, OpenVMM's disk_file backend) -----------------
@@ -473,6 +595,9 @@ func (o *onevm) probes() {
 	if !o.skip["snapshot"] {
 		o.snapshot(false)
 		o.snapshot(true)
+	}
+	if o.balloon && !o.skip["mem-private"] {
+		o.memPrivate()
 	}
 	if o.balloon && !o.skip["balloon-snap"] {
 		o.balloonSnap()
