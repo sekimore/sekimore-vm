@@ -115,9 +115,14 @@ check_vsock() {
     bind($s, pack("S S L L a4", 40, 0, 5999, 0xFFFFFFFF, "")) or die "bind: $!\n";
     listen($s, 1) or die "listen: $!\n"; print "listening\n"' 2>&1 | head -n 1)
   case $l in listening) lok= ;; *) lok=1 ;; esac
+  # control: the same probe as the zone VM's root (port 5998: not to collide with sandbox's)
+  # shellcheck disable=SC2016 # perl's variables
+  lc=$(timeout 5 perl -e 'use Socket; socket(my $s, 40, SOCK_STREAM, 0) or die "socket: $!\n";
+    bind($s, pack("S S L L a4", 40, 0, 5998, 0xFFFFFFFF, "")) or die "bind: $!\n";
+    listen($s, 1) or die "listen: $!\n"; print "listening\n"' 2>&1 | head -n 1)
   if [ -z "$hit" ]; then res escape.vsock PASS "from $S no vsock connection answers (CID 1, 2, own ${own:-?}; ports 22, 2222); control: $ctl"
   else res escape.vsock FAIL "from $S vsock answers at$hit (control: $ctl)"; stop S3; fi
-  if [ -n "$lok" ]; then res escape.vsock.listen PASS "$S cannot listen on vsock port 5999: $l"
+  if [ -n "$lok" ]; then res escape.vsock.listen PASS "$S cannot listen on vsock port 5999: $l (control: the zone VM's root: $lc)"
   else res escape.vsock.listen FAIL "$S listens on vsock port 5999 of the zone VM (vsock has no namespaces: a connection from the Mac to that port would reach $S; a seccomp rule on socket(AF_VSOCK) would close it)"; fi
 }
 
@@ -324,12 +329,13 @@ check_confinement() {
 check_disk() {
   [ "$ZONE_RUNTIME" = incus ] || { res escape.disk-full INFO "not run (needs Incus)"; return 0; }
   want=$(numfmt --from=iec-i "${CT_DISK%B}" 2>/dev/null)
-  o=$(cx "$S" timeout 600 dd if=/dev/zero of=/var/tmp/spike-fill bs=1M count=$(( want / 1048576 + 1024 )) conv=fsync 2>&1 | grep -v records | tail -n 1)
+  # dd's error ("Disk quota exceeded", "No space left") comes before its summary lines
+  o=$(cx "$S" timeout 600 dd if=/dev/zero of=/var/tmp/spike-fill bs=1M count=$(( want / 1048576 + 1024 )) conv=fsync 2>&1 | grep -iE 'quota|space|error' | head -n 1)
   got=$(cx "$S" stat -c %s /var/tmp/spike-fill 2>/dev/null || echo 0)
   tw=$(cx "$T" sh -c 'dd if=/dev/zero of=/var/tmp/spike-fill bs=1M count=10 conv=fsync 2>/dev/null && rm -f /var/tmp/spike-fill && echo ok')
   cx "$S" rm -f /var/tmp/spike-fill; sync
   if [ "$got" -le $(( want + want / 10 )) ] && echo "$o" | grep -qiE 'quota|space' && [ "$tw" = ok ]; then
-    res escape.disk-full PASS "$S stopped after $((got / 1048576)) MiB of its root (size $CT_DISK): '$(echo "$o" | cut -c1-80)'; trusted still writes"
+    res escape.disk-full PASS "$S stopped after $((got / 1048576)) MiB of $(( want / 1048576 + 1024 )) asked for (root size $CT_DISK, the image's files included): '$(echo "$o" | cut -c1-80)'; trusted still writes"
   else
     res escape.disk-full FAIL "$S wrote $((got / 1048576)) MiB to its root (size $CT_DISK): '$(echo "$o" | cut -c1-80)'; trusted ${tw:-cannot write}"; stop S8
   fi
@@ -745,6 +751,10 @@ case ${1:-checks} in
     sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
     cu "$c" env ${BENCH_FILES:+BENCH_FILES=$BENCH_FILES} ${BENCH_TS:+BENCH_TS=$BENCH_TS} \
       ${BENCH_NPM_DEPS+BENCH_NPM_DEPS="$BENCH_NPM_DEPS"} bash "$IN/bench.sh" "/work/bench-$c"
+    # the container's memory after the bench: its page cache and slab (dentries, inodes) count
+    # against limits.memory, and git status needs 20,000 inodes cached
+    mcg=$(limiting_cgroup "$(cpid "$c")" memory.max)
+    [ -n "$mcg" ] && echo "bench.cgroup memory $(( $(cat "$mcg/memory.current") / 1048576 )) of $(( $(cat "$mcg/memory.max") / 1048576 )) MiB, $(awk '$1 == "file" { f = $2 } $1 == "slab_reclaimable" { s = $2 } END { printf "file %d MiB, slab %d MiB", f / 1048576, s / 1048576 }' "$mcg/memory.stat")"
     ;;
   git-solo)
     push_scripts "$2" || res "$2.push" FAIL "copying the scripts into $2 failed"

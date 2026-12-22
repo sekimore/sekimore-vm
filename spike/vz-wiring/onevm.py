@@ -93,6 +93,22 @@ def bench(args):
         bdesc = "%s %s" % (base_name, fmt(b)) if b is not None else "%s no result" % base_name
         rows.append(("onevm.bench.%s" % key, "INFO", "%s: %s; %s (one container in its own VM)" % (
             WHAT[key], ", ".join(parts), bdesc)))
+    # every git status run and each container's memory after its bench, to tell noise from a cause
+    detail = []
+    for name, path in runs + [(base_name, base_path)]:
+        extra = {}
+        try:
+            with open(path) as f:
+                for line in f:
+                    k, _, v = line.strip().partition(" ")
+                    if k in ("bench.git-status.runs", "bench.cgroup"):
+                        extra[k] = v.strip()
+        except OSError:
+            continue
+        if extra:
+            detail.append("%s: runs %s; %s" % (name, extra.get("bench.git-status.runs", "?"), extra.get("bench.cgroup", "?")))
+    if detail:
+        rows.append(("onevm.bench.git-status.detail", "INFO", " | ".join(detail)))
     if bad:
         rows.append(("onevm.bench.same", "FAIL", "slower than one container on its VM's disk by more than x%.2f: %s" % (
             args.fail, ", ".join(bad + slow))))

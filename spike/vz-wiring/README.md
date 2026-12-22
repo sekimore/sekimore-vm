@@ -790,7 +790,7 @@ Refuses to run with `SHARE`, `SYNC`, `NAMES`, `MEM`, `HUMAN` or `SPIKE_WIRES`.
 | The zone VM routes nothing: no bridge, `ip_forward` 0; its kernel hardening sysctls | `zones.vm.no-bridge`, `zones.vm.sysctl` |
 | `/work`: `1000:1000` in both (not 65534), `nosuid,nodev` in both; trusted's inotify sees sandbox's writes; a mount sandbox makes under `/work` stays its own; no `mknod` (control: the zone VM's root can) | `zones.<c>.work.*`, `zones.work.inotify`, `zones.escape.work-mount`, `zones.escape.mknod` |
 | Kernel interfaces from sandbox's root: `core_pattern`, a VM sysctl, a cgroup v1 mount (`release_agent`), mounting the VM disk, module autoload, `dmesg`, kernel addresses (control: the zone VM's root) | `zones.escape.kernel` |
-| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); it cannot listen (`socket(AF_VSOCK)`, bind, listen: vsock has no namespaces) | `zones.escape.vsock*` |
+| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); it cannot listen (`socket(AF_VSOCK)`, bind, listen; control: the zone VM's root can): vsock has no namespaces, so each container gets a seccomp rule (`raw.seccomp`) that fails `socket(AF_VSOCK)` | `zones.escape.vsock*` |
 | Git under faults: `kill -9` of sandbox's git every 3 s while both stress, then fsck and the same status; a lock sandbox leaves forever (trusted fails at once, naming it); files root writes from a nested container of sandbox; trusted's `git status` p95 during an fsync storm in sandbox (within 3x) | `zones.git.kill*`, `zones.git.stale-lock`, `zones.git.nested-root-files`, `zones.git.fsync-storm` |
 | Restarts (`ZONE_RESTARTS`, 3): sandbox restarts while trusted runs git and ping (no failure, eth0 always its own wire's NIC); the Incus daemon restarts, both containers keep running | `zones.restart.*` |
 | Content in `/work` that trusted's tools run (git hooks, `core.fsmonitor`, `.vscode/`, `.envrc`): not defended, by decision | `zones.work.exec-content` (INFO) |
@@ -832,8 +832,10 @@ Choices:
   in a sparse loop file (`POOL_SIZE` 16GiB): its quotas enforce the root size, which the `dir`
   pool cannot without project quotas on the VM's ext4 (the first Mac run: `df` showed the whole
   disk). `/work` stays on the VM's ext4, with no quota: either container can fill it.
-- **AppArmor and seccomp stay at Incus's defaults** (`zones.<c>.confined`: an enforced profile and a
-  seccomp filter on each init). What nesting relaxes: the AppArmor profile allows the mounts a
+- **AppArmor and seccomp stay at Incus's defaults, plus one seccomp rule**: `socket(AF_VSOCK)` fails
+  (vsock has no namespaces: a listener in a container would be on the zone VM's ports).
+  `zones.<c>.confined`: an enforced profile and a
+  seccomp filter on each init. What nesting relaxes: the AppArmor profile allows the mounts a
   nested runtime makes (proc, sysfs, overlay, bind) and stacked profiles; `/proc` and `/sys` are
   mounted so that docker can mount its own; mknod (of the devices docker needs) and setxattr
   (`trusted.overlay.*`) are done by incusd on the container's behalf.

@@ -52,7 +52,8 @@ onevm_run() {
     rsh spike-zone "sudo cat /var/lib/incus/security/apparmor/profiles/incus-$_c" > "$R/onevm/apparmor-$_c.txt" 2>&1
     rsh spike-zone "sudo cat /run/incus/$_c/lxc.conf" > "$R/onevm/lxc-$_c.conf" 2>&1
   done
-  for _c in sandbox trusted solo; do
+  # trusted first: in two Mac runs the second container's git status was the slow one
+  for _c in trusted sandbox solo; do
     _h=spike-zone; [ "$_c" = solo ] && _h=spike-solo
     note "   bench in $_c"
     rsh "$_h" "sudo timeout ${ONEVM_BENCH_TIMEOUT:-1800} bash /opt/spike/onevm/zone-check.sh bench $_c" > "$R/onevm/bench-$_c.txt" 2>&1

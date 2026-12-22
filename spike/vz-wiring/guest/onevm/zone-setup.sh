@@ -24,13 +24,13 @@ fail() { res "$1" FAIL "$2"; exit 1; }
 say "$SPIKE_VM.boot uptime=$(up)"
 
 modprobe vmw_vsock_virtio_transport 2>/dev/null
-systemd-run --unit=spike-vsock-22 -p Restart=always socat VSOCK-LISTEN:22,fork,reuseaddr TCP:127.0.0.1:22 >/dev/null 2>&1
+systemd-run --unit=spike-vsock-22 -p Restart=always -p RestartSec=1 -p StartLimitIntervalSec=0 socat VSOCK-LISTEN:22,fork,reuseaddr TCP:127.0.0.1:22 >/dev/null 2>&1
 if [ "$DEV_VSOCK" = 1 ]; then
   # Remote-SSH: vsock 2222 -> 127.0.0.1:2222 here -> Incus proxy device -> sshd in sandbox
-  systemd-run --unit=spike-vsock-2222 -p Restart=always socat VSOCK-LISTEN:2222,fork,reuseaddr TCP:127.0.0.1:2222 >/dev/null 2>&1
+  systemd-run --unit=spike-vsock-2222 -p Restart=always -p RestartSec=1 -p StartLimitIntervalSec=0 socat VSOCK-LISTEN:2222,fork,reuseaddr TCP:127.0.0.1:2222 >/dev/null 2>&1
 fi
-# (judged once the containers are up: in the first Mac run the units were not active within 10 s
-# here, yet ssh over vsock worked later)
+# (socat exits while the vsock transport is not up yet; with the default start limit systemd gave
+# up for good in a Mac run: retried every second, without a limit. Judged once the containers are up)
 vsock_row() {
   _u=spike-vsock-22; [ "$DEV_VSOCK" = 1 ] && _u="$_u spike-vsock-2222"
   # shellcheck disable=SC2086 # two unit names
@@ -120,6 +120,12 @@ mkdir -p /srv/work /var/lib/spike-vm-canary
 chown "$DEV_UID:$DEV_UID" /srv/work
 idmap=${ZONE_IDMAP:-isolated}
 onoff() { [ "$idmap" = isolated ] && echo true || echo false; }
+# No vsock in any container: vsock has no namespaces, so a listener in a container would be on
+# the zone VM's ports, where the Mac connects (ssh). socket(AF_VSOCK = 40) fails with
+# EAFNOSUPPORT (97), as on a kernel without vsock; nested containers inherit the filter.
+# (LXC's seccomp syntax, appended to Incus's own policy.)
+VSOCK_DENY='socket errno 97 [0,40,SCMP_CMP_EQ]'
+
 for spec in $ZONE_CONTAINERS; do
   IFS=, read -r c mac n <<EOF
 $spec
@@ -130,7 +136,8 @@ EOF
   incus init spike-zone "$c" -c security.nesting=true \
     -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
     -c security.idmap.isolated="$(onoff)" -c security.guestapi=false \
-    -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" >/dev/null \
+    -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
+    -c raw.seccomp="$VSOCK_DENY" >/dev/null \
     || fail "$c.init" "incus init $c failed"
   incus config device override "$c" root size="$CT_DISK" >/dev/null 2>/tmp/spike-quota.err \
     || res "$c.disk-quota" INFO "root size $CT_DISK not set: $(tail -n 1 /tmp/spike-quota.err | cut -c1-160)"

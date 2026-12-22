@@ -40,6 +40,7 @@ times() {
   done
   # shellcheck disable=SC2086 # a list of numbers
   echo "bench.$_k $(median $_v)"
+  echo "bench.$_k.runs$_v"
 }
 nothing() { :; }
 no_modules() { rm -rf node_modules; }

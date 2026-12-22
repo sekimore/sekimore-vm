@@ -77,6 +77,19 @@ class Bench(unittest.TestCase):
         self.assertIn("trusted no result", r["onevm.bench.wt-add"][1])
         self.assertEqual(r["onevm.bench.same"][0], "INFO")
 
+    def test_git_status_runs_and_memory_are_shown(self):
+        extra = {"git-status.runs": "0.013 0.040 0.039", "cgroup": "memory 900 of 1536 MiB, file 600 MiB, slab 120 MiB"}
+        r = self.rows(dict(BASE, **extra), BASE)
+        st, d = r["onevm.bench.git-status.detail"]
+        self.assertEqual(st, "INFO")
+        self.assertIn("sandbox: runs 0.013 0.040 0.039; memory 900 of 1536 MiB, file 600 MiB, slab 120 MiB", d)
+        self.assertNotIn("trusted", d)  # no such lines: not listed
+        # the extra lines are not bench keys: the judgement is unchanged
+        self.assertEqual(r["onevm.bench.same"][0], "PASS")
+
+    def test_no_detail_row_without_runs(self):
+        self.assertNotIn("onevm.bench.git-status.detail", self.rows(BASE, BASE))
+
     def test_missing_base_file(self):
         s = bench_file(self.d, "s", BASE)
         rc, rows = run(["bench", "--run", "sandbox=" + s, "--base", "solo=" + os.path.join(self.d, "nope")])
