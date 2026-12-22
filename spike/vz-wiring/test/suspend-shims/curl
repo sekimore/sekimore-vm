@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stand-in for curl in the zone VM (SUSPEND=1 in dry-run.sh): the gateway lets the allowed domain through
+case "$*" in *"https://pypi.org/"*) printf 200 ;; *) echo "curl stand-in: unexpected $*" >&2; exit 6 ;; esac

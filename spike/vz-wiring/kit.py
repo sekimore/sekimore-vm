@@ -9,7 +9,7 @@ Runs on the macOS system python3 (3.9), standard library only.
   kit.py listen ADDR PORT
   kit.py gvproxy-config --sock S --token F --log-file F
   kit.py gvproxy-addrs   192.168.127.1 192.168.127.2 192.168.127.254 (gateway, gw VM, host)
-  kit.py launch --work W --vfkit PATH [--wan-sock S] [--balloon-vfkit PATH]
+  kit.py launch --work W --vfkit PATH [--wan-sock S] [--balloon-vfkit PATH] [--suspend-vfkit PATH]
   kit.py vms      gw app-a app-b ...
   kit.py wires    a:1 b:2 ... (wire:N, LAN 10.100.N.0/24)
 
@@ -26,7 +26,11 @@ one's VirtualMachine process to run/<vm>.xpc.
 ONEVM=1 (env, Issue #29): no app VMs; the zone VM gets wires a (its sandbox container) and b (its
 trusted container), the solo VM wire c (one container: the baseline); guest/onevm/ and ONEVM's
 env; wire b's gateway also allows TRUSTED_ONLY; the VirtualMachine processes are recorded as with
-MEM=1.
+MEM=1. SUSPEND=1 (env, Issue #26): app-a runs the patched
+vfkit (--suspend-vfkit, vfkit-suspend.patch) with its REST socket run/app-a-rest.sock (POST
+/vm/save), its machine identifier in vm/app-a/machine-id and no virtio-rng (tart leaves the
+entropy device out of a VM it suspends; SUSPEND_RNG=1 keeps it); the launcher records each VM's
+VirtualMachine process as MEM=1 does.
 
 The gw VM's WAN NIC (Issue #12) is either gvproxy's user-space NAT (launch --wan-sock: vfkit
 virtio-net,unixSocketPath= to gvproxy's unixgram socket) or vz NAT (no --wan-sock).
@@ -35,6 +39,12 @@ The launcher is the one parent of every vfkit. A cable is one socketpair(AF_UNIX
 one end goes to the gw VM's vfkit as virtio-net fd=, the other to the app VM's vfkit. It starts
 the gw VM at once and the app VMs when run.sh creates run/start-apps; until then it holds the
 app ends of the cables. SIGTERM / SIGINT / SIGHUP stop every VM.
+
+SUSPEND=1: the launcher keeps its own copy of app-a's cable end. When app-a's vfkit has exited
+after a save and run/restore-app-a holds the path of the saved state, it starts app-a again with
+the same arguments (no ",create" on the EFI variable store), --restore-from that path and the same
+cable end, so the gw VM's NIC never sees a new cable. While app-a is suspended the launcher reads
+and drops what the gw VM sends on that cable (a cable with nobody at the far end).
 """
 
 import argparse
@@ -70,6 +80,9 @@ MEM = os.environ.get("MEM") == "1"
 MEM_BALLOON_VM = "app-a"   # virtio-balloon (and free page reporting, if vz offers it)
 MEM_CONTROL_VM = "app-b"   # nothing: what the host keeps today
 MEM_SMALL_VM = "app-c"     # less memory, swap on zram in the guest
+# SUSPEND=1 (Issue #26): the zone VM that is suspended and resumed
+SUSPEND = os.environ.get("SUSPEND") == "1"
+SUSPEND_VM = "app-a"
 # the macOS process that holds a vz VM's memory (one per VM, child of launchd)
 XPC_PATTERN = "com.apple.Virtualization.VirtualMachine"
 # HUMAN=1 (Issue #9): wire b is the human VM's; its gateway also allows the person's domains
@@ -144,6 +157,10 @@ def vm_wires(vm):
 
 def sock_path(work, vm, port):
     return os.path.join(work, "run", "%s-%d.sock" % (vm, port))
+
+
+def restore_trigger(work, vm):
+    return os.path.join(work, "run", "restore-%s" % vm)
 
 
 def rest_sock(work, vm):
@@ -401,9 +418,10 @@ def gvproxy_config(sock, token, log_file):
     }
 
 
-def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit=""):
+def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit="", suspend_vfkit="", restore=""):
     """nic_fds: [(mac, fd or None)] in NIC order; None is the WAN: gvproxy's socket (wan_sock)
-    or else vz NAT. balloon_vfkit (MEM=1): the patched vfkit for the balloon VM."""
+    or else vz NAT. balloon_vfkit (MEM=1): the patched vfkit for the balloon VM. suspend_vfkit
+    (SUSPEND=1): the patched vfkit for the VM that is suspended; restore: its saved state."""
     d = os.path.join(work, "vm", vm)
     is_gw = vm == "gw"
     cpus = os.environ.get("GW_CPUS" if is_gw else "APP_CPUS", "2")
@@ -413,8 +431,12 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit=""):
     balloon = MEM and vm == MEM_BALLOON_VM
     if balloon and balloon_vfkit:
         vfkit = balloon_vfkit
+    suspend = SUSPEND and vm == SUSPEND_VM
+    if suspend and suspend_vfkit:
+        vfkit = suspend_vfkit
+    # ",create" overwrites the store: a restore keeps the one the saved VM booted with
     argv = [vfkit, "--cpus", cpus, "--memory", mem,
-            "--bootloader", "efi,variable-store=%s,create" % os.path.join(d, "efi-vars"),
+            "--bootloader", "efi,variable-store=%s%s" % (os.path.join(d, "efi-vars"), "" if restore else ",create"),
             "--device", "virtio-blk,path=%s" % os.path.join(d, "disk.raw"),
             "--device", "virtio-blk,path=%s" % os.path.join(d, "seed.iso")]
     for mac, fd in nic_fds:
@@ -425,8 +447,9 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit=""):
             argv += ["--device", "virtio-net,nat,mac=%s" % mac]
         else:
             argv += ["--device", "virtio-net,fd=%d,mac=%s" % (fd, mac)]
-    argv += ["--device", "virtio-serial,logFilePath=%s" % os.path.join(d, "serial.log"),
-             "--device", "virtio-rng"]
+    argv += ["--device", "virtio-serial,logFilePath=%s" % os.path.join(d, "serial.log")]
+    if not suspend or os.environ.get("SUSPEND_RNG") == "1":
+        argv += ["--device", "virtio-rng"]
     for port in vsock_ports(vm):
         # connect: the host connects to the unix socket, vfkit connects to the guest's port.
         argv += ["--device", "virtio-vsock,port=%d,socketURL=%s,connect" % (port, sock_path(work, vm, port))]
@@ -440,6 +463,12 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit=""):
         argv += ["--device", "virtio-balloon"]
         if balloon_vfkit:
             argv += ["--restful-uri", "unix://" + rest_sock(work, vm)]
+    if suspend and suspend_vfkit:
+        # the patched vfkit (vfkit-suspend.patch): POST /vm/save on its REST socket; the same
+        # machine identifier at every start, which a restore needs
+        argv += ["--restful-uri", "unix://" + rest_sock(work, vm), "--machine-id", os.path.join(d, "machine-id")]
+        if restore:
+            argv += ["--restore-from", restore]
     if os.environ.get("SPIKE_GUI") == "1":
         argv += ["--device", "virtio-gpu,width=1024,height=768",
                  "--device", "virtio-input,keyboard", "--gui"]
@@ -456,7 +485,7 @@ def xpc_pids():
 
 
 def record_xpc(run, vm, before, proc, claimed, timeout=30):
-    """MEM=1: the VirtualMachine process that appeared after starting this VM's vfkit (VMs are
+    """MEM=1, SUSPEND=1: the VirtualMachine process that appeared after starting this VM's vfkit (VMs are
     started one at a time) -> run/<vm>.xpc and claimed. Nothing is written when none or several
     appear (False)."""
     deadline = time.time() + timeout
@@ -491,6 +520,28 @@ def cable():
     return a, b
 
 
+def drain(s):
+    """Reads and drops every frame waiting on the socket s, without blocking (MSG_DONTWAIT: the
+    socket's own flags stay as they are, its other copies are a vfkit's): the count."""
+    n = 0
+    while n < 100000:
+        try:
+            s.recv(65536, socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            break
+        except OSError:
+            break
+        n += 1
+    return n
+
+
+def unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 def log(msg):
     sys.stdout.write("%s kit.py: %s\n" % (time.strftime("%H:%M:%S"), msg))
     sys.stdout.flush()
@@ -502,6 +553,11 @@ def launch(args):
     os.makedirs(run, exist_ok=True)
     go = os.path.join(run, "start-apps")
     cables = {w: cable() for w in WIRES}  # (gw end, app end)
+    # SUSPEND=1: the launcher's own copy of the suspended VM's cable end, for its restarts
+    held = {}
+    if SUSPEND and SUSPEND_VM in vm_names():
+        held[SUSPEND_VM] = cables[SUSPEND_VM.split("-", 1)[1]][1].dup()
+    dropped = {}
     stop = []
 
     def on_signal(signum, _frame):
@@ -512,19 +568,22 @@ def launch(args):
         signal.signal(s, on_signal)
 
     procs = {}
-    claimed = set()  # MEM=1: VirtualMachine processes recorded for earlier VMs
+    claimed = set()  # MEM=1, SUSPEND=1, ONEVM=1: VirtualMachine processes recorded for earlier VMs
     xpc_lost = []
+    track = MEM or SUSPEND or ONEVM
 
-    def start(vm):
+    def start(vm, restore=""):
         if vm == "gw":
             ends = [(MAC_WAN, None)] + [(mac_gw(w), cables[w][0]) for w in WIRES]
+        elif restore:
+            ends = [(mac_app(vm.split("-", 1)[1]), held[vm])]
         else:
             ends = [(mac_app(w), cables[w][1]) for w in vm_wires(vm)]
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
         fds = [fd for _, fd in nic_fds if fd is not None]
-        argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock, args.balloon_vfkit)
-        before = (xpc_pids() | claimed) if MEM or ONEVM else set()
-        with open(os.path.join(run, vm + ".cmd"), "w") as f:
+        argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock, args.balloon_vfkit, args.suspend_vfkit, restore)
+        before = (xpc_pids() | claimed) if track else set()
+        with open(os.path.join(run, vm + ".cmd"), "w" if not restore else "a") as f:
             f.write(" ".join(argv) + "\n")
         out = open(os.path.join(run, vm + ".vfkit.log"), "ab")
         p = subprocess.Popen(argv, pass_fds=fds, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
@@ -532,12 +591,12 @@ def launch(args):
         procs[vm] = p
         with open(os.path.join(run, vm + ".pid"), "w") as f:
             f.write("%d\n" % p.pid)
-        # The child has its own copies now.
+        # The child has its own copies now (the launcher keeps its copy of a held end).
         for _, s in ends:
-            if s is not None:
+            if s is not None and not restore:
                 s.close()
-        log("started %s pid %d fds %s" % (vm, p.pid, fds))
-        if MEM or ONEVM:
+        log("%s %s pid %d fds %s" % ("restored" if restore else "started", vm, p.pid, fds))
+        if track:
             if xpc_lost:
                 log("%s: not looking for its VirtualMachine process (an earlier VM's was not found)" % vm)
             elif not record_xpc(run, vm, before, p, claimed):
@@ -556,6 +615,25 @@ def launch(args):
             if vm not in exited and p.poll() is not None:
                 exited.add(vm)
                 log("%s exited with %d" % (vm, p.returncode))
+        for vm in held:
+            if vm not in exited:
+                continue
+            # suspended (or stopped): drop what the gw VM sends, then restart when asked
+            dropped[vm] = dropped.get(vm, 0) + drain(held[vm])
+            trig = restore_trigger(work, vm)
+            if os.path.exists(trig):
+                state = read(trig).decode().strip()
+                os.unlink(trig)
+                if not state:
+                    # an empty path would boot it fresh: a new store and a closed cable end
+                    log("%s: %s is empty, not restored" % (vm, trig))
+                    continue
+                log("%s: restore from %s (%d frames from the gw VM dropped while it was down)" % (vm, state, dropped.pop(vm, 0)))
+                for port in vsock_ports(vm):
+                    unlink_quiet(sock_path(work, vm, port))  # a vfkit killed hard leaves them
+                unlink_quiet(rest_sock(work, vm))
+                exited.discard(vm)
+                start(vm, restore=state)
         if len(exited) == len(procs) and (not pending or "gw" in exited):
             break
         time.sleep(0.5)
@@ -595,6 +673,7 @@ def main():
     lp.add_argument("--vfkit", required=True)
     lp.add_argument("--wan-sock", default="")
     lp.add_argument("--balloon-vfkit", default="")
+    lp.add_argument("--suspend-vfkit", default="")
     gc = sub.add_parser("gvproxy-config")
     for a in ("--sock", "--token", "--log-file"):
         gc.add_argument(a, required=True)

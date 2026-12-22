@@ -322,6 +322,82 @@ check "mem: not together with SYNC=1" '[ $rc12 = 1 ] && grep -q "MEM=1 runs alon
 set +e; MEM=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/out13.log" 2>&1; rc13=$?; set -e
 check "mem: not together with NAMES=1" '[ $rc13 = 1 ] && grep -q "MEM=1 runs alone" "$tmp/out13.log"'
 
+# SUSPEND=1 (Issue #26), one app VM: vfkit-suspend.patch is applied to the stand-in source tree
+# (extended with the old side of its hunks) and built with shims/go; app-a's stand-in vfkit saves
+# (state file, SIGSTOP of the real guest agent behind its vsock proxy, exit) and the launcher
+# restores it from the file on the same cable end; test/fake-vm-exec.sh stands in for ssh
+bash "$kit/run.sh" clean > /dev/null 2>&1
+python3 - "$kit/vfkit-suspend.patch" "$vs" <<'PY'
+import os, re, sys
+# each file the patch changes: the old side of its hunks, one after the other (patch finds them by
+# their context; the line numbers do not matter). rest.go: the MEM=1 stand-in already has them.
+cur, out = None, {}
+for ln in open(sys.argv[1]).read().split("\n"):
+    m = re.match(r"^--- a/(\S+)", ln)
+    if m:
+        cur = m.group(1)
+        continue
+    if cur is None or ln.startswith("+++ ") or ln.startswith("@@"):
+        continue
+    if ln.startswith(" ") or ln.startswith("-"):
+        out.setdefault(cur, []).append(ln[1:])
+for f, lines in out.items():
+    p = os.path.join(sys.argv[2], f)
+    if f == "pkg/rest/rest.go" or not lines:
+        continue
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+PY
+tar -czf "$tmp/dl/v0.6.4.tar.gz" -C "$tmp/vfkit-src" vfkit-0.6.4
+vf_sum=$(sha256sum "$tmp/dl/v0.6.4.tar.gz" | cut -d' ' -f1)
+sv=$tmp/suspend-vm
+mkdir -p "$sv/work/repo"
+echo hello > "$sv/work/repo/README"
+fx=$here/fake-vm-exec.sh
+set +e
+FAKE_NO_SPIKE_LOG=1 SUSPEND=1 MEM_VFKIT_SHA256=$vf_sum FAKE_SYNC_BASE="$sv/work" SUSPEND_VM_ROOT="$sv/work" \
+  SUSPEND_VM_EXEC="$fx vm" SUSPEND_VM_ROOT_EXEC="$fx root" SUSPEND_DEV_EXEC="$fx dev" SUSPEND_VM_SYNC="$kit/guest/sync/sync.py" \
+  SUSPEND_HOLD=4 SUSPEND_CLOCK_WAIT=1 bash "$kit/run.sh" < /dev/null > "$tmp/outs.log" 2>&1
+rcs=$?
+set -e
+pkill -KILL -f "sync.py agent --unix $W/run/" 2>/dev/null || true
+SS=$(find "$RS" -name summary.md | sort | tail -1)
+RSS=$(dirname "$SS")
+sb=$(find "$W/bin" -name "vfkit-suspend-v0.6.4-*" 2>/dev/null | head -n 1)
+check "suspend: exit 0, title and paste line name Issue #26" '[ $rcs = 0 ] && grep -q "^# sekimore-vm spike: suspend and resume a zone VM (Issues #3, #7, #26)" "$SS" && grep -q "into Issue #26" "$tmp/outs.log"'
+check "suspend: one wire, app-a only" 'grep -q "^| prereq.memory | INFO | VMs 5120 MiB (1 app VMs)" "$SS" && [ ! -e "$RSS/vfkit-app-b.cmd" ]'
+check "suspend: vfkit built from the patched source" '[ -x "$sb" ] && grep -q "^| suspend.vfkit | PASS | vfkit v0.6.4 + vfkit-suspend.patch (built in [0-9]*s with go1.25.6)" "$SS" && grep -q "patching file pkg/rest/vf/save.go" "$RSS/suspend-vfkit-build.log"'
+check "suspend: app-a runs it with the REST socket and its machine id, no virtio-rng; gw stock" 'head -n 1 "$RSS/vfkit-app-a.cmd" | grep -q "^$sb .*--restful-uri unix://$W/run/app-a-rest.sock --machine-id $W/vm/app-a/machine-id" && ! head -n 1 "$RSS/vfkit-app-a.cmd" | grep -q "virtio-rng\|restore-from" && grep -q "virtio-rng" "$RSS/vfkit-gw.cmd" && ! grep -q "^$sb" "$RSS/vfkit-gw.cmd"'
+check "suspend: the restores keep the EFI store and the machine id" '[ $(grep -c -- "--restore-from $W/vm/app-a/suspend.vzstate" "$RSS/vfkit-app-a.cmd") = 2 ] && ! grep -- "--restore-from" "$RSS/vfkit-app-a.cmd" | grep -q "efi-vars,create" && head -n 1 "$RSS/vfkit-app-a.cmd" | grep -q "efi-vars,create"'
+check "suspend: the launcher restored app-a twice on the same cable end" '[ $(grep -c "restored app-a pid" "$RSS/launcher.log") = 2 ] && [ $(grep -o "mac 02:5e:c0:00:01:02 ok (inode [0-9]*)" "$RSS/vfkit-app-a.log" | sort -u | wc -l) = 1 ] && [ $(grep -c "mac 02:5e:c0:00:01:02 ok" "$RSS/vfkit-app-a.log") = 3 ]'
+check "suspend: the launcher reports the frames from the gw VM it dropped while app-a was down" 'grep -q "frames from the gw VM dropped while it was down" "$RSS/launcher.log"'
+check "suspend: validate, sync start, nested start" 'grep -q "^| suspend.validate | PASS |" "$SS" && grep -q "^| suspend.sync.start | PASS |" "$SS" && grep -q "^| suspend.nested.start | PASS |" "$SS"'
+for c in 1 2; do
+  check "suspend: cycle $c rows" 'for r in sync.before save memory resume clock.corrected wire ssh.dev vsock.sync sync docker nested.wire; do grep -q "^| suspend.c'$c'.$r | PASS |" "$SS" || { echo "  no PASS for suspend.c'$c'.$r"; exit 1; }; done'
+done
+check "suspend: state file size, the process gone, ready time" 'grep -q "^| suspend.c1.state-file | INFO | 3 MiB for a VM of 3072 MiB (guest used 812 MiB before)" "$SS" && grep -q "^| suspend.c2.memory | PASS | the VirtualMachine process (pid [0-9]*, footprint 1463 MB before) exited" "$SS" && grep -q "^| suspend.c1.resume | PASS | ready (a new ssh over vsock) [0-9.]*s after the restore was asked; vz: restored in 812 ms, resumed in 3 ms" "$SS"'
+check "suspend: while suspended no ssh; the old session ends" 'grep -q "^| suspend.c1.suspended.ssh | INFO | a new ssh while suspended: fails (rc 255)" "$SS" && grep -q "^| suspend.c2.ssh.existing | INFO | the ssh session opened before the suspend ended with rc 255" "$SS"'
+check "suspend: the host changes made while suspended are in the VM, once" '[ "$(cat "$sv/work/suspend/c2/host-during-3.txt")" = "c2 host-during 3" ] && [ ! -e "$sv/work/suspend/c1/host-before-2.txt" ] && ! find "$sv/work" "$W/sync/app-a" -name "*.sync-conflict-*" | grep -q .'
+check "suspend: no FAIL rows" '! grep -q "^| [^|]* | FAIL |" "$SS"'
+check "suspend: no sync check, no host process left" '! grep -q "^| sync\.\(initial\|conflict\)" "$SS" && ! pgrep -f "folders.py run --config $W/" >/dev/null && ! pgrep -f "suspend_check.py --work $W" >/dev/null'
+# vz says no: the run stops right after the app VMs start, before the guest setup
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e
+FAKE_NO_SPIKE_LOG=1 SUSPEND=1 MEM_VFKIT_SHA256=$vf_sum FAKE_SYNC_BASE="$sv/work" \
+  FAKE_SAVE_SUPPORT="no: Error Domain=VZErrorDomain Code=2 \\\"Invalid virtual machine configuration.\\\"" \
+  bash "$kit/run.sh" < /dev/null > "$tmp/outs5.log" 2>&1
+rcs5=$?
+set -e
+pkill -KILL -f "sync.py agent --unix $W/run/" 2>/dev/null || true
+SS5=$(find "$RS" -name summary.md | sort | tail -1)
+check "suspend: vz refuses to save: FAIL row with its error, stopped before the guest setup" '[ $rcs5 = 1 ] && [ "$SS5" != "$SS" ] && grep -q "^| suspend.validate | FAIL | vz: no: Error Domain=VZErrorDomain Code=2" "$SS5" && ! grep -q "^| app-a.done |" "$SS5" && ! grep -q "^| suspend.c1" "$SS5"'
+set +e; SUSPEND=1 SYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outs2.log" 2>&1; rcs2=$?
+SUSPEND=1 MEM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outs3.log" 2>&1; rcs3=$?
+SUSPEND=1 FAKE_MACOS=13.6 bash "$kit/run.sh" < /dev/null > "$tmp/outs4.log" 2>&1; rcs4=$?; set -e
+check "suspend: refused together with SYNC=1 and MEM=1" '[ $rcs2 = 1 ] && grep -q "SUSPEND=1 runs alone (not with SYNC=1)" "$tmp/outs2.log" && [ $rcs3 = 1 ] && grep -q "SUSPEND=1 runs alone (not with MEM=1)" "$tmp/outs3.log"'
+check "suspend: refused before macOS 14" '[ $rcs4 = 1 ] && grep -q "SUSPEND=1 needs macOS 14 or newer" "$tmp/outs4.log"'
+
 # HUMAN=1 (Issue #9): stand-ins for the three VMs: a local directory as the agent's work folder
 # (sh -c), test/human-shims/docker for the build VM's and the human VM's docker
 bash "$kit/run.sh" clean > /dev/null 2>&1
@@ -387,6 +463,8 @@ for m in MEM HUMAN SHARE SYNC NAMES; do
 done
 set +e; ONEVM=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outo-w.log" 2>&1; rcow=$?; set -e
 check "onevm: refused with SPIKE_WIRES" '[ $rcow = 1 ] && grep -q "ONEVM=1 uses wires a, b and c" "$tmp/outo-w.log"'
+set +e; SUSPEND=1 ONEVM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx1.log" 2>&1; rcx1=$?; set -e
+check "onevm: refused together with SUSPEND=1" '[ $rcx1 = 1 ] && grep -q "SUSPEND=1 runs alone (not with ONEVM=1)" "$tmp/outx1.log"'
 
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
@@ -395,6 +473,7 @@ set +e; SPIKE_WORK=$tmp/notours bash "$kit/run.sh" clean > /dev/null 2>&1; set -
 check "clean refuses a dir without the marker" '[ -f "$tmp/notours/keep" ]'
 
 if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null; echo "--- names FAIL rows"; cat "$tmp/names-fails.txt" 2>/dev/null
-  echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null; fi
+  echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null
+  echo "--- SUSPEND=1 summary"; cat "$SS" 2>/dev/null; echo "--- SUSPEND=1 run.sh output (tail)"; tail -n 60 "$tmp/outs.log" 2>/dev/null; fi
 echo "dry run: $fails failed"
 [ $fails = 0 ]
