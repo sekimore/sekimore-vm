@@ -222,17 +222,31 @@ function Find-OpenVmm([string]$given, [string]$cpuArch) {
     if (-not (Test-Path -PathType Leaf $given)) { Die "no file $given (-OpenVmm)" }
     return (Resolve-Path $given).Path
   }
-  $onPath = Get-Command openvmm.exe -ErrorAction SilentlyContinue
+  $onPath = Get-Command openvmm.exe -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($onPath) { return $onPath.Source }
   $prefix = @{ amd64 = 'x64'; arm64 = 'aarch64' }[$cpuArch]
+  # the Downloads folder may be moved (OneDrive): the shell's own entry, else the profile's
   $dl = Join-Path $env:USERPROFILE 'Downloads'
+  try {
+    $sf = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop
+    $v = $sf.'{374DE290-123F-4565-9164-39C4925E467B}'
+    if ($v) { $v = [Environment]::ExpandEnvironmentVariables($v); if (Test-Path $v) { $dl = $v } }
+  } catch { }
   $unpacked = Join-Path $Work 'openvmm'
-  $zips = @(Get-ChildItem -Path $dl -Filter "$prefix-windows-openvmm*.zip" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
-  if ($zips.Count -gt 0) {
-    $dst = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($zips[0].Name))
-    if (-not (Test-Path $dst)) {
-      Note "unpacking $($zips[0].FullName)"
-      Expand-Archive -Path $zips[0].FullName -DestinationPath $dst -Force
+  $zip = Get-ChildItem -Path $dl -Filter "$prefix-windows-openvmm*.zip" -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if ($zip) {
+    # unpacked into a fresh folder, renamed into place whole; redone when the zip changes
+    $dst = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($zip.Name))
+    $stamp = "$($zip.Length) $($zip.LastWriteTimeUtc.Ticks)"
+    $stampFile = Join-Path $dst '.from-zip'
+    if (-not (Test-Path $stampFile) -or ([IO.File]::ReadAllText($stampFile)).Trim() -ne $stamp) {
+      Note "unpacking $($zip.FullName)"
+      $tmp = "$dst.part"
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp, $dst
+      Expand-Archive -Path $zip.FullName -DestinationPath $tmp -Force
+      [IO.File]::WriteAllText((Join-Path $tmp '.from-zip'), $stamp, $Utf8)
+      Move-Item $tmp $dst
     }
   }
   foreach ($dir in @($Here, $unpacked, $dl)) {

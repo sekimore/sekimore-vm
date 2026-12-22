@@ -100,6 +100,39 @@ $back = Split-Win $line
 $ok = ($back.Count -eq $cases.Count)
 for ($k = 0; $ok -and $k -lt $cases.Count; $k++) { if ($back[$k] -cne $cases[$k]) { $ok = $false; Write-Host "  [$k] '$($cases[$k])' -> '$($back[$k])'" } }
 if ($ok) { Write-Host 'ok    Quote-Arg round-trips (spaces, quotes, trailing backslashes, empty)' } else { Write-Host "FAIL  Quote-Arg: $line"; $bad++ }
+# Find-OpenVmm, taken from the script: the CI artifact's zip in Downloads is unpacked once into
+# the work dir, again only when the zip changes; -OpenVmm wins; nothing found is one clear error
+# the Archive module's localized strings fail to load in globalization-invariant mode (not an error on Windows)
+$ErrorActionPreference = 'Continue'; Import-Module Microsoft.PowerShell.Archive 2>$null; $ErrorActionPreference = 'Stop'
+$tmpRoot = Join-Path ([IO.Path]::GetTempPath()) "find-openvmm-$PID"
+$env:USERPROFILE = Join-Path $tmpRoot 'profile'
+$Work = Join-Path $tmpRoot 'work'; $Here = Join-Path $tmpRoot 'kit'
+$zbin = [IO.Path]::Combine($tmpRoot, 'z', 'bin')
+$dls = Join-Path $env:USERPROFILE 'Downloads'
+$artifact = Join-Path $dls 'x64-windows-openvmm.zip'
+$Utf8 = New-Object System.Text.UTF8Encoding $false
+$notes = New-Object System.Collections.Generic.List[string]
+function Note([string]$m) { $notes.Add($m) }
+function Die([string]$m) { throw "run.ps1: $m" }
+$null = New-Item -ItemType Directory -Force -Path $dls, $Work, $Here, $zbin
+[IO.File]::WriteAllText((Join-Path $zbin 'openvmm.exe'), 'x')
+Compress-Archive -Path $zbin -DestinationPath $artifact
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Find-OpenVmm' }, $true)
+Invoke-Expression $f.Extent.Text
+$got1 = Find-OpenVmm '' 'amd64'
+$got2 = Find-OpenVmm '' 'amd64'
+$want = [IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm', 'bin', 'openvmm.exe')
+if ($got1 -eq $want -and $got2 -eq $want -and $notes.Count -eq 1) { Write-Host 'ok    Find-OpenVmm unpacks the artifact zip from Downloads, once' }
+else { Write-Host "FAIL  Find-OpenVmm: '$got1' '$got2' (want '$want'), notes: $($notes -join '; ')"; $bad++ }
+(Get-Item $artifact).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(5)
+$null = Find-OpenVmm '' 'amd64'
+if ($notes.Count -eq 2) { Write-Host 'ok    Find-OpenVmm unpacks again when the zip changes' } else { Write-Host 'FAIL  Find-OpenVmm did not unpack the changed zip'; $bad++ }
+$given = Join-Path $zbin 'openvmm.exe'
+if ((Find-OpenVmm $given 'amd64') -eq $given) { Write-Host 'ok    Find-OpenVmm takes -OpenVmm as given' } else { Write-Host 'FAIL  Find-OpenVmm ignored -OpenVmm'; $bad++ }
+Remove-Item -Recurse -Force $artifact, (Join-Path $Work 'openvmm')
+try { $null = Find-OpenVmm '' 'arm64'; Write-Host 'FAIL  Find-OpenVmm found something in an empty Downloads'; $bad++ }
+catch { if ("$_" -match 'aarch64-windows-openvmm') { Write-Host 'ok    Find-OpenVmm: nothing found is one line naming the artifact' } else { Write-Host "FAIL  Find-OpenVmm: $_"; $bad++ } }
+Remove-Item -Recurse -Force $tmpRoot
 if ($bad) { exit 1 }
 PS
 docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" spike-pwsh /opt/pwsh/pwsh -NoProfile -NonInteractive -File /check.ps1 \
