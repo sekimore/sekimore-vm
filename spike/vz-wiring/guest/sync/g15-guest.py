@@ -137,7 +137,8 @@ class Client:
         self.conn.send(m, chunks, size)
         return self.recv()
 
-    def scan(self, root=BASE, git=False):
+    def scan(self, root=None, git=False):
+        root = root or BASE
         m = {"op": "scan", "root": root}
         if git:
             m["git"] = True
@@ -145,7 +146,8 @@ class Client:
         r = self.req(m)
         return r.get("entries", {})
 
-    def get(self, paths, root=BASE):
+    def get(self, paths, root=None):
+        root = root or BASE
         self.conn.send({"op": "get", "root": root, "paths": paths})
         got = {}
         while True:
@@ -159,7 +161,8 @@ class Client:
             else:
                 got[m["path"]] = None
 
-    def puts(self, files, root=BASE, git=False):
+    def puts(self, files, root=None, git=False):
+        root = root or BASE
         """files: [(path, bytes, expect)]"""
         meta = [dict({"path": p, "size": len(b), "sha": hashlib.sha256(b).hexdigest(), "exec": False, "expect": e},
                      **({"git": True} if git else {})) for p, b, e in files]
@@ -168,7 +171,8 @@ class Client:
             self.conn._write(b)
         return self.recv().get("results")
 
-    def op(self, op, path, expect=None, root=BASE):
+    def op(self, op, path, expect=None, root=None):
+        root = root or BASE
         return self.req({"op": op, "root": root, "path": path, "expect": expect})
 
     def leaked(self):
@@ -586,6 +590,62 @@ def jail_view():
         c.close()
 
 
+def listener(core):
+    """The jailed listener (as on vsock, here a unix socket): a new link replaces a link in the
+    middle of a put (its temp file is removed), a protocol breach closes the link at once (only the
+    jailed child holds it), and the next link works."""
+    import socket
+    import struct
+    sock = "/tmp/g15-agent.sock"
+    p = subprocess.Popen([sys.executable, A.sync, "agent", "--unix", sock, "--base", BASE, "--trash", TRASH, "--jail"],
+                         stderr=open("/tmp/g15-agent.err", "ab"), start_new_session=True)
+    try:
+        for _ in range(50):
+            if os.path.exists(sock):
+                break
+            time.sleep(0.1)
+
+        def link():
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(sock)
+            c = core.Conn(s.fileno(), s.fileno(), timeout=10)
+            c.send({"op": "hello", "v": core.PROTO})
+            c.recv()
+            return s, c
+        s1, c1 = link()
+        c1.send({"op": "puts", "root": BASE, "files": [{"path": "half.txt", "size": 1000, "sha": "0" * 64, "exec": False, "expect": None}]})
+        c1._write(b"x" * 10)
+        tmp = lambda: [n for n in os.listdir(BASE) if n.startswith(core.TMP_PREFIX)]  # noqa: E731
+        time.sleep(0.5)
+        mid = tmp()
+        s2, c2 = link()
+        time.sleep(1)
+        after = tmp()
+        try:
+            c1.recv()
+            old = "answered"
+        except core.LinkError:
+            old = "closed"
+        s2.sendall(struct.pack(">I", 3) + b"xyz")
+        t0 = time.time()
+        try:
+            c2.recv()
+            breach = None
+        except core.LinkError:
+            breach = time.time() - t0
+        s3, c3 = link()
+        c3.send({"op": "scan", "root": BASE})
+        ok3 = "entries" in c3.recv()
+        for s in (s1, s2, s3):
+            s.close()
+        check("g15.listener", mid and not after and old == "closed" and breach is not None and breach < 2 and ok3,
+              "a new link replaced one mid-put (its temp file removed, the old link closed); a protocol breach closed the link in %.2fs; the next link scans" % (breach or 0),
+              "temp mid-put %s, after the replace %s, old link %s, breach close %s, third link ok %s" % (mid, after, old, breach, ok3))
+    finally:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+
+
 def main():
     global A
     ap = argparse.ArgumentParser()
@@ -608,6 +668,7 @@ def main():
         control()
     if A.mode == "jail" and (not only or "jail" in only):
         jail_view()
+        listener(core)
     if not only or "races" in only:
         races(core)
     if not only or "git" in only:

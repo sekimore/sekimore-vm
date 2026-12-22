@@ -1456,6 +1456,8 @@ def serve(base, trash, rfd, wfd, fsync=True, timeout=30.0, fds=None):
         for t, h, _ in agent.trees.values():
             t.close()
             h.tree.close()
+        os.close(agent.base_fd)
+        os.close(agent.trash_fd)
         if agent.watch is not None:
             agent.watch.close()
 
@@ -1552,9 +1554,9 @@ def jail(base, trash):
     sys.stderr.flush()
     pid = os.fork()
     if pid:
-        # outside: wait for the jailed process; a SIGTERM to this one ends it (it has SIGKILL as
-        # its parent-death signal)
-        signal.signal(signal.SIGTERM, lambda *_: os._exit(143))
+        # outside: wait for the jailed process, pass a SIGTERM on to it (it ends its link cleanly);
+        # if this one dies, the jailed one gets SIGKILL (its parent-death signal)
+        signal.signal(signal.SIGTERM, lambda *_: os.kill(pid, signal.SIGTERM))
         while True:
             try:
                 _, status = os.waitpid(pid, 0)
@@ -1628,6 +1630,9 @@ def agent_main(a):
     def run(rfd, wfd):
         if jailed:
             b, t = jail(base, a.trash)
+            # SIGTERM (a newer link replaces this one): shut the link down, so serve ends as on a
+            # dropped link and a put in progress removes its temp file
+            signal.signal(signal.SIGTERM, lambda *_: _shutdown(rfd))
             serve(base, a.trash, rfd, wfd, not a.no_fsync, a.timeout,
                   fds={"base_fd": b, "trash_fd": t, "path_base": JAIL_WORK})
         else:
@@ -1684,26 +1689,35 @@ def agent_main(a):
         threading.Thread(target=serve_thread, daemon=True).start()
 
 
+def _shutdown(fd):
+    try:
+        socket.socket(fileno=os.dup(fd)).shutdown(socket.SHUT_RDWR)
+    except OSError:
+        os._exit(143)  # not a socket (stdio): nothing to wake, end now
+
+
 def listen_jailed(ls, run):
-    """The listener stays root (vsock); each link is served by a jailed child. A new link replaces
-    the one before it: shutdown wakes its child, which cleans up and exits."""
-    current = None  # (socket, pid)
+    """The listener stays root (vsock); each link is served by a jailed child, and only the child
+    holds the link (the host sees it close when the child ends). A new link replaces the one
+    before it: a SIGTERM makes that child shut its link down, clean up and exit."""
+    current = None  # the pid of the child serving the newest link
     while True:
         c, _ = ls.accept()
-        while True:  # reap the children that ended
+        while True:  # reap the children that ended (a reaped pid is never signalled again)
             try:
                 pid, _ = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
                 break
             if not pid:
                 break
+            if pid == current:
+                current = None
         if current is not None:
             sys.stderr.write("agent: a new link replaces the previous one\n")
             try:
-                current[0].shutdown(socket.SHUT_RDWR)
-            except OSError:
+                os.kill(current, signal.SIGTERM)
+            except ProcessLookupError:
                 pass
-            current[0].close()
         pid = os.fork()
         if pid == 0:
             ls.close()
@@ -1713,7 +1727,8 @@ def listen_jailed(ls, run):
                 sys.stderr.write("agent: %s\n" % e)
                 os._exit(1)
             os._exit(0)
-        current = (c, pid)
+        c.close()
+        current = pid
 
 
 def manifest_main(a):
