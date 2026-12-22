@@ -133,6 +133,12 @@ Remove-Item -Recurse -Force $artifact, (Join-Path $Work 'openvmm')
 try { $null = Find-OpenVmm '' 'arm64'; Write-Host 'FAIL  Find-OpenVmm found something in an empty Downloads'; $bad++ }
 catch { if ("$_" -match 'aarch64-windows-openvmm') { Write-Host 'ok    Find-OpenVmm: nothing found is one line naming the artifact' } else { Write-Host "FAIL  Find-OpenVmm: $_"; $bad++ } }
 Remove-Item -Recurse -Force $tmpRoot
+# Get-SacState: Smart App Control's registry value -> on / off / evaluation / unknown
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-SacState' }, $true)
+Invoke-Expression $f.Extent.Text
+$sacCases = @(@(0, 'off'), @(1, 'on'), @(2, 'evaluation'), @($null, 'unknown'), @(7, 'unknown'), @('1', 'on'), @('x', 'unknown'))
+$sacBad = @($sacCases | Where-Object { (Get-SacState $_[0]) -ne $_[1] } | ForEach-Object { "$($_[0])->$(Get-SacState $_[0])" })
+if ($sacBad.Count -eq 0) { Write-Host 'ok    Get-SacState: 0 off, 1 on, 2 evaluation, else unknown' } else { Write-Host "FAIL  Get-SacState: $($sacBad -join ', ')"; $bad++ }
 if ($bad) { exit 1 }
 PS
 docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" spike-pwsh /opt/pwsh/pwsh -NoProfile -NonInteractive -File /check.ps1 \

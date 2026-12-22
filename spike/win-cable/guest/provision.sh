@@ -11,12 +11,18 @@ fail() { log "FAIL $*"; echo "FAIL $*" > /var/lib/sekivm/provisioned; exit 1; }
 
 # shellcheck source=/dev/null
 . /etc/sekivm/cable.env
-log "provisioning $VM ($ADDR, $MAC, mtu $MTU), kernel $(uname -r)"
+WIRES=${WIRES:-}
+log "provisioning $VM (${WIRES:-${ADDR:-} ${MAC:-}}, mtu $MTU), kernel $(uname -r)"
 
 dev=$(blkid -L CIDATA 2>/dev/null || blkid -L cidata 2>/dev/null) || fail "no seed disk (label CIDATA)"
 mkdir -p /mnt/seed
 mount -o ro "$dev" /mnt/seed || fail "mount $dev"
 install -m 0755 /mnt/seed/sekivm-cable /usr/local/bin/sekivm-cable || fail "install sekivm-cable"
+# onevm: spike/vz-wiring's guest scripts (gw-setup.sh, onevm/, sync/) for /opt/spike
+if [ -f /mnt/seed/spike.tar ]; then
+  mkdir -p /opt/spike
+  tar -xf /mnt/seed/spike.tar -C /opt/spike --no-same-owner || fail "unpack spike.tar"
+fi
 umount /mnt/seed
 
 printf 'tun\nvmw_vsock_virtio_transport\n' > /etc/modules-load.d/sekivm.conf
@@ -37,7 +43,9 @@ RestartSec=1
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/sekivm-fwd.service <<'EOF'
+units=sekivm-serve.service
+if [ -z "$WIRES" ]; then
+  cat > /etc/systemd/system/sekivm-fwd.service <<'EOF'
 [Unit]
 Description=sekimore-vm spike: the cable's forwarder (cable0 <-> vsock 1024 on the host)
 After=local-fs.target
@@ -52,19 +60,79 @@ RestartSec=1
 [Install]
 WantedBy=multi-user.target
 EOF
+  units="$units sekivm-fwd.service"
+else
+  # onevm: one forwarder per cable (TAP wire-<name>, vsock <port>); a TAP that zone-setup.sh or
+  # gw-setup.sh moved into a container stays there while its forwarder lives
+  cat > /etc/systemd/system/sekivm-fwd@.service <<'EOF'
+[Unit]
+Description=sekimore-vm spike: the forwarder of wire %i (TAP wire-%i <-> vsock on the host)
+After=local-fs.target
+
+[Service]
+EnvironmentFile=/etc/sekivm/wire-%i.env
+RuntimeDirectory=sekivm
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/bin/sekivm-cable fwd -connect vsock:2:${PORT} -dev wire-%i -mac ${MAC} -addr=${ADDR} -mtu ${MTU} -state /run/sekivm/fwd-%i.state
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  for w in $WIRES; do
+    IFS=: read -r name port m1 m2 m3 m4 m5 m6 addr <<EOW
+$w
+EOW
+    printf 'PORT=%s\nMAC=%s:%s:%s:%s:%s:%s\nADDR=%s\nMTU=%s\n' "$port" "$m1" "$m2" "$m3" "$m4" "$m5" "$m6" "$addr" "$MTU" > "/etc/sekivm/wire-$name.env"
+    units="$units sekivm-fwd@$name.service"
+  done
+  # a heartbeat on COM1 every second: the snapshot probe reads it to see where a restored VM is
+  install -d /usr/local/lib/sekivm
+  cat > /usr/local/lib/sekivm/heartbeat.sh <<'EOF'
+#!/bin/sh
+while :; do echo "SEKIVM-HB $(cut -d' ' -f1 /proc/uptime) $(date +%s)" > /dev/ttyS0; sleep 1; done
+EOF
+  chmod 0755 /usr/local/lib/sekivm/heartbeat.sh
+  cat > /etc/systemd/system/sekivm-heartbeat.service <<'EOF'
+[Unit]
+Description=sekimore-vm spike: heartbeat on COM1
+
+[Service]
+ExecStart=/usr/local/lib/sekivm/heartbeat.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  units="$units sekivm-heartbeat.service"
+  if [ -f /opt/spike/sync/sync.py ]; then
+    # the folder sync's agent (started by the host once /srv/work exists)
+    cat > /etc/systemd/system/sekivm-sync.service <<'EOF'
+[Unit]
+Description=sekimore-vm spike: folder sync agent (sync.py, vsock 1030)
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/spike/sync/sync.py agent --vsock 1030 --base /srv/work --trash /srv/sync-trash
+Restart=always
+RestartSec=1
+EOF
+  fi
+fi
 
 systemctl daemon-reload
-systemctl enable sekivm-serve.service sekivm-fwd.service || fail "systemctl enable"
+# shellcheck disable=SC2086 # a list of units
+systemctl enable $units || fail "systemctl enable"
 systemctl start sekivm-serve.service
 
 ok=
 for i in 1 2 3 4 5; do
-  if apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends iperf3 iputils-ping; then
+  if apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends iperf3 iputils-ping ${WIRES:+socat python3 jq}; then
     ok=1; break
   fi
   log "apt attempt $i failed"; sleep 5
 done
-[ -n "$ok" ] || fail "apt-get install iperf3 iputils-ping"
+[ -n "$ok" ] || fail "apt-get install iperf3 iputils-ping${WIRES:+ socat python3 jq}"
 
 # The measured boot has no NIC: do not wait for one, and cloud-init has done its work.
 systemctl mask systemd-networkd-wait-online.service 2>/dev/null

@@ -144,9 +144,16 @@ func hybridDial(base string, port int, timeout time.Duration) (net.Conn, *bufio.
 
 // Exec runs cmd in the guest behind base:port and returns its merged output and exit code.
 func Exec(base string, port int, cmd string, timeout time.Duration) (string, int, error) {
+	var out strings.Builder
+	code, err := ExecTo(base, port, cmd, timeout, &out)
+	return out.String(), code, err
+}
+
+// ExecTo runs cmd in the guest and copies its output (stdout and stderr, byte for byte) to w.
+func ExecTo(base string, port int, cmd string, timeout time.Duration, w io.Writer) (int, error) {
 	c, br, err := hybridDial(base, port, 5*time.Second)
 	if err != nil {
-		return "", -1, err
+		return -1, err
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(timeout + 10*time.Second))
@@ -154,34 +161,68 @@ func Exec(base string, port int, cmd string, timeout time.Duration) (string, int
 	binary.BigEndian.PutUint32(h[:4], uint32(timeout/time.Second))
 	binary.BigEndian.PutUint32(h[4:], uint32(len(cmd)))
 	if _, err := c.Write(append(h[:], cmd...)); err != nil {
-		return "", -1, err
+		return -1, err
 	}
-	var out strings.Builder
 	for {
 		var rh [5]byte
 		if _, err := io.ReadFull(br, rh[:]); err != nil {
-			return out.String(), -1, fmt.Errorf("control stream: %w", err)
+			return -1, fmt.Errorf("control stream: %w", err)
 		}
 		n := binary.BigEndian.Uint32(rh[1:])
 		if n > 16<<20 {
-			return out.String(), -1, fmt.Errorf("control stream: record of %d bytes", n)
+			return -1, fmt.Errorf("control stream: record of %d bytes", n)
 		}
 		b := make([]byte, n)
 		if _, err := io.ReadFull(br, b); err != nil {
-			return out.String(), -1, fmt.Errorf("control stream: %w", err)
+			return -1, fmt.Errorf("control stream: %w", err)
 		}
 		switch rh[0] {
 		case 'o':
-			out.Write(b)
+			if _, err := w.Write(b); err != nil {
+				return -1, err
+			}
 		case 'x':
 			if n != 4 {
-				return out.String(), -1, errors.New("control stream: bad exit record")
+				return -1, errors.New("control stream: bad exit record")
 			}
-			return out.String(), int(int32(binary.BigEndian.Uint32(b))), nil
+			return int(int32(binary.BigEndian.Uint32(b))), nil
 		default:
-			return out.String(), -1, fmt.Errorf("control stream: record type %q", rh[0])
+			return -1, fmt.Errorf("control stream: record type %q", rh[0])
 		}
 	}
+}
+
+// cmdPull writes a guest command's output to a file (binary safe): pull -sock S -out F -- cat /boot/vmlinuz
+func cmdPull(args []string) error {
+	fs := flag.NewFlagSet("pull", flag.ExitOnError)
+	base := fs.String("sock", "", "OpenVMM's --virtio-vsock-path socket of the VM")
+	port := fs.Int("port", 1025, "the guest's serve port")
+	out := fs.String("out", "", "file to write")
+	tmo := fs.Int("timeout", 120, "seconds")
+	fs.Parse(args)
+	if *base == "" || *out == "" || fs.NArg() == 0 {
+		return errors.New("usage: pull -sock <base> -out <file> -- <command>")
+	}
+	return pullTo(*base, *port, strings.Join(fs.Args(), " "), *out, time.Duration(*tmo)*time.Second)
+}
+
+func pullTo(base string, port int, cmd, out string, tmo time.Duration) error {
+	f, err := os.Create(out + ".part")
+	if err != nil {
+		return err
+	}
+	code, err := ExecTo(base, port, cmd, tmo, f)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && code != 0 {
+		err = fmt.Errorf("pull: %q exited with %d", cmd, code)
+	}
+	if err != nil {
+		os.Remove(out + ".part")
+		return err
+	}
+	return os.Rename(out+".part", out)
 }
 
 func cmdExec(args []string) error {
