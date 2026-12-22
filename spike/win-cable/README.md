@@ -1,0 +1,184 @@
+# spike/win-cable: two OpenVMM VMs wired by a cable over vsock (Issue #2)
+
+OpenVMM has no network backend that hands virtio-net frames to another process without admin
+rights (see Issue #2). This spike carries the frames over vsock instead. One run on Windows 11
+answers three questions. Does the cable work with no admin rights? What does it cost? Is the
+cable the VMs' only link?
+
+```
+ gw VM (no NIC)                        Windows host, standard user                   zone VM (no NIC)
+ cable0 10.9.0.1                                                                      cable0 10.9.0.2
+   |  TAP                                                                                  TAP  |
+ sekivm-cable fwd --vsock 1024--> openvmm.exe --> run\gw.sock_1024 --+                         |
+                                                                     | sekivm-cable relay      |
+ sekivm-cable fwd <-------------- openvmm.exe <-- run\zone.sock_1024-+   (copies frames,  <-- fwd
+                                                                          nothing else)
+ sekivm-cable serve (vsock 1025) <-- run\<vm>.sock "CONNECT 1025" <-- measure / exec (control)
+```
+
+- **Cable**: each guest's forwarder connects a TAP device (`cable0`) to vsock port 1024 on the
+  host. OpenVMM turns that into a connect to the host socket `<base>_1024`. The relay listens on
+  both VMs' sockets and copies frames between them. Frames use qemu's stream framing (a 4-byte
+  big-endian length, then the frame), the format a future OpenVMM `unixstream:` backend would
+  use. There is no NAT, DHCP or host network stack, so frames go only to the other VM.
+- **Control**: a guest's `serve` listens on vsock 1025. The host reaches it through OpenVMM's
+  socket `<base>` with `CONNECT 1025`. There is no sshd and no NIC.
+- One Go binary, `sekivm-cable`, built on the Windows machine from this folder, serves as both
+  the host's tool and the guests' (Linux) tool. See [Choices](#choices).
+
+## What it proves
+
+| Question | Rows in summary.md |
+|---|---|
+| Nothing runs elevated: OpenVMM, the relay and the checks all run as the user | `admin.elevated`, `admin.none`, `*.start` |
+| OpenVMM boots Debian with UEFI, virtio-blk and vsock, without admin, on this edition | `*.provision.start`, `*.measure.start`, `*.provision` |
+| The control channel works over vsock | `*.ctl` |
+| The cable comes up: both forwarders connected to the relay | `*.cable.fwd`, `relay.link` |
+| TCP and UDP cross it both ways (Done-when) | `cable.ping.*`, `cable.tcp.*`, `cable.udp.*` |
+| Every byte arrives intact (256 MiB each way, checked byte by byte) | `cable.integrity.*` |
+| Throughput (iperf3, 1 and 4 streams), latency (p50/p99 of 500 pings) and CPU of both `openvmm.exe` processes and the relay | `cable.tcp.*`, `cable.udp.*`, `cable.rtt.zone-gw` |
+| No NIC in either VM, and no route anywhere but the cable | `*.links`, `*.routes` |
+| Neither VM reaches this host's LAN address, the LAN gateway or a public IP, though the host reaches them. Each probe runs with a default route into the cable, so its packets do enter the cable | `*.deny.*`, `control.host-reaches.*` |
+| Over vsock, the only host port either VM can connect to is the cable's (ports 1-2048) | `*.vsock.scan`, `host.run-dir` |
+| CPU of both `openvmm.exe` and the relay with both VMs idle for 60 s, and the frames that crossed the cable meanwhile | `idle.cpu` |
+| The relay saw no malformed frame | `relay.bad-frames`, `relay.counters` |
+| What the machine has: edition, build, CPU, WHP / VMP / Hyper-V feature states, the OpenVMM version | header, `host.*`, `openvmm.version` |
+
+## Run
+
+Once, as admin: turn on the Windows Hypervisor Platform (OpenVMM's WHP backend), then reboot. The
+feature name is unverified; the run records `VirtualMachinePlatform`, `HypervisorPlatform` and
+Hyper-V as `host.feature.*` rows.
+
+```
+Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+```
+
+Get `openvmm.exe`: sign in to GitHub, open a green run of OpenVMM's CI on `main`
+(`github.com/microsoft/openvmm/actions`), and download the artifact `x64-windows-openvmm`
+(`aarch64-windows-openvmm` on arm64). Leave the zip in `Downloads`. Note the run's commit.
+
+Then, in a normal (non-elevated) PowerShell window:
+
+```
+git clone https://github.com/sekimore/sekimore-vm.git
+cd sekimore-vm\spike\win-cable
+Set-ExecutionPolicy -Scope Process Bypass
+.\run.ps1
+```
+
+- You need Windows 11 x64 or arm64 (Home or Pro), git, and an `openvmm.exe` for the machine's
+  architecture. The run finds it on `PATH`, next to `run.ps1`, or in `Downloads` (unpacked, or
+  the artifact's zip, which it unpacks into the work dir). `-OpenVmm` names another one. The
+  summary records its `--version` and sha256.
+- The run refuses to start in an elevated window.
+- It downloads into `%LOCALAPPDATA%\sekivm-spike` (`-Work` to change):
+  - Go 1.25.14 (`go.dev/dl`, ~75 MB), unless `go.exe` is on PATH or `-Go` points to one. The
+    sha256 is compared with go.dev's own list; it is not pinned in this kit.
+  - The mu_msvm UEFI firmware v26.0.62, the release OpenVMM's CI uses. The hash is not pinned
+    either; its sha256 is recorded in the summary. `-Firmware <MSVM.fd>` uses your own.
+  - Debian 13 genericcloud for the machine's architecture, sha512-checked against Debian's
+    `SHA512SUMS`. It takes the `.tar.xz` if Windows' `tar.exe` can unpack it, else the
+    3 GiB `.raw`.
+- It needs about 15 GB free (the base image plus a 3 GiB disk per VM) and 4 GiB of RAM for the
+  VMs (`-Mem 2G` each).
+- It takes about 15-25 minutes the first time and about 5 minutes after that.
+  - The first boot of each VM is the provisioning boot. It has OpenVMM's consomme NIC (user-mode
+    NAT) and installs iperf3 from Debian. After it, the VM powers off.
+  - The measured boot has no NIC.
+  - The provisioned disks are reused; `-Reprovision` redoes them.
+- Results go to `results\<timestamp>\` next to `run.ps1` (`-Results` to change; ignored by git):
+  - `summary.md`
+  - `run.log`
+  - each VM's serial log (`<vm>-com1-<phase>.log`) and openvmm stdout/stderr
+  - the relay's log and counters (`relay.err`, `relay.json`)
+- `-KeepVMs` keeps the VMs up until you press Enter.
+
+```
+.\run.ps1 -Clean   # stop the VMs, delete the work dir (results\ stays)
+```
+
+Knobs:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `-Mtu` | 1500 | the cable's MTU |
+| `-Mem` | 2G | memory per VM |
+| `-Cpus` | 2 | vCPUs per VM |
+| `-Dur` | 10 | seconds per iperf3 TCP run |
+| `-Idle` | 60 | seconds of idle CPU sampling at the end (0: skip) |
+| `-ProvisionTimeout` | 1500 | seconds for the provisioning boot |
+| `-BootTimeout` | 300 | seconds for the measured boot |
+| `-VsockBus` | `pcie:vsock` | OpenVMM's `--virtio-vsock-bus` |
+| `-ExtraArgs` | none | appended to every openvmm command line, e.g. `-ExtraArgs '--foo','bar'` |
+| `-Go`, `-Firmware`, `-Work`, `-Results` | | paths |
+
+## Paste back into Issue #2
+
+- `summary.md`, the whole file. It masks your profile path, the computer's name, and the LAN
+  addresses it probes. It ends with the exact openvmm command lines.
+- The OpenVMM commit you used.
+- Whether WHP had to be enabled, and on which edition.
+- When something FAILed: the last 100 lines of that VM's `*-com1-*.log`, and its `*-openvmm-*.err`.
+
+Debug while the VMs are up (`-KeepVMs`):
+
+```
+& "$env:LOCALAPPDATA\sekivm-spike\bin\sekivm-cable.exe" exec -sock "$env:LOCALAPPDATA\sekivm-spike\run\zone.sock" -- journalctl -u sekivm-fwd -n 50
+```
+
+## Choices
+
+- **Go, standard library only**: the host must listen on AF_UNIX stream sockets. That is how
+  OpenVMM's vsock reaches the host on Windows. Go supports that on Windows. CPython's
+  `socket.AF_UNIX` does not exist on Windows. One binary cross-compiles to all four targets
+  (windows and linux, amd64 and arm64). It is built on the Windows machine from the source here,
+  so nothing binary is checked in. AF_VSOCK uses a hand-built `sockaddr_vm` and raw syscalls
+  (no `golang.org/x/sys`).
+- **Ports and sockets**: 1024 is the cable and 1025 is the control channel (guest-side
+  listener). The work dir's `run\` holds only the VMs' sockets, because a guest can connect to
+  any `<base>_<port>` socket that has a listener (Issue #2, section 4).
+- **The relay** checks every length (14 to 65535 bytes) and closes a side that sends anything
+  else. It does not resynchronise. A VM that reconnects replaces its old connection. Frames sent
+  while the other side is down are dropped and counted, like an unplugged cable. Writes are
+  batched (up to 256 KiB) when more frames are already waiting.
+- **Boot**: UEFI (mu_msvm), the Debian disk and the seed on PCIe virtio-blk, `--no-vmbus`,
+  vsock on its own PCIe root port, COM1 to a file. On guest poweroff or reset, openvmm exits
+  (`--guest-shutdown-action exit`, `--guest-reset-action exit`). The flags were read from the
+  OpenVMM source; they have not been run.
+- **Seed**: `sekivm-cable seed` writes the cloud-init NoCloud ISO (label CIDATA): user-data with
+  `guest/provision.sh`, meta-data, and the guest binary. PowerShell does not write it: 5.1
+  writes UTF-16 or adds a BOM, either of which breaks `#cloud-config`.
+- **Provisioning boot**: installs the binary, two systemd units (`sekivm-serve`, `sekivm-fwd`)
+  and iperf3 and ping, masks `systemd-networkd-wait-online` and disables cloud-init for later boots. It
+  then writes `/var/lib/sekivm/provisioned`, which the host polls over vsock.
+- **Measurements** run from the host (`sekivm-cable measure`) over each VM's control channel.
+  The iperf3 server runs in the gw VM; `-R` gives the other direction. UDP at 100 Mbit/s must
+  lose under 5% (PASS/FAIL); 500 Mbit/s is INFO. CPU is each process's CPU time over the run's
+  wall time, as % of one logical CPU. For each VM, that is `openvmm.exe` plus its children,
+  because OpenVMM runs the VM in a worker process.
+- **openvmm.exe runs under `sekivm-cable launch`**, which holds its stdin open and never writes
+  to it. OpenVMM's REPL reads stdin and quits the VM at EOF, as with an empty file or `NUL`.
+
+## Checks on Linux (no Windows, no VMs)
+
+```
+bash test/go.sh test ./...          # unit tests: framing, relay, control channel, seed ISO, parsers
+bash test/cable-in-docker.sh        # the cable and every measure row, containers in place of VMs
+bash test/seed-in-docker.sh         # the seed ISO: mount, label, names, cloud-init schema
+bash test/ps-check-in-docker.sh     # run.ps1: parses, 5.1 syntax only, ASCII, argument quoting
+```
+
+- `cable-in-docker.sh` runs the real `fwd`, `relay`, `serve` and `measure` in containers.
+  - Unix sockets stand in for vsock.
+  - `serve -hybrid` answers OpenVMM's CONNECT handshake.
+  - `test/chop` sits in the zone's stream and splits it at random offsets.
+  - It also restarts a forwarder and then the relay; the cable must come back each time.
+  - It does an MTU 9000 run, and AF_VSOCK dial/listen over the loopback transport (CID 1)
+    when the kernel has it.
+- These are not checked here, only on Windows:
+  - OpenVMM itself: its flags, UEFI boot of Debian, and whether it needs admin
+  - the hybrid-vsock handshake as OpenVMM implements it (`OK <port>`, the 2 s timeout)
+  - Windows AF_UNIX in Go
+  - throughput through virtio-vsock, which has a 64 KiB buffer per connection
+  - `run.ps1` beyond parsing and argument quoting

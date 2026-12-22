@@ -1,0 +1,536 @@
+<#
+sekimore-vm spike (Issue #2): two Debian VMs under OpenVMM on Windows, a gw VM and a zone VM,
+wired by a cable over vsock. No NIC in either VM during the measured boot; no admin rights.
+
+  powershell -ExecutionPolicy Bypass -File .\run.ps1
+  powershell -ExecutionPolicy Bypass -File .\run.ps1 -Clean
+
+Writes results\<timestamp>\summary.md next to this script. See README.md.
+Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads a file without a BOM as ANSI).
+#>
+[CmdletBinding()]
+param(
+  [string]$OpenVmm = $env:OPENVMM,
+  [string]$Work = $env:SPIKE_WORK,
+  [string]$Results = $env:SPIKE_RESULTS,
+  [string]$Go = $env:GO,
+  [string]$Firmware = '',
+  [int]$Mtu = 1500,
+  [string]$Mem = '2G',
+  [int]$Cpus = 2,
+  [int]$ProvisionTimeout = 1500,
+  [int]$BootTimeout = 300,
+  [int]$Dur = 10,
+  [int]$Idle = 60,
+  [string]$VsockBus = 'pcie:vsock',
+  [string[]]$ExtraArgs = @(),
+  [switch]$Reprovision,
+  [switch]$KeepVMs,
+  [switch]$Clean
+)
+
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$Here = $PSScriptRoot
+if (-not $Work) { $Work = Join-Path $env:LOCALAPPDATA 'sekivm-spike' }
+if (-not $Results) { $Results = Join-Path $Here 'results' }
+$Mark = Join-Path $Work '.sekimore-vm-spike'
+$Run = Join-Path $Work 'run'           # only the vsock sockets: a guest can connect to any <base>_<port> here
+$GoVersion = '1.25.14'
+$FwVersion = 'v26.0.62'                # mu_msvm, the release OpenVMM's CI uses at the commit read for Issue #2
+$ImageUrl = 'https://cloud.debian.org/images/cloud/trixie/latest'
+$Vms = @(
+  @{ Name = 'gw';   Addr = '10.9.0.1/24'; Ip = '10.9.0.1'; Mac = '02:5e:c0:00:09:01' },
+  @{ Name = 'zone'; Addr = '10.9.0.2/24'; Ip = '10.9.0.2'; Mac = '02:5e:c0:00:09:02' }
+)
+$Utf8 = New-Object System.Text.UTF8Encoding $false
+
+function Note([string]$m) { Write-Host "== $m" }
+function Die([string]$m) { throw "run.ps1: $m" }
+
+# --- processes we started, by pid file (guards against pid reuse by the process name) ---------
+function PidFile([string]$n) { Join-Path $Work "pid-$n.txt" }
+function Save-Pid([string]$n, [int]$id, [string]$pname) { [IO.File]::WriteAllText((PidFile $n), "$id $pname", $Utf8) }
+function Get-Ours([string]$n) {
+  $f = PidFile $n
+  if (-not (Test-Path $f)) { return $null }
+  $id, $pn = ([IO.File]::ReadAllText($f)).Trim().Split(' ')
+  $p = Get-Process -Id ([int]$id) -ErrorAction SilentlyContinue
+  if ($p -and $p.ProcessName -eq $pn) { return $p }
+  return $null
+}
+function Stop-Ours([string]$n, [int]$wait = 0) {
+  $p = Get-Ours $n
+  if ($p) {
+    if ($wait -gt 0) { $null = $p.WaitForExit($wait * 1000) }
+    if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+  }
+  Remove-Item -Force -ErrorAction SilentlyContinue (PidFile $n)
+}
+
+$Tool = Join-Path $Work 'bin\sekivm-cable.exe'
+
+function Stop-All {
+  $ErrorActionPreference = 'Continue'   # 5.1 turns a native command's stderr into a terminating error under Stop
+  foreach ($vm in $Vms) {
+    $p = Get-Ours "openvmm-$($vm.Name)"
+    if ($p -and (Test-Path $Tool)) {
+      # a clean poweroff first (the VMs run with --guest-shutdown-action exit)
+      & $Tool exec -sock (Join-Path $Run "$($vm.Name).sock") -timeout 5 -- 'systemctl poweroff' 2>$null | Out-Null
+    }
+  }
+  foreach ($vm in $Vms) { Stop-Ours "openvmm-$($vm.Name)" 30; Stop-Ours "launch-$($vm.Name)" 5 }
+  Stop-Ours 'relay'
+}
+
+if ($Clean) {
+  if (Test-Path $Work) {
+    Stop-All
+    if (-not (Test-Path $Mark)) { Die "$Work has no $(Split-Path -Leaf $Mark) file; not deleting it" }
+    Remove-Item -Recurse -Force $Work
+    Write-Host "removed $Work"
+  }
+  exit 0
+}
+
+# --- results --------------------------------------------------------------------------------
+$Ts = Get-Date -Format 'yyyyMMdd-HHmmss'
+$R = Join-Path $Results $Ts
+New-Item -ItemType Directory -Force -Path $R | Out-Null
+$HostRows = Join-Path $R 'host-results.txt'
+$MeasureRows = Join-Path $R 'measure-results.txt'
+$MetaFile = Join-Path $R 'meta.txt'
+$NotesFile = Join-Path $R 'notes.md'
+$T0 = Get-Date
+foreach ($f in @($HostRows, $MeasureRows, $MetaFile, $NotesFile)) { [IO.File]::WriteAllText($f, '', $Utf8) }
+Start-Transcript -Path (Join-Path $R 'run.log') | Out-Null
+
+# Row <step> <PASS|FAIL|INFO> <detail>: a host-side row of the summary
+function Row([string]$step, [string]$res, [string]$detail) {
+  $d = ($detail -replace '\s+', ' ').Trim()
+  [IO.File]::AppendAllText($HostRows, "$step $res $d`n", $Utf8)
+  Write-Host ('{0,-5} {1,-28} {2}' -f $res, $step, $d)
+}
+function Meta([string]$line) { [IO.File]::AppendAllText($MetaFile, "$line`n", $Utf8) }
+function Notes([string]$text) { [IO.File]::AppendAllText($NotesFile, "$text`n", $Utf8) }
+function Tail([string]$path, [int]$n = 30) {
+  if (Test-Path $path) { return ((Get-Content -Tail $n $path) -join "`n") }
+  return ''
+}
+
+# quote one argument for a Windows command line (CommandLineToArgvW rules)
+function Quote-Arg([string]$a) {
+  if ($a -ne '' -and $a -notmatch '[\s"]') { return $a }
+  $o = '"'; $bs = 0
+  foreach ($c in $a.ToCharArray()) {
+    if ($c -eq '\') { $bs++; continue }
+    if ($c -eq '"') { $o += ('\' * (2 * $bs + 1)) + '"' } else { $o += ('\' * $bs) + $c }
+    $bs = 0
+  }
+  return $o + ('\' * (2 * $bs)) + '"'
+}
+
+function Start-Bg([string]$name, [string]$exe, [string[]]$argv, [string]$logBase) {
+  $line = ($argv | ForEach-Object { Quote-Arg $_ }) -join ' '
+  $empty = Join-Path $Work 'empty-stdin.txt'
+  if (-not (Test-Path $empty)) { [IO.File]::WriteAllText($empty, '', $Utf8) }
+  $p = Start-Process -FilePath $exe -ArgumentList $line -NoNewWindow -PassThru `
+    -RedirectStandardInput $empty -RedirectStandardOutput "$logBase.out" -RedirectStandardError "$logBase.err"
+  $null = $p.Handle   # keeps the handle, so ExitCode is readable after the process exits
+  Save-Pid $name $p.Id ([IO.Path]::GetFileNameWithoutExtension($exe))
+  return $p
+}
+
+function Download([string]$url, [string]$out) {
+  if (Test-Path $out) { return }
+  Note "downloading $url"
+  & curl.exe -fL --retry 3 -o "$out.part" $url
+  if ($LASTEXITCODE -ne 0) { Remove-Item -Force -ErrorAction SilentlyContinue "$out.part"; Die "download failed: $url" }
+  Move-Item -Force "$out.part" $out
+}
+
+# --- OpenVMM command lines -----------------------------------------------------------------------
+function VmArgs($vm, [string]$phase) {
+  $d = Join-Path $Work "vm\$($vm.Name)"
+  $a = @('--uefi', "firmware=$Firmware,default_boot_always_attempt", '--no-vmbus', '-p', "$Cpus", '-m', $Mem,
+    '--pcie-root-complex', 'rc0', '--pcie-root-port', 'rc0:rp0', '--pcie-root-port', 'rc0:vsock')
+  if ($phase -eq 'provision') { $a += @('--pcie-root-port', 'rc0:rp1', '--pcie-root-port', 'rc0:net') }
+  $a += @('--virtio-blk', "file:$d\disk.raw,pcie_port=rp0")
+  if ($phase -eq 'provision') {
+    $a += @('--virtio-blk', "file:$d\seed.iso,ro,pcie_port=rp1", '--virtio-net', 'pcie_port=net:consomme')
+  }
+  $a += @('--virtio-vsock-path', (Join-Path $Run "$($vm.Name).sock"), '--virtio-vsock-bus', $VsockBus,
+    '--com1', "file=$d\com1-$phase.log", '--guest-shutdown-action', 'exit', '--guest-reset-action', 'exit')
+  return $a + $ExtraArgs
+}
+# Start-Vm: openvmm.exe under "sekivm-cable launch", which holds its stdin open: OpenVMM's REPL
+# reads stdin and quits the VM at EOF. Returns the launcher's process (its exit code is openvmm's).
+function Start-Vm($vm, [string]$phase) {
+  $d = Join-Path $Work "vm\$($vm.Name)"
+  $argv = VmArgs $vm $phase
+  Notes "openvmm ($($vm.Name), $phase):"
+  Notes '```'
+  Notes ("openvmm.exe " + (($argv | ForEach-Object { Quote-Arg $_ }) -join ' '))
+  Notes '```'
+  $pidf = Join-Path $d "openvmm-$phase.pid"
+  Remove-Item -Force -ErrorAction SilentlyContinue $pidf
+  $w = @('launch', '-pidfile', $pidf, '-stdout', (Join-Path $d "openvmm-$phase.out"), '-stderr', (Join-Path $d "openvmm-$phase.err"), '--', $OpenVmm) + $argv
+  $p = Start-Bg "launch-$($vm.Name)" $Tool $w (Join-Path $d "launch-$phase")
+  for ($i = 0; $i -lt 50 -and -not (Test-Path $pidf); $i++) { Start-Sleep -Milliseconds 100 }
+  if (Test-Path $pidf) { Save-Pid "openvmm-$($vm.Name)" ([int]([IO.File]::ReadAllText($pidf).Trim())) ([IO.Path]::GetFileNameWithoutExtension($OpenVmm)) }
+  return $p
+}
+# Get-VmPids: openvmm.exe and its children (it runs the VM in a worker process), for the CPU rows
+function Get-VmPids($vm) {
+  $p = Get-Ours "openvmm-$($vm.Name)"
+  if (-not $p) { return @() }
+  $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | ForEach-Object { [int]$_.ProcessId })
+  return @($p.Id) + $kids
+}
+# Wait-Started: the VM's process is still up after a few seconds (OpenVMM accepted the arguments and
+# created the partition without admin), else FAIL with its stderr
+function Wait-Started($vm, $p, [string]$phase) {
+  Start-Sleep -Seconds 5
+  $d = Join-Path $Work "vm\$($vm.Name)"
+  if ($p.HasExited) {
+    Row "$($vm.Name).$phase.start" 'FAIL' "openvmm exited with $($p.ExitCode): $(Tail "$d\openvmm-$phase.err" 5) $(Tail "$d\launch-$phase.err" 3)"
+    return $false
+  }
+  Row "$($vm.Name).$phase.start" 'PASS' "openvmm running (pids $((Get-VmPids $vm) -join ' ')) as this non-elevated user"
+  return $true
+}
+function Save-Logs($vm, [string]$phase) {
+  $d = Join-Path $Work "vm\$($vm.Name)"
+  foreach ($f in @("com1-$phase.log", "openvmm-$phase.out", "openvmm-$phase.err", "launch-$phase.err")) {
+    if (Test-Path "$d\$f") { Copy-Item -Force "$d\$f" (Join-Path $R "$($vm.Name)-$f") }
+  }
+}
+function Exec-Guest($vm, [string]$cmd, [int]$timeout = 20) {
+  $ErrorActionPreference = 'Continue'
+  $o = & $Tool exec -sock (Join-Path $Run "$($vm.Name).sock") -timeout $timeout -- $cmd 2>&1 | Out-String
+  return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
+}
+
+# Find-OpenVmm: -OpenVmm (or OPENVMM) if given, else openvmm.exe on PATH, next to run.ps1, in the
+# work dir, or in Downloads: an unpacked one, or the upstream CI artifact's zip
+# (x64-windows-openvmm*.zip / aarch64-windows-openvmm*.zip), unpacked into the work dir.
+function Find-OpenVmm([string]$given, [string]$cpuArch) {
+  if ($given) {
+    if (-not (Test-Path -PathType Leaf $given)) { Die "no file $given (-OpenVmm)" }
+    return (Resolve-Path $given).Path
+  }
+  $onPath = Get-Command openvmm.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($onPath) { return $onPath.Source }
+  $prefix = @{ amd64 = 'x64'; arm64 = 'aarch64' }[$cpuArch]
+  # the Downloads folder may be moved (OneDrive): the shell's own entry, else the profile's
+  $dl = Join-Path $env:USERPROFILE 'Downloads'
+  try {
+    $sf = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop
+    $v = $sf.'{374DE290-123F-4565-9164-39C4925E467B}'
+    if ($v) { $v = [Environment]::ExpandEnvironmentVariables($v); if (Test-Path $v) { $dl = $v } }
+  } catch { }
+  $unpacked = Join-Path $Work 'openvmm'
+  $zip = Get-ChildItem -Path $dl -Filter "$prefix-windows-openvmm*.zip" -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if ($zip) {
+    # unpacked into a fresh folder, renamed into place whole; redone when the zip changes
+    $dst = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($zip.Name))
+    $stamp = "$($zip.Length) $($zip.LastWriteTimeUtc.Ticks)"
+    $stampFile = Join-Path $dst '.from-zip'
+    if (-not (Test-Path $stampFile) -or ([IO.File]::ReadAllText($stampFile)).Trim() -ne $stamp) {
+      Note "unpacking $($zip.FullName)"
+      $tmp = "$dst.part"
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp, $dst
+      Expand-Archive -Path $zip.FullName -DestinationPath $tmp -Force
+      [IO.File]::WriteAllText((Join-Path $tmp '.from-zip'), $stamp, $Utf8)
+      Move-Item $tmp $dst
+    }
+  }
+  foreach ($dir in @($Here, $unpacked, $dl)) {
+    if (-not (Test-Path $dir)) { continue }
+    $hit = Get-ChildItem -Path $dir -Recurse -Depth 3 -Filter 'openvmm.exe' -File -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+  }
+  Die "no openvmm.exe: download the upstream CI artifact $prefix-windows-openvmm into $dl (README), or give -OpenVmm"
+}
+
+$exitCode = 0
+try {
+  New-Item -ItemType Directory -Force -Path $Work, $Run, (Join-Path $Work 'bin'), (Join-Path $Work 'dl') | Out-Null
+  if (-not (Test-Path $Mark)) { [IO.File]::WriteAllText($Mark, "sekimore-vm spike work dir; .\run.ps1 -Clean deletes it`n", $Utf8) }
+  Stop-All   # leftovers of an earlier run
+
+  # --- preflight: who we are, what the machine is -------------------------------------------
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $elevated = (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  # by SID: whoami's column names and texts are localized
+  $sids = @(& whoami.exe /groups /fo csv /nh | ConvertFrom-Csv -Header Name, Type, SID, Attributes | ForEach-Object { $_.SID })
+  $il = $sids | Where-Object { $_ -like 'S-1-16-*' } | Select-Object -First 1
+  $levels = @{ 'S-1-16-4096' = 'low'; 'S-1-16-8192' = 'medium'; 'S-1-16-8448' = 'medium plus'; 'S-1-16-12288' = 'high'; 'S-1-16-16384' = 'system' }
+  $label = "integrity level $il"
+  if ($il -and $levels.ContainsKey($il)) { $label = "integrity level $($levels[$il])" }
+  $acct = 'a standard account (not in Administrators)'
+  if (@($id.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -gt 0) { $acct = 'an Administrators member, enabled' }
+  elseif ($sids -contains 'S-1-5-32-544') { $acct = 'an Administrators member, filtered by UAC' }
+  if ($il -in @('S-1-16-12288', 'S-1-16-16384')) { $elevated = $true }
+  if ($elevated) {
+    Row 'admin.elevated' 'FAIL' "this PowerShell is elevated ($label); run it from a normal, non-elevated window"
+    Die 'elevated: the spike must show that no admin rights are needed'
+  }
+  Row 'admin.elevated' 'PASS' "not elevated: $label; the account is $acct; every process below is started from this one"
+
+  $os = Get-CimInstance Win32_OperatingSystem
+  $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+  $cs = Get-CimInstance Win32_ComputerSystem
+  $arch = 'amd64'
+  try { if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { $arch = 'arm64' } }
+  catch { if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { $arch = 'arm64' } }
+  Meta "run: $Ts"
+  Meta "host: $($os.Caption) $($os.Version) (build $($os.BuildNumber)), $arch, $($cpu.Name.Trim()), $($cpu.NumberOfLogicalProcessors) logical CPUs, $([math]::Round($cs.TotalPhysicalMemory / 1GB)) GiB"
+  Meta "VMs: $Cpus vCPU, $Mem each; cable MTU $Mtu"
+  Row 'host.hypervisor' 'INFO' "HypervisorPresent=$($cs.HypervisorPresent)"
+  foreach ($feat in @('VirtualMachinePlatform', 'HypervisorPlatform', 'Microsoft-Hyper-V-All')) {
+    try {
+      $f = Get-CimInstance Win32_OptionalFeature -Filter "Name='$feat'"
+      $st = 'not present'
+      if ($f) { $st = @{ 1 = 'enabled'; 2 = 'disabled'; 3 = 'absent'; 4 = 'unknown' }[[int]$f.InstallState] }
+      Row "host.feature.$feat" 'INFO' $st
+    } catch { Row "host.feature.$feat" 'INFO' "not readable without admin: $($_.Exception.Message)" }
+  }
+
+  $OpenVmm = Find-OpenVmm $OpenVmm $arch
+  Note "openvmm: $OpenVmm"
+  $ErrorActionPreference = 'Continue'
+  $ovVer = (& $OpenVmm --version 2>&1 | Out-String).Trim()
+  $ErrorActionPreference = 'Stop'
+  $ovHash = (Get-FileHash -Algorithm SHA256 $OpenVmm).Hash.ToLower()
+  Row 'openvmm.version' 'INFO' "$ovVer; sha256 $ovHash"
+  Meta "openvmm: $ovVer (sha256 $ovHash)"
+
+  # --- the tool: Go builds sekivm-cable for this host and for the guests --------------------
+  if (-not $Go) {
+    $c = Get-Command go.exe -ErrorAction SilentlyContinue
+    if ($c) { $Go = $c.Source }
+  }
+  if (-not $Go) {
+    $Go = Join-Path $Work "go$GoVersion\go\bin\go.exe"
+    if (-not (Test-Path $Go)) {
+      $zipName = "go$GoVersion.windows-$arch.zip"
+      $zip = Join-Path $Work "dl\$zipName"
+      Download "https://go.dev/dl/$zipName" $zip
+      # the sha256 from go.dev's own list (not pinned in this kit: see README)
+      $list = Invoke-RestMethod 'https://go.dev/dl/?mode=json&include=all'
+      $want = ($list | ForEach-Object { $_.files } | Where-Object { $_.filename -eq $zipName } | Select-Object -First 1).sha256
+      $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+      if (-not $want -or $got -ne $want) { Remove-Item -Force $zip; Die "Go zip sha256 $got does not match go.dev's $want" }
+      $dst = Join-Path $Work "go$GoVersion"
+      New-Item -ItemType Directory -Force -Path $dst | Out-Null
+      & tar.exe -xf $zip -C $dst
+      if ($LASTEXITCODE -ne 0) { Expand-Archive -Force $zip $dst }
+    }
+  }
+  $goVer = (& $Go version | Out-String).Trim()
+  Note "building sekivm-cable with $goVer"
+  $guestArch = $arch
+  $GuestBin = Join-Path $Work "bin\sekivm-cable-linux-$guestArch"
+  Push-Location $Here
+  try {
+    $env:CGO_ENABLED = '0'
+    $env:GOOS = 'windows'; $env:GOARCH = $arch
+    & $Go build -trimpath -o $Tool .
+    if ($LASTEXITCODE -ne 0) { Die 'go build (windows) failed' }
+    $env:GOOS = 'linux'; $env:GOARCH = $guestArch
+    & $Go build -trimpath -ldflags=-s -o $GuestBin .
+    if ($LASTEXITCODE -ne 0) { Die 'go build (linux) failed' }
+  } finally {
+    Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED -ErrorAction SilentlyContinue
+    Pop-Location
+  }
+  Row 'tool.build' 'INFO' "$goVer; sekivm-cable for windows/$arch and linux/$guestArch"
+
+  # --- UEFI firmware (mu_msvm) -------------------------------------------------------------------
+  if (-not $Firmware) { $Firmware = $env:OPENVMM_UEFI_FIRMWARE }
+  if (-not $Firmware) {
+    $fwArch = @{ amd64 = 'X64'; arm64 = 'AARCH64' }[$arch]
+    $Firmware = Join-Path $Work "fw\MSVM-$fwArch.fd"
+    if (-not (Test-Path $Firmware)) {
+      $tgz = Join-Path $Work "dl\mu_msvm-$FwVersion-$fwArch.tar.gz"
+      Download "https://github.com/microsoft/mu_msvm/releases/download/$FwVersion/firmware-RELEASE-$fwArch-CLANGPDB.tar.gz" $tgz
+      $x = Join-Path $Work "fw\x-$fwArch"
+      New-Item -ItemType Directory -Force -Path $x | Out-Null
+      & tar.exe -xzf $tgz -C $x
+      if ($LASTEXITCODE -ne 0) { Die "could not unpack $tgz" }
+      $fd = Get-ChildItem -Recurse -Path $x -Filter 'MSVM.fd' | Select-Object -First 1
+      if (-not $fd) { Die "no MSVM.fd in $tgz" }
+      Copy-Item $fd.FullName $Firmware
+    }
+  }
+  $Firmware = (Resolve-Path $Firmware).Path
+  Row 'firmware' 'INFO' "$(Split-Path -Leaf $Firmware), sha256 $((Get-FileHash -Algorithm SHA256 $Firmware).Hash.ToLower())"
+
+  # --- Debian 13 genericcloud image ----------------------------------------------------------------
+  $imgDir = Join-Path $Work 'image'
+  New-Item -ItemType Directory -Force -Path $imgDir | Out-Null
+  $base = Join-Path $imgDir "debian-13-genericcloud-$arch.raw"
+  if (-not (Test-Path $base)) {
+    $sums = Join-Path $imgDir 'SHA512SUMS'
+    Remove-Item -Force -ErrorAction SilentlyContinue $sums
+    Download "$ImageUrl/SHA512SUMS" $sums
+    $sumOf = { param($n) (Get-Content $sums | Where-Object { $_ -match "\s$([regex]::Escape($n))$" } | Select-Object -First 1) -replace '\s.*$', '' }
+    # the .tar.xz is 1/6 of the .raw; Windows' tar.exe may lack xz support, then the .raw
+    $txz = "debian-13-genericcloud-$arch.tar.xz"
+    $raw = "debian-13-genericcloud-$arch.raw"
+    $got = $false
+    try {
+      $f = Join-Path $Work "dl\$txz"
+      Download "$ImageUrl/$txz" $f
+      if ((Get-FileHash -Algorithm SHA512 $f).Hash.ToLower() -ne (& $sumOf $txz)) { Remove-Item -Force $f; Die "sha512 mismatch: $txz" }
+      $ErrorActionPreference = 'Continue'
+      & tar.exe -xf $f -C $imgDir 2>&1 | Out-Null
+      $ErrorActionPreference = 'Stop'
+      if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $imgDir 'disk.raw'))) {
+        Move-Item -Force (Join-Path $imgDir 'disk.raw') $base; $got = $true
+        Row 'image' 'INFO' "$txz (sha512 checked), unpacked with tar.exe"
+      }
+    } catch { Write-Host "(${txz}: $($_.Exception.Message); trying the .raw)" }
+    if (-not $got) {
+      $f = Join-Path $Work "dl\$raw"
+      Download "$ImageUrl/$raw" $f
+      if ((Get-FileHash -Algorithm SHA512 $f).Hash.ToLower() -ne (& $sumOf $raw)) { Remove-Item -Force $f; Die "sha512 mismatch: $raw" }
+      Move-Item -Force $f $base
+      Row 'image' 'INFO' "$raw (sha512 checked; tar.exe could not unpack the .tar.xz)"
+    }
+  } else { Row 'image' 'INFO' "reused $(Split-Path -Leaf $base)" }
+  Meta "VM image: Debian 13 genericcloud $arch ($ImageUrl)"
+
+  # --- provisioning boot (consomme NIC + seed): install the cable's guest side, iperf3 -------
+  $todo = @()
+  foreach ($vm in $Vms) {
+    $d = Join-Path $Work "vm\$($vm.Name)"
+    New-Item -ItemType Directory -Force -Path $d | Out-Null
+    if ($Reprovision -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
+      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok"
+      Note "copying the image for $($vm.Name)"
+      Copy-Item -Force $base "$d\disk.raw"
+      & $Tool seed -out "$d\seed.iso" -vm $vm.Name -addr $vm.Addr -mac $vm.Mac -mtu $Mtu -bin $GuestBin
+      if ($LASTEXITCODE -ne 0) { Die "seed for $($vm.Name) failed" }
+      $todo += $vm
+    } else { Row "$($vm.Name).provision" 'INFO' "reused the provisioned disk ($d\disk.raw); -Reprovision to redo" }
+  }
+  if ($todo.Count -gt 0) {
+    Note "provisioning boot: $(($todo | ForEach-Object { $_.Name }) -join ', ') (consomme NIC, up to ${ProvisionTimeout}s)"
+    $procs = @{}
+    foreach ($vm in $todo) { $procs[$vm.Name] = Start-Vm $vm 'provision' }
+    $alive = @($todo | Where-Object { Wait-Started $_ $procs[$_.Name] 'provision' })
+    $t = Get-Date
+    $pending = @($alive)
+    while ($pending.Count -gt 0 -and ((Get-Date) - $t).TotalSeconds -lt $ProvisionTimeout) {
+      Start-Sleep -Seconds 10
+      foreach ($vm in @($pending)) {
+        if ($procs[$vm.Name].HasExited) {
+          Row "$($vm.Name).provision" 'FAIL' "openvmm exited ($($procs[$vm.Name].ExitCode)) during provisioning; serial: $(Tail "$Work\vm\$($vm.Name)\com1-provision.log" 3)"
+          $pending = @($pending | Where-Object { $_.Name -ne $vm.Name }); continue
+        }
+        $gr = Exec-Guest $vm 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10
+        if ($gr.Code -eq 0 -and $gr.Out -match '^(ok|FAIL)') {
+          $secs = [int]((Get-Date) - $t).TotalSeconds
+          if ($gr.Out -match '^ok') {
+            Row "$($vm.Name).provision" 'PASS' "${secs}s: vsock control channel up, $($gr.Out)"
+            [IO.File]::WriteAllText("$Work\vm\$($vm.Name)\provisioned.ok", $gr.Out, $Utf8)
+          } else { Row "$($vm.Name).provision" 'FAIL' "${secs}s: $($gr.Out)" }
+          $null = Exec-Guest $vm 'systemctl poweroff' 10
+          $pending = @($pending | Where-Object { $_.Name -ne $vm.Name })
+        }
+      }
+    }
+    foreach ($vm in $pending) {
+      $gr = Exec-Guest $vm 'true' 5
+      $ctl = 'no vsock control channel'
+      if ($gr.Code -eq 0) { $ctl = 'control channel up' }
+      Row "$($vm.Name).provision" 'FAIL' "not done in ${ProvisionTimeout}s ($ctl); serial: $(Tail "$Work\vm\$($vm.Name)\com1-provision.log" 3)"
+    }
+    foreach ($vm in $todo) {
+      $p = $procs[$vm.Name]
+      # the launcher exits with openvmm; if openvmm is still up, kill openvmm itself (the launcher follows)
+      $exited = $p.WaitForExit(90000)
+      Stop-Ours "openvmm-$($vm.Name)"
+      Stop-Ours "launch-$($vm.Name)" 10
+      Row "$($vm.Name).provision.exit" 'INFO' "openvmm exit code after poweroff: $(if ($exited) { $p.ExitCode } else { 'none, killed after 90s' })"
+      Save-Logs $vm 'provision'
+    }
+  }
+  $ready = @($Vms | Where-Object { Test-Path (Join-Path $Work "vm\$($_.Name)\provisioned.ok") })
+  if ($ready.Count -lt 2) { Die 'provisioning failed; see the rows above and the *-com1-provision.log files' }
+
+  # --- measured boot: no NIC; the relay is the only link between the VMs --------------------------
+  Note 'measured boot: no NIC, cable over vsock'
+  $statsFile = Join-Path $R 'relay.json'
+  $relay = Start-Bg 'relay' $Tool @('relay', '-a', (Join-Path $Run 'gw.sock_1024'), '-b', (Join-Path $Run 'zone.sock_1024'),
+    '-name-a', 'gw', '-name-b', 'zone', '-stats', $statsFile) (Join-Path $R 'relay')
+  Start-Sleep -Seconds 1
+  if ($relay.HasExited) { Die "relay exited: $(Tail (Join-Path $R 'relay.err') 5)" }
+  Row 'relay.start' 'PASS' "relay listening on gw.sock_1024 and zone.sock_1024 in the work dir's run\ (pid $($relay.Id))"
+  $procs = @{}
+  foreach ($vm in $Vms) { $procs[$vm.Name] = Start-Vm $vm 'measure' }
+  $started = @($Vms | Where-Object { Wait-Started $_ $procs[$_.Name] 'measure' })
+  $files = @(Get-ChildItem -Name $Run)
+  Row 'host.run-dir' 'INFO' "sockets in run\: $($files -join ' ')"
+
+  if ($started.Count -eq 2) {
+    # what the guests must not reach: this host on its LAN address, the LAN gateway, a public IP.
+    # The controls say whether this host itself reaches them (so a PASS is not an empty port).
+    $probes = @()
+    $masks = @()
+    $cfg = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1
+    if ($cfg) {
+      $hostIp = ($cfg.IPv4Address | Select-Object -First 1).IPAddress
+      $gwIp = ($cfg.IPv4DefaultGateway | Select-Object -First 1).NextHop
+      $probes += "host=${hostIp}:445", "lan-gateway=${gwIp}:53"
+      $masks += "-mask", "$hostIp=<host-lan>", "-mask", "$gwIp=<lan-gateway>"
+    }
+    $probes += 'public=1.1.1.1:443'
+    foreach ($p in $probes) {
+      $l, $t = $p.Split('=')
+      $ip, $port = $t.Split(':')
+      $c = New-Object Net.Sockets.TcpClient
+      $ok = $false
+      try { $ok = $c.ConnectAsync($ip, [int]$port).Wait(3000) } catch { $ok = $false }
+      $c.Close()
+      Row "control.host-reaches.$l" 'INFO' "this host $(if ($ok) { 'reaches' } else { 'does not reach' }) $l on tcp/$port"
+    }
+    $pids = "openvmm-gw=$((Get-VmPids $Vms[0]) -join '+'),openvmm-zone=$((Get-VmPids $Vms[1]) -join '+'),relay=$($relay.Id)"
+    Note 'measuring (sekivm-cable measure)'
+    & $Tool measure -gw-sock (Join-Path $Run 'gw.sock') -zone-sock (Join-Path $Run 'zone.sock') `
+      -relay-stats $statsFile -out $MeasureRows -dur $Dur -idle $Idle -wait $BootTimeout -probes ($probes -join ',') -pids $pids
+    if ($LASTEXITCODE -ne 0) { Row 'measure.exit' 'INFO' "sekivm-cable measure exited with $LASTEXITCODE (its FAIL rows say why)" }
+    Row 'admin.none' 'PASS' 'OpenVMM (both VMs, both boots), the relay and every check ran from this non-elevated PowerShell'
+  } else { $masks = @() }
+
+  if ($KeepVMs) {
+    Write-Host ''
+    Write-Host "VMs are up. Run a command in one: & '$Tool' exec -sock '$(Join-Path $Run 'zone.sock')' -- ip addr"
+    Read-Host 'Press Enter to stop the VMs' | Out-Null
+  }
+} catch {
+  $exitCode = 1
+  Row 'run' 'FAIL' "$($_.Exception.Message)"
+} finally {
+  if (Test-Path $Tool) { Stop-All }
+  foreach ($vm in $Vms) { Save-Logs $vm 'measure' }
+  if (Test-Path $Tool) {
+    $mask = @('-mask', "$env:USERPROFILE=~")
+    if ($env:COMPUTERNAME.Length -ge 4) { $mask += '-mask', "$env:COMPUTERNAME=<computer>" }
+    if (Get-Variable masks -ErrorAction SilentlyContinue) { $mask += $masks }
+    Meta "time: $([int]((Get-Date) - $T0).TotalSeconds)s"
+    & $Tool summary -out (Join-Path $R 'summary.md') -meta $MetaFile -rows $HostRows -rows $MeasureRows -notes $NotesFile @mask
+    Write-Host "Paste $(Join-Path $R 'summary.md') into Issue #2."
+  } else {
+    Write-Host "No summary (the tool was not built). Rows: $HostRows"
+  }
+  Stop-Transcript | Out-Null
+}
+exit $exitCode

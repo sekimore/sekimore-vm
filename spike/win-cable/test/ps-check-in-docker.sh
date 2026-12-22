@@ -1,0 +1,141 @@
+#!/bin/bash
+# Static checks of run.ps1 in Linux PowerShell (it cannot run here: OpenVMM, WHP, CIM and the
+# Windows tools are Windows only):
+#   - it parses, has no syntax Windows PowerShell 5.1 lacks (&&, ||, ternary, ??, ?.), is ASCII
+#     (5.1 reads a file without a BOM as ANSI) and has LF line ends (.gitattributes)
+#   - Quote-Arg, taken from the script, quotes arguments so that the Windows command-line rules
+#     (CommandLineToArgvW) read them back unchanged: paths with spaces, quotes, trailing
+#     backslashes, the empty string
+# Needs docker; downloads PowerShell 7.5.4 for Linux (sha256 checked) into ~/.cache.
+#   bash test/ps-check-in-docker.sh
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+die() { echo "ps-check-in-docker: $*" >&2; exit 1; }
+PS_VER=7.5.4
+case $(uname -m) in
+  x86_64) a=x64; sum=1fd7983fe56ca9e6233f126925edb24bf6b6b33e356b69996d925c4db94e2fef ;;
+  aarch64|arm64) a=arm64; sum=4b32d4cb86a43dfb83d5602d0294295bf22fafbf9e0785d1aaef81938cda92f8 ;;
+  *) die "no PowerShell build for $(uname -m)" ;;
+esac
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/sekimore-vm-spike
+tgz=$cache/powershell-$PS_VER-linux-$a.tar.gz
+if [ ! -f "$tgz" ]; then
+  mkdir -p "$cache"
+  curl -fsSL --retry 3 -o "$tgz.part" "https://github.com/PowerShell/PowerShell/releases/download/v$PS_VER/powershell-$PS_VER-linux-$a.tar.gz" \
+    || die "download failed"
+  [ "$(sha256sum "$tgz.part" | cut -d' ' -f1)" = "$sum" ] || { rm -f "$tgz.part"; die "sha256 mismatch"; }
+  mv "$tgz.part" "$tgz"
+fi
+ctx=$(mktemp -d); trap 'rm -rf "$ctx"' EXIT
+cp "$tgz" "$ctx/pwsh.tgz"
+printf 'FROM debian:trixie\nADD pwsh.tgz /opt/pwsh/\nRUN chmod +x /opt/pwsh/pwsh\nENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 POWERSHELL_TELEMETRY_OPTOUT=1\n' > "$ctx/Dockerfile"
+docker build -q -t spike-pwsh "$ctx" >/dev/null || die "docker build"
+fails=0
+if LC_ALL=C grep -nP '[^\x00-\x7F]' "$here/run.ps1"; then echo "FAIL  run.ps1 is not ASCII"; fails=$((fails + 1)); else echo "ok    run.ps1 is ASCII"; fi
+if grep -q $'\r' "$here/run.ps1"; then echo "FAIL  run.ps1 has CR"; fails=$((fails + 1)); else echo "ok    run.ps1 has LF line ends"; fi
+cat > "$ctx/check.ps1" <<'PS'
+
+$ErrorActionPreference = 'Stop'
+$bad = 0
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('/k/run.ps1', [ref]$tokens, [ref]$errs)
+if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "FAIL  parse: $($_.Extent.StartLineNumber): $($_.Message)" }; $bad++ }
+else { Write-Host 'ok    run.ps1 parses' }
+$new = $ast.FindAll({ param($a)
+    $a -is [System.Management.Automation.Language.PipelineChainAst] -or
+    $a -is [System.Management.Automation.Language.TernaryExpressionAst] -or
+    ($a -is [System.Management.Automation.Language.BinaryExpressionAst] -and $a.Operator -eq 'QuestionQuestion') -or
+    ($a -is [System.Management.Automation.Language.MemberExpressionAst] -and $a.NullConditional) }, $true)
+if ($new.Count -gt 0) { $new | ForEach-Object { Write-Host "FAIL  not in 5.1: line $($_.Extent.StartLineNumber): $($_.Extent.Text)" }; $bad++ }
+else { Write-Host 'ok    no PowerShell 7-only syntax' }
+# PowerShell variables are case-insensitive: $r and $R are one variable (commit 94b9443 fixed one
+# that clobbered the results folder). Every name must be spelled one way.
+$vars = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)
+$spell = @{}
+foreach ($v in $vars) {
+  $n = $v.VariablePath.UserPath
+  if ($n -match ':') { continue }   # $env:X, $script:x
+  $k = $n.ToLowerInvariant()
+  if (-not $spell.ContainsKey($k)) { $spell[$k] = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal) }
+  $null = $spell[$k].Add($n)
+}
+$clash = @($spell.Keys | Where-Object { $spell[$_].Count -gt 1 } | ForEach-Object { ($spell[$_] | Sort-Object) -join '/' })
+if ($clash.Count -gt 0) { Write-Host "FAIL  one variable, several spellings (PowerShell ignores case): $($clash -join ', ')"; $bad++ }
+else { Write-Host "ok    every variable has one spelling ($($spell.Count) names)" }
+# assigning to an automatic variable ($input, $host, $args, $matches, ...) breaks it or fails
+$auto = @('args', 'input', 'host', 'pid', 'home', 'error', 'matches', 'this', 'psitem', 'event', 'sender', 'myinvocation',
+  'profile', 'pwd', 'psboundparameters', 'executioncontext', 'foreach', 'switch', 'ofs', 'stacktrace', 'iswindows', 'islinux', 'ismacos')
+$assigned = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) |
+  ForEach-Object { $_.Left.FindAll({ param($b) $b -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) }
+$assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ForEachStatementAst] }, $true) | ForEach-Object { $_.Variable }
+$assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ParameterAst] }, $true) | ForEach-Object { $_.Name }
+$hit = @($assigned | Where-Object { $_ -and $auto -contains $_.VariablePath.UserPath.ToLowerInvariant() } | ForEach-Object { "line $($_.Extent.StartLineNumber): `$$($_.VariablePath.UserPath)" })
+if ($hit.Count -gt 0) { Write-Host "FAIL  assigns an automatic variable: $($hit -join ', ')"; $bad++ }
+else { Write-Host 'ok    no automatic variable assigned' }
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Quote-Arg' }, $true)
+Invoke-Expression $f.Extent.Text
+# the reference: a C-runtime style parse of the quoted line (CommandLineToArgvW rules)
+function Split-Win([string]$s) {
+  $out = @(); $i = 0; $n = $s.Length
+  while ($i -lt $n) {
+    while ($i -lt $n -and $s[$i] -eq ' ') { $i++ }
+    if ($i -ge $n) { break }
+    $cur = ''; $inq = $false
+    while ($i -lt $n -and ($inq -or $s[$i] -ne ' ')) {
+      $bs = 0
+      while ($i -lt $n -and $s[$i] -eq '\') { $bs++; $i++ }
+      if ($i -lt $n -and $s[$i] -eq '"') {
+        $cur += '\' * [math]::Floor($bs / 2)
+        if ($bs % 2 -eq 1) { $cur += '"' } else { $inq = -not $inq }
+        $i++
+      } else { $cur += '\' * $bs; if ($i -lt $n -and ($inq -or $s[$i] -ne ' ')) { $cur += $s[$i]; $i++ } }
+    }
+    $out += ,$cur
+  }
+  return ,$out
+}
+$cases = @('plain', 'file:C:\Users\A B\vm\disk.raw,pcie_port=rp0', 'C:\dir with space\', 'say "hi"', 'a\"b', '', 'tail\\', 'firmware=C:\x y\MSVM.fd,default_boot_always_attempt')
+$line = ($cases | ForEach-Object { Quote-Arg $_ }) -join ' '
+$back = Split-Win $line
+$ok = ($back.Count -eq $cases.Count)
+for ($k = 0; $ok -and $k -lt $cases.Count; $k++) { if ($back[$k] -cne $cases[$k]) { $ok = $false; Write-Host "  [$k] '$($cases[$k])' -> '$($back[$k])'" } }
+if ($ok) { Write-Host 'ok    Quote-Arg round-trips (spaces, quotes, trailing backslashes, empty)' } else { Write-Host "FAIL  Quote-Arg: $line"; $bad++ }
+# Find-OpenVmm, taken from the script: the CI artifact's zip in Downloads is unpacked once into
+# the work dir, again only when the zip changes; -OpenVmm wins; nothing found is one clear error
+# the Archive module's localized strings fail to load in globalization-invariant mode (not an error on Windows)
+$ErrorActionPreference = 'Continue'; Import-Module Microsoft.PowerShell.Archive 2>$null; $ErrorActionPreference = 'Stop'
+$tmpRoot = Join-Path ([IO.Path]::GetTempPath()) "find-openvmm-$PID"
+$env:USERPROFILE = Join-Path $tmpRoot 'profile'
+$Work = Join-Path $tmpRoot 'work'; $Here = Join-Path $tmpRoot 'kit'
+$zbin = [IO.Path]::Combine($tmpRoot, 'z', 'bin')
+$dls = Join-Path $env:USERPROFILE 'Downloads'
+$artifact = Join-Path $dls 'x64-windows-openvmm.zip'
+$Utf8 = New-Object System.Text.UTF8Encoding $false
+$notes = New-Object System.Collections.Generic.List[string]
+function Note([string]$m) { $notes.Add($m) }
+function Die([string]$m) { throw "run.ps1: $m" }
+$null = New-Item -ItemType Directory -Force -Path $dls, $Work, $Here, $zbin
+[IO.File]::WriteAllText((Join-Path $zbin 'openvmm.exe'), 'x')
+Compress-Archive -Path $zbin -DestinationPath $artifact
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Find-OpenVmm' }, $true)
+Invoke-Expression $f.Extent.Text
+$got1 = Find-OpenVmm '' 'amd64'
+$got2 = Find-OpenVmm '' 'amd64'
+$want = [IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm', 'bin', 'openvmm.exe')
+if ($got1 -eq $want -and $got2 -eq $want -and $notes.Count -eq 1) { Write-Host 'ok    Find-OpenVmm unpacks the artifact zip from Downloads, once' }
+else { Write-Host "FAIL  Find-OpenVmm: '$got1' '$got2' (want '$want'), notes: $($notes -join '; ')"; $bad++ }
+(Get-Item $artifact).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(5)
+$null = Find-OpenVmm '' 'amd64'
+if ($notes.Count -eq 2) { Write-Host 'ok    Find-OpenVmm unpacks again when the zip changes' } else { Write-Host 'FAIL  Find-OpenVmm did not unpack the changed zip'; $bad++ }
+$given = Join-Path $zbin 'openvmm.exe'
+if ((Find-OpenVmm $given 'amd64') -eq $given) { Write-Host 'ok    Find-OpenVmm takes -OpenVmm as given' } else { Write-Host 'FAIL  Find-OpenVmm ignored -OpenVmm'; $bad++ }
+Remove-Item -Recurse -Force $artifact, (Join-Path $Work 'openvmm')
+try { $null = Find-OpenVmm '' 'arm64'; Write-Host 'FAIL  Find-OpenVmm found something in an empty Downloads'; $bad++ }
+catch { if ("$_" -match 'aarch64-windows-openvmm') { Write-Host 'ok    Find-OpenVmm: nothing found is one line naming the artifact' } else { Write-Host "FAIL  Find-OpenVmm: $_"; $bad++ } }
+Remove-Item -Recurse -Force $tmpRoot
+if ($bad) { exit 1 }
+PS
+docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" spike-pwsh /opt/pwsh/pwsh -NoProfile -NonInteractive -File /check.ps1 \
+  || fails=$((fails + 1))
+if [ $fails = 0 ]; then echo "ps-check-in-docker: all checks passed"; exit 0; fi
+echo "ps-check-in-docker: $fails failed"; exit 1
