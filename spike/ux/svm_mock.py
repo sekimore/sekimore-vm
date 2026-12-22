@@ -53,9 +53,9 @@ APPS = {
 # "rules" are the gateway's built-in rules: they belong to the app and change with it. No
 # project file repeats them. The same goes for APP_LAYER, which the app puts on top of every
 # container at build time without the project's Dockerfile mentioning it.
-APP_LAYER = "sshd, docker, guest agent"
+APP_LAYER = "sshd, docker"     # put in read-only at each container start; never part of a build
 # Everything the app owns has the app's version and moves with it in one update.
-OWNED = "the app, VM base image, gateway image, vfkit, gvproxy, the guest agent in the zone VMs"
+OWNED = "the app, guest image (with the guest agent), the gateway it runs with, vfkit, gvproxy, the app layer"
 FEATURES = {"allow_urls": 2}  # config.yml key -> the schema that introduced it
 GATEWAY_MEMORY = 1
 RESUME = "1.5s"     # measured: save about 0.7 s, resume about 1.5 s, memory returned at once
@@ -71,11 +71,20 @@ DISK_NEW = {"sandbox": 2, "trusted": 1, "work": 1, "nested": 0}
 SHARED_CACHE = {"images": 0.4, "tuned image cache": 1.6}
 DISK_WARN = 0.85    # `status` says so from this share of the disk on
 STALE_DAYS = 3      # `status` suggests suspend when a zone VM has run this many days; nothing is ever suspended for it
-# The gateway plugins the mock knows. Which one a project uses, and its rules, are in the project's
-# config.yml (shared, approved like any rule); each person's own values are in the host config.
-PLUGINS = {"aws-sts": {"what": "AWS short-lived credentials", "values": ("role", "access_key_id")}}
+GW = "gw"            # the gateway's CLI: a provisional name
+GW_CONFIG = "~/.config/gw/config.toml"      # the gateway's per-person settings (the mock's path)
+# The gateway's plugins. A provider turns a source credential into a short-lived, narrowed one.
+PLUGINS = {"aws": "provider", "mcp": "proxy"}
+# Profiles the mock knows, as a project's config.yml would ask for them (approved like any rule).
+# Which account and role each maps to, and the source credential, are each person's, in the gateway.
+PROFILES = {
+    "bedrock": {"provider": "aws", "zone": "sandbox", "allow": "bedrock:InvokeModel on anthropic.claude-*", "delivery": "signed in the gateway"},
+    "dev-a": {"provider": "aws", "zone": "trusted", "allow": "s3:PutObject on shop-site/*", "delivery": "helper"},
+    "dev-b": {"provider": "aws", "zone": "trusted", "allow": "cloudformation:* in eu-west-1", "delivery": "helper"},
+}
+SSO_HOURS = 8       # an SSO session; the mock's clock moves in days, so any `mock wait` ends it
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
-RESERVED = ("gateway", "sandbox", "trusted", "all")
+RESERVED = ("gateway", "sandbox", "trusted", "all", "gw")
 
 # The repos the mock knows, by the last part of the git URL. Anything else gets "other".
 REPOS = {
@@ -85,7 +94,7 @@ REPOS = {
             "base_images": ["debian:13"],
             "allow_domains": ["github.com", "registry.npmjs.org"],
             "trusted": {"add": ["*.cloud.example.com"], "remove": ["registry.npmjs.org"]},
-            "secrets": {"npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "sandbox"}},
+            "secrets": {"npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "zone": "sandbox"}},
             "ports": {"admin": 9000},
         },
         "dockerfile": ["FROM debian:13", "RUN apt-get update && apt-get install -y git nodejs npm"],
@@ -98,8 +107,8 @@ REPOS = {
             "allow_domains": ["github.com", "registry.npmjs.org"],
             "trusted": {"add": ["deploy.example.com"]},
             "secrets": {
-                "npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "wire": "sandbox"},
-                "deploy_token": {"to": "deploy.example.com", "header": "Authorization", "wire": "trusted"},
+                "npm_token": {"to": "registry.npmjs.org", "header": "Authorization", "zone": "sandbox"},
+                "deploy_token": {"to": "deploy.example.com", "header": "Authorization", "zone": "trusted"},
             },
             "ports": {},
         },
@@ -180,11 +189,11 @@ def load():
             "limits": {"memory": 16},
             "defaults": {"memory": 4, "cpus": 2, "disk": 40, "disk_file": 100},
             "projects": {},
-            "ceiling": {"deny_domains": []},
             "updates": {"auto": True},
-            "plugins": {},
             "kept": [],
         },
+        # the gateway's own state; in the product the gateway keeps it, the mock keeps one file
+        "gw": {"ceiling": [], "trusted": {}, "profiles": {}, "signed_in": {}, "log": []},
         "secrets": {},
         "projects": {},
     }
@@ -338,7 +347,11 @@ def table(head, rows):
         say("  ".join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip())
 
 
-# ---- rules, approvals, secrets -----------------------------------------------------------
+# ==== the gateway (gw) ====================================================================
+# Rules and their approval, secrets, plugins, profiles and sign-in, the MCP proxy, record logs.
+# It knows tenants, not projects: on a desktop the app names them after the project and zone
+# (`shop.sandbox`, `shop.trusted`), and `gw` commands take that name (`shop` for both).
+# The app reaches it only through the functions under "the interface" below.
 
 def rules_of(config):
     """The part of config.yml that needs approval. Port names do not: they cannot widen access."""
@@ -354,9 +367,11 @@ def rule_lines(config):
     lines += ["trusted add %s" % d for d in trusted.get("add", [])]
     lines += ["trusted remove %s" % d for d in trusted.get("remove", [])]
     for n, s in sorted(config.get("secrets", {}).items()):
-        lines.append("secret  %s -> %s (%s)" % (n, s["to"], s["wire"]))
-    for n, r in sorted(config.get("plugins", {}).items()):
-        lines.append("plugin  %s (%s): %s" % (n, r["wire"], r["allow"]))
+        lines.append("secret  %s -> %s (%s)" % (n, s["to"], s["zone"]))
+    for n, r in sorted(config.get("profiles", {}).items()):
+        lines.append("profile %s (%s, %s): %s" % (n, r["provider"], r["zone"], r["allow"]))
+    for n, r in sorted(config.get("mcp", {}).items()):
+        lines.append("mcp     %s -> %s (%s)" % (n, r["url"], r["zone"]))
     return lines
 
 
@@ -376,13 +391,13 @@ def new_destinations(st, name, config):
 
 def trusted_rules(st, name, config):
     """The trusted zone's rules: the sandbox's, plus and minus what the project's `trusted:` section and
-    this person's host config say. [(mark, domain, in effect)], in the words `--show-origin` uses."""
-    project_, own = config.get("trusted", {}), st["host"]["projects"].get(name, {})
-    minus = [("project trusted -", d) for d in project_.get("remove", [])] + [("host trusted -", d) for d in own.get("trusted.remove", [])]
+    this person's gateway settings say. [(mark, domain, in effect)], in the words `--show-origin` uses."""
+    project_, own = config.get("trusted", {}), st["gw"]["trusted"].get(name, {})
+    minus = [("project trusted -", d) for d in project_.get("remove", [])] + [("own trusted -", d) for d in own.get("remove", [])]
     gone = {d: mark for mark, d in reversed(minus)}
     rows = [(gone.get(d, "sandbox (base)"), d, d not in gone) for d in config.get("allow_domains", [])]
     rows += [("project trusted +", d, True) for d in project_.get("add", [])]
-    rows += [("host trusted +", d, True) for d in own.get("trusted.add", [])]
+    rows += [("own trusted +", d, True) for d in own.get("add", [])]
     return rows
 
 
@@ -412,9 +427,9 @@ def users_of(st, secret):
 
 
 def ask_missing_secrets(st, name, remember=True):
-    """Secrets are asked for where they are needed, not as a chore of their own: when the
-    approved rules name one that is not on this computer and a terminal is attached. Enter skips,
-    and a skipped one is not asked again until the project is halted."""
+    """The gateway asks for a secret where it is needed, and the front end (the app or `gw`) shows
+    the prompt: when the approved rules name one that is not on this computer and a terminal is
+    attached. Enter skips, and a skipped one is not asked again until the project is halted."""
     p = st["projects"][name]
     for s in missing_secrets(st, name) if p["approved"] else []:
         if s in p["asked"]:
@@ -452,28 +467,32 @@ def env_pending(p):
 
 
 def update_hint(st, schema):
-    """The command that makes a newer file readable, or None when no released app reads it."""
+    """The command that makes a newer file readable, or None when no released version reads it.
+    On a desktop the gateway comes with the app, so it is the app's update."""
     v = first_app_reading(st, schema)
     return "sekimore-vm update" if v and ver(v) > ver(st["app"]) else None
 
 
 def check_readable(st, name, p):
-    """Fail closed: an app never applies a file it does not fully understand."""
+    """Fail closed: the gateway never applies a file it does not fully understand."""
     need = schema_needed(p["config"])
     if need > max_schema(st):
-        raise Refuse("%s: %s needs a newer app" % (name, RULES_FILE), update_hint(st, need))
+        raise Refuse("%s: %s needs a newer gateway" % (name, RULES_FILE), update_hint(st, need))
 
 
-def show_diff(st, name):
-    """Print, the way `git diff` does, what waits for approval. Returns (rules, env, paused, bump)."""
+def show_diff(st, name, rules=True, env=True):
+    """Print, the way `git diff` does, what waits for approval: the rules (the gateway's) and the
+    trusted zone's Dockerfile (the app's). Returns (rules, env, bump)."""
     p = project(st, name)
-    check_readable(st, name, p)
+    want_rules = rules and rules_state(st, p) in ("none", "changed", "blocked", "newer")
+    if want_rules:
+        check_readable(st, name, p)
     cfg = p["config"]
     need = schema_needed(cfg)
-    bump = need > cfg["schema"]
-    want_rules = rules_state(st, p) in ("none", "changed", "blocked")
-    want_env = env_pending(p)
+    bump = want_rules and need > cfg["schema"]
+    want_env = env and env_pending(p)
     warnings = []
+    deny = st["gw"]["ceiling"]
     if want_rules:
         old = rule_lines(p["approved"]["config"]) if p["approved"] else []
         new = rule_lines(dict(cfg, schema=need))
@@ -485,9 +504,9 @@ def show_diff(st, name):
                 continue
             say("+" + line)
             word = line.split()
-            if word[0] == "allow" and word[1] in st["host"]["ceiling"]["deny_domains"]:
+            if word[0] == "allow" and word[1] in deny:
                 warnings.append("warning: %s stays blocked by your ceiling" % word[1])
-            elif word[:2] == ["trusted", "add"] and word[2] in st["host"]["ceiling"]["deny_domains"]:
+            elif word[:2] == ["trusted", "add"] and word[2] in deny:
                 warnings.append("warning: %s stays blocked by your ceiling" % word[2])
             elif word[0] == "schema":
                 warnings.append("warning: %steammates need sekimore-vm %s or newer" % (
@@ -500,21 +519,18 @@ def show_diff(st, name):
             "+++ %s: %s" % (name, ENV_FILE))
         say(*["-" + line for line in old if line not in p["dockerfile"]])
         say(*["+" + line for line in p["dockerfile"] if line not in old])
-    if p["paused"]:
-        say("--- %s: synced" % name, "+++ %s: zone VM" % name, "-%s (%d files)" % (p["paused"]["where"], p["paused"]["count"]))
     say(*warnings)
-    return want_rules, want_env, p["paused"], bump
+    return want_rules, want_env, bump
 
 
-def approve(st, name, yes=False):
-    """Show the diff and ask once. True when approved (or nothing waited)."""
+def approve(st, name, yes=False, rules=True, env=True):
+    """Show the diff and ask once. True when approved, None when nothing waited. Rules are approved
+    in the gateway and the environment in the app: two records, one question where both show."""
     p = project(st, name)
-    want_rules, want_env, paused, bump = show_diff(st, name)
-    if not want_rules and not want_env and not paused:
+    want_rules, want_env, bump = show_diff(st, name, rules, env)
+    if not want_rules and not want_env:
         return None
     if not yes and ask("write the file and approve? [y/N] " if bump else "approve? [y/N] ").lower() not in ("y", "yes"):
-        if paused:
-            say("hint: sekimore-vm restore %s" % name)
         return False
     # --yes never covers this: a secret already typed is not sent somewhere new on a quick yes
     for secret, to in new_destinations(st, name, p["config"]) if want_rules else []:
@@ -527,8 +543,62 @@ def approve(st, name, yes=False):
         p["approved"] = {"id": hid(rules_of(p["config"])), "config": copy.deepcopy(rules_of(p["config"]))}
     if want_env:
         p["trusted_env"] = {"id": hid(p["dockerfile"]), "lines": list(p["dockerfile"])}
-    p["paused"] = None
     return True
+
+
+# ---- profiles and sign-in -----------------------------------------------------------------
+
+def profile_state(st, name, prof):
+    """(what, command) when a profile cannot issue now, else (what, None)."""
+    own = st["gw"]["profiles"].get(prof, {})
+    if "role" not in own:
+        return "profile %s: no role" % prof, "%s config profiles.%s.role <arn>" % (GW, prof)
+    if own.get("source", "sso") == "keys":
+        if "%s.keys" % prof not in st["secrets"]:
+            return "profile %s: no keys" % prof, "%s secret set %s.keys" % (GW, prof)
+        return "profile %s: keys" % prof, None
+    signed = st["gw"]["signed_in"].get(prof)
+    if signed is None:
+        return "profile %s: not signed in" % prof, "%s login %s" % (GW, prof)
+    if signed < st["day"]:
+        return "profile %s: sign-in expired" % prof, "%s login %s" % (GW, prof)
+    return "profile %s: signed in, %dh left" % (prof, SSO_HOURS), None
+
+
+def approved_profiles(p):
+    return sorted(p["approved"]["config"].get("profiles", {})) if p["approved"] else []
+
+
+def gw_needs(st, name):
+    """[(what, command)] the gateway needs from the person for one name, in `gw` commands."""
+    p = st["projects"][name]
+    out, state = [], rules_state(st, p)
+    if state in ("blocked", "newer"):
+        schema = p["approved"]["config"]["schema"] if state == "blocked" else schema_needed(p["config"])
+        what = "approved rules need a newer gateway" if state == "blocked" else "config.yml needs a newer gateway"
+        out.append((what, update_hint(st, schema) or ""))
+    else:
+        out += [("config.yml not approved: no network", "%s approve %s" % (GW, name))] if state == "none" else []
+        out += [("config.yml changed", "%s approve %s" % (GW, name))] if state == "changed" else []
+    out += [("secret %s missing" % s, "%s secret set %s" % (GW, s)) for s in missing_secrets(st, name)]
+    out += [s for s in (profile_state(st, name, prof) for prof in approved_profiles(p)) if s[1]]
+    return out
+
+
+def record(st, name, line):
+    st["gw"]["log"].append("day %d  %s  %s" % (st["day"], name, line))
+
+
+# ---- the interface: the only calls the app makes into the gateway ---------------------------
+# bind(name)        a wire binding: the tenants for a project's two zones, named after it
+# unbind(name)      the tenants are gone; the gateway drops what was theirs
+# pending(name)     what waits for the person, which the app shows inline (`clone`)
+# prompts(name)     the gateway's questions the app shows on its own terminal (a missing secret)
+# needs_person(name)  one line for the app's `status`: the `gw` command, never the details
+
+
+def gw_needs_person(st, name):
+    return "%s status %s" % (GW, name) if gw_needs(st, name) else None
 
 
 # ---- the zone VM and the shared memory limit ---------------------------------------------
@@ -643,20 +713,14 @@ def cmd_version(st, args):
 
 
 def needs(st, name):
-    """[(what is wrong, the command that fixes it)] for one project."""
+    """[(what is wrong, the command that fixes it)] for one project, the app's own. The gateway's
+    part is one line that names the `gw` command, never what it is about."""
     p = st["projects"][name]
-    out, state = [], rules_state(st, p)
-    if state in ("blocked", "newer"):
-        schema = p["approved"]["config"]["schema"] if state == "blocked" else schema_needed(p["config"])
-        what = "approved rules need a newer app" if state == "blocked" else "config.yml needs a newer app"
-        out.append((what, update_hint(st, schema) or ""))
-    else:
-        ask_for = "sekimore-vm approve %s" % name
-        out += [("config.yml not approved: no network", ask_for)] if state == "none" else []
-        out += [("config.yml changed", ask_for)] if state == "changed" else []
-        out += [("Dockerfile changed (trusted zone)", ask_for)] if env_pending(p) else []
-        out += [("sync to the host paused, %d files deleted" % p["paused"]["count"], "sekimore-vm restore %s" % name)] if p["paused"] else []
-    out += [("secret %s missing" % s, "sekimore-vm secret set %s" % s) for s in missing_secrets(st, name)]
+    out = []
+    if rules_state(st, p) == "blocked":
+        out.append(("approved rules need a newer gateway", update_hint(st, p["approved"]["config"]["schema"]) or ""))
+    out += [("Dockerfile changed (trusted zone)", "sekimore-vm approve %s" % name)] if env_pending(p) else []
+    out += [("sync to the host paused, %d files deleted" % p["paused"]["count"], "sekimore-vm restore %s" % name)] if p["paused"] else []
     if p["vm"] == "running" and p["env"] != hid(p["dockerfile"]):
         out.append(("new Dockerfile built", "sekimore-vm reload %s" % name))
     if p["vm"] != "stopped" and p["restart_pending"]:
@@ -664,6 +728,8 @@ def needs(st, name):
     out += [disk_line(st, name)] if disk_line(st, name) else []
     if p["folder_gone"]:
         out.append(("host folder is gone", "sekimore-vm config %s.folders.work <path>" % name))
+    gw = gw_needs_person(st, name)
+    out += [("gateway needs you", gw)] if gw else []
     return out
 
 
@@ -749,10 +815,7 @@ def ls_rows(st, everything):
         status = p["vm"]
         if p["vm"] == "running" and p["on"] != st["app"]:
             status += " (on %s)" % p["on"]
-        state = rules_state(st, p)
-        rid = p["approved"]["id"] if p["approved"] else "-"
-        rules = "app only" if state == "ok" and not rule_lines(p["approved"]["config"]) else rid if state == "ok" else "%s (%s)" % (rid, state)
-        rows.append({"Name": name, "Status": status, "From": p["short"], "Rules": rules,
+        rows.append({"Name": name, "Status": status, "From": p["short"],
                      "Env": "Dockerfile " + hid(p["dockerfile"]) if p["dockerfile"] else "app default",
                      "Memory": "%dG" % setting(st, name, "memory")[0], "Cpus": str(setting(st, name, "cpus")[0]),
                      "Disk": "%dG/%dG" % (disk_used(p), setting(st, name, "disk")[0])})
@@ -772,25 +835,21 @@ def cmd_ls(st, args):
         for r in rows:
             say(re.sub(r"\{\{\s*\.(\w+)\s*\}\}", lambda m: r.get(m.group(1), ""), fmt))
     else:
-        cols = ["Name", "Status"] + (["From", "Rules", "Env", "Memory", "Cpus", "Disk"] if VERBOSE else [])
+        cols = ["Name", "Status"] + (["From", "Env", "Memory", "Cpus", "Disk"] if VERBOSE else [])
         table([c.upper() for c in cols], [[r[c] for c in cols] for r in rows])
 
 
 def cmd_inspect(st, args):
-    """Like `docker inspect`: everything about one project, as JSON. Never a secret's value."""
+    """Like `docker inspect`: everything the app has about one project, as JSON."""
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm inspect <project>")
     name = args[0]
     p = project(st, name)
     row = ls_rows(st, True)[list(st["projects"]).index(name)]
-    cfg = running_config(p)
     say(json.dumps({
         "Name": name, "From": p["short"], "Status": row["Status"], "AppVersion": p["on"],
         "Ssh": {"sandbox": "%s.sandbox" % name, "trusted": "%s.trusted" % name},
-        "Rules": {"app": APPS[st["app"]]["rules"], "project": rule_lines(cfg) if rules_state(st, p) != "blocked" else [],
-                  "approved": p["approved"]["id"] if p["approved"] else None, "state": rules_state(st, p),
-                  "ceiling": st["host"]["ceiling"]["deny_domains"]},
-        "Secrets": {s: "set" if secret_key(st, name, s) else "missing" for s in sorted(cfg.get("secrets", {}))},
+        "Gateway": {"tenants": ["%s.sandbox" % name, "%s.trusted" % name], "status": "%s status %s" % (GW, name)},
         "Environment": {"dockerfile": hid(p["dockerfile"]) if p["dockerfile"] else None,
                         "approvedForTrusted": (p["trusted_env"] or {}).get("id"), "appLayer": APP_LAYER},
         "Memory": row["Memory"], "Cpus": int(row["Cpus"]),
@@ -820,15 +879,18 @@ def new_project(st, name, src, kind, branch, yes):
          "compose": repo["compose"], "compose_up": False, "compose_up_trusted": False, "approved": None,
          "trusted_env": None, "env": None, "restart_pending": False, "paused": None, "changed_files": 0,
          "folder_gone": False, "on": None, "resume": False, "asked": [], "notified": []}
-    st["projects"][name] = p
+    st["projects"][name] = p       # and the wire binding: the gateway now has its two tenants
     if kind == "folder":
         st["host"]["projects"].setdefault(name, {})["folders.work"] = src
     if kind != "new":
+        # a clone runs in the zone VM, under a rule that opens only the git host until approval
         progress(name, "cloning" if kind == "git" else "copying %s" % src)
     hints = []
     if has_files:
+        # what waits, shown inline: the rules as the gateway reports them, the Dockerfile as the app does
         if not approve(st, name, yes=yes):
-            hints.append("sekimore-vm approve %s" % name)
+            hints += ["%s approve %s" % (GW, name)] * bool(rules_state(st, p) != "ok") + \
+                     ["sekimore-vm approve %s" % name] * env_pending(p)
     else:
         # no .sekimore/ there and nothing is written into it: the app's own parts are all
         # there is, so there is nothing to show and nothing to ask
@@ -836,7 +898,7 @@ def new_project(st, name, src, kind, branch, yes):
         p["trusted_env"] = {"id": hid([]), "lines": []}
     if not yes:
         ask_missing_secrets(st, name, remember=False)
-    hints += ["sekimore-vm secret set %s" % s for s in missing_secrets(st, name) if p["approved"]]
+    hints += ["%s secret set %s" % (GW, s) for s in missing_secrets(st, name) if p["approved"]]
     try:
         start(st, name)
         progress(name, "up%s (ssh %s.sandbox)" % ("" if p["approved"] else ", no network", name))
@@ -879,17 +941,30 @@ def cmd_restore(st, args):
     p["paused"] = None
 
 
+def cmd_sync(st, args):
+    """A mass delete or rewrite is its own question, never part of an approval: `sync` sends it on
+    to the host folder after a yes; `restore` puts the files back."""
+    if len(args) != 1:
+        raise Refuse("usage: sekimore-vm sync <project>")
+    p = project(st, args[0])
+    if not p["paused"]:
+        say("nothing paused")
+        return
+    if ask("delete %s (%d files) in the host folder too? [y/N] " % (p["paused"]["where"], p["paused"]["count"])).lower() not in ("y", "yes"):
+        say("hint: sekimore-vm restore %s" % args[0])
+        return
+    p["paused"] = None
+
+
 def cmd_approve(st, args):
+    """The environment approval: the trusted zone's Dockerfile. The rules are approved in the gateway."""
     if "--restore" in args:
         raise Refuse("unknown option '--restore'", "sekimore-vm restore <project>")
     yes = flag(args, "--yes")
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm approve <project>")
-    done = approve(st, args[0], yes=yes)
-    if done is None:
+    if approve(st, args[0], yes=yes, rules=False) is None:
         say("nothing to approve")
-    elif done and not yes:
-        ask_missing_secrets(st, args[0])
 
 
 def cmd_up(st, args):
@@ -967,8 +1042,7 @@ def cmd_rename(st, args):
     st["projects"] = {(new if k == old else k): v for k, v in st["projects"].items()}
     if old in st["host"]["projects"]:
         st["host"]["projects"][new] = st["host"]["projects"].pop(old)
-    for key in [k for k in st["secrets"] if k.startswith(old + "/")]:
-        st["secrets"][new + key[len(old):]] = st["secrets"].pop(key)
+    gw_rename(st, old, new)     # the wire binding's new name; the gateway moves what is its own
 
 
 def cmd_destroy(st, args):
@@ -984,15 +1058,29 @@ def cmd_destroy(st, args):
         raise Refuse("%s: not destroyed" % name)
     del st["projects"][name]
     st["host"]["projects"].pop(name, None)
-    # no secret is left behind: the project's own values go, and a shared one when nothing else names it
-    for key in list(st["secrets"]):
-        if key.startswith(name + "/") or ("/" not in key and not users_of(st, key)):
-            del st["secrets"][key]
+    gw_unbind(st, name)         # the tenants are gone; the gateway drops what was theirs
     after_stop(st)
 
 
-def cmd_secret(st, args):
-    """Like `docker secret`: ls, rm; `set` asks for the value, which no command ever prints."""
+def gw_rename(st, old, new):
+    for key in [k for k in st["secrets"] if k.startswith(old + "/")]:
+        st["secrets"][new + key[len(old):]] = st["secrets"].pop(key)
+    if old in st["gw"]["trusted"]:
+        st["gw"]["trusted"][new] = st["gw"]["trusted"].pop(old)
+
+
+def gw_unbind(st, name):
+    """No secret is left behind: the tenant's own values go, and a shared one when nothing else
+    names it. A source credential is the person's, not a tenant's, and stays."""
+    for key in list(st["secrets"]):
+        if key.startswith(name + "/") or ("/" not in key and not key.endswith(".keys") and not users_of(st, key)):
+            del st["secrets"][key]
+    st["gw"]["trusted"].pop(name, None)
+
+
+def gw_secret(st, args):
+    """The gateway's secret store. Like `docker secret`: ls, rm; `set` asks for the value, which no
+    command ever prints. On a desktop the values live in the OS keychain."""
     proj = flag(args, "--project", True)
     if proj:
         project(st, proj)
@@ -1008,7 +1096,7 @@ def cmd_secret(st, args):
         table(("NAME", "SET", "USED BY"), rows)
         return
     if len(args) != 2 or args[0] not in ("set", "rm"):
-        raise Refuse("usage: sekimore-vm secret ls | secret set <name> [--project P] | secret rm <name> [--project P]")
+        raise Refuse("usage: %s secret ls | secret set <name> [--project P] | secret rm <name> [--project P]" % GW)
     key = "%s/%s" % (proj, args[1]) if proj else args[1]
     if args[0] == "rm":
         if key not in st["secrets"]:
