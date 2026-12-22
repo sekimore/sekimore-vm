@@ -19,15 +19,15 @@ since() { awk -v a="$1" -v b="$(up)" 'BEGIN { printf "%.0f", b - a }'; }
 fail() { row "$1" FAIL "$2"; exit 1; }
 
 # ---- a repository of exactly the locked debs (dists/ and pool/, as mmdebstrap expects) ----
-mkdir -p "$WORK/repo/dists/$SUITE/main/binary-arm64"
+mkdir -p "$WORK/repo/dists/$SUITE/main/binary-${ARCH:-arm64}"
 ln -s "$IN/repo" "$WORK/repo/pool"
-(cd "$WORK/repo" && apt-ftparchive packages pool > "dists/$SUITE/main/binary-arm64/Packages") 2>/dev/null \
+(cd "$WORK/repo" && apt-ftparchive packages pool > "dists/$SUITE/main/binary-${ARCH:-arm64}/Packages") 2>/dev/null \
   || fail repo "apt-ftparchive packages failed"
 apt-ftparchive -o APT::FTPArchive::Release::Suite="$SUITE" -o APT::FTPArchive::Release::Codename="$SUITE" \
-  -o APT::FTPArchive::Release::Architectures=arm64 -o APT::FTPArchive::Release::Components=main \
+  -o APT::FTPArchive::Release::Architectures="${ARCH:-arm64}" -o APT::FTPArchive::Release::Components=main \
   release "$WORK/repo/dists/$SUITE" > "$WORK/Release" || fail repo "apt-ftparchive release failed"
 mv "$WORK/Release" "$WORK/repo/dists/$SUITE/Release"
-row repo INFO "$(grep -c '^Package:' "$WORK/repo/dists/$SUITE/main/binary-arm64/Packages") debs"
+row repo INFO "$(grep -c '^Package:' "$WORK/repo/dists/$SUITE/main/binary-${ARCH:-arm64}/Packages") debs"
 
 # ---- the root filesystem ----
 t=$(up)
