@@ -48,15 +48,15 @@ For a Linux host running as a normal user (group `kvm`, no root). Sources are be
 | Without KVM | TCG | no | no | no | no |
 | NIC to a user-space process, no TAP | `-netdev stream` / `dgram` (unix), vhost-user [Q1] | vhost-user only (`tap`, `fd` are TAP) [C1] | no: TAP only [F1] | unixstream / unixgram (passt, gvproxy) [K1] | TAP or vhost-user [X1] |
 | vsock as a per-user unix socket | only via vhost-user-vsock + vhost-device-vsock, which QEMU marks unmigratable [Q2][V1]. Kernel vhost-vsock: host-wide CIDs any local user can reach, `/dev/vhost-vsock` group `kvm` [S1] | built in (hybrid) [C2] | built in (hybrid) [F2] | built in (guest port to host socket) [K1] | `/dev/vhost-vsock` [X2], vhost-user |
-| virtio-fs | vhost-user-fs + virtiofsd (unprivileged) | same [C3] | no | built in [K1] | built in |
+| virtio-fs | vhost-user-fs + virtiofsd (not run here) | vhost-user-fs + virtiofsd [C3] | none in the API [F4] | built in [K1] | built in (not checked) |
 | Save / restore | yes (migrate to a file), but **not with vhost-user-vsock** (measured: refused) | snapshot / restore, clock advanced on restore, vsock connections reset [C4][C2] | snapshot / restore [F3] | none in the API [K2] | "highly experimental" [X3] |
 | Discard on raw files | `discard=unmap` | punch hole (`sparse=on`) [C5] | `discard` on writable drives (recent) [F4] | yes [K2] | `sparse=true` [X4] |
-| Balloon, free page reporting | `free-page-reporting=on` | `free_page_reporting=on` [C6] | yes [F5] | yes [K1] | balloon |
-| Boot of kernel + initrd + raw | yes, or UEFI | yes (Image, bzImage, PVH), or EDK2 firmware [C7] | kernel only | libkrunfw's kernel, an external kernel, or firmware [K2] | kernel or BIOS |
+| Balloon, free page reporting | `free-page-reporting=on` [Q3] | `free_page_reporting=on` [C6] | yes [F5] | yes [K1] | balloon (reporting not checked) |
+| Boot of kernel + initrd + raw | yes, or UEFI | yes (Image, bzImage, PVH), or EDK2 firmware [C7] | kernel + initrd (`initrd_path`) [F4] | libkrunfw's kernel, an external kernel, or firmware [K2] | kernel or BIOS (not checked) |
 | Arches (Linux) | all | x86_64, aarch64 [C7] | x86_64, aarch64 | x86_64, aarch64, riscv64 (exp.) [K1] | x86_64, aarch64 |
 | Form | process | process, API socket | process, API socket | library: we write the launcher | process |
 | Licence | GPL-2.0 | Apache-2.0, BSD-3-Clause | Apache-2.0 | Apache-2.0; libkrunfw LGPL-2.1 + GPL-2.0 kernel [K3] | BSD-3-Clause |
-| Maturity | decades, every distro | Kata Containers, cloud hosts; frequent releases (v55.0 here) | AWS Lambda / Fargate; narrow on purpose | podman machine, krunkit, muvm | ChromeOS |
+| Maturity (general knowledge, not cited) | decades, every distro | Kata Containers, cloud hosts; frequent releases (v55.0 here) | AWS Lambda / Fargate; narrow on purpose | podman machine, krunkit, muvm | ChromeOS |
 
 Ruled out:
 
@@ -69,14 +69,14 @@ Ruled out:
   be saved. Kernel vhost-vsock can be saved, but any local process can connect to any VM's ports
   through it. It stays the development stand-in, since it runs without KVM.
 
-The commercial desktop app (sekimore-desk) has a libkrun backend, a Windows-only experiment that
-OpenVMM is replacing. Sharing it on Linux would save little. What carries over regardless of the
+The commercial desktop app has a libkrun backend; sharing it on Linux would save little. What carries over regardless of the
 VMM is the host's side of hybrid vsock (`hvsock.py` here, the Windows kit's `sekivm-cable`), the
 guest image and the config disk.
 
 Sources (read 2026-12-22):
 
 - [Q1] QEMU `qemu-options.hx` (`-netdev stream`, `addr.type=unix`, `-netdev vhost-user`): https://gitlab.com/qemu-project/qemu/-/blob/master/qemu-options.hx
+- [Q3] QEMU `hw/virtio/virtio-balloon.c` (`free-page-reporting` property)
 - [Q2] QEMU `hw/virtio/vhost-user-vsock.c`, `vuv_vmstate` has `.unmigratable = 1`; `hw/virtio/vhost-vsock.c` has a vmstate
 - [V1] rust-vmm vhost-device-vsock README, "Live migration": https://github.com/rust-vmm/vhost-device/tree/main/vhost-device-vsock
 - [S1] systemd `rules.d/50-udev-default.rules.in`: `KERNEL=="vhost-vsock", GROUP="kvm", MODE="{{DEV_KVM_MODE}}"`
@@ -118,7 +118,8 @@ spike/linux-host/run.sh
 - Not timed on KVM yet; under TCG the steps after the image take about 10 minutes. It needs 4 GiB of
   RAM for the VMs and about 10 GB of disk.
 - Results go to `results/<time>/`: `summary.md`, both serial logs, the VMM logs, and the relays'
-  counters.
+  counters. `summary.md` masks every IPv4 address except the cable's (passt copies the host's own
+  address, router and DNS into the gw VM); the logs are not masked.
 - Ubuntu 23.10 and later restrict unprivileged user namespaces. Ubuntu's passt package ships the
   AppArmor profile it needs. A passt built elsewhere may fail to start (`prereq.passt`,
   `setup.passt`).
@@ -165,7 +166,9 @@ ssh -i ~/sekimore-vm-spike/linux-host/ssh/id_ed25519 -o StrictHostKeyChecking=no
 ### Here: QEMU under TCG, arm64, in a container as uid 1000 (no KVM)
 
 `test/in-docker.sh`, with QEMU 10.0.13, vhost-device-vsock 0.4.0, passt `0.0~git20250503`, and
-the tuned image from `../vz-wiring/image/lock.json`: **29 PASS, 0 FAIL**.
+the tuned image from `../vz-wiring/image/lock.json`.
+
+First run (commit 62730f0): **29 PASS, 0 FAIL**.
 
 - Both VMs ready about 30 s after start (emulated). The guest agent answered over hybrid vsock,
   and ssh worked over vsock 22.
@@ -174,20 +177,32 @@ the tuned image from `../vz-wiring/image/lock.json`: **29 PASS, 0 FAIL**.
 - The cable: 0% loss, rtt 1.3 ms (TCG). No frame was dropped or malformed.
 - TRIM: `data.raw` went from 67 MiB, to 579 MiB after writing 512 MiB, and back to 67 MiB after
   `rm` + `fstrim`.
-- Free page reporting: app-a's QEMU RSS was 1120 MiB idle, 1619 MiB after the guest filled
-  768 MiB, and 861 MiB 30 s after it freed them.
+- Free page reporting: QEMU's RSS went 1120 -> 1619 -> 861 MiB (idle, filled 768 MiB, 30 s after
+  freeing).
 - Pause (QMP `stop` / `cont`): the cable worked after it.
 - QEMU's snapshot was refused: `State blocked by non-migratable device '…/vhost-user-vsock'`.
-- A second run, with the host's RSS and the host's `Shmem`: 1117 / 1206 MiB idle, 1614 / 1703 MiB
-  filled, 841 / 932 MiB freed. The pages really go back, not just out of the mapping. In that run
-  the container network's DNS was down, so the three WAN rows failed (`gw.wan.dns`,
-  `gw.wan.https`, `app-a.allow`), and so did they in the amd64 run below.
 
-amd64 here: the amd64 image (`lock-amd64.json`) was built by `image.py setup --builder
+Later runs at the head of this branch: **25 PASS, 4 FAIL**.
+
+- The container network's DNS was down for these runs (`getent hosts deb.debian.org` failed in a
+  plain `debian:trixie` container too). So three WAN rows failed: `gw.wan.dns`, `gw.wan.https`
+  and `app-a.allow`.
+- Free page reporting, measured as RSS / the host's `Shmem`: 1129 / 1186 -> 1615 / 1669 ->
+  848 / 897 MiB. The pages really go back to the host, not just out of QEMU's mapping.
+- **Open bug: `pause.cable` fails when the pause comes after the memory step.** The guest logs
+  `virtio_net virtio4: input.0:id 87 is not a head!`: after QMP `cont`, `relay.py` gave back a
+  receive buffer the guest no longer had. Two pauses before the memory step pass; the one after it
+  fails (`STEPS=cable,pause,pause,memory,pause,halt`). The first run passed in this order, so it
+  depends on timing. Not diagnosed: it is either `relay.py`'s ring restart or how QEMU restarts
+  vhost-user rings after the balloon discarded memory. The KVM run shows whether
+  cloud-hypervisor hits it. The product's relay (rust-vmm's `virtio-queue`) must have a test for
+  it.
+
+amd64: the amd64 image (`lock-amd64.json`) was built by `image.py setup --builder
 qemu:qemu-system-x86_64` (the builder VM under TCG, 280 s) and booted by the kit with
-`ARCH=x86_64` (q35, Debian's bzImage). The steps `cable,trim,halt` gave 24 PASS. The only FAILs
-were the same three WAN rows (DNS down). Boot, guest agent, ssh over vsock, the cable and TRIM
-all passed.
+`ARCH=x86_64` (q35, Debian's bzImage), `STEPS=cable,trim,halt`: 24 PASS. The only FAILs were the
+same three WAN rows (DNS down). Boot, guest agent, ssh over vsock, the cable and TRIM passed.
+The WAN rows have not passed on amd64 yet.
 
 Also checked here:
 
@@ -225,6 +240,7 @@ The real timings and memory also need KVM.
 | `relay.py` | the cable and the WAN: a vhost-user-net backend on each end (or QEMU's stream framing), standard library only |
 | `hvsock.py` | the host's side of hybrid vsock: `connect` (ssh ProxyCommand), `request` (the guest agent) |
 | `test/relay_test.py` | relay.py against a fake vhost-user frontend |
+| `test/kit_test.py` | kit.py's cloud-hypervisor steps (prereq, pause, snapshot, restore) with stub binaries, and the masking of `summary.md` |
 | `test/ch-argv.sh` | the kit's cloud-hypervisor command lines through cloud-hypervisor's own parser (`CH=<binary>`) |
 | `test/in-docker.sh` | the whole kit under QEMU / TCG in a container, as uid 1000 |
 
@@ -236,12 +252,14 @@ Also changed in `../vz-wiring` for this spike:
   - `image/lock.sh [pins] [out]`
   - the bzImage check
   - `virtio_pci` and `virtio_console` are loaded from the initrd when the kernel has them as modules
-- The arm64 image is unchanged.
+- The arm64 image's bytes are unchanged, but its cache key changes (`build.sh` is a component),
+  so a Mac reassembles it once.
 
 ## Checks
 
 ```
 python3 test/relay_test.py
+python3 test/kit_test.py
 CH=<cloud-hypervisor binary> bash test/ch-argv.sh      # e.g. the v55.0 static binary; no KVM needed
 IMAGE_DIR=<built image> VDV=<vhost-device-vsock> bash test/in-docker.sh   # ~15 min; builds both if unset
 # TEST_ENV='-e ARCH=x86_64 -e STEPS=cable,trim,halt' with an amd64 IMAGE_DIR: the amd64 image under TCG

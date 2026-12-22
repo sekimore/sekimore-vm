@@ -53,6 +53,12 @@ AGENT_PORT, SSH_PORT = 1024, 22
 CID = {"gw": 3, "app-a": 4}
 
 
+def mask(text):
+    """summary.md goes into a public issue: passt copies the host's own address, router and DNS
+    into the gw VM, so every IPv4 address but the cable's (10.100.x.x) and loopback is masked"""
+    return re.sub(r"\b(?!10\.100\.|127\.)\d{1,3}(?:\.\d{1,3}){3}\b", "x.x.x.x", text)
+
+
 def env(name, default):
     return os.environ.get(name, default)
 
@@ -87,7 +93,7 @@ class Kit:
             f.write("%d PASS, %d FAIL, %d INFO, %d SKIP\n\n| Row | Result | Detail |\n|---|---|---|\n"
                     % (n["PASS"], n["FAIL"], n["INFO"], n["SKIP"]))
             for name, st, d in self.rows:
-                f.write("| %s | %s | %s |\n" % (name, st, d.replace("|", "\\|").replace(os.path.expanduser("~"), "~")))
+                f.write("| %s | %s | %s |\n" % (name, st, mask(d).replace("|", "\\|").replace(os.path.expanduser("~"), "~")))
             f.write("\n## Command lines\n\n```\n")
             for vm in VMS:
                 p = os.path.join(self.run_dir, vm + ".cmd")
@@ -186,8 +192,8 @@ class Kit:
         if os.geteuid() == 0:
             self.row("prereq.user", "FAIL", "running as root: the point is that nothing needs root")
             return False
-        groups = sorted({g for g in (self._grname(x) for x in os.getgroups()) if g})
-        self.row("prereq.user", "PASS", "uid %d, groups %s" % (os.getuid(), ",".join(groups)))
+        kvm = "kvm" in {self._grname(x) for x in os.getgroups()}
+        self.row("prereq.user", "PASS", "uid %d, %sin group kvm" % (os.getuid(), "" if kvm else "not "))
         if self.kvm:
             st = os.stat("/dev/kvm")
             self.row("prereq.kvm", "PASS", "/dev/kvm read/write (mode %o, group %s)" % (st.st_mode & 0o777, self._grname(st.st_gid)))
@@ -244,7 +250,7 @@ class Kit:
             paths["remote" if "remote" in name else "ch"] = path
             self.row("prereq.%s" % ("ch-remote" if "remote" in name else "ch"), "PASS" if sha or given else "INFO",
                      "%s sha256 %s%s" % (os.path.basename(path), got[:16], "" if sha else " (not pinned: record it)"))
-        self.ch, self.ch_remote = paths["ch"], paths["remote"]
+        self.ch, self.ch_remote_bin = paths["ch"], paths["remote"]
         v = subprocess.run([self.ch, "--version"], capture_output=True, text=True).stdout.strip()
         self.row("prereq.ch.version", "INFO", v)
         return True
@@ -546,7 +552,7 @@ class Kit:
         return r
 
     def ch_remote(self, vm, *args, timeout=600):
-        r = subprocess.run([self.ch_remote, "--api-socket", os.path.join(self.run_dir, vm + ".api")] + list(args),
+        r = subprocess.run([self.ch_remote_bin, "--api-socket", os.path.join(self.run_dir, vm + ".api")] + list(args),
                            capture_output=True, text=True, timeout=timeout)
         return r.returncode, (r.stdout + r.stderr).strip()
 
