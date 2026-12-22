@@ -42,6 +42,68 @@ func TestVmSpecArgs(t *testing.T) {
 	}
 }
 
+func TestVmSpecBalloon(t *testing.T) {
+	s := vmSpec{Firmware: "f", Disks: []string{"d"}, Mem: "6G", Vsock: "v", Com1: "c", Balloon: true}
+	got := strings.Join(s.args(), " ")
+	for _, want := range []string{
+		`--pcie-root-port rc0:vsock --pcie-root-port rc0:balloon --virtio-blk`,
+		`--virtio-balloon --virtio-balloon-pcie-port balloon --com1`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("args lack %q:\n%s", want, got)
+		}
+	}
+	s.Balloon = false
+	if got := strings.Join(s.args(), " "); strings.Contains(got, "balloon") {
+		t.Errorf("no balloon unless asked (upstream openvmm rejects the flag): %s", got)
+	}
+	// only the measured boot of the zone VM gets it: the probes stay comparable with upstream runs
+	o := &onevm{balloon: true, vmRoot: "r", run: "run", res: "res"}
+	if !o.spec("zone", "measure").Balloon || o.spec("gw", "measure").Balloon || o.spec("zone", "snap-vsock").Balloon {
+		t.Error("balloon: zone measure only")
+	}
+	o.balloon = false
+	if o.spec("zone", "measure").Balloon {
+		t.Error("balloon without -balloon")
+	}
+}
+
+func TestMemVerdict(t *testing.T) {
+	const mib = 1 << 20
+	for _, c := range []struct {
+		freed, drop uint64
+		want        string
+	}{
+		{100 * mib, 0, "INFO"},           // too little freed to judge
+		{1500 * mib, 1400 * mib, "PASS"}, // most of it back
+		{1500 * mib, 750 * mib, "PASS"},  // exactly half
+		{1500 * mib, 749 * mib, "FAIL"},
+		{1500 * mib, 0, "FAIL"}, // upstream behaviour
+	} {
+		if got := memVerdict(c.freed, c.drop); got != c.want {
+			t.Errorf("memVerdict(%d MiB, %d MiB) = %s, want %s", c.freed/mib, c.drop/mib, got, c.want)
+		}
+	}
+	if n, err := parseKB("2048\n"); err != nil || n != 2<<20 {
+		t.Errorf("parseKB: %d %v", n, err)
+	}
+	if _, err := parseKB("awk: cannot open"); err == nil {
+		t.Error("parseKB must refuse text")
+	}
+}
+
+func TestReconnectVerdict(t *testing.T) {
+	if st, _ := reconnectVerdict("abc", "abc", nil); st != "PASS" {
+		t.Error("same token: PASS")
+	}
+	if st, why := reconnectVerdict("abc", "", nil); st != "FAIL" || !strings.Contains(why, "not the token") {
+		t.Errorf("a fresh boot (no token): %s %s", st, why)
+	}
+	if st, _ := reconnectVerdict("abc", "", os.ErrDeadlineExceeded); st != "FAIL" {
+		t.Error("no answer: FAIL")
+	}
+}
+
 func TestReplPath(t *testing.T) {
 	q, err := replPath(`C:\Users\A B\AppData\Local\sekivm-spike\snap\vsock`)
 	if err != nil || q != `'C:\Users\A B\AppData\Local\sekivm-spike\snap\vsock'` {

@@ -6,6 +6,7 @@ each to its gateway container in the gw VM, the folder sync, memory, TRIM, pause
 
   powershell -ExecutionPolicy Bypass -File .\run.ps1
   powershell -ExecutionPolicy Bypass -File .\run.ps1 -Mode onevm
+  powershell -ExecutionPolicy Bypass -File .\run.ps1 -Mode onevm -OpenVmmFork
   powershell -ExecutionPolicy Bypass -File .\run.ps1 -Clean
 
 Writes results\<timestamp>\summary.md next to this script. See README.md.
@@ -15,6 +16,7 @@ Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads a file without a B
 param(
   [ValidateSet('cable', 'onevm')][string]$Mode = 'cable',
   [string]$OpenVmm = $env:OPENVMM,
+  [switch]$OpenVmmFork,
   [string]$Work = $env:SPIKE_WORK,
   [string]$Results = $env:SPIKE_RESULTS,
   [string]$Go = $env:GO,
@@ -266,13 +268,17 @@ function Get-Bundle {
 # Find-OpenVmm: -OpenVmm (or OPENVMM) if given, else openvmm.exe on PATH, next to run.ps1, in the
 # work dir, or in Downloads: an unpacked one, or the upstream CI artifact's zip
 # (x64-windows-openvmm*.zip / aarch64-windows-openvmm*.zip), unpacked into the work dir.
-function Find-OpenVmm([string]$given, [string]$cpuArch) {
+# $fork (-OpenVmmFork): only the sekimore/openvmm fork's artifact (x64-windows-openvmm-sekimore*.zip),
+# never PATH; without it, never the fork's.
+function Find-OpenVmm([string]$given, [string]$cpuArch, [bool]$fork = $false) {
   if ($given) {
     if (-not (Test-Path -PathType Leaf $given)) { Die "no file $given (-OpenVmm)" }
     return (Resolve-Path $given).Path
   }
-  $onPath = Get-Command openvmm.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($onPath) { return $onPath.Source }
+  if (-not $fork) {
+    $onPath = Get-Command openvmm.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) { return $onPath.Source }
+  }
   $prefix = @{ amd64 = 'x64'; arm64 = 'aarch64' }[$cpuArch]
   # the Downloads folder may be moved (OneDrive): the shell's own entry, else the profile's
   $dl = Join-Path $env:USERPROFILE 'Downloads'
@@ -283,6 +289,7 @@ function Find-OpenVmm([string]$given, [string]$cpuArch) {
   } catch { }
   $unpacked = Join-Path $Work 'openvmm'
   $zip = Get-ChildItem -Path $dl -Filter "$prefix-windows-openvmm*.zip" -File -ErrorAction SilentlyContinue |
+    Where-Object { ($_.Name -like '*-openvmm-sekimore*') -eq $fork } |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
   if ($zip) {
     # unpacked into a fresh folder, renamed into place whole; redone when the zip changes
@@ -297,13 +304,18 @@ function Find-OpenVmm([string]$given, [string]$cpuArch) {
       [IO.File]::WriteAllText((Join-Path $tmp '.from-zip'), $stamp, $Utf8)
       Move-Item $tmp $dst
     }
+    # the zip just chosen wins over any other openvmm.exe lying around
+    $hit = Get-ChildItem -Path $dst -Recurse -Depth 3 -Filter 'openvmm.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hit) { return $hit.FullName }
   }
   foreach ($dir in @($Here, $unpacked, $dl)) {
     if (-not (Test-Path $dir)) { continue }
     $hit = Get-ChildItem -Path $dir -Recurse -Depth 3 -Filter 'openvmm.exe' -File -ErrorAction SilentlyContinue |
+      Where-Object { ($_.FullName -like '*-openvmm-sekimore*') -eq $fork } |
       Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($hit) { return $hit.FullName }
   }
+  if ($fork) { Die "no openvmm.exe of the fork: download the artifact $prefix-windows-openvmm-sekimore (sekimore/openvmm, README) into $dl, or give -OpenVmm" }
   Die "no openvmm.exe: download the upstream CI artifact $prefix-windows-openvmm into $dl (README), or give -OpenVmm"
 }
 
@@ -360,14 +372,28 @@ try {
     } catch { Row "host.feature.$feat" 'INFO' "not readable without admin: $($_.Exception.Message)" }
   }
 
-  $OpenVmm = Find-OpenVmm $OpenVmm $arch
+  $OpenVmm = Find-OpenVmm $OpenVmm $arch ([bool]$OpenVmmFork)
   Note "openvmm: $OpenVmm"
   $ErrorActionPreference = 'Continue'
   $ovVer = (& $OpenVmm --version 2>&1 | Out-String).Trim()
+  $ovHelp = (& $OpenVmm --help 2>&1 | Out-String)
   $ErrorActionPreference = 'Stop'
   $ovHash = (Get-FileHash -Algorithm SHA256 $OpenVmm).Hash.ToLower()
-  Row 'openvmm.version' 'INFO' "$ovVer; sha256 $ovHash"
-  Meta "openvmm: $ovVer (sha256 $ovHash)"
+  # the fork's artifact carries COMMIT.txt (the fork commit it was built from) next to openvmm.exe
+  $ovCommit = ''
+  $commitFile = Join-Path (Split-Path -Parent $OpenVmm) 'COMMIT.txt'
+  if (Test-Path -PathType Leaf $commitFile) { $ovCommit = "; sekimore/openvmm fork commit $(([IO.File]::ReadAllText($commitFile)).Trim())" }
+  Row 'openvmm.version' 'INFO' "$ovVer$ovCommit; sha256 $ovHash"
+  Meta "openvmm: $ovVer$ovCommit (sha256 $ovHash)"
+  # -OpenVmmFork: the fork's rows judge (snapshot with vsock, raw-disk TRIM); the balloon only when
+  # this openvmm.exe lists the flag (upstream's rejects unknown flags and the zone VM would not start)
+  $ovBalloon = $false
+  if ($OpenVmmFork) {
+    $ovBalloon = $ovHelp -match '--virtio-balloon'
+    if (-not $ovCommit) { Row 'openvmm.fork' 'INFO' 'no COMMIT.txt next to openvmm.exe: not the artifact x64-windows-openvmm-sekimore as downloaded' }
+    if ($ovBalloon) { Row 'openvmm.fork.balloon' 'PASS' 'openvmm.exe --help lists --virtio-balloon: the zone VM gets the balloon' }
+    else { Row 'openvmm.fork.balloon' 'FAIL' 'openvmm.exe --help does not list --virtio-balloon: no balloon, no mem.return.* rows' }
+  }
 
   # --- the tool: Go builds sekivm-cable for this host and for the guests --------------------
   if (-not $Go) {
@@ -552,6 +578,8 @@ try {
     '-zone-cpus', "$ZoneCpus", '-vsock-bus', $VsockBus, '-setup-timeout', "$SetupTimeout", '-idle', "$Idle", '-pid-dir', $Work)
   if ($hostList.Count -gt 0) { $ov += '-hosts', ($hostList -join ' ') }
   if ($Skip) { $ov += '-skip', $Skip }
+  if ($OpenVmmFork) { $ov += '-fork' }
+  if ($ovBalloon) { $ov += '-balloon' }
   foreach ($x in $ExtraArgs) { $ov += '-extra', $x }
   $ErrorActionPreference = 'Continue'
   & $Tool @ov

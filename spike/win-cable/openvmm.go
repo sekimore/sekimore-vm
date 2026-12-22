@@ -30,6 +30,7 @@ type vmSpec struct {
 	Vsock    string // --virtio-vsock-path; empty: no vsock device
 	VsockBus string
 	NetMac   string // a consomme (user-mode NAT) NIC with this MAC; empty: no NIC
+	Balloon  bool   // virtio-balloon with free page reporting (the sekimore/openvmm fork only)
 	Com1     string // the serial console's file
 	Extra    []string
 }
@@ -60,6 +61,9 @@ func (s vmSpec) args() []string {
 	if s.NetMac != "" {
 		a = append(a, "--pcie-root-port", "rc0:net")
 	}
+	if s.Balloon {
+		a = append(a, "--pcie-root-port", "rc0:balloon")
+	}
 	for i, d := range s.Disks {
 		opt := ""
 		if strings.HasSuffix(strings.ToLower(d), ".iso") {
@@ -76,6 +80,9 @@ func (s vmSpec) args() []string {
 	}
 	if s.NetMac != "" {
 		a = append(a, "--virtio-net", "mac="+strings.ReplaceAll(s.NetMac, ":", "-")+":pcie_port=net:consomme")
+	}
+	if s.Balloon {
+		a = append(a, "--virtio-balloon", "--virtio-balloon-pcie-port", "balloon")
 	}
 	a = append(a, "--com1", "file="+s.Com1, "--guest-shutdown-action", "exit", "--guest-reset-action", "exit")
 	return append(a, s.Extra...)

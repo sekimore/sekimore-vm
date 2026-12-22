@@ -129,6 +129,24 @@ $null = Find-OpenVmm '' 'amd64'
 if ($notes.Count -eq 2) { Write-Host 'ok    Find-OpenVmm unpacks again when the zip changes' } else { Write-Host 'FAIL  Find-OpenVmm did not unpack the changed zip'; $bad++ }
 $given = Join-Path $zbin 'openvmm.exe'
 if ((Find-OpenVmm $given 'amd64') -eq $given) { Write-Host 'ok    Find-OpenVmm takes -OpenVmm as given' } else { Write-Host 'FAIL  Find-OpenVmm ignored -OpenVmm'; $bad++ }
+# the fork's artifact (files at the zip's root, COMMIT.txt beside openvmm.exe), newer than the upstream one:
+# -OpenVmmFork takes it, a run without the switch keeps upstream's
+$forkSrc = Join-Path $tmpRoot 'fz'
+$null = New-Item -ItemType Directory -Force -Path $forkSrc
+[IO.File]::WriteAllText((Join-Path $forkSrc 'openvmm.exe'), 'y')
+[IO.File]::WriteAllText((Join-Path $forkSrc 'COMMIT.txt'), "abc123`r`n")
+$forkZip = Join-Path $dls 'x64-windows-openvmm-sekimore.zip'
+Compress-Archive -Path (Join-Path $forkSrc '*') -DestinationPath $forkZip
+(Get-Item $forkZip).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(10)
+$gotUp = Find-OpenVmm '' 'amd64'
+$gotFork = Find-OpenVmm '' 'amd64' $true
+$wantFork = [IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore', 'openvmm.exe')
+if ($gotUp -eq $want -and $gotFork -eq $wantFork -and (Test-Path (Join-Path (Split-Path -Parent $gotFork) 'COMMIT.txt'))) { Write-Host 'ok    Find-OpenVmm: -OpenVmmFork takes the fork artifact, without it upstream is kept' }
+else { Write-Host "FAIL  Find-OpenVmm fork: '$gotUp' (want '$want'), '$gotFork' (want '$wantFork')"; $bad++ }
+Remove-Item -Force $forkZip
+Remove-Item -Recurse -Force ([IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore'))
+try { $null = Find-OpenVmm '' 'amd64' $true; Write-Host 'FAIL  Find-OpenVmm -OpenVmmFork took the upstream build'; $bad++ }
+catch { if ("$_" -match 'openvmm-sekimore') { Write-Host 'ok    Find-OpenVmm -OpenVmmFork: no fork build is one line naming its artifact' } else { Write-Host "FAIL  Find-OpenVmm fork: $_"; $bad++ } }
 Remove-Item -Recurse -Force $artifact, (Join-Path $Work 'openvmm')
 try { $null = Find-OpenVmm '' 'arm64'; Write-Host 'FAIL  Find-OpenVmm found something in an empty Downloads'; $bad++ }
 catch { if ("$_" -match 'aarch64-windows-openvmm') { Write-Host 'ok    Find-OpenVmm: nothing found is one line naming the artifact' } else { Write-Host "FAIL  Find-OpenVmm: $_"; $bad++ } }

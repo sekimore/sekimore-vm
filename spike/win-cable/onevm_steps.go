@@ -252,14 +252,116 @@ func (o *onevm) memory() {
 	o.m.row("mem.containers", "INFO", "%s", strings.TrimSpace(c))
 }
 
+// balloonProbe: whether the guest has the balloon device, its driver bound, and free page
+// reporting negotiated (VIRTIO_BALLOON_F_REPORTING is feature bit 5: the 6th character of
+// the device's features file)
+const balloonProbe = `modprobe virtio_balloon 2>/dev/null; n=0; dev=; for d in /sys/bus/virtio/devices/*; do ` +
+	`[ "$(cat $d/device 2>/dev/null)" = 0x0005 ] && { n=$((n+1)); dev=$d; }; done; printf 'balloon devices %s; ' $n; ` +
+	`if [ -n "$dev" ] && [ -e "$dev/driver" ]; then printf 'driver %s bound to %s; reporting feature bit %s; ' ` +
+	`"$(basename "$(readlink "$dev/driver")")" "$(basename "$dev")" "$(cut -c6 "$dev/features")"; else printf 'no driver bound; '; fi; ` +
+	`grep -h '^CONFIG_PAGE_REPORTING=\|^CONFIG_VIRTIO_BALLOON=' /boot/config-$(uname -r) 2>/dev/null | tr '\n' ' '; ` +
+	`[ -r /sys/module/page_reporting/parameters/page_reporting_order ] && printf 'page_reporting_order %s' "$(cat /sys/module/page_reporting/parameters/page_reporting_order)"; true`
+
+const memFreeKB = `awk '/^MemFree:/ { print $2 }' /proc/meminfo`
+
+// memMinFreed: below this the guest freed too little to judge the host side
+const memMinFreed = 256 << 20
+
+// memVerdict: free page reporting gave the host back at least half of what the guest freed
+func memVerdict(freed, drop uint64) string {
+	switch {
+	case freed < memMinFreed:
+		return "INFO"
+	case drop >= freed/2:
+		return "PASS"
+	default:
+		return "FAIL"
+	}
+}
+
+func vmMem(v *vmProc) (ws, priv uint64) {
+	for _, p := range v.pids() {
+		if w, pr, err := processMem(p); err == nil {
+			ws += w
+			priv += pr
+		}
+	}
+	return
+}
+
+func parseKB(s string) (uint64, error) {
+	n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+	return n << 10, err
+}
+
+// memReturn (the balloon): fill 1 GiB of page cache, drop the guest's caches (page cache is not
+// free memory, so the balloon does not report it), compact, then poll openvmm's working set for
+// up to 60s (reporting runs every ~2s in batches)
+func (o *onevm) memReturn(step, vm string, v *vmProc) {
+	b, _, err := o.ex(vm, balloonProbe, 30*time.Second)
+	if err != nil {
+		o.m.row(step+".balloon", "FAIL", "control channel: %v", err)
+		return
+	}
+	o.m.row(step+".balloon", "INFO", "%s", strings.TrimSpace(b))
+	out, code, err := o.ex(vm, "dd if=/dev/urandom of=/var/tmp/sekivm-mem.bin bs=1M count=1024 status=none && cat /var/tmp/sekivm-mem.bin > /dev/null && "+memFreeKB, 300*time.Second)
+	mf0, perr := parseKB(out)
+	if err != nil || code != 0 || perr != nil {
+		o.m.row(step, "FAIL", "filling 1 GiB of page cache in the guest: exit %d %v %s", code, errOr(err), firstLine(out))
+		return
+	}
+	time.Sleep(3 * time.Second)
+	ws0, pr0 := vmMem(v)
+	out, code, err = o.ex(vm, "rm -f /var/tmp/sekivm-mem.bin; sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null; "+memFreeKB, 120*time.Second)
+	mf1, perr := parseKB(out)
+	if err != nil || code != 0 || perr != nil {
+		o.m.row(step, "FAIL", "drop_caches in the guest: exit %d %v %s", code, errOr(err), firstLine(out))
+		return
+	}
+	var freed uint64
+	if mf1 > mf0 {
+		freed = mf1 - mf0
+	}
+	t0 := time.Now()
+	ws, pr := ws0, pr0
+	for time.Since(t0) < 60*time.Second {
+		time.Sleep(2 * time.Second)
+		ws, pr = vmMem(v)
+		if ws0 > ws && memVerdict(freed, ws0-ws) == "PASS" {
+			break
+		}
+	}
+	var drop uint64
+	if ws0 > ws {
+		drop = ws0 - ws
+	}
+	st := memVerdict(freed, drop)
+	note := ""
+	if st == "INFO" {
+		note = fmt.Sprintf("; the guest freed under %d MiB: nothing to judge", memMinFreed>>20)
+	}
+	o.m.row(step, st, "guest freed %d MiB (MemFree %d -> %d MiB) by drop_caches + compact; openvmm working set %d -> %d MiB (-%d MiB, want at least half of the freed), private %d -> %d MiB, %.0fs after%s",
+		freed>>20, mf0>>20, mf1>>20, ws0>>20, ws>>20, drop>>20, pr0>>20, pr>>20, time.Since(t0).Seconds(), note)
+}
+
 // ---- TRIM on the zone VM's own disk (a raw file, OpenVMM's disk_file backend) -----------------
 
 func (o *onevm) trimRaw() {
-	o.trim("trim.raw", "zone", filepath.Join(o.vmDir("zone"), "disk.raw"), "/var/tmp", "/")
+	f := filepath.Join(o.vmDir("zone"), "disk.raw")
+	if sp, err := isSparse(f); err == nil {
+		o.m.row("trim.raw.sparse", "INFO", "disk.raw has the NTFS sparse flag: %v (sekivm-cable sparsecopy sets it; the fork's openvmm sets it on open)", sp)
+	}
+	// upstream OpenVMM offers no discard on a raw file: INFO; the fork punches trimmed ranges
+	o.trim("trim.raw", "zone", f, "/var/tmp", "/", o.fork)
 }
 
-// trim: write 1 GiB in the guest, delete it, fstrim, and what the host file holds at each step
-func (o *onevm) trim(step, vm, file, dir, mnt string) {
+// trimWant: fstrim gave most of the 1 GiB back to the host file (fstrim trims all free
+// space, so more may come back than was written)
+const trimWant = 768 << 20
+
+// trim: write 1 GiB in the guest, delete it, fstrim, and what the host file holds at each step;
+// judge: PASS when the host file's allocation drops by trimWant or more, else FAIL
+func (o *onevm) trim(step, vm, file, dir, mnt string, judge bool) {
 	disc, _, _ := o.ex(vm, "lsblk -ndo NAME,SIZE,DISC-MAX | tr -s ' ' | tr '\\n' ';'", 10*time.Second)
 	h0, err := sizesOf(file)
 	if err != nil {
@@ -270,11 +372,20 @@ func (o *onevm) trim(step, vm, file, dir, mnt string) {
 		o.m.row(step, "FAIL", "writing 1 GiB in the guest: exit %d %v", code, errOr(err))
 		return
 	}
-	h1, _ := sizesOf(file)
+	h1, err1 := sizesOf(file)
 	ft, _, _ := o.ex(vm, fmt.Sprintf("rm -f %s/sekivm-trim.bin; sync; fstrim -v %s 2>&1", dir, mnt), 300*time.Second)
 	time.Sleep(5 * time.Second)
-	h2, _ := sizesOf(file)
-	o.m.row(step, "INFO", "guest disks (name size discard-max): %s 1 GiB written: host file allocated %+d MiB; deleted + fstrim (%s): %+d MiB (length %d MiB, allocated %d MiB at the end)",
+	h2, err2 := sizesOf(file)
+	if err1 != nil || err2 != nil {
+		// a zero size read as "everything came back" would be a false PASS
+		o.m.row(step, "FAIL", "host file after the write / after fstrim: %v %v", errOr(err1), errOr(err2))
+		return
+	}
+	st := "INFO"
+	if judge {
+		st = rowOK(h1.alloc-h2.alloc >= trimWant)
+	}
+	o.m.row(step, st, "guest disks (name size discard-max): %s 1 GiB written: host file allocated %+d MiB; deleted + fstrim (%s): %+d MiB (length %d MiB, allocated %d MiB at the end)",
 		strings.TrimSpace(disc), (h1.alloc-h0.alloc)>>20, strings.TrimSpace(firstLine(ft)), (h2.alloc-h1.alloc)>>20, h2.len>>20, h2.alloc>>20)
 }
 
@@ -363,6 +474,9 @@ func (o *onevm) probes() {
 		o.snapshot(false)
 		o.snapshot(true)
 	}
+	if o.balloon && !o.skip["balloon-snap"] {
+		o.balloonSnap()
+	}
 	if !o.skip["vhdx"] {
 		o.vhdx()
 	}
@@ -412,13 +526,17 @@ func lastHB(file string) (float64, int64, bool) {
 }
 
 // snapshot: boot with file-backed RAM, save-snapshot, quit, --restore; the guest's heartbeat on
-// COM1 (sekivm-heartbeat.service) says whether it went on where it was
+// COM1 (sekivm-heartbeat.service) says whether it went on where it was. With vsock, a token
+// written to the guest's /run (tmpfs) before the save and read back over the control channel
+// after the restore says that the channel reconnected to the same guest. Upstream OpenVMM cannot
+// save vsock (INFO); the fork can, and then every row is PASS/FAIL.
 func (o *onevm) snapshot(vsock bool) {
 	name := "novsock"
 	if vsock {
 		name = "vsock"
 	}
 	step := "snapshot." + name
+	judged := vsock && o.fork
 	sd := filepath.Join(o.work, "snap")
 	dir := filepath.Join(sd, name)
 	mem := filepath.Join(sd, name+"-mem.bin")
@@ -445,6 +563,18 @@ func (o *onevm) snapshot(vsock bool) {
 		o.m.row(step+".save", "FAIL", "no heartbeat past 60s of uptime on COM1 in 360s (file-backed RAM, %s)", name)
 		return
 	}
+	tok := ""
+	if vsock {
+		if _, err := o.waitCtl("zone", v, 120*time.Second); err != nil {
+			o.m.row(step+".save", "FAIL", "control channel before the save: %v", err)
+			return
+		}
+		tok = token()
+		if _, code, err := o.ex("zone", "echo "+tok+" > /run/sekivm-snap.tok", 10*time.Second); err != nil || code != 0 {
+			o.m.row(step+".save", "FAIL", "writing the token before the save: exit %d %v", code, errOr(err))
+			return
+		}
+	}
 	q, err := replPath(dir)
 	if err != nil {
 		o.m.row(step+".save", "FAIL", "%v", err)
@@ -455,7 +585,11 @@ func (o *onevm) snapshot(vsock bool) {
 	hit, errTail := v.waitErr(300*time.Second, "snapshot saved", "save-snapshot failed")
 	savedAt, _, _ := lastHB(s.Com1)
 	if hit != "snapshot saved" {
-		o.m.row(step+".save", "INFO", "save-snapshot (%s) did not save: %s", name, errTail)
+		st := "INFO"
+		if judged {
+			st = "FAIL"
+		}
+		o.m.row(step+".save", st, "save-snapshot (%s) did not save: %s", name, errTail)
 		return
 	}
 	o.m.row(step+".save", "PASS", "save-snapshot (%s) in %.1fs at guest uptime %.0fs", name, time.Since(t0).Seconds(), savedAt)
@@ -471,6 +605,30 @@ func (o *onevm) snapshot(vsock bool) {
 		return
 	}
 	defer rv.stop(20 * time.Second)
+	// the reconnect is timed from openvmm's start, so its poll starts now (started() waits 5s)
+	type reconn struct {
+		d   time.Duration
+		got string
+		err error
+	}
+	rc := make(chan reconn, 1)
+	if vsock {
+		go func() {
+			var last error
+			for end := time.Now().Add(120 * time.Second); time.Now().Before(end) && !rv.exited(); time.Sleep(250 * time.Millisecond) {
+				out, code, err := o.ex("zone", "cat /run/sekivm-snap.tok", 5*time.Second)
+				if err == nil && code == 0 {
+					rc <- reconn{d: time.Since(rv.started), got: strings.TrimSpace(out)}
+					return
+				}
+				last = err
+				if err == nil {
+					last = fmt.Errorf("exit %d: %s", code, firstLine(out))
+				}
+			}
+			rc <- reconn{err: fmt.Errorf("no answer in 120s: %v", errOr(last))}
+		}()
+	}
 	if !o.started(rv, step+".restore-start") {
 		return
 	}
@@ -486,6 +644,85 @@ func (o *onevm) snapshot(vsock bool) {
 	}
 	o.m.row(step+".restore", st, "first heartbeat %.1fs after start, guest uptime %.0fs (saved at %.0fs); guest clock %+ds against the host",
 		time.Since(rv.started).Seconds(), up, savedAt, gt-time.Now().Unix())
+	if vsock {
+		x := <-rc
+		st, why := reconnectVerdict(tok, x.got, x.err)
+		o.m.row(step+".reconnect", st, "%s; %.1fs after openvmm started (the vsock device resets every connection on restore; the host dials anew per command)", why, x.d.Seconds())
+	}
+}
+
+// reconnectVerdict: the control channel answered after the restore with the token written before
+// the save (the same guest, not a fresh boot)
+func reconnectVerdict(want, got string, err error) (string, string) {
+	switch {
+	case err != nil:
+		return "FAIL", fmt.Sprintf("control channel after restore: %v", err)
+	case got != want:
+		return "FAIL", fmt.Sprintf("control channel answered but /run/sekivm-snap.tok is %q, not the token written before the save", firstLine(got))
+	default:
+		return "PASS", "a fresh vsock round trip over the control channel read back the token written before the save"
+	}
+}
+
+// balloonSnap (the fork, with the balloon): memory return on file-backed guest RAM (the kind
+// save-snapshot needs), then save and restore with the balloon, and memory return on the
+// restored VM. A balloon that cannot be saved ends it with an INFO row.
+func (o *onevm) balloonSnap() {
+	step := "snapshot.balloon"
+	sd := filepath.Join(o.work, "snap")
+	dir := filepath.Join(sd, "balloon")
+	mem := filepath.Join(sd, "balloon-mem.bin")
+	os.RemoveAll(dir)
+	os.Remove(mem)
+	os.MkdirAll(sd, 0o755)
+	defer func() { os.RemoveAll(dir); os.Remove(mem) }()
+	s := o.spec("zone", "snap-balloon")
+	s.Mem, s.MemFile, s.Balloon = "2G", mem, true
+	v, err := o.start(s, "snap-balloon")
+	if err != nil {
+		o.m.row(step+".save", "FAIL", "%v", err)
+		return
+	}
+	defer v.stop(20 * time.Second)
+	if !o.started(v, step+".start") {
+		return
+	}
+	if _, err := o.waitCtl("zone", v, 300*time.Second); err != nil {
+		o.m.row(step+".save", "FAIL", "%v", err)
+		return
+	}
+	o.memReturn("mem.return.filebacked", "zone", v)
+	q, err := replPath(dir)
+	if err != nil {
+		o.m.row(step+".save", "FAIL", "%v", err)
+		return
+	}
+	t0 := time.Now()
+	v.repl("save-snapshot " + q)
+	if hit, errTail := v.waitErr(300*time.Second, "snapshot saved", "save-snapshot failed"); hit != "snapshot saved" {
+		o.m.row(step+".save", "INFO", "save-snapshot with the balloon did not save (mem.return.restored not run): %s", errTail)
+		return
+	}
+	o.m.row(step+".save", "PASS", "save-snapshot with the balloon in %.1fs", time.Since(t0).Seconds())
+	v.stop(20 * time.Second)
+	r := o.spec("zone", "restore-balloon")
+	r.Mem, r.Restore, r.Balloon = "2G", dir, true
+	rv, err := o.start(r, "restore-balloon")
+	if err != nil {
+		o.m.row(step+".restore", "FAIL", "%v", err)
+		return
+	}
+	defer rv.stop(20 * time.Second)
+	if !o.started(rv, step+".restore-start") {
+		return
+	}
+	d, err := o.waitCtl("zone", rv, 120*time.Second)
+	if err != nil {
+		o.m.row(step+".restore", "FAIL", "%v", err)
+		return
+	}
+	o.m.row(step+".restore", "PASS", "control channel %.1fs after openvmm started with --restore", d.Seconds())
+	o.memReturn("mem.return.restored", "zone", rv)
 }
 
 // vhdx: a dynamic VHDX data disk (OpenVMM opens .vhdx through the kernel's VHD parser on Windows)
@@ -526,7 +763,8 @@ func (o *onevm) vhdx() {
 		o.m.row("trim.vhdx", "FAIL", "mkfs/mount /dev/%s: exit %d %v", dev, code, errOr(err))
 		return
 	}
-	o.trim("trim.vhdx", "zone", p, "/mnt/sekivm-trim", "/mnt/sekivm-trim")
+	// INFO even with the fork: a .vhdx goes through Windows' vhdmp, which the fork does not change
+	o.trim("trim.vhdx", "zone", p, "/mnt/sekivm-trim", "/mnt/sekivm-trim", false)
 	o.ex("zone", "umount /mnt/sekivm-trim; systemctl poweroff", 30*time.Second)
 	v.waitExit(120 * time.Second)
 }
