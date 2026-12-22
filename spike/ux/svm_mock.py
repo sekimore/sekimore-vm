@@ -22,6 +22,7 @@ of README.md and say where it is confusing.
         mock release <version>            a new version of the app is published
         mock break <version>              that version's gateway will fail to start
         mock folder-gone <project>        the synced host folder was moved or deleted
+        mock fill <project> <where> <G>   the disk fills: sandbox, trusted, work or nested
 
 Output follows git, Docker and Vagrant: nothing on success where they print nothing, a name
 where Docker prints a name, `==>` lines only for what takes long, tables only from list
@@ -62,6 +63,11 @@ HOST_CONFIG = "~/.config/sekimore-vm/config.toml"
 RULES_FILE = ".sekimore/config.yml"
 ENV_FILE = ".sekimore/Dockerfile"
 LISTEN = 8800
+# Disk, in G. A project's zone VM has one disk (host setting `disk`); each zone's root may fill at
+# most half of it, so one zone cannot fill it for the other. The app's shared cache is apart from it.
+DISK_NEW = {"sandbox": 2, "trusted": 1, "work": 1, "nested": 0}
+SHARED_CACHE = {"images": 0.4, "tuned image cache": 1.6}
+DISK_WARN = 0.85    # `status` says so from this share of the disk on
 STALE_DAYS = 3      # `status` suggests suspend when a zone VM has run this many days; nothing is ever suspended for it
 # The gateway plugins the mock knows. Which one a project uses, and its rules, are in the project's
 # config.yml (shared, approved like any rule); each person's own values are in the host config.
@@ -170,7 +176,7 @@ def load():
         "host": {
             "format": 1,
             "limits": {"memory": 16},
-            "defaults": {"memory": 4, "cpus": 2},
+            "defaults": {"memory": 4, "cpus": 2, "disk": 40},
             "projects": {},
             "ceiling": {"deny_domains": []},
             "updates": {"auto": True},
@@ -572,14 +578,13 @@ def resume(st, name):
     say("resumed %s (%s)" % (name, RESUME))
 
 
-def ensure_up(st, name, quiet=False):
+def ensure_up(st, name):
     """Before ssh, open, exec: a stopped project starts, a suspended one resumes."""
     p = project(st, name)
     if p["vm"] == "suspended":
         resume(st, name)
     elif p["vm"] != "running":
-        if not quiet:
-            progress(name, "starting")
+        progress(name, "starting")
         start(st, name)
 
 
@@ -610,7 +615,8 @@ def doctor(st):
         "ok  bundled: vfkit, gvproxy (%s)" % v,
         "ok  images: VM base %s, gateway %s" % (v, v) if ok else "!!  images: not fetched",
         "ok  ssh: key and Include line present" if ok else "!!  ssh: no Include line",
-        "ok  browser: *.localhost resolves to this computer")
+        "ok  browser: *.localhost resolves to this computer",
+        "ok  disk: %.1fG on this computer, the shared cache included" % total_disk(st))
     return ok
 
 
@@ -653,6 +659,7 @@ def needs(st, name):
         out.append(("new Dockerfile built", "sekimore-vm reload %s" % name))
     if p["vm"] == "running" and p["restart_pending"]:
         out.append(("settings changed", "sekimore-vm reload %s" % name))
+    out += [disk_line(st, name)] if disk_line(st, name) else []
     if p["folder_gone"]:
         out.append(("host folder is gone", "sekimore-vm config %s.folders.work <path>" % name))
     return out
@@ -710,6 +717,25 @@ def cmd_status(st, args):
     table(None, rows)
 
 
+def disk_used(p):
+    return sum(p["disk"].values())
+
+
+def disk_line(st, name):
+    """(what, command) when the disk is nearly full or a zone hit its share of it; else None."""
+    p = st["projects"][name]
+    limit, used = setting(st, name, "disk")[0], disk_used(p)
+    full = [z for z in ("sandbox", "trusted") if p["disk"][z] >= limit / 2]
+    if used < DISK_WARN * limit and not full:
+        return None
+    what = "disk %dG/%dG" % (used, limit) + "".join(", %s zone at its half" % z for z in full)
+    return what, "sekimore-vm config %s.disk %dG%s" % (name, limit + 20, ", then reload" if p["vm"] != "stopped" else "")
+
+
+def total_disk(st):
+    return sum(disk_used(p) for p in st["projects"].values()) + sum(SHARED_CACHE.values())
+
+
 def ls_rows(st, everything):
     rows = []
     for name, p in st["projects"].items():
@@ -723,7 +749,8 @@ def ls_rows(st, everything):
         rules = "app only" if state == "ok" and not rule_lines(p["approved"]["config"]) else rid if state == "ok" else "%s (%s)" % (rid, state)
         rows.append({"Name": name, "Status": status, "From": p["short"], "Rules": rules,
                      "Env": "Dockerfile " + hid(p["dockerfile"]) if p["dockerfile"] else "app default",
-                     "Memory": "%dG" % setting(st, name, "memory")[0], "Cpus": str(setting(st, name, "cpus")[0])})
+                     "Memory": "%dG" % setting(st, name, "memory")[0], "Cpus": str(setting(st, name, "cpus")[0]),
+                     "Disk": "%dG/%dG" % (disk_used(p), setting(st, name, "disk")[0])})
     return rows
 
 
@@ -740,7 +767,7 @@ def cmd_ls(st, args):
         for r in rows:
             say(re.sub(r"\{\{\s*\.(\w+)\s*\}\}", lambda m: r.get(m.group(1), ""), fmt))
     else:
-        cols = ["Name", "Status"] + (["From", "Rules", "Env", "Memory", "Cpus"] if VERBOSE else [])
+        cols = ["Name", "Status"] + (["From", "Rules", "Env", "Memory", "Cpus", "Disk"] if VERBOSE else [])
         table([c.upper() for c in cols], [[r[c] for c in cols] for r in rows])
 
 
@@ -762,6 +789,9 @@ def cmd_inspect(st, args):
         "Environment": {"dockerfile": hid(p["dockerfile"]) if p["dockerfile"] else None,
                         "approvedForTrusted": (p["trusted_env"] or {}).get("id"), "appLayer": APP_LAYER},
         "Memory": row["Memory"], "Cpus": int(row["Cpus"]),
+        "Disk": dict({"limit": "%dG" % setting(st, name, "disk")[0], "used": "%dG" % disk_used(p)},
+                     **{k: "%dG" % v for k, v in p["disk"].items()}),
+        "SharedCache": {k: "%.1fG" % v for k, v in SHARED_CACHE.items()},
         "Folders": {"work": st["host"]["projects"].get(name, {}).get("folders.work")},
         "Needs": [{"what": w, "use": c} for w, c in needs(st, name)],
     }, indent=2))
@@ -780,7 +810,7 @@ def new_project(st, name, src, kind, branch, yes):
     repo = copy.deepcopy(REPOS[base] if has_files else NO_FILES)
     path = re.sub(r"\.git$", "", re.split(r"[:/]", src.split("://")[-1], maxsplit=1)[-1])
     p = {"short": {"git": "%s @%s" % (path, branch), "folder": src, "new": "(new here)"}[kind],
-         "vm": "stopped", "trusted": "stopped", "config": repo["config"], "dockerfile": repo["dockerfile"],
+         "vm": "stopped", "trusted": "stopped", "disk": dict(DISK_NEW), "config": repo["config"], "dockerfile": repo["dockerfile"],
          "compose": repo["compose"], "compose_up": False, "compose_up_trusted": False, "approved": None,
          "trusted_env": None, "env": None, "restart_pending": False, "paused": None, "changed_files": 0,
          "folder_gone": False, "on": None, "resume": False, "asked": [], "notified": []}
@@ -880,7 +910,7 @@ def cmd_halt(st, args):
 
 def cmd_suspend(st, args):
     """Like `vagrant suspend`: the zone VM is saved to disk and its memory returned. Nothing keeps
-    running, so ssh sessions end; `up`, `ssh` and `open` resume it. Nothing is suspended for you."""
+    running, so ssh sessions end; `up`, `ssh`, `code`, `open` and `exec` resume it. Nothing is suspended for you."""
     if not args:
         raise Refuse("usage: sekimore-vm suspend <project> ...")
     names = [n for n in args if project(st, n)["vm"] == "running"]
@@ -991,12 +1021,13 @@ def host_keys(st):
     """Every host setting as key -> shown value."""
     host = st["host"]
     keys = {"limits.memory": "%dG" % host["limits"]["memory"], "defaults.memory": "%dG" % host["defaults"]["memory"],
+            "defaults.disk": "%dG" % host["defaults"]["disk"],
             "defaults.cpus": str(host["defaults"]["cpus"]), "ceiling.deny_domains": ",".join(host["ceiling"]["deny_domains"]),
             "updates.auto": "on" if host["updates"]["auto"] else "off", "names.port": str(LISTEN)}
     for n, own in host["plugins"].items():
         keys.update({"plugins.%s.%s" % (n, k): v for k, v in own.items()})
     for n, own in host["projects"].items():
-        keys.update({"%s.%s" % (n, k): "%dG" % v if k == "memory" else ",".join(v) if isinstance(v, list) else str(v)
+        keys.update({"%s.%s" % (n, k): "%dG" % v if k in ("memory", "disk") else ",".join(v) if isinstance(v, list) else str(v)
                      for k, v in own.items()})
     return keys
 
@@ -1031,10 +1062,10 @@ def origins(st, name):
     rows += [("project:%s" % RULES_FILE, "port.%s=%d" % kv) for kv in sorted(p["config"].get("ports", {}).items())]
     rows.append(("project:%s" % ENV_FILE, "environment=%s" % hid(p["dockerfile"])) if p["dockerfile"] else (app, "environment=default"))
     rows.append((app, "environment.layer=%s" % APP_LAYER))
-    for key in ("memory", "cpus"):
+    for key in ("memory", "cpus", "disk"):
         v, _ = setting(st, name, key)
         section = "[projects.%s]" % name if key in st["host"]["projects"].get(name, {}) else "[defaults]"
-        rows.append(("%s %s" % (host, section), "%s=%s" % (key, "%dG" % v if key == "memory" else v)))
+        rows.append(("%s %s" % (host, section), "%s=%s" % (key, "%dG" % v if key in ("memory", "disk") else v)))
     folder = st["host"]["projects"].get(name, {}).get("folders.work")
     rows += [("%s [projects.%s]" % (host, name), "folders.work=%s" % folder)] if folder else []
     return rows
@@ -1069,7 +1100,7 @@ def cmd_config(st, args):
         else:
             host["plugins"].setdefault(plugin, {})[value_name] = args[1]
         return
-    known = scope in st["projects"] and key in ("memory", "cpus", "folders.work", "trusted.add", "trusted.remove") or args[0] in host_keys(st)
+    known = scope in st["projects"] and key in ("memory", "cpus", "disk", "folders.work", "trusted.add", "trusted.remove") or args[0] in host_keys(st)
     if not known:
         raise Refuse("%s: no such setting" % args[0], "sekimore-vm config --list")
     if len(args) == 1:
@@ -1088,7 +1119,10 @@ def cmd_config(st, args):
             if not own[key]:
                 del own[key]
         else:
-            own[key] = gb(value) if key == "memory" else whole(value)
+            own[key] = gb(value) if key in ("memory", "disk") else whole(value)
+            if key == "disk" and own[key] < disk_used(p):
+                del own[key]
+                raise Refuse("%s.disk: %dG is already used" % (scope, disk_used(p)))
             if p["vm"] == "running":
                 p["restart_pending"] = True
                 say("hint: sekimore-vm reload %s" % scope)
@@ -1103,7 +1137,7 @@ def cmd_config(st, args):
     elif args[0] == "names.port":
         raise Refuse("names.port: edit [names] in %s" % HOST_CONFIG)
     else:
-        host[scope][key] = gb(value) if key == "memory" else whole(value)
+        host[scope][key] = gb(value) if key in ("memory", "disk") else whole(value)
 
 
 def port_rows(name, p):
@@ -1498,6 +1532,19 @@ def mock_mass_delete(st, args):
     say("(mock) %s: the AI agent ran `rm -rf src/` (412 files)" % args[0])
 
 
+def mock_fill(st, args):
+    if len(args) != 3 or args[1] not in DISK_NEW:
+        raise Refuse("usage: mock fill <project> sandbox|trusted|work|nested <G>")
+    p = project(st, args[0])
+    limit = setting(st, args[0], "disk")[0]
+    room = limit - disk_used(p)                         # a disk does not grow past its size,
+    if args[1] in ("sandbox", "trusted"):               # nor a zone's root past half of it
+        room = min(room, limit // 2 - p["disk"][args[1]])
+    added = max(0, min(whole(args[2]), room))
+    p["disk"][args[1]] += added
+    say("(mock) %s: %dG more in %s" % (args[0], added, args[1]))
+
+
 def mock_break(st, args):
     if len(args) != 1 or args[0] not in APPS:
         raise Refuse("mock break: the mock knows versions %s" % ", ".join(APPS))
@@ -1507,7 +1554,7 @@ def mock_break(st, args):
 
 MOCK = {"wait": mock_wait, "ssh": mock_ssh, "in": mock_in, "edit": mock_edit, "show": mock_show, "release": mock_release,
         "folder-gone": mock_folder_gone, "ai-work": mock_ai_work, "mass-delete": mock_mass_delete,
-        "break": mock_break}
+        "break": mock_break, "fill": mock_fill}
 
 
 def cmd_mock(st, args):

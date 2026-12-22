@@ -151,8 +151,9 @@ Output, the same everywhere:
 - **Tables only from list commands**: `ls`, `secret ls`, `port`, `status`. No other command prints a list
   of projects, a plan or a status as a side effect.
 - **Errors**: one `error:` line and one `hint:` line with the command that fixes it.
-- **Detail only when asked**: `-v`, `inspect`, `--format`, `config --show-origin`. Memory and
-  CPU counts appear there, and in an error when they are its cause, and nowhere else.
+- **Detail only when asked**: `-v`, `inspect`, `--format`, `config --show-origin`. Memory, CPU
+  and disk figures appear there, and in an error or a `status` line when they are its cause, and
+  nowhere else.
 - **A question only where there is a decision**: an approval, restarting running projects,
   going back a version, destroying.
 - **Do the obvious next step instead of naming it.** `ssh`, `code`, `open`, `up` and `exec`
@@ -200,6 +201,7 @@ Conditions on top of a state, each one line in `status <project>` only while it 
 | a mass delete paused the sync to the host | `sync to the host paused, 412 files deleted: sekimore-vm restore shop` |
 | the host folder moved | `host folder is gone: sekimore-vm config shop.folders.work <path>` |
 | running for days | `zone VM running 9 days: sekimore-vm suspend shop` |
+| disk at 85% or more, or a zone's root at its half of the disk | `disk 34G/40G: sekimore-vm config shop.disk 60G, then reload` (no `reload` when stopped) |
 | an app update waits (any project) | `sekimore-vm 0.5.0 is out: sekimore-vm update` |
 
 Bare `status` is one line per project: its state, and only when something needs you the one
@@ -216,7 +218,7 @@ the one-zone-VM change. A journey that got longer is marked.
 | 2. New project | 3 | 22 | 3 / 22 |  |
 | 3. Get in | 5 | 6 | 4 / 4 | longer |
 | 4. Several projects at once | 8 | 55 | 8 / 53 | longer |
-| 5. Change a rule | 5 | 32 | 5 / 31 | longer |
+| 5. Change a rule | 5 | 33 | 5 / 31 | longer |
 | 6. The environment | 6 | 17 | 6 / 18 |  |
 | 7. Two zones per project | 10 | 22 | 10 / 22 |  |
 | 8. Secrets | 4 | 9 | 4 / 9 |  |
@@ -467,12 +469,12 @@ blog      running
 shop      running
 shop-fix  running
 $ sekimore-vm ls -a -v
-NAME      STATUS   FROM             RULES     ENV                 MEMORY  CPUS
-blog      running  team/blog @main  a5b6900   Dockerfile 0b35aaf  4G      2
-notes     stopped  (new here)       app only  app default         4G      2
-shop      running  team/shop @main  4f4e67c   Dockerfile 99406e6  4G      2
-shop-fix  running  team/shop @fix   4f4e67c   Dockerfile 99406e6  4G      2
-tool      stopped  team/tool @main  app only  app default         4G      2
+NAME      STATUS   FROM             RULES     ENV                 MEMORY  CPUS  DISK
+blog      running  team/blog @main  a5b6900   Dockerfile 0b35aaf  4G      2     4G/40G
+notes     stopped  (new here)       app only  app default         4G      2     4G/40G
+shop      running  team/shop @main  4f4e67c   Dockerfile 99406e6  4G      2     4G/40G
+shop-fix  running  team/shop @fix   4f4e67c   Dockerfile 99406e6  4G      2     4G/40G
+tool      stopped  team/tool @main  app only  app default         4G      2     4G/40G
 ```
 
 ### 5. Change a rule
@@ -515,6 +517,7 @@ project:.sekimore/Dockerfile                       environment=99406e6
 app:0.4.0                                          environment.layer=sshd, docker, guest agent
 host:~/.config/sekimore-vm/config.toml [defaults]  memory=4G
 host:~/.config/sekimore-vm/config.toml [defaults]  cpus=2
+host:~/.config/sekimore-vm/config.toml [defaults]  disk=40G
 ```
 
 The ceiling is the host's last word. A project file cannot open what it denies:
@@ -1064,7 +1067,7 @@ tool   stopped
 | Which gateway plugin a project uses, and its rules | `.sekimore/config.yml` `plugins:` | git | an editor, then `approve` |
 | Your values for a plugin (role, keys) | host config `[plugins.<name>]` | no | `sekimore-vm config plugins.<name>.<key> <value>` |
 | Container | `.sekimore/Dockerfile` | git | an editor |
-| Zone VM size, the host side of a folder (`folders.work`), per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
+| Zone VM size (memory, cpus, disk), the host side of a folder (`folders.work`), per project | host config `[projects.<name>]` | no | `sekimore-vm config <project>.<key> <value>` or an editor |
 | Defaults, memory limit, ceiling, automatic updates, the names proxy | host config `[defaults]` `[limits]` `[ceiling]` `[updates]` `[names]` | no | `sekimore-vm config` or an editor |
 | Secret values | OS keychain | no | `sekimore-vm secret set` |
 | Approvals | the app's state | no | `sekimore-vm approve` |
@@ -1256,6 +1259,10 @@ Host *.sandbox *.trusted
 - `sekimore-vm ls` lists running and suspended projects, like `docker ps`; `-a` adds the
   stopped ones. With `-v`:
   where it came from, the approval in effect, the environment, memory and CPUs.
+- Disk: `ls -v` shows used/size per project (`4G/40G`); `inspect` splits it into the sandbox
+  root, the trusted root, `/work` and the nested containers' storage, and shows the app's
+  shared cache (images, the tuned image cache); `doctor` shows the app's total on this computer.
+  Each zone's root may fill at most half of the disk, so one zone cannot fill it for the other.
 - `sekimore-vm inspect <project>` is all of it for one project, as JSON.
 - No other command prints any of this.
 
@@ -1340,4 +1347,4 @@ like one.
 - `test_mock.py` plays every `console` block of this file against the mock and compares the
   output line by line, checks that `demo` plays the same commands, and covers the cases the
   journeys skip (declined approval, the memory limit, removing the last user of a secret, a
-  known secret sent somewhere new, a zone VM left running, suspend and resume, a plugin without its values, a host folder that moved, a version no released app reads).
+  known secret sent somewhere new, a zone VM left running, suspend and resume, a disk nearly full, a plugin without its values, a host folder that moved, a version no released app reads).

@@ -420,7 +420,7 @@ class Mock(unittest.TestCase):
         self.sv("init one")
         self.assertEqual(self.sv("mock ssh one.trusted"), (0, "one.trusted:/work$"))          # the trusted zone needs no memory of its own
         self.assertEqual(self.sv("ls")[1], "NAME  STATUS\none   running")                      # one row, no second VM
-        self.assertRegex(self.sv("ls -v")[1], r"\none +running .* 4G +2$")
+        self.assertRegex(self.sv("ls -v")[1], r"\none +running .* 4G +2 +4G/40G$")
         self.sv("mock wait %d" % svm_mock.STALE_DAYS)
         self.assertEqual(len(self.sv("status")[1].splitlines()), 1)                           # one line per project, not per zone
         self.assertEqual(len(self.sv("status one")[1].splitlines()), 3)                       # state, get in, the stale line
@@ -462,6 +462,9 @@ class Mock(unittest.TestCase):
             ("config shop.folders.work ~/shop", []),
             ("mock folder-gone shop", ["host folder is gone: sekimore-vm config shop.folders.work <path>"]),
             ("config shop.folders.work ~/shop2", []),
+            ("mock fill shop nested 30", ["disk 34G/40G: sekimore-vm config shop.disk 60G, then reload"]),
+            ("config shop.disk 60G", ["settings changed: sekimore-vm reload shop"]),
+            ("reload shop", []),
             ("mock wait %d" % svm_mock.STALE_DAYS, ["zone VM running 3 days: sekimore-vm suspend shop"]),
             ("suspend shop", ["shop: suspended", "resume: ssh shop.sandbox | sekimore-vm up shop"]),
             ("halt shop", ["shop: stopped", "start: ssh shop.sandbox | sekimore-vm up shop"]),
@@ -474,7 +477,7 @@ class Mock(unittest.TestCase):
             out = sv("status shop")[1]
             for text in expected:
                 self.assertIn(text, out, step)
-            gone = ("approve shop", "reload shop", "restore shop", "folders.work <path>")
+            gone = ("approve shop", "reload shop", "restore shop", "folders.work <path>", "disk ")
             if not expected:                            # a step that fixed something leaves no pointer to it
                 for text in gone:
                     self.assertNotIn(text, out, step)
@@ -493,6 +496,30 @@ class Mock(unittest.TestCase):
             once = re.findall(r"^hint: (.*)$", out, re.M) + re.findall(r"\(ssh (\S+)\)", out)
             for text in once:
                 self.assertIn(text, status, (line, text))
+
+    def test_disk_shows_in_ls_v_inspect_doctor_and_in_status_only_when_nearly_full(self):
+        import json
+        self.sv("init shop")
+        self.assertRegex(self.sv("ls -v")[1], r"DISK\nshop .* 4G/40G$")
+        info = json.loads(self.sv("inspect shop")[1])
+        self.assertEqual(info["Disk"], {"limit": "40G", "used": "4G", "sandbox": "2G", "trusted": "1G", "work": "1G", "nested": "0G"})
+        self.assertEqual(info["SharedCache"], {"images": "0.4G", "tuned image cache": "1.6G"})
+        self.assertEqual(self.sv("doctor")[1].splitlines()[-1], "ok  disk: 6.0G on this computer, the shared cache included")
+        self.assertNotIn("disk", self.sv("status shop")[1])                       # not a line until it matters
+        self.sv("mock fill shop work 29")                                           # 33G of 40G: under 85%
+        self.assertNotIn("disk", self.sv("status shop")[1])
+        self.sv("mock fill shop work 1")
+        self.assertEqual(self.sv("status")[1], "shop  running  disk 34G/40G: sekimore-vm config shop.disk 60G, then reload")
+        self.assertEqual(self.sv("config shop.disk 20G"), (1, "error: shop.disk: 34G is already used"))
+        self.sv("config shop.disk 60G")
+        self.sv("reload shop")
+        self.assertNotIn("disk", self.sv("status shop")[1])
+        self.sv("mock fill shop work 100")
+        self.sv("halt shop")
+        self.assertEqual(self.sv("status shop")[1].splitlines()[-1], "  disk 60G/60G: sekimore-vm config shop.disk 80G")  # stopped: no reload
+        self.sv("init blog")
+        self.assertEqual(self.sv("mock fill blog sandbox 100")[1], "(mock) blog: 18G more in sandbox")   # a zone's root stops at half
+        self.assertIn("  disk 22G/40G, sandbox zone at its half: sekimore-vm config blog.disk 60G, then reload", self.sv("status blog")[1])
 
     def test_normal_outputs_are_short(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")
