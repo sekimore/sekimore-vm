@@ -33,6 +33,10 @@ if restore:
     assert machine_id and os.path.exists(machine_id), "a restore without the saved VM's --machine-id"
     assert os.path.getsize(restore) > 0, restore
     assert not boot.endswith(",create"), "a restore must keep the EFI variable store: " + boot
+    if os.environ.get("FAKE_RESTORE_REFUSE") == "1":
+        # DISK=1: what vz said on a Mac after the disk grew while the VM was saved
+        print('NSLocalizedFailureReason = "The virtual machine failed to restore with error \u201cinvalid argument\u201d.";', flush=True)
+        sys.exit(1)
 elif machine_id:
     if not os.path.exists(machine_id):
         with open(machine_id, "wb") as f:

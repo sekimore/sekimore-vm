@@ -1326,7 +1326,9 @@ output is in `results/<ts>/disk/`.
   (`spike-vsock-22b`); the data disks are in its fstab.
 - The suspend (`DISK_SUSPEND=1`, the default, macOS 14+): the zone VM runs the suspend vfkit from
   the start (vfkit-suspend.patch, built and cached as SUSPEND=1 builds it; without virtio-rng).
-  `disk.suspend.validate` is vz's answer for this configuration (with an NVMe disk).
+  `disk.suspend.validate` is vz's answer for this configuration (with an NVMe disk). On a Mac, vz
+  validates it but refuses the restore once the disk file grew ("invalid argument"):
+  `disk.grow.suspend` reports that as INFO. A VM's disk file grows only across a stop and a start.
 
 ### Checked here (Linux, no vz)
 

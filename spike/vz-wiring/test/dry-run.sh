@@ -584,7 +584,7 @@ for f, lines in out.items():
 PY
 tar -czf "$tmp/dl/v0.6.4.tar.gz" -C "$tmp/vfkit-src" vfkit-0.6.4
 vf_sum=$(sha256sum "$tmp/dl/v0.6.4.tar.gz" | cut -d' ' -f1)
-set +e; FAKE_NO_SPIKE_LOG=1 DISK=1 DISK_CACHE=1 MEM_VFKIT_SHA256=$vf_sum DISK_FILL_MIB=8 DISK_DATA_GB=1 DISK_GROW_GB=1 DISK_SETTLE=2 DISK_CAP_SECS=1 \
+set +e; FAKE_NO_SPIKE_LOG=1 FAKE_RESTORE_REFUSE=1 DISK=1 DISK_CACHE=1 MEM_VFKIT_SHA256=$vf_sum DISK_FILL_MIB=8 DISK_DATA_GB=1 DISK_GROW_GB=1 DISK_SETTLE=2 DISK_CAP_SECS=1 \
   bash "$kit/run.sh" < /dev/null > "$tmp/outd1.log" 2>&1; rcd1=$?; set -e
 RD=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
 SD=$RD/summary.md
@@ -602,7 +602,7 @@ check "disk: grow live: not seen (an answer, INFO); nvme after a rescan; no root
 check "disk: restart on the same cables, without a new EFI store; then every size seen" 'grep -q "^| disk.restart | PASS | poweroff in the guest" "$SD" && grep -q "zone: boot again" "$RD/launcher.log" && grep -q "restarted zone pid" "$RD/launcher.log" && sed -n 2p "$RD/vfkit-zone.cmd" | grep -q "efi-vars --device" && ! sed -n 2p "$RD/vfkit-zone.cmd" | grep -q "restore-from" && for t in root blk nvme; do grep -q "^| disk.grow.$t.restart | PASS |" "$SD" || exit 1; done'
 check "disk: the restarted zone VM has both cables again" '[ $(grep -c "mac 02:5e:c0:00:02:02 ok" "$RD/vfkit-zone.log") -ge 2 ]'
 check "disk: grow-live rows (pool 20 GiB, sandbox root 6 GiB) before the restart, grow-fs after" 'grep -q "^| disk.grow.pool | PASS | incus storage set default size=20GiB" "$SD" && grep -q "^| disk.grow.container | PASS | root size=6GiB" "$SD" && grep -q "^| disk.grow.root | INFO |" "$SD" && [ "$(grep -n -e "^| disk.grow.container " -e "^| disk.restart " "$SD" | head -n 1 | grep -c container)" = 1 ]'
-check "disk: across a suspend: saved, grown, restored from the state file" 'grep -q "^| disk.suspend.validate | INFO | vz: true" "$SD" && grep -q "zone: restore from $W/vm/zone/saved.vzvmsave" "$RD/launcher.log" && grep -q "^| disk.grow.suspend | FAIL | saved, blk grown by 1 GiB, restored: the guest sees 2048 MiB, the file is 3072 MiB" "$SD"'
+check "disk: across a suspend: saved, grown, restored from the state file" 'grep -q "^| disk.suspend.validate | INFO | vz: true" "$SD" && grep -q "zone: restore from $W/vm/zone/saved.vzvmsave" "$RD/launcher.log" && grep -q "^| disk.grow.suspend | INFO | saved, blk grown by 1 GiB: vz refuses the restore (expected: a disk grows only across a stop and a start; failed to restore with error" "$SD"'
 check "disk: the Mac side allocation before and after, every step kept" 'grep -q "^| disk.host.setup | INFO | allocated on the Mac (du): disk.raw [0-9]* MiB of 1024; data-blk.raw 0 MiB of 1024; data-nvme.raw 0 MiB of 1024" "$SD" && grep -q "^| disk.host.end | INFO |" "$SD" && [ -s "$RD/disk/caps.txt" ] && [ -s "$RD/disk/trim-loop-fill.txt" ]'
 # a step that hangs is a FAIL row and the run goes on; a fill that fails skips that target; no suspend vfkit
 bash "$kit/run.sh" clean > /dev/null 2>&1

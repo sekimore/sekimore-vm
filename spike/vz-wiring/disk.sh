@@ -156,6 +156,8 @@ disk_wait_ssh() {
     tmo 20 "$W/run/disk-ssh.out" ssh -F "$W/ssh/config" -o BatchMode=yes spike-zone "echo spike-ready" \
       && grep -q spike-ready "$W/run/disk-ssh.out" && return 0
     sleep 5; _i=$((_i + 5))
+    # the VM's vfkit has exited (a refused restore): no point waiting on
+    [ $_i -ge 15 ] && ! alive "$(pid_of zone)" && return 1
   done
   return 1
 }
@@ -209,6 +211,11 @@ disk_grow() {
   "$PY" "$HERE/disk.py" grow "$(disk_file blk)" 1 > /dev/null
   echo "$_st" > "$W/run/restore-zone"
   if ! disk_wait_ssh 300; then
+    # vz refuses to restore a VM whose disk changed size: a finding (a grow needs a stop and a
+    # start), not a fault of the kit
+    if grep -aq 'failed to restore' "$W/run/zone.vfkit.log"; then
+      hres disk.grow.suspend INFO "saved, blk grown by 1 GiB: vz refuses the restore (expected: a disk grows only across a stop and a start; $(grep -a 'failed to restore' "$W/run/zone.vfkit.log" | tail -n 1 | sed 's/.*failed to restore/failed to restore/' | cut -c1-100))"; return
+    fi
     hres disk.grow.suspend FAIL "saved, blk grown by 1 GiB, restored: ssh did not answer within 300s ($(grep -aE 'restore|error' "$W/run/zone.vfkit.log" | tail -n 1 | cut -c1-120))"; return
   fi
   dg 60 suspend-blk size blk >/dev/null
