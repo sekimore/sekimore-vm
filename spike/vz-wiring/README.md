@@ -363,6 +363,9 @@ sends or writes, the files outside unchanged. A naive reader under the same swap
   no `AF_VSOCK` (vsock ignores network namespaces), no io_uring. The listener stays root, for
   vsock. `--no-jail` turns it off, for the tests. A filter planted in `/work` now runs with
   what sandbox has already.
+- Device nodes: sandbox's root cannot make one in `/work`. A user namespace refuses it, and so
+  does an Incus zone container with mknod interception on (`test/g15-incus-qemu.sh`). One made
+  by the VM's root is listed as "other" and never opened by the jail: `/work` is nodev there.
 - Directories open with one `openat2(RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV)`
   where Linux has it, and fall back to the walk (macOS, very deep paths, seccomp). The folder's
   own fd is reused, never re-resolved by path. The git helpers read through the tree.

@@ -46,6 +46,7 @@ echo
 r() { grep -q "^TEST $1" "$W/test.log"; }
 check "aarch64" 'r "kernel .* aarch64"'
 check "g15-guest.py: no FAIL, under the jail (arm64 seccomp filter)" 'r "g15 0 FAIL" && r "g15 g15.jail.process *PASS"'
+check "sandbox's root cannot mknod in /work, with Incus's mknod interception on" 'r "mknod c 1:3" && ! r "mknod .*: made"'
 check "the jailed agent never sends a device node" 'r "jailed agent: .*sent: none"'
 echo
 echo "g15-incus-qemu: $fails failed"
