@@ -212,6 +212,12 @@ fetch_spike_logs() {
     ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "sudo cat /var/log/spike.log" > "$R/spike-$vm.log" 2>/dev/null \
       || rm -f "$R/spike-$vm.log"
   done
+  # ONEVM=1: a container that did not start: Incus's log of it and its seccomp profile
+  [ "$ONEVM" = 1 ] || return 0
+  for vm in zone solo; do
+    ssh -F "$W/ssh/config" -o BatchMode=yes "spike-$vm" "sudo sh -c 'cat /var/log/spike-start-*.log'" > "$R/spike-start-$vm.log" 2>/dev/null
+    [ -s "$R/spike-start-$vm.log" ] || rm -f "$R/spike-start-$vm.log"
+  done
 }
 
 # mask: summary.md goes into a public issue. Under gvproxy the Mac's listener address is that of

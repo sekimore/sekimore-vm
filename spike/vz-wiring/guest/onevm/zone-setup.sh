@@ -122,8 +122,9 @@ idmap=${ZONE_IDMAP:-isolated}
 onoff() { [ "$idmap" = isolated ] && echo true || echo false; }
 # No vsock in any container: vsock has no namespaces, so a listener in a container would be on
 # the zone VM's ports, where the Mac connects (ssh). socket(AF_VSOCK = 40) fails with
-# EAFNOSUPPORT (97), as on a kernel without vsock; nested containers inherit the filter.
-# (LXC's seccomp syntax, appended to Incus's own policy.)
+# EAFNOSUPPORT (97), as on a kernel without vsock; nested containers inherit the filter. LXC's
+# syntax; raw.seccomp replaces Incus's whole policy (a bare rule fails: "Invalid version"), so it
+# is the policy Incus generates for these containers plus this line (tried on Incus 6.0.4)
 VSOCK_DENY='socket errno 97 [0,40,SCMP_CMP_EQ]'
 
 for spec in $ZONE_CONTAINERS; do
@@ -136,8 +137,7 @@ EOF
   incus init spike-zone "$c" -c security.nesting=true \
     -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
     -c security.idmap.isolated="$(onoff)" -c security.guestapi=false \
-    -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
-    -c raw.seccomp="$VSOCK_DENY" >/dev/null \
+    -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" >/dev/null \
     || fail "$c.init" "incus init $c failed"
   incus config device override "$c" root size="$CT_DISK" >/dev/null 2>/tmp/spike-quota.err \
     || res "$c.disk-quota" INFO "root size $CT_DISK not set: $(tail -n 1 /tmp/spike-quota.err | cut -c1-160)"
@@ -156,26 +156,54 @@ EOF
 done
 first_c=${first%%,*}
 t=$(up)
-if ! incus start "$first_c" 2>/tmp/spike-start.err && [ "$idmap" = isolated ] \
-   && grep -qi 'idmap\|shift' /tmp/spike-start.err; then
-  # the kernel (or the filesystem) refuses the idmapped mount: one shared range, no shift
-  res work.shift FAIL "isolated maps with an idmapped /work did not start: $(tail -n 1 /tmp/spike-start.err | cut -c1-160); falling back to one shared map"
-  idmap=shared
-  for spec in $ZONE_CONTAINERS; do
-    incus config set "${spec%%,*}" security.idmap.isolated=false
-    incus config device set "${spec%%,*}" work shift=false
-  done
-  incus start "$first_c" 2>/tmp/spike-start.err
+# start_log <container>: why it did not start: Incus's log of it and the seccomp profile Incus
+# generated, into /var/log/spike-start-<c>.log (run.sh copies it) and onto the serial console
+start_log() {
+  { echo "== incus start $1"; cat /tmp/spike-start.err; echo "== incus info --show-log $1"
+    incus info --show-log "$1" 2>&1 | tail -n 40
+    echo "== /var/lib/incus/security/seccomp/$1"; cat "/var/lib/incus/security/seccomp/$1" 2>&1
+  } > "/var/log/spike-start-$1.log"
+  grep -iE 'error|fail|seccomp' "/var/log/spike-start-$1.log" | head -n 12 | sed "s/^/SPIKE log.start.$1 /" > /dev/hvc0
+}
+# Incus's policy for these containers: from a first start of one without raw.seccomp
+if incus start "$first_c" </dev/null 2>/tmp/spike-start.err \
+   && head -n 1 "/var/lib/incus/security/seccomp/$first_c" 2>/dev/null | grep -qx 2; then
+  { cat "/var/lib/incus/security/seccomp/$first_c"; echo "$VSOCK_DENY"; } > /var/lib/spike-seccomp
+  incus stop -f "$first_c" </dev/null
+  for spec in $ZONE_CONTAINERS; do incus config set "${spec%%,*}" raw.seccomp="$(cat /var/lib/spike-seccomp)" </dev/null; done
+else
+  start_log "$first_c"
+  incus stop -f "$first_c" </dev/null >/dev/null 2>&1
+  res vsock.seccomp FAIL "no generated seccomp policy of $first_c to add the vsock rule to (log: spike-start-$first_c.log)"
 fi
+# The first start, and what to give up when it fails: the vsock seccomp rule (then a FAIL row
+# for it and the run goes on without), or the isolated maps (the shared-map fallback)
+while ! incus start "$first_c" 2>/tmp/spike-start.err; do
+  start_log "$first_c"
+  if [ -n "$(incus config get "$first_c" raw.seccomp)" ]; then
+    res vsock.seccomp FAIL "$first_c did not start with Incus's policy plus '$VSOCK_DENY': $(tail -n 1 /tmp/spike-start.err | cut -c1-120); removed, the run goes on without it (log: spike-start-$first_c.log)"
+    for spec in $ZONE_CONTAINERS; do incus config unset "${spec%%,*}" raw.seccomp; done
+  elif [ "$idmap" = isolated ] && grep -qi 'idmap\|shift' "/var/log/spike-start-$first_c.log"; then
+    # the kernel (or the filesystem) refuses the idmapped mount: one shared range, no shift
+    res work.shift FAIL "isolated maps with an idmapped /work did not start: $(tail -n 1 /tmp/spike-start.err | cut -c1-160); falling back to one shared map"
+    idmap=shared
+    for spec in $ZONE_CONTAINERS; do
+      incus config set "${spec%%,*}" security.idmap.isolated=false
+      incus config device set "${spec%%,*}" work shift=false
+    done
+  else
+    break
+  fi
+done
 for spec in $ZONE_CONTAINERS; do
   IFS=, read -r c mac n <<EOF
 $spec
 EOF
-  [ "$c" = "$first_c" ] || incus start "$c" 2>/tmp/spike-start.err
+  [ "$c" = "$first_c" ] || incus start "$c" 2>/tmp/spike-start.err || start_log "$c"
   if [ "$(incus list "$c" -c s -f csv 2>/dev/null)" = RUNNING ]; then
     res "$c.start" PASS "unprivileged ($idmap uid map), nesting on, no /dev/incus, limits: memory $CT_MEM, cpu $CT_CPUS, processes $CT_PROCS; $mac as eth0, /srv/work at /work; up $(since "$t")s after the first start"
   else
-    fail "$c.start" "incus start $c: $(tail -n 1 /tmp/spike-start.err | cut -c1-200)"
+    fail "$c.start" "incus start $c: $(tail -n 1 /tmp/spike-start.err | cut -c1-160) (log: spike-start-$c.log)"
   fi
   wait_for 60 cx "$c" true || fail "$c.start" "incus exec $c does not answer"
   wire_up "$c" "$n" || res "$c.wire.up" FAIL "configuring eth0 10.100.$n.2 in $c failed"

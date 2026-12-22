@@ -790,7 +790,7 @@ Refuses to run with `SHARE`, `SYNC`, `NAMES`, `MEM`, `HUMAN` or `SPIKE_WIRES`.
 | The zone VM routes nothing: no bridge, `ip_forward` 0; its kernel hardening sysctls | `zones.vm.no-bridge`, `zones.vm.sysctl` |
 | `/work`: `1000:1000` in both (not 65534), `nosuid,nodev` in both; trusted's inotify sees sandbox's writes; a mount sandbox makes under `/work` stays its own; no `mknod` (control: the zone VM's root can) | `zones.<c>.work.*`, `zones.work.inotify`, `zones.escape.work-mount`, `zones.escape.mknod` |
 | Kernel interfaces from sandbox's root: `core_pattern`, a VM sysctl, a cgroup v1 mount (`release_agent`), mounting the VM disk, module autoload, `dmesg`, kernel addresses (control: the zone VM's root) | `zones.escape.kernel` |
-| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); it cannot listen (`socket(AF_VSOCK)`, bind, listen; control: the zone VM's root can): vsock has no namespaces, so each container gets a seccomp rule (`raw.seccomp`) that fails `socket(AF_VSOCK)` | `zones.escape.vsock*` |
+| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); it cannot listen (`socket(AF_VSOCK)`, bind, listen; control: the zone VM's root can): vsock has no namespaces, so each container's seccomp policy gets one more line that fails `socket(AF_VSOCK)` (`raw.seccomp` replaces Incus's whole policy: it is the generated one plus that line; if the container does not start with it, `zone.vsock.seccomp` FAILs and the run goes on without) | `zones.escape.vsock*` |
 | Git under faults: `kill -9` of sandbox's git every 3 s while both stress, then fsck and the same status; a lock sandbox leaves forever (trusted fails at once, naming it); files root writes from a nested container of sandbox; trusted's `git status` p95 during an fsync storm in sandbox (within 3x) | `zones.git.kill*`, `zones.git.stale-lock`, `zones.git.nested-root-files`, `zones.git.fsync-storm` |
 | Restarts (`ZONE_RESTARTS`, 3): sandbox restarts while trusted runs git and ping (no failure, eth0 always its own wire's NIC); the Incus daemon restarts, both containers keep running | `zones.restart.*` |
 | Content in `/work` that trusted's tools run (git hooks, `core.fsmonitor`, `.vscode/`, `.envrc`): not defended, by decision | `zones.work.exec-content` (INFO) |
@@ -929,6 +929,7 @@ bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as 
 bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
 python3 test/onevm_test.py                             # ONEVM=1: onevm.py's rows, kit.py's topology
 bash test/onevm-in-docker.sh                           # ONEVM=1: zone-check.sh against privileged stand-ins (no Incus)
+bash test/onevm-incus-qemu.sh                          # ONEVM=1: the vsock seccomp rule on real Incus 6.0.4, in a QEMU VM (~10 min)
 ```
 
 `names-in-docker.sh` runs `names-setup.sh` for real in a privileged container with the host's pid and
