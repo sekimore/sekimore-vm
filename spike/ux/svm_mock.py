@@ -1430,8 +1430,6 @@ def mock_in(st, args):
         deploy(st, name, p, trusted)
     elif args[1:3] == ["git", "commit"]:
         say("[release 4b1e7c2] %s" % args[-1])
-        if trusted:
-            say("sekimore: skipped .git/hooks/pre-commit (hooks are off in the trusted zone)")
     else:
         raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, ./deploy.sh, sekimore-vm exec")
 
