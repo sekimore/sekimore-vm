@@ -104,7 +104,11 @@ def main(argv=None, out=sys.stdout):
     ap.add_argument("--instances", action="store_true")
     ap.add_argument("-f", "--follow", action="store_true")
     a = ap.parse_args(argv)
-    zones = request(a.gw, {"op": "zones", "project": a.project})[0]["zones"]
+    try:
+        zones = request(a.gw, {"op": "zones", "project": a.project})[0]["zones"]
+    except OSError:
+        print("sekimore-vm: the gw VM is not running", file=sys.stderr)
+        return 1
     if not zones:
         print("sekimore-vm: no records for %s" % a.project, file=sys.stderr)
         return 1

@@ -457,6 +457,14 @@ class Reader(unittest.TestCase):
         _, old = self.run_cli("blog", "--instance", "1", "-n", "1")
         self.assertTrue(old[0].endswith("m39"))
 
+    def test_read_refuses_a_path_as_zone(self):
+        out = records.request(self.rig.gw, {"op": "read", "zone": "../z1"})
+        self.assertIn("error", out[0])
+
+    def test_gw_down(self):
+        rc = records.main(["--gw", os.path.join(self.d, "none.sock"), "shop"], out=io.StringIO())
+        self.assertEqual(rc, 1)
+
     def test_unknown_project(self):
         rc, _ = self.run_cli("nope")
         self.assertEqual(rc, 1)

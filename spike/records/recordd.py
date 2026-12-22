@@ -305,7 +305,9 @@ def serve_conn(store, conn):
                 res = store.append(zone, r["stream"], r["epoch"], r["seq"], r["ts"], _clip(r.get("data")))
                 _reply(conn, {"ack": {"stream": r["stream"], "epoch": r["epoch"], "seq": r["seq"]}, "result": res})
         op = head.get("op")
-        if op == "zones":
+        if op in ("destroyed", "read") and not ZONE_ID.match(str(head.get("zone", ""))):
+            _reply(conn, {"error": "bad zone"})
+        elif op == "zones":
             _reply(conn, {"zones": store.zones(head.get("project"))})
         elif op == "destroyed":
             store.destroyed(head["zone"])
@@ -326,8 +328,9 @@ def serve_conn(store, conn):
 # ---- the gateway's network records ------------------------------------------------------------
 class Tail:
     """Follows one gateway file (audit.jsonl, access.log, firewall.log) of one wire into the store.
-    Survives rotation (a new inode is read from its start). The position is kept so a restart of
-    recordd neither repeats nor skips lines."""
+    Survives rotation (a new inode is read from its start). The position is saved after each poll,
+    so a restart of recordd skips nothing; a crash in the middle of a poll repeats that poll's lines.
+    Lines written to the old file after the last poll and before its rotation are not read."""
 
     def __init__(self, store, zone, stream, path):
         if not NET_STREAM.match(stream):

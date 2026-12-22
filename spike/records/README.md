@@ -94,7 +94,7 @@ $ sekimore-vm records shop -n 6
 ## Run
 
 ```
-python3 test/records_test.py          # 27 unit checks, no Docker
+python3 test/records_test.py          # 29 unit checks, no Docker
 bash test/records-in-docker.sh        # containers, a real sekimore-gw gateway; PASS/FAIL rows
 ```
 
