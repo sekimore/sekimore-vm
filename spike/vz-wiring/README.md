@@ -1087,6 +1087,15 @@ Reproducible: the app image is the same bytes for the same lock (built twice her
 builder VM under QEMU: `test/image-in-docker.sh`). The gw image is not: docker's store has random
 ids. Its inputs are pinned all the same; verify it by its inputs (the lock) rather than its bytes.
 
+### On Linux, and amd64 (Issue #39)
+
+`image.py setup --builder cloud-hypervisor:<path>` (or `qemu:<path>`) runs the same builder VM on
+a Linux host instead of vfkit (`../linux-host` does). For x86_64 hosts, `image/pins-amd64.json`
+and `image/lock-amd64.json` (`image/lock.sh image/pins-amd64.json image/lock-amd64.json`) give the
+same image for amd64; the kernel is Debian's bzImage as it is (cloud-hypervisor and QEMU boot it
+directly), and the initrd loads `virtio_pci` and `virtio_console` first when that kernel has them
+as modules. The arm64 image is unchanged.
+
 ### The contract (a generic image)
 
 What a zone VM image must do so that the host can start it, whatever it is built from (the
