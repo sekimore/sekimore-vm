@@ -579,7 +579,7 @@ def resume(st, name):
 
 
 def ensure_up(st, name):
-    """Before ssh, open, exec: a stopped project starts, a suspended one resumes."""
+    """Before ssh, code, exec: a stopped project starts, a suspended one resumes."""
     p = project(st, name)
     if p["vm"] == "suspended":
         resume(st, name)
@@ -657,7 +657,7 @@ def needs(st, name):
     out += [("secret %s missing" % s, "sekimore-vm secret set %s" % s) for s in missing_secrets(st, name)]
     if p["vm"] == "running" and p["env"] != hid(p["dockerfile"]):
         out.append(("new Dockerfile built", "sekimore-vm reload %s" % name))
-    if p["vm"] == "running" and p["restart_pending"]:
+    if p["vm"] != "stopped" and p["restart_pending"]:
         out.append(("settings changed", "sekimore-vm reload %s" % name))
     out += [disk_line(st, name)] if disk_line(st, name) else []
     if p["folder_gone"]:
@@ -1123,7 +1123,7 @@ def cmd_config(st, args):
             if key == "disk" and own[key] < disk_used(p):
                 del own[key]
                 raise Refuse("%s.disk: %dG is already used" % (scope, disk_used(p)))
-            if p["vm"] == "running":
+            if p["vm"] != "stopped":
                 p["restart_pending"] = True
                 say("hint: sekimore-vm reload %s" % scope)
     elif args[0] == "ceiling.deny_domains":
@@ -1174,8 +1174,7 @@ def cmd_code(st, args):
     trusted = zone_flag(args)
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm code <project> [--zone sandbox|trusted]")
-    if project(st, args[0])["vm"] == "suspended":
-        resume(st, args[0])
+    ensure_up(st, args[0])
     more("code --remote ssh-remote+%s.%s /work" % (args[0], "trusted" if trusted else "sandbox"))
 
 
@@ -1211,8 +1210,8 @@ def cmd_exec(st, args, here="the host"):
     if len(names) != 1 or not cmd:
         raise Refuse("usage: sekimore-vm exec [-i] [-t] [--raw] <project> -- <command ...>")
     name = names[0]
-    if project(st, name)["vm"] == "suspended" and here == "the host":
-        resume(st, name)
+    if here == "the host":
+        ensure_up(st, name)
     if project(st, name)["vm"] != "running":
         raise Refuse("%s: is not running" % name, "sekimore-vm up %s" % name if here == "the host" else None)
     more("from %s into %s.sandbox's container, under the sandbox's network rules" % (here, name))

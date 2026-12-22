@@ -97,7 +97,7 @@ class Mock(unittest.TestCase):
         for line in ("halt notes", "up notes", "reload notes"):
             self.assertEqual(self.sv(line), (0, "notes"), line)                # the name, as docker prints it
         self.sv("halt notes")
-        for line in ("config notes.cpus 4", "config limits.memory 24G", "rename notes memo", "code memo",
+        for line in ("config notes.cpus 4", "config limits.memory 24G", "rename notes memo",
                      "config updates.auto off", "setup"):
             self.assertEqual(self.sv(line), (0, ""), line)                     # silent, as git config is
         self.assertEqual(self.sv("config memo.cpus"), (0, "4"))
@@ -203,7 +203,9 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("mock in shop.trusted sekimore-vm destroy shop")[0], 1)
         self.assertEqual(self.sv("exec shop npm test")[0], 1)                    # no `--`
         self.sv("halt shop")
-        self.assertEqual(self.sv("exec shop -- npm test"), (1, "error: shop: is not running\nhint: sekimore-vm up shop"))
+        self.assertEqual(self.sv("exec shop -- npm test"), (0, "==> shop: starting\n12 passing"))     # starts it, no hint to type
+        self.sv("halt shop")
+        self.assertEqual(self.sv("code shop"), (0, "==> shop: starting"))
 
     def test_trusted_rules_are_the_sandboxes_plus_and_minus(self):
         self.assertIn("+trusted add *.cloud.example.com\n+trusted remove registry.npmjs.org\n+secret",
@@ -520,6 +522,16 @@ class Mock(unittest.TestCase):
         self.sv("init blog")
         self.assertEqual(self.sv("mock fill blog sandbox 100")[1], "(mock) blog: 18G more in sandbox")   # a zone's root stops at half
         self.assertIn("  disk 22G/40G, sandbox zone at its half: sekimore-vm config blog.disk 60G, then reload", self.sv("status blog")[1])
+
+    def test_a_setting_changed_while_suspended_keeps_its_reload_line(self):
+        self.sv("init shop")
+        self.sv("suspend shop")
+        self.assertEqual(self.sv("config shop.disk 60G")[1], "hint: sekimore-vm reload shop")
+        self.assertIn("settings changed: sekimore-vm reload shop", self.sv("status shop")[1])
+        self.sv("up shop")
+        self.assertIn("settings changed: sekimore-vm reload shop", self.sv("status shop")[1])
+        self.sv("reload shop")
+        self.assertNotIn("reload", self.sv("status shop")[1])
 
     def test_normal_outputs_are_short(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|v")

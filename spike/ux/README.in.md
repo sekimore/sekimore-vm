@@ -124,7 +124,7 @@ The verbs and the output are the ones people already know from git, Vagrant and 
 | `restore <project>` | git | undo a mass delete or rewrite: puts the files back and resumes sync; one result line, the detail with `-v` |
 | `config <key> [value]`, `config --list` | git | read or write the host config; silent on write |
 | `config --show-origin <project> [key]` | git | every value in effect with the layer it comes from |
-| `up` / `halt` / `reload <project>` | Vagrant | start, stop, restart; prints the name |
+| `up` / `halt` / `reload <project>` | Vagrant | start, stop, restart; prints the name (`resumed <name> (1.5s)` for a suspended one) |
 | `suspend <project>` | Vagrant | save the zone VM and free its memory; `up`, `ssh` and `open` resume it |
 | `ssh <project> [--zone sandbox\|trusted]` | Vagrant | the same as `ssh <project>.sandbox` or `.trusted`. `--trusted` is short for `--zone trusted` |
 | `exec [-i] [-t] <project> -- <command>` | Docker | run a command in the sandbox's container; also available inside the trusted zone |
@@ -145,7 +145,7 @@ line. `help --all` lists the rest.
 Output, the same everywhere:
 
 - **Success is quiet.** Nothing where git prints nothing (`config`, `approve`, `secret set`,
-  `rename`), the name where Docker prints the name (`up`, `halt`, `reload`), one result line
+  `rename`), the name where Docker prints the name (`up`, `suspend`, `halt`, `reload`), one result line
   from `update`.
 - **`==> name: ...`** lines, Vagrant's, only for what takes long: fetching, cloning, building.
 - **Tables only from list commands**: `ls`, `secret ls`, `port`, `status`. No other command prints a list
@@ -156,8 +156,8 @@ Output, the same everywhere:
   nowhere else.
 - **A question only where there is a decision**: an approval, restarting running projects,
   going back a version, destroying.
-- **Do the obvious next step instead of naming it.** `ssh`, `code`, `open`, `up` and `exec`
-  resume a suspended project or start a stopped one; `clone` asks the approval inline; a
+- **Do the obvious next step instead of naming it.** `ssh`, `code`, `up` and `exec` resume a
+  suspended project or start a stopped one, and `open` resumes one; `clone` asks the approval inline; a
   missing secret is asked for where it is needed. A `hint:` is for what the app cannot decide.
 - **Anything printed once can be found again** with `status <project>`: how to get in, the
   URLs, and every `hint:` that still applies.
@@ -186,8 +186,8 @@ one line each, what applies right now with the command that moves on.
 |---|---|---|
 | (none) | `clone`, `init` | `no projects: sekimore-vm clone <git-url>` (bare `status`) |
 | running | work; `suspend`, `halt` | `ssh shop.sandbox \| ssh shop.trusted \| sekimore-vm code shop`, and `open: <url>` for each listener |
-| suspended | `ssh`, `code`, `open` or `up` resume it in about 1.5 s | `resume: ssh shop.sandbox \| sekimore-vm up shop` |
-| stopped | `ssh`, `code` or `up` start it | `start: ssh shop.sandbox \| sekimore-vm up shop` |
+| suspended | `ssh`, `code`, `exec`, `open` or `up` resume it in about 1.5 s | `resume: ssh shop.sandbox \| sekimore-vm up shop` |
+| stopped | `ssh`, `code`, `exec` or `up` start it | `start: ssh shop.sandbox \| sekimore-vm up shop` |
 | (gone) | | `error: shop: no such project`, `hint: sekimore-vm ls -a` |
 
 Conditions on top of a state, each one line in `status <project>` only while it holds:
