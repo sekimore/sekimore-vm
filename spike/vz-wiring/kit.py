@@ -73,7 +73,13 @@ WIRING_TEST = os.path.join(HERE, "..", "wiring", "wiring-test.sh")
 ALL_WIRES = {"a": 1, "b": 2, "c": 3}
 # DISK=1 (Issue #34): ONEVM=1's zone VM alone (wires a and b), no solo VM
 DISK = os.environ.get("DISK") == "1"
-_only = os.environ.get("SPIKE_WIRES", "").split() or (["a", "b"] if DISK else [])
+# WIRE=1 (Issue #43): ONEVM=1's zone VM alone (wires a and b, no checks of its own) and a gw VM
+# with WIRE_SPARES more NICs (spare cables s1, s2, ...: n 11, 12, ...) whose far ends the launcher
+# holds. The launcher can also start the gw VM again on the same cables (run/restore-gw "boot")
+# and send frames on a spare cable's far end (run/probe-<spare>: "ra", "dhcp" or "ping").
+WIRE = os.environ.get("WIRE") == "1"
+SPARES = {"s%d" % i: 10 + i for i in range(1, int(os.environ.get("WIRE_SPARES", "4")) + 1)} if WIRE else {}
+_only = os.environ.get("SPIKE_WIRES", "").split() or (["a", "b"] if DISK or WIRE else [])
 WIRES = {w: n for w, n in ALL_WIRES.items() if not _only or w in _only}
 SHARE = os.environ.get("SHARE") == "1"
 SHARE_VM = "app-a"
@@ -136,11 +142,11 @@ GV_HOST = "192.168.127.254"
 
 
 def mac_gw(wire):
-    return "02:5e:c0:00:%02x:01" % WIRES[wire]
+    return "02:5e:c0:00:%02x:01" % (WIRES.get(wire) or SPARES[wire])
 
 
 def mac_app(wire):
-    return "02:5e:c0:00:%02x:02" % WIRES[wire]
+    return "02:5e:c0:00:%02x:02" % (WIRES.get(wire) or SPARES[wire])
 
 
 ALLOW_DOMAINS = [
@@ -167,7 +173,7 @@ DENIED = "cloud.debian.org"  # resolvable and reachable without the gateway
 
 def vm_names():
     if ONEVM:
-        return ["gw"] + [vm for vm in ONEVM_VMS if not DISK or vm == "zone"]
+        return ["gw"] + [vm for vm in ONEVM_VMS if not (DISK or WIRE) or vm == "zone"]
     return ["gw"] + ["app-%s" % w for w in WIRES]
 
 
@@ -204,6 +210,8 @@ def restart_vm():
         return SUSPEND_VM
     if DISK:
         return "zone"
+    if WIRE:
+        return "gw"
     return ""
 
 
@@ -298,6 +306,8 @@ def gw_env(gw_image):
     if ONEVM:
         env = [(k, v + " " + " ".join(ONEVM_DOMAINS) if k == "ALLOW_DOMAINS" else v) for k, v in env]
         env += [("WIRE_%s_EXTRA" % TRUSTED_WIRE, TRUSTED_ONLY)]
+    if WIRE:
+        env += [("WIRE_SPARES", " ".join(mac_gw(w) for w in SPARES)), ("WIRE_GUARD", "count")]
     return env
 
 
@@ -348,8 +358,12 @@ def seed(args):
         env = gw_env(args.gw_image)
         files = [common, netdl,
                  file_entry("/opt/spike/gw-setup.sh", read(os.path.join(GUEST, "gw-setup.sh")), "0755"),
+                 file_entry("/opt/spike/gw-wire.sh", read(os.path.join(GUEST, "gw-wire.sh")), "0644"),
                  file_entry("/opt/spike/gw-iperf.sh", read(os.path.join(GUEST, "gw-iperf.sh")), "0755"),
                  file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
+        if WIRE:
+            for name in WIRE_FILES:
+                files.append(file_entry("/opt/spike/wire/" + name, read(os.path.join(GUEST, "wire", name)), "0755"))
         ud = user_data(vm, pubkey, files, "/opt/spike/gw-setup.sh")
         net = {"version": 2, "ethernets": {
             # Only the WAN NIC: the cable NICs stay unconfigured until gw-setup.sh moves them.
@@ -453,6 +467,10 @@ def onevm_seed(vm, pubkey, args, common):
            ("NESTED_IMAGE", os.environ.get("NESTED_IMAGE", "alpine:3.20")),
            ("STRESS_SECS", os.environ.get("STRESS_SECS", "60")),
            ("ZONE_IDMAP", os.environ.get("ZONE_IDMAP", "isolated"))]
+    if WIRE:
+        # no zone-check.sh checks (WIRE=1 attacks the wires); python3 in the containers' image
+        # for wire-attack.py
+        env += [("ZONE_CHECKS", "0"), ("ZONE_CT_EXTRA", "python3")]
     if DISK:
         # no zone-check.sh checks (DISK=1 measures the disks); growpart for the online grow
         env += [("ZONE_CHECKS", "0"), ("ZONE_EXTRA_PKGS", "cloud-guest-utils")]
@@ -464,6 +482,8 @@ def onevm_seed(vm, pubkey, args, common):
              file_entry("/etc/spike/env", shell_env(env).encode(), "0644")]
     for name in ONEVM_FILES:
         files.append(file_entry("/opt/spike/onevm/" + name, read(os.path.join(GUEST, "onevm", name)), "0755"))
+    if WIRE:
+        files.append(file_entry("/opt/spike/wire/wire-attack.py", read(os.path.join(GUEST, "wire", "wire-attack.py")), "0755"))
     if DISK:
         files.append(file_entry("/opt/spike/disk/disk-check.sh", read(os.path.join(GUEST, "disk", "disk-check.sh")), "0755"))
     ud = user_data(vm, pubkey, files, "/opt/spike/onevm/zone-setup.sh")
@@ -482,6 +502,7 @@ ONEVM_CPUS = os.environ.get("ONEVM_CPUS", "4")
 CT_LIMITS = [("CT_MEM", "1536MiB"), ("CT_CPUS", ONEVM_CPUS), ("CT_PROCS", "4096"), ("CT_DISK", "4GiB")]
 # DISK=1: disk-check.sh's knobs, passed into the zone VM's env when set
 DISK_ENV = ["DISK_CHATTY_LINES", "DISK_JOURNAL_MAX", "DISK_OVERFLOW_SECS", "DISK_BLOB_MIB", "DISK_ASYNC_WAIT"]
+WIRE_FILES = ["wire-attack.py", "wire-guard.sh", "wire-add.sh", "gwns.sh"]
 ONEVM_FILES = ["zone-setup.sh", "zone-lib.sh", "zone-check.sh", "git-fixture.sh", "git-stress.sh",
                "git-state.sh", "bench.sh"]
 
@@ -673,6 +694,66 @@ def drain(s):
     return n
 
 
+def gw_ends(cables, spares, dup=False):
+    """the gw VM's NICs in order: the WAN (None), the wires, the spares; dup: the launcher's copies"""
+    ends = [(MAC_WAN, None)] + [(mac_gw(w), cables[w][0]) for w in WIRES] + [(mac_gw(w), spares[w][0]) for w in SPARES]
+    return [(m, s.dup() if dup and s is not None else s) for m, s in ends]
+
+
+def _attack():
+    """guest/wire/wire-attack.py as a module (its frame builders)"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("wire_attack", os.path.join(GUEST, "wire", "wire-attack.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def probe(sock, wire, what):
+    """WIRE=1: frames on a spare cable's far end, as a zone there would send them. ra / dhcp: sent,
+    nothing awaited. ping: ARP for 10.100.n.1 from 10.100.n.2, then an ICMP echo; "ok ..." or
+    "fail ..." with what came back."""
+    wa = _attack()
+    n = SPARES[wire]
+    me, ip, gw = mac_app(wire), "10.100.%d.2" % n, "10.100.%d.1" % n
+    if what == "ra":
+        frames = [wa.router_adv(me)] * 3
+    elif what == "dhcp":
+        frames = [wa.dhcp_ack(me, ip, "10.100.%d.66" % n)] * 3
+    elif what == "ping":
+        gw_mac = None
+        t0 = time.time()
+        sock.send(wa.arp(1, wa.BCAST, me, me, ip, "00:00:00:00:00:00", gw))
+        end = t0 + 5
+        while time.time() < end and gw_mac is None:
+            try:
+                f = sock.recv(65536, socket.MSG_DONTWAIT)
+            except (BlockingIOError, InterruptedError):
+                time.sleep(0.05)
+                continue
+            if f[12:14] == b"\x08\x06" and f[20:22] == b"\x00\x02" and f[28:32] == socket.inet_aton(gw):
+                gw_mac = wa.mac_s(f[22:28])
+        if gw_mac is None:
+            return "fail no ARP reply for %s within 5s" % gw
+        t1 = time.time()
+        sock.send(wa.icmp_echo(me, gw_mac, ip, gw))
+        while time.time() < t1 + 5:
+            try:
+                f = sock.recv(65536, socket.MSG_DONTWAIT)
+            except (BlockingIOError, InterruptedError):
+                time.sleep(0.02)
+                continue
+            if f[12:14] == b"\x08\x00" and f[23] == 1 and f[26:30] == socket.inet_aton(gw) and f[34] == 0:
+                return "ok %s is at %s (ARP %.0f ms), echo reply in %.1f ms" % (gw, gw_mac, (t1 - t0) * 1000, (time.time() - t1) * 1000)
+        return "fail %s is at %s but no echo reply within 5s" % (gw, gw_mac)
+    else:
+        return "fail unknown probe %s" % what
+    for f in frames:
+        sock.send(f)
+        time.sleep(0.05)
+    return "sent %d %s" % (len(frames), what)
+
+
 def unlink_quiet(path):
     try:
         os.unlink(path)
@@ -691,10 +772,14 @@ def launch(args):
     os.makedirs(run, exist_ok=True)
     go = os.path.join(run, "start-apps")
     cables = {w: cable() for w in WIRES}  # (gw end, app end)
-    # SUSPEND=1, DISK=1: the launcher's own copies of the restartable VM's cable ends (MAC, socket)
+    # WIRE=1: the spare cables; the launcher keeps their far ends for good
+    spares = {w: cable() for w in SPARES}
+    # SUSPEND=1, DISK=1, WIRE=1: the launcher's own copies of the restartable VM's cable ends (MAC, socket)
     held = {}
     rvm = restart_vm()
-    if rvm and rvm in vm_names():
+    if rvm == "gw":
+        held[rvm] = gw_ends(cables, spares, dup=True)
+    elif rvm and rvm in vm_names():
         held[rvm] = [(mac_app(w), cables[w][1].dup()) for w in vm_wires(rvm)]
     dropped = {}
     stop = []
@@ -712,10 +797,10 @@ def launch(args):
     track = MEM or SUSPEND or ONEVM or IMAGE
 
     def start(vm, restore=""):
-        if vm == "gw":
-            ends = [(MAC_WAN, None)] + [(mac_gw(w), cables[w][0]) for w in WIRES]
-        elif restore:
+        if restore:
             ends = held[vm]
+        elif vm == "gw":
+            ends = gw_ends(cables, spares)
         else:
             ends = [(mac_app(w), cables[w][1]) for w in vm_wires(vm)]
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
@@ -762,7 +847,7 @@ def launch(args):
             if vm not in exited:
                 continue
             # suspended (or stopped): drop what the gw VM sends, then restart when asked
-            dropped[vm] = dropped.get(vm, 0) + sum(drain(h) for _, h in held[vm])
+            dropped[vm] = dropped.get(vm, 0) + sum(drain(h) for _, h in held[vm] if h is not None)
             trig = restore_trigger(work, vm)
             if os.path.exists(trig):
                 state = read(trig).decode().strip()
@@ -778,7 +863,17 @@ def launch(args):
                 unlink_quiet(rest_sock(work, vm))
                 exited.discard(vm)
                 start(vm, restore=state)
-        if len(exited) == len(procs) and (not pending or "gw" in exited):
+        for w, (_, far) in spares.items():
+            drain(far)
+            trig = os.path.join(run, "probe-" + w)
+            if os.path.exists(trig):
+                what = read(trig).decode().strip()
+                os.unlink(trig)
+                res = probe(far, w, what)
+                with open(trig + ".out", "w") as f:
+                    f.write(res + "\n")
+                log("probe %s %s: %s" % (w, what, res))
+        if len(exited) == len(procs) and (not pending or "gw" in exited) and "gw" not in held:
             break
         time.sleep(0.5)
 

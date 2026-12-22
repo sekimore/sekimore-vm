@@ -43,6 +43,7 @@ With `IMAGE=1` (alone), Issue #24: [the tuned image, assembled once and cached](
 With `ONEVM=1` (alone, instead of the app VMs), Issue #29: [both zones as two containers in one VM](#onevm1-both-zones-as-two-containers-in-one-vm-issue-29).
 With `SUSPEND=1` (alone, one zone VM), Issue #26: [suspend and resume a zone VM](#suspend1-suspend-and-resume-a-zone-vm-issue-26).
 With `DISK=1` (alone, ONEVM=1's zone VM), Issue #34: [disk growth in a zone VM](#disk1-disk-growth-in-a-zone-vm-issue-34).
+With `WIRE=1` (alone, ONEVM=1's zone VM), Issue #43: [attacks on a wire, wires for new projects](#wire1-attacks-on-a-wire-wires-for-new-projects-issue-43).
 
 ## Run
 
@@ -1370,6 +1371,112 @@ guest: `DISK_CHATTY_LINES` (1000), `DISK_JOURNAL_MAX` (32M), `DISK_OVERFLOW_SECS
 `DISK_BLOB_MIB` (256), `DISK_ASYNC_WAIT` (150 s); and ONEVM=1's `ZONE_MEM`, `CT_DISK` (4GiB; the
 pool is 16GiB).
 
+## WIRE=1: attacks on a wire, wires for new projects (Issue #43)
+
+```
+WIRE=1 ./run.sh    # the gw VM (4 spare NICs) and ONEVM=1's zone VM; about 40-60 minutes, 6 GiB of RAM for the VMs
+```
+
+Runs alone (not with any other mode, nor `SPIKE_WIRES`). The zone VM is ONEVM=1's (sandbox on
+wire a, trusted on wire b, each holding its wire's NIC: Incus `nictype=physical`), without the
+solo VM and without `zone-check.sh`. The gw VM gets `WIRE_SPARES` (4) more NICs on spare cables
+`s1`, `s2`, ... whose far ends the launcher holds. Every gateway starts with the guard counting
+(`guest/wire/wire-guard.sh count`). Then step 6:
+
+| Question | Rows in summary.md |
+|---|---|
+| What reaches the gateway from sandbox's root and from a nested `--privileged` container: forged source IP (trusted's, gw-b's, the gw VM's bridge, loopback) and MAC, ARP claims for the gateway's and trusted's addresses, an IPv6 router advertisement, a DHCP server, frames for wire b (gw-b's and trusted's MACs, broadcast, IP to wire b); the gateway's ports over IPv4 and IPv6 link-local; the Web UI (8080) on every address of the gateway. Each row first checks that its frames reached gw-a's `lan0` (a guard counter moved) | `wire.open.*` (INFO: `EFFECT` is a finding), `wire.open.cross` (nothing on wire b) |
+| The same with the guard enforcing (below) | `wire.guarded.*` (PASS / FAIL) |
+| The zone VM tells NICs apart by MAC: sandbox sets trusted's MAC and renames its NIC, then stops; what the zone VM gets back, and sandbox on wire a again after a start | `wire.nic.returned`, `wire.nic.restart` |
+| A new project on a running gw VM: an RA and a DHCPACK on a spare cable before adoption (the gw VM must not change); the spare adopted by a new gateway (`wire-add.sh adopt`, guard enforcing, Web UI on 127.0.0.1) and its time; a ping from the cable's far end (the launcher: ARP, ICMP) | `wire.spare.*`, `wire.add.s1` |
+| What the spares cost: NICs in the guest, `systemd-analyze`, the gw VM's footprint (compare runs with `WIRE_SPARES=1` and `16`), the memory one spare takes when brought up | `wire.gw.cost`, `wire.gw.spare-up` |
+| The fallback: the gw VM restarts (poweroff, the launcher starts it again on the same cables), every gateway again (`wire-add.sh again`); how long sandbox is cut off; no wire on another's gateway (the domain only wire b allows), the adopted spare too | `wire.restart`, `wire.add.*`, `wire.restart.same-wires`, `wire.restart.spare` |
+
+Knobs: `WIRE_SPARES` (4), `NESTED_PY` (`python:3.13-alpine`, pulled in sandbox through gw-a).
+With `WAN=gvproxy` (the default) the gw VM's restart reconnects a new vfkit to gvproxy's socket;
+if `wire.restart` fails there, try `WAN=vznat`.
+
+### Results in Docker (Linux, the real gateway image)
+
+`bash test/wire-in-docker.sh`: privileged containers as the gw VM (gw-setup.sh, sekimore-gw
+0.3.2-beta.15 per wire), sandbox and trusted (each holding a veth with the cable's MAC as eth0)
+and a spare cable's far end. 2026-12-22, kernel 7.0, no egress from this Docker host's bridge
+networks (the `works` rows then check ping and DNS to the gateway only):
+
+| Attack from sandbox (root, or nested `--privileged`) | Guard counting (today) | Guard enforcing |
+|---|---|---|
+| Router advertisement | **EFFECT**: gw-a takes a default IPv6 route via sandbox and a SLAAC address (`lan0` `accept_ra=1`, IPv6 on) | no IPv6 on `lan0`, dropped |
+| Spoofed source (trusted's 10.100.2.2, gw-b's, 172.31.1.1) | **EFFECT**: gw-a accepts and answers them (replies routed out its WAN side) | dropped at ingress |
+| Another source MAC | **EFFECT**: answered | dropped |
+| Web UI 8080 | **EFFECT**: open on 10.100.1.1 and on gw-a's WAN address 172.31.1.2; `/api/config` 375 KB, `/api/relay/tokens` 200 | dropped from `lan0` |
+| ARP claims (gateway's, trusted's, sandbox's addresses at other MACs) | no effect (Linux ignores unsolicited replies for unknown or own addresses) | dropped |
+| DHCP server | no effect (no DHCP client on `lan0`) | dropped |
+| IPv6 link-local to the gateway's ports | nothing listens on IPv6 (0.3.2-beta.15) | no IPv6 |
+| Nested container behind sandbox's docker0, forged source | leaves sandbox un-NATed and reaches gw-a | dropped at gw-a |
+| Frames for wire b (MACs, broadcast, IP) | none reach trusted's NIC or gw-b's `lan0` | same |
+| Spare cable before adoption: RA, DHCPACK | the gw VM unchanged (the spare is down, IPv6 off) | |
+| Spare adopted while the gw VM runs | `lan0` moved in under 1 s, allow list seeded about 12 s after the start; ping from the far end; Web UI bound to 127.0.0.1 (`SEKIMORE_WEB_HOST`) | |
+
+Not shown in Docker (the Mac run does): Incus's NIC handling (`wire.nic.*`), vz's virtio-net
+(does vz pass frames with a forged source MAC at all), the gw VM restart (a veth dies with its
+namespace).
+
+### Where the filter belongs
+
+- **In the gw VM, on each gateway's `lan0`, put there by the gw VM before `lan0` is up**
+  (`wire-guard.sh enforce`, from `gw-wire.sh`). One wire has one peer, so the rules are simple:
+  one MAC, one IPv4 source (10.100.n.2), ARP only for that pair, no DHCP, no IPv6 (`disable_ipv6`,
+  `accept_ra=0`, `rp_filter=1`), no 8080 from `lan0`. An nftables `netdev` ingress chain drops
+  before the gateway's stack sees anything; an `inet` input chain closes 8080 on every local
+  address. sekimore-gw uses iptables-legacy and never touches nftables, so the two do not meet.
+  The gateway container cannot be the attacker; sandbox cannot reach these rules.
+- **Not in the zone VM.** With `nictype=physical` the container's root owns the NIC: no bridge or
+  veth in the zone VM to filter on. Moving to `nictype=bridged` with Incus's
+  `security.mac_filtering` / `ipv4_filtering` would add a bridge per container (the zone VM is
+  decided to bridge nothing) and puts the check in the VM sandbox is in; a zone VM taken over
+  (the accepted residual risk) loses it. Not needed: the wire has no other host to protect.
+- **Not in the host's cable relay** (today there is none: a socketpair). A userspace relay could
+  check MACs outside both VMs, at the cost of a copy per frame; the gw VM's rules already hold.
+- The spare NICs stay down with IPv6 off in the gw VM's own namespace until adopted, and a spare
+  is adopted (moved, guarded) before the project's zone VM is attached to it.
+
+### Proposals for sekimore-gw (not changed here)
+
+1. **IPv6 on the LAN interface**: the gateway's rules are IPv4 only (iptables, no ip6tables
+   policy), and `lan0` keeps the kernel's IPv6 defaults. Set `net.ipv6.conf.<lan>.disable_ipv6=1`
+   (or `accept_ra=0` and an ip6tables `DROP` policy on INPUT and FORWARD) at start. Without it, a
+   container on the LAN gives the gateway an IPv6 default route through itself; the gateway's own
+   upstream connections (Squid, the relay) would then try IPv6 through that container whenever a
+   name has an AAAA record. TLS keeps the content, not the metadata or the availability.
+2. **Source check on the LAN**: accept from the LAN only `lan_subnets` sources (an iptables rule,
+   or `rp_filter=1`): today a forged source is forwarded and answered.
+3. **The Web UI on the LAN**: the INPUT rule for 8080 has no `-i`, so the UI is open on every
+   address, the LAN included, and serves logs, the configuration and `/api/relay/tokens` without
+   authentication. dev needs only `/api/proxy-env` and `/api/agent*` (sgw-agent setup). Split the
+   listener: those two on the LAN, the dashboard on `SEKIMORE_WEB_HOST` (loopback or an operator
+   interface; the variable exists). Until then sekimore-vm starts each gateway with
+   `SEKIMORE_WEB_HOST=127.0.0.1` and blocks 8080 from `lan0`; the guest agent gives the
+   containers the proxy environment and sgw-agent instead.
+
+### Wires for new projects: spare NICs, hotplug, restart
+
+- **vz cannot add a device to a running VM**: the configuration is fixed at start (vfkit has no
+  hot-add either). Each `VZNetworkDevice` has an `attachment` property: from memory it is
+  settable on a running VM since macOS 13 (to unplug and plug a cable), which would let a spare
+  NIC take a new cable without a restart; vfkit does not expose it (a patch on its REST API, as
+  for the balloon and save). Not checked here (Apple's documentation does not load from this
+  environment): a Mac check is a short Swift test or the patch.
+- **Spare NICs** work with today's socketpair cables because the zone's end can be any socket the
+  launcher holds: a spare is a cable whose far end waits for a project. `wire.spare.*` shows the
+  adoption without a restart; `wire.gw.cost` what N spares cost (the down ones hold no receive
+  buffers). The number is fixed per gw VM start; when they run out, the fallback is the restart.
+- **The restart** (`wire.restart`): every project's network is down for the gw VM's boot plus
+  the gateways' start (open TCP connections break; the zone VMs keep running and their NICs come
+  back on the same cables).
+- Recommendation: start the gw VM with spares (a handful above the projects the person has), add
+  more at the next restart that happens anyway, and look at the attachment swap (macOS) as the
+  way to avoid even that.
+
 ## Files
 
 | File | Role |
@@ -1377,6 +1484,7 @@ pool is 16GiB).
 | `run.sh` | the whole run on the Mac (bash 3.2) |
 | `kit.py` | topology (MACs, wires, allow list), seeds, disk growth, gvproxy's config, the vfkit launcher |
 | `guest/gw-setup.sh` | gw VM: modules, docker, one gateway per wire, cable NIC → `lan0` |
+| `guest/gw-wire.sh` | gw VM: one wire's gateway (create or start again, NIC → `lan0`, the guard); sourced by gw-setup.sh and `guest/wire/wire-add.sh` |
 | `guest/gw-iperf.sh` | gw VM: iperf3 server in a gateway's netns and its temporary ACCEPT rule |
 | `guest/net-download.sh` | gw / app VM: one timed download from the VM, dev or a nested container |
 | `guest/app-setup.sh` | app VM: vsock forwarders, apt via the gateway, wiring test, dev, clone, compose |
@@ -1420,6 +1528,9 @@ pool is 16GiB).
 | `disk.py` | DISK=1: a file's allocation once settled, grow, POST /vm/save, the TRIM rows |
 | `guest/disk/disk-check.sh` | DISK=1, in the zone VM: one step per call (info, prep, base/fill/free/trim, size, rescan, caps, overflow, grow-live, grow-fs, poweroff) |
 | `guest/onevm/` | ONEVM=1, in the zone and solo VMs: `zone-setup.sh` (Incus, the image, the containers, their NICs), `zone-lib.sh` (into the containers), `zone-check.sh` (the checks across them), `git-fixture.sh` / `git-stress.sh` / `git-state.sh`, `bench.sh` |
+| `wire.sh` | WIRE=1, on the Mac: the hooks into the VMs, the NIC identity, the spare, the cost, the gw VM restart (sourced by run.sh) |
+| `wire-check.sh` | WIRE=1: the attacks and their rows, on the Mac and in `test/wire-in-docker.sh` |
+| `guest/wire/` | WIRE=1: `wire-attack.py` (forged frames, captures, port probes; also the launcher's probes), `wire-guard.sh` (the nftables guard on a gateway's `lan0`), `wire-add.sh` (adopt a spare, every wire again after a restart), `gwns.sh` |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
@@ -1438,6 +1549,8 @@ bash test/names-proxy.sh                               # NAMES=1: names.py proxy
 bash test/names-in-docker.sh                           # NAMES=1: the real agent, dev (DinD) and the proxy in containers
 bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container
 bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
+bash test/wire-in-docker.sh                            # WIRE=1: the attacks against the real gateway image, the guard, a spare adopted
+python3 test/wire_test.py                              # WIRE=1: the frames, the topology, the launcher's probe
 python3 test/image_test.py                             # IMAGE=1: image.py against fake debs, mirror and registry
 bash test/image-in-docker.sh                           # IMAGE=1: the real inputs, build.sh in a container, both VMs under QEMU
 python3 test/onevm_test.py                             # ONEVM=1: onevm.py's rows, kit.py's topology

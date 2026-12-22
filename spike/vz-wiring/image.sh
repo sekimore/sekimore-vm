@@ -18,7 +18,7 @@ IMAGE_DATA_GB=${IMAGE_DATA_GB:-8}
 IMAGE_BOOTS=${IMAGE_BOOTS:-2}
 
 image_prereq() {
-  for _v in SHARE SYNC NAMES MEM HUMAN SUSPEND ONEVM GITSYNC DISK; do
+  for _v in SHARE SYNC NAMES MEM HUMAN SUSPEND ONEVM GITSYNC DISK WIRE; do
     _on=0
     eval "_on=\${$_v:-0}"
     [ "$_on" = 1 ] && die "IMAGE=1 runs alone (not with $_v=1)"

@@ -632,6 +632,15 @@ set +e; IMAGE=1 SUSPEND=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx4.log" 2>&1
 IMAGE=1 ONEVM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx5.log" 2>&1; rcx5=$?
 IMAGE=1 GITSYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx6.log" 2>&1; rcx6=$?; set -e
 check "modes: IMAGE=1 and SUSPEND=1, ONEVM=1, GITSYNC=1 refuse each other" '[ $rcx4 = 1 ] && grep -q "SUSPEND=1 runs alone (not with IMAGE=1)" "$tmp/outx4.log" && [ $rcx5 = 1 ] && grep -q "ONEVM=1 runs alone (not with IMAGE=1)" "$tmp/outx5.log" && [ $rcx6 = 1 ] && grep -q "IMAGE=1 runs alone (not with GITSYNC=1)" "$tmp/outx6.log"'
+# WIRE=1 (Issue #43) runs alone (the launcher and the frames: test/wire_test.py; the attacks with
+# the real gateway image: test/wire-in-docker.sh)
+for m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND GITSYNC IMAGE DISK; do
+  set +e; env WIRE=1 $m=1 bash "$kit/run.sh" < /dev/null > "$tmp/outw-$m.log" 2>&1; rc=$?; set -e
+  check "wire: refused together with $m=1" '[ $rc = 1 ] && grep -q "runs alone (not with \(WIRE\|$m\)=1)" "$tmp/outw-$m.log"'
+done
+set +e; WIRE=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outw-w.log" 2>&1; rcww=$?
+WIRE=1 WIRE_SPARES=x bash "$kit/run.sh" < /dev/null > "$tmp/outw-s.log" 2>&1; rcws=$?; set -e
+check "wire: refused with SPIKE_WIRES, and a WIRE_SPARES that is not a number" '[ $rcww = 1 ] && grep -q "WIRE=1 uses wires a and b" "$tmp/outw-w.log" && [ $rcws = 1 ] && grep -q "WIRE_SPARES must be a number" "$tmp/outw-s.log"'
 
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
