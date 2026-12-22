@@ -390,22 +390,22 @@ try {
           Row "$($vm.Name).provision" 'FAIL' "openvmm exited ($($procs[$vm.Name].ExitCode)) during provisioning; serial: $(Tail "$Work\vm\$($vm.Name)\com1-provision.log" 3)"
           $pending = @($pending | Where-Object { $_.Name -ne $vm.Name }); continue
         }
-        $r = Exec-Guest $vm 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10
-        if ($r.Code -eq 0 -and $r.Out -match '^(ok|FAIL)') {
+        $gr = Exec-Guest $vm 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10
+        if ($gr.Code -eq 0 -and $gr.Out -match '^(ok|FAIL)') {
           $secs = [int]((Get-Date) - $t).TotalSeconds
-          if ($r.Out -match '^ok') {
-            Row "$($vm.Name).provision" 'PASS' "${secs}s: vsock control channel up, $($r.Out)"
-            [IO.File]::WriteAllText("$Work\vm\$($vm.Name)\provisioned.ok", $r.Out, $Utf8)
-          } else { Row "$($vm.Name).provision" 'FAIL' "${secs}s: $($r.Out)" }
+          if ($gr.Out -match '^ok') {
+            Row "$($vm.Name).provision" 'PASS' "${secs}s: vsock control channel up, $($gr.Out)"
+            [IO.File]::WriteAllText("$Work\vm\$($vm.Name)\provisioned.ok", $gr.Out, $Utf8)
+          } else { Row "$($vm.Name).provision" 'FAIL' "${secs}s: $($gr.Out)" }
           $null = Exec-Guest $vm 'systemctl poweroff' 10
           $pending = @($pending | Where-Object { $_.Name -ne $vm.Name })
         }
       }
     }
     foreach ($vm in $pending) {
-      $r = Exec-Guest $vm 'true' 5
+      $gr = Exec-Guest $vm 'true' 5
       $ctl = 'no vsock control channel'
-      if ($r.Code -eq 0) { $ctl = 'control channel up' }
+      if ($gr.Code -eq 0) { $ctl = 'control channel up' }
       Row "$($vm.Name).provision" 'FAIL' "not done in ${ProvisionTimeout}s ($ctl); serial: $(Tail "$Work\vm\$($vm.Name)\com1-provision.log" 3)"
     }
     foreach ($vm in $todo) {
