@@ -11,7 +11,7 @@ of README.md and say where it is confusing.
     python3 svm_mock.py mock ...      mock only: stands for things outside the app
         mock ssh <host>                   `ssh <host>` from the host
         mock in <project> <command ...>   a command typed in the sandbox's container
-        mock in <project>.trusted <command ...>   the same, in the trusted VM
+        mock in <project>.trusted <command ...>   the same, in the trusted zone
         mock edit <project> --allow D | --allow-url U | --schema N | --port NAME=N |
                              --secret-to NAME=HOST | --plugin NAME | --dockerfile LINE
                                           the AI or a teammate changes a file in the repo
@@ -54,15 +54,15 @@ APPS = {
 # container at build time without the project's Dockerfile mentioning it.
 APP_LAYER = "sshd, docker, guest agent"
 # Everything the app owns has the app's version and moves with it in one update.
-OWNED = "the app, VM base image, gateway image, vfkit, gvproxy, the guest agent in the VMs"
+OWNED = "the app, VM base image, gateway image, vfkit, gvproxy, the guest agent in the zone VMs"
 FEATURES = {"allow_urls": 2}  # config.yml key -> the schema that introduced it
 GATEWAY_MEMORY = 1
-TRUSTED_MEMORY = 1
+RESUME = "1.5s"     # measured: save about 0.7 s, resume about 1.5 s, memory returned at once
 HOST_CONFIG = "~/.config/sekimore-vm/config.toml"
 RULES_FILE = ".sekimore/config.yml"
 ENV_FILE = ".sekimore/Dockerfile"
 LISTEN = 8800
-STALE_DAYS = 3      # `status` says so when a zone VM has run this many days; nothing is ever stopped for it
+STALE_DAYS = 3      # `status` suggests suspend when a zone VM has run this many days; nothing is ever suspended for it
 # The gateway plugins the mock knows. Which one a project uses, and its rules, are in the project's
 # config.yml (shared, approved like any rule); each person's own values are in the host config.
 PLUGINS = {"aws-sts": {"what": "AWS short-lived credentials", "values": ("role", "access_key_id")}}
@@ -367,7 +367,7 @@ def new_destinations(st, name, config):
 
 
 def trusted_rules(st, name, config):
-    """The trusted VM's rules: the sandbox's, plus and minus what the project's `trusted:` section and
+    """The trusted zone's rules: the sandbox's, plus and minus what the project's `trusted:` section and
     this person's host config say. [(mark, domain, in effect)], in the words `--show-origin` uses."""
     project_, own = config.get("trusted", {}), st["host"]["projects"].get(name, {})
     minus = [("project trusted -", d) for d in project_.get("remove", [])] + [("host trusted -", d) for d in own.get("trusted.remove", [])]
@@ -439,7 +439,7 @@ def rules_state(st, p):
 
 
 def env_pending(p):
-    """The Dockerfile differs from the one reviewed for the trusted VM."""
+    """The Dockerfile differs from the one reviewed for the trusted zone."""
     return hid(p["dockerfile"]) != (p["trusted_env"] or {}).get("id")
 
 
@@ -488,12 +488,12 @@ def show_diff(st, name):
                 say("!secret %s sent to a NEW destination: %s" % (word[1], word[3]))
     if want_env:
         old = (p["trusted_env"] or {}).get("lines", [])
-        say("--- %s" % ("%s: approved %s (trusted VM)" % (name, p["trusted_env"]["id"]) if p["trusted_env"] else "/dev/null"),
+        say("--- %s" % ("%s: approved %s (trusted zone)" % (name, p["trusted_env"]["id"]) if p["trusted_env"] else "/dev/null"),
             "+++ %s: %s" % (name, ENV_FILE))
         say(*["-" + line for line in old if line not in p["dockerfile"]])
         say(*["+" + line for line in p["dockerfile"] if line not in old])
     if p["paused"]:
-        say("--- %s: synced" % name, "+++ %s: sandbox VM" % name, "-%s (%d files)" % (p["paused"]["where"], p["paused"]["count"]))
+        say("--- %s: synced" % name, "+++ %s: zone VM" % name, "-%s (%d files)" % (p["paused"]["where"], p["paused"]["count"]))
     say(*warnings)
     return want_rules, want_env, p["paused"], bump
 
@@ -523,15 +523,14 @@ def approve(st, name, yes=False):
     return True
 
 
-# ---- VMs and the shared memory limit -----------------------------------------------------
+# ---- the zone VM and the shared memory limit ---------------------------------------------
+# One zone VM per project: p["vm"] is stopped, running or suspended. The two zones are containers
+# in it, sharing /work; p["trusted"] is whether the trusted zone's container has been started.
 
 def memory_users(st):
+    """A suspended zone VM holds no memory: it is returned at once."""
     users = [("gateway", GATEWAY_MEMORY)] if st["gateway"] == "running" else []
-    for n, p in st["projects"].items():
-        if p["vm"] == "running":
-            users.append((n, setting(st, n, "memory")[0]))
-        if p["trusted"] == "running":
-            users.append((n + " (trusted)", TRUSTED_MEMORY))
+    users += [(n, setting(st, n, "memory")[0]) for n, p in st["projects"].items() if p["vm"] == "running"]
     return users
 
 
@@ -545,7 +544,7 @@ def fit(st, who, need):
 
 
 def idle(st):
-    return not any(p["vm"] == "running" or p["trusted"] == "running" for p in st["projects"].values())
+    return not any(p["vm"] == "running" for p in st["projects"].values())
 
 
 def start(st, name):
@@ -559,18 +558,40 @@ def start(st, name):
     if p["env"] != hid(p["dockerfile"]):
         progress(name, "building")
     p["vm"], p["env"], p["restart_pending"], p["on"], p["resume"] = "running", hid(p["dockerfile"]), False, st["app"], False
-    p.setdefault("up", {})["sandbox"] = st["day"]
+    p["since"] = st["day"]
+
+
+def resume(st, name):
+    """A suspended zone VM comes back as it was, both zones; ssh sessions do not (they ended at suspend)."""
+    p = project(st, name)
+    if rules_state(st, p) == "blocked":
+        raise Refuse("%s: its approved rules need a newer app" % name, update_hint(st, p["approved"]["config"]["schema"]))
+    fit(st, name, setting(st, name, "memory")[0])
+    st["gateway"] = "running"
+    p["vm"], p["since"] = "running", st["day"]
+    say("resumed %s (%s)" % (name, RESUME))
+
+
+def ensure_up(st, name, quiet=False):
+    """Before ssh, open, exec: a stopped project starts, a suspended one resumes."""
+    p = project(st, name)
+    if p["vm"] == "suspended":
+        resume(st, name)
+    elif p["vm"] != "running":
+        if not quiet:
+            progress(name, "starting")
+        start(st, name)
 
 
 def stop(st, name):
-    """True when it was running."""
+    """True when it was running or suspended."""
     p = project(st, name)
-    if p["vm"] != "running" and p["trusted"] != "running":
+    if p["vm"] == "stopped":
         return False
     p["vm"] = p["trusted"] = "stopped"
     p["compose_up"] = p["compose_up_trusted"] = False
     p["asked"] = []
-    p["up"] = {}
+    p.pop("since", None)
     p["granted"] = False    # short-lived credentials are not kept across a stop
     return True
 
@@ -625,8 +646,8 @@ def needs(st, name):
         ask_for = "sekimore-vm approve %s" % name
         out += [("config.yml not approved: no network", ask_for)] if state == "none" else []
         out += [("config.yml changed", ask_for)] if state == "changed" else []
-        out += [("Dockerfile changed (trusted VM)", ask_for)] if env_pending(p) else []
-        out += [("sync paused, %d files deleted" % p["paused"]["count"], ask_for)] if p["paused"] else []
+        out += [("Dockerfile changed (trusted zone)", ask_for)] if env_pending(p) else []
+        out += [("sync to the host paused, %d files deleted" % p["paused"]["count"], "sekimore-vm restore %s" % name)] if p["paused"] else []
     out += [("secret %s missing" % s, "sekimore-vm secret set %s" % s) for s in missing_secrets(st, name)]
     if p["vm"] == "running" and p["env"] != hid(p["dockerfile"]):
         out.append(("new Dockerfile built", "sekimore-vm reload %s" % name))
@@ -637,40 +658,64 @@ def needs(st, name):
     return out
 
 
+def get_in(st, name):
+    """How to reach a project from where it is now: the lines `status <project>` keeps, so that what
+    `clone` and `init` print once can be found again."""
+    p = st["projects"][name]
+    if p["vm"] == "running":
+        lines = ["ssh %s.sandbox | ssh %s.trusted | sekimore-vm code %s" % (name, name, name)]
+        return lines + ["open: %s" % url for _, _, url in port_rows(name, p)]
+    verb = "resume" if p["vm"] == "suspended" else "start"
+    return ["%s: ssh %s.sandbox | sekimore-vm up %s" % (verb, name, name)]
+
+
+def grouped(st, name):
+    """needs(), one line per command: [(what, command)]."""
+    p = st["projects"][name]
+    out = needs(st, name)
+    days = st["day"] - p.get("since", st["day"])
+    if p["vm"] == "running" and days >= STALE_DAYS:
+        out.append(("zone VM running %d days" % days, "sekimore-vm suspend %s" % name))
+    by_cmd = {}
+    for what, cmd in out:
+        by_cmd.setdefault(cmd, []).append(what)
+    return [(", ".join(whats), cmd) for cmd, whats in by_cmd.items()]
+
+
 def cmd_status(st, args):
-    """Like `git status`: only what needs the person, with the command for each."""
+    """Like `git status`. With one project: where it is and what is next, each line ending in the
+    command that moves on. With none: one line per project, and a pointer only where it needs you."""
     for name in args:
         project(st, name)
     target = pending(st, manual=True)
     if target and st["host"]["updates"]["auto"] and target == pending(st):
         say("sekimore-vm %s downloaded: used from the next up" % target)
     elif target:
-        say("sekimore-vm %s is out" % target, '  (use "sekimore-vm update")')
-    found = bool(target)
+        say("sekimore-vm %s is out: sekimore-vm update" % target)
+    if len(args) == 1:
+        name = args[0]
+        say("%s: %s" % (name, st["projects"][name]["vm"]))
+        say(*["  " + line for line in get_in(st, name)])
+        say(*["  %s%s" % (what, ": " + cmd if cmd else "") for what, cmd in grouped(st, name)])
+        return
+    if not st["projects"]:
+        say("no projects: sekimore-vm clone <git-url>")
+        return
+    rows = []
     for name in args or st["projects"]:
-        by_cmd = {}
-        for what, cmd in needs(st, name):
-            by_cmd.setdefault(cmd, []).append(what)
-        for cmd, whats in by_cmd.items():
-            found = True
-            say("%s: %s" % (name, ", ".join(whats)))
-            if cmd:
-                say('  (use "%s")' % cmd)
-        for zone, key in (("sandbox", "vm"), ("trusted", "trusted")):
-            days = st["day"] - st["projects"][name].get("up", {}).get(zone, st["day"])
-            if st["projects"][name][key] == "running" and days >= STALE_DAYS:
-                found = True
-                say("%s: %s running %d days (halt: sekimore-vm halt %s)" % (name, zone, days, name))
-    if not found:
-        say("nothing to do")
+        todo = grouped(st, name)
+        pointer = ("%s: %s" % todo[0] if todo[0][1] else todo[0][0]) if len(todo) == 1 else \
+            "%d things: sekimore-vm status %s" % (len(todo), name) if todo else ""
+        rows.append((name, st["projects"][name]["vm"], pointer))
+    table(None, rows)
 
 
 def ls_rows(st, everything):
     rows = []
     for name, p in st["projects"].items():
-        if not everything and p["vm"] != "running" and p["trusted"] != "running":
+        if not everything and p["vm"] == "stopped":     # like `docker ps`, which lists paused ones too
             continue
-        status = p["vm"] + (" +trusted" if p["trusted"] == "running" else "")
+        status = p["vm"]
         if p["vm"] == "running" and p["on"] != st["app"]:
             status += " (on %s)" % p["on"]
         state = rules_state(st, p)
@@ -793,8 +838,8 @@ def cmd_restore(st, args):
     if not p["paused"]:
         raise Refuse("%s: nothing to restore" % args[0])
     say("%s: restored %s (%d files)" % (args[0], p["paused"]["where"], p["paused"]["count"]))
-    more("from the sandbox VM's snapshot taken before the delete; sync resumes",
-         "the trusted VM's copy was never changed")
+    more("from the zone VM's snapshot taken before the delete, in both zones; sync to the host resumes",
+         "the host folder was never changed")
     p["paused"] = None
 
 
@@ -815,7 +860,11 @@ def cmd_up(st, args):
     if not args:
         raise Refuse("usage: sekimore-vm up <project> ...")
     for name in args:
-        if project(st, name)["vm"] != "running":
+        p = project(st, name)
+        if p["vm"] == "suspended":
+            resume(st, name)        # its one line says the name
+            continue
+        if p["vm"] != "running":
             ask_missing_secrets(st, name)
             start(st, name)
         say(name)
@@ -829,6 +878,19 @@ def cmd_halt(st, args):
     after_stop(st)
 
 
+def cmd_suspend(st, args):
+    """Like `vagrant suspend`: the zone VM is saved to disk and its memory returned. Nothing keeps
+    running, so ssh sessions end; `up`, `ssh` and `open` resume it. Nothing is suspended for you."""
+    if not args:
+        raise Refuse("usage: sekimore-vm suspend <project> ...")
+    names = [n for n in args if project(st, n)["vm"] == "running"]
+    for n in names:
+        st["projects"][n]["vm"] = "suspended"
+    say(*names)
+    more(*["%s: ssh sessions ended" % n for n in names])
+    after_stop(st)
+
+
 def cmd_reload(st, args):
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm reload <project>")
@@ -837,13 +899,11 @@ def cmd_reload(st, args):
     stop(st, args[0])
     start(st, args[0])
     p["trusted"] = trusted
-    if trusted == "running":
-        p["up"]["trusted"] = st["day"]
     say(args[0])
 
 
 def zone_flag(args):
-    """`--zone sandbox|trusted` picks one of a project's two zones; `--trusted` is the short form.
+    """`--zone sandbox|trusted` picks one of the two zones in a project's zone VM; `--trusted` is the short form.
     True for trusted."""
     zone = flag(args, "--zone", takes_value=True)
     short = flag(args, "--trusted")
@@ -866,8 +926,8 @@ def cmd_rename(st, args):
     p = project(st, old)
     if not NAME_RE.match(new) or new in RESERVED or new in st["projects"]:
         raise Refuse("%s: not usable as a project name, or taken" % new)
-    if p["vm"] == "running" or p["trusted"] == "running":
-        raise Refuse("%s: is running" % old, "sekimore-vm halt %s" % old)
+    if p["vm"] != "stopped":
+        raise Refuse("%s: is %s" % (old, p["vm"]), "sekimore-vm halt %s" % old)
     st["projects"] = {(new if k == old else k): v for k, v in st["projects"].items()}
     if old in st["host"]["projects"]:
         st["host"]["projects"][new] = st["host"]["projects"].pop(old)
@@ -1023,7 +1083,7 @@ def cmd_config(st, args):
         if key == "folders.work":
             own["folders.work"], p["folder_gone"] = value, False
         elif key.startswith("trusted."):
-            # this person's own extras for the trusted VM: no approval (it is their file), still under the ceiling
+            # this person's own extras for the trusted zone: no approval (it is their file), still under the ceiling
             own[key] = [d for d in value.split(",") if d]
             if not own[key]:
                 del own[key]
@@ -1067,6 +1127,8 @@ def cmd_open(st, args):
     if not 1 <= len(args) <= 2:
         raise Refuse("usage: sekimore-vm open <project> [name] [--zone sandbox|trusted]")
     live = [r for r in port_rows(args[0], project(st, args[0])) if r[1] == ("trusted" if trusted else "sandbox")]
+    if live and st["projects"][args[0]]["vm"] == "suspended":
+        resume(st, args[0])
     if len(args) == 2:
         live = [r for r in live if r[0] == args[1]]
     if len(live) != 1:
@@ -1078,7 +1140,8 @@ def cmd_code(st, args):
     trusted = zone_flag(args)
     if len(args) != 1:
         raise Refuse("usage: sekimore-vm code <project> [--zone sandbox|trusted]")
-    project(st, args[0])
+    if project(st, args[0])["vm"] == "suspended":
+        resume(st, args[0])
     more("code --remote ssh-remote+%s.%s /work" % (args[0], "trusted" if trusted else "sandbox"))
 
 
@@ -1114,6 +1177,8 @@ def cmd_exec(st, args, here="the host"):
     if len(names) != 1 or not cmd:
         raise Refuse("usage: sekimore-vm exec [-i] [-t] [--raw] <project> -- <command ...>")
     name = names[0]
+    if project(st, name)["vm"] == "suspended" and here == "the host":
+        resume(st, name)
     if project(st, name)["vm"] != "running":
         raise Refuse("%s: is not running" % name, "sekimore-vm up %s" % name if here == "the host" else None)
     more("from %s into %s.sandbox's container, under the sandbox's network rules" % (here, name))
@@ -1152,7 +1217,7 @@ def cmd_update(st, args):
     hi = APPS[target]["schemas"][1]
     plan = {}
     for n, p in st["projects"].items():
-        on = p["vm"] == "running" or p["trusted"] == "running"
+        on = p["vm"] == "running"
         if p["approved"] and p["approved"]["config"]["schema"] > hi:
             plan[n] = "stop" if on else "blocked"
         elif on and (target != cur or n in stale):
@@ -1213,15 +1278,12 @@ def mock_ssh(st, args):
         raise Refuse("%s: no such project" % args[0], "sekimore-vm ls -a")
     p = st["projects"][name]
     if trusted and not p["trusted_env"]:
-        raise Refuse("%s: the trusted VM's Dockerfile is not approved" % name, "sekimore-vm approve %s" % name)
-    ask_missing_secrets(st, name)
-    if p["vm"] != "running":
-        progress(name, "starting")
-        start(st, name)
-    if trusted and p["trusted"] != "running":
-        fit(st, name + " (trusted)", TRUSTED_MEMORY)
-        p["trusted"] = "running"
-        p["up"]["trusted"] = st["day"]
+        raise Refuse("%s: the trusted zone's Dockerfile is not approved" % name, "sekimore-vm approve %s" % name)
+    if p["vm"] != "suspended":
+        ask_missing_secrets(st, name)
+    ensure_up(st, name)
+    if trusted:
+        p["trusted"] = "running"        # a container in the same zone VM: no memory of its own
     say("%s.%s:/work$" % (name, vm))
 
 
@@ -1238,9 +1300,9 @@ def gateway_answer(st, name, p, trusted, url, quiet=False):
     rules = trusted_rules(st, name, cfg)
     for_trusted = matches(host, [d for _, d, on in rules if on])
     if trusted and not for_trusted and matches(host, [d for _, d, on in rules if not on]):
-        raise Plain(no + "%s is removed from the rules of %s's trusted VM" % (host, name))
+        raise Plain(no + "%s is removed from the rules of %s's trusted zone" % (host, name))
     if not trusted and for_trusted and not matches(host, cfg.get("allow_domains", [])):
-        raise Plain(no + "%s is allowed from %s's trusted VM only" % (host, name))
+        raise Plain(no + "%s is allowed from %s's trusted zone only" % (host, name))
     if not (for_trusted if trusted else matches(host, cfg.get("allow_domains", []))):
         raise Plain(no + "%s is not in %s's approved rules" % (host, name))
     used = [s for s, d in sorted(cfg.get("secrets", {}).items())
@@ -1276,7 +1338,7 @@ def deploy(st, name, p, trusted):
     if not p.get("granted"):
         if ask("(mock) host prompt: %s.trusted asks the gateway plugin %s for credentials (role %s): allow? [y/N] " % (name, plugin, own["role"])).lower() not in ("y", "yes"):
             raise Plain("deploy.sh: no credentials\nsekimore-gw: %s: not allowed on the host" % plugin)
-        p["granted"] = True     # short-lived, held by the process that asked; nothing is written in the VM
+        p["granted"] = True     # short-lived, held by the process that asked; nothing is written in the zone VM
     try:
         gateway_answer(st, name, p, trusted, "https://api.cloud.example.com/", quiet=True)
     except Plain as e:
@@ -1297,15 +1359,17 @@ def mock_in(st, args):
     trusted = args[0].endswith(".trusted")
     name, cmd = args[0][:-len(".trusted")] if trusted else args[0], " ".join(args[1:])
     p = project(st, name)
-    if p["trusted" if trusted else "vm"] != "running":
+    if p["vm"] == "suspended":
+        raise Plain("Connection to %s.%s closed by remote host." % (name, "trusted" if trusted else "sandbox"))
+    if p["vm"] != "running" or trusted and p["trusted"] != "running":
         raise Refuse("(mock) %s is not running there" % name, "sekimore-vm mock ssh %s.%s" % (name, "trusted" if trusted else "sandbox"))
     if args[1] == "sekimore-vm":
-        # the sandbox VM has no such client, and no path to the trusted VM or the host
+        # the sandbox zone has no such client, and no path to the trusted zone or the host
         if not trusted:
             raise Plain("bash: sekimore-vm: command not found")
         if args[2:3] != ["exec"]:
-            raise Refuse("in the trusted VM only `sekimore-vm exec` is available")
-        cmd_exec(st, args[3:], here="the trusted VM")
+            raise Refuse("in the trusted zone only `sekimore-vm exec` is available")
+        cmd_exec(st, args[3:], here="the trusted zone")
     elif cmd == "docker compose up -d":
         if not p["compose"]:
             raise Plain("no configuration file provided: not found")
@@ -1321,7 +1385,7 @@ def mock_in(st, args):
     elif args[1:3] == ["git", "commit"]:
         say("[release 4b1e7c2] %s" % args[-1])
         if trusted:
-            say("sekimore: skipped .git/hooks/pre-commit (hooks are off in the trusted VM)")
+            say("sekimore: skipped .git/hooks/pre-commit (hooks are off in the trusted zone)")
     else:
         raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, ./deploy.sh, sekimore-vm exec")
 
@@ -1347,7 +1411,7 @@ def mock_edit(st, args):
     elif what == "--port":
         n, port = pair(value)
         if n in RESERVED:
-            raise Refuse("(mock) %s cannot be a port name: it would collide with the trusted VM's names" % n)
+            raise Refuse("(mock) %s cannot be a port name: it would collide with the trusted zone's names" % n)
         cfg["ports"][n] = whole(port)
         done = "%s: + ports: %s: %s" % (RULES_FILE, n, port)
     elif what == "--secret-to":
@@ -1454,36 +1518,65 @@ def cmd_mock(st, args):
 
 COMMANDS = {"setup": cmd_setup, "doctor": cmd_doctor, "version": cmd_version,
             "clone": cmd_clone, "init": cmd_init, "ls": cmd_ls, "status": cmd_status, "inspect": cmd_inspect,
-            "approve": cmd_approve, "restore": cmd_restore, "up": cmd_up, "halt": cmd_halt, "reload": cmd_reload,
+            "approve": cmd_approve, "restore": cmd_restore, "up": cmd_up, "suspend": cmd_suspend, "halt": cmd_halt, "reload": cmd_reload,
             "ssh": cmd_ssh, "exec": cmd_exec, "code": cmd_code, "port": cmd_port, "open": cmd_open, "logs": cmd_logs,
             "secret": cmd_secret, "config": cmd_config, "rename": cmd_rename, "destroy": cmd_destroy,
             "update": cmd_update, "mock": cmd_mock}
 
-HELP = """usage: sekimore-vm <command>
+# `git help` style: grouped, one command per line, usage left, a few words right.
+# The third field marks the common commands that plain `help` shows.
+HELP_SECTIONS = [
+    ("start a project", [
+        ("clone <git-url> [name] [-b BRANCH]", "a project from a repo", True),
+        ("init <name> | <folder> [name]", "an empty project, or one from a folder", True),
+    ]),
+    ("work in a project", [
+        ("ssh <project> [--zone sandbox|trusted]", "a shell in a zone", True),
+        ("code <project> [--zone sandbox|trusted]", "VS Code in a zone", True),
+        ("exec [-i] [-t] [--raw] <project> -- <cmd>", "run a command in the sandbox", False),
+        ("port <project>", "what listens, as URLs", False),
+        ("open <project> [name] [--zone Z]", "open a service in the browser", True),
+        ("logs <project>", "the container's build and start", False),
+    ]),
+    ("see and approve", [
+        ("status [project]", "state, and what next", True),
+        ("ls [-a] [-q] [-v] [--format T]", "list projects", True),
+        ("inspect <project>", "everything about one project", False),
+        ("approve <project>", "see and approve what it asks for", True),
+        ("restore <project>", "undo a mass delete", False),
+    ]),
+    ("project lifecycle", [
+        ("up <project> ...", "start, or resume", True),
+        ("suspend <project> ...", "save and free its memory", True),
+        ("halt <project> ... | --all", "stop", True),
+        ("reload <project>", "restart with new settings", False),
+        ("rename <project> <new-name>", "rename", False),
+        ("destroy <project>", "delete the zone VM and its disk", False),
+    ]),
+    ("secrets and settings", [
+        ("secret ls | set <name> | rm <name>", "secrets (--project P for its own)", False),
+        ("config <key> [value] | --list", "read or write the host config", False),
+        ("config --show-origin <project> [key]", "where each value comes from", False),
+    ]),
+    ("the app", [
+        ("setup", "fetch the images, add the ssh line", False),
+        ("doctor", "check this computer", False),
+        ("version", "the app's version", False),
+        ("update [--to VERSION | --rollback]", "update now, or go back", False),
+    ]),
+]
 
-  clone <git-url> [name]      a project from a repo
-  up | halt <project>         start, stop
-  ssh | code <project>        get in (--zone trusted, or --trusted, for the trusted zone)
-  status                      what needs you
-  approve <project>           see and approve what the project asks for
 
-'sekimore-vm help --all' lists every command."""
-
-HELP_ALL = """usage: sekimore-vm <command> [-v]
-
-  setup, doctor, version, update [--to VERSION | --rollback]
-  clone <git-url> [name] [-b BRANCH]      init <name> | init <folder> [name]
-  ls [-a] [-q] [-v] [--format T]          status [project ...]        inspect <project>
-  approve <project>           restore <project>
-  up <project> ...    halt <project> ... | --all    reload <project>    destroy <project>
-  ssh <project> [--zone sandbox|trusted]                 code <project> [--zone sandbox|trusted]
-  exec [-i] [-t] [--raw] <project> -- <command ...>
-  port <project>      open <project> [name] [--zone sandbox|trusted]      logs <project>
-  secret ls | set <name> [--project P] | rm <name> [--project P]
-  config <key> [value] | --list | --show-origin <project> [key]
-  rename <project> <new-name>
-
-mock only: demo, reset, mock ... (see the top of this file)"""
+def help_text(everything):
+    rows = [(head, [(u, d) for u, d, common in cmds if everything or common]) for head, cmds in HELP_SECTIONS]
+    width = max(len(u) for _, cmds in rows for u, _ in cmds)
+    lines = ["usage: sekimore-vm <command> [-v]"]
+    for head, cmds in rows:
+        if cmds:
+            lines += ["", head] + ["   %s   %s" % (u.ljust(width), d) for u, d in cmds]
+    lines += ["", "mock only: demo, reset, mock ... (see the top of this file)" if everything
+              else "'sekimore-vm help --all' lists every command."]
+    return "\n".join(lines)
 
 
 def run(args):
@@ -1492,7 +1585,7 @@ def run(args):
     VERBOSE = "-v" in args
     args = [a for a in args if a != "-v"]
     if not args or args[0] in ("help", "-h", "--help"):
-        say(HELP_ALL if "--all" in args else HELP)
+        say(help_text("--all" in args))
         return 0
     if args[0] == "reset":
         shutil.rmtree(home(), ignore_errors=True)
@@ -1533,6 +1626,7 @@ JOURNEYS = [
         ("$ sekimore-vm code shop", ""),
         ("$ sekimore-vm halt shop", ""),
         ("$ ssh shop.sandbox", ""),
+        ("$ sekimore-vm status shop", ""),
     ]),
     ("4. Several projects at once", [
         ("$ sekimore-vm clone %sblog.git" % GIT, "y|"),
@@ -1623,7 +1717,7 @@ JOURNEYS = [
         ("shop.trusted:/work$ sekimore-vm exec shop -- cat release-notes.txt", ""),
         ("shop.trusted:/work$ sekimore-vm exec -it shop -- bash", ""),
     ]),
-    ("15. Deploy from the trusted VM: its rules, and credentials that stay outside", [
+    ("15. Deploy from the trusted zone: its rules, and credentials that stay outside", [
         ("$ sekimore-vm config shop.trusted.add status.example.com", ""),
         ("$ sekimore-vm config --show-origin shop trusted", ""),
         ("$ sekimore-vm mock edit shop --plugin aws-sts", ""),
@@ -1640,10 +1734,14 @@ JOURNEYS = [
         ("$ sekimore-vm approve shop", "y|n"),
         ("$ sekimore-vm approve shop", "y|y"),
     ]),
-    ("17. A VM left running for days", [
+    ("17. A zone VM left running for days, suspend", [
         ("$ sekimore-vm status", ""),
         ("$ sekimore-vm mock wait 9", ""),
         ("$ sekimore-vm status", ""),
+        ("$ sekimore-vm suspend shop", ""),
+        ("$ sekimore-vm ls", ""),
+        ("shop.trusted:/work$ git commit -m release", ""),
+        ("$ ssh shop.sandbox", ""),
         ("$ sekimore-vm halt shop", ""),
         ("$ sekimore-vm status", ""),
     ]),
