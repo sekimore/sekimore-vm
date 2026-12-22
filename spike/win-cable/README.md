@@ -233,6 +233,7 @@ bash test/go.sh test ./...          # unit tests: framing, relay, control channe
 bash test/cable-in-docker.sh        # the cable and every measure row, containers in place of VMs
 bash test/seed-in-docker.sh         # the seed ISO: mount, label, names, cloud-init schema
 bash test/ps-check-in-docker.sh     # run.ps1: parses, 5.1 syntax only, ASCII, one spelling per variable, Find-OpenVmm, Smart App Control
+bash test/folders-in-docker.sh      # folders (Issue #14 sync, host side) against the real sync.py agent
 ```
 
 - `cable-in-docker.sh` runs the real `fwd`, `relay`, `serve` and `measure` in containers.

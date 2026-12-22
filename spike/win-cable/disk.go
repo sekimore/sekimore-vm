@@ -185,4 +185,3 @@ type createVirtualDiskParamsV2 struct {
 	ResiliencyGUID [16]byte
 	_              [256]byte // room for the union's later versions
 }
-

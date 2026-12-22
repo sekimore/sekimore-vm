@@ -51,35 +51,35 @@ const (
 func wireMac(n int, side int) string { return fmt.Sprintf("02:5e:c0:00:%02x:%02x", n, side) }
 
 type onevm struct {
-	m          *measurer
-	self       string
-	openvmm    string
-	firmware   string
-	work, res  string
-	vmRoot     string
-	pidDir     string
-	run        string
-	gwMem      string
-	znMem      string
-	gwCpus     int
-	znCpus     int
-	vsockBus   string
-	extra      []string
-	gwImage    string
-	allow      string
-	trustedOK  string
-	hosts      string
-	hostPort   int
-	setupTmo   time.Duration
-	idle       int
-	skip       map[string]bool
-	notes      *os.File
-	gw, zn     *vmProc
-	relays     []*exec.Cmd
-	uefiCtl    time.Duration // the zone VM's UEFI boot, start to control channel
-	kernel     string        // pulled from the zone VM for the direct-boot probe
-	initrd     string
-	cmdline    string
+	m         *measurer
+	self      string
+	openvmm   string
+	firmware  string
+	work, res string
+	vmRoot    string
+	pidDir    string
+	run       string
+	gwMem     string
+	znMem     string
+	gwCpus    int
+	znCpus    int
+	vsockBus  string
+	extra     []string
+	gwImage   string
+	allow     string
+	trustedOK string
+	hosts     string
+	hostPort  int
+	setupTmo  time.Duration
+	idle      int
+	skip      map[string]bool
+	notes     *os.File
+	gw, zn    *vmProc
+	relays    []*exec.Cmd
+	uefiCtl   time.Duration // the zone VM's UEFI boot, start to control channel
+	kernel    string        // pulled from the zone VM for the direct-boot probe
+	initrd    string
+	cmdline   string
 }
 
 func cmdOnevm(args []string) error {
@@ -155,7 +155,7 @@ func (o *onevm) savePid(n string, pid int, exe string) {
 	name := strings.TrimSuffix(filepath.Base(exe), filepath.Ext(exe))
 	os.WriteFile(filepath.Join(o.pidDir, "pid-"+n+".txt"), []byte(fmt.Sprintf("%d %s", pid, name)), 0o644)
 }
-func (o *onevm) sock(vm string) string  { return filepath.Join(o.run, vm+".sock") }
+func (o *onevm) sock(vm string) string { return filepath.Join(o.run, vm+".sock") }
 
 func (o *onevm) spec(vm, phase string) vmSpec {
 	s := vmSpec{Name: vm, OpenVmm: o.openvmm, Firmware: o.firmware, VsockBus: o.vsockBus, Extra: o.extra,

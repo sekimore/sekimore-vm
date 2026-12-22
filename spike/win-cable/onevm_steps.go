@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -102,20 +103,50 @@ func (o *onevm) folders() {
 	o.m.row("folders.vm-to-host", rowOK(len(down) == 5), "a write in trusted's /work seen on the host: %s", latencies(down, 5))
 	// names Windows cannot hold, and two names that differ only in case: refused, not written
 	o.ex("zone", "mkdir -p /srv/work/refuse && cd /srv/work/refuse && echo x > aux.txt && echo x > 'a:b' && echo x > A.txt && echo y > a.txt && chown -R 1000:1000 .", 10*time.Second)
-	time.Sleep(5 * time.Second)
+	// the stats name every refused path: wait until all four are there (not just "nothing yet")
+	want := []string{"refuse/aux.txt", "refuse/a:b", "refuse/A.txt", "refuse/a.txt"}
+	var missing []string
+	for t0 := time.Now(); time.Since(t0) < 60*time.Second; time.Sleep(2 * time.Second) {
+		missing = missingRefusals(filepath.Join(o.res, "folders-stats.json"), want)
+		if len(missing) == 0 {
+			break
+		}
+	}
 	var there []string
 	for _, n := range []string{"aux.txt", "a_b", "A.txt", "a.txt"} {
 		if _, err := os.Lstat(filepath.Join(host, "refuse", n)); err == nil {
 			there = append(there, n)
 		}
 	}
-	st, _ := os.ReadFile(filepath.Join(o.res, "folders-stats.json"))
-	if len(there) == 0 {
-		o.m.row("folders.refused", "PASS", "aux.txt, a:b and A.txt + a.txt in the VM: none written on the host; stats: %s", firstLine(string(st)))
-	} else {
+	switch {
+	case len(there) > 0:
 		o.m.row("folders.refused", "FAIL", "written on the host: %s", strings.Join(there, " "))
+	case len(missing) > 0:
+		o.m.row("folders.refused", "FAIL", "not in the stats' refused list after 60s: %s", strings.Join(missing, " "))
+	default:
+		o.m.row("folders.refused", "PASS", "aux.txt, a:b and A.txt + a.txt made in the VM: refused (in the stats), none written on the host")
 	}
 	o.ex("zone", "rm -rf /srv/work/refuse", 10*time.Second)
+}
+
+// missingRefusals: the paths of want that the folders stats file does not list as refused
+func missingRefusals(statsFile string, want []string) []string {
+	var st folderStats
+	b, err := os.ReadFile(statsFile)
+	if err == nil {
+		err = json.Unmarshal(b, &st)
+	}
+	got := map[string]bool{}
+	for _, r := range st.Refused {
+		got[r.Path] = true
+	}
+	var miss []string
+	for _, w := range want {
+		if !got[w] {
+			miss = append(miss, w)
+		}
+	}
+	return miss
 }
 
 func folderFixture(dir string) (int, string, error) {
