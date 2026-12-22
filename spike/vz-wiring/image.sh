@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Host side of IMAGE=1 (Issue #24), sourced by run.sh (bash 3.2): the tuned image instead of the
-# Debian cloud image and cloud-init. Runs alone (not with SHARE, SYNC, NAMES, MEM, HUMAN, SUSPEND, ONEVM or GITSYNC).
+# Debian cloud image and cloud-init. Runs alone (not with SHARE, SYNC, NAMES, MEM, HUMAN, SUSPEND, ONEVM, GITSYNC or DISK).
 #   1. setup: image.py assembles the image once (download, check, builder VM) and caches it
 #   2. boot 1: the gw VM and the app VMs from the image; boot-to-ready, the guest agent, idle memory
 #   3. setup again (the cache: no download, no build), boot 2 with fresh disks: the same rows
@@ -18,7 +18,7 @@ IMAGE_DATA_GB=${IMAGE_DATA_GB:-8}
 IMAGE_BOOTS=${IMAGE_BOOTS:-2}
 
 image_prereq() {
-  for _v in SHARE SYNC NAMES MEM HUMAN SUSPEND ONEVM GITSYNC; do
+  for _v in SHARE SYNC NAMES MEM HUMAN SUSPEND ONEVM GITSYNC DISK; do
     _on=0
     eval "_on=\${$_v:-0}"
     [ "$_on" = 1 ] && die "IMAGE=1 runs alone (not with $_v=1)"

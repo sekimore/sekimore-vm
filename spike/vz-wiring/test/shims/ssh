@@ -3,6 +3,15 @@
 host=
 for a in "$@"; do case $a in spike-*) host=${a#spike-} ;; esac; done
 case "$*" in
+  # DISK=1: guest/disk/disk-check.sh (test/fake-disk-check.sh), while the zone VM's vfkit runs
+  *"disk-check.sh "*|*"echo spike-ready"*)
+    kill -0 "$(cat "$SPIKE_WORK/run/zone.pid" 2>/dev/null)" 2>/dev/null || exit 255
+    case $* in *"echo spike-ready"*) echo spike-ready; exit 0 ;; esac
+    # disk.sh bounds each step in the guest too
+    case $* in *"sudo timeout -k 10 "*" bash /opt/spike/disk/disk-check.sh "*) ;; *) echo "ssh: disk-check.sh without a bound: $*" >&2; exit 2 ;; esac
+    a=${*#*disk-check.sh }
+    # shellcheck disable=SC2086 # the guest command's words
+    exec bash "$(dirname "$0")/../fake-disk-check.sh" $a ;;
   # MEM=1: guest/mem-guest.sh (its own output shapes; run on Linux by test/mem-guest-in-docker.sh)
   *"mem-guest.sh info"*)
     echo "kernel: 6.12.57+deb13-cloud-arm64"

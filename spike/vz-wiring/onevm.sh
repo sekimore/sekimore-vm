@@ -8,7 +8,7 @@
 
 # onevm_prereq: refuses the other modes (run.sh step 0, before anything starts)
 onevm_prereq() {
-  for _v in SHARE SYNC NAMES MEM HUMAN SUSPEND GITSYNC IMAGE; do
+  for _v in SHARE SYNC NAMES MEM HUMAN SUSPEND GITSYNC IMAGE DISK; do
     _x=$(eval "echo \"\${$_v:-0}\"")
     [ "$_x" = 1 ] && die "ONEVM=1 runs alone (not with $_v=1)"
   done
@@ -25,7 +25,7 @@ onevm_seed() {
   _hosts="$MAC_ADDR $GW_IP"
   [ "$WAN" = gvproxy ] && _hosts="$MAC_ADDR $GV_GATEWAY $GV_HOST $GW_IP"
   _hosts=${_hosts# }
-  for _vm in zone solo; do
+  for _vm in $APPS; do
     "$PY" "$KIT" seed --work "$W" --vm "$_vm" --pubkey "$W/ssh/id_ed25519.pub" \
       --hosts "$_hosts" --listen-port "$LISTEN_PORT" || die "$_vm seed failed"
     mkiso "$_vm"
