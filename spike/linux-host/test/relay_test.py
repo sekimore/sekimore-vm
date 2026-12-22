@@ -295,6 +295,28 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(c["a"]["frames_in"], 4)
         self.assertEqual(c["a"]["connects"], 2)
 
+    def test_enable_after_stop_does_not_start(self):
+        """QEMU on `cont`: GET_VRING_BASE stopped the ring, then SET_VRING_ENABLE 1 comes before the
+        new base and addresses. A frame that arrives then must wait for SET_VRING_KICK, not go on
+        the ring (it would be given to the guest a second time after the base is set back)"""
+        self.start("vhost-user", "vhost-user")
+        a, b = Frontend(self.pa), Frontend(self.pb)
+        b.give_rx(8)
+        a.transmit(frame(1))
+        self.assertEqual(b.receive(1), [frame(1)])
+        self.assertEqual(b.vring_base(0), (0, 1))
+        b.send(18, struct.pack("<II", 0, 1))   # enable, while stopped
+        a.transmit(frame(2))
+        time.sleep(1.5)                        # past the relay's once-a-second flush too
+        self.assertEqual(b.used(0), [])
+        # the restart: base (as read back), addresses, kick
+        b.send(10, struct.pack("<II", 0, 1))
+        b.send(9, struct.pack("<IIQQQQ", 0, 0, FAKE_UADDR, FAKE_UADDR + 0x2000, FAKE_UADDR + 0x1000, 0))
+        k = eventfd()
+        b.send(12, struct.pack("<Q", 0), [Frontend._r(k)])
+        got = b.receive(1)
+        self.assertEqual(got, [frame(2)])
+
     def test_stream_to(self):
         """an end that connects (passt --socket listens); it dials again when the other side goes"""
         d = tempfile.mkdtemp()

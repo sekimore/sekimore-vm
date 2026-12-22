@@ -138,6 +138,7 @@ Knobs (environment):
 | `TRIM_MB`, `MEM_FILL_MB`, `MEM_WAIT`, `SUSPEND_SECS` | 512, 768, 30, 20 | sizes and waits |
 | `READY_TIMEOUT`, `DONE_TIMEOUT`, `HALT_TIMEOUT` | 300 (900 on TCG), 400, 120 | seconds |
 | `KEEP` | 0 | 1: keep the VMs up until Enter |
+| `RELAY_DEBUG` | 0 | 1: the relays log each vhost-user request with the rings' indices |
 
 While the VMs are up (`KEEP=1`):
 
@@ -182,21 +183,26 @@ First run (commit 62730f0): **29 PASS, 0 FAIL**.
 - Pause (QMP `stop` / `cont`): the cable worked after it.
 - QEMU's snapshot was refused: `State blocked by non-migratable device '…/vhost-user-vsock'`.
 
-Later runs at the head of this branch: **25 PASS, 4 FAIL**.
+Later runs: **25 PASS, 4 FAIL** before the fix below.
 
 - The container network's DNS was down for these runs (`getent hosts deb.debian.org` failed in a
   plain `debian:trixie` container too). So three WAN rows failed: `gw.wan.dns`, `gw.wan.https`
   and `app-a.allow`.
 - Free page reporting, measured as RSS / the host's `Shmem`: 1129 / 1186 -> 1615 / 1669 ->
   848 / 897 MiB. The pages really go back to the host, not just out of QEMU's mapping.
-- **Open bug: `pause.cable` fails when the pause comes after the memory step.** The guest logs
-  `virtio_net virtio4: input.0:id 87 is not a head!`: after QMP `cont`, `relay.py` gave back a
-  receive buffer the guest no longer had. Two pauses before the memory step pass; the one after it
-  fails (`STEPS=cable,pause,pause,memory,pause,halt`). The first run passed in this order, so it
-  depends on timing. Not diagnosed: it is either `relay.py`'s ring restart or how QEMU restarts
-  vhost-user rings after the balloon discarded memory. The KVM run shows whether
-  cloud-hypervisor hits it. The product's relay (rust-vmm's `virtio-queue`) must have a test for
-  it.
+- `pause.cable` failed when the pause came after the memory step (the guest logged `virtio_net
+  virtio4: input.0:id 87 is not a head!`). **Fixed, and it was `relay.py`.** On `cont`, QEMU
+  sends `SET_VRING_ENABLE 1` before the new base and addresses. The relay took that as "running"
+  and put a frame that had been waiting during the pause onto the receive ring. QEMU then set the
+  base back to the value read at the stop, so that buffer was given to the guest twice. Seen with
+  `RELAY_DEBUG=1`, which logs each vhost-user request with the rings' indices. A ring now starts
+  only with `SET_VRING_KICK` and stops with `GET_VRING_BASE`, as the vhost-user spec says.
+  - It needed a frame to arrive during the pause, which is why the memory step's 30 s wait
+    (traffic from the gw VM) mattered.
+  - `test_enable_after_stop_does_not_start` fails on the old relay and passes now.
+  - After the fix, `STEPS=cable,pause,memory,pause,pause,halt` passes every pause, with no "not
+    a head".
+  - The product relay needs the same rule (rust-vmm's `vhost-user-backend` follows it).
 
 amd64: the amd64 image (`lock-amd64.json`) was built by `image.py setup --builder
 qemu:qemu-system-x86_64` (the builder VM under TCG, 280 s) and booted by the kit with

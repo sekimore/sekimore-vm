@@ -63,6 +63,7 @@ AVAIL_F_NO_INTERRUPT = 1
 RXQ, TXQ = 0, 1
 MIN_FRAME, MAX_FRAME = 14, 65535
 BACKLOG = 1024
+DEBUG = os.environ.get("RELAY_DEBUG") == "1"
 HDR = struct.Struct("<III")
 
 
@@ -106,9 +107,14 @@ class Vring:
         self.last_avail = 0
         self.kick = self.call = None
         self.enabled = False
+        # started by SET_VRING_KICK, stopped by GET_VRING_BASE (vhost-user spec, "Starting and
+        # stopping rings"). SET_VRING_ENABLE alone does not start it: QEMU sends it on `cont`
+        # before the new base and addresses, and a frame put on the ring then was handed to the
+        # guest twice (the guest: "input.0:id N is not a head")
+        self.started = False
 
     def ready(self):
-        return self.enabled and self.desc is not None and self.num > 0
+        return self.started and self.enabled and self.desc is not None and self.num > 0
 
     def pop(self):
         """the next available descriptor chain: (head, [(mmap, offset, length, writable)]) or None"""
@@ -401,6 +407,11 @@ class End:
             return
         req, flags, p, fds = m
         self.c["msg." + NAMES.get(req, str(req))] += 1
+        if DEBUG:
+            st = ["q%d en=%d la=%d used=%s avail=%s" % (i, q.enabled, q.last_avail,
+                  struct.unpack_from("<H", *q.used[:1], q.used[1] + 2)[0] if q.used else "-",
+                  struct.unpack_from("<H", *q.avail[:1], q.avail[1] + 2)[0] if q.avail else "-") for i, q in enumerate(self.vq)]
+            log(self.name, NAMES.get(req, req), p[:16].hex(), len(fds), "|", "; ".join(st))
         replied = False
         try:
             replied = self.handle(req, p, fds)
@@ -426,6 +437,8 @@ class End:
             os.close(old)
         fd = None if idx & 0x100 or not fds else fds.pop(0)
         setattr(vq, attr, fd)
+        if attr == "kick":
+            vq.started = True
         if attr == "kick" and fd is not None:
             os.set_blocking(fd, False)
             self.relay.sel.register(fd, selectors.EVENT_READ, ("kick", (self, idx & 0xFF)))
@@ -482,7 +495,7 @@ class End:
             elif req == GET_VRING_BASE:
                 i = struct.unpack_from("<I", p)[0]
                 q = self.vq[i]
-                q.enabled = False
+                q.started = False
                 if q.kick is not None:
                     try:
                         self.relay.sel.unregister(q.kick)
