@@ -111,7 +111,73 @@ Knobs:
 | `-BootTimeout` | 300 | seconds for the measured boot |
 | `-VsockBus` | `pcie:vsock` | OpenVMM's `--virtio-vsock-bus` |
 | `-ExtraArgs` | none | appended to every openvmm command line, e.g. `-ExtraArgs '--foo','bar'` |
+| `-Mode` | `cable` | `onevm`: the one-VM zone design (below) |
+| `-ZoneMem`, `-ZoneCpus` | 6G, 4 | the zone VM in `-Mode onevm` (the gw VM takes `-Mem`, `-Cpus`) |
+| `-SetupTimeout` | 3600 | seconds for the gw and zone setup in `-Mode onevm` |
+| `-Skip` | none | `-Mode onevm` probes to skip, comma-separated |
 | `-Go`, `-Firmware`, `-Work`, `-Results` | | paths |
+
+## -Mode onevm: the one-VM zone design (Issue #38)
+
+The design of spike/vz-wiring's `ONEVM=1` on Windows. One gw VM runs one sekimore-gw gateway
+container per wire. One zone VM runs Incus with two unprivileged containers, `sandbox` and
+`trusted`. Each container has its own cable (TAP `wire-a` / `wire-b`, its own relay on the host)
+to its gateway container. The guest scripts are spike/vz-wiring's (`gw-setup.sh`,
+`onevm/zone-setup.sh`), unchanged, carried in the seed ISO.
+
+```
+.\run.ps1 -Mode onevm
+```
+
+- It needs about 70 GB free and 8 GiB of RAM for the VMs (`-Mem 2G` for the gw VM,
+  `-ZoneMem 6G`). The disks are sparse files: 16 GiB (gw) and 48 GiB (zone) as the VMs see them,
+  a few GB on the host.
+- It takes about 60-90 minutes the first time. The gw VM pulls the gateway image, and the zone
+  VM installs Incus and Docker and builds both containers. `-SetupTimeout` (3600 s) bounds that
+  part. Later runs reuse the provisioned disks (`vm-onevm\` in the work dir); the setup itself
+  runs every time.
+- The gw VM keeps OpenVMM's consomme NIC as its WAN (the gateway containers need the internet).
+  The zone VM has no NIC; its only links are the two cables.
+- `-Skip folders,trim,pause,direct,snapshot,vhdx` skips probes. `-Skip setup` leaves out the
+  gateway and Incus setup; the rows that need the containers then FAIL.
+
+| Question | Rows in summary.md |
+|---|---|
+| Both cables up, one per container, and the zone VM has no other link | `*.cable.a`, `*.cable.b`, `*.links`, `relay.*` |
+| Incus in the zone VM: btrfs pool, per-zone quotas, isolated idmaps, AF_VSOCK denied, DinD, the gateway's allow list per zone | `zone.*` (zone-check.sh, as on macOS) |
+| The folder sync over vsock, run by the host tool, not elevated: initial copy, host->VM and VM->host latency, names Windows cannot hold refused | `folders.*` |
+| Memory: each `openvmm.exe` (working set, private), the guests, each container | `mem.*` |
+| TRIM: does freeing space in the zone VM shrink the disk file on the host | `trim.raw`, `trim.vhdx` |
+| Pause/resume (OpenVMM's REPL): CPU while paused, time to answer again, guest clock | `pause.*` |
+| Snapshot (`save-snapshot`, `--restore`) without vsock, and with it | `snapshot.*` |
+| Direct boot (`-k`/`-r`/`-c`) of Debian's own kernel against UEFI | `direct.*`, `image.tuned` |
+| Idle CPU with both VMs and both containers up | `idle.cpu` |
+
+What the OpenVMM source says (main at 6432d34), which the run checks:
+
+- **Suspend**: OpenVMM has `save-snapshot <dir>` in its REPL and `--restore`. It needs the guest
+  memory in a file (`--memory size=..,file=..`) and every device to support save. virtio-vsock
+  does not (its `supports_save_restore` is false), so a VM with vsock, which is every sekimore
+  VM, cannot be saved. `snapshot.novsock` saves and restores a VM without vsock, as the
+  control; `snapshot.vsock` records the error. Pause and resume work with any device.
+- **TRIM**: a raw `file:` disk does not take discard (its backend ignores unmap), so virtio-blk
+  does not offer it and nothing reaches the NTFS file. `trim.raw` measures it. A `.vhdx` disk
+  goes through Windows' virtual disk service; whether a standard user can attach one, and
+  whether discard then frees space, is `trim.vhdx`. OpenVMM cannot create a VHDX; the host tool
+  does (`sekivm-cable mkvhdx`, virtdisk.dll).
+- **The tuned image**: spike/vz-wiring builds it for arm64 with the macOS builder. This kit boots
+  Debian's genericcloud image and measures direct kernel boot against UEFI (`direct.*`); the
+  amd64 tuned image is a follow-up.
+
+Smart App Control blocks the unsigned `sekivm-cable.exe` this kit builds. The run checks it
+first (`host.smart-app-control`) and stops with one line when it is on. Turning it off cannot be
+undone without reinstalling Windows; use a machine where it is already off or in evaluation.
+
+Linux checks for this mode:
+
+```
+bash test/tap-incus-qemu.sh   # Incus takes the forwarder's TAP as a container's NIC (QEMU TCG, ~15 min)
+```
 
 ## Paste back into Issue #2
 
@@ -166,7 +232,7 @@ Debug while the VMs are up (`-KeepVMs`):
 bash test/go.sh test ./...          # unit tests: framing, relay, control channel, seed ISO, parsers
 bash test/cable-in-docker.sh        # the cable and every measure row, containers in place of VMs
 bash test/seed-in-docker.sh         # the seed ISO: mount, label, names, cloud-init schema
-bash test/ps-check-in-docker.sh     # run.ps1: parses, 5.1 syntax only, ASCII, argument quoting
+bash test/ps-check-in-docker.sh     # run.ps1: parses, 5.1 syntax only, ASCII, one spelling per variable, Find-OpenVmm, Smart App Control
 ```
 
 - `cable-in-docker.sh` runs the real `fwd`, `relay`, `serve` and `measure` in containers.
