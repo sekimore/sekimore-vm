@@ -8,7 +8,7 @@
 
 # onevm_prereq: refuses the other modes (run.sh step 0, before anything starts)
 onevm_prereq() {
-  for _v in SHARE SYNC NAMES MEM HUMAN SUSPEND GITSYNC; do
+  for _v in SHARE SYNC NAMES MEM HUMAN SUSPEND GITSYNC IMAGE; do
     _x=$(eval "echo \"\${$_v:-0}\"")
     [ "$_x" = 1 ] && die "ONEVM=1 runs alone (not with $_v=1)"
   done

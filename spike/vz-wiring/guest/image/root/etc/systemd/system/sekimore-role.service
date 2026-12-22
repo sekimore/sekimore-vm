@@ -1,0 +1,11 @@
+[Unit]
+Description=sekimore: start this zone VM's role (gw: the gateways; app: dockerd)
+After=sekimore-config.service network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/sekimore/role.sh
+
+[Install]
+WantedBy=multi-user.target
