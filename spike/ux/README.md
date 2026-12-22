@@ -220,7 +220,7 @@ the one-zone-VM change. A journey that got longer is marked.
 | 4. Several projects at once | 8 | 55 | 8 / 53 | longer |
 | 5. Change a rule | 5 | 34 | 5 / 31 | longer |
 | 6. The environment | 6 | 17 | 6 / 18 |  |
-| 7. Two zones per project | 10 | 22 | 10 / 22 |  |
+| 7. Two zones per project | 10 | 21 | 10 / 22 |  |
 | 8. Secrets | 4 | 9 | 4 / 9 |  |
 | 9. A project config written for a newer app | 2 | 11 | 2 / 8 | longer |
 | 10. The app updates itself | 4 | 14 | 4 / 14 |  |
@@ -603,12 +603,11 @@ $ ssh blog.trusted
 blog.trusted:/work$
 blog.trusted:/work$ git commit -m release
 [release 4b1e7c2] release
-sekimore: skipped .git/hooks/pre-commit (hooks are off in the trusted zone)
 ```
 
 - The sandbox zone cannot reach the deploy host; the trusted zone can.
-- Nothing from the project folder runs by itself in the trusted zone. When something is skipped,
-  the person is told what.
+- The trusted zone adds no defenses against code the AI agent wrote: git hooks and `.envrc` run
+  as they would on the person's own machine. The person runs it with their own credentials.
 
 A request that needs a secret this computer does not have fails at the gateway with a message
 the caller sees, the AI agent included, and the host gets one notification. Setting the secret
@@ -660,7 +659,6 @@ blog: restored src/ (412 files)
 | AI agent changes `config.yml` | yes: `approve` |
 | AI agent changes the Dockerfile, for the trusted zone | yes: `approve` |
 | Many files deleted or rewritten at once | yes: `approve`, or `restore` |
-| Run a git hook, `.envrc` or a VS Code task in the trusted zone | yes: by hand, after reading |
 
 ### 8. Secrets
 
@@ -1158,8 +1156,9 @@ tool   stopped
   memory and adds nothing to the memory limit.
 - `suspend` saves the zone VM and frees its memory; `up`, `ssh` and `open` resume it. Nothing
   runs while it is suspended, so ssh sessions end. Nothing is suspended automatically.
-- In the trusted zone nothing from the folder runs by itself: git hooks, `.envrc` and VS Code tasks
-  are off, and each skip is reported with the command to run by hand.
+- The trusted zone adds no defenses against AI-written code that the person runs there: git hooks,
+  `.envrc` and VS Code tasks work as on the person's own machine, and `fsmonitor` is not disabled.
+  What the person runs there runs with their own credentials.
 - The sandbox's container follows the Dockerfile as written. The trusted zone follows the
   Dockerfile as approved.
 
@@ -1327,7 +1326,7 @@ approved separately, so that what the AI agent wrote does not run with your righ
 | 1 | A project whose approved rules the app cannot read (after a step back) | (a) it does not start; (b) it runs on its last approval the app can read | (a): (b) silently brings old rules back |
 | 2 | The same secret name in two projects | (a) one shared value, with a per-project value on request; (b) always per project | (a): rotate once, and still a way out |
 | 3 | One `approve` when several things wait (rules, the Dockerfile, a paused host sync after a mass delete) | (a) all shown, one question; (b) a mass delete gets its own question | (b): a delete should not ride along with a rule change. The mock shows (a) |
-| 4 | Is `.git` in the shared `/work`, seen by both zones | (a) yes, with hooks off in the trusted zone; (b) no: the trusted zone fetches from the sandbox zone as a git remote | (a): a branch the AI agent made can be pushed by the person with no extra step. To a host folder: never |
+| 4 | Is `.git` in the shared `/work`, seen by both zones | (a) yes, with hooks as usual (the trusted zone adds no defenses); (b) no: the trusted zone fetches from the sandbox zone as a git remote | (a): a branch the AI agent made can be pushed by the person with no extra step. To a host folder: never |
 | 5 | What `clone` fetches with, before any rule is approved | (a) the host fetches with the person's own git credentials and hands the repo to the zone VM; (b) the zone VM clones through the gateway with only the git host open | (a): nothing is open before the approval |
 
 Smaller choices made in the mock, to overrule if wrong: `ssh` to a stopped project starts it;
