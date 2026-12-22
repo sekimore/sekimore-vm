@@ -10,7 +10,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 kit=$(dirname "$here")
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'kill "${fxp:-}" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 fails=0
 check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; fails=$((fails + 1)); fi; }
 
@@ -100,7 +100,7 @@ set -m
 FAKE_HANG=1 APP_TIMEOUT=300 bash "$kit/run.sh" < /dev/null > "$tmp/out3.log" 2>&1 &
 rp=$!
 set +m
-for _ in $(seq 60); do [ -e "$W/run/start-apps" ] && pgrep -f "fake-vfkit.py.*app-c" >/dev/null && break; sleep 0.5; done
+for _ in $(seq 60); do [ -e "$W/run/start-apps" ] && pgrep -f "fake-vfkit.py.*$W/vm/app-c" >/dev/null && break; sleep 0.5; done
 sleep 1
 kill -INT -- -$rp   # the whole process group, as a terminal does
 set +e; wait $rp; rc3=$?; set -e
@@ -322,6 +322,82 @@ check "mem: not together with SYNC=1" '[ $rc12 = 1 ] && grep -q "MEM=1 runs alon
 set +e; MEM=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/out13.log" 2>&1; rc13=$?; set -e
 check "mem: not together with NAMES=1" '[ $rc13 = 1 ] && grep -q "MEM=1 runs alone" "$tmp/out13.log"'
 
+# SUSPEND=1 (Issue #26), one app VM: vfkit-suspend.patch is applied to the stand-in source tree
+# (extended with the old side of its hunks) and built with shims/go; app-a's stand-in vfkit saves
+# (state file, SIGSTOP of the real guest agent behind its vsock proxy, exit) and the launcher
+# restores it from the file on the same cable end; test/fake-vm-exec.sh stands in for ssh
+bash "$kit/run.sh" clean > /dev/null 2>&1
+python3 - "$kit/vfkit-suspend.patch" "$vs" <<'PY'
+import os, re, sys
+# each file the patch changes: the old side of its hunks, one after the other (patch finds them by
+# their context; the line numbers do not matter). rest.go: the MEM=1 stand-in already has them.
+cur, out = None, {}
+for ln in open(sys.argv[1]).read().split("\n"):
+    m = re.match(r"^--- a/(\S+)", ln)
+    if m:
+        cur = m.group(1)
+        continue
+    if cur is None or ln.startswith("+++ ") or ln.startswith("@@"):
+        continue
+    if ln.startswith(" ") or ln.startswith("-"):
+        out.setdefault(cur, []).append(ln[1:])
+for f, lines in out.items():
+    p = os.path.join(sys.argv[2], f)
+    if f == "pkg/rest/rest.go" or not lines:
+        continue
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+PY
+tar -czf "$tmp/dl/v0.6.4.tar.gz" -C "$tmp/vfkit-src" vfkit-0.6.4
+vf_sum=$(sha256sum "$tmp/dl/v0.6.4.tar.gz" | cut -d' ' -f1)
+sv=$tmp/suspend-vm
+mkdir -p "$sv/work/repo"
+echo hello > "$sv/work/repo/README"
+fx=$here/fake-vm-exec.sh
+set +e
+FAKE_NO_SPIKE_LOG=1 SUSPEND=1 MEM_VFKIT_SHA256=$vf_sum FAKE_SYNC_BASE="$sv/work" SUSPEND_VM_ROOT="$sv/work" \
+  SUSPEND_VM_EXEC="$fx vm" SUSPEND_VM_ROOT_EXEC="$fx root" SUSPEND_DEV_EXEC="$fx dev" SUSPEND_VM_SYNC="$kit/guest/sync/sync.py" \
+  SUSPEND_HOLD=4 SUSPEND_CLOCK_WAIT=1 bash "$kit/run.sh" < /dev/null > "$tmp/outs.log" 2>&1
+rcs=$?
+set -e
+pkill -KILL -f "sync.py agent --unix $W/run/" 2>/dev/null || true
+SS=$(find "$RS" -name summary.md | sort | tail -1)
+RSS=$(dirname "$SS")
+sb=$(find "$W/bin" -name "vfkit-suspend-v0.6.4-*" 2>/dev/null | head -n 1)
+check "suspend: exit 0, title and paste line name Issue #26" '[ $rcs = 0 ] && grep -q "^# sekimore-vm spike: suspend and resume a zone VM (Issues #3, #7, #26)" "$SS" && grep -q "into Issue #26" "$tmp/outs.log"'
+check "suspend: one wire, app-a only" 'grep -q "^| prereq.memory | INFO | VMs 5120 MiB (1 app VMs)" "$SS" && [ ! -e "$RSS/vfkit-app-b.cmd" ]'
+check "suspend: vfkit built from the patched source" '[ -x "$sb" ] && grep -q "^| suspend.vfkit | PASS | vfkit v0.6.4 + vfkit-suspend.patch (built in [0-9]*s with go1.25.6)" "$SS" && grep -q "patching file pkg/rest/vf/save.go" "$RSS/suspend-vfkit-build.log"'
+check "suspend: app-a runs it with the REST socket and its machine id, no virtio-rng; gw stock" 'head -n 1 "$RSS/vfkit-app-a.cmd" | grep -q "^$sb .*--restful-uri unix://$W/run/app-a-rest.sock --machine-id $W/vm/app-a/machine-id" && ! head -n 1 "$RSS/vfkit-app-a.cmd" | grep -q "virtio-rng\|restore-from" && grep -q "virtio-rng" "$RSS/vfkit-gw.cmd" && ! grep -q "^$sb" "$RSS/vfkit-gw.cmd"'
+check "suspend: the restores keep the EFI store and the machine id" '[ $(grep -c -- "--restore-from $W/vm/app-a/suspend.vzstate" "$RSS/vfkit-app-a.cmd") = 2 ] && ! grep -- "--restore-from" "$RSS/vfkit-app-a.cmd" | grep -q "efi-vars,create" && head -n 1 "$RSS/vfkit-app-a.cmd" | grep -q "efi-vars,create"'
+check "suspend: the launcher restored app-a twice on the same cable end" '[ $(grep -c "restored app-a pid" "$RSS/launcher.log") = 2 ] && [ $(grep -o "mac 02:5e:c0:00:01:02 ok (inode [0-9]*)" "$RSS/vfkit-app-a.log" | sort -u | wc -l) = 1 ] && [ $(grep -c "mac 02:5e:c0:00:01:02 ok" "$RSS/vfkit-app-a.log") = 3 ]'
+check "suspend: the launcher reports the frames from the gw VM it dropped while app-a was down" 'grep -q "frames from the gw VM dropped while it was down" "$RSS/launcher.log"'
+check "suspend: validate, sync start, nested start" 'grep -q "^| suspend.validate | PASS |" "$SS" && grep -q "^| suspend.sync.start | PASS |" "$SS" && grep -q "^| suspend.nested.start | PASS |" "$SS"'
+for c in 1 2; do
+  check "suspend: cycle $c rows" 'for r in sync.before save memory resume clock.corrected wire ssh.dev vsock.sync sync docker nested.wire; do grep -q "^| suspend.c'$c'.$r | PASS |" "$SS" || { echo "  no PASS for suspend.c'$c'.$r"; exit 1; }; done'
+done
+check "suspend: state file size, the process gone, ready time" 'grep -q "^| suspend.c1.state-file | INFO | 3 MiB for a VM of 3072 MiB (guest used 812 MiB before)" "$SS" && grep -q "^| suspend.c2.memory | PASS | the VirtualMachine process (pid [0-9]*, footprint 1463 MB before) exited" "$SS" && grep -q "^| suspend.c1.resume | PASS | ready (a new ssh over vsock) [0-9.]*s after the restore was asked; vz: restored in 812 ms, resumed in 3 ms" "$SS"'
+check "suspend: while suspended no ssh; the old session ends" 'grep -q "^| suspend.c1.suspended.ssh | INFO | a new ssh while suspended: fails (rc 255)" "$SS" && grep -q "^| suspend.c2.ssh.existing | INFO | the ssh session opened before the suspend ended with rc 255" "$SS"'
+check "suspend: the host changes made while suspended are in the VM, once" '[ "$(cat "$sv/work/suspend/c2/host-during-3.txt")" = "c2 host-during 3" ] && [ ! -e "$sv/work/suspend/c1/host-before-2.txt" ] && ! find "$sv/work" "$W/sync/app-a" -name "*.sync-conflict-*" | grep -q .'
+check "suspend: no FAIL rows" '! grep -q "^| [^|]* | FAIL |" "$SS"'
+check "suspend: no sync check, no host process left" '! grep -q "^| sync\.\(initial\|conflict\)" "$SS" && ! pgrep -f "folders.py run --config $W/" >/dev/null && ! pgrep -f "suspend_check.py --work $W" >/dev/null'
+# vz says no: the run stops right after the app VMs start, before the guest setup
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e
+FAKE_NO_SPIKE_LOG=1 SUSPEND=1 MEM_VFKIT_SHA256=$vf_sum FAKE_SYNC_BASE="$sv/work" \
+  FAKE_SAVE_SUPPORT="no: Error Domain=VZErrorDomain Code=2 \\\"Invalid virtual machine configuration.\\\"" \
+  bash "$kit/run.sh" < /dev/null > "$tmp/outs5.log" 2>&1
+rcs5=$?
+set -e
+pkill -KILL -f "sync.py agent --unix $W/run/" 2>/dev/null || true
+SS5=$(find "$RS" -name summary.md | sort | tail -1)
+check "suspend: vz refuses to save: FAIL row with its error, stopped before the guest setup" '[ $rcs5 = 1 ] && [ "$SS5" != "$SS" ] && grep -q "^| suspend.validate | FAIL | vz: no: Error Domain=VZErrorDomain Code=2" "$SS5" && ! grep -q "^| app-a.done |" "$SS5" && ! grep -q "^| suspend.c1" "$SS5"'
+set +e; SUSPEND=1 SYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outs2.log" 2>&1; rcs2=$?
+SUSPEND=1 MEM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outs3.log" 2>&1; rcs3=$?
+SUSPEND=1 FAKE_MACOS=13.6 bash "$kit/run.sh" < /dev/null > "$tmp/outs4.log" 2>&1; rcs4=$?; set -e
+check "suspend: refused together with SYNC=1 and MEM=1" '[ $rcs2 = 1 ] && grep -q "SUSPEND=1 runs alone (not with SYNC=1)" "$tmp/outs2.log" && [ $rcs3 = 1 ] && grep -q "SUSPEND=1 runs alone (not with MEM=1)" "$tmp/outs3.log"'
+check "suspend: refused before macOS 14" '[ $rcs4 = 1 ] && grep -q "SUSPEND=1 needs macOS 14 or newer" "$tmp/outs4.log"'
+
 # HUMAN=1 (Issue #9): stand-ins for the three VMs: a local directory as the agent's work folder
 # (sh -c), test/human-shims/docker for the build VM's and the human VM's docker
 bash "$kit/run.sh" clean > /dev/null 2>&1
@@ -361,6 +437,202 @@ check "human: refused together with MEM=1" '[ $rch5 = 1 ] && grep -q "HUMAN=1 an
 set +e; HUMAN=1 NAMES=1 bash "$kit/run.sh" < /dev/null > "$tmp/outh6.log" 2>&1; rch6=$?; set -e
 check "human: refused together with NAMES=1" '[ $rch6 = 1 ] && grep -q "HUMAN=1 and NAMES=1" "$tmp/outh6.log"'
 
+# IMAGE=1 (Issue #24): test/image-fixture.py's fake debs, snapshot mirror and registry on
+# 127.0.0.1 (curl's shim lets those through); a lock made from them (image.py lock); setup with
+# the stand-in builder VM (fake-vfkit.py); two boots, the second after a setup from the cache
+for v in SHARE SYNC NAMES MEM HUMAN; do
+  set +e; env IMAGE=1 "$v=1" bash "$kit/run.sh" < /dev/null > "$tmp/outi-$v.log" 2>&1; rci=$?; set -e
+  check "image: refused together with $v=1" '[ $rci = 1 ] && grep -q "IMAGE=1 runs alone (not with $v=1)" "$tmp/outi-$v.log"'
+done
+python3 "$here/image-fixture.py" make "$tmp/imgfx"
+python3 "$here/image-fixture.py" serve "$tmp/imgfx" "$tmp/imgfx.port" &
+fxp=$!
+for _ in $(seq 50); do [ -s "$tmp/imgfx.port" ] && break; sleep 0.1; done
+fx=http://127.0.0.1:$(cat "$tmp/imgfx.port")
+export IMAGE_SNAPSHOT_URL=$fx/archive/debian IMAGE_REGISTRY=$fx IMAGE_DEB_MIRRORS="$fx/debian $fx/archive/debian/{snapshot}"
+python3 "$kit/image.py" lock --pins "$tmp/imgfx/pins.json" --uris "builder=$tmp/imgfx/builder.uris" \
+  --uris "zone=$tmp/imgfx/zone.uris" --out "$tmp/imgfx/lock.json" > "$tmp/imgfx/lock.out" 2>&1
+check "image: lock from the snapshot-shaped mirror" 'grep -q "wrote .*: 5 packages" "$tmp/imgfx/lock.out"'
+key=$(python3 "$kit/image.py" key --lock "$tmp/imgfx/lock.json")
+set +e
+IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json IMAGE_IDLE=1 SPIKE_WIRES="a b" bash "$kit/run.sh" < /dev/null > "$tmp/outi.log" 2>&1
+rci=$?
+set -e
+SI=$(find "$RS" -name summary.md | sort | tail -1)
+RI=$(dirname "$SI")
+check "image: exit 0" '[ $rci = 0 ]'
+check "image: title and paste line name Issue #24" 'grep -q "^# .*the tuned VM image, assembled once and cached (Issue #24)" "$SI" && grep -q "into Issue #24" "$tmp/outi.log" && grep -q "^- VM image: tuned, $key from lock.json (Debian snapshot 20990101T000000Z), based on Debian" "$SI"'
+check "image: first setup downloads, checks and builds" 'grep -q "^| setup1.image.download | PASS | 8 files checked by sha256: 0.0 MB downloaded in [0-9]*s, 0.0 MB were in the cache" "$SI" && grep -q "^| setup1.build.rootfs | PASS | 152 packages" "$SI" && grep -q "^| setup1.image.build | PASS | builder VM" "$SI" && grep -q "^| setup1.image.setup | PASS | assembled $key in " "$SI"'
+check "image: the initrds (boot: virtio_blk and ext4 with their deps)" 'grep -q "^| setup1.image.initrd | PASS | kernel Image .* (modules virtio_blk jbd2 mbcache crc16 crc32c_generic ext4)" "$SI"'
+check "image: second setup from the cache" 'grep -q "^| setup2.image.setup | PASS | cached $key: no download, no build" "$SI" && ! grep -q "^| setup2.image.download" "$SI"'
+check "image: the builder VM's command line" 'grep -q -- "--bootloader linux,kernel=$W/tuned/$key/Image,initrd=$W/tuned/$key/builder.cpio,cmdline=console=hvc0 quiet sekimore.build=1 " "$RI/setup1-build.cmd"'
+check "image: builder initrd removed after the build" '[ ! -e "$W/tuned/$key/builder.cpio" ] && [ -f "$W/tuned/$key/done" ]'
+check "image: every VM boots the kernel with boot.cpio and three disks" 'grep -q -- "--bootloader linux,kernel=$W/tuned/$key/Image,initrd=$W/tuned/$key/boot.cpio,cmdline=console=hvc0 root=/dev/vda rw quiet --device virtio-blk,path=$W/vm/gw/root.raw,deviceId=sekimore-root --device virtio-blk,path=$W/vm/gw/config.tar,deviceId=sekimore-config --device virtio-blk,path=$W/vm/gw/data.raw,deviceId=sekimore-data" "$RI/vfkit-gw.cmd" && grep -q "virtio-vsock,port=1024,socketURL=$W/run/app-b-1024.sock,connect" "$RI/vfkit-app-b.cmd"'
+check "image: ready rows per boot and VM" '(for b in 1 2; do for v in gw app-a app-b; do grep -q "^| boot$b.$v.ready | PASS | [0-9.]*s after its vfkit started (guest uptime [0-9.]*s)" "$SI" || exit 1; done; done)'
+check "image: guest agent answers ready" 'grep -q "^| boot1.gw.guest-agent | PASS | vsock 1024 .ready. -> .ready 2.31." "$SI" && grep -q "^| boot2.app-b.guest-agent | PASS | vsock 1024 .ready. -> .ready 1.20." "$SI"'
+check "image: initrd and guest rows by boot" 'grep -q "^| boot1.gw.initrd | INFO | root mounted, systemd started at guest uptime 0.42s" "$SI" && grep -q "^| boot2.app-a.allow | PASS |" "$SI" && grep -q "^| boot1.gw.config | PASS |" "$SI"'
+check "image: idle memory per VM, host and guest" 'grep -q "^| boot1.mem.vz-xpc.gw | INFO | RSS [0-9]* MiB, Footprint: 1463 MB.* after 1s idle" "$SI" && grep -q "^| boot2.mem.guest.app-b | INFO | used 512 MiB" "$SI"'
+check "image: serial logs kept per boot" '[ -s "$RI/serial-gw-boot1.log" ] && [ -s "$RI/serial-app-b-boot2.log" ]'
+check "image: no FAIL, no vfkit or gvproxy left" '! grep -q "^| [^|]* | FAIL |" "$SI" && ! pgrep -f "fake-vfkit.py.*$W" >/dev/null && ! pgrep -f "fake-gvproxy.py -config $W" >/dev/null'
+# a build that fails: FAIL rows, exit 1, nothing cached
+set +e
+FAKE_BUILD_FAIL=1 IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json IMAGE_CACHE=$tmp/cache-fail SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outi2.log" 2>&1
+rci2=$?
+set -e
+SI2=$(find "$RS" -name summary.md | sort | tail -1)
+check "image: a failed build is a FAIL and nothing is cached" '[ $rci2 = 1 ] && grep -q "^| setup1.image.build | FAIL | builder VM exit 1" "$SI2" && grep -q "^| setup1.build.mmdebstrap | FAIL |" "$SI2" && [ ! -e "$tmp/cache-fail/$key/done" ]'
+# the builder exits 0 but writes no filesystem: FAIL, nothing cached
+set +e
+FAKE_BUILD_EMPTY=1 IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json IMAGE_CACHE=$tmp/cache-empty SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outi4.log" 2>&1
+rci4=$?
+set -e
+SI4=$(find "$RS" -name summary.md | sort | tail -1)
+check "image: a build without ext4 is a FAIL and nothing is cached" '[ $rci4 = 1 ] && grep -q "^| setup1.image.build | FAIL | builder VM exit 0 but no ext4 filesystem on gw.raw app.raw" "$SI4" && [ ! -e "$tmp/cache-empty/$key/done" ]'
+# a cache dir that is not ours: refused, nothing deleted
+mkdir -p "$tmp/notcache/debs" && touch "$tmp/notcache/debs/keep"
+set +e
+IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json IMAGE_CACHE=$tmp/notcache SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outi5.log" 2>&1
+rci5=$?
+set -e
+check "image: a folder that is not an image cache is refused, nothing deleted" '[ $rci5 != 0 ] && [ -f "$tmp/notcache/debs/keep" ] && grep -q "is not an image cache" "$tmp/outi5.log"'
+# no network and nothing cached: setup says so
+set +e
+IMAGE_DEB_MIRRORS=http://127.0.0.1:9/debian IMAGE_REGISTRY=http://127.0.0.1:9 IMAGE=1 IMAGE_LOCK=$tmp/imgfx/lock.json \
+  IMAGE_CACHE=$tmp/cache-off SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outi3.log" 2>&1
+rci3=$?
+set -e
+SI3=$(find "$RS" -name summary.md | sort | tail -1)
+check "image: offline without a cache: download FAIL that says why" '[ $rci3 = 1 ] && grep -q "^| setup1.image.download | FAIL | .*setup needs the network once" "$SI3"'
+kill "$fxp" 2>/dev/null || true
+unset IMAGE_SNAPSHOT_URL IMAGE_REGISTRY IMAGE_DEB_MIRRORS
+# GITSYNC=1 (Issue #25): the wiring only (gitsync_check.py itself runs in test/gitsync-in-docker.sh):
+# devices and seeds of app-a (sandbox VM) and app-b (trusted VM), the title, and the refusals.
+# The stand-in VMs never report gitsync ready unless test/fake-vfkit.py says so: then the rows
+# below need a fixture, which the stand-in exec (GITSYNC_*_EXEC) cannot give.
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e
+FAKE_NO_SPIKE_LOG=1 GITSYNC=1 GITSHARE=0 SPIKE_WIRES="a b" GITSYNC_SANDBOX_EXEC="false" GITSYNC_TRUSTED_EXEC="false" \
+  bash "$kit/run.sh" < /dev/null > "$tmp/outg1.log" 2>&1
+set -e
+SG=$(find "$RS" -name summary.md | sort | tail -1)
+RG=$(dirname "$SG")
+seed_files() { python3 -c "import json,sys;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print(chr(10).join(f[\"path\"] for f in d[\"write_files\"]))" "$W/vm/$1/seed/user-data"; }
+seed_env() { python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print(base64.b64decode([f for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/env\"][0][\"content\"]).decode())" "$W/vm/$1/seed/user-data"; }
+check "gitsync: title and paste line name Issue #25" 'grep -q "^# .*git over the work folder sync (Issues #3, #7, #25)" "$SG" && grep -q "into Issue #25" "$tmp/outg1.log"'
+check "gitsync: prereq row" 'grep -q "^| prereq.gitsync | INFO | GITSYNC=1: app-a (sandbox VM) and app-b (trusted VM)" "$SG"'
+check "gitsync: one Mac folder over virtio-fs in both VMs" 'grep -q "virtio-fs,sharedDir=$W/vm/gitsync-vfs,mountTag=spike-gitvfs" "$RG/vfkit-app-a.cmd" && grep -q "virtio-fs,sharedDir=$W/vm/gitsync-vfs,mountTag=spike-gitvfs" "$RG/vfkit-app-b.cmd"'
+check "gitsync: nfsd and watcher vsock in app-a, their relay sockets in app-b" 'grep -q "virtio-vsock,port=2049,socketURL=$W/run/app-a-2049.sock,connect" "$RG/vfkit-app-a.cmd" && grep -q "virtio-vsock,port=7999,socketURL=$W/run/app-a-7999.sock,connect" "$RG/vfkit-app-a.cmd" && grep -q "virtio-vsock,port=2049,socketURL=$W/run/app-b-nfs.sock\( \|$\)" "$RG/vfkit-app-b.cmd" && grep -q "virtio-vsock,port=7999,socketURL=$W/run/app-b-watch.sock\( \|$\)" "$RG/vfkit-app-b.cmd"'
+gs_seeded() { for f in gitsync-setup.sh gitsync-fixture.sh gitsync-inspect.py sync.py; do seed_files "$1" | grep -q "^/opt/spike/sync/$f$" || return 1; done; }
+check "gitsync: both seeds carry the guest scripts and their role" 'gs_seeded app-a && gs_seeded app-b && seed_env app-a | grep -q "^GITSYNC_ROLE=.sandbox.$" && seed_env app-b | grep -q "^GITSYNC_ROLE=.trusted.$"'
+check "gitsync: a VM not ready is a FAIL row, nothing else runs" 'grep -q "^| gitsync.setup | FAIL | app-a is not ready" "$SG" || grep -q "^| gitsync.fixture.copy | FAIL |" "$SG"'
+check "gitsync: no host process left" '! pgrep -f "folders.py run --config $W/gitsync/" >/dev/null && ! pgrep -f "gitsync_check.py .*--work $W/gitsync" >/dev/null'
+for m in SHARE SYNC NAMES MEM HUMAN; do
+  set +e; env GITSYNC=1 "$m=1" bash "$kit/run.sh" < /dev/null > "$tmp/outg-$m.log" 2>&1; rcg=$?; set -e
+  check "gitsync: refused together with $m=1" '[ $rcg = 1 ] && grep -q "GITSYNC=1 and $m=1: run one at a time" "$tmp/outg-$m.log"'
+done
+set +e; GITSYNC=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outg2.log" 2>&1; rcg=$?; set -e
+check "gitsync: needs app-a and app-b" '[ $rcg = 1 ] && grep -q "GITSYNC=1 needs app-a (sandbox VM) and app-b (trusted VM)" "$tmp/outg2.log"'
+# ONEVM=1 (Issue #29): the zone VM gets the cables of wires a and b, the solo VM wire c; the
+# stand-in ssh answers bench.sh (sandbox slower, its build x1.8) and the guests' memory
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e; FAKE_NO_SPIKE_LOG=1 ONEVM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outo1.log" 2>&1; rco1=$?; set -e
+RO=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
+SO=$RO/summary.md
+check "onevm: exit 1 (the bench row FAILs)" '[ $rco1 = 1 ]'
+check "onevm: title and prereq row" 'grep -q "^# sekimore-vm spike: both zones as two unprivileged containers in one VM (Issue #29)" "$SO" && grep -q "^| prereq.onevm | INFO |" "$SO" && grep -q "^| prereq.memory | INFO | VMs 10240 MiB (gw, zone 4096, solo 4096)" "$SO"'
+check "onevm: zone and solo boot and finish" 'grep -q "^| zone.boot | PASS |" "$SO" && grep -q "^| zone.done | PASS |" "$SO" && grep -q "^| solo.done | PASS |" "$SO"'
+check "onevm: no app VMs, no throughput rows" '! grep -q "^| app-\|^| net\.\|^| remote-ssh.docker-info" "$SO"'
+check "onevm: the zone VM has wires a and b, the solo VM wire c" '[ "$(grep -o "virtio-net,fd=" "$W/run/zone.cmd" | wc -l)" = 2 ] && grep -q "mac=02:5e:c0:00:01:02" "$W/run/zone.cmd" && grep -q "mac=02:5e:c0:00:02:02" "$W/run/zone.cmd" && grep -q "mac=02:5e:c0:00:03:02" "$W/run/solo.cmd" && grep -q "zone-2222.sock" "$W/run/zone.cmd" && ! grep -q "2222" "$W/run/solo.cmd"'
+check "onevm: memory and vCPUs per VM (4096 MiB, 4 each)" 'grep -q -- "--memory 4096" "$W/run/zone.cmd" && grep -q -- "--memory 4096" "$W/run/solo.cmd" && grep -q -- "--cpus 4" "$W/run/zone.cmd" && grep -q -- "--cpus 4" "$W/run/solo.cmd"'
+check "onevm: guest rows from the serial log" 'grep -q "^| zones.idmap | PASS |" "$SO" && grep -q "^| solo.git.fsck | PASS |" "$SO"'
+check "onevm: Remote-SSH into sandbox" 'grep -q "^| remote-ssh.sandbox | PASS | ssh dev@sandbox" "$SO" && grep -q "Host spike-dev-sandbox" "$RO/ssh_config"'
+check "onevm: bench rows with ratios to solo" 'grep -q "^| onevm.bench.git-status | INFO | git status .*sandbox 0.26s (x1.30), trusted 0.22s (x1.10); solo 0.20s" "$SO"'
+check "onevm: bench verdict FAILs on sandbox build x1.80" 'grep -q "^| onevm.bench.same | FAIL | .*sandbox build x1.80" "$SO"'
+check "onevm: bench outputs kept" '[ -s "$RO/onevm/bench-sandbox.txt" ] && [ -s "$RO/onevm/bench-solo.txt" ]'
+check "onevm: VirtualMachine processes recorded per VM" 'grep -q "^| mem.vz-xpc.zone | INFO |" "$SO" && grep -q "^| mem.vz-xpc.solo | INFO |" "$SO"'
+check "onevm: memory compared with two VMs" 'grep -q "^| onevm.mem.compare | INFO | footprint: one zone VM with two containers 1463 MB vs two VMs of one container ~ 2 x 1463 = 2926 MB" "$SO" && grep -q "^| onevm.mem.compare.guest | INFO | used in the guest (free): zone VM 1800 MiB vs 2 x 1100 = 2200 MiB" "$SO"'
+check "onevm: paste hint" 'grep -q "Paste .*summary.md into Issue #29" "$tmp/outo1.log"'
+for m in MEM HUMAN SHARE SYNC NAMES; do
+  set +e; env ONEVM=1 $m=1 bash "$kit/run.sh" < /dev/null > "$tmp/outo-$m.log" 2>&1; rc=$?; set -e
+  check "onevm: refused together with $m=1" '[ $rc = 1 ] && grep -q "ONEVM=1 runs alone (not with $m=1)" "$tmp/outo-$m.log"'
+done
+set +e; ONEVM=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outo-w.log" 2>&1; rcow=$?; set -e
+check "onevm: refused with SPIKE_WIRES" '[ $rcow = 1 ] && grep -q "ONEVM=1 uses wires a, b and c" "$tmp/outo-w.log"'
+# DISK=1 (Issue #34): the zone VM alone with its data disks (virtio-blk, NVMe), the suspend vfkit
+# built as SUSPEND=1 builds it; test/fake-disk-check.sh writes to and punches the disk files as the
+# guest's fill and fstrim would (nvme without discard), the guest sees a file's size as at boot.
+# DISK_CACHE=1: vfkit-diskcache.patch on top (the stand-in tree gets the old side of its hunks too)
+# and a third, uncached, data disk
+bash "$kit/run.sh" clean > /dev/null 2>&1
+python3 - "$kit/vfkit-diskcache.patch" "$vs" <<'PY'
+import os, re, sys
+cur, out = None, {}
+for ln in open(sys.argv[1]).read().split("\n"):
+    m = re.match(r"^--- a/(\S+)", ln)
+    if m:
+        cur = m.group(1)
+        continue
+    if cur is None or ln.startswith("+++ ") or ln.startswith("@@"):
+        continue
+    if ln.startswith(" ") or ln.startswith("-"):
+        out.setdefault(cur, []).append(ln[1:])
+for f, lines in out.items():
+    p = os.path.join(sys.argv[2], f)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "a") as fh:
+        fh.write("\n".join(lines) + "\n")
+PY
+tar -czf "$tmp/dl/v0.6.4.tar.gz" -C "$tmp/vfkit-src" vfkit-0.6.4
+vf_sum=$(sha256sum "$tmp/dl/v0.6.4.tar.gz" | cut -d' ' -f1)
+set +e; FAKE_NO_SPIKE_LOG=1 FAKE_RESTORE_REFUSE=1 DISK=1 DISK_CACHE=1 MEM_VFKIT_SHA256=$vf_sum DISK_FILL_MIB=8 DISK_DATA_GB=1 DISK_GROW_GB=1 DISK_SETTLE=2 DISK_CAP_SECS=1 \
+  bash "$kit/run.sh" < /dev/null > "$tmp/outd1.log" 2>&1; rcd1=$?; set -e
+RD=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)
+SD=$RD/summary.md
+db=$(find "$W/bin" -name "vfkit-suspend-diskcache-v0.6.4-*" 2>/dev/null | head -n 1)
+check "disk: exit 1 (nvme keeps its peak, the live grow is not seen), title, paste hint" '[ $rcd1 = 1 ] && grep -q "^# sekimore-vm spike: disk growth in a zone VM (Issue #34)" "$SD" && grep -q "Paste .*summary.md into Issue #34" "$tmp/outd1.log"'
+check "disk: gw and the zone VM only, wires a and b" 'grep -q "^| prereq.memory | INFO | VMs 6144 MiB (gw, zone 4096) of" "$SD" && [ ! -e "$RD/vfkit-solo.cmd" ] && [ "$(head -n 1 "$RD/vfkit-zone.cmd" | grep -o "virtio-net,fd=" | wc -l)" = 2 ] && ! grep -q "mac=02:5e:c0:00:03:01" "$RD/vfkit-gw.cmd"'
+check "disk: the zone VM has the data disks (virtio-blk by id, NVMe, DISK_CACHE=1: virtio-blk uncached), sparse" 'head -n 1 "$RD/vfkit-zone.cmd" | grep -q -- "--device virtio-blk,path=$W/vm/zone/data-blk.raw,deviceId=sekimore-blk --device nvme,path=$W/vm/zone/data-nvme.raw --device virtio-blk,path=$W/vm/zone/data-unc.raw,deviceId=sekimore-unc,cache=uncached"'
+check "disk: the zone seed: disk-check.sh, no zone-check.sh checks, growpart" 'python3 -c "import json,sys,base64;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);f={x[\"path\"]:base64.b64decode(x[\"content\"]).decode() for x in d[\"write_files\"]};assert \"/opt/spike/disk/disk-check.sh\" in f;e=f[\"/etc/spike/env\"];assert \"ZONE_CHECKS=\x270\x27\" in e and \"ZONE_EXTRA_PKGS=\x27cloud-guest-utils\x27\" in e, e" "$W/vm/zone/seed/user-data"'
+check "disk: the zone VM runs the suspend vfkit (built), gw the stock one" '[ -x "$db" ] && grep -q "^| disk.suspend.vfkit | PASS | the zone VM runs vfkit v0.6.4 + vfkit-suspend.patch + vfkit-diskcache.patch" "$SD" && head -n 1 "$RD/vfkit-zone.cmd" | grep -q "^$db .*--restful-uri unix://$W/run/zone-rest.sock --machine-id $W/vm/zone/machine-id" && ! grep -q "^$db" "$RD/vfkit-gw.cmd"'
+check "disk: guest rows (info, prep) come through" 'grep -q "^| disk.dev.nvme | INFO | /dev/nvme0n1: discard_max_bytes 0" "$SD" && grep -q "^| disk.prep.blk | PASS |" "$SD"'
+check "disk: TRIM back to the file: root, blk, loop PASS with the numbers" 'grep -q "^| disk.trim.root | PASS | 8 MiB written: the file [0-9]* -> [0-9]* MiB allocated (+8), [0-9]* after the delete, [0-9]* after fstrim (8 MiB back)" "$SD" && grep -q "^| disk.trim.blk | PASS | 8 MiB written: the file 0 -> 8 MiB allocated (+8), 8 after the delete, 0 after fstrim" "$SD" && grep -q "^| disk.trim.loop | PASS | .*; the loop file in the VM 1 -> 9 -> 9 -> 1 MiB" "$SD" && grep -q "^| disk.trim.unc | PASS | 8 MiB written: the file 0 -> 8" "$SD"'
+check "disk: TRIM: nvme stays at its peak (FAIL)" 'grep -q "^| disk.trim.nvme | FAIL | 8 MiB written: the file 0 -> 8 MiB allocated (+8), 8 after the delete, 8 after fstrim (0 MiB back): stays at its peak" "$SD"'
+check "disk: caps and overflow rows" 'grep -q "^| disk.caps.docker | PASS |" "$SD" && grep -q "^| disk.overflow.full | PASS |" "$SD" && grep -q "^| disk.overflow.recover | PASS |" "$SD"'
+check "disk: grow live: not seen (an answer, INFO); nvme after a rescan; no root rescan row" 'grep -q "^| disk.grow.blk.live | INFO | the guest sees 1024 MiB, the file is 2048 MiB" "$SD" && grep -q "^| disk.grow.nvme.rescan | PASS | the guest sees 2048 MiB" "$SD" && grep -q "^| disk.grow.blk.rescan | INFO |" "$SD" && ! grep -q "^| disk.grow.root.rescan " "$SD"'
+check "disk: restart on the same cables, without a new EFI store; then every size seen" 'grep -q "^| disk.restart | PASS | poweroff in the guest" "$SD" && grep -q "zone: boot again" "$RD/launcher.log" && grep -q "restarted zone pid" "$RD/launcher.log" && sed -n 2p "$RD/vfkit-zone.cmd" | grep -q "efi-vars --device" && ! sed -n 2p "$RD/vfkit-zone.cmd" | grep -q "restore-from" && for t in root blk nvme; do grep -q "^| disk.grow.$t.restart | PASS |" "$SD" || exit 1; done'
+check "disk: the restarted zone VM has both cables again" '[ $(grep -c "mac 02:5e:c0:00:02:02 ok" "$RD/vfkit-zone.log") -ge 2 ]'
+check "disk: grow-live rows (pool 20 GiB, sandbox root 6 GiB) before the restart, grow-fs after" 'grep -q "^| disk.grow.pool | PASS | incus storage set default size=20GiB" "$SD" && grep -q "^| disk.grow.container | PASS | root size=6GiB" "$SD" && grep -q "^| disk.grow.root | INFO |" "$SD" && [ "$(grep -n -e "^| disk.grow.container " -e "^| disk.restart " "$SD" | head -n 1 | grep -c container)" = 1 ]'
+check "disk: across a suspend: saved, grown, restored from the state file" 'grep -q "^| disk.suspend.validate | INFO | vz: true" "$SD" && grep -q "zone: restore from $W/vm/zone/saved.vzvmsave" "$RD/launcher.log" && grep -q "^| disk.grow.suspend | INFO | saved, blk grown by 1 GiB: vz refuses the restore (expected: a disk grows only across a stop and a start; failed to restore with error" "$SD"'
+check "disk: the Mac side allocation before and after, every step kept" 'grep -q "^| disk.host.setup | INFO | allocated on the Mac (du): disk.raw [0-9]* MiB of 1024; data-blk.raw 0 MiB of 1024; data-nvme.raw 0 MiB of 1024" "$SD" && grep -q "^| disk.host.end | INFO |" "$SD" && [ -s "$RD/disk/caps.txt" ] && [ -s "$RD/disk/trim-loop-fill.txt" ]'
+# a step that hangs is a FAIL row and the run goes on; a fill that fails skips that target; no suspend vfkit
+bash "$kit/run.sh" clean > /dev/null 2>&1
+set +e; DISK=1 DISK_SUSPEND=0 FAKE_DISK_HANG=1 DISK_OVERFLOW_SECS=-895 FAKE_DISK_FILL_FAIL=blk DISK_FILL_MIB=8 DISK_DATA_GB=1 \
+  DISK_SETTLE=1 DISK_CAP_SECS=1 bash "$kit/run.sh" < /dev/null > "$tmp/outd2.log" 2>&1; rcd2=$?; set -e
+SD2=$(find "$RS" -mindepth 1 -maxdepth 1 -type d | sort | tail -1)/summary.md
+check "disk: a hanging step is a FAIL row within its bound, the run goes on" '[ $rcd2 = 1 ] && grep -q "^| disk.overflow | FAIL | disk-check.sh overflow did not end within 5s" "$SD2" && grep -q "^| disk.restart | PASS |" "$SD2"'
+check "disk: a failed fill: its row, no trim row for it, the next target still measured" 'grep -q "^| disk.trim.blk.fill | FAIL | dd: No space left" "$SD2" && ! grep -q "^| disk.trim.blk |" "$SD2" && grep -q "^| disk.trim.loop | PASS |" "$SD2"'
+check "disk: the zone VM's setup log fetched (before the restart: a restart starts serial.log afresh)" '[ -s "$(dirname "$SD2")/spike-zone.log" ] && grep -q "^| zone.from-spike-log | PASS |" "$SD2"'
+check "disk: DISK_SUSPEND=0: stock vfkit for the zone VM, no suspend grow" 'grep -q "^| disk.suspend.vfkit | INFO | DISK_SUSPEND=0" "$SD2" && grep -q "^| disk.grow.suspend | INFO | not measured" "$SD2" && ! grep -q "machine-id\|restful" "$(dirname "$SD2")/vfkit-zone.cmd"'
+for m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND GITSYNC IMAGE; do
+  set +e; env DISK=1 $m=1 bash "$kit/run.sh" < /dev/null > "$tmp/outd-$m.log" 2>&1; rc=$?; set -e
+  check "disk: refused together with $m=1" '[ $rc = 1 ] && grep -q "DISK=1 runs alone (not with $m=1)" "$tmp/outd-$m.log"'
+done
+set +e; DISK=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outd-w.log" 2>&1; rcdw=$?; set -e
+check "disk: refused with SPIKE_WIRES" '[ $rcdw = 1 ] && grep -q "DISK=1 uses wires a and b" "$tmp/outd-w.log"'
+set +e; DISK=1 DISK_CACHE=1 DISK_SUSPEND=0 bash "$kit/run.sh" < /dev/null > "$tmp/outd-c.log" 2>&1; rcdc=$?; set -e
+check "disk: DISK_CACHE=1 needs the suspend build" '[ $rcdc = 1 ] && grep -q "DISK_CACHE=1 needs the suspend build" "$tmp/outd-c.log"'
+set +e; DISK=1 FAKE_MACOS=13.6 bash "$kit/run.sh" < /dev/null > "$tmp/outd-13.log" 2>&1; rcd13=$?; set -e
+check "disk: refused before macOS 14 (NVMe)" '[ $rcd13 = 1 ] && grep -q "DISK=1 needs macOS 14 or newer" "$tmp/outd-13.log"'
+# SUSPEND=1, ONEVM=1 and GITSYNC=1 refuse each other (the first check that runs names the other)
+set +e; SUSPEND=1 ONEVM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx1.log" 2>&1; rcx1=$?
+SUSPEND=1 GITSYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx2.log" 2>&1; rcx2=$?
+ONEVM=1 GITSYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx3.log" 2>&1; rcx3=$?; set -e
+check "modes: SUSPEND=1, ONEVM=1 and GITSYNC=1 refuse each other" '[ $rcx1 = 1 ] && grep -q "SUSPEND=1 runs alone (not with ONEVM=1)" "$tmp/outx1.log" && [ $rcx2 = 1 ] && grep -q "SUSPEND=1 runs alone (not with GITSYNC=1)" "$tmp/outx2.log" && [ $rcx3 = 1 ] && grep -q "ONEVM=1 runs alone (not with GITSYNC=1)" "$tmp/outx3.log"'
+set +e; IMAGE=1 SUSPEND=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx4.log" 2>&1; rcx4=$?
+IMAGE=1 ONEVM=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx5.log" 2>&1; rcx5=$?
+IMAGE=1 GITSYNC=1 bash "$kit/run.sh" < /dev/null > "$tmp/outx6.log" 2>&1; rcx6=$?; set -e
+check "modes: IMAGE=1 and SUSPEND=1, ONEVM=1, GITSYNC=1 refuse each other" '[ $rcx4 = 1 ] && grep -q "SUSPEND=1 runs alone (not with IMAGE=1)" "$tmp/outx4.log" && [ $rcx5 = 1 ] && grep -q "ONEVM=1 runs alone (not with IMAGE=1)" "$tmp/outx5.log" && [ $rcx6 = 1 ] && grep -q "IMAGE=1 runs alone (not with GITSYNC=1)" "$tmp/outx6.log"'
+
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
 mkdir -p "$tmp/notours" && touch "$tmp/notours/keep"
@@ -368,6 +640,9 @@ set +e; SPIKE_WORK=$tmp/notours bash "$kit/run.sh" clean > /dev/null 2>&1; set -
 check "clean refuses a dir without the marker" '[ -f "$tmp/notours/keep" ]'
 
 if [ $fails != 0 ]; then echo "--- run.sh output"; cat "$tmp/out.log"; echo "--- summary"; cat "$tmp/summary.md"; echo "--- sync FAIL rows"; cat "$tmp/sync-fails.txt" 2>/dev/null; echo "--- names FAIL rows"; cat "$tmp/names-fails.txt" 2>/dev/null
-  echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null; fi
+  echo "--- MEM=1 summary"; cat "$S8" 2>/dev/null; echo "--- MEM=1 run.sh output (tail)"; tail -n 40 "$tmp/out8.log" 2>/dev/null
+  echo "--- IMAGE=1 summary"; cat "$SI" 2>/dev/null; echo "--- IMAGE=1 run.sh output (tail)"; tail -n 40 "$tmp/outi.log" 2>/dev/null
+  echo "--- SUSPEND=1 summary"; cat "$SS" 2>/dev/null; echo "--- SUSPEND=1 run.sh output (tail)"; tail -n 60 "$tmp/outs.log" 2>/dev/null
+  echo "--- DISK=1 summaries"; grep "^| disk\." "$SD" "$SD2" 2>/dev/null; echo "--- DISK=1 run.sh output (tail)"; tail -n 40 "$tmp/outd1.log" 2>/dev/null; fi
 echo "dry run: $fails failed"
 [ $fails = 0 ]

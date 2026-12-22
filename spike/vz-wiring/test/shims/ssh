@@ -3,6 +3,15 @@
 host=
 for a in "$@"; do case $a in spike-*) host=${a#spike-} ;; esac; done
 case "$*" in
+  # DISK=1: guest/disk/disk-check.sh (test/fake-disk-check.sh), while the zone VM's vfkit runs
+  *"disk-check.sh "*|*"echo spike-ready"*)
+    kill -0 "$(cat "$SPIKE_WORK/run/zone.pid" 2>/dev/null)" 2>/dev/null || exit 255
+    case $* in *"echo spike-ready"*) echo spike-ready; exit 0 ;; esac
+    # disk.sh bounds each step in the guest too
+    case $* in *"sudo timeout -k 10 "*" bash /opt/spike/disk/disk-check.sh "*) ;; *) echo "ssh: disk-check.sh without a bound: $*" >&2; exit 2 ;; esac
+    a=${*#*disk-check.sh }
+    # shellcheck disable=SC2086 # the guest command's words
+    exec bash "$(dirname "$0")/../fake-disk-check.sh" $a ;;
   # MEM=1: guest/mem-guest.sh (its own output shapes; run on Linux by test/mem-guest-in-docker.sh)
   *"mem-guest.sh info"*)
     echo "kernel: 6.12.57+deb13-cloud-arm64"
@@ -17,6 +26,21 @@ case "$*" in
   *"mem-guest.sh prep"*) echo "5.1s to write 64 MiB of random data uncached" ;;
   *"mem-guest.sh load"*) echo "0.4s to read 64 MiB through the page cache" ;;
   *"mem-guest.sh drop"*) echo "0.2s for sync and drop_caches" ;;
+  # ONEVM=1: guest/onevm/bench.sh's lines (trusted a little slower, sandbox much slower at
+  # building), the guests' memory in MiB
+  *"zone-check.sh bench "*)
+    case $* in
+      *"bench solo"*) f=1.0 ;;
+      *"bench trusted"*) f=1.1 ;;
+      *) f=1.3 ;;
+    esac
+    for kv in create:4.0 git-status:0.2 wt-add:1.5 npm-install:30 npm-ci:8 build:10; do
+      k=${kv%%:*}; v=${kv#*:}
+      [ "$k" = build ] && [ "$f" = 1.3 ] && f=1.8
+      echo "bench.$k $(awk -v a="$v" -v b="$f" 'BEGIN { printf "%.3f", a * b }')"
+    done ;;
+  *"print \$3 }"*) [ "$host" = zone ] && echo 1800 || echo 1100 ;;
+  *"hostname; docker info"*) printf 'sandbox\n26.1.5+dfsg1\n' ;;
   *"docker info"*) echo 26.1.5+dfsg1 ;;
   *free*) echo "used 512 MiB, buff/cache 300 MiB, available 1400 MiB of 1987" ;;
   # throughput: one download fails, to exercise the "not measured" rows

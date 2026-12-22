@@ -1,0 +1,75 @@
+vfkit v0.6.4 + cache= and sync= on disk images (sekimore-vm spike, Issue #34): --device
+virtio-blk,...,cache=automatic|cached|uncached,sync=full|fsync|none (also nvme and usb-mass-storage;
+without them: cached and fsync, as before). disk.sh (DISK_CACHE=1) applies it after
+vfkit-suspend.patch, in one build; it also applies to v0.6.4 alone.
+
+--- a/pkg/config/virtio.go
++++ b/pkg/config/virtio.go
+@@ -937,6 +937,10 @@
+ 	StorageConfig
+ 	ImagePath string          `json:"imagePath,omitempty"`
+ 	Type      DiskBackendType `json:"type,omitempty"`
++	// sekimore-vm spike (Issue #34): the image attachment's caching and synchronization
++	// modes (empty: cached and fsync, as before)
++	CachingMode string `json:"cachingMode,omitempty"`
++	SyncMode    string `json:"syncMode,omitempty"`
+ }
+ 
+ type NetworkBlockStorageConfig struct {
+@@ -958,6 +962,12 @@
+ 	if config.ReadOnly {
+ 		value += ",readonly"
+ 	}
++	if config.CachingMode != "" {
++		value += fmt.Sprintf(",cache=%s", config.CachingMode)
++	}
++	if config.SyncMode != "" {
++		value += fmt.Sprintf(",sync=%s", config.SyncMode)
++	}
+ 	return []string{"--device", value}, nil
+ }
+ 
+@@ -977,6 +987,20 @@
+ 				return fmt.Errorf("unexpected value for virtio-blk 'readonly' option: %s", option.value)
+ 			}
+ 			config.ReadOnly = true
++		case "cache":
++			switch option.value {
++			case "automatic", "cached", "uncached":
++				config.CachingMode = option.value
++			default:
++				return fmt.Errorf("unexpected value for disk 'cache' option: %s", option.value)
++			}
++		case "sync":
++			switch option.value {
++			case "full", "fsync", "none":
++				config.SyncMode = option.value
++			default:
++				return fmt.Errorf("unexpected value for disk 'sync' option: %s", option.value)
++			}
+ 		default:
+ 			return fmt.Errorf("unknown option for %s devices: %s", config.DevName, option.key)
+ 		}
+--- a/pkg/vf/virtio.go
++++ b/pkg/vf/virtio.go
+@@ -503,6 +503,20 @@
+ 		}
+ 		syncMode := vz.DiskImageSynchronizationModeFsync
+ 		caching := vz.DiskImageCachingModeCached
++		// sekimore-vm spike (Issue #34): cache= and sync= (vfkit-diskcache.patch)
++		switch conf.CachingMode {
++		case "automatic":
++			caching = vz.DiskImageCachingModeAutomatic
++		case "uncached":
++			caching = vz.DiskImageCachingModeUncached
++		}
++		switch conf.SyncMode {
++		case "full":
++			syncMode = vz.DiskImageSynchronizationModeFull
++		case "none":
++			syncMode = vz.DiskImageSynchronizationModeNone
++		}
++		log.Infof("sekimore-vm: disk image %s: caching mode %d, synchronization mode %d", conf.ImagePath, caching, syncMode)
+ 		return vz.NewDiskImageStorageDeviceAttachmentWithCacheAndSync(conf.ImagePath, conf.ReadOnly, caching, syncMode)
+ 	case config.DiskBackendBlockDevice:
+ 		var stat unix.Stat_t

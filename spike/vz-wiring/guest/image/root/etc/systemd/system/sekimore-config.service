@@ -1,0 +1,14 @@
+[Unit]
+Description=sekimore: this VM's config disk and data disk
+DefaultDependencies=no
+After=systemd-remount-fs.service local-fs.target
+Before=sysinit.target network-pre.target systemd-networkd.service ssh.service containerd.service docker.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/sekimore/config.sh
+
+[Install]
+WantedBy=sysinit.target
