@@ -2,7 +2,7 @@
 # ONEVM=1 (Issue #29): disk-bound work in one directory, as the dev user in a container. Prints
 # "bench.<key> <seconds>" (the median of the timed runs) or "bench.<key> none <why>".
 #   create      BENCH_FILES small files written, then `git add -A` and a commit (one run)
-#   git-status  `git status` in a repository of BENCH_FILES files (warm: the median of 5)
+#   git-status  `git status` in a repository of BENCH_FILES files (warm: the median of 15)
 #   wt-add      `git worktree add` of that repository (the median of 3)
 #   npm-ci      `npm ci --offline` from the cache after one `npm install` (the median of 3;
 #               the first install, over the network, is npm-install, one run)
@@ -60,7 +60,7 @@ done
 if ! { git -C "$r" add -A && git -C "$r" commit -q -m bench; }; then echo "bench.create none git add or commit failed"; exit 1; fi
 echo "bench.create $(awk -v a="$t" -v b="$(now)" 'BEGIN { printf "%.3f", b - a }')"
 git -C "$r" status > /dev/null
-times git-status 5 nothing git -C "$r" status --porcelain
+times git-status 15 nothing git -C "$r" status --porcelain
 times wt-add 3 nothing git -C "$r" worktree add -q -b "b{}" "$d/wt{}"
 
 mkdir -p "$d/app/src"

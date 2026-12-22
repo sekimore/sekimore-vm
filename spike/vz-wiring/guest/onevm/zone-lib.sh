@@ -72,12 +72,34 @@ wire_up() {
 # its /etc/hostname is the build VM's); the checks read it to tell whose root they see
 mark() { echo "$1" | cx "$1" sh -c 'cat > /etc/spike-container'; }
 
-# limiting_cgroup <pid> <file>: the cgroup directory, from the pid's own up, whose <file> (pids.max,
-# memory.max) is not "max": where the container's limit is (Incus: lxc.payload.<c>)
+# limiting_cgroup <pid> <file>: the outermost cgroup directory above the pid whose <file>
+# (pids.max, memory.max) is not "max": the container's limit (Incus: lxc.payload.<c>). Not the
+# innermost: systemd in the container puts its own, smaller TasksMax on units (init.scope: 614)
 limiting_cgroup() {
-  _d=/sys/fs/cgroup$(awk -F: '$1 == "0" { print $3 }' "/proc/$1/cgroup")
-  while [ "$_d" != /sys/fs/cgroup ] && [ "$(cat "$_d/$2" 2>/dev/null || echo max)" = max ]; do _d=$(dirname "$_d"); done
-  [ "$_d" != /sys/fs/cgroup ] && echo "$_d"
+  _d=/sys/fs/cgroup$(awk -F: '$1 == "0" { print $3 }' "/proc/$1/cgroup"); _l=
+  while [ "$_d" != /sys/fs/cgroup ] && [ "$_d" != / ]; do
+    [ "$(cat "$_d/$2" 2>/dev/null || echo max)" = max ] || _l=$_d
+    _d=$(dirname "$_d")
+  done
+  [ -n "$_l" ] && echo "$_l"
+}
+
+# kill_flood <cgroup dir> <pattern>: kill -9 every process under that cgroup whose command line
+# matches (pgrep -f), until none is left (30 s at most); prints how many are left. By each
+# process's /proc/<pid>/cgroup: a container's cgroup.procs can refuse reads (threaded subtree)
+kill_flood() {
+  _rel=${1#/sys/fs/cgroup}; _i=0
+  while [ $_i -lt 30 ]; do
+    _n=0
+    for _p in $(pgrep -f "$2"); do
+      case $(awk -F: '$1 == "0" { print $3 }' "/proc/$_p/cgroup" 2>/dev/null) in
+        "$_rel"|"$_rel"/*) kill -KILL "$_p" 2>/dev/null; _n=$((_n + 1)) ;;
+      esac
+    done
+    [ "$_n" = 0 ] && break
+    sleep 1; _i=$((_i + 1))
+  done
+  echo "$_n"
 }
 
 # work_nosuid <container>: /work without setuid and device files, so a setuid-root file that one

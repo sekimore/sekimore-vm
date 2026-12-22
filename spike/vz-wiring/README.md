@@ -775,6 +775,7 @@ Refuses to run with `SHARE`, `SYNC`, `NAMES`, `MEM`, `HUMAN` or `SPIKE_WIRES`.
 |---|---|
 | Both containers unprivileged, each with its own uid range; `/work` an idmapped mount (else the shared-map fallback) | `zones.<c>.unprivileged`, `zones.idmap`, `zone.work.shift` |
 | Confined: an enforced AppArmor profile and seccomp; no Incus API inside; memory, CPU, process and disk limits | `zones.<c>.confined`, `zones.<c>.incus-api`, `zones.<c>.limits` |
+| Sandbox fills its root filesystem: it stops at `CT_DISK`, trusted still writes | `zones.escape.disk-full` |
 | Ways out of sandbox: as sandbox's root uid outside its container, trusted's root filesystem is not writable (control: as trusted's); no Incus storage or VM process visible; no writes to the VM's `/proc/sys`; no trusted NIC; its own mount namespace; a setuid-root file from sandbox in `/work` runs as dev in trusted; a memory hog (8 GiB) and a process flood (6,000) in sandbox stop at its limits while trusted runs on | `zones.escape.*` |
 | Docker in each without `--privileged` (a nested container, pulled through the container's own wire; a `--privileged` nested one); storage driver | `zones.<c>.dind.*`, `zone.<c>.dockerd` |
 | Nested containers stay inside: their root is not the VM's root, same user namespace as their container; each container sees its own nested process and not the other's; `--privileged --pid=host` and `-v /:/host` in a nested container of sandbox reach sandbox, not the VM | `zones.nested.*` |
@@ -789,7 +790,7 @@ Refuses to run with `SHARE`, `SYNC`, `NAMES`, `MEM`, `HUMAN` or `SPIKE_WIRES`.
 | The zone VM routes nothing: no bridge, `ip_forward` 0; its kernel hardening sysctls | `zones.vm.no-bridge`, `zones.vm.sysctl` |
 | `/work`: `1000:1000` in both (not 65534), `nosuid,nodev` in both; trusted's inotify sees sandbox's writes; a mount sandbox makes under `/work` stays its own; no `mknod` (control: the zone VM's root can) | `zones.<c>.work.*`, `zones.work.inotify`, `zones.escape.work-mount`, `zones.escape.mknod` |
 | Kernel interfaces from sandbox's root: `core_pattern`, a VM sysctl, a cgroup v1 mount (`release_agent`), mounting the VM disk, module autoload, `dmesg`, kernel addresses (control: the zone VM's root) | `zones.escape.kernel` |
-| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); whether it can listen | `zones.escape.vsock*` |
+| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); it cannot listen (`socket(AF_VSOCK)`, bind, listen: vsock has no namespaces) | `zones.escape.vsock*` |
 | Git under faults: `kill -9` of sandbox's git every 3 s while both stress, then fsck and the same status; a lock sandbox leaves forever (trusted fails at once, naming it); files root writes from a nested container of sandbox; trusted's `git status` p95 during an fsync storm in sandbox (within 3x) | `zones.git.kill*`, `zones.git.stale-lock`, `zones.git.nested-root-files`, `zones.git.fsync-storm` |
 | Restarts (`ZONE_RESTARTS`, 3): sandbox restarts while trusted runs git and ping (no failure, eth0 always its own wire's NIC); the Incus daemon restarts, both containers keep running | `zones.restart.*` |
 | Content in `/work` that trusted's tools run (git hooks, `core.fsmonitor`, `.vscode/`, `.envrc`): not defended, by decision | `zones.work.exec-content` (INFO) |
@@ -826,9 +827,11 @@ Choices:
   `raw.idmap "both 1000 1000"` is not used either way: it would make dev in both containers the
   VM's uid 1000, the cloud image's `debian` user, which has sudo.
 - **No Incus API inside** (`security.guestapi=false`: no `/dev/incus`) and **limits on each**
-  (`CT_MEM` 1536MiB, `CT_CPUS` the VM's vCPUs, `CT_PROCS` 4096, root size `CT_DISK` 8GiB; the solo container
-  gets the same, so the bench compares like with like). On the `dir` pool the root size needs
-  project quotas on the VM's ext4: `zones.<c>.limits` shows what `df /` sees.
+  (`CT_MEM` 1536MiB, `CT_CPUS` the VM's vCPUs, `CT_PROCS` 4096, root size `CT_DISK` 4GiB; the solo container
+  gets the same, so the bench compares like with like). The root filesystems are on a btrfs pool
+  in a sparse loop file (`POOL_SIZE` 16GiB): its quotas enforce the root size, which the `dir`
+  pool cannot without project quotas on the VM's ext4 (the first Mac run: `df` showed the whole
+  disk). `/work` stays on the VM's ext4, with no quota: either container can fill it.
 - **AppArmor and seccomp stay at Incus's defaults** (`zones.<c>.confined`: an enforced profile and a
   seccomp filter on each init). What nesting relaxes: the AppArmor profile allows the mounts a
   nested runtime makes (proc, sysfs, overlay, bind) and stacked profiles; `/proc` and `/sys` are
@@ -859,7 +862,7 @@ all" column from sandbox; the second column is the accepted risk.
 | Files | only `/work`, by design; setuid and device files in it do nothing (`escape.suid-in-work`); trusted's root filesystem and home are not reachable, and its owner is another uid (`sees-trusted.files`, `escape.uid-to-trusted-rootfs`, `escape.mounts`) | trusted's files, if the bug also gives root in the VM (another uid range alone does not: the fallback's shared map would) |
 | ssh-agent, credentials | nothing (`sees-trusted.ssh-agent`, `sees-trusted.credentials`) | readable once trusted's files or memory are |
 | The VM's control | nothing: no Incus socket or `/dev/incus`, no writes to the VM's `/proc/sys` (`incus-api`, `escape.paths`, `escape.proc-sys`) | the whole zone VM, both containers |
-| Memory, CPU, processes | bounded by each container's limits (`escape.hog`, `escape.pids`) | - |
+| Memory, CPU, processes, disk | bounded by each container's limits (`escape.hog`, `escape.pids`, `escape.disk-full`); not `/work`, which both share | - |
 | Kernel attack surface | unprivileged user namespaces and nesting let root in a container (and in its nested containers) use kernel code that is root-only elsewhere: mounting overlay, proc and sysfs, netfilter, more syscalls. This is the main accepted risk: a bug there is a way from sandbox to everything in the zone VM | |
 
 Knobs: `ZONE_MEM`, `SOLO_MEM` (MiB), `ONEVM_CPUS` (4: the zone and solo VMs, and each container's `limits.cpu`), `CT_MEM`, `CT_CPUS`, `CT_PROCS`, `CT_DISK` (each container),
@@ -868,9 +871,8 @@ Knobs: `ZONE_MEM`, `SOLO_MEM` (MiB), `ONEVM_CPUS` (4: the zone and solo VMs, and
 in the guest: `BENCH_FILES`, `BENCH_TS`, `BENCH_NPM_DEPS`, `FIX_FILES`, `FIX_NESTED`, `FIX_WORKTREES`.
 
 Not known before the Mac run: whether Incus starts containers on this kernel with AppArmor on
-(docker inside wants its own profile), whether the idmapped `/work` (ext4 on 6.12) and the root
-size quota on the `dir` pool work, which storage driver the nested dockerd gets (overlay2
-expected on ext4), whether `incus exec`'s `--user` gives git a usable environment, and the timings.
+(docker inside wants its own profile), whether the btrfs pool's quotas hold, which storage driver the nested dockerd gets on btrfs
+(overlay2 expected), whether `incus exec`'s `--user` gives git a usable environment, and the timings.
 Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo incus list`,
 `sudo incus exec sandbox -- bash`.
 

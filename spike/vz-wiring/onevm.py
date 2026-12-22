@@ -21,7 +21,7 @@ import sys
 KEYS = ["create", "git-status", "wt-add", "npm-install", "npm-ci", "build"]
 WHAT = {
     "create": "write the bench repository's files, git add and commit",
-    "git-status": "git status (warm, median of 5)",
+    "git-status": "git status (warm, median of 15)",
     "wt-add": "git worktree add (median of 3)",
     "npm-install": "npm install over the network (one run, not judged)",
     "npm-ci": "npm ci --offline from the cache (median of 3)",

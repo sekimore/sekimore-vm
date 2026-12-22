@@ -348,7 +348,7 @@ def onevm_seed(vm, pubkey, args, common):
 # vCPUs of the zone and solo VMs; each container may use all of them (the same on all three, so
 # the bench compares the setups, not the CPU shares)
 ONEVM_CPUS = os.environ.get("ONEVM_CPUS", "4")
-CT_LIMITS = [("CT_MEM", "1536MiB"), ("CT_CPUS", ONEVM_CPUS), ("CT_PROCS", "4096"), ("CT_DISK", "8GiB")]
+CT_LIMITS = [("CT_MEM", "1536MiB"), ("CT_CPUS", ONEVM_CPUS), ("CT_PROCS", "4096"), ("CT_DISK", "4GiB")]
 ONEVM_FILES = ["zone-setup.sh", "zone-lib.sh", "zone-check.sh", "git-fixture.sh", "git-stress.sh",
                "git-state.sh", "bench.sh"]
 

@@ -29,8 +29,14 @@ if [ "$DEV_VSOCK" = 1 ]; then
   # Remote-SSH: vsock 2222 -> 127.0.0.1:2222 here -> Incus proxy device -> sshd in sandbox
   systemd-run --unit=spike-vsock-2222 -p Restart=always socat VSOCK-LISTEN:2222,fork,reuseaddr TCP:127.0.0.1:2222 >/dev/null 2>&1
 fi
-if wait_for 10 systemctl is-active -q spike-vsock-22; then res vsock.listen PASS "socat on vsock 22$([ "$DEV_VSOCK" = 1 ] && echo ' and 2222')"
-else res vsock.listen FAIL "socat VSOCK-LISTEN did not start"; fi
+# (judged once the containers are up: in the first Mac run the units were not active within 10 s
+# here, yet ssh over vsock worked later)
+vsock_row() {
+  _u=spike-vsock-22; [ "$DEV_VSOCK" = 1 ] && _u="$_u spike-vsock-2222"
+  # shellcheck disable=SC2086 # two unit names
+  if wait_for 30 systemctl is-active -q $_u; then res vsock.listen PASS "socat on vsock 22$([ "$DEV_VSOCK" = 1 ] && echo ' and 2222')"
+  else res vsock.listen FAIL "socat VSOCK-LISTEN: $(for _x in $_u; do echo "$_x $(systemctl is-active "$_x")"; done | tr '\n' ' ')$(journalctl -u spike-vsock-22 -n 1 --no-pager -o cat 2>/dev/null | cut -c1-100)"; fi
+}
 
 first=${ZONE_CONTAINERS%% *}
 boot_mac=$(echo "$first" | cut -d, -f2)
@@ -60,26 +66,26 @@ if [ -z "$missing" ]; then res modules PASS "loaded for the containers' dockerd"
 # (that is the "one map" for /work)
 for f in /etc/subuid /etc/subgid; do grep -q '^root:' "$f" 2>/dev/null || echo 'root:1000000:1000000000' >> "$f"; done
 t=$(up)
-if apt_install incus-base mmdebstrap apparmor jq; then
+if apt_install incus-base mmdebstrap apparmor jq btrfs-progs; then
   res apt PASS "incus-base $(dpkg-query -W -f '${Version}' incus-base), mmdebstrap via the gateway in $(since "$t")s"
 else
   fail apt "apt-get install incus-base mmdebstrap failed"
 fi
 systemctl start incus.socket incus.service >/dev/null 2>&1
 wait_for 60 incus admin waitready --timeout 5 || fail incus "incusd did not answer: $(journalctl -u incus -n 3 --no-pager | tr '\n' ' ' | cut -c1-200)"
-cat <<'Y' | incus admin init --preseed || fail incus "incus admin init --preseed failed"
-storage_pools:
-- name: default
-  driver: dir
-profiles:
-- name: default
-  devices:
-    root:
-      path: /
-      pool: default
-      type: disk
-Y
-res incus PASS "incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), dir storage on the VM disk, no managed network"
+# A btrfs pool in a loop file on the VM disk: its quotas enforce each container's root size. The
+# dir pool would need project quotas on the VM's ext4, which the cloud image does not mount with
+# (in the first Mac run df showed the whole disk). The loop file is sparse.
+if modprobe btrfs 2>/dev/null && incus storage create default btrfs size="${POOL_SIZE:-16GiB}" >/dev/null 2>/tmp/spike-pool.err; then
+  pool="btrfs (a ${POOL_SIZE:-16GiB} loop file)"
+else
+  res pool FAIL "no btrfs pool ($(tail -n 1 /tmp/spike-pool.err 2>/dev/null | cut -c1-120)): dir instead, no root size quota"
+  incus storage delete default >/dev/null 2>&1
+  incus storage create default dir >/dev/null || fail incus "incus storage create failed"
+  pool=dir
+fi
+incus profile device add default root disk path=/ pool=default >/dev/null || fail incus "adding the root disk to the default profile failed"
+res incus PASS "incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), $pool storage, no managed network"
 
 # The containers' image: Debian with systemd, docker, git, node and sshd, built here from
 # deb.debian.org (the gateway allows it; images.linuxcontainers.org is not needed)
@@ -184,6 +190,7 @@ for spec in $ZONE_CONTAINERS; do
   if wait_for 120 cx "$c" docker info; then res "$c.dockerd" PASS "dockerd answers in $c"
   else res "$c.dockerd" FAIL "dockerd in $c did not answer: $(cx "$c" journalctl -u docker -n 3 --no-pager 2>&1 | tr '\n' ' ' | cut -c1-200)"; fi
 done
+vsock_row
 
 if [ "$SPIKE_VM" = zone ]; then
   bash /opt/spike/onevm/zone-check.sh checks
