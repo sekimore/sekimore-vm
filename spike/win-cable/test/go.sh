@@ -6,7 +6,8 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 GO_IMAGE=${GO_IMAGE:-golang:1.25-trixie}
 run() {
-  docker run --rm -v "$here:/src" -w /src -v sekivm-gocache:/root/.cache/go-build \
+  # the parent (spike/) is mounted too: the tests read spike/vz-wiring's guest scripts that the seed bundles
+  docker run --rm -v "$(dirname "$here"):/spike" -w /spike/win-cable -v sekivm-gocache:/root/.cache/go-build \
     -e CGO_ENABLED=0 -e GOOS -e GOARCH -u "$(id -u):$(id -g)" -e HOME=/tmp -e GOCACHE=/tmp/gocache "$GO_IMAGE" "$@"
 }
 if [ "${1:-}" = binaries ]; then

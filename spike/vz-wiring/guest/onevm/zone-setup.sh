@@ -107,7 +107,7 @@ else
   tail -n 5 /var/log/spike-mmdebstrap.log | sed 's/^/SPIKE log.mmdebstrap /' > /dev/hvc0
   fail image.build "mmdebstrap failed: $(tail -n 1 /var/log/spike-mmdebstrap.log | cut -c1-200)"
 fi
-printf 'architecture: aarch64\ncreation_date: %s\nproperties:\n  os: debian\n  release: trixie\n  description: sekimore-vm spike zone container\n' \
+printf 'architecture: %s\ncreation_date: %s\nproperties:\n  os: debian\n  release: trixie\n  description: sekimore-vm spike zone container\n' "$(uname -m)" \
   "$(date +%s)" > "$img/meta/metadata.yaml"
 tar -C "$img/meta" -czf "$img/meta.tar.gz" metadata.yaml
 incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias spike-zone >/dev/null || fail image.import "incus image import failed"

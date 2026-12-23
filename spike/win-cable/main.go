@@ -1,7 +1,7 @@
 // sekivm-cable: the Windows spike's "cable over vsock" (Issue #2) and its helpers, one binary
 // for the host (Windows) and the guests (Linux). Standard library only.
 //
-//	host:  relay, exec, connect, measure, seed, summary, launch
+//	host:  relay, exec, connect, pull, measure, seed, summary, launch, onevm, folders, sparsecopy, filesize, mkvhdx
 //	guest: fwd, serve, xfer, vsockscan
 package main
 
@@ -17,7 +17,8 @@ func main() {
 	cmds := map[string]func([]string) error{
 		"relay": cmdRelay, "fwd": cmdFwd, "serve": cmdServe, "exec": cmdExec, "connect": cmdConnect,
 		"xfer": cmdXfer, "vsockscan": cmdVsockScan, "seed": cmdSeed, "measure": cmdMeasure,
-		"summary": cmdSummary, "launch": cmdLaunch,
+		"summary": cmdSummary, "launch": cmdLaunch, "pull": cmdPull, "onevm": cmdOnevm, "folders": cmdFolders,
+		"sparsecopy": cmdSparseCopy, "filesize": cmdFileSize, "mkvhdx": cmdMkVhdx,
 	}
 	f, ok := cmds[os.Args[1]]
 	if !ok {
@@ -30,6 +31,6 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: sekivm-cable relay|fwd|serve|exec|connect|xfer|vsockscan|seed|measure|summary|launch [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sekivm-cable relay|fwd|serve|exec|connect|pull|xfer|vsockscan|seed|measure|summary|launch|onevm|folders|sparsecopy|filesize|mkvhdx [flags]")
 	os.Exit(2)
 }

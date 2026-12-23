@@ -104,7 +104,7 @@ func TestWriteISO(t *testing.T) {
 }
 
 func TestUserDataIsCloudConfig(t *testing.T) {
-	ud, md := userData("zone", "10.9.0.2/24", "02:5e:c0:00:09:02", 1500)
+	ud, md := userData("zone", "10.9.0.2/24", "02:5e:c0:00:09:02", 1500, nil)
 	if !bytes.HasPrefix(ud, []byte("#cloud-config\n{")) || !bytes.Contains(md, []byte("local-hostname: zone")) {
 		t.Fatalf("%s\n%s", ud, md)
 	}
