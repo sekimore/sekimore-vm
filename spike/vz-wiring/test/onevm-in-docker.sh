@@ -110,6 +110,7 @@ check "no Incus API, no storage paths, no other NIC, own mount namespace" 'row s
 check "a setuid-root file from sandbox's root runs as dev in trusted (/work nosuid)" 'row escape.suid-in-work PASS'
 check "no hog here (the stand-in's dockerd gets no memory controller)" 'row escape.hog INFO'
 check "the vsock listen probe sees a listener (a privileged stand-in can listen: its control)" 'row escape.vsock.listen FAIL'
+check "the same probe from nested containers (--privileged, seccomp=unconfined, host namespaces) runs and sees the listener too" 'row escape.vsock.nested.privileged FAIL && row escape.vsock.nested.unconfined FAIL && row escape.vsock.nested.hostns FAIL'
 check "a process flood in sandbox stops at its pids limit (--pids-limit here), trusted still forks" 'row escape.pids PASS'
 check "the flood is cleaned up from the zone VM" 'row escape.pids.cleanup PASS'
 check "/work is 1000:1000 and nosuid,nodev in both" 'row sandbox.work.owner PASS && row trusted.work.owner PASS && row sandbox.work.nosuid PASS && row trusted.work.nosuid PASS'
