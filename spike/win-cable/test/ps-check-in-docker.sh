@@ -59,7 +59,9 @@ foreach ($v in $vars) {
   if (-not $spell.ContainsKey($k)) { $spell[$k] = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal) }
   $null = $spell[$k].Add($n)
 }
-$clash = @($spell.Keys | Where-Object { $spell[$_].Count -gt 1 } | ForEach-Object { ($spell[$_] | Sort-Object) -join '/' })
+# GetEnumerator: indexing $spell inside a pipeline over $spell.Keys returned nothing, so the check
+# passed with $r and $R both in run.ps1
+$clash = @($spell.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | ForEach-Object { ($_.Value | Sort-Object) -join '/' })
 if ($clash.Count -gt 0) { Write-Host "FAIL  one variable, several spellings (PowerShell ignores case): $($clash -join ', ')"; $bad++ }
 else { Write-Host "ok    every variable has one spelling ($($spell.Count) names)" }
 # assigning to an automatic variable ($input, $host, $args, $matches, ...) breaks it or fails

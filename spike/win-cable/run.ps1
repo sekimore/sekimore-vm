@@ -285,8 +285,8 @@ function Zip-Commit([string]$path) {
     try {
       $e = $z.Entries | Where-Object { $_.Name -eq 'COMMIT.txt' } | Select-Object -First 1
       if (-not $e) { return '' }
-      $r = New-Object IO.StreamReader($e.Open())
-      try { return $r.ReadToEnd().Trim() } finally { $r.Dispose() }
+      $sr = New-Object IO.StreamReader($e.Open())
+      try { return $sr.ReadToEnd().Trim() } finally { $sr.Dispose() }
     } finally { $z.Dispose() }
   } catch { return '' }
 }
@@ -468,9 +468,9 @@ try {
     # fork is public, no token needed)
     $cmp = ''
     try {
-      $r = Invoke-RestMethod -UseBasicParsing -TimeoutSec 20 -Headers @{ 'User-Agent' = 'sekimore-vm-spike' } `
+      $resp = Invoke-RestMethod -UseBasicParsing -TimeoutSec 20 -Headers @{ 'User-Agent' = 'sekimore-vm-spike' } `
         -Uri "https://api.github.com/repos/sekimore/openvmm/compare/$ForkRequired...$ovSha"
-      $cmp = [string]$r.status
+      $cmp = [string]$resp.status
     } catch { $cmp = "unknown ($($_.Exception.Message))" }
     if ($cmp -in @('identical', 'ahead')) {
       Row 'openvmm.fork.commit' 'PASS' "fork commit $ovSha contains the patches ($cmp of $($ForkRequired.Substring(0, 9)))"
