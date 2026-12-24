@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -77,6 +78,8 @@ type onevm struct {
 	balloon   bool // the zone VM gets virtio-balloon (free page reporting); the fork's openvmm.exe only
 	notes     *os.File
 	gw, zn    *vmProc
+	vms       []*vmProc // every openvmm this run started, for crash notes
+	vmsMu     sync.Mutex
 	relays    []*bgProc
 	uefiCtl   time.Duration // the zone VM's UEFI boot, start to control channel
 	kernel    string        // pulled from the zone VM for the direct-boot probe
@@ -142,7 +145,9 @@ func cmdOnevm(args []string) error {
 		defer o.notes.Close()
 	}
 	o.m = &measurer{port: 1025, out: f, pids: map[string][]int{}, stats: filepath.Join(o.res, "relay-a.json")}
+	o.m.crashes = o.crashNotes
 	defer o.cleanup()
+	defer o.reportCrashes()
 	if o.measured() {
 		o.probes()
 	}
@@ -217,6 +222,9 @@ func (o *onevm) start(s vmSpec, phase string) (*vmProc, error) {
 	}
 	v, err := startVM(s, filepath.Join(o.res, s.Name+"-openvmm-"+phase))
 	if err == nil {
+		o.vmsMu.Lock()
+		o.vms = append(o.vms, v)
+		o.vmsMu.Unlock()
 		n := "openvmm-" + s.Name
 		if phase != "measure" {
 			n = "openvmm-probe"
@@ -259,6 +267,33 @@ func (o *onevm) waitCtl(vm string, v *vmProc, tmo time.Duration) (time.Duration,
 			return 0, fmt.Errorf("no control channel in %s: %v", tmo, errOr(err))
 		}
 		time.Sleep(2 * time.Second)
+	}
+}
+
+// crashNotes: one note per openvmm of this run that exited unexpectedly so far
+func (o *onevm) crashNotes() []string {
+	o.vmsMu.Lock()
+	defer o.vmsMu.Unlock()
+	var notes []string
+	for _, v := range o.vms {
+		if n, ok := v.unexpectedExit(); ok {
+			notes = append(notes, v.spec.Name+": "+n)
+		}
+	}
+	return notes
+}
+
+// reportCrashes: a FAIL row per openvmm that exited unexpectedly, so a crash shows even when no
+// check failed because of it
+func (o *onevm) reportCrashes() {
+	o.vmsMu.Lock()
+	vms := append([]*vmProc(nil), o.vms...)
+	o.vmsMu.Unlock()
+	for _, v := range vms {
+		if n, ok := v.unexpectedExit(); ok {
+			step := strings.TrimSuffix(filepath.Base(v.errPath), ".err")
+			o.m.row(step+".exit", "FAIL", "%s", v.spec.Name+": "+n)
+		}
 	}
 }
 

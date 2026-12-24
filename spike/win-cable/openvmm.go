@@ -101,6 +101,7 @@ type vmProc struct {
 	done    chan struct{}
 	mu      sync.Mutex
 	exit    error
+	ending  bool // the kit asked openvmm to exit (stop, waitExit)
 }
 
 // startVM starts openvmm; logBase gets .out and .err
@@ -203,11 +204,34 @@ func (v *vmProc) waitErr(tmo time.Duration, want ...string) (string, string) {
 	}
 }
 
+// unexpectedExit: openvmm exited with an error that the kit did not ask for (a crash); returns
+// the exit and the last lines of its stderr
+func (v *vmProc) unexpectedExit() (string, bool) {
+	if !v.exited() {
+		return "", false
+	}
+	v.mu.Lock()
+	failed := v.exit != nil && !v.ending
+	v.mu.Unlock()
+	if !failed {
+		return "", false
+	}
+	b, _ := os.ReadFile(v.errPath)
+	return fmt.Sprintf("openvmm exited unexpectedly (%s); %s: %s", v.exitText(), filepath.Base(v.errPath), tail(string(b), 6)), true
+}
+
+func (v *vmProc) markEnding() {
+	v.mu.Lock()
+	v.ending = true
+	v.mu.Unlock()
+}
+
 // stop: quit through the REPL, then kill after grace
 func (v *vmProc) stop(grace time.Duration) {
 	if v.exited() {
 		return
 	}
+	v.markEnding()
 	v.repl("quit")
 	select {
 	case <-v.done:
@@ -219,6 +243,7 @@ func (v *vmProc) stop(grace time.Duration) {
 
 // waitExit waits for openvmm to exit by itself (a guest poweroff), else kills it
 func (v *vmProc) waitExit(tmo time.Duration) bool {
+	v.markEnding()
 	select {
 	case <-v.done:
 		return true

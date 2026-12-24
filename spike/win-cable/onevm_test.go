@@ -361,3 +361,51 @@ func TestVmSpecPrivateMem(t *testing.T) {
 		t.Errorf("private memory args: %s", got)
 	}
 }
+
+// a crash of openvmm in any phase shows in every later FAIL row and in its own row; a quit the kit
+// asked for does not
+func TestCrashNotes(t *testing.T) {
+	d := t.TempDir()
+	crash := filepath.Join(d, "crash")
+	os.WriteFile(crash, []byte("#!/bin/sh\necho 'early line' >&2\necho \"thread 'basic_device_thread' panicked at connections.rs:1093:17:\" >&2\nexit 3\n"), 0o755)
+	quit := filepath.Join(d, "quit")
+	os.WriteFile(quit, []byte(fakeOpenvmm), 0o755)
+	out := filepath.Join(d, "rows")
+	f, _ := os.Create(out)
+	o := &onevm{res: d}
+	o.m = &measurer{out: f, crashes: o.crashNotes}
+	o.m.row("before", "FAIL", "no crash yet")
+	q, err := o.start(vmSpec{Name: "gw", OpenVmm: quit, Com1: "c"}, "probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.stop(5 * time.Second)
+	c, err := o.start(vmSpec{Name: "zone", OpenVmm: crash, Com1: "c"}, "measure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-c.done
+	o.m.row("trim.raw", "FAIL", "host file did not shrink")
+	o.m.row("ok", "PASS", "fine")
+	o.reportCrashes()
+	f.Close()
+	b, _ := os.ReadFile(out)
+	rows := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(rows) != 4 {
+		t.Fatalf("rows: %q", rows)
+	}
+	if strings.Contains(rows[0], "[") || strings.Contains(rows[2], "[") {
+		t.Errorf("note without a crash or on a PASS row: %q", rows)
+	}
+	for _, r := range []string{rows[1], rows[3]} {
+		if !strings.Contains(r, "zone: openvmm exited unexpectedly (exit status 3)") || !strings.Contains(r, "zone-openvmm-measure.err") || !strings.Contains(r, "connections.rs:1093") {
+			t.Errorf("crash not in row: %q", r)
+		}
+		if strings.Contains(r, "gw:") {
+			t.Errorf("requested quit reported as a crash: %q", r)
+		}
+	}
+	if !strings.HasPrefix(rows[3], "zone-openvmm-measure.exit FAIL ") || strings.Count(rows[3], "exited unexpectedly") != 1 {
+		t.Errorf("crash row: %q", rows[3])
+	}
+}
