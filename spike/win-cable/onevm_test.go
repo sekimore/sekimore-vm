@@ -409,3 +409,9 @@ func TestCrashNotes(t *testing.T) {
 		t.Errorf("crash row: %q", rows[3])
 	}
 }
+
+func TestTunedImageNote(t *testing.T) {
+	if a, x := tunedImageNote("arm64"), tunedImageNote("amd64"); !strings.Contains(a, "would fit this host") || strings.Contains(x, "would fit") {
+		t.Errorf("tunedImageNote: arm64 %q, amd64 %q", a, x)
+	}
+}

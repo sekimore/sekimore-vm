@@ -271,8 +271,8 @@ function Get-Bundle {
 # Find-OpenVmm: -OpenVmm (or OPENVMM) if given, else openvmm.exe on PATH, next to run.ps1, in the
 # work dir, or in Downloads: an unpacked one, or the upstream CI artifact's zip
 # (x64-windows-openvmm*.zip / aarch64-windows-openvmm*.zip), unpacked into the work dir.
-# $fork (-OpenVmmFork): only the sekimore/openvmm fork's artifact (x64-windows-openvmm-sekimore*.zip),
-# never PATH; without it, never the fork's.
+# $fork (-OpenVmmFork): only the sekimore/openvmm fork's artifact
+# (x64-windows-openvmm-sekimore*.zip / aarch64-...), never PATH; without it, never the fork's.
 # the oldest fork commit with every patch the -OpenVmmFork rows need (vsock save/restore and its
 # write-error fix, balloon, raw discard); a fork build must be this commit or a descendant
 $ForkRequired = '22d0ffd75a14adfd1141e7116cdb3273d0a41d6e'
@@ -295,6 +295,27 @@ function Zip-Commit([string]$path) {
 function Commit-Matches([string]$commit, [string]$want) {
   if (-not $commit -or $want.Length -lt 7) { return $false }
   return $commit.ToLower().StartsWith($want.ToLower())
+}
+
+# Get-HostArch: amd64 or arm64. Win32_Processor first: an x64 PowerShell emulated on arm64 sees
+# PROCESSOR_ARCHITECTURE=AMD64, and .NET Framework's OSArchitecture may say X64 there too
+function Get-HostArch($cpu) {
+  if ($cpu -and [int]$cpu.Architecture -eq 12) { return 'arm64' }
+  if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { return 'arm64' }
+  try { if ([string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { return 'arm64' } } catch { }
+  return 'amd64'
+}
+# Get-PeArch: the CPU an .exe is built for, from its PE header's Machine field
+function Get-PeArch([string]$path) {
+  $b = New-Object byte[] 4096
+  $f = [IO.File]::OpenRead($path)
+  try { $n = $f.Read($b, 0, $b.Length) } finally { $f.Dispose() }
+  if ($n -lt $b.Length) { $b = $b[0..($n - 1)] }
+  if ($b.Length -lt 64 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) { return 'not an exe' }
+  $pe = [BitConverter]::ToInt32($b, 0x3C)
+  if ($pe -lt 0 -or $pe + 6 -gt $b.Length -or [BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { return 'not an exe' }
+  $m = [BitConverter]::ToUInt16($b, $pe + 4)
+  switch ($m) { 0x8664 { return 'amd64' } 0xAA64 { return 'arm64' } 0x014C { return '386' } default { return ('machine 0x{0:x4}' -f $m) } }
 }
 
 # where Find-OpenVmm took openvmm.exe from, for the openvmm.source row
@@ -411,9 +432,8 @@ try {
   $os = Get-CimInstance Win32_OperatingSystem
   $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
   $cs = Get-CimInstance Win32_ComputerSystem
-  $arch = 'amd64'
-  try { if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { $arch = 'arm64' } }
-  catch { if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { $arch = 'arm64' } }
+  $arch = Get-HostArch $cpu
+  $ovPrefix = @{ amd64 = 'x64'; arm64 = 'aarch64' }[$arch]
   Meta "run: $Ts"
   Meta "host: $($os.Caption) $($os.Version) (build $($os.BuildNumber)), $arch, $($cpu.Name.Trim()), $($cpu.NumberOfLogicalProcessors) logical CPUs, $([math]::Round($cs.TotalPhysicalMemory / 1GB)) GiB"
   Meta "VMs: $Cpus vCPU, $Mem each; cable MTU $Mtu"
@@ -430,6 +450,12 @@ try {
   $OpenVmm = Find-OpenVmm $OpenVmm $arch ([bool]$OpenVmmFork) $OpenVmmCommit
   Note "openvmm: $OpenVmm"
   Row 'openvmm.source' 'INFO' $script:OvSource
+  # an openvmm.exe for the other CPU would run emulated (arm64) or not at all, without WHP
+  $ovArch = Get-PeArch $OpenVmm
+  if ($ovArch -ne $arch) {
+    Row 'openvmm.arch' 'FAIL' "openvmm.exe is $ovArch, this host is $arch ($script:OvSource)"
+    Die "$OpenVmm is built for $ovArch; this host needs $ovPrefix-windows-openvmm (README)"
+  }
   $ErrorActionPreference = 'Continue'
   $ovVer = (& $OpenVmm --version 2>&1 | Out-String).Trim()
   $ovHelp = (& $OpenVmm --help 2>&1 | Out-String)
@@ -454,10 +480,10 @@ try {
     if ($ovBalloon) { Row 'openvmm.fork.balloon' 'PASS' 'openvmm.exe --help lists --virtio-balloon: the zone VM gets the balloon' }
     else {
       Row 'openvmm.fork.balloon' 'FAIL' "openvmm.exe --help does not list --virtio-balloon: not a fork build with the patches ($script:OvSource)"
-      Die "-OpenVmmFork: $OpenVmm has no --virtio-balloon; download the latest x64-windows-openvmm-sekimore (README) or give -OpenVmmCommit"
+      Die "-OpenVmmFork: $OpenVmm has no --virtio-balloon; download the latest $ovPrefix-windows-openvmm-sekimore (README) or give -OpenVmmCommit"
     }
     if (-not $ovSha) {
-      Row 'openvmm.fork.commit' 'FAIL' "no COMMIT.txt next to $OpenVmm`: not the artifact x64-windows-openvmm-sekimore as downloaded"
+      Row 'openvmm.fork.commit' 'FAIL' "no COMMIT.txt next to $OpenVmm`: not the artifact $ovPrefix-windows-openvmm-sekimore as downloaded"
       Die '-OpenVmmFork: no COMMIT.txt next to openvmm.exe'
     }
     if ($OpenVmmCommit -and -not (Commit-Matches $ovSha $OpenVmmCommit)) {
@@ -476,7 +502,7 @@ try {
       Row 'openvmm.fork.commit' 'PASS' "fork commit $ovSha contains the patches ($cmp of $($ForkRequired.Substring(0, 9)))"
     } elseif ($cmp -in @('behind', 'diverged')) {
       Row 'openvmm.fork.commit' 'FAIL' "fork commit $ovSha is $cmp $($ForkRequired.Substring(0, 9)): it lacks patches ($script:OvSource)"
-      Die "-OpenVmmFork: fork commit $ovSha lacks patches ($cmp $ForkRequired); download the latest x64-windows-openvmm-sekimore"
+      Die "-OpenVmmFork: fork commit $ovSha lacks patches ($cmp $ForkRequired); download the latest $ovPrefix-windows-openvmm-sekimore"
     } else {
       Row 'openvmm.fork.commit' 'INFO' "fork commit $ovSha; could not check that it contains $($ForkRequired.Substring(0, 9)): $cmp"
     }

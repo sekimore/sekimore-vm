@@ -181,6 +181,35 @@ Smart App Control blocks the unsigned `sekivm-cable.exe` this kit builds. The ru
 first (`host.smart-app-control`) and stops with one line when it is on. Turning it off cannot be
 undone without reinstalling Windows; use a machine where it is already off or in evaluation.
 
+## Windows on ARM (arm64)
+
+The same commands work on an arm64 Windows 11 machine. Not yet run on one: no VM has booted on
+ARM with this kit.
+
+- What the run picks on arm64 (the host is arm64 when `Win32_Processor` says so, also from an
+  x64 PowerShell running emulated):
+  - openvmm: the upstream CI artifact `aarch64-windows-openvmm`, or with `-OpenVmmFork` the fork's
+    `aarch64-windows-openvmm-sekimore`. `openvmm.arch` stops the run when `openvmm.exe` is built
+    for the other CPU (an x64 one on PATH, for example).
+  - Go `windows-arm64`; `sekivm-cable` for windows/arm64 and linux/arm64.
+  - mu_msvm `AARCH64` firmware, Debian 13 genericcloud `arm64`.
+  - The same openvmm flags: `--com1` is the PL011 UART on aarch64 (the guest's `ttyAMA0`; the
+    heartbeat and direct boot use it), and the PCIe root complex, virtio-vsock, consomme and
+    `-k` direct boot exist on aarch64 too (upstream tests PCIe with UEFI on aarch64).
+- Unverified on arm64, may FAIL (upstream tests save/restore on x64 only): `snapshot.*`, and with
+  `-OpenVmmFork` `snapshot.vsock.*` and `snapshot.balloon.*`.
+- The tuned image (spike/vz-wiring/image) is arm64 and could direct-boot here, but it is built
+  in a vz builder VM on macOS; not used yet (`image.tuned`).
+- Machines:
+  - A physical arm64 PC with virtualization: Snapdragon X (Copilot+ PCs), Snapdragon 8cx, or
+    Windows Dev Kit 2023. Windows Hypervisor Platform must be on, as on x64.
+  - Not inside Parallels Desktop on an Apple silicon Mac: Parallels has no nested virtualization
+    for Windows guests there, so Hyper-V, WSL2 and WHP do not work
+    (kb.parallels.com/en/129497). UTM is unverified; likely the same (no nested virtualization
+    for Windows guests on macOS).
+  - Smart App Control (above) stops the kit; new Copilot+ PCs ship with it in evaluation, which
+    the kit accepts until Windows turns it on.
+
 Linux checks for this mode:
 
 ```
@@ -205,8 +234,9 @@ Get the build:
 
 1. Open `https://github.com/sekimore/openvmm/actions/workflows/sekimore-windows.yml`, then the
    latest green run on the branch `sekimore/win-build`.
-2. Download the artifact `x64-windows-openvmm-sekimore` (openvmm.exe, openvmm.pdb,
-   COMMIT.txt). Leave the zip in `Downloads`, next to the upstream one if you have it.
+2. Download the artifact `x64-windows-openvmm-sekimore` (`aarch64-windows-openvmm-sekimore`
+   on an arm64 machine; openvmm.exe, openvmm.pdb, COMMIT.txt, LICENSE). Leave the zip in
+   `Downloads`, next to the upstream one if you have it.
 
 Run:
 
@@ -221,7 +251,8 @@ Several downloads in `Downloads`? Name the build by its commit (the run's head c
 .\run.ps1 -Mode onevm -OpenVmmFork -OpenVmmCommit 22d0ffd75
 ```
 
-- `-OpenVmmFork` takes only the fork's zip (`x64-windows-openvmm-sekimore*.zip`), never an
+- `-OpenVmmFork` takes only the fork's zip (`x64-windows-openvmm-sekimore*.zip`, or
+  `aarch64-...` on arm64), never an
   `openvmm.exe` on PATH. Without the switch the run never takes the fork's. `-OpenVmm <path>`
   still wins over both.
 - Several fork zips: the one whose `COMMIT.txt` matches `-OpenVmmCommit`, else the newest by
@@ -309,7 +340,7 @@ Debug while the VMs are up (`-KeepVMs`):
 bash test/go.sh test ./...          # unit tests: framing, relay, control channel, seed ISO, parsers
 bash test/cable-in-docker.sh        # the cable and every measure row, containers in place of VMs
 bash test/seed-in-docker.sh         # the seed ISO: mount, label, names, cloud-init schema
-bash test/ps-check-in-docker.sh     # run.ps1: parses, 5.1 syntax only, ASCII, one spelling per variable, Find-OpenVmm, Smart App Control
+bash test/ps-check-in-docker.sh     # run.ps1: parses, 5.1 syntax only, ASCII, one spelling per variable, Find-OpenVmm (x64, arm64), host and exe arch, Smart App Control
 bash test/folders-in-docker.sh      # folders (Issue #14 sync, host side) against the real sync.py agent
 ```
 

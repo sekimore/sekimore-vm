@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -591,7 +592,7 @@ func (o *onevm) probes() {
 	if !o.skip["direct"] {
 		o.direct()
 	}
-	o.m.row("image.tuned", "INFO", "the tuned image (spike/vz-wiring/image) is locked for arm64 and built in a vz builder VM: not built here; direct boot below uses the zone VM's own Debian kernel and initrd")
+	o.m.row("image.tuned", "INFO", "%s", tunedImageNote(runtime.GOARCH))
 	if !o.skip["snapshot"] {
 		o.snapshot(false)
 		o.snapshot(true)
@@ -892,4 +893,14 @@ func (o *onevm) vhdx() {
 	o.trim("trim.vhdx", "zone", p, "/mnt/sekivm-trim", "/mnt/sekivm-trim", false)
 	o.ex("zone", "umount /mnt/sekivm-trim; systemctl poweroff", 30*time.Second)
 	v.waitExit(120 * time.Second)
+}
+
+// tunedImageNote: why the tuned image (spike/vz-wiring/image) is not used here. It is locked for
+// arm64 only and built in a vz builder VM on macOS; its kernel and initrd could direct-boot an arm64
+// host's zone VM, once it is built somewhere this kit can fetch it from.
+func tunedImageNote(goarch string) string {
+	if goarch == "arm64" {
+		return "the tuned image (spike/vz-wiring/image) is locked for arm64 and would fit this host, but it is built in a vz builder VM on macOS: not built here; direct boot below uses the zone VM's own Debian kernel and initrd"
+	}
+	return "the tuned image (spike/vz-wiring/image) is locked for arm64 only and built in a vz builder VM: not built here; direct boot below uses the zone VM's own Debian kernel and initrd"
 }

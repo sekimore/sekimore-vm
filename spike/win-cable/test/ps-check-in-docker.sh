@@ -173,6 +173,22 @@ Remove-Item -Force $forkZip, $older
 Remove-Item -Recurse -Force ([IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore')), ([IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore (1)'))
 try { $null = Find-OpenVmm '' 'amd64' $true; Write-Host 'FAIL  Find-OpenVmm -OpenVmmFork took the upstream build'; $bad++ }
 catch { if ("$_" -match 'openvmm-sekimore') { Write-Host 'ok    Find-OpenVmm -OpenVmmFork: no fork build is one line naming its artifact' } else { Write-Host "FAIL  Find-OpenVmm fork: $_"; $bad++ } }
+# an arm64 host: the aarch64 zips, never the x64 ones (and an amd64 host never the aarch64 ones)
+$armUp = Join-Path $dls 'aarch64-windows-openvmm.zip'
+$armFork = Join-Path $dls 'aarch64-windows-openvmm-sekimore.zip'
+Compress-Archive -Path $zbin -DestinationPath $armUp
+[IO.File]::WriteAllText((Join-Path $forkSrc 'COMMIT.txt'), "def4567`n")
+Compress-Archive -Path (Join-Path $forkSrc '*') -DestinationPath $armFork
+(Get-Item $armUp).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(30)
+$gotArmUp = Find-OpenVmm '' 'arm64'
+$gotArmFork = Find-OpenVmm '' 'arm64' $true
+$gotX64 = Find-OpenVmm '' 'amd64'
+$wantArmUp = [IO.Path]::Combine($Work, 'openvmm', 'aarch64-windows-openvmm', 'bin', 'openvmm.exe')
+$wantArmFork = [IO.Path]::Combine($Work, 'openvmm', 'aarch64-windows-openvmm-sekimore', 'openvmm.exe')
+if ($gotArmUp -eq $wantArmUp -and $gotArmFork -eq $wantArmFork -and $gotX64 -eq $want) { Write-Host 'ok    Find-OpenVmm: arm64 takes the aarch64 zips (upstream and fork), amd64 keeps x64' }
+else { Write-Host "FAIL  Find-OpenVmm arm64: '$gotArmUp' (want '$wantArmUp'), '$gotArmFork' (want '$wantArmFork'), amd64 '$gotX64'"; $bad++ }
+Remove-Item -Force $armUp, $armFork
+Remove-Item -Recurse -Force ([IO.Path]::Combine($Work, 'openvmm', 'aarch64-windows-openvmm')), ([IO.Path]::Combine($Work, 'openvmm', 'aarch64-windows-openvmm-sekimore'))
 Remove-Item -Recurse -Force $artifact, (Join-Path $Work 'openvmm')
 try { $null = Find-OpenVmm '' 'arm64'; Write-Host 'FAIL  Find-OpenVmm found something in an empty Downloads'; $bad++ }
 catch { if ("$_" -match 'aarch64-windows-openvmm') { Write-Host 'ok    Find-OpenVmm: nothing found is one line naming the artifact' } else { Write-Host "FAIL  Find-OpenVmm: $_"; $bad++ } }
@@ -183,6 +199,30 @@ Invoke-Expression $f.Extent.Text
 $sacCases = @(@(0, 'off'), @(1, 'on'), @(2, 'evaluation'), @($null, 'unknown'), @(7, 'unknown'), @('1', 'on'), @('x', 'unknown'))
 $sacBad = @($sacCases | Where-Object { (Get-SacState $_[0]) -ne $_[1] } | ForEach-Object { "$($_[0])->$(Get-SacState $_[0])" })
 if ($sacBad.Count -eq 0) { Write-Host 'ok    Get-SacState: 0 off, 1 on, 2 evaluation, else unknown' } else { Write-Host "FAIL  Get-SacState: $($sacBad -join ', ')"; $bad++ }
+# Get-PeArch: the PE Machine field; Get-HostArch: Win32_Processor's Architecture 12 is arm64
+foreach ($fn in @('Get-PeArch', 'Get-HostArch')) {
+  $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)
+  Invoke-Expression $f.Extent.Text
+}
+$peDir = Join-Path ([IO.Path]::GetTempPath()) "pe-$PID"
+$null = New-Item -ItemType Directory -Force -Path $peDir
+function New-Pe([string]$name, [int]$machine) {
+  $b = New-Object byte[] 512
+  $b[0] = 0x4D; $b[1] = 0x5A; $b[0x3C] = 0x80
+  $b[0x80] = 0x50; $b[0x81] = 0x45; $b[0x84] = $machine -band 0xFF; $b[0x85] = $machine -shr 8
+  $p = Join-Path $peDir $name; [IO.File]::WriteAllBytes($p, $b); return $p
+}
+$peGot = @((Get-PeArch (New-Pe 'a.exe' 0x8664)), (Get-PeArch (New-Pe 'b.exe' 0xAA64)), (Get-PeArch (New-Pe 'c.exe' 0x01C4)))
+[IO.File]::WriteAllText((Join-Path $peDir 'd.exe'), 'x'); $peGot += Get-PeArch (Join-Path $peDir 'd.exe')
+if (($peGot -join ',') -eq 'amd64,arm64,machine 0x01c4,not an exe') { Write-Host 'ok    Get-PeArch: amd64, arm64, other machine, not an exe' } else { Write-Host "FAIL  Get-PeArch: $($peGot -join ',')"; $bad++ }
+Remove-Item -Recurse -Force $peDir
+$env:PROCESSOR_ARCHITECTURE = 'AMD64'; $env:PROCESSOR_ARCHITEW6432 = $null
+$h1 = Get-HostArch ([pscustomobject]@{ Architecture = 12 })
+$h2 = Get-HostArch ([pscustomobject]@{ Architecture = 9 })
+$env:PROCESSOR_ARCHITECTURE = 'ARM64'
+$h3 = Get-HostArch ([pscustomobject]@{ Architecture = 9 })
+$wantH2 = 'amd64'; if ([string][Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { $wantH2 = 'arm64' }
+if ($h1 -eq 'arm64' -and $h2 -eq $wantH2 -and $h3 -eq 'arm64') { Write-Host 'ok    Get-HostArch: Win32_Processor 12 is arm64 even under an emulated x64 shell' } else { Write-Host "FAIL  Get-HostArch: $h1 $h2 $h3"; $bad++ }
 if ($bad) { exit 1 }
 PS
 docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" spike-pwsh /opt/pwsh/pwsh -NoProfile -NonInteractive -File /check.ps1 \
