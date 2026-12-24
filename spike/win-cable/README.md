@@ -181,35 +181,6 @@ Smart App Control blocks the unsigned `sekivm-cable.exe` this kit builds. The ru
 first (`host.smart-app-control`) and stops with one line when it is on. Turning it off cannot be
 undone without reinstalling Windows; use a machine where it is already off or in evaluation.
 
-## Windows on ARM (arm64)
-
-The same commands work on an arm64 Windows 11 machine. Not yet run on one: no VM has booted on
-ARM with this kit.
-
-- What the run picks on arm64 (the host is arm64 when `Win32_Processor` says so, also from an
-  x64 PowerShell running emulated):
-  - openvmm: the upstream CI artifact `aarch64-windows-openvmm`, or with `-OpenVmmFork` the fork's
-    `aarch64-windows-openvmm-sekimore`. `openvmm.arch` stops the run when `openvmm.exe` is built
-    for the other CPU (an x64 one on PATH, for example).
-  - Go `windows-arm64`; `sekivm-cable` for windows/arm64 and linux/arm64.
-  - mu_msvm `AARCH64` firmware, Debian 13 genericcloud `arm64`.
-  - The same openvmm flags: `--com1` is the PL011 UART on aarch64 (the guest's `ttyAMA0`; the
-    heartbeat and direct boot use it), and the PCIe root complex, virtio-vsock, consomme and
-    `-k` direct boot exist on aarch64 too (upstream tests PCIe with UEFI on aarch64).
-- Unverified on arm64, may FAIL (upstream tests save/restore on x64 only): `snapshot.*`, and with
-  `-OpenVmmFork` `snapshot.vsock.*` and `snapshot.balloon.*`.
-- The tuned image (spike/vz-wiring/image) is arm64 and could direct-boot here, but it is built
-  in a vz builder VM on macOS; not used yet (`image.tuned`).
-- Machines:
-  - A physical arm64 PC with virtualization: Snapdragon X (Copilot+ PCs), Snapdragon 8cx, or
-    Windows Dev Kit 2023. Windows Hypervisor Platform must be on, as on x64.
-  - Not inside Parallels Desktop on an Apple silicon Mac: Parallels has no nested virtualization
-    for Windows guests there, so Hyper-V, WSL2 and WHP do not work
-    (kb.parallels.com/en/129497). UTM is unverified; likely the same (no nested virtualization
-    for Windows guests on macOS).
-  - Smart App Control (above) stops the kit; new Copilot+ PCs ship with it in evaluation, which
-    the kit accepts until Windows turns it on.
-
 Linux checks for this mode:
 
 ```
@@ -286,6 +257,35 @@ Several downloads in `Downloads`? Name the build by its commit (the run's head c
   `trim.vhdx` stays INFO.
 - The probes other than `mem.return.private` and `snapshot.balloon` boot without the balloon, so they compare with the
   upstream runs.
+
+## Windows on ARM (arm64)
+
+The same commands work on an arm64 Windows 11 machine. Not yet run on one: no VM has booted on
+ARM with this kit. With `-OpenVmmCommit`, name an arm64 fork build
+(`0f89d90e` or later); older fork commits have no aarch64 artifact.
+
+- What the run picks on arm64 (the host is arm64 when `Win32_Processor` says so, also from an
+  x64 PowerShell running emulated):
+  - openvmm: the upstream CI artifact `aarch64-windows-openvmm`, or with `-OpenVmmFork` the fork's
+    `aarch64-windows-openvmm-sekimore`. `openvmm.arch` stops the run when `openvmm.exe` is built
+    for the other CPU (an x64 one on PATH, for example).
+  - Go `windows-arm64`; `sekivm-cable` for windows/arm64 and linux/arm64.
+  - mu_msvm `AARCH64` firmware, Debian 13 genericcloud `arm64`.
+  - The same openvmm flags: `--com1` is the PL011 UART on aarch64 (the guest's `ttyAMA0`; the
+    heartbeat and direct boot use it), and the PCIe root complex, virtio-vsock, consomme and
+    `-k` direct boot exist on aarch64 too (upstream tests PCIe with UEFI on aarch64).
+- Unverified on arm64, may FAIL (upstream tests save/restore on x64 only): `snapshot.*`, and with
+  `-OpenVmmFork` `snapshot.vsock.*` and `snapshot.balloon.*`.
+- The tuned image (spike/vz-wiring/image) is arm64 and could direct-boot here, but it is built
+  in a vz builder VM on macOS; not used yet (`image.tuned`).
+- Machines:
+  - A physical arm64 PC, such as a Snapdragon X (Copilot+) PC; other arm64 PCs with Hyper-V
+    support are unverified. Windows Hypervisor Platform must be on, as on x64.
+  - Not inside Parallels Desktop on an Apple silicon Mac: Parallels has no nested virtualization
+    for Windows guests there, so Hyper-V, WSL2 and WHP do not work
+    (kb.parallels.com/en/129497). UTM is unverified; likely the same (no nested virtualization
+    for Windows guests on macOS).
+  - Smart App Control stops the kit when it is on, as on x64 (`host.smart-app-control`).
 
 ## Paste back into Issue #2
 
