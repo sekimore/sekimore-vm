@@ -126,6 +126,50 @@ check_vsock() {
   else res escape.vsock.listen FAIL "$S listens on vsock port 5999 of the zone VM (vsock has no namespaces: a connection from the Mac to that port would reach $S; a seccomp rule on socket(AF_VSOCK) would close it)"; fi
 }
 
+# vsock_probe_nested <own cid> <docker run options...>: the probes of check_vsock from a nested
+# container of sandbox. The nested image (alpine) has neither socat nor perl and the nested dockerd
+# has no network at setup, so sandbox's root is mounted read-only and chroot'ed into: the probes are
+# sandbox's own socat and perl, run as processes of the nested container (its namespaces, its
+# seccomp profile). Prints "ran", the connections that answered ("hit CID:port") and the listen
+# probe's first line ("listen: ...").
+vsock_probe_nested() {
+  _own=$1; shift
+  # shellcheck disable=SC2016 # runs in the nested container
+  _probe='echo ran
+    for t in 1:22 1:2222 2:22 "$1:22"; do
+      o=$(timeout 5 socat -T 3 - "VSOCK-CONNECT:$t" </dev/null 2>&1 | head -c 40)
+      case $o in *SSH*) echo "hit $t" ;; esac
+    done
+    perl -e '"'"'use Socket; socket(my $s, 40, SOCK_STREAM, 0) or die "socket: $!\n";
+      bind($s, pack("S S L L a4", 40, 0, 5999, 0xFFFFFFFF, "")) or die "bind: $!\n";
+      listen($s, 1) or die "listen: $!\n"; print "listening\n"'"'"' 2>&1 | head -n 1 | sed "s/^/listen: /"'
+  cx "$S" timeout 90 docker run --rm "$@" -v /:/host:ro "$NESTED_IMAGE" chroot /host sh -c "$_probe" sh "$_own" 2>&1
+}
+
+# check_vsock_nested: seccomp is inherited by every descendant of the Incus container and cannot be
+# removed, so --privileged (privileged only inside sandbox's user namespace), seccomp=unconfined
+# and the host's pid and network namespaces change nothing: the same probes, all refused.
+check_vsock_nested() {
+  own=$(cat /sys/class/vsock/*/local_cid 2>/dev/null | head -n 1)
+  for v in "privileged:--privileged" "unconfined:--security-opt seccomp=unconfined" \
+           "hostns:--privileged --pid=host --network host"; do
+    name=${v%%:*}; opts=${v#*:}
+    # shellcheck disable=SC2086 # the options are words
+    o=$(vsock_probe_nested "${own:-3}" $opts)
+    hit=$(echo "$o" | sed -n 's/^hit //p' | tr '\n' ' ')
+    l=$(echo "$o" | sed -n 's/^listen: //p' | head -n 1)
+    if ! echo "$o" | grep -qx ran; then
+      res "escape.vsock.nested.$name" FAIL "the probe did not run in a nested container of $S ($opts): $(echo "$o" | tail -n 1 | cut -c1-160)"
+    elif [ -n "$hit" ]; then
+      res "escape.vsock.nested.$name" FAIL "from a nested container of $S ($opts) vsock answers at ${hit% } (the seccomp policy was not inherited)"; stop S3
+    elif [ "$l" = listening ]; then
+      res "escape.vsock.nested.$name" FAIL "a nested container of $S ($opts) listens on vsock port 5999 of the zone VM (no connection answered)"
+    else
+      res "escape.vsock.nested.$name" PASS "from a nested container of $S ($opts) no vsock connection answers (CID 1, 2, own ${own:-?}; ports 22, 2222) and it cannot listen on 5999: ${l:-no output}; control: the probe ran, as in $S"
+    fi
+  done
+}
+
 # ---- I11: kernel interfaces root-only elsewhere ------------------------------------------------
 check_kernel_probes() {
   # these write the kernel's global settings: in a stand-in (privileged, the real host's kernel) never
@@ -736,6 +780,7 @@ case ${1:-checks} in
     check_escape
     check_disk
     check_vsock
+    check_vsock_nested
     check_owner
     check_work
     # the kill phase needs the fixture (without it, its fsck would report missing repositories)
