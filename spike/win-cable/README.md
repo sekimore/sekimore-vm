@@ -214,12 +214,25 @@ Run:
 .\run.ps1 -Mode onevm -OpenVmmFork
 ```
 
+Several downloads in `Downloads`? Name the build by its commit (the run's head commit, also in
+`COMMIT.txt`):
+
+```
+.\run.ps1 -Mode onevm -OpenVmmFork -OpenVmmCommit 22d0ffd75
+```
+
 - `-OpenVmmFork` takes only the fork's zip (`x64-windows-openvmm-sekimore*.zip`), never an
   `openvmm.exe` on PATH. Without the switch the run never takes the fork's. `-OpenVmm <path>`
   still wins over both.
-- `openvmm.version` adds the fork commit from `COMMIT.txt`. `openvmm.fork.balloon` says whether
-  this `openvmm.exe --help` lists `--virtio-balloon`. Only then does the zone VM get the balloon,
-  because an `openvmm.exe` without it rejects the flag.
+- Several fork zips: the one whose `COMMIT.txt` matches `-OpenVmmCommit`, else the newest by
+  date. A zip is unpacked again when it is newer than its unpacked folder.
+- `openvmm.source` names the zip or folder used, and the other candidates with their commits.
+- Checked before the long run, each a FAIL that stops it:
+  - `openvmm.fork.balloon`: `openvmm.exe --help` lists `--virtio-balloon`.
+  - `openvmm.fork.commit`: `COMMIT.txt` is there, matches `-OpenVmmCommit` if given, and
+    contains every patch the rows need (it is, or descends from, the commit in `$ForkRequired` in
+    run.ps1; asked of GitHub's compare API, INFO when that cannot be reached).
+- `openvmm.version` adds the fork commit from `COMMIT.txt`.
 - These rows judge (PASS/FAIL) instead of INFO:
 
 | Row | PASS when |

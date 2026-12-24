@@ -117,8 +117,10 @@ function Die([string]$m) { throw "run.ps1: $m" }
 $null = New-Item -ItemType Directory -Force -Path $dls, $Work, $Here, $zbin
 [IO.File]::WriteAllText((Join-Path $zbin 'openvmm.exe'), 'x')
 Compress-Archive -Path $zbin -DestinationPath $artifact
-$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Find-OpenVmm' }, $true)
-Invoke-Expression $f.Extent.Text
+foreach ($fn in @('Find-OpenVmm', 'Zip-Commit', 'Commit-Matches')) {
+  $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)
+  Invoke-Expression $f.Extent.Text
+}
 $got1 = Find-OpenVmm '' 'amd64'
 $got2 = Find-OpenVmm '' 'amd64'
 $want = [IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm', 'bin', 'openvmm.exe')
@@ -143,8 +145,30 @@ $gotFork = Find-OpenVmm '' 'amd64' $true
 $wantFork = [IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore', 'openvmm.exe')
 if ($gotUp -eq $want -and $gotFork -eq $wantFork -and (Test-Path (Join-Path (Split-Path -Parent $gotFork) 'COMMIT.txt'))) { Write-Host 'ok    Find-OpenVmm: -OpenVmmFork takes the fork artifact, without it upstream is kept' }
 else { Write-Host "FAIL  Find-OpenVmm fork: '$gotUp' (want '$want'), '$gotFork' (want '$wantFork')"; $bad++ }
-Remove-Item -Force $forkZip
-Remove-Item -Recurse -Force ([IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore'))
+# several fork downloads: -OpenVmmCommit picks by COMMIT.txt, else the newest zip; the row names it
+$older = Join-Path $dls 'x64-windows-openvmm-sekimore (1).zip'
+[IO.File]::WriteAllText((Join-Path $forkSrc 'COMMIT.txt'), "aaaaaaa1111`n")
+[IO.File]::WriteAllText((Join-Path $forkSrc 'openvmm.exe'), 'old')
+Compress-Archive -Path (Join-Path $forkSrc '*') -DestinationPath $older
+(Get-Item $older).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(-30)
+$gotNew = Find-OpenVmm '' 'amd64' $true
+$srcNew = $script:OvSource
+$gotOld = Find-OpenVmm '' 'amd64' $true 'aaaaaaa'
+$srcOld = $script:OvSource
+$wantOld = [IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore (1)', 'openvmm.exe')
+if ($gotNew -eq $wantFork -and $gotOld -eq $wantOld -and [IO.File]::ReadAllText($gotOld) -eq 'old' -and
+    $srcNew -match 'sekimore\.zip' -and $srcNew -match 'candidates:.*abc123.*aaaaaaa11' -and $srcOld -match 'sekimore \(1\)\.zip') {
+  Write-Host 'ok    Find-OpenVmm: several fork zips: the newest, or the one with -OpenVmmCommit; the source names the zip and the candidates'
+} else { Write-Host "FAIL  Find-OpenVmm several zips: '$gotNew' ($srcNew), '$gotOld' ($srcOld)"; $bad++ }
+try { $null = Find-OpenVmm '' 'amd64' $true 'ccccccc'; Write-Host 'FAIL  Find-OpenVmm took a zip without the wanted commit'; $bad++ }
+catch { if ("$_" -match 'ccccccc' -and "$_" -match 'aaaaaaa11') { Write-Host 'ok    Find-OpenVmm: no zip with -OpenVmmCommit is one line listing the candidates' } else { Write-Host "FAIL  Find-OpenVmm wanted commit: $_"; $bad++ } }
+# a zip newer than what was unpacked from it is unpacked again
+$n = $notes.Count
+(Get-Item $older).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(20)
+$null = Find-OpenVmm '' 'amd64' $true 'aaaaaaa'
+if ($notes.Count -eq $n + 1) { Write-Host 'ok    Find-OpenVmm unpacks again a zip newer than its unpacked folder' } else { Write-Host 'FAIL  Find-OpenVmm kept a stale unpacked folder'; $bad++ }
+Remove-Item -Force $forkZip, $older
+Remove-Item -Recurse -Force ([IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore')), ([IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore (1)'))
 try { $null = Find-OpenVmm '' 'amd64' $true; Write-Host 'FAIL  Find-OpenVmm -OpenVmmFork took the upstream build'; $bad++ }
 catch { if ("$_" -match 'openvmm-sekimore') { Write-Host 'ok    Find-OpenVmm -OpenVmmFork: no fork build is one line naming its artifact' } else { Write-Host "FAIL  Find-OpenVmm fork: $_"; $bad++ } }
 Remove-Item -Recurse -Force $artifact, (Join-Path $Work 'openvmm')
