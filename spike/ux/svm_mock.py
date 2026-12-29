@@ -81,16 +81,19 @@ SHARED_CACHE = {"images": 0.4, "tuned image cache": 1.6}
 DISK_WARN = 0.85    # `status` says so from this share of the disk on
 STALE_DAYS = 3      # `status` suggests suspend when a zone VM has run this many days; nothing is ever suspended for it
 # Profiles the mock knows, as a project's config.yml asks for them (approved like any rule). The
-# provider names the sign-in page when the profile is approved: Desk opens only that page, only
-# over https, and only when the person types `sdesk login` (or presses "Sign in" in Desk).
+# provider names the sign-in host, and the approval shows it (`signin`). At `sdesk login` the
+# gateway hands Desk the page (`url`): Desk opens it only over https, only on the approved host,
+# and only because the person asked (`sdesk login`, or "Sign in" in Desk).
 # Which account and role each maps to is each person's: gateway settings that Desk keeps.
 PROFILES = {
     "bedrock": {"provider": "aws", "zone": "sandbox", "allow": "bedrock:InvokeModel on anthropic.claude-*",
-                "signin": "https://example.awsapps.com/start"},
+                "signin": "example.awsapps.com", "url": "https://example.awsapps.com/start"},
     "dev-a": {"provider": "aws", "zone": "trusted", "allow": "s3:PutObject on shop-site/*",
-              "signin": "https://example.awsapps.com/start"},
+              "signin": "example.awsapps.com", "url": "https://example.awsapps.com/start"},
     "legacy": {"provider": "aws", "zone": "trusted", "allow": "s3:GetObject on old-site/*",
-               "signin": "http://192.0.2.10/start"},
+               "signin": "192.0.2.10", "url": "http://192.0.2.10/start"},
+    "drift": {"provider": "aws", "zone": "trusted", "allow": "s3:GetObject on drift-site/*",
+              "signin": "example.awsapps.com", "url": "https://login.example.net/start"},
 }
 SSO_HOURS = 8       # an SSO session; the mock's clock moves in days, so any `mock wait` ends it
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
@@ -382,9 +385,7 @@ def rule_lines(config):
     for n, s in sorted(config.get("secrets", {}).items()):
         lines.append("secret  %s -> %s (%s)" % (n, s["to"], s["zone"]))
     for n, r in sorted(config.get("profiles", {}).items()):
-        lines.append("profile %s (%s, %s): %s" % (n, r["provider"], r["zone"], r["allow"]))
-    for n, r in sorted(config.get("mcp", {}).items()):
-        lines.append("mcp     %s -> %s (%s)" % (n, r["url"], r["zone"]))
+        lines.append("profile %s (%s, %s, sign-in %s): %s" % (n, r["provider"], r["zone"], r["signin"], r["allow"]))
     return lines
 
 
@@ -1581,10 +1582,14 @@ def cmd_login(st, args):
         raise Refuse("%s: uses keys, not a sign-in" % prof, "sdesk secret set %s.keys" % prof)
     if "role" not in own:
         raise Refuse("%s: no role" % prof, "sdesk config profiles.%s.role <arn>" % prof)
-    url = PROFILES[prof]["signin"]
-    host = re.sub(r"^https://", "", url).split("/")[0]
-    if not url.startswith("https://") or re.match(r"^[\d.]+$|^\[", host):
-        raise Refuse("%s: the sign-in page is not https with a host name (%s); nothing opened" % (prof, url))
+    url = PROFILES[prof]["url"]                 # the page the gateway hands over now
+    named = next(p["approved"]["config"]["profiles"][prof]["signin"] for p in st["projects"].values()
+                 if prof in approved_profiles(p))
+    host = re.sub(r"^[a-z]+://", "", url).split("/")[0]
+    if not url.startswith("https://"):
+        raise Refuse("%s: the sign-in page is not https (%s); nothing opened" % (prof, url))
+    if host != named:
+        raise Refuse("%s: the sign-in page is not on the approved host %s (%s); nothing opened" % (prof, named, url))
     say("%s/#/device?user_code=WDQB-XLRT" % url, "(mock) browser opened")
     st["gw"]["signed_in"][prof] = st["day"]
     st["noticed"] = [n for n in st["noticed"] if not n[1].startswith("profile %s:" % prof)]
@@ -1668,7 +1673,8 @@ def mock_edit(st, args):
     elif what == "--profile":
         if value not in PROFILES:
             raise Refuse("(mock) no profile %s: %s" % (value, ", ".join(PROFILES)))
-        cfg.setdefault("profiles", {})[value] = {k: v for k, v in PROFILES[value].items() if k != "signin"}
+        # the provider adds the sign-in host it names; the person sees it in the approval
+        cfg.setdefault("profiles", {})[value] = {k: v for k, v in PROFILES[value].items() if k != "url"}
         done = "%s: + profiles: %s" % (RULES_FILE, value)
     elif what == "--key":
         cfg[value] = "on"
@@ -2087,6 +2093,8 @@ def run(args):
 # their output; test_mock.py checks that the two agree.
 
 GIT = "git@git.example.com:team/"
+# TODO: work services and their data sets (each data set lists the projects that can see it; only a
+# person's approval adds one; writes are recorded with the writer). See "Not in the mock yet" in README.in.md.
 JOURNEYS = [
     ("1. Install", [
         ("$ sdesk setup", ""),

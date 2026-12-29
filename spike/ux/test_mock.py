@@ -246,7 +246,7 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("mock in shop.trusted ./deploy.sh"), (1, "deploy.sh: no credentials"))      # no profile, nothing asked
         self.sv("mock edit shop --profile dev-a")
         self.assertEqual(self.sv("mock in shop.trusted ./deploy.sh"), (1, "deploy.sh: no credentials"))      # not approved yet
-        self.assertIn("+profile dev-a (aws, trusted): s3:PutObject on shop-site/*", self.sv("approve shop", "y")[1])
+        self.assertIn("+profile dev-a (aws, trusted, sign-in example.awsapps.com): s3:PutObject on shop-site/*", self.sv("approve shop", "y")[1])
         code, out = self.sv("mock in shop.trusted ./deploy.sh")                                              # no values of this person
         self.assertEqual(code, 1)
         self.assertIn("sekimore-gw: profile dev-a: no role\n(mock) host notice: shop: profile dev-a: no role: "
@@ -802,17 +802,23 @@ class Mock(unittest.TestCase):
         self.assertIn("profile bedrock: sign-in expired: sdesk login bedrock", out)
         self.assertNotIn("browser", out + self.sv("status")[1])
 
-    def test_login_opens_only_an_https_page_with_a_host_name_for_an_approved_profile(self):
+    def test_login_opens_only_an_https_page_on_the_approved_host(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|y|v")
         self.assertEqual(self.sv("login legacy"), (1, "error: legacy: no approved project uses this profile\nhint: sdesk status"))
         self.sv("mock edit shop --profile legacy")
-        self.sv("approve shop", "y")
+        self.sv("mock edit shop --profile drift")
+        self.assertIn("+profile drift (aws, trusted, sign-in example.awsapps.com):", self.sv("approve shop", "y")[1])
         self.assertEqual(self.sv("login legacy"), (1, "error: legacy: no role\nhint: sdesk config profiles.legacy.role <arn>"))
         self.sv("config profiles.legacy.role arn:aws:iam::111122223333:role/old")
-        code, out = self.sv("login legacy")
-        self.assertEqual(code, 1)
-        self.assertEqual(out, "error: legacy: the sign-in page is not https with a host name (http://192.0.2.10/start); nothing opened")
-        self.assertIn("not signed in", self.sv("status shop")[1])
+        self.sv("config profiles.drift.role arn:aws:iam::111122223333:role/drift")
+        self.assertEqual(self.sv("login legacy"),
+                         (1, "error: legacy: the sign-in page is not https (http://192.0.2.10/start); nothing opened"))
+        self.assertEqual(self.sv("login drift"),         # https, but not the host shown at approval
+                         (1, "error: drift: the sign-in page is not on the approved host example.awsapps.com "
+                             "(https://login.example.net/start); nothing opened"))
+        status = self.sv("status shop")[1]
+        self.assertIn("profile legacy: not signed in", status)
+        self.assertIn("profile drift: not signed in", status)
 
     def test_approve_asks_the_rules_and_the_dockerfile_separately(self):
         out = self.sv("clone git@git.example.com:team/shop.git", "y|n|v")[1]

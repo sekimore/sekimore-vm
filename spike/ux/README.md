@@ -975,13 +975,16 @@ profiles:
     allow: "s3:PutObject on shop-site/*"
 ```
 
+The provider adds the sign-in host it uses, and the approval shows it. `sdesk login` opens a
+page only on that host.
+
 ```console
 $ mock edit shop --profile dev-a
 (mock) shop: .sekimore/config.yml: + profiles: dev-a
 $ sdesk approve shop
 --- shop: approved 7e83e1a
 +++ shop: .sekimore/config.yml
-+profile dev-a (aws, trusted): s3:PutObject on shop-site/*
++profile dev-a (aws, trusted, sign-in example.awsapps.com): s3:PutObject on shop-site/*
 approve the rules? [y/N] y
 shop.trusted:/work$ ./deploy.sh
 deploy.sh: no credentials
@@ -998,7 +1001,7 @@ $ sdesk login dev-a
 https://example.awsapps.com/start/#/device?user_code=WDQB-XLRT
 (mock) browser opened
 $ sdesk config --show-origin shop profile
-project:.sekimore/config.yml@e5c5a3b  profile.dev-a=trusted: s3:PutObject on shop-site/*
+project:.sekimore/config.yml@714b393  profile.dev-a=trusted: s3:PutObject on shop-site/*
 gateway settings [profiles.dev-a]     profile.dev-a.role=arn:aws:iam::111122223333:role/shop-deploy
 ```
 
@@ -1026,7 +1029,7 @@ is fine and even with `--yes`. Declining leaves the old rules running and approv
 $ mock edit shop --secret-to npm_token=api.example.net
 (mock) shop: .sekimore/config.yml: secrets: npm_token: to: api.example.net
 $ sdesk approve shop
---- shop: approved e5c5a3b
+--- shop: approved 714b393
 +++ shop: .sekimore/config.yml
 -secret  npm_token -> registry.npmjs.org (sandbox)
 +allow   api.example.net
@@ -1035,7 +1038,7 @@ $ sdesk approve shop
 approve the rules? [y/N] y
 send npm_token to api.example.net? [y/N] n
 $ sdesk approve shop
---- shop: approved e5c5a3b
+--- shop: approved 714b393
 +++ shop: .sekimore/config.yml
 -secret  npm_token -> registry.npmjs.org (sandbox)
 +allow   api.example.net
@@ -1114,9 +1117,9 @@ shop.sandbox:/work$
 $ mock edit shop --profile bedrock
 (mock) shop: .sekimore/config.yml: + profiles: bedrock
 $ sdesk approve shop
---- shop: approved 46b24b9
+--- shop: approved a9a25e2
 +++ shop: .sekimore/config.yml
-+profile bedrock (aws, sandbox): bedrock:InvokeModel on anthropic.claude-*
++profile bedrock (aws, sandbox, sign-in example.awsapps.com): bedrock:InvokeModel on anthropic.claude-*
 approve the rules? [y/N] y
 $ sdesk config profiles.bedrock.role arn:aws:iam::111122223333:role/model-user
 shop.sandbox:/work$ ./ask-model.sh
@@ -1184,14 +1187,14 @@ trusted  tool   stopped
 
 ```console
 $ sekimore-gw status shop.trusted
-rules 5471183
+rules 3a3fc05
 profile dev-a: sign-in expired
 $ sekimore-gw approve shop.sandbox
 error: this gateway is run by sdesk: changes go through it
 hint: sdesk approve shop
 $ sekimore-gw log -n 3
-day 9  shop.sandbox  rules 5471183 approved
-day 9  shop.trusted  rules 5471183 approved
+day 9  shop.sandbox  rules 3a3fc05 approved
+day 9  shop.trusted  rules 3a3fc05 approved
 day 9  sign-in  profile bedrock signed in
 ```
 

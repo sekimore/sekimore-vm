@@ -588,6 +588,9 @@ profiles:
     allow: "s3:PutObject on shop-site/*"
 ```
 
+The provider adds the sign-in host it uses, and the approval shows it. `sdesk login` opens a
+page only on that host.
+
 <<15:3-5>>
 
 The request failed where the caller sees it, and the host got one notice. Setting the role and
