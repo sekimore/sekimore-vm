@@ -215,13 +215,34 @@ wire_restart() {
   else
     hres wire.restart FAIL "sandbox does not reach gw-a after the restart (poweroff to ssh $((_t2 - _t0))s, wires again $((_t3 - _t2))s)"
   fi
-  # the swap detector: the domain allowed on wire b only
-  _s=$(in_sandbox "curl -s -m 15 -o /dev/null -w '%{http_code}' https://${TRUSTED_ONLY:-www.debian.org}/" | tr -d '\r\n')
-  _t=$(in_trusted "curl -s -m 15 -o /dev/null -w '%{http_code}' https://${TRUSTED_ONLY:-www.debian.org}/" | tr -d '\r\n')
+  # wire b too (the wait above is for wire a only): trusted reaches gw-b
+  _tb=no; _i=0
+  while [ $_i -lt 30 ]; do
+    in_trusted "ping -c 1 -W 1 10.100.2.1" >/dev/null 2>&1 && { _tb="yes, $(( $(date +%s) - _t0 ))s after the poweroff"; break; }
+    _i=$((_i + 1))
+  done
+  # the swap detector: the domain allowed on wire b only (trusted's tried up to 3 times: the first
+  # request after a restart may still find gw-b's proxy or resolver starting)
+  _u=https://${TRUSTED_ONLY:-www.debian.org}/
+  _s=$(in_sandbox "curl -s -m 15 -o /dev/null -w '%{http_code}' $_u" | tr -d '\r\n')
+  _tt=; _n=0
+  while [ $_n -lt 3 ]; do
+    _n=$((_n + 1))
+    _t=$(in_trusted "curl -s -m 15 -o /dev/null -w '%{http_code}' $_u" | tr -d '\r\n')
+    _tt="$_tt${_tt:+ }'$_t'"
+    case $_t in [23]*) break ;; esac
+    sleep 5
+  done
   _a=$(in_sandbox "curl -s -m 15 -o /dev/null -w '%{http_code}' https://pypi.org/" | tr -d '\r\n')
   case "$_s:$_t:$_a" in
-    000:[23]*:[23]*) hres wire.restart.same-wires PASS "after the restart: ${TRUSTED_ONLY:-www.debian.org} (wire b only) from trusted $_t, from sandbox blocked; pypi.org from sandbox $_a" ;;
-    *) hres wire.restart.same-wires FAIL "after the restart: ${TRUSTED_ONLY:-www.debian.org} from sandbox '$_s' (want 000), from trusted '$_t'; pypi.org from sandbox '$_a'" ;;
+    000:[23]*:[23]*) hres wire.restart.same-wires PASS "after the restart: ${TRUSTED_ONLY:-www.debian.org} (wire b only) from trusted $_t (tries: $_tt), from sandbox blocked; pypi.org from sandbox $_a; trusted reaches gw-b: $_tb" ;;
+    *)
+      _dg=
+      if [ "$CABLE" = vsock ]; then
+        _dg="; relay b (gw, zone connected; connects): $(relay_stat b a_connected b_connected connects); gw forwarder: $(in_gw "cat /run/sekivm/fwd-wire-b.state" 2>/dev/null | tr -d '\r\n'); zone forwarder: $(rsh spike-zone "cat /run/sekivm/fwd-wire-b.state" 2>/dev/null | tr -d '\r\n')"
+      fi
+      _dg="$_dg; trusted's resolver: $(in_trusted "getent hosts ${TRUSTED_ONLY:-www.debian.org}" 2>&1 | head -n 1 | cut -c1-80)"
+      hres wire.restart.same-wires FAIL "after the restart: ${TRUSTED_ONLY:-www.debian.org} from sandbox '$_s' (want 000), from trusted $_tt; pypi.org from sandbox '$_a'; trusted reaches gw-b: $_tb$_dg" ;;
   esac
   [ "$CABLE" = vsock ] && return
   _p=$(spare_ping)
