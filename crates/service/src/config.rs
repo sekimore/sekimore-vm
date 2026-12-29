@@ -6,10 +6,11 @@
 //!   api\api.sock         the REST API; api\daemon.lock, one daemon per user
 //!   run\                 only the VMs' vsock sockets: a guest can connect to any <base>_<port>
 //!                        that has a listener, so nothing else may listen here
-//!   log\                 openvmm's stdout and stderr, the serial consoles, the relays
+//!   log\                 openvmm's stdout and stderr, the serial consoles, the daemon's log
+//!                        (with the relays' lines; the relays run in the daemon)
 //!   vm\<vm>\disk.raw     the disks (SEKIMORE_VM_DISKS for another folder)
-//!   bin\                 openvmm.exe, MSVM.fd, sekivm-cable.exe unless named by
-//!                        SEKIMORE_VM_OPENVMM, SEKIMORE_VM_FIRMWARE, SEKIMORE_VM_CABLE
+//!   bin\                 openvmm.exe and MSVM.fd unless named by SEKIMORE_VM_OPENVMM and
+//!                        SEKIMORE_VM_FIRMWARE
 //! ```
 //!
 //! The directories `api`, `run` and `log` are open to the user only.
@@ -68,7 +69,6 @@ pub struct Paths {
     pub home: PathBuf,
     pub openvmm: PathBuf,
     pub firmware: PathBuf,
-    pub cable: PathBuf,
     pub disks: PathBuf,
 }
 
@@ -100,7 +100,6 @@ impl Paths {
         Some(Paths {
             openvmm: get("SEKIMORE_VM_OPENVMM").unwrap_or_else(|| bin.join(exe("openvmm"))),
             firmware: get("SEKIMORE_VM_FIRMWARE").unwrap_or_else(|| bin.join("MSVM.fd")),
-            cable: get("SEKIMORE_VM_CABLE").unwrap_or_else(|| bin.join(exe("sekivm-cable"))),
             disks: get("SEKIMORE_VM_DISKS").unwrap_or_else(|| home.join("vm")),
             home,
         })
@@ -127,9 +126,7 @@ impl Paths {
     }
     /// Where a guest's connect to host port `port` arrives (a relay binds it).
     pub fn vsock_port(&self, vm: &str, port: u32) -> PathBuf {
-        let mut s = self.vsock(vm).into_os_string();
-        s.push(format!("_{port}"));
-        PathBuf::from(s)
+        sekimore_vm_cable::hybrid_port_path(&self.vsock(vm), port)
     }
     pub fn disk(&self, vm: &str) -> PathBuf {
         self.disks.join(vm).join("disk.raw")
@@ -141,14 +138,8 @@ impl Paths {
     pub fn vmm_log(&self, vm: &str) -> PathBuf {
         self.log_dir().join(format!("{vm}-openvmm.log"))
     }
-    pub fn relay_stats(&self, wire: &str) -> PathBuf {
-        self.log_dir().join(format!("relay-{wire}.json"))
-    }
-    pub fn relay_log(&self, wire: &str) -> PathBuf {
-        self.log_dir().join(format!("relay-{wire}.err"))
-    }
 
-    /// Every socket path the daemon and its children use, to check their length up front.
+    /// Every socket path the daemon and OpenVMM use, to check their length up front.
     pub fn socket_paths(&self) -> Vec<PathBuf> {
         let mut v = vec![self.api_socket()];
         for vm in VMS {
@@ -212,13 +203,11 @@ mod tests {
             ("SEKIMORE_VM_HOME", "/h"),
             ("SEKIMORE_VM_OPENVMM", "/o/openvmm.exe"),
             ("SEKIMORE_VM_FIRMWARE", "/f/MSVM.fd"),
-            ("SEKIMORE_VM_CABLE", "/c/sekivm-cable.exe"),
             ("SEKIMORE_VM_DISKS", "/d"),
         ])
         .unwrap();
         assert_eq!(p.openvmm, PathBuf::from("/o/openvmm.exe"));
         assert_eq!(p.firmware, PathBuf::from("/f/MSVM.fd"));
-        assert_eq!(p.cable, PathBuf::from("/c/sekivm-cable.exe"));
         assert_eq!(p.disk("zone"), PathBuf::from("/d/zone/disk.raw"));
     }
 

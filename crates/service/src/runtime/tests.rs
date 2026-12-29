@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::WireDef;
-use crate::relay::RelayStats;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -42,6 +41,26 @@ impl sekimore_vm_vmm::VmProcess for FakeProc {
     }
 }
 
+/// A relay: running until stopped (`killed`) or marked dead (`exited`).
+struct FakeRelay(Arc<StdMutex<ProcState>>);
+
+impl Relay for FakeRelay {
+    fn running(&self) -> bool {
+        self.0.lock().unwrap().exited.is_none()
+    }
+    fn stats(&self) -> sekimore_vm_cable::Stats {
+        let mut s = sekimore_vm_cable::Stats::default();
+        s.ends[0].connected = true;
+        s.ends[1].connected = true;
+        s
+    }
+    fn stop(&mut self) {
+        let mut s = self.0.lock().unwrap();
+        s.killed = true;
+        s.exited.get_or_insert(1);
+    }
+}
+
 #[derive(Default)]
 struct World {
     calls: Vec<String>,
@@ -52,7 +71,8 @@ struct World {
     verify_error: Option<String>,
     /// this VM's openvmm exits during boot
     crash_on_boot: Option<String>,
-    relay_exits: bool,
+    /// the relay cannot bind its sockets
+    relay_fails: bool,
     /// guests power off when asked
     poweroff_works: bool,
     quit_works: bool,
@@ -94,8 +114,7 @@ impl Fake {
             exits_on_quit: w.quit_works,
             ..Default::default()
         }));
-        if w.crash_on_boot.as_deref() == Some(name) || (name.starts_with("relay") && w.relay_exits)
-        {
+        if w.crash_on_boot.as_deref() == Some(name) {
             st.lock().unwrap().exited = Some(3);
         }
         let pid = 100 + w.procs.len() as u32;
@@ -132,16 +151,15 @@ impl Host for Fake {
         self.w().calls.push(format!("start {}", spec.name));
         Ok(self.add_proc(&spec.name))
     }
-    fn start_relay(&self, w: &WireDef) -> Result<Proc, String> {
+    fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
         self.w().calls.push(format!("relay {}", w.name));
-        Ok(self.add_proc(&format!("relay-{}", w.name)))
-    }
-    fn relay_stats(&self, _: &WireDef) -> Option<RelayStats> {
-        Some(RelayStats {
-            a_connected: true,
-            b_connected: true,
-            ..Default::default()
-        })
+        if self.w().relay_fails {
+            return Err(format!("relay for wire {}: address in use", w.name));
+        }
+        let p = self.add_proc(&format!("relay-{}", w.name));
+        let st = self.proc(&format!("relay-{}", w.name));
+        drop(p);
+        Ok(Box::new(FakeRelay(st)))
     }
     fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
         let mut w = self.0.lock().unwrap();
@@ -188,7 +206,6 @@ fn fast() -> Timing {
         ctl: Duration::from_millis(200),
         poweroff: Duration::from_millis(50),
         quit: Duration::from_millis(50),
-        relay_settle: Duration::from_millis(1),
         poll: Duration::from_millis(1),
         probe: Duration::from_millis(1),
     }
@@ -270,8 +287,8 @@ fn a_vmm_that_exits_during_boot_fails_up_and_takes_the_rest_down() {
 }
 
 #[test]
-fn a_relay_that_exits_fails_up_before_any_vm() {
-    let f = Fake::new(|w| w.relay_exits = true);
+fn a_relay_that_cannot_listen_fails_up_before_any_vm() {
+    let f = Fake::new(|w| w.relay_fails = true);
     let svc = Service::new(f.clone(), fast());
     let e = svc.up().unwrap_err();
     assert!(

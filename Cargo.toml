@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/api", "crates/cli", "crates/proto", "crates/service", "crates/vmm"]
+members = ["crates/api", "crates/cable", "crates/cli", "crates/proto", "crates/service", "crates/vmm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ repository = "https://github.com/sekimore/sekimore-vm"
 
 [workspace.dependencies]
 sekimore-vm-api = { path = "crates/api" }
+sekimore-vm-cable = { path = "crates/cable" }
 sekimore-vm-proto = { path = "crates/proto" }
 sekimore-vm-service = { path = "crates/service" }
 sekimore-vm-vmm = { path = "crates/vmm" }

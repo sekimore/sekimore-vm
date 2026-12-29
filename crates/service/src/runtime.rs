@@ -10,10 +10,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{DaemonInfo, Status, VmState, VmStatus};
+use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::{Verified, VmSpec};
 
 use crate::config::{VMS, WIRES};
-use crate::host::{Host, Proc};
+use crate::host::{Host, Proc, Relay};
 use crate::relay;
 use crate::state::{next, Event};
 
@@ -47,8 +48,6 @@ pub struct Timing {
     pub poweroff: Duration,
     /// After the REPL's quit, for the VMM to exit.
     pub quit: Duration,
-    /// A relay that is still up after this took its sockets.
-    pub relay_settle: Duration,
     pub poll: Duration,
     /// One control-channel probe in `status`.
     pub probe: Duration,
@@ -60,7 +59,6 @@ impl Default for Timing {
             ctl: Duration::from_secs(300),
             poweroff: Duration::from_secs(60),
             quit: Duration::from_secs(10),
-            relay_settle: Duration::from_secs(1),
             poll: Duration::from_secs(2),
             probe: Duration::from_secs(3),
         }
@@ -118,7 +116,7 @@ impl<H: Host> Drop for Release<'_, H> {
 struct Inner {
     phase: Phase,
     vms: Vec<Vm>,
-    relays: Vec<Option<Proc>>,
+    relays: Vec<Option<Box<dyn Relay>>>,
     verified: Option<Verified>,
 }
 
@@ -193,17 +191,11 @@ impl<H: Host> Service<H> {
             .clean()
             .map_err(|e| format!("clearing the run directory: {e}"))?;
         for (i, w) in WIRES.iter().enumerate() {
-            let p = self.host.start_relay(w)?;
-            self.lock().relays[i] = Some(p);
+            let r = self.host.start_relay(w)?;
+            self.lock().relays[i] = Some(r);
         }
-        std::thread::sleep(self.timing.relay_settle);
         {
             let mut g = self.lock();
-            for (i, w) in WIRES.iter().enumerate() {
-                if let Some(Some(code)) = g.relays[i].as_mut().and_then(|p| p.try_wait().ok()) {
-                    return Err(format!("the relay for wire {} exited with {code}", w.name));
-                }
-            }
             for i in 0..g.vms.len() {
                 let p = self.host.start_vm(&verified, &g.vms[i].spec)?;
                 g.vms[i].proc = Some(p);
@@ -303,8 +295,8 @@ impl<H: Host> Service<H> {
             };
         }
         for r in g.relays.iter_mut() {
-            if let Some(mut p) = r.take() {
-                let _ = p.kill();
+            if let Some(mut r) = r.take() {
+                r.stop();
             }
         }
         g.verified = None;
@@ -341,7 +333,7 @@ impl<H: Host> Service<H> {
 
 impl<H: Host> Api for Service<H> {
     fn status(&self) -> Status {
-        let (mut vms, relays_up): (Vec<VmStatus>, Vec<bool>) = {
+        let (mut vms, relays): (Vec<VmStatus>, Vec<Option<Stats>>) = {
             let mut g = self.lock();
             let busy = g.phase == Phase::Busy;
             for vm in g.vms.iter_mut() {
@@ -365,8 +357,8 @@ impl<H: Host> Api for Service<H> {
                 .collect();
             let relays = g
                 .relays
-                .iter_mut()
-                .map(|r| r.as_mut().is_some_and(|p| matches!(p.try_wait(), Ok(None))))
+                .iter()
+                .map(|r| r.as_ref().filter(|r| r.running()).map(|r| r.stats()))
                 .collect();
             (vms, relays)
         };
@@ -380,11 +372,8 @@ impl<H: Host> Api for Service<H> {
         }
         let wires = WIRES
             .iter()
-            .zip(relays_up)
-            .map(|(w, up)| {
-                let st = if up { self.host.relay_stats(w) } else { None };
-                relay::wire_status(w.name, w.port, up, st.as_ref())
-            })
+            .zip(relays)
+            .map(|(w, st)| relay::wire_status(w.name, w.port, st.is_some(), st.as_ref()))
             .collect();
         Status {
             daemon: Some(self.info.clone()),
@@ -402,8 +391,8 @@ impl<H: Host> Api for Service<H> {
             }
             let relays_up = g
                 .relays
-                .iter_mut()
-                .all(|r| r.as_mut().is_some_and(|p| matches!(p.try_wait(), Ok(None))));
+                .iter()
+                .all(|r| r.as_ref().is_some_and(|r| r.running()));
             if relays_up && g.vms.iter().all(|v| v.state == VmState::Running) {
                 g.phase = Phase::Idle;
                 drop(g);
