@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use sekimore_vm_proto::frame::{append_frame, Decoder, FrameError, HDR_LEN, MAX_FRAME};
+use sekimore_vm_proto::frame::{append_frame, Decoder, FrameError, HDR_LEN, KEEPALIVE, MAX_FRAME};
 
 use crate::ready;
 use crate::sock::{Listener, Stream};
@@ -42,6 +42,9 @@ pub struct Config {
     /// How soon a reader or writer that waits on its socket notices that its connection was
     /// replaced or the relay stopped (a read timeout on Unix, a `WSAPoll` timeout on Windows).
     pub tick: Duration,
+    /// A connection that was written nothing for this long is sent a keepalive. The guest's
+    /// forwarder drops a stream that carried nothing for 3 s.
+    pub keepalive: Duration,
 }
 
 impl Default for Config {
@@ -51,6 +54,7 @@ impl Default for Config {
             stall: Duration::from_millis(100),
             batch_max: 256 << 10,
             tick: Duration::from_millis(100),
+            keepalive: Duration::from_secs(1),
         }
     }
 }
@@ -251,6 +255,10 @@ impl Shared {
 
     /// Queues a frame from `end` for the other end, or drops it.
     fn forward(&self, end: usize, f: &[u8]) {
+        if f.is_empty() {
+            // a keepalive: it kept this end's stream alive, and goes no further
+            return;
+        }
         let queued = match self.current(1 - end) {
             Some(dst) => dst.push(f, self.cfg.queue_max, self.cfg.stall),
             None => false,
@@ -343,24 +351,44 @@ impl Shared {
     fn write_loop(&self, end: usize, link: &Arc<Link>, mut w: Stream) {
         let dir = &self.dirs[1 - end];
         let mut batch = Vec::with_capacity(self.cfg.batch_max + HDR_LEN + MAX_FRAME);
+        // each connection has its own writer, so an end that does not read delays only its own
+        // keepalives, never the other end's
+        let mut last = Instant::now();
         loop {
             batch.clear();
             let (n, bytes) = {
                 let mut q = lock(&link.queue);
                 while q.frames.is_empty() && !q.closed {
-                    q = link.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                    let left =
+                        (last + self.cfg.keepalive).saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    q = link
+                        .ready
+                        .wait_timeout(q, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
                 }
                 if q.closed {
                     break;
                 }
-                q.take(&mut batch, self.cfg.batch_max)
+                if q.frames.is_empty() {
+                    batch.extend_from_slice(&KEEPALIVE);
+                    (0, 0)
+                } else {
+                    q.take(&mut batch, self.cfg.batch_max)
+                }
             };
             link.room.notify_all();
             match self.send_all(&mut w, &batch, link) {
                 Ok(()) => {
-                    dir.frames.fetch_add(n, Ordering::Relaxed);
-                    dir.bytes.fetch_add(bytes, Ordering::Relaxed);
-                    dir.writes.fetch_add(1, Ordering::Relaxed);
+                    last = Instant::now();
+                    if n > 0 {
+                        dir.frames.fetch_add(n, Ordering::Relaxed);
+                        dir.bytes.fetch_add(bytes, Ordering::Relaxed);
+                        dir.writes.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Err(e) => {
                     dir.dropped.fetch_add(n, Ordering::Relaxed);
