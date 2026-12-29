@@ -92,9 +92,15 @@ check "ping again after the forwarder restarts" 'wait_ping'
 check "relay counted a second zone connect" 'sleep 1.2; docker exec $P-relay cat /s/relay.json | grep -q "\"connects\":\[1,2\]"'
 
 echo "== restart the relay"
+zone_connects() { docker exec $P-zone sed -n 's/.* connects=\([0-9]*\) .*/\1/p' /run/sekivm/fwd.state; }
 docker exec $P-relay pkill -f 'sekivm-cable relay'
 sleep 1
 check "no ping while the relay is down" '! ping_ok'
+# chop accepts the zone's connect and closes it when the relay is gone, as vfkit does on macOS:
+# the forwarder must back off, not redial at once
+c0=$(zone_connects); sleep 4; c1=$(zone_connects)
+echo "INFO  the zone's forwarder connected $((c1 - c0)) times in 4 s with nothing behind chop"
+check "the zone's forwarder backs off when its stream is closed at once (at most 8 connects in 4 s)" '[ $((c1 - c0)) -le 8 ]'
 start_relay
 check "both forwarders redial; ping again" 'wait_ping'
 measure rows2.txt -idle 0 -udp-rates 100M -xfer-bytes 67108864 >/dev/null; rc=$?

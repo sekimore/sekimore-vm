@@ -1,7 +1,8 @@
 // chop: a test-only stand-in for the vsock hop between a guest's forwarder and the relay. It
 // listens on one unix socket, dials another per connection, and copies both ways in random
 // pieces (1 byte up to 64 KiB, some with a short pause), so frames and their length headers
-// arrive split as a vsock stream may deliver them.
+// arrive split as a vsock stream may deliver them. When the dial fails it closes the accepted
+// connection, as vfkit does on macOS when no relay listens.
 //
 //	chop <listen path> <target path>
 package main

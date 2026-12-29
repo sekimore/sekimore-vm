@@ -146,8 +146,80 @@ class Topology(unittest.TestCase):
             self.assertIn("/opt/spike/wire/wire-attack.py", zone)
             # the env file is one of the base64 contents
             envs = [base64.b64decode(c).decode() for c in re.findall(r'"content": "([A-Za-z0-9+/=]{8,})"', zone)]
-            self.assertTrue(any("ZONE_CT_EXTRA='python3'" in e and "ZONE_CHECKS='0'" in e for e in envs))
+            self.assertTrue(any("ZONE_CT_EXTRA='python3,iperf3'" in e and "ZONE_CHECKS='0'" in e for e in envs))
+            # socketpair cables: no cable-up.sh, the zone VM's bootstrap NIC in its network-config
+            self.assertNotIn("cable-up.sh", zone + gw)
+            with open(os.path.join(d, "vm", "zone", "seed", "network-config")) as f:
+                self.assertIn("lan", json.load(f)["ethernets"])
         del k
+
+
+class Vsock(unittest.TestCase):
+    """CABLE=vsock (Issues #43, #59): no socketpair cables, a vsock port per wire"""
+    ENV = {"WIRE": "1", "ONEVM": "1", "CABLE": "vsock", "SPIKE_WIRES": ""}
+
+    def test_topology(self):
+        k = kit_with(self.ENV)
+        self.assertEqual(k.SPARES, {})
+        self.assertEqual(k.vm_names(), ["gw", "zone"])
+        self.assertEqual([k.cable_port(w) for w in ("a", "b")], [1024, 1026])
+        self.assertEqual(k.cable_wires("gw"), ["a", "b"])
+        self.assertEqual(k.cable_wires("zone"), ["a", "b"])
+        self.assertEqual(k.gw_ends({}, {}), [(k.MAC_WAN, None)])
+        self.assertEqual(dict(k.gw_env("img"))["WIRE_SPARES"], "")
+        for vm in ("gw", "zone"):
+            argv = k.vfkit_argv("vfkit", "/w", vm, [(k.MAC_WAN, None)] if vm == "gw" else [])
+            devs = [argv[i + 1] for i, a in enumerate(argv) if a == "--device"]
+            self.assertEqual([d for d in devs if d.startswith("virtio-net")], ["virtio-net,nat,mac=" + k.MAC_WAN] if vm == "gw" else [])
+            # listen (vfkit's default): no ",connect" on the cable ports
+            self.assertIn("virtio-vsock,port=1024,socketURL=/w/run/cable-%s-a.sock" % vm, devs)
+            self.assertIn("virtio-vsock,port=1026,socketURL=/w/run/cable-%s-b.sock" % vm, devs)
+        out = subprocess.run([sys.executable, KIT, "cables", "--work", "/w"], check=True, stdout=subprocess.PIPE,
+                             env=dict(os.environ, **self.ENV)).stdout.decode()
+        self.assertEqual(out, "a 1024 /w/run/cable-gw-a.sock /w/run/cable-zone-a.sock zone\n"
+                              "b 1026 /w/run/cable-gw-b.sock /w/run/cable-zone-b.sock zone\n")
+
+    def test_socketpair_has_no_cable_ports(self):
+        k = kit_with({"WIRE": "1", "ONEVM": "1", "SPIKE_WIRES": ""})
+        self.assertEqual(k.cable_wires("gw"), [])
+        out = subprocess.run([sys.executable, KIT, "cables", "--work", "/w"], check=True, stdout=subprocess.PIPE,
+                             env=dict(os.environ, WIRE="1", ONEVM="1", SPIKE_WIRES="", CABLE="")).stdout.decode()
+        self.assertEqual(out, "")
+
+    def test_seed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            pub = os.path.join(d, "k.pub")
+            with open(pub, "w") as f:
+                f.write("ssh-ed25519 AAAA test\n")
+            env = dict(os.environ, **self.ENV)
+            env.pop("CABLE_GUEST_BIN", None)
+            r = subprocess.run([sys.executable, KIT, "seed", "--work", d, "--vm", "gw", "--pubkey", pub, "--gw-image", "img"],
+                               env=env, stderr=subprocess.PIPE)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(b"--cable-bin", r.stderr)
+            binf = os.path.join(d, "sekivm-cable")
+            with open(binf, "wb") as f:
+                f.write(b"\x7fELF stand-in")
+            env["CABLE_GUEST_BIN"] = binf
+            for vm in ("gw", "zone"):
+                subprocess.run([sys.executable, KIT, "seed", "--work", d, "--vm", vm, "--pubkey", pub,
+                                "--gw-image", "img", "--hosts", "192.0.2.1", "--listen-port", "1"], check=True, env=env)
+                seed = os.path.join(d, "vm", vm, "seed")
+                with open(os.path.join(seed, "sekivm-cable"), "rb") as f:
+                    self.assertEqual(f.read(), b"\x7fELF stand-in")
+                with open(os.path.join(seed, "user-data")) as f:
+                    ud = json.loads(f.read().split("\n", 1)[1])
+                self.assertEqual(ud["runcmd"][0], ["bash", "/opt/spike/cable-up.sh"])
+                files = {x["path"]: base64.b64decode(x["content"]).decode() for x in ud["write_files"]}
+                self.assertIn("/opt/spike/cable-up.sh", files)
+                cenv = files["/etc/spike/cable.env"]
+                side = "01" if vm == "gw" else "02"
+                addr, boot = ("", "") if vm == "gw" else ("10.100.1.2/24", "10.100.1.1")
+                self.assertIn("CABLE_WIRES='wire-a,1024,02:5e:c0:00:01:%s,%s wire-b,1026,02:5e:c0:00:02:%s,'" % (side, addr, side), cenv)
+                self.assertIn("CABLE_BOOT='%s'" % boot, cenv)
+            with open(os.path.join(d, "vm", "zone", "seed", "network-config")) as f:
+                self.assertEqual(json.load(f)["ethernets"], {})
 
 
 class Probe(unittest.TestCase):

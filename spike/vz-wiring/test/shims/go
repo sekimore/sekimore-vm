@@ -5,6 +5,16 @@ case "$1" in
   version)
     if [ -n "${FAKE_GO_OLD:-}" ]; then echo "go version go1.21.0 linux/arm64"; else echo "go version go1.25.6 linux/arm64"; fi ;;
   build)
+    if [ -f relay.go ]; then
+      # CABLE=vsock: sekivm-cable from spike/win-cable; FAKE_CABLE_RELAY is a real one built for
+      # this Linux host (dry-run.sh), copied for both targets
+      [ "$GOTOOLCHAIN" = local ] && [ "$CGO_ENABLED" = 0 ] && [ "$GOARCH" = arm64 ] || { echo "go: unexpected env"; exit 1; }
+      [ -x "${FAKE_CABLE_RELAY:-}" ] || { echo "go: no FAKE_CABLE_RELAY"; exit 1; }
+      out=
+      while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+      cp "$FAKE_CABLE_RELAY" "$out"
+      exit 0
+    fi
     if [ -n "${FAKE_GO_FAIL:-}" ]; then echo "pkg/rest/vf/balloon.go:9:2: fake compile error"; exit 1; fi
     { grep -q BalloonHandler pkg/rest/rest.go && [ -f pkg/rest/vf/balloon.go ]; } \
       || { grep -q SaveHandler pkg/rest/rest.go && [ -f pkg/rest/vf/save.go ] && [ -f pkg/vf/suspend.go ]; } \

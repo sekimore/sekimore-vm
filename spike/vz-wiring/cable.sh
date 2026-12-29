@@ -1,0 +1,355 @@
+# shellcheck shell=bash
+# The cable rows of WIRE=1 (Issues #43, #59), sourced by run.sh (bash 3.2). Two kinds of cable:
+#   CABLE=socketpair (the default): one socketpair per wire, a virtio-net NIC in each VM.
+#   CABLE=vsock: no NIC for the wires. Each VM's forwarder (guest/cable/cable-up.sh, a TAP per
+#     wire) connects to vsock port 1024 (wire a) or 1026 (wire b) on the host; vfkit dials
+#     run/cable-<vm>-<wire>.sock, where one relay per wire (spike/win-cable's sekivm-cable relay,
+#     built here for macOS) copies frames between the gw VM's end and the zone VM's.
+# The same measurements in both modes, so two runs on one Mac compare (cable.compare):
+#   idle.cpu, cable.ping.a/b, cable.tcp.* (iperf3 from sandbox/trusted to gw-a/gw-b's lan0);
+#   CABLE=vsock also relay.a.link, relay.b.link, relay.bad-frames and relay.restart.
+# Uses run.sh's W R RESULTS TS PY KIT HERE and hres / note / alive / pid_of / is_ours / die,
+# mem.sh's mem_go, wire.sh's in_gw / in_sandbox / in_trusted.
+# shellcheck disable=SC2046,SC2086 # set -- $(...): the fields, split on purpose
+
+CABLE_SRC=$HERE/../win-cable
+CABLE_IDLE=${CABLE_IDLE:-60}
+CABLE_DUR=${CABLE_DUR:-10}
+CABLE_PINGS=${CABLE_PINGS:-200}
+# relay.restart: the wire must carry traffic again within this many seconds of the new relay
+CABLE_RESTART_MAX=${CABLE_RESTART_MAX:-10}
+
+# cable_build: sekivm-cable for this Mac (the relay) and for the guests (linux/arm64), from
+# spike/win-cable with go (on PATH, else the one MEM=1 downloads). CABLE_HOST_BIN and
+# CABLE_GUEST_BIN name prebuilt ones instead. Exports CABLE_GUEST_BIN for kit.py seed.
+cable_build() {
+  if [ -n "${CABLE_HOST_BIN:-}" ] || [ -n "${CABLE_GUEST_BIN:-}" ]; then
+    [ -x "${CABLE_HOST_BIN:-}" ] && [ -f "${CABLE_GUEST_BIN:-}" ] \
+      || die "CABLE_HOST_BIN and CABLE_GUEST_BIN must both name a sekivm-cable (this Mac's, executable; linux/arm64)"
+    CABLE_BUILT="prebuilt $CABLE_HOST_BIN, $CABLE_GUEST_BIN"
+  else
+    mkdir -p "$W/bin" || die "cannot create $W/bin"
+    _log=$W/bin/cable-build.log
+    : > "$_log"
+    GO=$(mem_go 2>>"$_log") || die "CABLE=vsock builds sekivm-cable with go 1.25.6+: $(tail -n 1 "$_log") (or set CABLE_HOST_BIN and CABLE_GUEST_BIN)"
+    CABLE_HOST_BIN=$W/bin/sekivm-cable-darwin-arm64
+    CABLE_GUEST_BIN=$W/bin/sekivm-cable-linux-arm64
+    for _t in darwin:"$CABLE_HOST_BIN" linux:"$CABLE_GUEST_BIN"; do
+      # standard library only: no module download; Go's caches under $W (clean removes them)
+      (cd "$CABLE_SRC" && GOPATH="$W/go" GOMODCACHE="$W/go/mod" GOCACHE="$W/go/cache" GOFLAGS=-modcacherw \
+        GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=${_t%%:*} GOARCH=arm64 \
+        "$GO" build -trimpath -ldflags=-s -o "${_t#*:}" .) >> "$_log" 2>&1 \
+        || die "go build of sekivm-cable for ${_t%%:*}/arm64 failed: $(tail -n 1 "$_log" | cut -c1-160) (log: $_log)"
+    done
+    CABLE_BUILT="built from spike/win-cable with $("$GO" version 2>/dev/null | awk '{ print $3 }')"
+  fi
+  export CABLE_GUEST_BIN
+  hres prereq.cable INFO "CABLE=vsock: wires a and b over vsock ports 1024 and 1026, a relay per wire on this Mac; sekivm-cable $CABLE_BUILT (guest sha256 $(shasum -a 256 "$CABLE_GUEST_BIN" | cut -c1-12))"
+}
+
+# cable_lines: "wire port gw-socket far-socket far-vm" per wire (kit.py cables)
+cable_lines() { "$PY" "$KIT" cables --work "$W"; }
+
+# cable_relay_start <wire>: that wire's relay (pid in run/relay-<wire>.pid); 1 when its sockets
+# do not appear
+cable_relay_start() {
+  _l=$(cable_lines | awk -v w="$1" '$1 == w')
+  [ -n "$_l" ] || return 1
+  set -- $_l
+  # a Ctrl-C in the terminal reaches it too (INT: it writes its counters and exits)
+  "$CABLE_HOST_BIN" relay -a "$3" -b "$4" -name-a gw -name-b "$5" -stats "$W/run/relay-$1.json" \
+    >> "$W/run/relay-$1.log" 2>&1 < /dev/null &
+  echo $! > "$W/run/relay-$1.pid"
+  _i=0
+  while { [ ! -S "$3" ] || [ ! -S "$4" ]; } && alive "$(pid_of "relay-$1")" && [ $_i -lt 50 ]; do sleep 0.1; _i=$((_i + 1)); done
+  [ -S "$3" ] && [ -S "$4" ]
+}
+
+# cable_start: every wire's relay, before the VMs start (run.sh step 4)
+cable_start() {
+  _ok=''; _bad=
+  for _x in $(cable_lines | awk '{ print $1 }'); do
+    if cable_relay_start "$_x"; then _ok="$_ok $_x (pid $(pid_of "relay-$_x"))"
+    else _bad="$_bad $_x: $(tail -n 1 "$W/run/relay-$_x.log" 2>/dev/null)"; fi
+  done
+  if [ -n "$_bad" ]; then hres relay.start FAIL "relays not listening:$_bad"; return 1; fi
+  hres relay.start PASS "listening on run/cable-gw-<wire>.sock and run/cable-zone-<wire>.sock: wires$_ok"
+}
+
+# cable_stop: every relay (stop_vms, after the vfkits); INT: it writes its counters, then exits
+cable_stop() {
+  for _f in "$W"/run/relay-*.pid; do
+    [ -f "$_f" ] || continue
+    _p=$(cat "$_f")
+    if is_ours "$_p" "sekivm-cable.* relay"; then
+      kill -INT "$_p" 2>/dev/null
+      _i=0; while alive "$_p" && [ $_i -lt 10 ]; do sleep 0.5; _i=$((_i + 1)); done
+      alive "$_p" && kill -KILL "$_p" 2>/dev/null
+    fi
+    rm -f "$_f"
+  done
+  return 0
+}
+
+# relay_stat <wire> <field...>: fields of run/relay-<wire>.json, space-separated ("?" if none;
+# a list as a/b: connects is gw/zone)
+relay_stat() {
+  _rf=$W/run/relay-$1.json; shift
+  "$PY" -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    d = {}
+v = [d.get(k, "?") for k in sys.argv[2:]]
+print(" ".join("/".join(map(str, x)) if isinstance(x, list) else str(x).lower() for x in v))' "$_rf" "$@"
+}
+
+# cpu_secs <pid>: the process's CPU time (user + system) in seconds; empty if gone. ps prints
+# M:SS.ss on macOS, [DD-]HH:MM:SS with procps
+cpu_secs() {
+  [ -n "$1" ] || return 0
+  ps -o time= -p "$1" 2>/dev/null | awk 'NF {
+    t = $1; d = 0
+    if (index(t, "-")) { d = substr(t, 1, index(t, "-") - 1); t = substr(t, index(t, "-") + 1) }
+    n = split(t, a, ":"); s = 0
+    for (i = 1; i <= n; i++) s = s * 60 + a[i]
+    printf "%.2f\n", s + d * 86400 }'
+}
+
+# cable_procs: "name pid" of the processes whose CPU the rows add up: each VM's vfkit (in
+# CABLE=vsock it also proxies the vsock streams), each VM's VirtualMachine process (the vz
+# devices, virtio-net among them) and the relays
+cable_procs() {
+  for _v in gw zone; do
+    _p=$(pid_of "$_v"); alive "$_p" && echo "vfkit-$_v $_p"
+    _p=$(cat "$W/run/$_v.xpc" 2>/dev/null); alive "$_p" && echo "vm-$_v $_p"
+  done
+  for _f in "$W"/run/relay-*.pid; do
+    [ -f "$_f" ] || continue
+    _x=${_f##*/relay-}; _x=${_x%.pid}
+    _p=$(cat "$_f"); alive "$_p" && echo "relay-$_x $_p"
+  done
+  return 0
+}
+# cpu_snap: "name seconds" per process, now
+cpu_snap() { cable_procs | while read -r _n _p; do echo "$_n $(cpu_secs "$_p")"; done; }
+# cpu_diff <before> <after> <wall seconds>: "name N%, ...; total N%" (% of one CPU)
+cpu_diff() {
+  printf '%s\n--\n%s\n' "$1" "$2" | awk -v w="$3" '
+    $0 == "--" { after = 1; next }
+    NF == 2 { if (after) b[$1] = $2; else a[$1] = $2; if (!after) order[++n] = $1 }
+    END {
+      for (i = 1; i <= n; i++) { k = order[i]; if (!(k in b) || w <= 0) continue
+        p = 100 * (b[k] - a[k]) / w; tot += p
+        out = out (out == "" ? "" : ", ") sprintf("%s %.1f%%", k, p) }
+      if (out == "") { print "not sampled"; exit }
+      printf "%s; total %.1f%%\n", out, tot }'
+}
+now() { "$PY" -c 'import time; print("%.2f" % time.time())'; }
+
+# cable_kv <key> <value...>: one line of $R/cable.tsv, what cable.compare reads back
+cable_kv() { _k=$1; shift; printf '%s\t%s\n' "$_k" "$*" >> "$R/cable.tsv"; }
+
+# cable_ping <wire> <n> <hook>: pings from the wire's container to its gateway
+cable_ping() {
+  _o=$("$3" "ping -c $CABLE_PINGS -i 0.05 -W 1 10.100.$2.1" 2>&1)
+  _st=$(echo "$_o" | "$PY" -c '
+import re, sys
+t = sorted(float(x) for x in re.findall(r"time=([0-9.]+) ms", sys.stdin.read()))
+n = int(sys.argv[1])
+if not t:
+    print("none"); sys.exit()
+q = lambda p: t[min(len(t) - 1, int(round(p * (len(t) - 1))))]
+print("%d %d %.3f %.3f %.3f %.3f" % (n, len(t), t[0], q(0.5), q(0.99), t[-1]))' "$CABLE_PINGS")
+  case $_st in
+    none|"") hres "cable.ping.$1" FAIL "no echo reply from 10.100.$2.1: $(echo "$_o" | tail -n 1 | cut -c1-160)"; return ;;
+  esac
+  set -- "$1" "$2" $_st
+  _r=PASS; [ $(( $3 - $4 )) -le 1 ] || _r=FAIL
+  hres "cable.ping.$1" $_r "$4 of $3 echo replies from 10.100.$2.1 (every 50 ms): rtt min $5, p50 $6, p99 $7, max $8 ms"
+  cable_kv "ping.$1.p50" "$6"; cable_kv "ping.$1.p99" "$7"
+}
+
+# cable_iperf <step> <hook> <n> <what> [iperf3 flags]: one iperf3 run from the container to its
+# gateway's lan0, with the host processes' CPU meanwhile
+cable_iperf() {
+  _s=$1 _h=$2 _n=$3 _w=$4; shift 4
+  _c0=$(cpu_snap); _t0=$(now)
+  _o=$("$_h" "timeout $((CABLE_DUR + 30)) iperf3 -c 10.100.$_n.1 -t $CABLE_DUR -f m --connect-timeout 5000 $*" 2>&1)
+  _t1=$(now); _c1=$(cpu_snap)
+  _v=$(echo "$_o" | awk '/receiver/ { for (i = 1; i < NF; i++) if ($(i + 1) == "Mbits/sec") v = $i } END { print v }')
+  _rt=$(echo "$_o" | awk '/sender/ { for (i = 1; i < NF; i++) if ($i == "Mbits/sec" && $(i + 1) ~ /^[0-9]+$/) r = $(i + 1) } END { print r }')
+  if [ -n "$_v" ]; then
+    hres "$_s" PASS "$_v Mbit/s $_w, ${CABLE_DUR}s TCP, retransmits ${_rt:-?}; cpu $(cpu_diff "$_c0" "$_c1" "$(awk -v a="$_t0" -v b="$_t1" 'BEGIN { print b - a }')")"
+    cable_kv "${_s#cable.}" "$_v"
+  else
+    hres "$_s" FAIL "not measured ($_w): $(echo "$_o" | tail -n 1 | cut -c1-160)"
+  fi
+}
+
+# cable_idle: CPU of the host processes with both VMs and the containers idle
+cable_idle() {
+  [ "$CABLE_IDLE" -gt 0 ] 2>/dev/null || { hres idle.cpu INFO "not measured (CABLE_IDLE=$CABLE_IDLE)"; return; }
+  _f0=0; _f1=0
+  if [ "$CABLE" = vsock ]; then _f0=$(cable_frames); fi
+  _c0=$(cpu_snap); _t0=$(now)
+  sleep "$CABLE_IDLE"
+  _t1=$(now); _c1=$(cpu_snap)
+  if [ "$CABLE" = vsock ]; then _f1=$(cable_frames); fi
+  _d=$(cpu_diff "$_c0" "$_c1" "$(awk -v a="$_t0" -v b="$_t1" 'BEGIN { print b - a }')")
+  _fr=; [ "$CABLE" = vsock ] && _fr="; $((_f1 - _f0)) frames over the relays meanwhile"
+  hres idle.cpu INFO "${CABLE_IDLE}s, both VMs and both containers idle ($CABLE): $_d$_fr"
+  cable_kv idle.cpu "$(echo "$_d" | sed -n 's/.*; total \([0-9.]*\)%$/\1/p')"
+}
+# cable_frames: frames both relays have copied so far
+cable_frames() {
+  _t=0
+  for _x in $(cable_lines | awk '{ print $1 }'); do
+    set -- $(relay_stat "$_x" ab_frames ba_frames)
+    case "$1$2" in *[!0-9]*) ;; *) _t=$((_t + $1 + $2)) ;; esac
+  done
+  echo "$_t"
+}
+
+# cable_links: each relay has both ends (CABLE=vsock)
+cable_links() {
+  for _x in $(cable_lines | awk '{ print $1 }'); do
+    _i=0
+    while [ "$(relay_stat "$_x" a_connected b_connected)" != "true true" ] && [ $_i -lt 30 ]; do sleep 1; _i=$((_i + 1)); done
+    set -- $(relay_stat "$_x" a_connected b_connected connects ab_frames ba_frames)
+    if [ "$1 $2" = "true true" ]; then hres "relay.$_x.link" PASS "both ends connected: gw and zone (connects $3), frames gw->zone $4, zone->gw $5"
+    else hres "relay.$_x.link" FAIL "gw connected $1, zone connected $2 (connects $3): see relay-$_x.log"; fi
+  done
+}
+
+# cable_bad: frames of a bad length on any relay (a side that sends one is closed)
+cable_bad() {
+  _d=; _sum=0
+  for _x in $(cable_lines | awk '{ print $1 }'); do
+    set -- $(relay_stat "$_x" a_bad b_bad ab_dropped ba_dropped)
+    _d="$_d relay $_x: bad gw $1 zone $2, dropped (no peer) $3 $4;"
+    case "$1$2" in *[!0-9]*) _sum=x ;; *) [ "$_sum" = x ] || _sum=$((_sum + $1 + $2)) ;; esac
+  done
+  case $_sum in 0) hres relay.bad-frames PASS "no frame of a bad length:$_d" ;; *) hres relay.bad-frames FAIL "frames of a bad length (or no counters):$_d" ;; esac
+}
+
+# cable_restart: the relay of wire a killed (as a crash), started again: the forwarders redial
+# (on macOS through vfkit, which accepts the guest's connect first) and the wire carries traffic
+# again, the TAPs still in place
+cable_restart() {
+  _p=$(pid_of relay-a)
+  if ! is_ours "$_p" "sekivm-cable.* relay"; then hres relay.restart FAIL "no relay for wire a to kill"; return; fi
+  set -- $(relay_stat a connects)
+  _before=$1
+  kill -KILL "$_p" 2>/dev/null
+  _i=0; while alive "$_p" && [ $_i -lt 20 ]; do sleep 0.1; _i=$((_i + 1)); done
+  if in_sandbox "ping -c 2 -W 1 -q 10.100.1.1" >/dev/null 2>&1; then
+    hres relay.restart FAIL "sandbox still reaches gw-a with the relay of wire a killed: the row proves nothing"
+    cable_relay_start a; return
+  fi
+  sleep 2   # the forwarders see the stream end and start backing off
+  _t0=$(now)
+  if ! cable_relay_start a; then hres relay.restart FAIL "the relay did not listen again: $(tail -n 1 "$W/run/relay-a.log")"; return; fi
+  _ok=; _n=0
+  while [ "$(awk -v a="$_t0" -v b="$(now)" 'BEGIN { print (b - a < 60) }')" = 1 ]; do
+    _n=$((_n + 1))
+    in_sandbox "ping -c 1 -W 1 -q 10.100.1.1" >/dev/null 2>&1 && { _ok=1; break; }
+  done
+  _t1=$(now)
+  _dt=$(awk -v a="$_t0" -v b="$_t1" 'BEGIN { printf "%.1f", b - a }')
+  _mac=$(in_sandbox "cat /sys/class/net/eth0/address" 2>/dev/null | tr -d '\r\n')
+  sleep 1.2   # the relay writes its counters every second
+  set -- $(relay_stat a a_connected b_connected connects)
+  _d="relay of wire a killed (KILL): no ping while it was down; restarted: sandbox reaches gw-a again ${_dt}s after the new relay started ($_n tries over ssh); both ends again: gw $1, zone $2 (connects gw/zone: old relay $_before, new $3); sandbox eth0 ${_mac:-?}"
+  if [ -n "$_ok" ] && [ "$(awk -v d="$_dt" -v m="$CABLE_RESTART_MAX" 'BEGIN { print (d <= m) }')" = 1 ] && [ "$_mac" = 02:5e:c0:00:01:02 ]; then
+    hres relay.restart PASS "$_d (limit ${CABLE_RESTART_MAX}s)"
+  elif [ -n "$_ok" ]; then
+    hres relay.restart FAIL "$_d (limit ${CABLE_RESTART_MAX}s, eth0 want 02:5e:c0:00:01:02)"
+  else
+    hres relay.restart FAIL "sandbox does not reach gw-a within 60s of the new relay; gw $1, zone $2 connected (connects gw/zone: old relay $_before, new $3); sandbox eth0 ${_mac:-?}"
+  fi
+}
+
+# cable_compare: this run's numbers next to a socketpair run's from the same Mac
+# (CABLE_COMPARE=<results dir> names one; else the newest results/*/cable.tsv of a socketpair run
+# with the same host line)
+cable_compare() {
+  if [ "$CABLE" != vsock ]; then
+    hres cable.compare INFO "socketpair numbers in cable.tsv: CABLE=vsock WIRE=1 ./run.sh on this Mac compares against them"
+    return
+  fi
+  _host=$(sed -n 's/^host	//p' "$R/cable.tsv")
+  _base=
+  if [ -n "${CABLE_COMPARE:-}" ]; then
+    _base=$CABLE_COMPARE/cable.tsv
+    [ -f "$_base" ] || { hres cable.compare INFO "no cable.tsv in CABLE_COMPARE=$CABLE_COMPARE"; return; }
+  else
+    # results/<timestamp>/: in time order, the last match is the newest
+    for _f in "$RESULTS"/*/cable.tsv; do
+      [ -f "$_f" ] && [ "$_f" != "$R/cable.tsv" ] || continue
+      grep -q '^mode	socketpair$' "$_f" && [ "$(sed -n 's/^host	//p' "$_f")" = "$_host" ] && _base=$_f
+    done
+  fi
+  if [ -z "$_base" ]; then
+    hres cable.compare INFO "no socketpair run from this Mac in $RESULTS: run WIRE=1 ./run.sh, then CABLE=vsock WIRE=1 ./run.sh (or set CABLE_COMPARE=<results dir>)"
+    return
+  fi
+  _txt=$("$PY" - "$R/cable.tsv" "$_base" <<'EOF'
+import sys
+def load(p):
+    d = {}
+    for line in open(p):
+        k, _, v = line.rstrip("\n").partition("\t")
+        d[k] = v
+    return d
+v, s = load(sys.argv[1]), load(sys.argv[2])
+rows = [("ping.a.p50", "ping a p50", "ms"), ("ping.a.p99", "p99", "ms"), ("ping.b.p50", "ping b p50", "ms"),
+        ("tcp.a.up", "tcp a up", "Mbit/s"), ("tcp.a.down", "down", "Mbit/s"), ("tcp.a.up4", "4 streams", "Mbit/s"),
+        ("tcp.b.up", "tcp b up", "Mbit/s"), ("idle.cpu", "idle CPU", "%")]
+out = []
+for k, name, unit in rows:
+    a, b = v.get(k, ""), s.get(k, "")
+    try:
+        r = " (%.0f%%)" % (100 * float(a) / float(b)) if unit == "Mbit/s" and float(b) > 0 else ""
+    except ValueError:
+        r = ""
+    out.append("%s %s vs %s %s%s" % (name, a or "?", b or "?", unit, r))
+print("vsock vs socketpair (run %s): %s" % (s.get("run", "?"), "; ".join(out)))
+EOF
+)
+  hres cable.compare INFO "$_txt"
+}
+
+# cable_run: the cable rows (wire.sh, before the attacks: the guard is still counting, nothing
+# else runs)
+cable_run() {
+  note "6. the cables ($CABLE): idle CPU, ping, iperf3$([ "$CABLE" = vsock ] && echo ', the relays, a relay restart')"
+  : > "$R/cable.tsv"
+  cable_kv mode "$CABLE"
+  cable_kv host "$(sysctl -n machdep.cpu.brand_string 2>/dev/null), macOS $(sw_vers -productVersion 2>/dev/null)"
+  cable_kv run "$TS"
+  [ "$CABLE" = vsock ] && cable_links
+  cable_idle
+  cable_ping a 1 in_sandbox
+  cable_ping b 2 in_trusted
+  if _s=$(in_gw "bash /opt/spike/gw-iperf.sh start a" 2>&1); then
+    cable_iperf cable.tcp.a.up in_sandbox 1 "sandbox -> gw-a"
+    cable_iperf cable.tcp.a.down in_sandbox 1 "gw-a -> sandbox" -R
+    cable_iperf cable.tcp.a.up4 in_sandbox 1 "sandbox -> gw-a, 4 streams" -P 4
+  else
+    hres cable.tcp.a INFO "not measured: no iperf3 server in gw-a: $(echo "$_s" | tail -n 1 | cut -c1-160)"
+  fi
+  in_gw "bash /opt/spike/gw-iperf.sh stop a" >/dev/null 2>&1
+  if _s=$(in_gw "bash /opt/spike/gw-iperf.sh start b" 2>&1); then
+    cable_iperf cable.tcp.b.up in_trusted 2 "trusted -> gw-b"
+  else
+    hres cable.tcp.b INFO "not measured: no iperf3 server in gw-b: $(echo "$_s" | tail -n 1 | cut -c1-160)"
+  fi
+  in_gw "bash /opt/spike/gw-iperf.sh stop b" >/dev/null 2>&1
+  if [ "$CABLE" = vsock ]; then
+    cable_bad   # before the restart: the new relay's counters start at 0
+    cable_restart
+  fi
+  cable_compare
+}

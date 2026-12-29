@@ -15,6 +15,10 @@ import (
 // The forwarder in the guest: a TAP device <-> one stream to the host relay (vsock port 1024 to
 // the host, CID 2; a unix socket in the tests). Frames from the TAP while no stream is up are
 // dropped, like an unplugged cable. The stream is redialled forever.
+//
+// On macOS vfkit accepts the guest's vsock connect first and dials the relay's unix socket only
+// then; with no relay it closes the stream at once. So a connect that succeeds says nothing:
+// a stream that ends within shortLived counts as a failed dial and backs off (redialBackoff).
 
 type fwdState struct {
 	mu   sync.Mutex
@@ -125,18 +129,16 @@ func cmdFwd(args []string) error {
 	}()
 
 	// stream -> TAP, with the dial loop
-	backoff := 100 * time.Millisecond
+	backoff := minBackoff
 	buf := make([]byte, hdrLen+MaxFrame)
 	for {
 		c, err := dialEndpoint(*connect)
 		if err != nil {
 			time.Sleep(backoff)
-			if backoff < 2*time.Second {
-				backoff *= 2
-			}
+			backoff = redialBackoff(backoff, 0, false)
 			continue
 		}
-		backoff = 100 * time.Millisecond
+		t0 := time.Now()
 		st.connects.Add(1)
 		lg.Printf("connected to %s (#%d)", *connect, st.connects.Load())
 		st.mu.Lock()
@@ -163,5 +165,10 @@ func cmdFwd(args []string) error {
 		st.mu.Unlock()
 		c.Close()
 		writeState("disconnected")
+		lived := time.Since(t0)
+		if lived < shortLived {
+			time.Sleep(backoff)
+		}
+		backoff = redialBackoff(backoff, lived, true)
 	}
 }

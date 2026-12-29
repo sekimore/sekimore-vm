@@ -327,6 +327,10 @@ Debug while the VMs are up (`-KeepVMs`):
   else. It does not resynchronise. A VM that reconnects replaces its old connection. Frames sent
   while the other side is down are dropped and counted, like an unplugged cable. Writes are
   batched (up to 256 KiB) when more frames are already waiting.
+- **The forwarder** redials forever: 100 ms doubling to 2 s after a failed dial, and also after
+  a stream that ended within 1 s. On macOS (spike/vz-wiring's `CABLE=vsock`) vfkit accepts the
+  guest's connect before it dials the relay, so with no relay the connect succeeds and the
+  stream ends at once.
 - **Boot**: UEFI (mu_msvm), the Debian disk and the seed on PCIe virtio-blk, `--no-vmbus`,
   vsock on its own PCIe root port, COM1 to a file. On guest poweroff or reset, openvmm exits
   (`--guest-shutdown-action exit`, `--guest-reset-action exit`). The flags were read from the
@@ -359,7 +363,8 @@ bash test/folders-in-docker.sh      # folders (Issue #14 sync, host side) agains
   - Unix sockets stand in for vsock.
   - `serve -hybrid` answers OpenVMM's CONNECT handshake.
   - `test/chop` sits in the zone's stream and splits it at random offsets.
-  - It also restarts a forwarder and then the relay; the cable must come back each time.
+  - It also restarts a forwarder and then the relay; the cable must come back each time. While
+    the relay is down, chop closes the zone's streams as vfkit does: the forwarder must back off.
   - It does an MTU 9000 run, and AF_VSOCK dial/listen over the loopback transport (CID 1)
     when the kernel has it.
 - These are not checked here, only on Windows:

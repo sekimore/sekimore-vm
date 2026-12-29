@@ -6,6 +6,8 @@
 #   2. sandbox puts trusted's MAC on its NIC and is stopped: which NIC the zone VM gets back
 #   3. a spare cable: frames on it before adoption, adoption by a new gateway, a ping from its far end
 #   4. the cost of the spare NICs, then a gw VM restart and every wire again (wire.restart.*)
+# First the cable rows (cable.sh). CABLE=vsock: the wires are TAPs and relays, there are no spare
+# NICs (steps 3 and the spare's rows are INFO); the rest runs as with socketpair cables.
 # Uses run.sh's W R PY HERE KIT and hres / note / rsh / alive / pid_of / footprint_of, wire-check.sh.
 
 WIRE_SPARES=${WIRE_SPARES:-4}
@@ -28,7 +30,11 @@ wire_prereq() {
 }
 
 wire_note() {
-  hres prereq.wire INFO "WIRE=1: zone VM (sandbox on wire a, trusted on wire b), gw VM with $WIRE_SPARES spare NICs; nested image $NESTED_PY"
+  if [ "$CABLE" = vsock ]; then
+    hres prereq.wire INFO "WIRE=1, CABLE=vsock: zone VM (sandbox on wire a, trusted on wire b) and gw VM with no NIC for the wires (vsock and a relay each), no spare NICs; nested image $NESTED_PY"
+  else
+    hres prereq.wire INFO "WIRE=1: zone VM (sandbox on wire a, trusted on wire b), gw VM with $WIRE_SPARES spare NICs; nested image $NESTED_PY"
+  fi
 }
 
 # the hooks wire-check.sh calls: one string, run as root
@@ -54,6 +60,7 @@ spare_ping() { _probe s1 ping; }
 _gw_rows() { in_gw "$1" 2>&1 | while read -r _s _st _d; do case $_st in PASS|FAIL|INFO) hres "$_s" "$_st" "$_d" ;; *) [ -n "$_s" ] && hres wire.gw.output INFO "$_s $_st $_d" ;; esac; done; }
 
 wire_run() {
+  cable_run
   note "6. WIRE=1: attacks from sandbox on wire a"
   mkdir -p "$R/wire"
   for _c in sandbox trusted; do
@@ -72,8 +79,12 @@ wire_run() {
   done
   wire_checks guarded
 
-  note "   a spare cable: before adoption, adoption, a ping from its far end"
-  wire_spare_checks s1 11 02:5e:c0:00:0b:01
+  if [ "$CABLE" = vsock ]; then
+    hres wire.spare INFO "not measured: CABLE=vsock has no spare NICs (a new wire would be a new vsock port and relay)"
+  else
+    note "   a spare cable: before adoption, adoption, a ping from its far end"
+    wire_spare_checks s1 11 02:5e:c0:00:0b:01
+  fi
 
   note "   the spare NICs' cost; a gw VM restart"
   wire_cost
@@ -131,6 +142,10 @@ wire_cost() {
   _n=$(in_gw "ls /sys/class/net | grep -vc '^lo\$'" | tr -d '\r\n')
   _sa=$(in_gw "systemd-analyze 2>/dev/null | head -n 1" | cut -c1-200)
   _fp=; _p=$(cat "$W/run/gw.xpc" 2>/dev/null); [ -n "$_p" ] && alive "$_p" && _fp=$(footprint_of "$_p")
+  if [ "$CABLE" = vsock ]; then
+    hres wire.gw.cost INFO "gw VM with no NIC for the wires (CABLE=vsock): $_n links in its own netns (the TAPs are in the gateways); $_sa; footprint ${_fp:-not measured}"
+    return
+  fi
   hres wire.gw.cost INFO "gw VM with $WIRE_SPARES spare NICs: $_n NICs in the guest; $_sa; footprint ${_fp:-not measured} (compare runs with WIRE_SPARES=1 and 16)"
   # one spare brought up and down again (virtio-net fills its receive ring at open): the memory
   # it takes while up
@@ -201,6 +216,7 @@ wire_restart() {
     000:[23]*:[23]*) hres wire.restart.same-wires PASS "after the restart: ${TRUSTED_ONLY:-www.debian.org} (wire b only) from trusted $_t, from sandbox blocked; pypi.org from sandbox $_a" ;;
     *) hres wire.restart.same-wires FAIL "after the restart: ${TRUSTED_ONLY:-www.debian.org} from sandbox '$_s' (want 000), from trusted '$_t'; pypi.org from sandbox '$_a'" ;;
   esac
+  [ "$CABLE" = vsock ] && return
   _p=$(spare_ping)
   case $_p in ok*) hres wire.restart.spare PASS "the adopted spare s1 again: ${_p#ok }" ;; *) hres wire.restart.spare FAIL "the adopted spare s1 after the restart: ${_p#fail }" ;; esac
 }
