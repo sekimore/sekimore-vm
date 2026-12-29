@@ -151,8 +151,14 @@ impl Queue {
     }
 }
 
+/// Connections after this many on an end are logged only at powers of two: a guest that
+/// reconnects or sends bad frames in a loop cannot fill the daemon's log. The counters count all.
+const LOG_FIRST: u64 = 10;
+
 /// One accepted connection on an end.
 struct Link {
+    /// Its number on the end (1 for the first), for [`Link::logged`].
+    seq: u64,
     stream: Stream,
     queue: Mutex<Queue>,
     /// Frames were queued (the writer waits on it).
@@ -162,6 +168,10 @@ struct Link {
 }
 
 impl Link {
+    fn logged(&self) -> bool {
+        self.seq <= LOG_FIRST || self.seq.is_power_of_two()
+    }
+
     /// Queues `f`: waits up to `stall` for room unless this end is already stalled. Returns
     /// whether it was queued.
     fn push(&self, f: &[u8], max: usize, stall: Duration) -> bool {
@@ -264,7 +274,7 @@ impl Shared {
         self.dirs[1 - end]
             .dropped
             .fetch_add(lost, Ordering::Relaxed);
-        if was_current {
+        if was_current && link.logged() {
             self.log(&format!("{} disconnected", self.ends[end].name));
         }
     }
@@ -275,7 +285,7 @@ impl Shared {
         'conn: loop {
             match dec.fill(&mut r) {
                 Ok(0) => {
-                    if dec.buffered() > 0 && !link.closed() {
+                    if dec.buffered() > 0 && !link.closed() && link.logged() {
                         self.log(&format!(
                             "{name}: the stream ended inside a frame ({} bytes)",
                             dec.buffered()
@@ -291,7 +301,7 @@ impl Shared {
                     continue;
                 }
                 Err(e) => {
-                    if !link.closed() {
+                    if !link.closed() && link.logged() {
                         self.log(&format!("{name}: read: {e}"));
                     }
                     break;
@@ -303,11 +313,15 @@ impl Shared {
                     Ok(None) => break,
                     Err(e @ FrameError::Length(_)) => {
                         self.ends[end].bad.fetch_add(1, Ordering::Relaxed);
-                        self.log(&format!("{name}: {e}; closing"));
+                        if link.logged() {
+                            self.log(&format!("{name}: {e}; closing"));
+                        }
                         break 'conn;
                     }
                     Err(FrameError::Io(e)) => {
-                        self.log(&format!("{name}: {e}"));
+                        if link.logged() {
+                            self.log(&format!("{name}: {e}"));
+                        }
                         break 'conn;
                     }
                 }
@@ -343,7 +357,7 @@ impl Shared {
                 }
                 Err(e) => {
                     dir.dropped.fetch_add(n, Ordering::Relaxed);
-                    if !link.closed() {
+                    if !link.closed() && link.logged() {
                         self.log(&format!("{}: write: {e}", self.ends[end].name));
                     }
                     break;
@@ -392,23 +406,31 @@ impl Relay {
         let _ = s.set_read_timeout(Some(sh.cfg.tick));
         let r = s.try_clone()?;
         let w = s.try_clone()?;
+        let mut t = lock(&sh.threads);
+        if t.0 {
+            return Err(io::Error::other("the relay is stopped"));
+        }
+        let n = sh.ends[end].connects.fetch_add(1, Ordering::Relaxed) + 1;
         let link = Arc::new(Link {
+            seq: n,
             stream: s,
             queue: Mutex::new(Queue::default()),
             ready: Condvar::new(),
             room: Condvar::new(),
         });
-        let mut t = lock(&sh.threads);
-        if t.0 {
-            return Err(io::Error::other("the relay is stopped"));
-        }
         let old = lock(&sh.ends[end].current).replace(link.clone());
         if let Some(old) = old {
             let lost = old.close();
             sh.dirs[1 - end].dropped.fetch_add(lost, Ordering::Relaxed);
         }
-        let n = sh.ends[end].connects.fetch_add(1, Ordering::Relaxed) + 1;
-        sh.log(&format!("{} connected (#{n})", sh.ends[end].name));
+        if link.logged() {
+            let more = if n == LOG_FIRST {
+                "; later connections are logged at powers of two"
+            } else {
+                ""
+            };
+            sh.log(&format!("{} connected (#{n}){more}", sh.ends[end].name));
+        }
         t.1.retain(|h| !h.is_finished());
         let (s1, l1) = (sh.clone(), link.clone());
         t.1.push(std::thread::spawn(move || s1.read_loop(end, &l1, r)));

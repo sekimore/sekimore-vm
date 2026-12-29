@@ -418,7 +418,7 @@ fn stop_returns_with_a_stalled_end() {
 
 #[test]
 fn a_flood_of_connects_leaves_one_connection_per_end() {
-    let (r, _) = relay(Config::default());
+    let (r, lines) = relay(Config::default());
     let mut old = Vec::new();
     for _ in 0..200 {
         old.push(guest(&r, A));
@@ -433,4 +433,13 @@ fn a_flood_of_connects_leaves_one_connection_per_end() {
     (&old[199]).write_all(&encode(&f)).unwrap();
     same("last gw->zone", &f, &read_n(&b, f.len()));
     r.stop();
+    // the log stays small: the first ten connects, then powers of two (16, 32, 64, 128)
+    let connected = lines
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("gw connected"))
+        .count();
+    assert_eq!(connected, 14);
 }

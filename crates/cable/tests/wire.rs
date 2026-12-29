@@ -112,3 +112,49 @@ fn dropping_a_wire_stops_it() {
     assert!(!p[0].exists() && !p[1].exists());
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// Readers wake every `tick` (a read timeout) to notice a stop; on Windows that is how a reader
+/// learns it, so a timeout between two halves of a frame, or while idle, must lose nothing.
+#[test]
+fn read_timeouts_mid_frame_and_while_idle_lose_nothing() {
+    let d = dir("t");
+    let p = [d.join("gw.sock_1024"), d.join("zone.sock_1024")];
+    let tick = Duration::from_millis(10);
+    let mut w = Wire::start(
+        p.clone(),
+        ["gw", "zone"],
+        Config {
+            tick,
+            ..Config::default()
+        },
+        Arc::new(|_: &str| {}),
+    )
+    .unwrap();
+    let mut a = Stream::connect(&p[0]).unwrap();
+    let mut b = Stream::connect(&p[1]).unwrap();
+    wait_for("both ends", &w, |s| {
+        s.ends[A].connected && s.ends[B].connected
+    });
+    b.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut buf = Box::new([0u8; MAX_FRAME]);
+    let f: Vec<u8> = (0..1500u32).map(|i| i as u8).collect();
+    let mut enc = Vec::new();
+    sekimore_vm_proto::frame::append_frame(&mut enc, &f);
+    // split inside the header, then inside the frame, with several ticks between the pieces
+    for cut in [2, 700] {
+        a.write_all(&enc[..cut]).unwrap();
+        std::thread::sleep(tick * 5);
+        a.write_all(&enc[cut..]).unwrap();
+        assert_eq!(read_frame(&mut b, &mut buf).unwrap().unwrap(), &f[..]);
+        // idle, then another whole frame
+        std::thread::sleep(tick * 5);
+        write_frame(&mut a, &f).unwrap();
+        assert_eq!(read_frame(&mut b, &mut buf).unwrap().unwrap(), &f[..]);
+    }
+    let s = w.stats();
+    assert_eq!((s.ends[A].bad, s.ends[B].bad), (0, 0));
+    assert_eq!(s.dirs[A].frames, 4);
+    assert!(s.ends[A].connected && s.ends[B].connected);
+    w.stop();
+    std::fs::remove_dir_all(&d).unwrap();
+}
