@@ -62,8 +62,10 @@ func NewRelay(nameA, nameB string, logf func(string, ...any)) *Relay {
 	return &Relay{a: &side{name: nameA}, b: &side{name: nameB}, logf: logf, start: time.Now()}
 }
 
-// Keepalives writes a keepalive to each connected side every interval, until stop closes. A
-// failed write is left to that side's reader, which sees the connection end.
+// Keepalives writes a keepalive to each connected side every interval, until stop closes. A side
+// with a write under way is skipped (frames are going, or that side is stuck), and each write runs
+// on its own, so a side that does not read never holds up the other's keepalives. A failed write
+// is left to that side's reader, which sees the connection end.
 func (r *Relay) Keepalives(every time.Duration, stop <-chan struct{}) {
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -74,10 +76,11 @@ func (r *Relay) Keepalives(every time.Duration, stop <-chan struct{}) {
 		case <-t.C:
 		}
 		for _, s := range []*side{r.a, r.b} {
-			if c := s.current(); c != nil {
-				s.wmu.Lock()
-				c.Write(keepalive)
-				s.wmu.Unlock()
+			if c := s.current(); c != nil && s.wmu.TryLock() {
+				go func() {
+					defer s.wmu.Unlock()
+					c.Write(keepalive)
+				}()
 			}
 		}
 	}

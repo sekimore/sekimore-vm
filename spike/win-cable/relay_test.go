@@ -226,6 +226,28 @@ func TestRelayKeepalive(t *testing.T) {
 	}
 }
 
+// A side that does not read (its socket buffer full, its write stuck) does not hold up the other
+// side's keepalives.
+func TestRelayKeepaliveNotHeldUpByStuckSide(t *testing.T) {
+	r, pa, pb := startRelay(t)
+	a, b := dial(t, pa), dial(t, pb)
+	_ = a // never read: the relay's writes to gw end up stuck
+	waitFor(t, "both sides", func() bool { s := r.Stats(); return s.AConnected && s.BConnected })
+	r.a.wmu.Lock() // as a write to gw that does not return
+	defer r.a.wmu.Unlock()
+	stop := make(chan struct{})
+	defer close(stop)
+	go r.Keepalives(10*time.Millisecond, stop)
+	br := bufio.NewReader(b)
+	b.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for i := 0; i < 3; i++ {
+		got, err := readFrame(br, make([]byte, hdrLen+MaxFrame))
+		if err != nil || !isKeepalive(got) {
+			t.Fatalf("keepalive %d to zone: %v %v", i, got, err)
+		}
+	}
+}
+
 func TestReadFrameTruncated(t *testing.T) {
 	var all []byte
 	all = appendFrame(all, make([]byte, 100))
