@@ -6,7 +6,9 @@
       "target": "x86_64-windows",
       "ci_artifact": "x64-windows-openvmm-sekimore",
       "file": "openvmm.exe",
-      "sha256": "cfb9e4018fd4b84621a251f84d616cea58f070c7309807553e0c76178fbdfc30"
+      "sha256": "cfb9e4018fd4b84621a251f84d616cea58f070c7309807553e0c76178fbdfc30",
+      "zip_url": "https://github.com/sekimore/openvmm/releases/download/sekimore-22d0ffd75/x64-windows-openvmm-sekimore.zip",
+      "zip_sha256": "b9414a54b8213915d88bf42fa2604a752f8434b99923041d3c3b9b5a236fc4b7"
     }
   ]
 }

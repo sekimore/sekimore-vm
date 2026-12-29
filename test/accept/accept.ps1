@@ -19,7 +19,8 @@ param(
   [string]$Firmware = '',
   [int]$ProvisionTimeout = 1500,
   [int]$ScanTo = 2048,
-  [switch]$Reprovision
+  [switch]$Reprovision,
+  [switch]$FetchOpenVmm
 )
 
 Set-StrictMode -Version 2
@@ -148,8 +149,43 @@ function Get-Downloads {
   } catch { }
   return $dl
 }
-# Find-OpenVmm: -OpenVmm, else the fork's artifact zip in Downloads whose COMMIT.txt is the pinned commit
+# Fetch-OpenVmm: the pinned zip from the fork's release (zip_url, zip_sha256 in pin.json). Refuses a
+# zip or an openvmm.exe that is not the pinned one; a cached zip is checked again on every run.
+function Fetch-OpenVmm {
+  $url = ''; $zipWant = ''
+  if ($PinX64.PSObject.Properties['zip_url']) { $url = [string]$PinX64.zip_url }
+  if ($PinX64.PSObject.Properties['zip_sha256']) { $zipWant = ([string]$PinX64.zip_sha256).ToLower() }
+  if (-not $url -or $zipWant -notmatch '^[0-9a-f]{64}$') {
+    Die 'third_party/openvmm/pin.json has no zip_url and zip_sha256 for x86_64-windows: -FetchOpenVmm needs them; use the zip in Downloads or -OpenVmm'
+  }
+  if ($url -notlike 'https://github.com/sekimore/openvmm/releases/download/*') { Die "zip_url $url is not a release asset of sekimore/openvmm" }
+  $zip = Join-Path $Work ('dl\' + $url.Substring($url.LastIndexOf('/') + 1))
+  if (-not (Test-Path $zip)) {
+    Note "downloading $url"
+    & curl.exe -fL --proto '=https' --tlsv1.2 --retry 3 -o "$zip.part" $url
+    if ($LASTEXITCODE -ne 0) { Remove-Item -Force -ErrorAction SilentlyContinue "$zip.part"; Die "download failed: $url" }
+    Move-Item -Force "$zip.part" $zip
+  }
+  $zipGot = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+  if ($zipGot -ne $zipWant) { Remove-Item -Force $zip; Die "zip sha256 $zipGot is not the pinned $zipWant ($url); removed it" }
+  # unpacked again on every run, so a changed copy from an earlier run is never used
+  $dst = Join-Path $Work ('openvmm\release-' + $Pin.commit.Substring(0, 9))
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$dst.part", $dst
+  if (Test-Path $dst) { Die "could not remove $dst (an openvmm.exe from it still running?)" }
+  Expand-Archive -Path $zip -DestinationPath "$dst.part" -Force
+  Move-Item "$dst.part" $dst
+  $exe = Join-Path $dst $PinX64.file
+  if (-not (Test-Path -PathType Leaf $exe)) { Die "no $($PinX64.file) at the top of $zip" }
+  $exeGot = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+  if ($exeGot -ne $PinX64.sha256) { Die "$($PinX64.file) in $zip has sha256 $exeGot, not the pinned $($PinX64.sha256)" }
+  return $exe
+}
+# Find-OpenVmm: -OpenVmm, -FetchOpenVmm, else the fork's artifact zip in Downloads whose COMMIT.txt is the pinned commit
 function Find-OpenVmm {
+  if ($FetchOpenVmm) {
+    if ($OpenVmm) { Die 'give -OpenVmm or -FetchOpenVmm, not both' }
+    return Fetch-OpenVmm
+  }
   if ($OpenVmm) {
     if (-not (Test-Path -PathType Leaf $OpenVmm)) { Die "no file $OpenVmm (-OpenVmm)" }
     return (Resolve-Path $OpenVmm).Path
@@ -177,7 +213,7 @@ function Find-OpenVmm {
     $hit = Get-ChildItem -Path $dst -Recurse -Filter 'openvmm.exe' -File | Select-Object -First 1
     if ($hit) { return $hit.FullName }
   }
-  Die "no $($PinX64.ci_artifact)*.zip with COMMIT.txt $($Pin.commit) in $dl`: download that artifact of sekimore/openvmm (spike/win-cable/README.md, -OpenVmmFork), or give -OpenVmm"
+  Die "no $($PinX64.ci_artifact)*.zip with COMMIT.txt $($Pin.commit) in $dl`: download that artifact of sekimore/openvmm (spike/win-cable/README.md, -OpenVmmFork), or give -OpenVmm or -FetchOpenVmm"
 }
 # openvmm's command line for the provisioning boot (the runtime's, plus the seed and a NIC)
 function Prov-Args($vm) {

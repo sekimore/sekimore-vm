@@ -7,7 +7,12 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "workflow_guard.py"
 FIX = HERE / "fixtures"
 
-GOOD = ["good_manual_selfhosted", "good_hosted_pull_request", "good_matrix_hosted"]
+GOOD = [
+    "good_manual_selfhosted",
+    "good_manual_selfhosted_windows",
+    "good_hosted_pull_request",
+    "good_matrix_hosted",
+]
 BAD = [
     "bad_push",
     "bad_pull_request",
@@ -15,6 +20,7 @@ BAD = [
     "bad_string_form",
     "bad_pull_request_target",
     "bad_matrix_selfhosted",
+    "bad_schedule_windows",
 ]
 
 
@@ -41,6 +47,17 @@ class GuardTest(unittest.TestCase):
     def test_fixture_lists_complete(self):
         names = {p.stem for p in FIX.glob("*.yml")}
         self.assertEqual(names, set(GOOD + BAD))
+
+    def test_home_runner_workflows_are_seen_as_self_hosted(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        import yaml
+        import workflow_guard
+
+        for n in ["mac-spike", "win-accept"]:
+            with self.subTest(n):
+                doc = yaml.safe_load((HERE.parents[1] / "workflows" / f"{n}.yml").read_text())
+                reasons = [workflow_guard.self_hosted_reason(j) for j in doc["jobs"].values()]
+                self.assertTrue(all(reasons), reasons)
 
     def test_repo_workflows_pass(self):
         r = run(HERE.parents[1] / "workflows")

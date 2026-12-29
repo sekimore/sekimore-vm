@@ -14,6 +14,7 @@ Prerequisites:
 - Rust for this user: `rustup-init.exe`. The `x86_64-pc-windows-gnu` host needs no Visual Studio. Or pass a built `-SekimoreVm <exe>`.
 - The fork's OpenVMM artifact `x64-windows-openvmm-sekimore` of the pinned commit
   (`third_party/openvmm/pin.json`), left as a zip in `Downloads`. See spike/win-cable's README, section `-OpenVmmFork`. Or pass `-OpenVmm <exe>`.
+  Or pass `-FetchOpenVmm`: it downloads the zip from the fork's release (`zip_url` in pin.json) and refuses it unless both the zip and `openvmm.exe` match the pin (`zip_sha256`, `sha256`).
 - About 25 GB free. The first run takes 15 to 25 minutes, later runs a few minutes.
 
 What it does:
@@ -41,7 +42,39 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 | `down.clean` | after `down` there are no openvmm or daemon processes (the relays run in the daemon), no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | killing the daemon takes openvmm and its workers with it (and the relays, its threads); the next `up` boots from the disks |
 
-Linux check of the script (parse, 5.1 syntax, ASCII, variable spellings):
+## On the self-hosted runner (`win-accept` workflow)
+
+`.github/workflows/win-accept.yml` runs this script on a maintainer's Windows x64 machine. It is started by hand only:
+
+```
+gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main
+gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
+```
+
+It runs `accept.ps1 -FetchOpenVmm` and prints `summary.md` in the job log; only `summary.md` is uploaded. The console (unmasked addresses and paths) stays on the machine, in `test\accept\results\console.log` of the workspace, until the next run's checkout cleans it.
+
+Setting up the machine (once):
+
+- A dedicated standard (not admin) local user, `sekimore-runner`. Nothing in the job needs admin rights; `accept.ps1` stops if it runs elevated.
+- As that user: Rust with `rustup-init.exe` (per user), Go and Git. `accept.ps1` downloads Go into its work folder if it is missing.
+- As that user: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, so the runner's generated step scripts run.
+- The runner (org runner group `home`, labels `self-hosted, Windows, X64, vm-win-x64`) unpacked under that user's profile, e.g. `C:\Users\sekimore-runner\actions-runner`, and installed as a Windows service that logs on as `sekimore-runner` (not `NETWORK SERVICE`, not `LocalSystem`). Installing the service needs an admin once (it grants the user "Log on as a service"); the runs do not.
+- Windows Hypervisor Platform on and Smart App Control off, as above.
+
+What the job writes, all under the `sekimore-runner` profile:
+
+| Where | What |
+|---|---|
+| `actions-runner\_work\` | the checkout, cargo's `target\`, and `test\accept\results\` (results and console log) |
+| `actions-runner\_work\_temp\` | the picked `summary.md` (emptied after the job) |
+| `%LOCALAPPDATA%\sekimore-vm-accept\` | the work folder: tools, Go, the OpenVMM zip, disks (about 25 GB) |
+| `%USERPROFILE%\.cargo\`, `%USERPROFILE%\.rustup\`, `%LOCALAPPDATA%\go-build\` | the toolchains' caches |
+
+To check on the machine before the first run: that the service session is not elevated (medium integrity), and that Windows Hypervisor Platform works from it.
+
+## Linux check of the script
+
+Parse, 5.1 syntax, ASCII, variable spellings:
 
 ```
 bash test/accept/ps-check-in-docker.sh

@@ -1,3 +1,4 @@
 self-hosted-runner:
   labels:
     - vm-mac-arm64
+    - vm-win-x64
