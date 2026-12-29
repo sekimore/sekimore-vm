@@ -222,18 +222,28 @@ Several downloads in `Downloads`? Name the build by its commit (the run's head c
 .\run.ps1 -Mode onevm -OpenVmmFork -OpenVmmCommit 22d0ffd75
 ```
 
-- `-OpenVmmFork` takes only the fork's zip (`x64-windows-openvmm-sekimore*.zip`, or
-  `aarch64-...` on arm64), never an
-  `openvmm.exe` on PATH. Without the switch the run never takes the fork's. `-OpenVmm <path>`
-  still wins over both.
+- `-OpenVmmFork` takes only the fork's zip in `Downloads` (`x64-windows-openvmm-sekimore*.zip`,
+  or `aarch64-...` on arm64), never an `openvmm.exe` on PATH or a folder unpacked earlier. No
+  fork zip: the run stops and says what to download.
+- Without the switch the run skips the fork's zips and unpacked folders, but an `openvmm.exe`
+  on PATH is taken as is, a fork build too (its rows then stay INFO).
+- `-OpenVmm <path>` wins over both. With `-OpenVmmFork` too, the exe is checked as the fork's
+  (`--virtio-balloon`, the rows below judge); a `COMMIT.txt` next to it is checked as below,
+  and without one `openvmm.fork.commit` is INFO (a local build), unless `-OpenVmmCommit` is
+  given.
 - Several fork zips: the one whose `COMMIT.txt` matches `-OpenVmmCommit`, else the newest by
   date. A zip is unpacked again when it is newer than its unpacked folder.
 - `openvmm.source` names the zip or folder used, and the other candidates with their commits.
 - Checked before the long run, each a FAIL that stops it:
   - `openvmm.fork.balloon`: `openvmm.exe --help` lists `--virtio-balloon`.
-  - `openvmm.fork.commit`: `COMMIT.txt` is there, matches `-OpenVmmCommit` if given, and
-    contains every patch the rows need (it is, or descends from, the commit in `$ForkRequired` in
-    run.ps1; asked of GitHub's compare API, INFO when that cannot be reached).
+  - `openvmm.fork.commit`: `COMMIT.txt` is there and is a commit id (7 to 40 hex digits),
+    matches `-OpenVmmCommit` if given, and is not behind or diverged from the commit in
+    `$ForkRequired` in run.ps1 (every patch the rows need; asked of GitHub's compare API).
+- `openvmm.fork.commit` is PASS only when the commit contains the patches and the sha256 of
+  `openvmm.exe` is the one pinned for that commit in `$ForkPins` (measured from a real run).
+  Otherwise INFO: the commit is only what `COMMIT.txt` claims (no pin for that commit, or a
+  different hash), or the compare API could not be reached. The aarch64 build (`0f89d90e`)
+  has no measured hash yet: INFO.
 - `openvmm.version` adds the fork commit from `COMMIT.txt`.
 - These rows judge (PASS/FAIL) instead of INFO:
 
@@ -241,7 +251,7 @@ Several downloads in `Downloads`? Name the build by its commit (the run's head c
 |---|---|
 | `snapshot.vsock.save`, `snapshot.vsock.restore` | the VM with vsock saves, and restores where it was (uptime past the save) |
 | `snapshot.vsock.reconnect` | a fresh vsock round trip over the control channel reads back a token written to the guest's `/run` before the save; the time is from openvmm's start |
-| `mem.return.zone` | after 1 GiB of page cache, `drop_caches` and `compact_memory` in the zone VM, openvmm's working set drops by at least half of what the guest freed within 60 s (INFO if the guest freed under 256 MiB) |
+| `mem.return.zone` | after 1 GiB of page cache, `drop_caches` and `compact_memory` in the zone VM, openvmm's working set drops by at least half of what the guest freed within 60 s, and the pages are released: a `Released` discard outcome, or private bytes (commit) down by at least half of the freed. Only trimmed from the working set (`Trimmed`, private unchanged): INFO. INFO too if the guest freed under 256 MiB |
 | `mem.return.private` | the same in a zone-sized VM on private RAM (`--memory size=..,shared=off`), the only backing where `DiscardVirtualMemory` can release pages |
 | `mem.return.filebacked`, `mem.return.restored` | the same in a 2 GiB VM with file-backed RAM (`--memory size=..,file=..`), then in that VM restored from its snapshot |
 | `trim.raw` | after writing 1 GiB, deleting it and `fstrim /`, the allocated size of `disk.raw` drops by 768 MiB or more |
@@ -261,8 +271,9 @@ Several downloads in `Downloads`? Name the build by its commit (the run's head c
 ## Windows on ARM (arm64)
 
 The same commands work on an arm64 Windows 11 machine. Not yet run on one: no VM has booted on
-ARM with this kit. With `-OpenVmmCommit`, name an arm64 fork build
-(`0f89d90e` or later); older fork commits have no aarch64 artifact.
+ARM with this kit. With `-OpenVmmCommit`, name an arm64 fork build: `0f89d90e` or a
+descendant. Older fork commits have no aarch64 artifact (`0f89d90e` descends from
+`22d0ffd75`, the commit run.ps1 requires).
 
 - What the run picks on arm64 (the host is arm64 when `Win32_Processor` says so, also from an
   x64 PowerShell running emulated):

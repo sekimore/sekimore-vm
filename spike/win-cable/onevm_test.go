@@ -70,18 +70,27 @@ func TestVmSpecBalloon(t *testing.T) {
 
 func TestMemVerdict(t *testing.T) {
 	const mib = 1 << 20
+	rel, trim, reset := []string{"Reset", "Released"}, []string{"Trimmed"}, []string{"Reset"}
 	for _, c := range []struct {
-		freed, drop uint64
-		want        string
+		freed, ws, priv uint64
+		outs            []string
+		want, note      string
 	}{
-		{100 * mib, 0, "INFO"},           // too little freed to judge
-		{1500 * mib, 1400 * mib, "PASS"}, // most of it back
-		{1500 * mib, 750 * mib, "PASS"},  // exactly half
-		{1500 * mib, 749 * mib, "FAIL"},
-		{1500 * mib, 0, "FAIL"}, // upstream behaviour
+		{100 * mib, 0, 0, rel, "INFO", "nothing to judge"},                                         // too little freed to judge
+		{1500 * mib, 1400 * mib, 0, rel, "PASS", "DiscardVirtualMemory"},                           // the zone VM (-m): Reset Released
+		{1500 * mib, 750 * mib, 0, rel, "PASS", ""},                                                // exactly half
+		{1500 * mib, 749 * mib, 0, rel, "FAIL", ""},                                                // released, but too little
+		{1500 * mib, 0, 0, nil, "FAIL", ""},                                                        // upstream behaviour
+		{1500 * mib, 1400 * mib, 0, trim, "INFO", "trimmed from the working set but not released"}, // file-backed RAM
+		{1500 * mib, 1400 * mib, 749 * mib, trim, "INFO", "not released"},                          // private down, but under half
+		{1500 * mib, 1400 * mib, 750 * mib, trim, "PASS", "private bytes"},                         // private down by half: released
+		{1500 * mib, 1400 * mib, 0, reset, "INFO", "no page was released"},                         // MEM_RESET only
+		{1500 * mib, 1400 * mib, 0, nil, "INFO", "no page was released"},                           // nothing logged
 	} {
-		if got := memVerdict(c.freed, c.drop); got != c.want {
-			t.Errorf("memVerdict(%d MiB, %d MiB) = %s, want %s", c.freed/mib, c.drop/mib, got, c.want)
+		got, note := memVerdict(c.freed, c.ws, c.priv, c.outs)
+		if got != c.want || !strings.Contains(note, c.note) {
+			t.Errorf("memVerdict(%d MiB, ws -%d MiB, private -%d MiB, %v) = %s %q, want %s %q",
+				c.freed/mib, c.ws/mib, c.priv/mib, c.outs, got, note, c.want, c.note)
 		}
 	}
 	if n, err := parseKB("2048\n"); err != nil || n != 2<<20 {
@@ -347,10 +356,10 @@ func TestDiscardOutcomes(t *testing.T) {
 	log := "2026-12-22T10:00:00Z  INFO membacking: first guest memory discard of this kind outcome=Trimmed\n" +
 		"2026-12-22T10:00:01Z  INFO membacking: first guest memory discard of this kind outcome=Released\n" +
 		"2026-12-22T10:00:02Z  INFO membacking: outcome=Trimmed first guest memory discard of this kind\n"
-	if got := discardOutcomes(log); got != "Trimmed Released" {
-		t.Errorf("discardOutcomes: %q", got)
+	if got := joinOutcomes(discardOutcomeList(log)); got != "Trimmed Released" {
+		t.Errorf("discardOutcomeList: %q", got)
 	}
-	if discardOutcomes("INFO other outcome=Released\n") != "none logged" {
+	if joinOutcomes(discardOutcomeList("INFO other outcome=Released\n")) != "none logged" {
 		t.Error("an outcome on another line must not count")
 	}
 }
@@ -413,5 +422,35 @@ func TestCrashNotes(t *testing.T) {
 func TestTunedImageNote(t *testing.T) {
 	if a, x := tunedImageNote("arm64"), tunedImageNote("amd64"); !strings.Contains(a, "would fit this host") || strings.Contains(x, "would fit") {
 		t.Errorf("tunedImageNote: arm64 %q, amd64 %q", a, x)
+	}
+}
+
+// waitExit: a crash while waiting for the guest's poweroff is a crash; the kill after the timeout
+// is not
+func TestWaitExitCrash(t *testing.T) {
+	d := t.TempDir()
+	crash := filepath.Join(d, "crash")
+	os.WriteFile(crash, []byte("#!/bin/sh\nsleep 0.3\necho 'panicked' >&2\nexit 3\n"), 0o755)
+	hang := filepath.Join(d, "hang")
+	os.WriteFile(hang, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755)
+	c, err := startVM(vmSpec{Name: "zone", OpenVmm: crash, Com1: "c"}, filepath.Join(d, "c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.waitExit(5 * time.Second) {
+		t.Error("waitExit: the crash is an exit")
+	}
+	if n, ok := c.unexpectedExit(); !ok || !strings.Contains(n, "exit status 3") {
+		t.Errorf("crash during waitExit hidden: %q %v", n, ok)
+	}
+	h, err := startVM(vmSpec{Name: "zone", OpenVmm: hang, Com1: "c"}, filepath.Join(d, "h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.waitExit(300 * time.Millisecond) {
+		t.Error("waitExit: a kill after the timeout")
+	}
+	if n, ok := h.unexpectedExit(); ok {
+		t.Errorf("the kill after the timeout reported as a crash: %q", n)
 	}
 }

@@ -101,7 +101,7 @@ type vmProc struct {
 	done    chan struct{}
 	mu      sync.Mutex
 	exit    error
-	ending  bool // the kit asked openvmm to exit (stop, waitExit)
+	ending  bool // the kit asked openvmm to exit (stop, or the kill after waitExit's timeout)
 }
 
 // startVM starts openvmm; logBase gets .out and .err
@@ -241,13 +241,14 @@ func (v *vmProc) stop(grace time.Duration) {
 	}
 }
 
-// waitExit waits for openvmm to exit by itself (a guest poweroff), else kills it
+// waitExit waits for openvmm to exit by itself (a guest poweroff), else kills it. Ending is set
+// only right before the kill: an exit during the wait with a non-zero code is a crash
 func (v *vmProc) waitExit(tmo time.Duration) bool {
-	v.markEnding()
 	select {
 	case <-v.done:
 		return true
 	case <-time.After(tmo):
+		v.markEnding()
 		v.cmd.Process.Kill()
 		<-v.done
 		return false

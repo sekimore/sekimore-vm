@@ -226,7 +226,7 @@ func (o *onevm) start(s vmSpec, phase string) (*vmProc, error) {
 		o.vms = append(o.vms, v)
 		o.vmsMu.Unlock()
 		n := "openvmm-" + s.Name
-		if phase != "measure" {
+		if phase != "measure" && phase != "measure-nb" {
 			n = "openvmm-probe"
 		}
 		o.savePid(n, v.cmd.Process.Pid, o.openvmm)
@@ -348,7 +348,8 @@ func (o *onevm) measured() bool {
 			b, _ := os.ReadFile(o.zn.errPath)
 			o.m.row("zone.start.balloon", "FAIL", "openvmm exited with --virtio-balloon (%s): %s; started again without the balloon", o.zn.exitText(), tail(string(b), 4))
 			o.balloon = false
-			if o.zn, err = o.start(o.spec("zone", "measure"), "measure"); err != nil {
+			// its own phase (logs, the .exit row); still the measured zone VM for the pid file
+			if o.zn, err = o.start(o.spec("zone", "measure-nb"), "measure-nb"); err != nil {
 				o.m.row("zone.start", "FAIL", "%v", err)
 				return false
 			}

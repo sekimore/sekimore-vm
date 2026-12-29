@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -268,15 +269,24 @@ const memFreeKB = `awk '/^MemFree:/ { print $2 }' /proc/meminfo`
 // memMinFreed: below this the guest freed too little to judge the host side
 const memMinFreed = 256 << 20
 
-// memVerdict: free page reporting gave the host back at least half of what the guest freed
-func memVerdict(freed, drop uint64) string {
+// memVerdict: free page reporting gave the host back at least half of what the guest freed,
+// and openvmm released the pages (a Released discard outcome, or private bytes (commit) down by
+// at least half of the freed). A working set that drops while nothing is released is only a
+// trim of the working set: INFO, the pages stay committed to openvmm.
+func memVerdict(freed, wsDrop, privDrop uint64, outcomes []string) (string, string) {
 	switch {
 	case freed < memMinFreed:
-		return "INFO"
-	case drop >= freed/2:
-		return "PASS"
+		return "INFO", fmt.Sprintf("the guest freed under %d MiB: nothing to judge", memMinFreed>>20)
+	case wsDrop < freed/2:
+		return "FAIL", ""
+	case slices.Contains(outcomes, "Released"):
+		return "PASS", "released (DiscardVirtualMemory)"
+	case privDrop >= freed/2:
+		return "PASS", "released (private bytes dropped)"
+	case slices.Contains(outcomes, "Trimmed"):
+		return "INFO", "the pages were trimmed from the working set but not released (private unchanged)"
 	default:
-		return "FAIL"
+		return "INFO", "the working set dropped but no page was released (no Released outcome, private unchanged)"
 	}
 }
 
@@ -326,34 +336,42 @@ func (o *onevm) memReturn(step, vm string, v *vmProc) {
 	}
 	t0 := time.Now()
 	ws, pr := ws0, pr0
-	for time.Since(t0) < 60*time.Second {
+	// why: how openvmm discarded (its log): a working set that drops while private (commit)
+	// stays is only a trim, not a release
+	logs := func() string {
+		var l string
+		for _, f := range []string{v.errPath, v.outPath} {
+			if b, err := os.ReadFile(f); err == nil {
+				l += string(b)
+			}
+		}
+		return l
+	}
+	var drop, pdrop uint64
+	var outs []string
+	st, note := "", ""
+	for {
 		time.Sleep(2 * time.Second)
 		ws, pr = vmMem(v)
-		if ws0 > ws && memVerdict(freed, ws0-ws) == "PASS" {
+		drop, pdrop = 0, 0
+		if ws0 > ws {
+			drop = ws0 - ws
+		}
+		if pr0 > pr {
+			pdrop = pr0 - pr
+		}
+		outs = discardOutcomeList(logs())
+		st, note = memVerdict(freed, drop, pdrop, outs)
+		if st == "PASS" || time.Since(t0) >= 60*time.Second {
 			break
 		}
 	}
-	var drop uint64
-	if ws0 > ws {
-		drop = ws0 - ws
+	if note != "" {
+		note = "; " + note
 	}
-	st := memVerdict(freed, drop)
-	note := ""
-	if st == "INFO" {
-		note = fmt.Sprintf("; the guest freed under %d MiB: nothing to judge", memMinFreed>>20)
-	}
-	// why: what the balloon saw (its inspect counters) and how openvmm discarded (its log): a
-	// working set that drops while private (commit) stays is only a trim, not a release
-	el, eo := "", ""
-	if b, err := os.ReadFile(v.errPath); err == nil {
-		el = string(b)
-	}
-	if b, err := os.ReadFile(v.outPath); err == nil {
-		eo = string(b)
-	}
-	o.m.row(step, st, "guest freed %d MiB (MemFree %d -> %d MiB) by drop_caches + compact; openvmm working set %d -> %d MiB (-%d MiB, want at least half of the freed), private (commit) %d -> %d MiB, %.0fs after; balloon: %s; discard outcomes: %s%s",
-		freed>>20, mf0>>20, mf1>>20, ws0>>20, ws>>20, drop>>20, pr0>>20, pr>>20, time.Since(t0).Seconds(),
-		counterDelta(bc0, v.balloonCounters()), discardOutcomes(el+eo), note)
+	o.m.row(step, st, "guest freed %d MiB (MemFree %d -> %d MiB) by drop_caches + compact; openvmm working set %d -> %d MiB (-%d MiB, want at least half of the freed), private (commit) %d -> %d MiB (-%d MiB), %.0fs after; balloon: %s; discard outcomes: %s%s",
+		freed>>20, mf0>>20, mf1>>20, ws0>>20, ws>>20, drop>>20, pr0>>20, pr>>20, pdrop>>20, time.Since(t0).Seconds(),
+		counterDelta(bc0, v.balloonCounters()), joinOutcomes(outs), note)
 }
 
 // the virtio-balloon device's inspect counters (the fork's), by name
@@ -426,18 +444,19 @@ func counterDelta(before, after map[string]uint64) string {
 
 var reDiscard = regexp.MustCompile(`first guest memory discard of this kind.*?outcome=(\w+)|outcome=(\w+).*?first guest memory discard of this kind`)
 
-// discardOutcomes: openvmm logs the first discard of each kind: Released (DiscardVirtualMemory),
-// Reset (MEM_RESET), Trimmed (only the working set trimmed)
-func discardOutcomes(log string) string {
-	seen := map[string]bool{}
+// discardOutcomeList: openvmm logs the first discard of each kind: Released
+// (DiscardVirtualMemory), Reset (MEM_RESET), Trimmed (only the working set trimmed)
+func discardOutcomeList(log string) []string {
 	var out []string
 	for _, m := range reDiscard.FindAllStringSubmatch(log, -1) {
-		k := m[1] + m[2]
-		if !seen[k] {
-			seen[k] = true
+		if k := m[1] + m[2]; !slices.Contains(out, k) {
 			out = append(out, k)
 		}
 	}
+	return out
+}
+
+func joinOutcomes(out []string) string {
 	if len(out) == 0 {
 		return "none logged"
 	}

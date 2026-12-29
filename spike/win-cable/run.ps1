@@ -45,7 +45,8 @@ param(
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# Windows PowerShell 5.1 may offer only TLS 1.0/1.1, which GitHub and go.dev refuse: add 1.2 (keeps 1.3)
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Here = $PSScriptRoot
 if (-not $Work) { $Work = Join-Path $env:LOCALAPPDATA 'sekivm-spike' }
@@ -271,11 +272,28 @@ function Get-Bundle {
 # Find-OpenVmm: -OpenVmm (or OPENVMM) if given, else openvmm.exe on PATH, next to run.ps1, in the
 # work dir, or in Downloads: an unpacked one, or the upstream CI artifact's zip
 # (x64-windows-openvmm*.zip / aarch64-windows-openvmm*.zip), unpacked into the work dir.
-# $fork (-OpenVmmFork): only the sekimore/openvmm fork's artifact
-# (x64-windows-openvmm-sekimore*.zip / aarch64-...), never PATH; without it, never the fork's.
+# $fork (-OpenVmmFork): only the sekimore/openvmm fork's zip in Downloads
+# (x64-windows-openvmm-sekimore*.zip / aarch64-...), never PATH or an unpacked folder. Without it,
+# an openvmm.exe on PATH is taken as is (a fork build too), but never a fork zip or folder.
 # the oldest fork commit with every patch the -OpenVmmFork rows need (vsock save/restore and its
 # write-error fix, balloon, raw discard); a fork build must be this commit or a descendant
 $ForkRequired = '22d0ffd75a14adfd1141e7116cdb3273d0a41d6e'
+# the sha256 of openvmm.exe measured per fork commit and CPU (from a real run of that artifact):
+# COMMIT.txt is only a claim of the zip; a matching hash binds the exe to the commit. An empty
+# hash: no run measured it yet, the commit stays what COMMIT.txt claims (INFO)
+$ForkPins = @(
+  @{ Commit = '22d0ffd75a14adfd1141e7116cdb3273d0a41d6e'; Arch = 'amd64'; Sha256 = 'cfb9e4018fd4b84621a251f84d616cea58f070c7309807553e0c76178fbdfc30' },
+  @{ Commit = '0f89d90ec3630bea1b9c37b360d5ab3948a16948'; Arch = 'arm64'; Sha256 = '' }
+)
+
+# Test-CommitText: a git commit id, 7 to 40 lowercase hex digits (COMMIT.txt goes into a URL)
+function Test-CommitText([string]$c) { return $c -cmatch '\A[0-9a-f]{7,40}\z' }
+
+# Get-ForkPin: the pinned entry for this commit (full or a prefix) and CPU, else $null
+function Get-ForkPin([string]$commit, [string]$cpuArch) {
+  foreach ($p in $ForkPins) { if ($p.Arch -eq $cpuArch -and (Commit-Matches $p.Commit $commit)) { return $p } }
+  return $null
+}
 
 # Zip-Commit: the fork commit in a zip's COMMIT.txt, read without unpacking ('' when none)
 function Zip-Commit([string]$path) {
@@ -384,14 +402,15 @@ function Find-OpenVmm([string]$given, [string]$cpuArch, [bool]$fork = $false, [s
       return $hit.FullName
     }
   }
+  # -OpenVmmFork takes only a fork zip in Downloads: an unpacked folder may be an older build
+  if ($fork) { Die "no $prefix-windows-openvmm-sekimore*.zip in $dl`: download the artifact $prefix-windows-openvmm-sekimore (sekimore/openvmm, README) into $dl, or give -OpenVmm" }
   foreach ($dir in @($Here, $unpacked, $dl)) {
     if (-not (Test-Path $dir)) { continue }
     $hit = Get-ChildItem -Path $dir -Recurse -Depth 3 -Filter 'openvmm.exe' -File -ErrorAction SilentlyContinue |
-      Where-Object { ($_.FullName -like '*-openvmm-sekimore*') -eq $fork } |
+      Where-Object { $_.FullName -notlike '*-openvmm-sekimore*' } |
       Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($hit) { $script:OvSource = "found $($hit.FullName) ($($hit.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))), no zip"; return $hit.FullName }
   }
-  if ($fork) { Die "no openvmm.exe of the fork: download the artifact $prefix-windows-openvmm-sekimore (sekimore/openvmm, README) into $dl, or give -OpenVmm" }
   Die "no openvmm.exe: download the upstream CI artifact $prefix-windows-openvmm into $dl (README), or give -OpenVmm"
 }
 
@@ -447,6 +466,7 @@ try {
     } catch { Row "host.feature.$feat" 'INFO' "not readable without admin: $($_.Exception.Message)" }
   }
 
+  $ovGiven = [bool]$OpenVmm
   $OpenVmm = Find-OpenVmm $OpenVmm $arch ([bool]$OpenVmmFork) $OpenVmmCommit
   Note "openvmm: $OpenVmm"
   Row 'openvmm.source' 'INFO' $script:OvSource
@@ -467,7 +487,8 @@ try {
   $ovSha = ''
   if (Test-Path -PathType Leaf $commitFile) {
     $ovSha = ([IO.File]::ReadAllText($commitFile)).Trim()
-    $ovCommit = "; sekimore/openvmm fork commit $ovSha"
+    if (Test-CommitText $ovSha) { $ovCommit = "; sekimore/openvmm fork commit $ovSha (COMMIT.txt)" }
+    else { $ovCommit = '; COMMIT.txt is not a commit id' }
   }
   Row 'openvmm.version' 'INFO' "$ovVer$ovCommit; sha256 $ovHash"
   Meta "openvmm: $ovVer$ovCommit (sha256 $ovHash)"
@@ -482,29 +503,49 @@ try {
       Row 'openvmm.fork.balloon' 'FAIL' "openvmm.exe --help does not list --virtio-balloon: not a fork build with the patches ($script:OvSource)"
       Die "-OpenVmmFork: $OpenVmm has no --virtio-balloon; download the latest $ovPrefix-windows-openvmm-sekimore (README) or give -OpenVmmCommit"
     }
+    $short = $ForkRequired.Substring(0, 9)
     if (-not $ovSha) {
-      Row 'openvmm.fork.commit' 'FAIL' "no COMMIT.txt next to $OpenVmm`: not the artifact $ovPrefix-windows-openvmm-sekimore as downloaded"
-      Die '-OpenVmmFork: no COMMIT.txt next to openvmm.exe'
-    }
-    if ($OpenVmmCommit -and -not (Commit-Matches $ovSha $OpenVmmCommit)) {
+      if ($ovGiven -and -not $OpenVmmCommit) {
+        # -OpenVmm <path> with -OpenVmmFork: a local build may have no COMMIT.txt
+        Row 'openvmm.fork.commit' 'INFO' "no COMMIT.txt next to $OpenVmm (-OpenVmm): the fork commit is unknown, not checked against $short"
+      } else {
+        Row 'openvmm.fork.commit' 'FAIL' "no COMMIT.txt next to $OpenVmm`: not the artifact $ovPrefix-windows-openvmm-sekimore as downloaded"
+        Die '-OpenVmmFork: no COMMIT.txt next to openvmm.exe'
+      }
+    } elseif (-not (Test-CommitText $ovSha)) {
+      Row 'openvmm.fork.commit' 'FAIL' "COMMIT.txt next to $OpenVmm is not a commit id (7 to 40 lowercase hex digits)"
+      Die '-OpenVmmFork: COMMIT.txt is not a commit id'
+    } elseif ($OpenVmmCommit -and -not (Commit-Matches $ovSha $OpenVmmCommit)) {
       Row 'openvmm.fork.commit' 'FAIL' "fork commit $ovSha is not $OpenVmmCommit (-OpenVmmCommit)"
       Die "-OpenVmmFork: fork commit $ovSha is not $OpenVmmCommit"
-    }
-    # the build must contain every patch: $ForkRequired or a descendant (GitHub's compare API; the
-    # fork is public, no token needed)
-    $cmp = ''
-    try {
-      $resp = Invoke-RestMethod -UseBasicParsing -TimeoutSec 20 -Headers @{ 'User-Agent' = 'sekimore-vm-spike' } `
-        -Uri "https://api.github.com/repos/sekimore/openvmm/compare/$ForkRequired...$ovSha"
-      $cmp = [string]$resp.status
-    } catch { $cmp = "unknown ($($_.Exception.Message))" }
-    if ($cmp -in @('identical', 'ahead')) {
-      Row 'openvmm.fork.commit' 'PASS' "fork commit $ovSha contains the patches ($cmp of $($ForkRequired.Substring(0, 9)))"
-    } elseif ($cmp -in @('behind', 'diverged')) {
-      Row 'openvmm.fork.commit' 'FAIL' "fork commit $ovSha is $cmp $($ForkRequired.Substring(0, 9)): it lacks patches ($script:OvSource)"
-      Die "-OpenVmmFork: fork commit $ovSha lacks patches ($cmp $ForkRequired); download the latest $ovPrefix-windows-openvmm-sekimore"
     } else {
-      Row 'openvmm.fork.commit' 'INFO' "fork commit $ovSha; could not check that it contains $($ForkRequired.Substring(0, 9)): $cmp"
+      # the build must contain every patch: $ForkRequired or a descendant (GitHub's compare API; the
+      # fork is public, no token needed)
+      $cmp = ''
+      try {
+        $resp = Invoke-RestMethod -UseBasicParsing -TimeoutSec 20 -Headers @{ 'User-Agent' = 'sekimore-vm-spike' } `
+          -Uri "https://api.github.com/repos/sekimore/openvmm/compare/$ForkRequired...$ovSha"
+        $cmp = [string]$resp.status
+      } catch { $cmp = "unknown ($($_.Exception.Message))" }
+      if ($cmp -in @('behind', 'diverged')) {
+        Row 'openvmm.fork.commit' 'FAIL' "fork commit $ovSha is $cmp $short`: it lacks patches ($script:OvSource)"
+        Die "-OpenVmmFork: fork commit $ovSha lacks patches ($cmp $ForkRequired); download the latest $ovPrefix-windows-openvmm-sekimore"
+      }
+      # COMMIT.txt is only what the zip claims: PASS needs the exe's sha256 pinned for that commit
+      $pin = Get-ForkPin $ovSha $arch
+      $claim = 'the commit is only what COMMIT.txt claims'
+      $bound = $false
+      if (-not $pin) { $bind = "no sha256 pinned for this commit on $arch`: $claim" }
+      elseif (-not $pin.Sha256) { $bind = "no sha256 measured yet for this commit on $arch`: $claim" }
+      elseif ($pin.Sha256 -ne $ovHash) { $bind = "sha256 is not the one pinned for this commit ($($pin.Sha256)): $claim" }
+      else { $bind = 'sha256 matches the one pinned for this commit'; $bound = $true }
+      if ($cmp -in @('identical', 'ahead') -and $bound) {
+        Row 'openvmm.fork.commit' 'PASS' "fork commit $ovSha contains the patches ($cmp of $short); openvmm.exe $bind"
+      } elseif ($cmp -in @('identical', 'ahead')) {
+        Row 'openvmm.fork.commit' 'INFO' "fork commit $ovSha contains the patches ($cmp of $short); openvmm.exe $bind"
+      } else {
+        Row 'openvmm.fork.commit' 'INFO' "fork commit $ovSha; could not check that it contains $short`: $cmp; openvmm.exe $bind"
+      }
     }
   }
 

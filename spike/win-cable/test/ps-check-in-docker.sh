@@ -170,9 +170,11 @@ $n = $notes.Count
 $null = Find-OpenVmm '' 'amd64' $true 'aaaaaaa'
 if ($notes.Count -eq $n + 1) { Write-Host 'ok    Find-OpenVmm unpacks again a zip newer than its unpacked folder' } else { Write-Host 'FAIL  Find-OpenVmm kept a stale unpacked folder'; $bad++ }
 Remove-Item -Force $forkZip, $older
+# the unpacked fork folders are still there: -OpenVmmFork without a zip stops, it does not take an old build
+try { $got = Find-OpenVmm '' 'amd64' $true; Write-Host "FAIL  Find-OpenVmm -OpenVmmFork without a zip took '$got'"; $bad++ }
+catch { if ("$_" -match 'openvmm-sekimore') { Write-Host 'ok    Find-OpenVmm -OpenVmmFork: no fork zip is one line naming its artifact (unpacked folders not taken)' } else { Write-Host "FAIL  Find-OpenVmm fork: $_"; $bad++ } }
+if ((Find-OpenVmm '' 'amd64') -eq $want) { Write-Host 'ok    Find-OpenVmm: without the switch an unpacked fork folder is not taken' } else { Write-Host 'FAIL  Find-OpenVmm took a fork folder without -OpenVmmFork'; $bad++ }
 Remove-Item -Recurse -Force ([IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore')), ([IO.Path]::Combine($Work, 'openvmm', 'x64-windows-openvmm-sekimore (1)'))
-try { $null = Find-OpenVmm '' 'amd64' $true; Write-Host 'FAIL  Find-OpenVmm -OpenVmmFork took the upstream build'; $bad++ }
-catch { if ("$_" -match 'openvmm-sekimore') { Write-Host 'ok    Find-OpenVmm -OpenVmmFork: no fork build is one line naming its artifact' } else { Write-Host "FAIL  Find-OpenVmm fork: $_"; $bad++ } }
 # an arm64 host: the aarch64 zips, never the x64 ones (and an amd64 host never the aarch64 ones)
 $armUp = Join-Path $dls 'aarch64-windows-openvmm.zip'
 $armFork = Join-Path $dls 'aarch64-windows-openvmm-sekimore.zip'
@@ -193,6 +195,21 @@ Remove-Item -Recurse -Force $artifact, (Join-Path $Work 'openvmm')
 try { $null = Find-OpenVmm '' 'arm64'; Write-Host 'FAIL  Find-OpenVmm found something in an empty Downloads'; $bad++ }
 catch { if ("$_" -match 'aarch64-windows-openvmm') { Write-Host 'ok    Find-OpenVmm: nothing found is one line naming the artifact' } else { Write-Host "FAIL  Find-OpenVmm: $_"; $bad++ } }
 Remove-Item -Recurse -Force $tmpRoot
+# Test-CommitText: COMMIT.txt goes into the compare API URL; Get-ForkPin binds openvmm.exe to a commit
+foreach ($fn in @('Test-CommitText', 'Get-ForkPin')) {
+  $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $fn }, $true)
+  Invoke-Expression $f.Extent.Text
+}
+$pinAst = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$ForkPins' }, $true)
+Invoke-Expression $pinAst.Extent.Text
+$ctBad = @(@('22d0ffd', $true), @('22d0ffd75a14adfd1141e7116cdb3273d0a41d6e', $true), @('22d0ff', $false), @('22D0FFD75', $false),
+  @('22d0ffd75a14adfd1141e7116cdb3273d0a41d6e0', $false), @('22d0ffd/../x', $false), @("22d0ffd`n", $false), @('', $false)) |
+  Where-Object { (Test-CommitText $_[0]) -ne $_[1] } | ForEach-Object { "'$($_[0])'" }
+if (@($ctBad).Count -eq 0) { Write-Host 'ok    Test-CommitText: 7 to 40 lowercase hex digits only' } else { Write-Host "FAIL  Test-CommitText: $($ctBad -join ', ')"; $bad++ }
+$p1 = Get-ForkPin '22d0ffd75' 'amd64'; $p2 = Get-ForkPin '22d0ffd75' 'arm64'; $p3 = Get-ForkPin '0f89d90ec3630bea1b9c37b360d5ab3948a16948' 'arm64'; $p4 = Get-ForkPin 'abcdef0' 'amd64'
+if ($p1 -and $p1.Sha256 -eq 'cfb9e4018fd4b84621a251f84d616cea58f070c7309807553e0c76178fbdfc30' -and -not $p2 -and $p3 -and -not $p3.Sha256 -and -not $p4) {
+  Write-Host 'ok    Get-ForkPin: x64 22d0ffd75 pinned, aarch64 0f89d90e listed without a hash, others none'
+} else { Write-Host 'FAIL  Get-ForkPin'; $bad++ }
 # Get-SacState: Smart App Control's registry value -> on / off / evaluation / unknown
 $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Get-SacState' }, $true)
 Invoke-Expression $f.Extent.Text
