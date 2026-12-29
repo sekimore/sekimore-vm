@@ -6,6 +6,8 @@
 #   2. sandbox puts trusted's MAC on its NIC and is stopped: which NIC the zone VM gets back
 #   3. a spare cable: frames on it before adoption, adoption by a new gateway, a ping from its far end
 #   4. the cost of the spare NICs, then a gw VM restart and every wire again (wire.restart.*)
+# First the cable rows (cable.sh). CABLE=vsock: the wires are TAPs and relays, there are no spare
+# NICs (steps 3 and the spare's rows are INFO); the rest runs as with socketpair cables.
 # Uses run.sh's W R PY HERE KIT and hres / note / rsh / alive / pid_of / footprint_of, wire-check.sh.
 
 WIRE_SPARES=${WIRE_SPARES:-4}
@@ -28,7 +30,11 @@ wire_prereq() {
 }
 
 wire_note() {
-  hres prereq.wire INFO "WIRE=1: zone VM (sandbox on wire a, trusted on wire b), gw VM with $WIRE_SPARES spare NICs; nested image $NESTED_PY"
+  if [ "$CABLE" = vsock ]; then
+    hres prereq.wire INFO "WIRE=1, CABLE=vsock: zone VM (sandbox on wire a, trusted on wire b) and gw VM with no NIC for the wires (vsock and a relay each), no spare NICs; nested image $NESTED_PY"
+  else
+    hres prereq.wire INFO "WIRE=1: zone VM (sandbox on wire a, trusted on wire b), gw VM with $WIRE_SPARES spare NICs; nested image $NESTED_PY"
+  fi
 }
 
 # the hooks wire-check.sh calls: one string, run as root
@@ -54,26 +60,38 @@ spare_ping() { _probe s1 ping; }
 _gw_rows() { in_gw "$1" 2>&1 | while read -r _s _st _d; do case $_st in PASS|FAIL|INFO) hres "$_s" "$_st" "$_d" ;; *) [ -n "$_s" ] && hres wire.gw.output INFO "$_s $_st $_d" ;; esac; done; }
 
 wire_run() {
+  cable_run
   note "6. WIRE=1: attacks from sandbox on wire a"
   mkdir -p "$R/wire"
   for _c in sandbox trusted; do
     rsh spike-zone "sudo incus file push --create-dirs --mode 0755 /opt/spike/wire/wire-attack.py $_c/opt/wire/wire-attack.py" \
       || hres "wire.push.$_c" FAIL "incus file push wire-attack.py into $_c failed"
   done
-  wire_nested_pull
+  # relay.restart left wire a down (CABLE=vsock): its rows would only fail on the dead wire, so
+  # they are skipped while sandbox still does not reach gw-a (the gw VM's restart below brings
+  # the wire back, so the rows after it run)
+  _skip=
+  if [ "${CABLE_A_DOWN:-0}" = 1 ] && ! in_sandbox "ping -c 3 -W 1 -q 10.100.1.1" >/dev/null 2>&1; then
+    _skip="skipped: wire a down after relay.restart"
+  fi
+  if [ -n "$_skip" ]; then WIRE_NESTED=0; hres wire.nested.pull INFO "$_skip"; else wire_nested_pull; fi
   export WIRE_NESTED WIRE_TMP="$R/wire"
   WIRE_ALLOWED=pypi.org WIRE_DENIED=cloud.debian.org
   # shellcheck source=wire-check.sh
   . "$HERE/wire-check.sh"
-  wire_checks open
+  if [ -n "$_skip" ]; then hres wire.open INFO "$_skip (the attacks before the guard)"; else wire_checks open; fi
   for _x in a:1 b:2; do
     in_gw "bash /opt/spike/wire/wire-guard.sh enforce ${_x%:*} ${_x#*:} 02:5e:c0:00:0${_x#*:}:02" \
       || hres "wire.guard.${_x%:*}" FAIL "wire-guard.sh enforce ${_x%:*} failed"
   done
-  wire_checks guarded
+  if [ -n "$_skip" ]; then hres wire.guarded INFO "$_skip (the attacks with the guard)"; else wire_checks guarded; fi
 
-  note "   a spare cable: before adoption, adoption, a ping from its far end"
-  wire_spare_checks s1 11 02:5e:c0:00:0b:01
+  if [ "$CABLE" = vsock ]; then
+    hres wire.spare INFO "not measured: CABLE=vsock has no spare NICs (a new wire would be a new vsock port and relay)"
+  else
+    note "   a spare cable: before adoption, adoption, a ping from its far end"
+    wire_spare_checks s1 11 02:5e:c0:00:0b:01
+  fi
 
   note "   the spare NICs' cost; a gw VM restart"
   wire_cost
@@ -131,6 +149,10 @@ wire_cost() {
   _n=$(in_gw "ls /sys/class/net | grep -vc '^lo\$'" | tr -d '\r\n')
   _sa=$(in_gw "systemd-analyze 2>/dev/null | head -n 1" | cut -c1-200)
   _fp=; _p=$(cat "$W/run/gw.xpc" 2>/dev/null); [ -n "$_p" ] && alive "$_p" && _fp=$(footprint_of "$_p")
+  if [ "$CABLE" = vsock ]; then
+    hres wire.gw.cost INFO "gw VM with no NIC for the wires (CABLE=vsock): $_n links in its own netns (the TAPs are in the gateways); $_sa; footprint ${_fp:-not measured}"
+    return
+  fi
   hres wire.gw.cost INFO "gw VM with $WIRE_SPARES spare NICs: $_n NICs in the guest; $_sa; footprint ${_fp:-not measured} (compare runs with WIRE_SPARES=1 and 16)"
   # one spare brought up and down again (virtio-net fills its receive ring at open): the memory
   # it takes while up
@@ -193,14 +215,36 @@ wire_restart() {
   else
     hres wire.restart FAIL "sandbox does not reach gw-a after the restart (poweroff to ssh $((_t2 - _t0))s, wires again $((_t3 - _t2))s)"
   fi
-  # the swap detector: the domain allowed on wire b only
-  _s=$(in_sandbox "curl -s -m 15 -o /dev/null -w '%{http_code}' https://${TRUSTED_ONLY:-www.debian.org}/" | tr -d '\r\n')
-  _t=$(in_trusted "curl -s -m 15 -o /dev/null -w '%{http_code}' https://${TRUSTED_ONLY:-www.debian.org}/" | tr -d '\r\n')
+  # wire b too (the wait above is for wire a only): trusted reaches gw-b
+  _tb=no; _i=0
+  while [ $_i -lt 30 ]; do
+    in_trusted "ping -c 1 -W 1 10.100.2.1" >/dev/null 2>&1 && { _tb="yes, $(( $(date +%s) - _t0 ))s after the poweroff"; break; }
+    _i=$((_i + 1))
+  done
+  # the swap detector: the domain allowed on wire b only (trusted's tried up to 3 times: the first
+  # request after a restart may still find gw-b's proxy or resolver starting)
+  _u=https://${TRUSTED_ONLY:-www.debian.org}/
+  _s=$(in_sandbox "curl -s -m 15 -o /dev/null -w '%{http_code}' $_u" | tr -d '\r\n')
+  _tt=; _n=0
+  while [ $_n -lt 3 ]; do
+    _n=$((_n + 1))
+    _t=$(in_trusted "curl -s -m 15 -o /dev/null -w '%{http_code}' $_u" | tr -d '\r\n')
+    _tt="$_tt${_tt:+ }'$_t'"
+    case $_t in [23]*) break ;; esac
+    sleep 5
+  done
   _a=$(in_sandbox "curl -s -m 15 -o /dev/null -w '%{http_code}' https://pypi.org/" | tr -d '\r\n')
   case "$_s:$_t:$_a" in
-    000:[23]*:[23]*) hres wire.restart.same-wires PASS "after the restart: ${TRUSTED_ONLY:-www.debian.org} (wire b only) from trusted $_t, from sandbox blocked; pypi.org from sandbox $_a" ;;
-    *) hres wire.restart.same-wires FAIL "after the restart: ${TRUSTED_ONLY:-www.debian.org} from sandbox '$_s' (want 000), from trusted '$_t'; pypi.org from sandbox '$_a'" ;;
+    000:[23]*:[23]*) hres wire.restart.same-wires PASS "after the restart: ${TRUSTED_ONLY:-www.debian.org} (wire b only) from trusted $_t (tries: $_tt), from sandbox blocked; pypi.org from sandbox $_a; trusted reaches gw-b: $_tb" ;;
+    *)
+      _dg=
+      if [ "$CABLE" = vsock ]; then
+        _dg="; relay b (gw, zone connected; connects): $(relay_stat b a_connected b_connected connects); gw forwarder: $(in_gw "cat /run/sekivm/fwd-wire-b.state" 2>/dev/null | tr -d '\r\n'); zone forwarder: $(rsh spike-zone "cat /run/sekivm/fwd-wire-b.state" 2>/dev/null | tr -d '\r\n')"
+      fi
+      _dg="$_dg; trusted's resolver: $(in_trusted "getent hosts ${TRUSTED_ONLY:-www.debian.org}" 2>&1 | head -n 1 | cut -c1-80)"
+      hres wire.restart.same-wires FAIL "after the restart: ${TRUSTED_ONLY:-www.debian.org} from sandbox '$_s' (want 000), from trusted $_tt; pypi.org from sandbox '$_a'; trusted reaches gw-b: $_tb$_dg" ;;
   esac
+  [ "$CABLE" = vsock ] && return
   _p=$(spare_ping)
   case $_p in ok*) hres wire.restart.spare PASS "the adopted spare s1 again: ${_p#ok }" ;; *) hres wire.restart.spare FAIL "the adopted spare s1 after the restart: ${_p#fail }" ;; esac
 }

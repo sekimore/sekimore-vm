@@ -1,12 +1,18 @@
 // chop: a test-only stand-in for the vsock hop between a guest's forwarder and the relay. It
 // listens on one unix socket, dials another per connection, and copies both ways in random
 // pieces (1 byte up to 64 KiB, some with a short pause), so frames and their length headers
-// arrive split as a vsock stream may deliver them.
+// arrive split as a vsock stream may deliver them. When the dial fails it closes the accepted
+// connection, as vfkit does on macOS when no relay listens.
 //
-//	chop <listen path> <target path>
+// With -half-open, chop passes on the target's close as vfkit does (tcpproxy over a vz vsock
+// connection): the accepted connection stays open until a write from it fails, so a quiet
+// forwarder does not see its relay go away unless it writes.
+//
+//	chop [-half-open] <listen path> <target path>
 package main
 
 import (
+	"flag"
 	"io"
 	"log"
 	"math/rand/v2"
@@ -15,7 +21,9 @@ import (
 	"time"
 )
 
-func pump(dst, src net.Conn, rng *rand.Rand) {
+// pump copies src to dst in random pieces. A failed write closes src; the end of src closes dst
+// unless keepDst (-half-open, from the target's side).
+func pump(dst, src net.Conn, rng *rand.Rand, keepDst bool) {
 	buf := make([]byte, 64*1024)
 	for {
 		n, err := src.Read(buf)
@@ -38,18 +46,23 @@ func pump(dst, src net.Conn, rng *rand.Rand) {
 			if err != io.EOF {
 				log.Printf("chop: %v", err)
 			}
-			dst.Close()
+			if !keepDst {
+				dst.Close()
+			}
 			return
 		}
 	}
 }
 
 func main() {
-	if len(os.Args) != 3 {
-		log.Fatal("usage: chop <listen path> <target path>")
+	halfOpen := flag.Bool("half-open", false, "keep the accepted connection open after the target closes, until a write from it fails (vfkit)")
+	flag.Parse()
+	if flag.NArg() != 2 {
+		log.Fatal("usage: chop [-half-open] <listen path> <target path>")
 	}
-	os.Remove(os.Args[1])
-	l, err := net.Listen("unix", os.Args[1])
+	listen, target := flag.Arg(0), flag.Arg(1)
+	os.Remove(listen)
+	l, err := net.Listen("unix", listen)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -58,13 +71,13 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		t, err := net.Dial("unix", os.Args[2])
+		t, err := net.Dial("unix", target)
 		if err != nil {
-			log.Printf("chop: dial %s: %v", os.Args[2], err)
+			log.Printf("chop: dial %s: %v", target, err)
 			c.Close()
 			continue
 		}
-		go pump(t, c, rand.New(rand.NewPCG(i, 1)))
-		go pump(c, t, rand.New(rand.NewPCG(i, 2)))
+		go pump(t, c, rand.New(rand.NewPCG(i, 1)), false)
+		go pump(c, t, rand.New(rand.NewPCG(i, 2)), *halfOpen)
 	}
 }

@@ -2,6 +2,35 @@
 # Stand-in for ssh: canned answers; "nc -z ADDR PORT" really connects (the listener control).
 host=
 for a in "$@"; do case $a in spike-*) host=${a#spike-} ;; esac; done
+# cable.sh (WIRE=1) quotes its commands with printf %q: matched without the backslashes
+# shellcheck disable=SC1003 # one backslash
+n=$(printf '%s' "$*" | tr -d '\\')
+# fresh <file>: touched by fake-vfkit.py's forwarder within the last 2 s (a frame arrived)
+fresh() { [ -f "$1" ] && [ $(( $(date +%s) - $(stat -c %Y "$1") )) -le 2 ]; }
+# FAKE_WIRE_A_DOWN=1: wire a never carries traffic again after relay.restart (sandbox's -q pings fail)
+if [ "${FAKE_WIRE_A_DOWN:-}" = 1 ]; then case $n in *"-W 1 -q 10.100.1.1"*) exit 1 ;; esac; fi
+case $n in
+  # cable.sh's pings: with CABLE=vsock answered while the wire's relay runs and frames reach the
+  # zone VM's forwarder over it; with socketpair cables always
+  *"ping -c "*" -i 0.05 -W 1 10.100."*|*"-W 1 -q 10.100.1.1"*)
+    w=a; case $n in *10.100.2.1*) w=b ;; esac
+    if [ "${CABLE:-}" = vsock ]; then
+      kill -0 "$(cat "$SPIKE_WORK/run/relay-$w.pid" 2>/dev/null)" 2>/dev/null && fresh "$SPIKE_WORK/run/fake-cable-zone-$w.rx" || exit 1
+    fi
+    c=${n#*ping -c }; c=${c%% *}
+    i=1; while [ $i -le "$c" ]; do echo "64 bytes from 10.100.1.1: icmp_seq=$i ttl=64 time=0.$((i % 9 + 1))$((i % 7)) ms"; i=$((i + 1)); done
+    exit 0 ;;
+  # cable.sh's relay.restart.reconnect: a forwarder's state (the outage as the guest saw it)
+  *"cat /run/sekivm/fwd-wire-a.state"*) echo "connected connects=4 tx=10 rx=9 tx_bytes=900 rx_bytes=810 dropped=2 timeouts=0 last_down_ms=3100"; exit 0 ;;
+  *"eth0/address;"*) exit 255 ;;
+  *"cat /sys/class/net/eth0/address") echo 02:5e:c0:00:01:02; exit 0 ;;
+  *"gw-iperf.sh start "*) echo "iperf3 server on 10.100.1.1:5201 (fake)"; exit 0 ;;
+  *"gw-iperf.sh stop "*) echo "stopped (fake)"; exit 0 ;;
+  *"incus exec "*"iperf3 -c"*)
+    echo "[SUM]   0.00-10.00  sec  1.09 GBytes   935 Mbits/sec   12             sender"
+    echo "[SUM]   0.00-10.00  sec  1.09 GBytes   934 Mbits/sec                  receiver"
+    exit 0 ;;
+esac
 case "$*" in
   # DISK=1: guest/disk/disk-check.sh (test/fake-disk-check.sh), while the zone VM's vfkit runs
   # WIRE=1: the gw VM's poweroff (its vfkit exits; the launcher starts it again on restore-gw)

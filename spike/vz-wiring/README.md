@@ -44,6 +44,7 @@ With `ONEVM=1` (alone, instead of the app VMs), Issue #29: [both zones as two co
 With `SUSPEND=1` (alone, one zone VM), Issue #26: [suspend and resume a zone VM](#suspend1-suspend-and-resume-a-zone-vm-issue-26).
 With `DISK=1` (alone, ONEVM=1's zone VM), Issue #34: [disk growth in a zone VM](#disk1-disk-growth-in-a-zone-vm-issue-34).
 With `WIRE=1` (alone, ONEVM=1's zone VM), Issue #43: [attacks on a wire, wires for new projects](#wire1-attacks-on-a-wire-wires-for-new-projects-issue-43).
+With `CABLE=vsock` (WIRE=1 with the wires over vsock), Issues #43, #59: [the wires over vsock and a relay](#cablevsock-the-wires-over-vsock-and-a-relay-issues-43-59).
 
 ## Run
 
@@ -1527,6 +1528,85 @@ namespace).
   more at the next restart that happens anyway, and look at the attachment swap (macOS) as the
   way to avoid even that.
 
+## CABLE=vsock: the wires over vsock and a relay (Issues #43, #59)
+
+vz allows 4 network devices per VM (Issue #43), so the product carries the wires over vsock on
+macOS too, as spike/win-cable does on Windows. This mode is WIRE=1 with that cable, measured
+against the socketpair NICs on the same Mac.
+
+```
+WIRE=1 ./run.sh                # socketpair NICs (the default): the baseline, cable.tsv in its results
+CABLE=vsock WIRE=1 ./run.sh    # the wires over vsock; cable.compare reads the baseline above
+```
+
+```
+ gw VM (WAN NIC only)                        the Mac                                zone VM (no NIC)
+ gw-a lan0 = TAP wire-a                                                    sandbox eth0 = TAP wire-a
+   sekivm-cable fwd --vsock 2:1024--> vfkit --> run/cable-gw-a.sock --+
+                                                                      | sekivm-cable relay (wire a)
+   sekivm-cable fwd <------------------ vfkit <-- run/cable-zone-a.sock+  <--vsock 2:1024-- fwd
+ (wire b the same on port 1026, its own relay)
+```
+
+- **The guest side** (`guest/cable/cable-up.sh`, before `gw-setup.sh` / `zone-setup.sh`):
+  installs spike/win-cable's `sekivm-cable` (linux/arm64) from the seed ISO, and runs one
+  forwarder per wire (`sekivm-fwd@wire-<x>`, enabled, so it is back after a restart). Each makes a TAP
+  `wire-<x>` with the wire's MAC, so the setup scripts find it by MAC as they found the NIC. The
+  zone VM bootstraps over wire a: its TAP gets 10.100.1.2/24, the default route and the resolver
+  (no netplan for a TAP).
+- **vfkit**: one virtio-vsock device per VM, a port per wire, in vfkit's default `listen` mode
+  (no `connect`): the guest connects to CID 2 on the port, and vfkit dials the socket for each
+  connection (v0.6.4, `pkg/vf/vsock.go`; GITSYNC=1's NFS relay used the same direction).
+  Frames are 4-byte big-endian length-prefixed, as on Windows.
+- **The relay** (one `sekivm-cable relay` per wire, started by run.sh before the VMs, stopped
+  with them) listens on both VMs' sockets and copies frames 1:1. It checks every length and
+  closes a side that sends a bad one. run.sh builds `sekivm-cable` for darwin/arm64 and
+  linux/arm64 from `../win-cable` with Go 1.25.6+ (on PATH, else downloaded into the work dir
+  as MEM=1 does). `CABLE_HOST_BIN` and `CABLE_GUEST_BIN` name prebuilt ones instead.
+- **vfkit accepts first**: vfkit accepts the guest's vsock connect, then dials the relay. With
+  no relay it closes the stream at once. The forwarder treats a stream that ends within 1 s as
+  a failed dial and backs off (100 ms doubling to 1 s), so it does not spin while the relay is down.
+- **vfkit closes late**: when the relay goes away, vfkit closes the guest's stream only once a
+  write from the guest fails (tcpproxy waits for both directions; a vz vsock connection has no
+  half-close). So the forwarder sends a keepalive when its stream has been quiet for 1 s, and
+  drops a stream that carried nothing for 3 s (the relay sends a keepalive every second). Without
+  that, the gw VM's idle forwarder kept a dead stream for minutes after a relay restart (run
+  52541984243).
+- WIRE=1's rows run as before. The spare NICs do not exist here (`wire.spare` INFO; a new wire
+  would be a new vsock port and relay). The gw VM restart restarts its vfkit with the same vsock
+  ports.
+
+The cable rows (cable.sh) run in both modes, first in step 6, before the attacks:
+
+| Question | Rows in summary.md |
+|---|---|
+| Each forwarder up: TAP with the wire's MAC, stream to the relay (CABLE=vsock) | `gw.cable.a`, `gw.cable.b`, `zone.cable.a`, `zone.cable.b` |
+| Both ends on each relay (CABLE=vsock) | `relay.start`, `relay.a.link`, `relay.b.link` |
+| CPU of each VM's vfkit and VirtualMachine process and of the relays, 60 s idle, and the frames over the relays meanwhile | `idle.cpu` |
+| Latency: 200 pings, 50 ms apart, from sandbox to gw-a and from trusted to gw-b (p50, p99) | `cable.ping.a`, `cable.ping.b` |
+| Throughput: iperf3 from sandbox to gw-a's `lan0` (up, down, 4 streams) and from trusted to gw-b, with the host processes' CPU | `cable.tcp.a.up`, `cable.tcp.a.down`, `cable.tcp.a.up4`, `cable.tcp.b.up` |
+| No frame of a bad length on any relay (CABLE=vsock) | `relay.bad-frames` |
+| The product's failure mode: the relay of wire a killed (KILL), no ping while it is down, started again; sandbox reaches gw-a again within `CABLE_RESTART_MAX` (10) s, its NIC still the TAP (CABLE=vsock). On FAIL, each forwarder's state and log, and the relay's log | `relay.restart` |
+| Each side after the restart: when its forwarder saw the stream end (after the kill) and when it was on the new relay (after it started), within `CABLE_RECONNECT_MAX` (3) s; from the relay's `a_connected_ms` / `b_connected_ms` and the forwarder's `last_down_ms` (CABLE=vsock) | `relay.restart.reconnect` |
+| The same numbers against the newest socketpair run from this Mac (`CABLE_COMPARE=<results dir>` names one) | `cable.compare` |
+
+Knobs: `CABLE_IDLE` (60 s), `CABLE_DUR` (10 s per iperf3 run), `CABLE_PINGS` (200),
+`CABLE_RESTART_MAX` (10 s), `CABLE_RECONNECT_MAX` (3 s), `CABLE_MTU` (1500).
+
+If wire a is still down after `relay.restart`, the wire a rows that follow (`wire.nested.pull`,
+`wire.open.*`, `wire.guarded.*`) are one INFO row each, "skipped: wire a down after
+relay.restart", instead of failures that only repeat it. The gw VM restart after them brings the
+wire back.
+
+Only the Mac run shows:
+
+- whether the guest's connect reaches the relay through vfkit, and what the forwarder sees while
+  the relay is down (the accept-then-close above is read from vfkit's source)
+- whether a NIC-less zone VM boots in time (`systemd-networkd-wait-online` may wait for a link
+  that never comes; `zone.boot` shows the time)
+- Incus taking the TAP as a container's NIC under vz, and the gateways taking theirs
+- throughput, latency and CPU through vfkit's vsock proxy, next to the socketpair NICs
+
 ## Files
 
 | File | Role |
@@ -1580,13 +1660,15 @@ namespace).
 | `guest/onevm/` | ONEVM=1, in the zone and solo VMs: `zone-setup.sh` (Incus, the image, the containers, their NICs), `zone-lib.sh` (into the containers), `zone-check.sh` (the checks across them), `git-fixture.sh` / `git-stress.sh` / `git-state.sh`, `bench.sh` |
 | `wire.sh` | WIRE=1, on the Mac: the hooks into the VMs, the NIC identity, the spare, the cost, the gw VM restart (sourced by run.sh) |
 | `wire-check.sh` | WIRE=1: the attacks and their rows, on the Mac and in `test/wire-in-docker.sh` |
+| `cable.sh` | WIRE=1's cable rows in both modes; CABLE=vsock: sekivm-cable's build, the relays, their rows (sourced by run.sh) |
+| `guest/cable/cable-up.sh` | CABLE=vsock, in both VMs: sekivm-cable from the seed ISO, a forwarder and TAP per wire, the zone VM's bootstrap |
 | `guest/wire/` | WIRE=1: `wire-attack.py` (forged frames, captures, port probes; also the launcher's probes), `wire-guard.sh` (the nftables guard on a gateway's `lan0`), `wire-add.sh` (adopt a spare, every wire again after a restart), `gwns.sh` |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
 
 ```
-bash test/dry-run.sh                                   # run.sh end to end with a fake vfkit
+bash test/dry-run.sh                                   # run.sh end to end with a fake vfkit (CABLE=vsock: the real relay, built in docker)
 uv run -q --with pyyaml python test/check_seed.py      # seeds parse, embedded files intact (MEM=1 in front: the MEM=1 seeds)
 bash test/gw-setup-in-docker.sh                        # gw-setup.sh in a container stand-in
 bash test/dev-in-docker.sh                             # dev: app-setup.sh's clone + compose block
@@ -1602,7 +1684,9 @@ bash test/names-in-docker.sh                           # NAMES=1: the real agent
 bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container
 bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
 bash test/wire-in-docker.sh                            # WIRE=1: the attacks against the real gateway image, the guard, a spare adopted
-python3 test/wire_test.py                              # WIRE=1: the frames, the topology, the launcher's probe
+python3 test/wire_test.py                              # WIRE=1: the frames, the topology, the launcher's probe; CABLE=vsock's topology and seeds
+bash test/cable-up-in-docker.sh                        # CABLE=vsock: cable-up.sh with kit.py's seed, the real forwarders and relays
+CABLE=vsock uv run -q --with pyyaml python test/check_seed.py   # CABLE=vsock: the seeds parse, cable-up.sh first, no NIC in the zone VM
 python3 test/image_test.py                             # IMAGE=1: image.py against fake debs, mirror and registry
 bash test/image-in-docker.sh                           # IMAGE=1: the real inputs, build.sh in a container, both VMs under QEMU
 python3 test/onevm_test.py                             # ONEVM=1: onevm.py's rows, kit.py's topology

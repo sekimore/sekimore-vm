@@ -12,6 +12,7 @@ Runs on the macOS system python3 (3.9), standard library only.
   kit.py launch --work W --vfkit PATH [--wan-sock S] [--balloon-vfkit PATH] [--suspend-vfkit PATH]
   kit.py vms      gw app-a app-b ...
   kit.py wires    a:1 b:2 ... (wire:N, LAN 10.100.N.0/24)
+  kit.py cables --work W   CABLE=vsock: "wire port gw-socket far-socket far-vm", one line per wire
 
 SPIKE_WIRES="a" (env) keeps only those wires. SHARE=1 (env, Issue #4): app-a also gets the work
 folder share: vsock 2049 (nfsd) and 20048 (mountd), a virtio-fs dir (vm/app-a/vfs) for the timing
@@ -52,6 +53,14 @@ launcher keeps the zone VM's cable ends as SUSPEND=1 keeps app-a's: when the zon
 exited and run/restore-zone holds "boot", it starts it again on the same cables without
 ",create" (a restart after the guest powered off); a path restores a saved state (the zone VM
 runs the suspend vfkit when launch gets --suspend-vfkit).
+
+CABLE=vsock (env, Issues #43, #59; WIRE=1 only): no socketpair cables. Each VM gets one
+virtio-vsock device, with a port per wire (a 1024, b 1026) in vfkit's default "listen" mode:
+the guest's forwarder (guest/cable/cable-up.sh, spike/win-cable's sekivm-fwd) connects to the
+host's CID 2 on that port, and vfkit dials run/cable-<vm>-<wire>.sock, where run.sh's relay
+(sekivm-cable relay, one per wire) listens and copies frames between the gw VM's end and the
+zone VM's. The gw VM keeps only its WAN NIC, the zone VM has no NIC at all, and WIRE=1 has no
+spare NICs. seed --cable-bin puts the guest's sekivm-cable on the seed ISO.
 """
 
 import argparse
@@ -80,6 +89,11 @@ DISK = os.environ.get("DISK") == "1"
 WIRE = os.environ.get("WIRE") == "1"
 SPARES = {"s%d" % i: 10 + i for i in range(1, int(os.environ.get("WIRE_SPARES", "4")) + 1)} if WIRE else {}
 _only = os.environ.get("SPIKE_WIRES", "").split() or (["a", "b"] if DISK or WIRE else [])
+# CABLE=vsock (Issues #43, #59): the wires over vsock and a host relay instead of socketpair NICs
+CABLE = os.environ.get("CABLE", "socketpair")
+VSOCK = CABLE == "vsock"
+if VSOCK:
+    SPARES = {}
 WIRES = {w: n for w, n in ALL_WIRES.items() if not _only or w in _only}
 SHARE = os.environ.get("SHARE") == "1"
 SHARE_VM = "app-a"
@@ -188,6 +202,24 @@ def sock_path(work, vm, port):
     return os.path.join(work, "run", "%s-%d.sock" % (vm, port))
 
 
+def cable_port(wire):
+    """CABLE=vsock: wire x's vsock port, in both VMs (a 1024, b 1026, as spike/win-cable's
+    -Mode onevm; the odd ports stay free)"""
+    return 1024 + 2 * (WIRES[wire] - 1)
+
+
+def cable_sock(work, vm, wire):
+    """CABLE=vsock: where vfkit dials the relay for this VM's end of the wire"""
+    return os.path.join(work, "run", "cable-%s-%s.sock" % (vm, wire))
+
+
+def cable_wires(vm):
+    """CABLE=vsock: the wires this VM's forwarders carry (none with socketpair cables)"""
+    if not VSOCK:
+        return []
+    return list(WIRES) if vm == "gw" else vm_wires(vm)
+
+
 def data_disks(work, vm):
     """DISK=1: the zone VM's data disks, sparse raw files on the Mac: one on virtio-blk (the root
     disk's device type), one on NVMe (vfkit 0.6.4's --device nvme), for the TRIM and the online
@@ -281,7 +313,8 @@ def file_entry(path, data, mode):
     }
 
 
-def user_data(vm, pubkey, files, script):
+def user_data(vm, pubkey, files, script, first=""):
+    """first: a script run before script (CABLE=vsock: guest/cable/cable-up.sh)"""
     cfg = {
         "hostname": "spike-" + vm,
         "ssh_pwauth": False,
@@ -289,7 +322,7 @@ def user_data(vm, pubkey, files, script):
         "write_files": files,
         # Everything cloud-init runs also goes to the serial console (/dev/hvc0 under vz).
         "output": {"all": "| tee -a /var/log/cloud-init-output.log /dev/hvc0"},
-        "runcmd": [["bash", script]],
+        "runcmd": ([["bash", first]] if first else []) + [["bash", script]],
     }
     # JSON is YAML: no hand-written indentation.
     return "#cloud-config\n" + json.dumps(cfg, indent=1) + "\n"
@@ -364,7 +397,8 @@ def seed(args):
         if WIRE:
             for name in WIRE_FILES:
                 files.append(file_entry("/opt/spike/wire/" + name, read(os.path.join(GUEST, "wire", name)), "0755"))
-        ud = user_data(vm, pubkey, files, "/opt/spike/gw-setup.sh")
+        files += cable_files(vm, args)
+        ud = user_data(vm, pubkey, files, "/opt/spike/gw-setup.sh", CABLE_UP if VSOCK else "")
         net = {"version": 2, "ethernets": {
             # Only the WAN NIC: the cable NICs stay unconfigured until gw-setup.sh moves them.
             "wan": {"match": {"macaddress": MAC_WAN}, "dhcp4": True}}}
@@ -470,8 +504,8 @@ def onevm_seed(vm, pubkey, args, common):
            ("ZONE_IDMAP", os.environ.get("ZONE_IDMAP", "isolated"))]
     if WIRE:
         # no zone-check.sh checks (WIRE=1 attacks the wires); python3 in the containers' image
-        # for wire-attack.py
-        env += [("ZONE_CHECKS", "0"), ("ZONE_CT_EXTRA", "python3")]
+        # for wire-attack.py, iperf3 for the cable rows (cable.sh)
+        env += [("ZONE_CHECKS", "0"), ("ZONE_CT_EXTRA", "python3,iperf3")]
     if DISK:
         # no zone-check.sh checks (DISK=1 measures the disks); growpart for the online grow
         env += [("ZONE_CHECKS", "0"), ("ZONE_EXTRA_PKGS", "cloud-guest-utils")]
@@ -487,7 +521,11 @@ def onevm_seed(vm, pubkey, args, common):
         files.append(file_entry("/opt/spike/wire/wire-attack.py", read(os.path.join(GUEST, "wire", "wire-attack.py")), "0755"))
     if DISK:
         files.append(file_entry("/opt/spike/disk/disk-check.sh", read(os.path.join(GUEST, "disk", "disk-check.sh")), "0755"))
-    ud = user_data(vm, pubkey, files, "/opt/spike/onevm/zone-setup.sh")
+    files += cable_files(vm, args)
+    ud = user_data(vm, pubkey, files, "/opt/spike/onevm/zone-setup.sh", CABLE_UP if VSOCK else "")
+    if VSOCK:
+        # no NIC: cable-up.sh gives the bootstrap wire's TAP its address, route and resolver
+        return ud, {"version": 2, "ethernets": {}}
     # only the bootstrap wire: zone-setup.sh passes every wire's NIC to its container
     net = {"version": 2, "ethernets": {
         "lan": {"match": {"macaddress": mac_app(w0)},
@@ -495,6 +533,33 @@ def onevm_seed(vm, pubkey, args, common):
                 "routes": [{"to": "default", "via": "10.100.%d.1" % n0}],
                 "nameservers": {"addresses": ["10.100.%d.1" % n0]}}}}
     return ud, net
+
+
+CABLE_UP = "/opt/spike/cable-up.sh"
+
+
+def cable_files(vm, args):
+    """CABLE=vsock: cable-up.sh and its env for the VM's write_files; the guest's sekivm-cable
+    (--cable-bin) goes onto the seed ISO next to user-data"""
+    if not VSOCK:
+        return []
+    if not args.cable_bin or not os.path.isfile(args.cable_bin):
+        sys.exit("--cable-bin (the guest's sekivm-cable, linux/arm64) is required with CABLE=vsock")
+    out = os.path.join(args.work, "vm", vm, "seed")
+    with open(os.path.join(out, "sekivm-cable"), "wb") as f:
+        f.write(read(args.cable_bin))
+    items = []
+    boot = ""
+    for i, w in enumerate(cable_wires(vm)):
+        mac = mac_gw(w) if vm == "gw" else mac_app(w)
+        addr = ""
+        if vm != "gw" and i == 0:
+            # the zone VM's bootstrap wire (zone-setup.sh's first container), as netplan set it
+            addr, boot = "10.100.%d.2/24" % WIRES[w], "10.100.%d.1" % WIRES[w]
+        items.append("wire-%s,%d,%s,%s" % (w, cable_port(w), mac, addr))
+    env = [("CABLE_WIRES", " ".join(items)), ("CABLE_MTU", os.environ.get("CABLE_MTU", "1500")), ("CABLE_BOOT", boot)]
+    return [file_entry(CABLE_UP, read(os.path.join(GUEST, "cable", "cable-up.sh")), "0755"),
+            file_entry("/etc/spike/cable.env", shell_env(env).encode(), "0644")]
 
 
 # vCPUs of the zone and solo VMs; each container may use all of them (the same on all three, so
@@ -604,6 +669,10 @@ def vfkit_argv(vfkit, work, vm, nic_fds, wan_sock="", balloon_vfkit="", suspend_
     for port in vsock_ports(vm):
         # connect: the host connects to the unix socket, vfkit connects to the guest's port.
         argv += ["--device", "virtio-vsock,port=%d,socketURL=%s,connect" % (port, sock_path(work, vm, port))]
+    for w in cable_wires(vm):
+        # CABLE=vsock: no "connect" (vfkit's default, listen): the guest's forwarder connects to
+        # CID 2 on this port and vfkit dials the relay's socket for each connection
+        argv += ["--device", "virtio-vsock,port=%d,socketURL=%s" % (cable_port(w), cable_sock(work, vm, w))]
     if SHARE and vm == SHARE_VM and os.environ.get("SHARE_VIRTIOFS", "1") == "1":
         # only for the timing comparison: a Mac directory the VM mounts with virtio-fs
         # (vfkit's syntax from memory; SHARE_VIRTIOFS=0 leaves it out if app-a will not start)
@@ -697,7 +766,7 @@ def drain(s):
 
 def gw_ends(cables, spares, dup=False):
     """the gw VM's NICs in order: the WAN (None), the wires, the spares; dup: the launcher's copies"""
-    ends = [(MAC_WAN, None)] + [(mac_gw(w), cables[w][0]) for w in WIRES] + [(mac_gw(w), spares[w][0]) for w in SPARES]
+    ends = [(MAC_WAN, None)] + [(mac_gw(w), cables[w][0]) for w in cables] + [(mac_gw(w), spares[w][0]) for w in SPARES]
     return [(m, s.dup() if dup and s is not None else s) for m, s in ends]
 
 
@@ -772,7 +841,8 @@ def launch(args):
     run = os.path.join(work, "run")
     os.makedirs(run, exist_ok=True)
     go = os.path.join(run, "start-apps")
-    cables = {w: cable() for w in WIRES}  # (gw end, app end)
+    # (gw end, app end); none with CABLE=vsock: the relay is the cable
+    cables = {} if VSOCK else {w: cable() for w in WIRES}
     # WIRE=1: the spare cables; the launcher keeps their far ends for good
     spares = {w: cable() for w in SPARES}
     # SUSPEND=1, DISK=1, WIRE=1: the launcher's own copies of the restartable VM's cable ends (MAC, socket)
@@ -781,7 +851,7 @@ def launch(args):
     if rvm == "gw":
         held[rvm] = gw_ends(cables, spares, dup=True)
     elif rvm and rvm in vm_names():
-        held[rvm] = [(mac_app(w), cables[w][1].dup()) for w in vm_wires(rvm)]
+        held[rvm] = [(mac_app(w), cables[w][1].dup()) for w in vm_wires(rvm) if w in cables]
     dropped = {}
     stop = []
 
@@ -803,7 +873,7 @@ def launch(args):
         elif vm == "gw":
             ends = gw_ends(cables, spares)
         else:
-            ends = [(mac_app(w), cables[w][1]) for w in vm_wires(vm)]
+            ends = [(mac_app(w), cables[w][1]) for w in vm_wires(vm) if w in cables]
         nic_fds = [(mac, None if s is None else s.fileno()) for mac, s in ends]
         fds = [fd for _, fd in nic_fds if fd is not None]
         argv = vfkit_argv(args.vfkit, work, vm, nic_fds, args.wan_sock, args.balloon_vfkit, args.suspend_vfkit, restore)
@@ -905,6 +975,8 @@ def main():
     s.add_argument("--share-canary-rel", default="")
     s.add_argument("--sync-canary", default="")
     s.add_argument("--sync-canary-rel", default="")
+    # CABLE=vsock: run.sh exports CABLE_GUEST_BIN
+    s.add_argument("--cable-bin", default=os.environ.get("CABLE_GUEST_BIN", ""))
     g = sub.add_parser("grow")
     g.add_argument("file")
     g.add_argument("gib")
@@ -928,6 +1000,8 @@ def main():
     ic.add_argument("--gw-image", default="")
     sub.add_parser("vms")
     sub.add_parser("wires")
+    cb = sub.add_parser("cables")
+    cb.add_argument("--work", required=True)
     args = ap.parse_args()
     if args.cmd == "seed":
         seed(args)
@@ -947,6 +1021,11 @@ def main():
         print(" ".join(vm_names()))
     elif args.cmd == "wires":
         print(" ".join("%s:%d" % (w, n) for w, n in WIRES.items()))
+    elif args.cmd == "cables":
+        # CABLE=vsock: one line per wire for run.sh's relays: wire port gw-socket far-socket far-vm
+        for vm in vm_names()[1:]:
+            for w in cable_wires(vm):
+                print(w, cable_port(w), cable_sock(args.work, "gw", w), cable_sock(args.work, vm, w), vm)
     else:
         ap.print_help()
         sys.exit(2)

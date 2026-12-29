@@ -156,7 +156,7 @@ func TestRelayBothWaysChopped(t *testing.T) {
 }
 
 func TestRelayBadLengthClosesOnlyThatSide(t *testing.T) {
-	for _, n := range []uint32{0, MinFrame - 1, MaxFrame + 1, 0xFFFFFFFF} {
+	for _, n := range []uint32{1, MinFrame - 1, MaxFrame + 1, 0xFFFFFFFF} {
 		r, pa, pb := startRelay(t)
 		a, b := dial(t, pa), dial(t, pb)
 		waitFor(t, "both sides", func() bool { s := r.Stats(); return s.AConnected && s.BConnected })
@@ -198,6 +198,54 @@ func TestRelayReconnectReplacesAndDropsWithoutPeer(t *testing.T) {
 	sameFrames(t, "zone->new gw", f, readN(t, a2, len(f)))
 	writeChopped(a2, rand.New(rand.NewPCG(4, 4)), f)
 	sameFrames(t, "new gw->zone", f, readN(t, b, len(f)))
+}
+
+// A keepalive (length 0) is consumed: not forwarded, not counted, not bad. Keepalives reach both
+// sides; the relay's stats say when each side connected.
+func TestRelayKeepalive(t *testing.T) {
+	r, pa, pb := startRelay(t)
+	a, b := dial(t, pa), dial(t, pb)
+	waitFor(t, "both sides", func() bool { s := r.Stats(); return s.AConnected && s.BConnected })
+	f := randFrames(rand.New(rand.NewPCG(5, 5)), 1)
+	a.Write(appendFrame(append([]byte(nil), keepalive...), f[0]))
+	sameFrames(t, "gw->zone", f, readN(t, b, 1))
+	s := r.Stats()
+	if s.ABFrames != 1 || s.ABad != 0 || !s.AConnected || s.AConnectedMs <= 0 || s.BConnectedMs <= 0 {
+		t.Fatalf("stats %+v", s)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go r.Keepalives(10*time.Millisecond, stop)
+	for _, c := range []net.Conn{a, b} {
+		br := bufio.NewReader(c)
+		c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		got, err := readFrame(br, make([]byte, hdrLen+MaxFrame))
+		if err != nil || !isKeepalive(got) {
+			t.Fatalf("want a keepalive: %v %v", got, err)
+		}
+	}
+}
+
+// A side that does not read (its socket buffer full, its write stuck) does not hold up the other
+// side's keepalives.
+func TestRelayKeepaliveNotHeldUpByStuckSide(t *testing.T) {
+	r, pa, pb := startRelay(t)
+	a, b := dial(t, pa), dial(t, pb)
+	_ = a // never read: the relay's writes to gw end up stuck
+	waitFor(t, "both sides", func() bool { s := r.Stats(); return s.AConnected && s.BConnected })
+	r.a.wmu.Lock() // as a write to gw that does not return
+	defer r.a.wmu.Unlock()
+	stop := make(chan struct{})
+	defer close(stop)
+	go r.Keepalives(10*time.Millisecond, stop)
+	br := bufio.NewReader(b)
+	b.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for i := 0; i < 3; i++ {
+		got, err := readFrame(br, make([]byte, hdrLen+MaxFrame))
+		if err != nil || !isKeepalive(got) {
+			t.Fatalf("keepalive %d to zone: %v %v", i, got, err)
+		}
+	}
 }
 
 func TestReadFrameTruncated(t *testing.T) {

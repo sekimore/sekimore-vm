@@ -6,7 +6,12 @@ and writes the target to <work>/run/fake-fp-<pid>, which the footprint shim then
 SUSPEND=1 (vfkit-suspend.patch: --machine-id, --restore-from, POST /vm/save): the sync guest agent
 listens behind a proxy on the vsock socket (as vfkit proxies to the guest); a save writes the
 state file, stops the guest agent (SIGSTOP: the frozen guest), removes the socket and exits; a restore
-continues the same guest agent and serves the socket again, without the boot lines."""
+continues the same guest agent and serves the socket again, without the boot lines.
+CABLE=vsock: each virtio-vsock device on a cable port (1024, 1026) in vfkit's default listen mode
+plays the guest's forwarder behind vfkit: it connects to the socket (the relay), sends a framed
+"frame from <vm> wire-<x>" every 0.5 s, logs the first frame it receives on each connection,
+touches run/fake-cable-<vm>-<x>.rx on every frame (not on the relay's keepalives, length 0), and
+connects again when the stream ends."""
 import os
 import signal
 import socket
@@ -110,6 +115,23 @@ for d in devs:
             print("wan socket %s mac %s ok" % (path, opts["mac"]), flush=True)
         else:
             assert "nat" in opts, d
+CABLE_PORTS = {1024: "a", 1026: "b"}
+vsock_cables = []
+if os.environ.get("CABLE") == "vsock":
+    for d in devs:
+        opts = dict(o.split("=", 1) if "=" in o else (o, "") for o in d.split(",")[1:])
+        if d.startswith("virtio-vsock,") and int(opts["port"]) in CABLE_PORTS:
+            # vfkit's listen (the default): the guest connects, vfkit dials socketURL (the relay)
+            assert "connect" not in opts, "a cable port in connect mode: " + d
+            assert opts["socketURL"].endswith("/cable-%s-%s.sock" % (vm, CABLE_PORTS[int(opts["port"])])), d
+            vsock_cables.append((CABLE_PORTS[int(opts["port"])], opts["socketURL"]))
+    nets = [d for d in devs if d.startswith("virtio-net,")]
+    # the gw VM: its WAN only; the zone VM: no NIC
+    assert len(nets) == (1 if vm == "gw" else 0) and all("fd=" not in d for d in nets), nets
+    assert [w for w, _ in vsock_cables] == ["a", "b"], vsock_cables
+else:
+    # IMAGE=1's guest agent is on vsock 1024 too (connect mode); no relay socket without CABLE=vsock
+    assert not any("/cable-" in d for d in devs if d.startswith("virtio-vsock,")), devs
 open_fds = []
 for f in os.listdir("/proc/self/fd"):
     try:
@@ -395,6 +417,62 @@ for d in devs:
                                         "--log", os.path.join(os.path.dirname(sock), "names-requests-" + vm)])
 
 
+def fake_fwd(wire, path):
+    """the guest's forwarder behind vfkit's vsock listener, against the relay's socket"""
+    import struct
+    import threading
+    rx = os.path.join(work, "run", "fake-cable-%s-%s.rx" % (vm, wire))
+    frame = ("frame from %s wire-%s" % (vm, wire)).encode()
+    frame = struct.pack(">I", len(frame)) + frame
+
+    def reader(c, n):
+        first = True
+        try:
+            while True:
+                h = c.recv(4, socket.MSG_WAITALL)
+                if len(h) < 4:
+                    break
+                size = struct.unpack(">I", h)[0]
+                if size == 0:
+                    continue  # the relay's keepalive: no frame
+                body = c.recv(size, socket.MSG_WAITALL)
+                with open(rx, "w") as f:
+                    f.write("%.2f\n" % time.time())
+                if first:
+                    print("cable %s connection %d received: %s" % (wire, n, body.decode(errors="replace")), flush=True)
+                    first = False
+        except OSError:
+            pass
+
+    def loop():
+        n = 0
+        while True:
+            try:
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(path)
+            except OSError:
+                time.sleep(0.2)
+                continue
+            n += 1
+            print("cable %s connected to the relay (#%d)" % (wire, n), flush=True)
+            t = threading.Thread(target=reader, args=(c, n), daemon=True)
+            t.start()
+            try:
+                while t.is_alive():
+                    c.sendall(frame)
+                    time.sleep(0.5)
+            except OSError:
+                pass
+            c.close()
+            print("cable %s stream ended" % wire, flush=True)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+for _w, _path in vsock_cables:
+    fake_fwd(_w, _path)
+
+
 def say(f, line):
     f.write(("SPIKE " + line + "\r\n").encode())
     f.flush()
@@ -458,8 +536,8 @@ with open(serial, "ab") as f:
             say(f, "RESULT %s.names.detect.web PASS seen 0.20s after docker run returned (fake)" % vm)
             say(f, "%s.names.ready status=ok" % vm)
         if vm == "zone":
-            # ONEVM=1: the zone VM has both wires' NICs (sandbox's and trusted's)
-            assert len(cables) == 2, cables
+            # ONEVM=1: the zone VM has both wires' NICs (sandbox's and trusted's), or their vsock ports
+            assert len(cables) == 2 or len(vsock_cables) == 2, cables
             say(f, "RESULT zones.idmap PASS isolated maps: sandbox (0 1065536 65536), trusted (0 1131072 65536), no overlap")
             say(f, "RESULT zones.gw.by-wire PASS https://www.debian.org/ allowed for trusted only (fake)")
         if vm == "solo":

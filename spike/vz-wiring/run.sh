@@ -25,6 +25,8 @@
 #   WIRE=1 ./run.sh  ONEVM=1's zone VM alone and a gw VM with spare NICs: spoofing on a wire, the
 #                    gateway's Web UI from sandbox, a spare adopted, a gw VM restart (Issue #43,
 #                    wire.sh); alone
+#   CABLE=vsock ./run.sh  WIRE=1 with the wires over vsock and a relay per wire on the Mac instead of
+#                    socketpair NICs, measured against them (Issues #43, #59, cable.sh)
 #   ./run.sh clean   unmount, stop the VMs and delete the work dir (results/ stays)
 #
 # macOS bash 3.2. Only vfkit is installed (brew); gvproxy, when not found, is downloaded into
@@ -43,6 +45,15 @@ BOOT_TIMEOUT=${BOOT_TIMEOUT:-300}
 # above the guest scripts' own worst cases (sum of their timeouts: gw ~2700s, app ~3700s)
 GW_TIMEOUT=${GW_TIMEOUT:-3000}
 APP_TIMEOUT=${APP_TIMEOUT:-4200}
+# CABLE=vsock (Issues #43, #59): WIRE=1 with the wires over vsock (cable.sh); the default is
+# socketpair NICs
+CABLE=${CABLE:-socketpair}
+case $CABLE in
+  socketpair) ;;
+  vsock) WIRE=1 ;;
+  *) echo "run.sh: CABLE must be socketpair or vsock: $CABLE" >&2; exit 1 ;;
+esac
+export CABLE
 # DISK=1 (Issue #34) runs alone; it uses ONEVM=1's zone VM (not its checks), without the solo VM
 DISK=${DISK:-0}
 if [ "$DISK" = 1 ]; then
@@ -131,6 +142,8 @@ MAC_LO_PORT=18081
 . "$HERE/disk.sh"
 # shellcheck source=wire.sh
 . "$HERE/wire.sh"
+# shellcheck source=cable.sh
+. "$HERE/cable.sh"
 # the topology from kit.py: VMS "gw app-a app-b ...", WIRES "a:1 b:2 ..." (wire:N), APPS without gw
 VMS=$("$PY" "$KIT" vms 2>/dev/null) || VMS="gw app-a app-b app-c"
 WIRES=$("$PY" "$KIT" wires 2>/dev/null) || WIRES="a:1 b:2 c:3"
@@ -179,6 +192,8 @@ stop_vms() {
     i=0; while alive "$p" && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
     if alive "$p"; then kill -KILL "$p" 2>/dev/null; fi
   fi
+  # CABLE=vsock: the relays, after the vfkits
+  cable_stop
   rm -f "$W/run/launcher.pid"
 }
 
@@ -251,6 +266,9 @@ collect() {
   for f in gvproxy.log gvproxy.out gvproxy.json gvproxy-1.log gvproxy-1.out; do
     [ -f "$W/run/$f" ] && cp "$W/run/$f" "$R/$f"
   done
+  for f in "$W"/run/relay-*.log "$W"/run/relay-*.json "$W/bin/cable-build.log"; do
+    [ -f "$f" ] && cp "$f" "$R/"
+  done
   return 0
 }
 
@@ -305,6 +323,7 @@ summary() {
   fetch_spike_logs
   {
     if [ "$DISK" = 1 ]; then echo "# sekimore-vm spike: disk growth in a zone VM (Issue #34)"
+    elif [ "$WIRE" = 1 ] && [ "$CABLE" = vsock ]; then echo "# sekimore-vm spike: the wires over vsock and a relay, attacks on a wire (Issues #43, #59)"
     elif [ "$WIRE" = 1 ]; then echo "# sekimore-vm spike: attacks on a wire, wires for new projects (Issue #43)"
     elif [ "$SUSPEND" = 1 ]; then echo "# sekimore-vm spike: suspend and resume a zone VM (Issues #3, #7, #26)"
     elif [ "$SHARE" = 1 ]; then echo "# sekimore-vm spike: vz wiring and the work folder share (Issues #3, #7, #4)"
@@ -427,6 +446,7 @@ finish() {
   echo
   echo "SUMMARY: ${P:-0} PASS, ${F:-0} FAIL, ${I:-0} INFO -- $R/summary.md"
   if [ "$DISK" = 1 ]; then echo "Paste $R/summary.md into Issue #34; $R/disk/ has every step's output."
+  elif [ "$WIRE" = 1 ] && [ "$CABLE" = vsock ]; then echo "Paste $R/summary.md into Issue #59 (and #43)."
   elif [ "$WIRE" = 1 ]; then echo "Paste $R/summary.md into Issue #43."
   elif [ "$SUSPEND" = 1 ]; then echo "Paste $R/summary.md into Issue #26."
   elif [ "$SHARE" = 1 ]; then echo "Paste $R/summary.md into Issue #4 (and #7)."
@@ -463,6 +483,7 @@ hres prereq.vfkit INFO "$("$VFKIT" --version 2>&1 | head -1)"
   || die "python3 (3.8+) is missing: xcode-select --install, or set PYTHON="
 hres prereq.python INFO "$("$PY" --version 2>&1)"
 [ "$IMAGE" = 1 ] && image_prereq
+[ "$CABLE" = vsock ] && cable_build
 
 # gv_ok <path>: a gvproxy that takes -config with api-token-file (v0.9.0 and later)
 gv_ver() { "$1" -version 2>/dev/null | awk '{ print $NF; exit }'; }
@@ -547,7 +568,7 @@ fi
 [ "$SUSPEND" = 1 ] && suspend_prepare
 [ "$DISK" = 1 ] && disk_prepare
 # vfkit binds its own end of gvproxy's socket as run/vfkit-<pid>-<rand>.sock (at most this long)
-for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.sock" "$W/run/app-a-rest.sock"; do
+for s in "$W/run/gw-22.sock" "$W/run/gw-wan.sock" "$W/run/vfkit-ffffffff-ffff.sock" "$W/run/app-a-rest.sock" "$W/run/cable-zone-a.sock"; do
   [ ${#s} -lt 100 ] || die "socket path too long for macOS ($s); set SPIKE_WORK to a shorter path"
 done
 for vm in $APPS; do
@@ -636,6 +657,8 @@ mem_args=()
 [ "$MEM" = 1 ] && [ -n "$BALLOON_VFKIT" ] && mem_args=(--balloon-vfkit "$BALLOON_VFKIT")
 [ "$SUSPEND" = 1 ] && mem_args=(--suspend-vfkit "$SUSPEND_BIN")
 [ "$DISK" = 1 ] && [ -n "$DISK_SUSPEND_BIN" ] && mem_args=(--suspend-vfkit "$DISK_SUSPEND_BIN")
+# CABLE=vsock: the relays first; the forwarders redial until they are there
+[ "$CABLE" = vsock ] && { cable_start || exit 1; }
 "$PY" "$KIT" launch --work "$W" --vfkit "$VFKIT" ${wan_args[@]+"${wan_args[@]}"} ${mem_args[@]+"${mem_args[@]}"} \
   > "$W/run/launcher.log" 2>&1 &
 echo $! > "$W/run/launcher.pid"

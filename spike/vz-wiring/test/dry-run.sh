@@ -23,7 +23,7 @@ printf '#!/bin/sh\nexec python3 %s/fake-gvproxy.py "$@"\n' "$here" > "$tmp/dl/gv
 gv_sum=$(sha256sum "$tmp/dl/gvproxy-darwin" | cut -d' ' -f1)
 
 export PATH="${DRY_PATH_PREFIX:-}$here/shims:$PATH" FAKE_DL="$tmp/dl" SPIKE_WORK="$tmp/work" SPIKE_RESULTS="$tmp/results"
-export DISK_GB=1 GW_TIMEOUT=30 APP_TIMEOUT=30
+export DISK_GB=1 GW_TIMEOUT=30 APP_TIMEOUT=30 CABLE_IDLE=2
 set +e
 # first run: the guests' spike.log cannot be fetched, so the rows come from the serial logs
 FAKE_NO_SPIKE_LOG=1 bash "$kit/run.sh" < /dev/null > "$tmp/out.log" 2>&1
@@ -653,6 +653,45 @@ done
 set +e; WIRE=1 SPIKE_WIRES=a bash "$kit/run.sh" < /dev/null > "$tmp/outw-w.log" 2>&1; rcww=$?
 WIRE=1 WIRE_SPARES=x bash "$kit/run.sh" < /dev/null > "$tmp/outw-s.log" 2>&1; rcws=$?; set -e
 check "wire: refused with SPIKE_WIRES, and a WIRE_SPARES that is not a number" '[ $rcww = 1 ] && grep -q "WIRE=1 uses wires a and b" "$tmp/outw-w.log" && [ $rcws = 1 ] && grep -q "WIRE_SPARES must be a number" "$tmp/outw-s.log"'
+
+check "wire: the cable rows with socketpair cables (the baseline for CABLE=vsock)" 'grep -q "^| cable.ping.a | PASS | 200 of 200 echo replies" "$SW" && grep -q "^| cable.tcp.a.up4 | PASS | 934 Mbit/s" "$SW" && grep -q "^| idle.cpu | INFO | 2s, .*(socketpair): vfkit-gw" "$SW" && grep -q "^mode	socketpair$" "$RW/cable.tsv" && grep -q "^tcp.a.up	934$" "$RW/cable.tsv" && ! grep -q "^| relay\." "$SW"'
+
+# CABLE=vsock (Issues #43, #59): WIRE=1 with the wires over vsock and a relay per wire. The relay
+# is spike/win-cable's real sekivm-cable, built for this Linux host in the golang container (the
+# go shim copies it for both targets); fake-vfkit.py plays each guest's forwarder behind vfkit.
+case $(uname -m) in x86_64) GA=amd64 ;; aarch64|arm64) GA=arm64 ;; *) GA= ;; esac
+relay_bin=$kit/../win-cable/bin/sekivm-cable-linux-$GA
+if [ -n "$GA" ] && command -v docker >/dev/null 2>&1 && bash "$kit/../win-cable/test/go.sh" build -trimpath -o "bin/sekivm-cable-linux-$GA" . >/dev/null 2>&1; then
+  set +e; FAKE_NO_SPIKE_LOG=1 FAKE_CABLE_RELAY=$relay_bin CABLE=vsock WIRE_LISTEN=1 bash "$kit/run.sh" < /dev/null > "$tmp/outv1.log" 2>&1; rcv1=$?; set -e
+  SV=$(ls -td "$RS"/*/ | head -n 1)summary.md; RV=$(dirname "$SV")
+  check "vsock: exit 1 (no guest answers), title, prereq rows" '[ $rcv1 = 1 ] && grep -q "^# sekimore-vm spike: the wires over vsock and a relay, attacks on a wire (Issues #43, #59)" "$SV" && grep -q "^| prereq.cable | INFO | CABLE=vsock: wires a and b over vsock ports 1024 and 1026, .* built from spike/win-cable with go1.25.6" "$SV" && grep -q "^| prereq.wire | INFO | WIRE=1, CABLE=vsock:" "$SV"'
+  check "vsock: the gw VM has only its WAN NIC, the zone VM none; both have vsock 1024 and 1026 in listen mode" '[ "$(head -n 1 "$W/run/gw.cmd" | grep -o "virtio-net," | wc -l)" = 1 ] && head -n 1 "$W/run/gw.cmd" | grep -q "virtio-net,unixSocketPath=" && ! grep -q "virtio-net" "$W/run/zone.cmd" && head -n 1 "$W/run/gw.cmd" | grep -q "virtio-vsock,port=1024,socketURL=$W/run/cable-gw-a.sock --device virtio-vsock,port=1026,socketURL=$W/run/cable-gw-b.sock" && grep -q "virtio-vsock,port=1024,socketURL=$W/run/cable-zone-a.sock --device virtio-vsock,port=1026,socketURL=$W/run/cable-zone-b.sock" "$W/run/zone.cmd" && ! grep -q "cable-[a-z]*-[ab].sock,connect" "$W/run/gw.cmd" "$W/run/zone.cmd"'
+  check "vsock: the relays started, both ends connected" 'grep -q "^| relay.start | PASS |" "$SV" && grep -q "^| relay.a.link | PASS | both ends connected" "$SV" && grep -q "^| relay.b.link | PASS | both ends connected" "$SV"'
+  check "vsock: frames cross both wires both ways through the relays" 'grep -q "cable a connection 1 received: frame from zone wire-a" "$RV/vfkit-gw.log" && grep -q "cable b connection 1 received: frame from zone wire-b" "$RV/vfkit-gw.log" && grep -q "cable a connection 1 received: frame from gw wire-a" "$RV/vfkit-zone.log" && grep -q "cable b connection 1 received: frame from gw wire-b" "$RV/vfkit-zone.log"'
+  check "vsock: cable rows, the relay's CPU in them" 'grep -q "^| cable.ping.a | PASS |" "$SV" && grep -q "^| cable.ping.b | PASS |" "$SV" && grep "^| cable.tcp.a.up |" "$SV" | grep -q "PASS | 934 Mbit/s.*relay-a [0-9.]*%" && grep "^| idle.cpu |" "$SV" | grep -q "(vsock): .*relay-a [0-9.]*%, relay-b [0-9.]*%; total [0-9.]*%; [1-9][0-9]* frames over the relays meanwhile"'
+  check "vsock: no bad frames" 'grep -q "^| relay.bad-frames | PASS | no frame of a bad length: relay a: bad gw 0 zone 0" "$SV"'
+  check "vsock: relay.restart: killed, no ping meanwhile, both forwarders back on the new relay" 'grep -q "^| relay.restart | PASS | relay of wire a killed (KILL): no ping while it was down; .*both ends again: gw true, zone true (connects gw/zone: old relay 1/1, new 1/1); sandbox eth0 02:5e:c0:00:01:02" "$SV" && grep -q "cable a connected to the relay (#2)" "$RV/vfkit-zone.log"'
+  check "vsock: relay.restart.reconnect: each side's stream end and its time back on the new relay" 'grep -q "^| relay.restart.reconnect | PASS | gw: saw the stream end [0-9.-]*s after the kill, on the new relay [0-9.]*s after it started (no stream for 3.1s, idle timeouts 0); zone: saw the stream end .* (limit 3s) |" "$SV"'
+  check "vsock: no wire row skipped (wire a up after relay.restart)" '! grep -q "skipped: wire a down" "$SV"'
+  check "vsock: cable.compare against the socketpair dry run above" 'grep -q "^| cable.compare | INFO | vsock vs socketpair (run [0-9-]*): ping a p50 [0-9.]* vs [0-9.]* ms; .*tcp a up 934 vs 934 Mbit/s (100%)" "$SV"'
+  check "vsock: no spare NICs: their rows INFO, none of their probes" 'grep -q "^| wire.spare | INFO | not measured: CABLE=vsock has no spare NICs" "$SV" && ! grep -q "^| wire.spare.ping |" "$SV" && ! grep -q "^| wire.restart.spare |" "$SV" && ! grep -q "probe s1" "$W/run/launcher.log"'
+  check "vsock: the gw VM restarted with its WAN NIC and vsock ports only; the forwarder back on the relay" '[ "$(wc -l < "$W/run/gw.cmd")" = 2 ] && ! tail -n 1 "$W/run/gw.cmd" | grep -q "virtio-net,fd=" && tail -n 1 "$W/run/gw.cmd" | grep -q "port=1026,socketURL=$W/run/cable-gw-b.sock"'
+  zone_ud() { python3 -c "import base64,json,sys;d=json.loads(open(sys.argv[1]).read().split(chr(10),1)[1]);print(json.dumps(d[\"runcmd\"]));[print(base64.b64decode(f[\"content\"]).decode()) for f in d[\"write_files\"] if f[\"path\"]==\"/etc/spike/cable.env\"]" "$W/vm/$1/seed/user-data"; }
+  check "vsock: seeds: cable-up.sh first, the wires' env, the binary on the ISO, no NIC in the zone VM's network-config" 'zone_ud zone | head -n 1 | grep -q "^\[\[\"bash\", \"/opt/spike/cable-up.sh\"\], \[\"bash\", \"/opt/spike/onevm/zone-setup.sh\"\]\]" && zone_ud zone | grep -q "^CABLE_WIRES=.wire-a,1024,02:5e:c0:00:01:02,10.100.1.2/24 wire-b,1026,02:5e:c0:00:02:02,.$" && zone_ud zone | grep -q "^CABLE_BOOT=.10.100.1.1.$" && zone_ud gw | grep -q "^CABLE_WIRES=.wire-a,1024,02:5e:c0:00:01:01, wire-b,1026,02:5e:c0:00:02:01,.$" && zone_ud gw | grep -q "^CABLE_BOOT=..$" && cmp -s "$W/vm/zone/seed/sekivm-cable" "$relay_bin" && python3 -c "import json,sys;assert json.load(open(sys.argv[1]))[\"ethernets\"]=={}" "$W/vm/zone/seed/network-config" && ! gw_env | grep -q "^WIRE_SPARES=.[0-9a-f]"'
+  check "vsock: the relays stopped with the VMs; their logs and counters kept" '! pgrep -f "sekivm-cable.* relay -a $W" >/dev/null && [ -s "$RV/relay-a.log" ] && [ -s "$RV/relay-b.json" ] && [ ! -e "$W/run/relay-a.pid" ]'
+  # wire a stays down after relay.restart: the row says why, the wire a rows are skipped, the gw
+  # VM restart (which brings the wire back) still runs
+  set +e; FAKE_WIRE_A_DOWN=1 FAKE_NO_SPIKE_LOG=1 FAKE_CABLE_RELAY=$relay_bin CABLE=vsock WIRE_LISTEN=1 bash "$kit/run.sh" < /dev/null > "$tmp/outvd.log" 2>&1; set -e
+  SD=$(ls -td "$RS"/*/ | head -n 1)summary.md
+  check "vsock, wire a down after relay.restart: FAIL with each forwarder's state and the relay's log" 'grep -q "^| relay.restart | FAIL | sandbox does not reach gw-a within 60s of the new relay; .*gw forwarder: .*zone forwarder: .*relay-a.log: .*listening on" "$SD"'
+  check "vsock, wire a down after relay.restart: the wire a rows skipped, none of them FAIL; the gw VM restart still runs" 'grep -q "^| wire.nested.pull | INFO | skipped: wire a down after relay.restart |" "$SD" && grep -q "^| wire.open | INFO | skipped: wire a down after relay.restart" "$SD" && grep -q "^| wire.guarded | INFO | skipped: wire a down after relay.restart" "$SD" && ! grep -q "^| wire\.\(open\|guarded\)\." "$SD" && grep -q "^| wire.gw.cost |" "$SD" && grep -q "^| wire.restart |" "$SD"'
+  set +e; CABLE=bogus bash "$kit/run.sh" < /dev/null > "$tmp/outv2.log" 2>&1; rcv2=$?
+  CABLE=vsock DISK=1 bash "$kit/run.sh" < /dev/null > "$tmp/outv3.log" 2>&1; rcv3=$?
+  FAKE_CABLE_RELAY= CABLE=vsock bash "$kit/run.sh" < /dev/null > "$tmp/outv4.log" 2>&1; rcv4=$?; set -e
+  check "vsock: refused: CABLE=bogus, CABLE=vsock with DISK=1; a failed build stops the run" '[ $rcv2 = 1 ] && grep -q "CABLE must be socketpair or vsock: bogus" "$tmp/outv2.log" && [ $rcv3 = 1 ] && grep -q "DISK=1 runs alone (not with WIRE=1)" "$tmp/outv3.log" && [ $rcv4 = 1 ] && grep -q "go build of sekivm-cable for darwin/arm64 failed: go: no FAKE_CABLE_RELAY" "$tmp/outv4.log"'
+else
+  echo "skip  CABLE=vsock: no docker to build spike/win-cable's relay for this host"
+fi
 
 bash "$kit/run.sh" clean > "$tmp/clean.log" 2>&1
 check "clean removes the work dir, keeps results" '[ ! -e "$W" ] && [ -n "$(ls "$RS")" ]'
