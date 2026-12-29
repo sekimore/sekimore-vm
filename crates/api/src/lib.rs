@@ -65,7 +65,7 @@ pub struct WireStatus {
     pub name: String,
     /// The vsock port both guests' forwarders connect to.
     pub port: u32,
-    /// The relay process runs.
+    /// The wire's relay runs in the daemon and listens on both VMs' sockets.
     pub relay: bool,
     /// The gw VM's end is connected to the relay.
     pub gw: bool,
@@ -73,7 +73,8 @@ pub struct WireStatus {
     pub zone: bool,
     /// Frames carried gw to zone and zone to gw.
     pub frames: [u64; 2],
-    /// Frames dropped (the other end not connected), gw to zone and zone to gw.
+    /// Frames dropped, gw to zone and zone to gw: the other end was not connected, or it did not
+    /// read and the frames waiting for it reached the relay's bound.
     pub dropped: [u64; 2],
     /// Malformed frames (a length outside 14..=65535), from gw and from zone. Each closes that end.
     pub bad: [u64; 2],

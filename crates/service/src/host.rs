@@ -1,19 +1,39 @@
 //! The service's side effects behind one trait, so its logic runs against a fake in tests.
-//! [`RealHost`] starts OpenVMM and the relays and talks to the guests over vsock.
+//! [`RealHost`] starts OpenVMM and the relays (in-process) and talks to the guests over vsock.
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sekimore_vm_cable::{Config as CableConfig, Stats, Wire};
 use sekimore_vm_vmm::{Verified, VmProcess, VmSpec, Vmm};
 
-use crate::config::{Paths, WireDef, CTL_PORT, VMS, WIRES};
-use crate::relay::{self, RelayStats};
+use crate::config::{Paths, WireDef, CTL_PORT, VMS};
 use crate::sock;
 
 pub type Proc = Box<dyn VmProcess>;
+
+/// A running relay of one wire.
+pub trait Relay: Send {
+    /// Its listeners still accept.
+    fn running(&self) -> bool;
+    fn stats(&self) -> Stats;
+    /// Closes both ends and removes its sockets.
+    fn stop(&mut self);
+}
+
+impl Relay for Wire {
+    fn running(&self) -> bool {
+        self.listening()
+    }
+    fn stats(&self) -> Stats {
+        Wire::stats(self)
+    }
+    fn stop(&mut self) {
+        Wire::stop(self)
+    }
+}
 
 pub trait Host: Send + Sync {
     /// The pinned VMM commit, for the status.
@@ -21,11 +41,11 @@ pub trait Host: Send + Sync {
     fn verify(&self) -> Result<Verified, String>;
     fn spec(&self, vm: &str) -> VmSpec;
     fn start_vm(&self, verified: &Verified, spec: &VmSpec) -> Result<Proc, String>;
-    fn start_relay(&self, wire: &WireDef) -> Result<Proc, String>;
-    fn relay_stats(&self, wire: &WireDef) -> Option<RelayStats>;
+    /// Listens on both VMs' sockets of the wire; an error when either cannot be bound.
+    fn start_relay(&self, wire: &WireDef) -> Result<Box<dyn Relay>, String>;
     /// Runs `cmd` in the guest over its control channel: its output and exit code.
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String>;
-    /// Removes the sockets and relay counters a previous run left (also after a crash).
+    /// Removes the sockets a previous run left (also after a crash).
     fn clean(&self) -> io::Result<()>;
     /// Where to look when a VM failed.
     fn vm_logs(&self, vm: &str) -> String;
@@ -69,29 +89,19 @@ impl Host for RealHost {
             .map_err(|e| e.to_string())
     }
 
-    fn start_relay(&self, w: &WireDef) -> Result<Proc, String> {
+    fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
         let p = &self.paths;
-        let log = p.relay_log(w.name);
-        let out = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
-        let err = out.try_clone().map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(&p.cable);
-        cmd.args(relay::args(
-            &p.vsock_port("gw", w.port),
-            &p.vsock_port("zone", w.port),
-            &p.relay_stats(w.name),
-        ))
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
-        no_window(&mut cmd);
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("relay for wire {}: {}: {e}", w.name, p.cable.display()))?;
-        Ok(Box::new(Helper(child)))
-    }
-
-    fn relay_stats(&self, w: &WireDef) -> Option<RelayStats> {
-        RelayStats::read(&self.paths.relay_stats(w.name))
+        let wire = w.name;
+        // the relay's lines go to the daemon's log
+        let log = Arc::new(move |m: &str| eprintln!("relay {wire}: {m}"));
+        let relay = Wire::start(
+            [p.vsock_port("gw", w.port), p.vsock_port("zone", w.port)],
+            ["gw", "zone"],
+            CableConfig::default(),
+            log,
+        )
+        .map_err(|e| format!("relay for wire {}: {e}", w.name))?;
+        Ok(Box::new(relay))
     }
 
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String> {
@@ -106,9 +116,6 @@ impl Host for RealHost {
                     remove(&e.path())?;
                 }
             }
-        }
-        for w in WIRES {
-            remove(&self.paths.relay_stats(w.name))?;
         }
         Ok(())
     }
@@ -126,35 +133,6 @@ fn remove(p: &Path) -> io::Result<()> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display()))),
-    }
-}
-
-#[cfg(windows)]
-fn no_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn no_window(_: &mut Command) {}
-
-/// A helper process (a relay). It has no REPL: quitting is killing.
-struct Helper(Child);
-
-impl VmProcess for Helper {
-    fn pid(&self) -> u32 {
-        self.0.id()
-    }
-    fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        Ok(self.0.try_wait()?.map(|s| s.code().unwrap_or(-1)))
-    }
-    fn quit(&mut self) -> io::Result<()> {
-        self.kill()
-    }
-    fn kill(&mut self) -> io::Result<()> {
-        self.0.kill()?;
-        self.0.wait().map(|_| ())
     }
 }
 
@@ -247,6 +225,34 @@ mod tests {
     use super::*;
     use sekimore_vm_proto::ctl;
     use std::io::{Read, Write};
+
+    /// The relay runs in the daemon: up binds both VMs' sockets of a wire, `down` removes them.
+    #[test]
+    fn start_relay_listens_on_both_vms_hybrid_sockets() {
+        let d = std::env::temp_dir().join(format!("svm-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let paths = Paths::from_lookup(|k| (k == "SEKIMORE_VM_HOME").then(|| d.clone())).unwrap();
+        std::fs::create_dir_all(paths.run_dir()).unwrap();
+        let host = RealHost {
+            paths: paths.clone(),
+            vmm: Box::new(sekimore_vm_vmm::stub::Stub),
+            commit: String::new(),
+        };
+        let w = crate::config::WIRES[0];
+        let mut r = host.start_relay(&w).unwrap();
+        assert!(r.running());
+        let _gw = sock::Stream::connect(paths.vsock_port("gw", w.port)).unwrap();
+        let _zone = sock::Stream::connect(paths.vsock_port("zone", w.port)).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !(r.stats().ends[0].connected && r.stats().ends[1].connected) {
+            assert!(Instant::now() < end, "{:?}", r.stats());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        r.stop();
+        assert!(!r.running());
+        assert!(!paths.vsock_port("gw", w.port).exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     /// A guest's control listener behind OpenVMM's hybrid vsock, on a Unix socket.
     #[test]

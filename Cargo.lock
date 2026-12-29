@@ -195,6 +195,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sekimore-vm-cable"
+version = "0.1.0"
+dependencies = [
+ "sekimore-vm-proto",
+ "uds_windows",
+]
+
+[[package]]
 name = "sekimore-vm-proto"
 version = "0.1.0"
 
@@ -204,6 +212,7 @@ version = "0.1.0"
 dependencies = [
  "httparse",
  "sekimore-vm-api",
+ "sekimore-vm-cable",
  "sekimore-vm-proto",
  "sekimore-vm-vmm",
  "serde",
