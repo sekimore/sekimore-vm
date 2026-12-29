@@ -25,11 +25,13 @@ type vmSpec struct {
 	Disks    []string // virtio-blk files, the first one boots
 	Mem      string   // e.g. 4G
 	MemFile  string   // file-backed guest RAM (needed by save-snapshot)
+	MemPriv  bool     // private guest RAM (--memory size=..,shared=off): DiscardVirtualMemory can release it
 	Restore  string   // a snapshot directory to restore from
 	Cpus     int
 	Vsock    string // --virtio-vsock-path; empty: no vsock device
 	VsockBus string
 	NetMac   string // a consomme (user-mode NAT) NIC with this MAC; empty: no NIC
+	Balloon  bool   // virtio-balloon with free page reporting (the sekimore/openvmm fork only)
 	Com1     string // the serial console's file
 	Extra    []string
 }
@@ -47,6 +49,8 @@ func (s vmSpec) args() []string {
 		a = append(a, "--memory", s.Mem, "--restore", "path="+s.Restore+",kind=same-vm")
 	case s.MemFile != "":
 		a = append(a, "--memory", "size="+s.Mem+",file="+s.MemFile)
+	case s.MemPriv:
+		a = append(a, "--memory", "size="+s.Mem+",shared=off")
 	default:
 		a = append(a, "-m", s.Mem)
 	}
@@ -59,6 +63,9 @@ func (s vmSpec) args() []string {
 	}
 	if s.NetMac != "" {
 		a = append(a, "--pcie-root-port", "rc0:net")
+	}
+	if s.Balloon {
+		a = append(a, "--pcie-root-port", "rc0:balloon")
 	}
 	for i, d := range s.Disks {
 		opt := ""
@@ -77,6 +84,9 @@ func (s vmSpec) args() []string {
 	if s.NetMac != "" {
 		a = append(a, "--virtio-net", "mac="+strings.ReplaceAll(s.NetMac, ":", "-")+":pcie_port=net:consomme")
 	}
+	if s.Balloon {
+		a = append(a, "--virtio-balloon", "--virtio-balloon-pcie-port", "balloon")
+	}
 	a = append(a, "--com1", "file="+s.Com1, "--guest-shutdown-action", "exit", "--guest-reset-action", "exit")
 	return append(a, s.Extra...)
 }
@@ -86,10 +96,12 @@ type vmProc struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	errPath string
+	outPath string
 	started time.Time
 	done    chan struct{}
 	mu      sync.Mutex
 	exit    error
+	ending  bool // the kit asked openvmm to exit (stop, or the kill after waitExit's timeout)
 }
 
 // startVM starts openvmm; logBase gets .out and .err
@@ -116,7 +128,7 @@ func startVM(s vmSpec, logBase string) (*vmProc, error) {
 		e.Close()
 		return nil, err
 	}
-	v := &vmProc{spec: s, cmd: cmd, stdin: in, errPath: logBase + ".err", started: time.Now(), done: make(chan struct{})}
+	v := &vmProc{spec: s, cmd: cmd, stdin: in, errPath: logBase + ".err", outPath: logBase + ".out", started: time.Now(), done: make(chan struct{})}
 	go func() {
 		err := cmd.Wait()
 		o.Close()
@@ -192,11 +204,34 @@ func (v *vmProc) waitErr(tmo time.Duration, want ...string) (string, string) {
 	}
 }
 
+// unexpectedExit: openvmm exited with an error that the kit did not ask for (a crash); returns
+// the exit and the last lines of its stderr
+func (v *vmProc) unexpectedExit() (string, bool) {
+	if !v.exited() {
+		return "", false
+	}
+	v.mu.Lock()
+	failed := v.exit != nil && !v.ending
+	v.mu.Unlock()
+	if !failed {
+		return "", false
+	}
+	b, _ := os.ReadFile(v.errPath)
+	return fmt.Sprintf("openvmm exited unexpectedly (%s); %s: %s", v.exitText(), filepath.Base(v.errPath), tail(string(b), 6)), true
+}
+
+func (v *vmProc) markEnding() {
+	v.mu.Lock()
+	v.ending = true
+	v.mu.Unlock()
+}
+
 // stop: quit through the REPL, then kill after grace
 func (v *vmProc) stop(grace time.Duration) {
 	if v.exited() {
 		return
 	}
+	v.markEnding()
 	v.repl("quit")
 	select {
 	case <-v.done:
@@ -206,12 +241,14 @@ func (v *vmProc) stop(grace time.Duration) {
 	}
 }
 
-// waitExit waits for openvmm to exit by itself (a guest poweroff), else kills it
+// waitExit waits for openvmm to exit by itself (a guest poweroff), else kills it. Ending is set
+// only right before the kill: an exit during the wait with a non-zero code is a crash
 func (v *vmProc) waitExit(tmo time.Duration) bool {
 	select {
 	case <-v.done:
 		return true
 	case <-time.After(tmo):
+		v.markEnding()
 		v.cmd.Process.Kill()
 		<-v.done
 		return false

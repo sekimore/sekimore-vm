@@ -35,6 +35,20 @@ func allocatedSize(p string) (int64, error) {
 	return int64(high)<<32 | int64(uint32(low)), nil
 }
 
+// isSparse: the file has NTFS's sparse attribute (FILE_ATTRIBUTE_SPARSE_FILE); without it a
+// punched range (FSCTL_SET_ZERO_DATA) is written as zeros and frees nothing
+func isSparse(p string) (bool, error) {
+	u, err := syscall.UTF16PtrFromString(p)
+	if err != nil {
+		return false, err
+	}
+	a, err := syscall.GetFileAttributes(u)
+	if err != nil {
+		return false, err
+	}
+	return a&0x200 != 0, nil
+}
+
 func createVhdx(p string, size int64) error {
 	if err := procCreateVirtualDisk.Find(); err != nil {
 		return err

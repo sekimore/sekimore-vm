@@ -30,10 +30,19 @@ type measurer struct {
 	failed  int
 	scanTo  int
 	verbose bool
+	// crashes: notes on VMs whose openvmm exited unexpectedly, added to every FAIL row
+	crashes func() []string
 }
 
 func (m *measurer) row(step, res, format string, a ...any) {
 	d := strings.Join(strings.Fields(fmt.Sprintf(format, a...)), " ")
+	if res == "FAIL" && m.crashes != nil {
+		for _, c := range m.crashes() {
+			if c = strings.Join(strings.Fields(c), " "); !strings.Contains(d, c) {
+				d += " [" + c + "]"
+			}
+		}
+	}
 	fmt.Fprintf(m.out, "%s %s %s\n", step, res, d)
 	fmt.Printf("%-5s %-28s %s\n", res, step, d)
 	if res == "FAIL" {

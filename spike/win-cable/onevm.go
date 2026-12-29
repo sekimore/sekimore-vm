@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -73,8 +74,12 @@ type onevm struct {
 	setupTmo  time.Duration
 	idle      int
 	skip      map[string]bool
+	fork      bool // the sekimore/openvmm fork: vsock snapshots, raw-disk discard; its rows judge
+	balloon   bool // the zone VM gets virtio-balloon (free page reporting); the fork's openvmm.exe only
 	notes     *os.File
 	gw, zn    *vmProc
+	vms       []*vmProc // every openvmm this run started, for crash notes
+	vmsMu     sync.Mutex
 	relays    []*bgProc
 	uefiCtl   time.Duration // the zone VM's UEFI boot, start to control channel
 	kernel    string        // pulled from the zone VM for the direct-boot probe
@@ -107,7 +112,9 @@ func cmdOnevm(args []string) error {
 	fs.IntVar(&o.hostPort, "host-port", 445, "a TCP port this host listens on (the containers must not reach it)")
 	setup := fs.Int("setup-timeout", 3600, "seconds for gw-setup.sh and zone-setup.sh (with zone-check.sh) together")
 	fs.IntVar(&o.idle, "idle", 60, "seconds of idle CPU sampling (0: skip)")
-	skip := fs.String("skip", "", "steps to skip: setup,folders,trim,pause,direct,snapshot,vhdx")
+	skip := fs.String("skip", "", "steps to skip: setup,folders,memreturn,trim,pause,direct,snapshot,mem-private,balloon-snap,vhdx")
+	fs.BoolVar(&o.fork, "fork", false, "openvmm.exe is the sekimore/openvmm fork: snapshot.vsock, trim.raw are PASS/FAIL")
+	fs.BoolVar(&o.balloon, "balloon", false, "give the zone VM --virtio-balloon (the fork's openvmm.exe; upstream rejects it)")
 	fs.Parse(args)
 	if o.openvmm == "" || o.work == "" || o.res == "" || *out == "" {
 		return errors.New("onevm: -openvmm, -work, -results and -out are required")
@@ -138,7 +145,9 @@ func cmdOnevm(args []string) error {
 		defer o.notes.Close()
 	}
 	o.m = &measurer{port: 1025, out: f, pids: map[string][]int{}, stats: filepath.Join(o.res, "relay-a.json")}
+	o.m.crashes = o.crashNotes
 	defer o.cleanup()
+	defer o.reportCrashes()
 	if o.measured() {
 		o.probes()
 	}
@@ -200,7 +209,9 @@ func (o *onevm) spec(vm, phase string) vmSpec {
 	if vm == "gw" {
 		s.Mem, s.Cpus, s.NetMac = o.gwMem, o.gwCpus, wanMac
 	} else {
-		s.Mem, s.Cpus = o.znMem, o.znCpus
+		// the balloon only in the measured boot: the probes boot without it, so a balloon that
+		// cannot be saved does not hide what the snapshot probes measure
+		s.Mem, s.Cpus, s.Balloon = o.znMem, o.znCpus, o.balloon && phase == "measure"
 	}
 	return s
 }
@@ -211,8 +222,11 @@ func (o *onevm) start(s vmSpec, phase string) (*vmProc, error) {
 	}
 	v, err := startVM(s, filepath.Join(o.res, s.Name+"-openvmm-"+phase))
 	if err == nil {
+		o.vmsMu.Lock()
+		o.vms = append(o.vms, v)
+		o.vmsMu.Unlock()
 		n := "openvmm-" + s.Name
-		if phase != "measure" {
+		if phase != "measure" && phase != "measure-nb" {
 			n = "openvmm-probe"
 		}
 		o.savePid(n, v.cmd.Process.Pid, o.openvmm)
@@ -253,6 +267,33 @@ func (o *onevm) waitCtl(vm string, v *vmProc, tmo time.Duration) (time.Duration,
 			return 0, fmt.Errorf("no control channel in %s: %v", tmo, errOr(err))
 		}
 		time.Sleep(2 * time.Second)
+	}
+}
+
+// crashNotes: one note per openvmm of this run that exited unexpectedly so far
+func (o *onevm) crashNotes() []string {
+	o.vmsMu.Lock()
+	defer o.vmsMu.Unlock()
+	var notes []string
+	for _, v := range o.vms {
+		if n, ok := v.unexpectedExit(); ok {
+			notes = append(notes, v.spec.Name+": "+n)
+		}
+	}
+	return notes
+}
+
+// reportCrashes: a FAIL row per openvmm that exited unexpectedly, so a crash shows even when no
+// check failed because of it
+func (o *onevm) reportCrashes() {
+	o.vmsMu.Lock()
+	vms := append([]*vmProc(nil), o.vms...)
+	o.vmsMu.Unlock()
+	for _, v := range vms {
+		if n, ok := v.unexpectedExit(); ok {
+			step := strings.TrimSuffix(filepath.Base(v.errPath), ".err")
+			o.m.row(step+".exit", "FAIL", "%s", v.spec.Name+": "+n)
+		}
 	}
 }
 
@@ -300,6 +341,21 @@ func (o *onevm) measured() bool {
 		o.m.row("zone.start", "FAIL", "%v", err)
 		return false
 	}
+	// the balloon's flags are the fork's newest: if openvmm refuses them, the run goes on without
+	if o.balloon {
+		select {
+		case <-o.zn.done:
+			b, _ := os.ReadFile(o.zn.errPath)
+			o.m.row("zone.start.balloon", "FAIL", "openvmm exited with --virtio-balloon (%s): %s; started again without the balloon", o.zn.exitText(), tail(string(b), 4))
+			o.balloon = false
+			// its own phase (logs, the .exit row); still the measured zone VM for the pid file
+			if o.zn, err = o.start(o.spec("zone", "measure-nb"), "measure-nb"); err != nil {
+				o.m.row("zone.start", "FAIL", "%v", err)
+				return false
+			}
+		case <-time.After(5 * time.Second):
+		}
+	}
 	if !o.started(o.gw, "gw.start") || !o.started(o.zn, "zone.start") {
 		return false
 	}
@@ -338,6 +394,9 @@ func (o *onevm) measured() bool {
 	}
 	o.memory()
 	o.m.idleCPU(o.idle)
+	if o.balloon && !o.skip["memreturn"] {
+		o.memReturn("mem.return.zone", "zone", o.zn)
+	}
 	if !o.skip["trim"] {
 		o.trimRaw()
 	}

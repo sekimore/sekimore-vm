@@ -20,3 +20,6 @@ func allocatedSize(p string) (int64, error) {
 }
 
 func createVhdx(string, int64) error { return errors.New("mkvhdx: Windows only") }
+
+// isSparse: Linux has no sparse flag; any file may have holes
+func isSparse(string) (bool, error) { return false, errors.New("the sparse flag is NTFS's") }

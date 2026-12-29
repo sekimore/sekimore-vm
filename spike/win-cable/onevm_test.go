@@ -42,6 +42,77 @@ func TestVmSpecArgs(t *testing.T) {
 	}
 }
 
+func TestVmSpecBalloon(t *testing.T) {
+	s := vmSpec{Firmware: "f", Disks: []string{"d"}, Mem: "6G", Vsock: "v", Com1: "c", Balloon: true}
+	got := strings.Join(s.args(), " ")
+	for _, want := range []string{
+		`--pcie-root-port rc0:vsock --pcie-root-port rc0:balloon --virtio-blk`,
+		`--virtio-balloon --virtio-balloon-pcie-port balloon --com1`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("args lack %q:\n%s", want, got)
+		}
+	}
+	s.Balloon = false
+	if got := strings.Join(s.args(), " "); strings.Contains(got, "balloon") {
+		t.Errorf("no balloon unless asked (upstream openvmm rejects the flag): %s", got)
+	}
+	// only the measured boot of the zone VM gets it: the probes stay comparable with upstream runs
+	o := &onevm{balloon: true, vmRoot: "r", run: "run", res: "res"}
+	if !o.spec("zone", "measure").Balloon || o.spec("gw", "measure").Balloon || o.spec("zone", "snap-vsock").Balloon {
+		t.Error("balloon: zone measure only")
+	}
+	o.balloon = false
+	if o.spec("zone", "measure").Balloon {
+		t.Error("balloon without -balloon")
+	}
+}
+
+func TestMemVerdict(t *testing.T) {
+	const mib = 1 << 20
+	rel, trim, reset := []string{"Reset", "Released"}, []string{"Trimmed"}, []string{"Reset"}
+	for _, c := range []struct {
+		freed, ws, priv uint64
+		outs            []string
+		want, note      string
+	}{
+		{100 * mib, 0, 0, rel, "INFO", "nothing to judge"},                                         // too little freed to judge
+		{1500 * mib, 1400 * mib, 0, rel, "PASS", "DiscardVirtualMemory"},                           // the zone VM (-m): Reset Released
+		{1500 * mib, 750 * mib, 0, rel, "PASS", ""},                                                // exactly half
+		{1500 * mib, 749 * mib, 0, rel, "FAIL", ""},                                                // released, but too little
+		{1500 * mib, 0, 0, nil, "FAIL", ""},                                                        // upstream behaviour
+		{1500 * mib, 1400 * mib, 0, trim, "INFO", "trimmed from the working set but not released"}, // file-backed RAM
+		{1500 * mib, 1400 * mib, 749 * mib, trim, "INFO", "not released"},                          // private down, but under half
+		{1500 * mib, 1400 * mib, 750 * mib, trim, "PASS", "private bytes"},                         // private down by half: released
+		{1500 * mib, 1400 * mib, 0, reset, "INFO", "no page was released"},                         // MEM_RESET only
+		{1500 * mib, 1400 * mib, 0, nil, "INFO", "no page was released"},                           // nothing logged
+	} {
+		got, note := memVerdict(c.freed, c.ws, c.priv, c.outs)
+		if got != c.want || !strings.Contains(note, c.note) {
+			t.Errorf("memVerdict(%d MiB, ws -%d MiB, private -%d MiB, %v) = %s %q, want %s %q",
+				c.freed/mib, c.ws/mib, c.priv/mib, c.outs, got, note, c.want, c.note)
+		}
+	}
+	if n, err := parseKB("2048\n"); err != nil || n != 2<<20 {
+		t.Errorf("parseKB: %d %v", n, err)
+	}
+	if _, err := parseKB("awk: cannot open"); err == nil {
+		t.Error("parseKB must refuse text")
+	}
+}
+
+func TestReconnectVerdict(t *testing.T) {
+	if st, _ := reconnectVerdict("abc", "abc", nil); st != "PASS" {
+		t.Error("same token: PASS")
+	}
+	if st, why := reconnectVerdict("abc", "", nil); st != "FAIL" || !strings.Contains(why, "not the token") {
+		t.Errorf("a fresh boot (no token): %s %s", st, why)
+	}
+	if st, _ := reconnectVerdict("abc", "", os.ErrDeadlineExceeded); st != "FAIL" {
+		t.Error("no answer: FAIL")
+	}
+}
+
 func TestReplPath(t *testing.T) {
 	q, err := replPath(`C:\Users\A B\AppData\Local\sekivm-spike\snap\vsock`)
 	if err != nil || q != `'C:\Users\A B\AppData\Local\sekivm-spike\snap\vsock'` {
@@ -257,5 +328,129 @@ func TestReResult(t *testing.T) {
 	}
 	if reResult.MatchString("SPIKE zone.done uptime=1 status=ok") {
 		t.Error("a non-result line matched")
+	}
+}
+
+func TestBalloonCounters(t *testing.T) {
+	// inspect's pretty dump ({:#}); another device's errors counter must not be taken
+	dump := "{\n    chipset: {\n        errors: 99,\n    },\n" + strings.Repeat("    pad: 0,\n", 100) +
+		"    balloon: {\n        deflated_bytes: 0,\n        discarded_bytes: 1073741824,\n        errors: 0,\n" +
+		"        inflated_bytes: 0,\n        reported_bytes: 2147483648,\n        unsupported_bytes: 1073741824,\n    },\n}\n"
+	c := parseBalloonCounters(dump)
+	if c["reported_bytes"] != 2<<30 || c["discarded_bytes"] != 1<<30 || c["errors"] != 0 || c["unsupported_bytes"] != 1<<30 {
+		t.Errorf("parseBalloonCounters: %v", c)
+	}
+	if parseBalloonCounters("{ chipset: { errors: 3 } }") != nil {
+		t.Error("no balloon in the dump: nil")
+	}
+	got := counterDelta(map[string]uint64{"reported_bytes": 1 << 30}, c)
+	if !strings.Contains(got, "reported 2048 MiB (+1024)") || !strings.Contains(got, "errors 0 (+0)") {
+		t.Errorf("counterDelta: %s", got)
+	}
+	if counterDelta(nil, nil) != "no counters in openvmm's inspect output" {
+		t.Error("counterDelta without a dump")
+	}
+}
+
+func TestDiscardOutcomes(t *testing.T) {
+	log := "2026-12-22T10:00:00Z  INFO membacking: first guest memory discard of this kind outcome=Trimmed\n" +
+		"2026-12-22T10:00:01Z  INFO membacking: first guest memory discard of this kind outcome=Released\n" +
+		"2026-12-22T10:00:02Z  INFO membacking: outcome=Trimmed first guest memory discard of this kind\n"
+	if got := joinOutcomes(discardOutcomeList(log)); got != "Trimmed Released" {
+		t.Errorf("discardOutcomeList: %q", got)
+	}
+	if joinOutcomes(discardOutcomeList("INFO other outcome=Released\n")) != "none logged" {
+		t.Error("an outcome on another line must not count")
+	}
+}
+
+func TestVmSpecPrivateMem(t *testing.T) {
+	s := vmSpec{Firmware: "f", Disks: []string{"d"}, Mem: "6G", Com1: "c", MemPriv: true}
+	if got := strings.Join(s.args(), " "); !strings.Contains(got, "--memory size=6G,shared=off") || strings.Contains(got, " -m ") {
+		t.Errorf("private memory args: %s", got)
+	}
+}
+
+// a crash of openvmm in any phase shows in every later FAIL row and in its own row; a quit the kit
+// asked for does not
+func TestCrashNotes(t *testing.T) {
+	d := t.TempDir()
+	crash := filepath.Join(d, "crash")
+	os.WriteFile(crash, []byte("#!/bin/sh\necho 'early line' >&2\necho \"thread 'basic_device_thread' panicked at connections.rs:1093:17:\" >&2\nexit 3\n"), 0o755)
+	quit := filepath.Join(d, "quit")
+	os.WriteFile(quit, []byte(fakeOpenvmm), 0o755)
+	out := filepath.Join(d, "rows")
+	f, _ := os.Create(out)
+	o := &onevm{res: d}
+	o.m = &measurer{out: f, crashes: o.crashNotes}
+	o.m.row("before", "FAIL", "no crash yet")
+	q, err := o.start(vmSpec{Name: "gw", OpenVmm: quit, Com1: "c"}, "probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.stop(5 * time.Second)
+	c, err := o.start(vmSpec{Name: "zone", OpenVmm: crash, Com1: "c"}, "measure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-c.done
+	o.m.row("trim.raw", "FAIL", "host file did not shrink")
+	o.m.row("ok", "PASS", "fine")
+	o.reportCrashes()
+	f.Close()
+	b, _ := os.ReadFile(out)
+	rows := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(rows) != 4 {
+		t.Fatalf("rows: %q", rows)
+	}
+	if strings.Contains(rows[0], "[") || strings.Contains(rows[2], "[") {
+		t.Errorf("note without a crash or on a PASS row: %q", rows)
+	}
+	for _, r := range []string{rows[1], rows[3]} {
+		if !strings.Contains(r, "zone: openvmm exited unexpectedly (exit status 3)") || !strings.Contains(r, "zone-openvmm-measure.err") || !strings.Contains(r, "connections.rs:1093") {
+			t.Errorf("crash not in row: %q", r)
+		}
+		if strings.Contains(r, "gw:") {
+			t.Errorf("requested quit reported as a crash: %q", r)
+		}
+	}
+	if !strings.HasPrefix(rows[3], "zone-openvmm-measure.exit FAIL ") || strings.Count(rows[3], "exited unexpectedly") != 1 {
+		t.Errorf("crash row: %q", rows[3])
+	}
+}
+
+func TestTunedImageNote(t *testing.T) {
+	if a, x := tunedImageNote("arm64"), tunedImageNote("amd64"); !strings.Contains(a, "would fit this host") || strings.Contains(x, "would fit") {
+		t.Errorf("tunedImageNote: arm64 %q, amd64 %q", a, x)
+	}
+}
+
+// waitExit: a crash while waiting for the guest's poweroff is a crash; the kill after the timeout
+// is not
+func TestWaitExitCrash(t *testing.T) {
+	d := t.TempDir()
+	crash := filepath.Join(d, "crash")
+	os.WriteFile(crash, []byte("#!/bin/sh\nsleep 0.3\necho 'panicked' >&2\nexit 3\n"), 0o755)
+	hang := filepath.Join(d, "hang")
+	os.WriteFile(hang, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755)
+	c, err := startVM(vmSpec{Name: "zone", OpenVmm: crash, Com1: "c"}, filepath.Join(d, "c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.waitExit(5 * time.Second) {
+		t.Error("waitExit: the crash is an exit")
+	}
+	if n, ok := c.unexpectedExit(); !ok || !strings.Contains(n, "exit status 3") {
+		t.Errorf("crash during waitExit hidden: %q %v", n, ok)
+	}
+	h, err := startVM(vmSpec{Name: "zone", OpenVmm: hang, Com1: "c"}, filepath.Join(d, "h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.waitExit(300 * time.Millisecond) {
+		t.Error("waitExit: a kill after the timeout")
+	}
+	if n, ok := h.unexpectedExit(); ok {
+		t.Errorf("the kill after the timeout reported as a crash: %q", n)
 	}
 }
