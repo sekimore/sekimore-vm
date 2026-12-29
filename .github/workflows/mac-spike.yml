@@ -1,0 +1,120 @@
+name: mac-spike
+
+# Runs spike/vz-wiring/run.sh on the operator's own Mac (self-hosted runner).
+# Manual only: never add pull_request, pull_request_target, push or schedule here,
+# or anyone's code could run on that machine.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Which part of the kit to run (see spike/vz-wiring/README.md)"
+        type: choice
+        default: default
+        options:
+          - default
+          - sync
+          - mem
+          - human
+          - image
+          - gitsync
+          - onevm
+          - suspend
+          - disk
+          - wire
+      wire_spares:
+        description: "wire mode only: spare NICs on the gw VM (1-3)"
+        type: choice
+        default: "1"
+        options:
+          - "1"
+          - "2"
+          - "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-vm
+  cancel-in-progress: false
+
+jobs:
+  spike:
+    if: github.repository == 'sekimore/sekimore-vm'
+    runs-on: [self-hosted, macOS, ARM64, vm-mac-arm64]
+    timeout-minutes: 90
+    env:
+      MODE: ${{ inputs.mode }}
+      WIRE_SPARES_INPUT: ${{ inputs.wire_spares }}
+      SPIKE_RESULTS: ${{ github.workspace }}/spike/vz-wiring/results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+
+      - name: Run the kit
+        shell: bash
+        run: |
+          set -eu
+          # Inputs arrive as env vars only and are checked against fixed values.
+          case "$WIRE_SPARES_INPUT" in 1|2|3) ;; *) echo "bad wire_spares" >&2; exit 1 ;; esac
+          unset SHARE SYNC NAMES MEM HUMAN GITSYNC ONEVM SUSPEND IMAGE DISK WIRE WIRE_SPARES
+          case "$MODE" in
+            default) ;;
+            sync) export SYNC=1 ;;
+            mem) export MEM=1 ;;
+            human) export HUMAN=1 ;;
+            image) export IMAGE=1 ;;
+            gitsync) export GITSYNC=1 ;;
+            onevm) export ONEVM=1 ;;
+            suspend) export SUSPEND=1 ;;
+            disk) export DISK=1 ;;
+            wire) export WIRE=1 WIRE_SPARES="$WIRE_SPARES_INPUT" ;;
+            *) echo "bad mode" >&2; exit 1 ;;
+          esac
+          # No terminal here, so run.sh does not wait for Enter at the end.
+          # It exits non-zero when the summary has FAIL rows.
+          spike/vz-wiring/run.sh </dev/null
+
+      # The results folder holds raw logs with the Mac's addresses and home path.
+      # Only summary.md is masked by the kit, so only it leaves the machine.
+      - name: Pick summary.md
+        id: summary
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          # Folder names are timestamps, so the last one in glob order is the newest.
+          dir=
+          for d in "$SPIKE_RESULTS"/*/; do [ -d "$d" ] && dir=$d; done
+          if [ -n "$dir" ] && [ -f "${dir}summary.md" ]; then
+            mkdir -p "$RUNNER_TEMP/spike-summary"
+            cp "${dir}summary.md" "$RUNNER_TEMP/spike-summary/summary.md"
+            cat "${dir}summary.md" >> "$GITHUB_STEP_SUMMARY"
+            # also in the job log, which the maintainers' tools can read without the artifact
+            cat "${dir}summary.md"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No summary.md was written." >> "$GITHUB_STEP_SUMMARY"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.summary.outputs.found == 'true'
+        with:
+          name: mac-spike-${{ inputs.mode }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/spike-summary/summary.md
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Fail on FAIL rows
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          f="$RUNNER_TEMP/spike-summary/summary.md"
+          [ -f "$f" ] || { echo "no summary.md" >&2; exit 1; }
+          if grep -q '^| [^|]* | FAIL |' "$f"; then
+            echo "summary.md has FAIL rows" >&2
+            exit 1
+          fi
