@@ -21,6 +21,13 @@ on:
           - suspend
           - disk
           - wire
+      cable:
+        description: "wire mode only: how the wires are carried (socketpair NICs, or vsock with the host relay)"
+        type: choice
+        default: socketpair
+        options:
+          - socketpair
+          - vsock
       wire_spares:
         description: "wire mode only: spare NICs on the gw VM (1-3)"
         type: choice
@@ -45,6 +52,7 @@ jobs:
     env:
       MODE: ${{ inputs.mode }}
       WIRE_SPARES_INPUT: ${{ inputs.wire_spares }}
+      CABLE_INPUT: ${{ inputs.cable }}
       SPIKE_RESULTS: ${{ github.workspace }}/spike/vz-wiring/results
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,7 +66,8 @@ jobs:
           set -eu
           # Inputs arrive as env vars only and are checked against fixed values.
           case "$WIRE_SPARES_INPUT" in 1|2|3) ;; *) echo "bad wire_spares" >&2; exit 1 ;; esac
-          unset SHARE SYNC NAMES MEM HUMAN GITSYNC ONEVM SUSPEND IMAGE DISK WIRE WIRE_SPARES
+          case "$CABLE_INPUT" in socketpair|vsock) ;; *) echo "bad cable" >&2; exit 1 ;; esac
+          unset SHARE SYNC NAMES MEM HUMAN GITSYNC ONEVM SUSPEND IMAGE DISK WIRE WIRE_SPARES CABLE
           case "$MODE" in
             default) ;;
             sync) export SYNC=1 ;;
@@ -69,7 +78,8 @@ jobs:
             onevm) export ONEVM=1 ;;
             suspend) export SUSPEND=1 ;;
             disk) export DISK=1 ;;
-            wire) export WIRE=1 WIRE_SPARES="$WIRE_SPARES_INPUT" ;;
+            wire) export WIRE=1 WIRE_SPARES="$WIRE_SPARES_INPUT"
+              if [ "$CABLE_INPUT" = vsock ]; then export CABLE=vsock; fi ;;
             *) echo "bad mode" >&2; exit 1 ;;
           esac
           # No terminal here, so run.sh does not wait for Enter at the end.
