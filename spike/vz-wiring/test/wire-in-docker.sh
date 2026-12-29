@@ -95,6 +95,9 @@ docker exec $GV mkdir -p /run/sekimore
 docker exec -e SPIKE_TUNED=1 $GV bash /opt/spike/gw-setup.sh > /dev/null 2>&1
 docker exec $GV grep 'RESULT' /var/log/spike.log | sed 's/^SPIKE RESULT /      /'
 docker exec $GV grep -q 'SPIKE gw.ready=' /var/log/spike.log || die "gw-setup.sh did not reach gw.ready"
+# an address with a lease's lifetime, as the gw VM's DHCP WAN has: it counts down between
+# wire.spare.before-adopt's two snapshots, which must not call that a change
+docker exec $GV ip addr add 192.0.2.10/32 dev lo valid_lft 3600 preferred_lft 3600 || die "a lifetime address in $GV"
 
 # without egress from this docker host's bridge networks, the "works" rows only check the
 # gateway's own answers (ping, DNS port) instead of an https fetch through it

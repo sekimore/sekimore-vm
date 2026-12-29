@@ -1390,14 +1390,16 @@ solo VM and without `zone-check.sh`. The gw VM gets `WIRE_SPARES` (4) more NICs 
 | The zone VM tells NICs apart by MAC: sandbox sets trusted's MAC and renames its NIC, then stops; what the zone VM gets back, and sandbox on wire a again after a start | `wire.nic.returned`, `wire.nic.restart` |
 | A new project on a running gw VM: an RA and a DHCPACK on a spare cable before adoption (the gw VM must not change); the spare adopted by a new gateway (`wire-add.sh adopt`, guard enforcing, Web UI on 127.0.0.1) and its time; a ping from the cable's far end (the launcher: ARP, ICMP) | `wire.spare.*`, `wire.add.s1` |
 | What the spares cost: NICs in the guest, `systemd-analyze`, the gw VM's footprint (compare runs with `WIRE_SPARES=1` and `16`), the memory one spare takes when brought up | `wire.gw.cost`, `wire.gw.spare-up` |
-| The fallback: the gw VM restarts (poweroff, the launcher starts it again on the same cables), every gateway again (`wire-add.sh again`); how long sandbox is cut off; no wire on another's gateway (the domain only wire b allows), the adopted spare too | `wire.restart`, `wire.add.*`, `wire.restart.same-wires`, `wire.restart.spare` |
+| The fallback: the gw VM restarts (poweroff, the launcher starts it again on the same cables), every gateway again (`wire-add.sh again`); how long sandbox is cut off; no wire on another's gateway (the domain only wire b allows), the adopted spare too | `wire.restart`, `wire.restart.gvproxy`, `wire.restart.wan`, `wire.add.*`, `wire.restart.same-wires`, `wire.restart.spare` |
 
 Knobs: `WIRE_SPARES` (4), `NESTED_PY` (`python:3.13-alpine`, pulled in sandbox through gw-a),
 `WIRE_LISTEN` (300: seconds wire b is captured while the attacks run; longer attacks FAIL
 `wire.*.cross`). The cost of the spares needs two runs: `WIRE_SPARES=1` and `WIRE_SPARES=16`
 (`wire.gw.cost`, `gw.time.*`).
-With `WAN=gvproxy` (the default) the gw VM's restart reconnects a new vfkit to gvproxy's socket;
-if `wire.restart` fails there, try `WAN=vznat`.
+With `WAN=gvproxy` (the default) gvproxy v0.9.1 serves one vfkit and exits a few seconds after
+it is gone, so the restart starts a new gvproxy on the same socket before the gw VM boots again
+(`wire.restart.gvproxy`; the first one's log is `gvproxy-1.log`) and checks the gw VM's WAN after
+it (`wire.restart.wan`). If `wire.restart` fails there, try `WAN=vznat`.
 
 ### Results in Docker (Linux, the real gateway image)
 

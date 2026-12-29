@@ -642,6 +642,9 @@ check "wire: exit 1 (no guest answers), title and prereq rows" '[ $rcw1 = 1 ] &&
 check "wire: the gw VM has wires a, b and 3 spares; the zone VM wires a and b; no solo VM" '[ "$(head -n 1 "$W/run/gw.cmd" | grep -o "virtio-net,fd=" | wc -l)" = 5 ] && head -n 1 "$W/run/gw.cmd" | grep -q "mac=02:5e:c0:00:0d:01" && [ "$(grep -o "virtio-net,fd=" "$W/run/zone.cmd" | wc -l)" = 2 ] && [ ! -e "$W/run/solo.cmd" ]'
 check "wire: the probes on spare s1 (RA and DHCP sent; no gateway answers the ping)" 'grep -q "^| wire.spare.ping | FAIL | the far end of the adopted cable: no ARP reply" "$SW" && grep -q "probe s1 ra: sent 3 ra" "$W/run/launcher.log" && grep -q "probe s1 dhcp: sent 3 dhcp" "$W/run/launcher.log"'
 check "wire: the gw VM restarted on the same cables (no new EFI store)" '[ "$(wc -l < "$W/run/gw.cmd")" = 2 ] && tail -n 1 "$W/run/gw.cmd" | grep -q "variable-store=[^ ,]*efi-vars " && [ "$(tail -n 1 "$W/run/gw.cmd" | grep -o "virtio-net,fd=" | wc -l)" = 5 ] && grep -q "gw: boot again" "$W/run/launcher.log"'
+RW=$(dirname "$SW")
+check "wire: a new gvproxy on the same socket before the gw VM starts again; the first one's log kept" 'grep -q "^| wire.restart.gvproxy | PASS | listening on $W/run/gw-wan.sock" "$SW" && grep -q "listening on" "$RW/gvproxy-1.log" && grep -q "listening on" "$RW/gvproxy.log" && grep -q "frame from gw" "$RW/gvproxy.log"'
+check "wire: no gvproxy left after the restart's" '! pgrep -f "fake-gvproxy.py -config $W" >/dev/null'
 check "wire: an attack row without frames at the gateway FAILs (proves nothing)" 'grep -q "^| wire.open.ra | FAIL | the frames did not reach" "$SW"'
 for m in SHARE SYNC NAMES MEM HUMAN ONEVM SUSPEND GITSYNC IMAGE DISK; do
   set +e; env WIRE=1 $m=1 bash "$kit/run.sh" < /dev/null > "$tmp/outw-$m.log" 2>&1; rc=$?; set -e

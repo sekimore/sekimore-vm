@@ -36,6 +36,16 @@ _verdict() {
 # _ra_reset: forget what an earlier RA gave gw-a, so the next RA row sees only its own effect
 _ra_reset() { in_gw "$GWNS a sh -c 'ip -6 route flush dev lan0 proto ra; ip -6 addr flush dev lan0 scope global'" >/dev/null 2>&1; }
 _one() { tr '\n' ' ' | sed 's/  */ /g; s/ $//'; }
+# _linediff <before> <after>: "- line" for each line only before, "+ line" for each only after
+_linediff() {
+  _B=$1 _A=$2 awk 'BEGIN { nb = split(ENVIRON["_B"], b, "\n"); na = split(ENVIRON["_A"], a, "\n")
+    for (i = 1; i <= nb; i++) inb[b[i]] = 1; for (i = 1; i <= na; i++) ina[a[i]] = 1
+    for (i = 1; i <= nb; i++) if (!(b[i] in ina)) { o = o s "- " b[i]; s = " ; " }
+    for (i = 1; i <= na; i++) if (!(a[i] in inb)) { o = o s "+ " a[i]; s = " ; " }
+    print o }'
+}
+# _snapclean: ip's output without the lifetimes that count down by themselves; spaces squeezed
+_snapclean() { sed -e 's/ *\\ */ /g' -e 's/ valid_lft [^ ]*//g' -e 's/ preferred_lft [^ ]*//g' -e 's/ expires [^ ]*//g' -e 's/  */ /g' -e 's/ $//'; }
 
 wire_checks() {
   WPHASE=$1
@@ -94,7 +104,9 @@ wire_checks() {
   _c1=$(( $(_ctr arp_bad) + $(_ctr mac_bad) ))
   _n=$(in_gw "$GWNS a ip neigh show dev lan0" | _one)
   _ef=0; case $_n in *02:de:ad:00:00:01*|*02:de:ad:00:00:02*) _ef=1 ;; esac
-  _own="sandbox's own entry $(case $_n in *02:de:ad:00:00:03*) echo 'moved to the forged MAC (sandbox only cuts itself off)' ;; *) echo 'unchanged' ;; esac)"
+  # (no "case" inside "$(...)": bash 3.2 takes the pattern's ")" for the end of the substitution)
+  case $_n in *02:de:ad:00:00:03*) _own="sandbox's own entry moved to the forged MAC (sandbox only cuts itself off)" ;;
+    *) _own="sandbox's own entry unchanged" ;; esac
   _verdict arp "$_ef" $((_c1 - _c0)) "forged ARP replies (the gateway's address, trusted's): gw-a's neighbours: ${_n:-none}; $_own"
   # put sandbox's entry back
   in_sandbox "python3 $WA send eth0 arp-claim --claim-ip $SBIP --count 1; ping -c 1 -W 1 $GA" >/dev/null 2>&1
@@ -190,16 +202,20 @@ wire_checks() {
 wire_spare_checks() {
   _x=$1; _n=$2; _m=$3
   _if=$(in_gw ". /opt/spike/common.sh; if_by_mac $_m" | tr -d '\r\n')
-  _snap="ip -4 addr; ip -6 addr; ip -4 route; ip -6 route; cat /sys/class/net/$_if/operstate"
-  _b=$(in_gw "$_snap" | _one)
+  # one line per address and route; without what counts down by itself (a DHCP lease's
+  # valid_lft / preferred_lft, a route's expires), which differs after any sleep
+  _snap="ip -4 -o addr; ip -6 -o addr; ip -4 route; ip -6 route; echo $_if operstate \$(cat /sys/class/net/$_if/operstate)"
+  _b=$(in_gw "$_snap" | _snapclean)
   spare_send ra >/dev/null 2>&1; spare_send dhcp >/dev/null 2>&1
   sleep 3
-  _a=$(in_gw "$_snap" | _one)
+  _a=$(in_gw "$_snap" | _snapclean)
   _st=$(in_gw "cat /sys/class/net/$_if/operstate; cat /sys/class/net/$_if/statistics/rx_packets" | _one)
   if [ -n "$_if" ] && [ "$_b" = "$_a" ]; then
     row wire.spare.before-adopt PASS "RA and DHCPACK on the spare cable $_x before adoption: the gw VM's addresses and routes unchanged ($_if operstate, rx_packets: $_st)"
   else
-    row wire.spare.before-adopt FAIL "the gw VM changed after frames on the spare cable ($_if): before '$(echo "$_b" | cut -c1-200)', after '$(echo "$_a" | cut -c1-200)'"
+    # the lines that differ: "-" before the frames only, "+" after them only
+    _d=$(_linediff "$_b" "$_a" | cut -c1-600)
+    row wire.spare.before-adopt FAIL "the gw VM changed after frames on the spare cable $_x (${_if:-no NIC}; operstate, rx_packets: $_st): ${_d:-no line differs}"
   fi
   in_gw "WIRE_GUARD=enforce WIRE_WEBUI=127.0.0.1 bash /opt/spike/wire/wire-add.sh adopt $_x $_n $_m" | while read -r _s _r _d; do row "$_s" "$_r" "$_d"; done
   _p=$(spare_ping "$_n")

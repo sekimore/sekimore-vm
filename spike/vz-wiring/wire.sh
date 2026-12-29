@@ -60,8 +60,7 @@ wire_run() {
     rsh spike-zone "sudo incus file push --create-dirs --mode 0755 /opt/spike/wire/wire-attack.py $_c/opt/wire/wire-attack.py" \
       || hres "wire.push.$_c" FAIL "incus file push wire-attack.py into $_c failed"
   done
-  if _o=$(in_sandbox "timeout 600 docker pull -q $NESTED_PY" 2>&1); then WIRE_NESTED=1
-  else WIRE_NESTED=0; hres wire.nested.pull FAIL "docker pull $NESTED_PY in sandbox: $(echo "$_o" | tail -n 1 | cut -c1-160): no nested rows"; fi
+  wire_nested_pull
   export WIRE_NESTED WIRE_TMP="$R/wire"
   WIRE_ALLOWED=pypi.org WIRE_DENIED=cloud.debian.org
   # shellcheck source=wire-check.sh
@@ -83,6 +82,28 @@ wire_run() {
   # last: it stops sandbox, and a sandbox that does not come back would take the rows above along
   note "   the zone VM: sandbox puts trusted's MAC on its NIC, then stops"
   wire_nic_identity
+}
+
+# wire_nested_pull: the nested image, pulled by sandbox's dockerd through gw-a. dockerd resolves
+# registry names itself, from sandbox's /etc/resolv.conf (daemon.json's "dns" is only for the
+# containers it runs). The image's resolv.conf is the zone VM's (mmdebstrap copies it: systemd-
+# resolved's stub, 127.0.0.53, and no resolved in the image) until wire_up writes gw-a there, and
+# dockerd starts before that. If the pull fails: what dockerd and the file looked like, then once
+# more after a dockerd restart (WIRE_NESTED: 1 when the image is there)
+wire_nested_pull() {
+  _pull="timeout 600 docker pull -q $NESTED_PY"
+  if _o=$(in_sandbox "$_pull" 2>&1); then WIRE_NESTED=1; hres wire.nested.pull PASS "docker pull $NESTED_PY in sandbox through gw-a"; return 0; fi
+  _e=$(echo "$_o" | tail -n 1 | cut -c1-300)
+  # shellcheck disable=SC2016 # expanded in sandbox
+  _dg=$(in_sandbox 'printf "resolv.conf: %s; " "$(stat -c "%F %N" /etc/resolv.conf)"; grep -h "^nameserver" /etc/resolv.conf | tr "\n" " "; printf "(mtime %s); dockerd since %s" "$(stat -c %y /etc/resolv.conf | cut -c1-19)" "$(systemctl show -p ActiveEnterTimestamp --value docker)"' 2>&1 | tr '\n' ' ' | cut -c1-300)
+  in_sandbox "systemctl restart docker && for i in \$(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done" >/dev/null 2>&1
+  if _o=$(in_sandbox "$_pull" 2>&1); then
+    WIRE_NESTED=1
+    hres wire.nested.pull INFO "docker pull $NESTED_PY in sandbox: failed ($_e), passed after a dockerd restart (dockerd kept a resolver older than the file); before the restart: $_dg"
+  else
+    WIRE_NESTED=0
+    hres wire.nested.pull FAIL "docker pull $NESTED_PY in sandbox: $_e; again after a dockerd restart: $(echo "$_o" | tail -n 1 | cut -c1-200); before the restart: $_dg; no nested rows"
+  fi
 }
 
 # wire_nic_identity: Incus hands a physical NIC back to the zone VM when the container stops. If
@@ -116,6 +137,22 @@ wire_cost() {
   hres wire.gw.spare-up INFO "a spare NIC brought up: MemAvailable ${_m:-?} KiB lower (one sample; the down spares hold none of it)"
 }
 
+# wire_gvproxy_again: stop the gvproxy of the gw VM's first boot (if it has not exited yet) and
+# start another on the same socket; its first log is kept as gvproxy-1.log
+wire_gvproxy_again() {
+  _gp=$(pid_of gvproxy) _gw=exited
+  if is_ours "$_gp" gvproxy; then
+    _gw="still running (stopped here)"
+    kill -TERM "$_gp" 2>/dev/null
+    _i=0; while alive "$_gp" && [ $_i -lt 10 ]; do sleep 1; _i=$((_i + 1)); done
+    alive "$_gp" && kill -KILL "$_gp" 2>/dev/null
+  fi
+  for _f in log out; do [ -f "$W/run/gvproxy.$_f" ] && mv -f "$W/run/gvproxy.$_f" "$W/run/gvproxy-1.$_f"; done
+  rm -f "$WAN_SOCK"
+  note "   gvproxy for the restarted gw VM (the first one: $_gw when the gw VM stopped)"
+  start_gvproxy wire.restart.gvproxy
+}
+
 # wire_restart: the fallback when no spare is left: the gw VM restarts (the launcher starts it on
 # the same cables) and gives every wire its gateway again; how long sandbox is cut off, and that
 # no wire came back on another's gateway
@@ -126,6 +163,10 @@ wire_restart() {
   while alive "$_p" && [ $_i -lt 120 ]; do sleep 1; _i=$((_i + 1)); done
   if alive "$_p"; then hres wire.restart FAIL "the gw VM's vfkit did not exit within 120s of poweroff"; return; fi
   _t1=$(date +%s)
+  # gvproxy (v0.9.1) serves one vfkit: once that vfkit is gone it exits (a few seconds later, at
+  # its first write to the old peer), so the restarted gw VM would boot with no WAN. A new
+  # gvproxy on the same socket before the gw VM starts again
+  if [ "${WAN:-}" = gvproxy ]; then wire_gvproxy_again || { hres wire.restart FAIL "no gvproxy for the restarted gw VM"; return; }; fi
   echo boot > "$W/run/restore-gw"
   _i=0
   until rsh spike-gw "echo spike-ready" 2>/dev/null | grep -q spike-ready; do
@@ -133,6 +174,10 @@ wire_restart() {
     [ $_i -ge 300 ] && { hres wire.restart FAIL "ssh to the gw VM did not answer within 300s of the restart"; return; }
   done
   _t2=$(date +%s)
+  # the gw VM's WAN after the restart: the gateways' allow lists and every https row need it
+  _wn=$(in_gw ". /opt/spike/common.sh; . /etc/spike/env; i=\$(if_by_mac \$WAN_MAC); a=\$(ip -4 -o addr show dev \$i | awk '{ print \$4; exit }'); h=\$(timeout 15 getent ahostsv4 deb.debian.org | awk '{ print \$1; exit }'); echo \"\$i \${a:-none} \${h:-none}\"" 2>&1 | tail -n 1)
+  case $_wn in *" none"*|"") hres wire.restart.wan FAIL "the gw VM's WAN after the restart (NIC, IPv4, deb.debian.org): ${_wn:-no answer}" ;;
+    *) hres wire.restart.wan PASS "the gw VM's WAN after the restart (NIC, IPv4, deb.debian.org): $_wn" ;; esac
   _gw_rows "WIRE_GUARD=enforce bash /opt/spike/wire/wire-add.sh again"
   _t3=$(date +%s)
   _ok=

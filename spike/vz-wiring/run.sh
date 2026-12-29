@@ -248,7 +248,7 @@ collect() {
     [ -f "$W/run/$vm.cmd" ] && cp "$W/run/$vm.cmd" "$R/vfkit-$vm.cmd"
   done
   [ -f "$W/run/launcher.log" ] && cp "$W/run/launcher.log" "$R/launcher.log"
-  for f in gvproxy.log gvproxy.out gvproxy.json; do
+  for f in gvproxy.log gvproxy.out gvproxy.json gvproxy-1.log gvproxy-1.out; do
     [ -f "$W/run/$f" ] && cp "$W/run/$f" "$R/$f"
   done
   return 0
@@ -382,8 +382,10 @@ footprint_of() {
   fi
   echo "${_f:-physical footprint n/a (${_err:-no footprint, vmmap or top})}" | cut -c1-160
 }
-# start_gvproxy: gvproxy for the gw VM's WAN (sets WAN_SOCK); 1 when its socket does not appear
+# start_gvproxy [step]: gvproxy for the gw VM's WAN (sets WAN_SOCK); 1 when its socket does not
+# appear. step: the row's name (gvproxy.start; WIRE=1's gw VM restart starts a new one)
 start_gvproxy() {
+  _gs=${1:-gvproxy.start}
   if [ -z "${GV_GATEWAY:-}" ]; then
     GV_ADDRS=$("$PY" "$KIT" gvproxy-addrs) || die "kit.py gvproxy-addrs failed"
     GV_GATEWAY=${GV_ADDRS%% *}
@@ -400,10 +402,10 @@ start_gvproxy() {
   echo $! > "$W/run/gvproxy.pid"
   i=0; while [ ! -S "$WAN_SOCK" ] && alive "$(pid_of gvproxy)" && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
   if [ -S "$WAN_SOCK" ]; then
-    hres gvproxy.start PASS "listening on $WAN_SOCK (gateway $GV_GATEWAY; $GV_HOST not mapped to 127.0.0.1)"
+    hres "$_gs" PASS "listening on $WAN_SOCK (gateway $GV_GATEWAY; $GV_HOST not mapped to 127.0.0.1)"
   else
     tail -n 5 "$W/run/gvproxy.out" "$W/run/gvproxy.log" 2>/dev/null
-    hres gvproxy.start FAIL "no socket at $WAN_SOCK: see gvproxy.log"; return 1
+    hres "$_gs" FAIL "no socket at $WAN_SOCK: see gvproxy.log"; return 1
   fi
 }
 

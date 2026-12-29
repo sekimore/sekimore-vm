@@ -24,7 +24,9 @@ one() {
   if ! gw_wire_add "$_x" "$_n" "$_m"; then out "wire.add.$_x FAIL $GW_WIRE_ERR"; return 1; fi
   _t1=$(up)
   if wait_for 180 gw_seeded "$_x"; then
-    out "wire.add.$_x PASS gw-$_x: lan0 $GW_WIRE_IF ($_m) moved in $(awk -v a="$_t" -v b="$_t1" 'BEGIN { printf "%.1f", b - a }')s, allow list seeded $(since "$_t")s after the start (guard ${WIRE_GUARD:-off})"
+    # "seeded" is also "seeded with failures" (no upstream DNS: e.g. the gw VM without its WAN)
+    _sd=$(docker logs --since "$(docker inspect -f '{{.State.StartedAt}}' "gw-$_x")" "gw-$_x" 2>&1 | grep 'Allow list seeded' | tail -n 1 | grep -o 'applied=[0-9]* failed=[0-9]*')
+    out "wire.add.$_x PASS gw-$_x: lan0 $GW_WIRE_IF ($_m) moved in $(awk -v a="$_t" -v b="$_t1" 'BEGIN { printf "%.1f", b - a }')s, allow list seeded $(since "$_t")s after the start${_sd:+ ($_sd)} (guard ${WIRE_GUARD:-off})"
   else
     out "wire.add.$_x FAIL gw-$_x did not log 'Allow list seeded' within 180s"; return 1
   fi

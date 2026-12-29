@@ -62,8 +62,9 @@ wire_up() {
   nsenter -t "$_p" -n sh -ec "ip link set lo up; ip addr add 10.100.$2.2/24 dev eth0; ip link set eth0 up
     ip route add default via 10.100.$2.1" || return 1
   printf 'nameserver 10.100.%s.1\n' "$2" > "/tmp/spike-resolv-$1"
-  # Incus and Docker may bind-mount their own resolv.conf: write through it, else replace it
-  cx "$1" sh -c 'cat > /etc/resolv.conf 2>/dev/null || { umount /etc/resolv.conf 2>/dev/null; cat > /etc/resolv.conf; }' \
+  # a symlink (systemd-resolved's stub) is replaced by a file; Incus and Docker may bind-mount
+  # their own resolv.conf: write through it, else replace it
+  cx "$1" sh -c '[ ! -L /etc/resolv.conf ] || rm -f /etc/resolv.conf; cat > /etc/resolv.conf 2>/dev/null || { umount /etc/resolv.conf 2>/dev/null; cat > /etc/resolv.conf; }' \
     < "/tmp/spike-resolv-$1"
 }
 
