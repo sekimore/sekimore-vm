@@ -1,0 +1,242 @@
+//! What std lacks: a folder only the user can open, the job object that takes the VMs down with
+//! the daemon, and starting the daemon detached from the caller's console.
+
+use std::io;
+use std::path::Path;
+use std::process::{Child, Command};
+
+/// Creates `dir` (and its parents) and leaves it open to the current user only: on Windows a
+/// protected DACL with one entry, the user's SID with full access, inherited by everything
+/// created inside; on Unix mode 0700.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    restrict(dir)
+}
+
+#[cfg(unix)]
+fn restrict(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(windows)]
+fn restrict(dir: &Path) -> io::Result<()> {
+    win::restrict(dir)
+}
+
+/// Puts this process in a job object that kills every process in it when its last handle
+/// closes. Children (openvmm.exe, its worker, the relays) inherit the job, so they end with the
+/// daemon even when it is killed. The handle is never closed: it closes when the process ends.
+#[cfg(windows)]
+pub fn join_kill_on_close_job() -> io::Result<()> {
+    win::join_kill_on_close_job()
+}
+
+/// Unix has no job objects; the daemon there is for development only.
+#[cfg(not(windows))]
+pub fn join_kill_on_close_job() -> io::Result<()> {
+    Ok(())
+}
+
+/// Starts `cmd` detached from the caller: no console window and no Ctrl-C from the caller's
+/// console on Windows, its own process group on Unix. On Windows it also leaves the caller's job
+/// when that job allows it, so closing a terminal that kills its job does not take the daemon.
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        // std starts children with handle inheritance on: without this the daemon would inherit
+        // the caller's stdout and stderr (a pipe when a script captures the CLI's output) and
+        // keep the reader waiting for an EOF until the daemon exits
+        win::stop_inheriting_std_handles();
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        match cmd.spawn() {
+            // the caller's job does not allow breakaway: stay in it
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+                cmd.spawn()
+            }
+            r => r,
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        cmd.spawn()
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub fn stop_inheriting_std_handles() {
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle returns this process's handle or null/invalid, which
+            // SetHandleInformation refuses harmlessly
+            unsafe {
+                let h = GetStdHandle(which);
+                if !h.is_null() {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn join_kill_on_close_job() -> io::Result<()> {
+        // SAFETY: an unnamed job, configured with a correctly sized struct; the handle is kept
+        // until the process ends on purpose
+        unsafe {
+            let job = CreateJobObjectW(null(), null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// The current user's SID as a string (`S-1-5-21-...`).
+    fn user_sid() -> io::Result<String> {
+        // SAFETY: the token handle is closed on every path; the buffer is sized by the first
+        // call and u64-aligned for TOKEN_USER; the SID string is freed with LocalFree
+        unsafe {
+            let mut token: HANDLE = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut len = 0u32;
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+            let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut c_void,
+                len,
+                &mut len,
+            );
+            let err = io::Error::last_os_error();
+            CloseHandle(token);
+            if ok == 0 {
+                return Err(err);
+            }
+            let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut s: *mut u16 = null_mut();
+            if ConvertSidToStringSidW(tu.User.Sid, &mut s) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+            LocalFree(s as *mut c_void);
+            Ok(sid)
+        }
+    }
+
+    pub fn restrict(dir: &Path) -> io::Result<()> {
+        // P: protected, nothing inherited from the parent; OICI: files and folders inside
+        // inherit the entry; FA: full access
+        let sddl = format!("D:P(A;OICI;FA;;;{})", user_sid()?);
+        let sddl = wide(std::ffi::OsStr::new(&sddl));
+        let path = wide(dir.as_os_str());
+        // SAFETY: the descriptor comes from the system and is freed with LocalFree after use;
+        // the DACL points into it and is not used after the free
+        unsafe {
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let (mut present, mut defaulted) = (0, 0);
+            let mut dacl: *mut ACL = null_mut();
+            if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 {
+                let e = io::Error::last_os_error();
+                LocalFree(sd);
+                return Err(e);
+            }
+            let r = SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null(),
+            );
+            LocalFree(sd);
+            if r != 0 {
+                return Err(io::Error::from_raw_os_error(r as i32));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_private_dir_is_the_users_only() {
+        let d = std::env::temp_dir().join(format!("sekimore-vm-private-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&d.join("run")).unwrap();
+        private_dir(&d).unwrap();
+        for p in [&d, &d.join("run")] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", p.display());
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

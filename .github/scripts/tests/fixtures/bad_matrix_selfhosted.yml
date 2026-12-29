@@ -1,0 +1,12 @@
+name: t
+on:
+  schedule:
+    - cron: "0 0 * * *"
+jobs:
+  j:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, vm-win-x64]
+    steps:
+      - run: echo hi

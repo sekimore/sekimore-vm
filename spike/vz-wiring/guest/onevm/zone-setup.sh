@@ -9,7 +9,9 @@
 # afterwards it has no network of its own.
 # Env (/etc/spike/env): SPIKE_VM ZONE_CONTAINERS ("name,mac,n ..."; the first is the bootstrap
 #   wire) GW (the first wire's gateway) DEV_VSOCK CT_MEM CT_CPUS CT_PROCS CT_DISK (each container's
-#   limits) ZONE_IDMAP (isolated, the default, or shared), and zone-check.sh's
+#   limits) ZONE_IDMAP (isolated, the default, or shared) ZONE_CHECKS (0: not zone-check.sh's checks,
+#   DISK=1) ZONE_EXTRA_PKGS (more packages, while the VM still has the network), ZONE_CT_EXTRA (more
+#   packages in the containers' image, comma-separated; WIRE=1: python3), and zone-check.sh's
 # shellcheck source=SCRIPTDIR/../common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -66,7 +68,8 @@ if [ -z "$missing" ]; then res modules PASS "loaded for the containers' dockerd"
 # (that is the "one map" for /work)
 for f in /etc/subuid /etc/subgid; do grep -q '^root:' "$f" 2>/dev/null || echo 'root:1000000:1000000000' >> "$f"; done
 t=$(up)
-if apt_install incus-base mmdebstrap apparmor jq btrfs-progs; then
+# shellcheck disable=SC2086 # a list of packages
+if apt_install incus-base mmdebstrap apparmor jq btrfs-progs ${ZONE_EXTRA_PKGS:-}; then
   res apt PASS "incus-base $(dpkg-query -W -f '${Version}' incus-base), mmdebstrap via the gateway in $(since "$t")s"
 else
   fail apt "apt-get install incus-base mmdebstrap failed"
@@ -95,7 +98,7 @@ rm -rf "$img" && mkdir -p "$img/meta"
 pub=$(cat /opt/spike/onevm/authorized_keys)
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 if mmdebstrap --variant=minbase \
-     --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,bind9-dnsutils,procps,psmisc,socat,inotify-tools,git,docker.io,docker-cli,openssh-server,openssh-client,sudo,nodejs,npm,apparmor,less \
+     --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,bind9-dnsutils,procps,psmisc,socat,inotify-tools,git,docker.io,docker-cli,openssh-server,openssh-client,sudo,nodejs,npm,apparmor,less${ZONE_CT_EXTRA:+,$ZONE_CT_EXTRA} \
      --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
      --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
      --customize-hook="for h in root home/dev; do mkdir -p \"\$1/\$h/.ssh\" && echo '$pub' > \"\$1/\$h/.ssh/authorized_keys\"; done; chroot \"\$1\" chown -R dev:dev /home/dev/.ssh" \
@@ -105,7 +108,7 @@ else
   tail -n 5 /var/log/spike-mmdebstrap.log | sed 's/^/SPIKE log.mmdebstrap /' > /dev/hvc0
   fail image.build "mmdebstrap failed: $(tail -n 1 /var/log/spike-mmdebstrap.log | cut -c1-200)"
 fi
-printf 'architecture: aarch64\ncreation_date: %s\nproperties:\n  os: debian\n  release: trixie\n  description: sekimore-vm spike zone container\n' \
+printf 'architecture: %s\ncreation_date: %s\nproperties:\n  os: debian\n  release: trixie\n  description: sekimore-vm spike zone container\n' "$(uname -m)" \
   "$(date +%s)" > "$img/meta/metadata.yaml"
 tar -C "$img/meta" -czf "$img/meta.tar.gz" metadata.yaml
 incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias spike-zone >/dev/null || fail image.import "incus image import failed"
@@ -227,7 +230,9 @@ for spec in $ZONE_CONTAINERS; do
 done
 vsock_row
 
-if [ "$SPIKE_VM" = zone ]; then
+if [ "$SPIKE_VM" = zone ] && [ "${ZONE_CHECKS:-1}" = 0 ]; then
+  res checks INFO "zone-check.sh's checks not run (ZONE_CHECKS=0)"
+elif [ "$SPIKE_VM" = zone ]; then
   bash /opt/spike/onevm/zone-check.sh checks
 else
   c=${first%%,*}

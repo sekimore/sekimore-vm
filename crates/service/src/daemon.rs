@@ -1,0 +1,124 @@
+//! The daemon: one per user. It takes `api/daemon.lock`, joins a kill-on-close job (Windows),
+//! listens on `api/api.sock` and serves one request per connection, a thread each. After
+//! `down` it answers, removes its socket and exits.
+
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::config::Paths;
+use crate::handlers::route;
+use crate::host::{Host, RealHost};
+use crate::http::{read_request, roundtrip, write_response, HttpError};
+use crate::runtime::{Service, Timing};
+use crate::sock::{self, Listener, Stream};
+use crate::sys;
+
+fn ctx(what: &str, e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{what}: {e}"))
+}
+
+/// Runs the daemon until `down`. Returns an error when it cannot start.
+pub fn run(paths: Paths) -> io::Result<()> {
+    for d in [paths.api_dir(), paths.run_dir(), paths.log_dir()] {
+        sys::private_dir(&d).map_err(|e| ctx(&d.display().to_string(), e))?;
+    }
+    for p in paths.socket_paths() {
+        sock::check_path(&p)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.lock_file())?;
+    if lock.try_lock().is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another daemon runs for this user",
+        ));
+    }
+    sys::join_kill_on_close_job().map_err(|e| ctx("job object", e))?;
+    let api = paths.api_socket();
+    // left by a daemon that was killed: the lock above says none runs now
+    match std::fs::remove_file(&api) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(ctx("stale api socket", e)),
+        _ => {}
+    }
+    let listener = Listener::bind(&api).map_err(|e| ctx(&api.display().to_string(), e))?;
+    let vmm = sekimore_vm_vmm::host_vmm(paths.openvmm.clone());
+    let host = RealHost {
+        commit: sekimore_vm_vmm::pin::openvmm().commit,
+        paths: paths.clone(),
+        vmm,
+    };
+    let svc = Arc::new(Service::new(host, Timing::default()));
+    // `lock` stays held until the process exits
+    eprintln!(
+        "sekimore-vm daemon: pid {} on {}",
+        std::process::id(),
+        api.display()
+    );
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let svc = svc.clone();
+        let api = api.clone();
+        std::thread::spawn(move || {
+            // only the thread that answered down exits, after its answer is written
+            if serve(&*svc, conn) && svc.exit_requested() {
+                let _ = std::fs::remove_file(&api);
+                eprintln!("sekimore-vm daemon: down, exiting");
+                std::process::exit(0);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Serves one request; returns whether it was a successful `down`.
+fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) -> bool {
+    // a client that sends nothing does not hold a thread for ever; up may take minutes to answer
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut down = false;
+    let (code, body) = match read_request(&mut conn) {
+        Ok(req) => {
+            let r = route(svc, &req.method, &req.path);
+            down = req.path == sekimore_vm_api::PATH_DOWN && r.0 == 200;
+            r
+        }
+        Err(HttpError::TooLarge) => (413, br#"{"error":"too large"}"#.to_vec()),
+        Err(e) => (
+            400,
+            serde_json::to_vec(&sekimore_vm_api::ErrorBody {
+                error: e.to_string(),
+            })
+            .unwrap_or_default(),
+        ),
+    };
+    let _ = write_response(&mut conn, code, &body);
+    let _ = conn.flush();
+    down
+}
+
+/// A client's request to the daemon. `Err` with `NotFound` or `ConnectionRefused` when none runs.
+pub fn request(
+    paths: &Paths,
+    method: &str,
+    path: &str,
+    timeout: Duration,
+) -> io::Result<(u16, Vec<u8>)> {
+    let mut s = Stream::connect(paths.api_socket())?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(Duration::from_secs(10)))?;
+    roundtrip(&mut s, method, path, b"").map_err(|e| match e {
+        HttpError::Io(e) => e,
+        e => io::Error::other(e.to_string()),
+    })
+}
+
+/// Whether a daemon answers on the API socket.
+pub fn running(paths: &Paths) -> bool {
+    Stream::connect(paths.api_socket()).is_ok()
+}

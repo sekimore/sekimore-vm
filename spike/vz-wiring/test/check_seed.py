@@ -2,6 +2,7 @@
 YAML, the embedded files are byte-identical to the sources, the env files source in sh.
 
   uv run -q --with pyyaml python test/check_seed.py
+  (ONEVM=1 or DISK=1 in front: those modes' seeds)
 """
 import base64
 import os
@@ -16,6 +17,7 @@ KIT = os.path.join(HERE, "..", "kit.py")
 SRC = {
     "/opt/spike/common.sh": "guest/common.sh",
     "/opt/spike/gw-setup.sh": "guest/gw-setup.sh",
+    "/opt/spike/gw-wire.sh": "guest/gw-wire.sh",
     "/opt/spike/app-setup.sh": "guest/app-setup.sh",
     "/opt/spike/dev/Dockerfile": "guest/dev/Dockerfile",
     "/opt/spike/dev/entry.sh": "guest/dev/entry.sh",
@@ -25,7 +27,12 @@ SRC = {
     "/opt/spike/wiring-test.sh": "../wiring/wiring-test.sh",
     "/opt/spike/mem-guest.sh": "guest/mem-guest.sh",  # MEM=1
 }
-ONEVM = os.environ.get("ONEVM") == "1"
+# DISK=1 (run.sh sets ONEVM=1 too): the zone VM alone, with disk-check.sh
+DISK = os.environ.get("DISK") == "1"
+ONEVM = os.environ.get("ONEVM") == "1" or DISK
+if DISK:
+    os.environ["ONEVM"] = "1"  # as run.sh sets it, for kit.py
+    SRC["/opt/spike/disk/disk-check.sh"] = "guest/disk/disk-check.sh"
 for _f in ("zone-setup.sh", "zone-lib.sh", "zone-check.sh", "git-fixture.sh", "git-stress.sh", "git-state.sh", "bench.sh"):
     SRC["/opt/spike/onevm/" + _f] = "guest/onevm/" + _f  # ONEVM=1
 py = sys.argv[1] if len(sys.argv) > 1 else sys.executable
@@ -37,7 +44,7 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.check_call([py, KIT, "seed", "--work", work, "--vm", "gw", "--pubkey", key,
                            "--gw-image", "ghcr.io/amakata/sekimore-gw:0.3.2-beta.15"])
     vms = subprocess.check_output([py, KIT, "vms"]).decode().split()
-    assert vms == (["gw", "zone", "solo"] if ONEVM else ["gw", "app-a", "app-b", "app-c"]), vms
+    assert vms == (["gw", "zone"] if DISK else ["gw", "zone", "solo"] if ONEVM else ["gw", "app-a", "app-b", "app-c"]), vms
     for vm in vms[1:]:
         subprocess.check_call([py, KIT, "seed", "--work", work, "--vm", vm, "--pubkey", key,
                                "--hosts", "192.168.64.1 192.168.64.5 172.31.1.1"])
@@ -60,7 +67,7 @@ with tempfile.TemporaryDirectory() as work:
         if ONEVM and vm != "gw":
             # zone: sandbox on wire a, trusted on wire b; solo: wire c; the first wire bootstraps
             spec = {"zone": "sandbox,02:5e:c0:00:01:02,1 trusted,02:5e:c0:00:02:02,2", "solo": "solo,02:5e:c0:00:03:02,3"}[vm]
-            assert set(SRC) - {"/opt/spike/gw-setup.sh", "/opt/spike/app-setup.sh", "/opt/spike/gw-iperf.sh",
+            assert set(SRC) - {"/opt/spike/gw-setup.sh", "/opt/spike/gw-wire.sh", "/opt/spike/app-setup.sh", "/opt/spike/gw-iperf.sh",
                                "/opt/spike/net-download.sh", "/opt/spike/mem-guest.sh"} - {p for p in SRC if p.startswith("/opt/spike/dev/")} <= set(files), vm
             assert files["/opt/spike/onevm/authorized_keys"].startswith(b"ssh-ed25519 ")
         elif vm != "gw":
@@ -73,6 +80,7 @@ with tempfile.TemporaryDirectory() as work:
         elif ONEVM:
             assert "ZONE_CONTAINERS='%s'" % spec in env and "GW='10.100.%s.1'" % spec.split(",")[2].split()[0] in env, env
             assert "DEV_VSOCK='%d'" % (vm == "zone") in env, env
+            assert ("ZONE_CHECKS='0'" in env) == DISK and ("/opt/spike/disk/disk-check.sh" in files) == DISK, env
         elif vm != "gw":
             # every other app and gateway, never its own
             n = vms.index(vm)

@@ -42,6 +42,8 @@ With `HUMAN=1` (alone), Issue #9: [the human VM's environment from the agent's r
 With `IMAGE=1` (alone), Issue #24: [the tuned image, assembled once and cached](#image1-the-tuned-image-assembled-once-issue-24).
 With `ONEVM=1` (alone, instead of the app VMs), Issue #29: [both zones as two containers in one VM](#onevm1-both-zones-as-two-containers-in-one-vm-issue-29).
 With `SUSPEND=1` (alone, one zone VM), Issue #26: [suspend and resume a zone VM](#suspend1-suspend-and-resume-a-zone-vm-issue-26).
+With `DISK=1` (alone, ONEVM=1's zone VM), Issue #34: [disk growth in a zone VM](#disk1-disk-growth-in-a-zone-vm-issue-34).
+With `WIRE=1` (alone, ONEVM=1's zone VM), Issue #43: [attacks on a wire, wires for new projects](#wire1-attacks-on-a-wire-wires-for-new-projects-issue-43).
 
 ## Run
 
@@ -275,7 +277,7 @@ Mac, as you (no sudo)                                              app-a VM
 ~/sekimore-vm-spike/sync/app-a        two-way     <->  /srv/work         (git/git, hostile/, ...)
 ~/sekimore-vm-spike/sync/app-a-build  vm-to-host   <-  /srv/work/build   (read-only on the Mac)
    folders.py: one process, decides every write on the Mac
-      -> vfkit's socket (run/app-a-7000.sock) --vsock 7000--> sync.py agent (uid 1000, systemd unit)
+      -> vfkit's socket (run/app-a-7000.sock) --vsock 7000--> sync.py agent (root; each link jailed to uid 1000)
 ```
 
 The VM still has no route to the Mac: the Mac connects to the VM's vsock. #4 showed that a mount
@@ -293,6 +295,7 @@ operation is relative to the folder's directory fd, and a host process around a 
 | host process: folder pairs, drivers, the sync driver | `folders.py` | on the Mac, as you |
 | checks (rows) | `sync_check.py` | on the Mac (run.sh) and on Linux (test/) |
 | a hostile agent | `guest/sync/evil.py` | in the VM, as root (the checks start it over ssh) |
+| a hostile sandbox against the agent (G15) | `guest/sync/g15-guest.py` | in the VM before the agent starts; `test/g15-in-docker.sh`, `test/g15-incus-qemu.sh` |
 
 ### Folder pairs and drivers
 
@@ -337,6 +340,47 @@ version is put back on the next pass and the host's goes to history.
 | A mass delete or rewrite pauses | more than `--mass` (200) deletes or rewrites aimed at one side, in one pass or added up over 10 minutes (each path counted once): that pair stops and `paused.json` says why, until `folders.py approve --state … --folder work` (apply: into history) or `--restore` (undo it: the side that still has the synced version wins, so deleted files come back and rewritten ones are put back, the rewritten copies kept in history or the VM's trash). An approval is bound to that pause and the paths it listed: anything else, or more, pauses again (the new pause lists the whole change, approved paths included) | `sync.mass.*` |
 | Name collisions are reported | case (casefold), Unicode (NFC, and the code points HFS+ ignores), names Windows forbids (`CON`, `aux.txt`, `<>:"\|?*`, a trailing dot or space) and control characters: listed under `skipped` in `status.json`, not synced. A function of the names alone, so the same on every host OS | `sync.names.*` |
 | `.git`, `node_modules` not on the host | excluded on both sides, compared case-insensitively (`.GIT/hooks` would open the real `.git/hooks` on a Mac), also when an agent lists them anyway (with `.DS_Store`, `._*`). git runs in the VM only: `.git` (hooks, `core.fsmonitor`) would run commands on the host | `sync.exclude.*`, `sync.evil.lies` |
+
+### The agent against a hostile sandbox (G15, Issue #44)
+
+In the product the agent is the zone VM's guest agent: root, walking `/work`, which sandbox
+writes (sandbox's root writes it as the VM's root through the idmapped mount). `g15-guest.py`
+plays sandbox: it swaps files and directories for links to secrets outside `/work` (a root-only
+file, the trusted container's rootfs) while the agent scans, gets, puts, deletes and makes
+directories, renames directories mid-scan, swaps in FIFOs, plants device nodes, case collisions,
+a tree 1,500 deep, and git-aware traps. The oracle: no canary byte or hash in anything the agent
+sends or writes, the files outside unchanged. A naive reader under the same swaps gets the canary
+(the control).
+
+- The tree walk (one fd per directory, `O_NOFOLLOW` at each step) held every race inside a
+  folder already. **The folder root did not**: the agent walked to a folder safely, then opened
+  it again by path. A folder below `/srv/work` (`build`) whose parent sandbox swapped for a link
+  was served from the link's target.
+- **Git-aware sync did not**: a clean filter in the repository's `.git/config` and
+  `.gitattributes` ran as root in the VM (the agent's `update-index --refresh` after a ref
+  put) and read root's files. A `packed-refs` swapped for a link was read through it. git's own
+  config, attributes and includes cannot be turned off from its command line.
+- So, as root, the agent serves each link from a **jailed process**: the work folder's owner
+  (uid 1000, the containers' dev through the idmapped mount), no capabilities, no_new_privs,
+  its own mount, pid, network, ipc and uts namespaces, a read-only `/usr`, the folder at `/work`
+  (nosuid, nodev, noexec), the folder and the trash as fds of one detached mount, and seccomp:
+  no `AF_VSOCK` (vsock ignores network namespaces), no io_uring. The listener stays root, for
+  vsock. `--no-jail` turns it off, for the tests. A filter planted in `/work` now runs with
+  what sandbox has already.
+- Device nodes: sandbox's root cannot make one in `/work`. A user namespace refuses it, and so
+  does an Incus zone container with mknod interception on (`test/g15-incus-qemu.sh`). One made
+  by the VM's root is listed as "other" and never opened by the jail: `/work` is nodev there.
+- Directories open with one `openat2(RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV)`
+  where Linux has it, and fall back to the walk (macOS, very deep paths, seccomp). The folder's
+  own fd is reused, never re-resolved by path. The git helpers read through the tree.
+- Costs: the jail adds about 10 ms per link. A 5,000-file scan is the same, 0.30 s cold and
+  0.14 s warm. A tree 1,500 directories deep scans in 0.08 s with `openat2` and 1.29 s with the
+  walk. Dropping root costs this: a file that sandbox's root makes with mode 0600 is unreadable to
+  the agent. It syncs as "unreadable", not as a delete. A directory that sandbox's root owns
+  (a nested container writing through `-v /work:/work`) takes no puts and no deletes from the
+  host: they fail and are retried.
+
+`SYNC_JAIL=0` runs the agent as the work folder's user, with no jail, as before.
 
 ### Choices
 
@@ -1168,7 +1212,7 @@ Refuses to run with `SHARE`, `SYNC`, `NAMES`, `MEM`, `HUMAN` or `SPIKE_WIRES`.
 | The zone VM routes nothing: no bridge, `ip_forward` 0; its kernel hardening sysctls | `zones.vm.no-bridge`, `zones.vm.sysctl` |
 | `/work`: `1000:1000` in both (not 65534), `nosuid,nodev` in both; trusted's inotify sees sandbox's writes; a mount sandbox makes under `/work` stays its own; no `mknod` (control: the zone VM's root can) | `zones.<c>.work.*`, `zones.work.inotify`, `zones.escape.work-mount`, `zones.escape.mknod` |
 | Kernel interfaces from sandbox's root: `core_pattern`, a VM sysctl, a cgroup v1 mount (`release_agent`), mounting the VM disk, module autoload, `dmesg`, kernel addresses (control: the zone VM's root) | `zones.escape.kernel` |
-| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); it cannot listen (`socket(AF_VSOCK)`, bind, listen; control: the zone VM's root can): vsock has no namespaces, so each container's seccomp policy gets one more line that fails `socket(AF_VSOCK)` (`raw.seccomp` replaces Incus's whole policy: it is the generated one plus that line; if the container does not start with it, `zone.vsock.seccomp` FAILs and the run goes on without) | `zones.escape.vsock*` |
+| vsock from sandbox: no answer at CID 1, 2 or its own on 22 / 2222 (control: the zone VM's root); it cannot listen (`socket(AF_VSOCK)`, bind, listen; control: the zone VM's root can): vsock has no namespaces, so each container's seccomp policy gets one more line that fails `socket(AF_VSOCK)` (`raw.seccomp` replaces Incus's whole policy: it is the generated one plus that line; if the container does not start with it, `zone.vsock.seccomp` FAILs and the run goes on without). The same probes also run from nested containers of sandbox (`docker run --privileged`, `--security-opt seccomp=unconfined`, `--privileged --pid=host --network host`; sandbox's own socat and perl through a read-only `-v /:/host` and chroot, as the nested image has neither): the filter is inherited by every descendant and cannot be removed, so all stay refused (`escape.vsock.nested.privileged`, `.unconfined`, `.hostns`; an answer is stop S3) | `zones.escape.vsock*` |
 | Git under faults: `kill -9` of sandbox's git every 3 s while both stress, then fsck and the same status; a lock sandbox leaves forever (trusted fails at once, naming it); files root writes from a nested container of sandbox; trusted's `git status` p95 during an fsync storm in sandbox (within 3x) | `zones.git.kill*`, `zones.git.stale-lock`, `zones.git.nested-root-files`, `zones.git.fsync-storm` |
 | Restarts (`ZONE_RESTARTS`, 3): sandbox restarts while trusted runs git and ping (no failure, eth0 always its own wire's NIC); the Incus daemon restarts, both containers keep running | `zones.restart.*` |
 | Content in `/work` that trusted's tools run (git hooks, `core.fsmonitor`, `.vscode/`, `.envrc`): not defended, by decision | `zones.work.exec-content` (INFO) |
@@ -1256,6 +1300,233 @@ Not known before the Mac run: whether Incus starts containers on this kernel wit
 Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo incus list`,
 `sudo incus exec sandbox -- bash`.
 
+## DISK=1: disk growth in a zone VM (Issue #34)
+
+```
+DISK=1 ./run.sh    # the gw VM and ONEVM=1's zone VM; about 50-70 minutes, 6 GiB of RAM for the VMs
+```
+
+Needs macOS 14 or newer (vz's NVMe controller). Runs alone (not with any other mode, nor
+`SPIKE_WIRES`). The zone VM is ONEVM=1's (sandbox and trusted, unprivileged Incus containers on a
+btrfs loop-file pool with root size quotas, docker in each), without the solo VM and without
+`zone-check.sh`'s checks. It gets two more disks, sparse raw files on the Mac next to `disk.raw`:
+`data-blk.raw` on virtio-blk (the root disk's device type) and `data-nvme.raw` on NVMe (vfkit
+0.6.4's `--device nvme`), `DISK_DATA_GB` (8) each. Then step 6, one guest step at a time
+(`guest/disk/disk-check.sh` over ssh), with the Mac measuring the files (`disk.py`, `st_blocks`:
+what `du` counts) between the steps. Every step has a time bound; one that does not end is a FAIL
+row and the run goes on (the guest stops the step 15 s before the Mac gives up on it). Each step's
+output is in `results/<ts>/disk/`.
+
+| Question | Rows in summary.md |
+|---|---|
+| What the guest is offered: each device's `discard_max_bytes` (0: no discard at all), the root's mount options (`discard` or the weekly `fstrim.timer`), the pool's loop device and btrfs mount options | `disk.dev.*`, `disk.mount.root`, `disk.pool` |
+| Space freed in the VM comes back on the Mac: write `DISK_FILL_MIB` (2048) of random data, delete, `fstrim`; the file's allocation before, after the write, after the delete, after the trim. Targets: the VM's root (ext4 on virtio-blk), the virtio-blk and NVMe data disks, and sandbox's root (btrfs, on the loop file, on the VM's ext4 root, on virtio-blk) | `disk.trim.{root,blk,nvme,loop}` (`unc` with `DISK_CACHE=1`) |
+| ... through the loop file: does the delete alone (btrfs's `discard=async`, about 2 minutes later) punch the loop file; does `fstrim` of the pool, then of `/`, reach the Mac | `disk.trim.loop` (the loop file's allocation in the VM at each step) |
+| The disk files grow (`DISK_GROW_GB`, 2) while the VM runs: does the guest see the new size at once, after a rescan (NVMe's `rescan_controller`; virtio-blk has none), after a restart (the guest powers off, the launcher starts it again on the same cables), after a suspend (saved, grown, restored) | `disk.grow.{root,blk,nvme}.{live,rescan,restart}` (not seen live or after a rescan: INFO, an answer; after the restart: FAIL), `disk.restart`, `disk.grow.suspend` |
+| Growing what is on them: the pool and sandbox's root size while the VM runs (before the restart), the root and data disks' filesystems after it. The root partition (cloud-init's growpart at boot, else `growpart`), ext4 on the data disks (`resize2fs`), the pool (`incus storage set default size=`), sandbox's root size (`incus config device set sandbox root size=`: its btrfs qgroup, then a write as big as the old limit) | `disk.grow.root*`, `disk.grow.{blk,nvme}.fs`, `disk.grow.pool`, `disk.grow.container` |
+| Caps: a chatty unit (`DISK_CHATTY_LINES` lines of ~100 bytes every 0.1 s) for `DISK_CAP_SECS` (60) with journald's defaults, then with `SystemMaxUse=DISK_JOURNAL_MAX` (32M), in the zone VM and in sandbox; a chatty nested container in sandbox's docker with the default json-file log, then with `log-opts` `max-size` 10m, `max-file` 3 | `disk.caps.journal.*`, `disk.caps.docker` |
+| Overflow: sandbox fills with logs (a chatty container without caps), image layers and build cache (builds of `DISK_BLOB_MIB`, 256, of random data each) until a build fails at its quota; meanwhile trusted writes and builds, the zone VM's root writes, incusd answers; then the fill's images, build cache and containers go and sandbox writes and builds again | `disk.overflow.*` |
+| The files on the Mac after the setup and at the end | `disk.host.setup`, `disk.host.end` |
+
+### TRIM in vz and vfkit
+
+- **vz has no discard switch.** Apple's storage API is `VZDiskImageStorageDeviceAttachment`
+  (`url`, `readOnly`, `cachingMode`, `synchronizationMode`), the device configurations
+  (`VZVirtioBlockDeviceConfiguration`, `VZNVMExpressControllerDeviceConfiguration` on macOS 14,
+  USB mass storage) and the block-device attachment; Code-Hex/vz v3.7.1 (vfkit's binding) has
+  nothing about discard, TRIM or resizing. Whether vz offers discard to the guest, and what it does
+  with one (punch a hole in the file, or nothing), is the device's own behavior: `disk.dev.*` shows
+  the offer (`discard_max_bytes`), `disk.trim.*` what reaches the file. Not checked here (Apple's
+  documentation does not load from this environment): reports on macOS guests say their disk images
+  in vz stay sparse because the guest trims, which would mean vz punches holes for TRIM.
+- **vfkit 0.6.4** attaches every image disk with `cachingMode` cached and `synchronizationMode`
+  fsync (`pkg/vf/virtio.go`), with no option to change either; NVMe (`--device nvme`) takes the
+  same attachment. `vfkit-diskcache.patch` adds `cache=automatic|cached|uncached` and
+  `sync=full|fsync|none` to the disk devices (`virtio-blk`, `nvme`, `usb-mass-storage`; without
+  them: as before). The API has no discard in it, so this can only matter if vz's caching mode
+  changes what a discard does. `DISK_CACHE=1` builds it on top of vfkit-suspend.patch (one build)
+  and adds a third data disk, `data-unc.raw` on virtio-blk with `cache=uncached`, measured as TRIM
+  target `unc` next to `blk`. The patch applies to the v0.6.4 tree (alone or after
+  vfkit-suspend.patch) and is gofmt-clean; it has not been compiled here (macOS, cgo).
+- **The chain to the Mac** for sandbox's files: btrfs frees the extent, btrfs's discard (async, by
+  default on a device that takes discards; or `fstrim` of the pool) makes the loop driver punch a
+  hole in the loop file, ext4 on the VM's root frees those blocks once its journal commits, and
+  `fstrim /` (Debian's root has no `discard` option; `fstrim.timer` runs weekly) sends the discard
+  to virtio-blk, which vz may or may not pass to `disk.raw`.
+
+### Online grow
+
+- vz has no API to resize a disk while the VM runs (nothing in Code-Hex/vz v3.7.1). Apple's
+  DiskImageKit (macOS 27) can truncate or extend a disk image (`truncate(blockCount:)`) and hands it
+  to vz as `VZDiskImageStorageDeviceAttachment(diskImage:)`; its documentation, as found by search,
+  does not say that a running VM sees the new size. A virtio-blk device tells the
+  guest about a new capacity with a configuration interrupt (Linux logs `new size`), an NVMe
+  controller with an asynchronous event or a rescan; whether vz does either for a file that grew is
+  what `disk.grow.*.live` and `.rescan` answer.
+- The restart needs no new cables: the launcher keeps a copy of the zone VM's cable ends (as
+  SUSPEND=1 does for app-a), and starts it again without `,create` on the EFI store when
+  `run/restore-zone` says `boot`. The zone VM's vsock ssh is a unit that survives the restart
+  (`spike-vsock-22b`); the data disks are in its fstab.
+- The suspend (`DISK_SUSPEND=1`, the default, macOS 14+): the zone VM runs the suspend vfkit from
+  the start (vfkit-suspend.patch, built and cached as SUSPEND=1 builds it; without virtio-rng).
+  `disk.suspend.validate` is vz's answer for this configuration (with an NVMe disk). On a Mac, vz
+  validates it but refuses the restore once the disk file grew ("invalid argument"):
+  `disk.grow.suspend` reports that as INFO. A VM's disk file grows only across a stop and a start.
+
+### Checked here (Linux, no vz)
+
+`bash test/disk-incus-qemu.sh` (about 40 minutes): Debian 13 in QEMU (TCG) with Incus 6.0.4, the
+btrfs loop-file pool, sandbox and trusted (1 GiB root size), docker in both, and QEMU's disks passing
+discards to their files (`discard=unmap`): what the guest script measures and how, on a backend that
+does pass discards. `test/disk_test.py`: disk.py's rows. `test/dry-run.sh`: run.sh's DISK=1 flow
+with `test/fake-disk-check.sh` (it writes to and punches the disk files as the guest would).
+
+What the QEMU run showed (Incus 6.0.4, kernel 6.12 cloud-arm64; QEMU, not vz):
+
+- The guest side of the chain holds: the loop device takes discards (`discard_max_bytes` 4 GiB,
+  `dio` on), Incus mounts the pool with `discard=async`, and 150 s after the delete in sandbox the
+  loop file was back to its size before the fill. `fstrim /` then trimmed ~380 MiB and the host file
+  gave back all 256 MiB (and some). An `fstrim /` right after the pool's punch, without a `sync`,
+  gets only part of it (the frees wait for ext4's journal commit): disk-check.sh syncs first.
+- Each device in turn (the VM's root, virtio-blk, NVMe): the fill grew the file by 256 MiB, the
+  delete alone gave nothing back (no `discard` mount option), `fstrim` gave it all back.
+- journald's default cap is 10% of the filesystem, up to 4 GiB: 1.5 GiB on the VM's 16 GiB root,
+  and in a container 10% of the whole pool (614 MiB of a 6 GiB pool with a 1 GiB root size): the
+  container's df shows the pool, not its quota. 40 s of a chatty unit: the journal went 8 -> 24 MiB
+  with the defaults, and stayed at 6 MiB in the VM and 8 MiB in sandbox with `SystemMaxUse=8M`.
+- docker: 40 s of a chatty container made 61-63 MiB of json-file log by default, 24-26 MiB in 3 files with
+  `max-size` 10m, `max-file` 3 (set in daemon.json, for containers created after a dockerd restart).
+- Overflow: sandbox stopped at its 1 GiB qgroup (4 builds of 128 MiB, ~130 MiB of logs: `disk
+  quota exceeded`); its dockerd still answered; trusted wrote and built, the VM's root wrote, incusd
+  answered. Deleting the fill's images and containers was not refused at the quota, and sandbox wrote
+  and built again. The legacy builder (Debian's docker.io without buildx) keeps no separate build cache.
+- Grow: QEMU's live resize of a virtio-blk disk reached the guest at once (`resize2fs` online then
+  worked); QEMU's NVMe device refuses a live resize. `incus storage set default size=` grew the
+  loop file and btrfs live; `incus config device set sandbox root size=` raised the qgroup live and
+  sandbox wrote the old limit's worth at once.
+
+Knobs: `DISK_DATA_GB` (8), `DISK_FILL_MIB` (2048), `DISK_GROW_GB` (2), `DISK_CAP_SECS` (60),
+`DISK_SETTLE` (30 s: how long the Mac waits for a file's allocation to settle), `DISK_SUSPEND`
+(1; 0: stock vfkit, no suspend), `DISK_SUSPEND_VFKIT` (a suspend vfkit built earlier),
+`DISK_CACHE` (0; 1: vfkit-diskcache.patch and the uncached disk, needs `DISK_SUSPEND=1`); in the
+guest: `DISK_CHATTY_LINES` (1000), `DISK_JOURNAL_MAX` (32M), `DISK_OVERFLOW_SECS` (900),
+`DISK_BLOB_MIB` (256), `DISK_ASYNC_WAIT` (150 s); and ONEVM=1's `ZONE_MEM`, `CT_DISK` (4GiB; the
+pool is 16GiB).
+
+## WIRE=1: attacks on a wire, wires for new projects (Issue #43)
+
+```
+WIRE=1 ./run.sh    # the gw VM (4 spare NICs) and ONEVM=1's zone VM; about 40-60 minutes, 6 GiB of RAM for the VMs
+```
+
+Runs alone (not with any other mode, nor `SPIKE_WIRES`). The zone VM is ONEVM=1's (sandbox on
+wire a, trusted on wire b, each holding its wire's NIC: Incus `nictype=physical`), without the
+solo VM and without `zone-check.sh`. The gw VM gets `WIRE_SPARES` (4) more NICs on spare cables
+`s1`, `s2`, ... whose far ends the launcher holds. Every gateway starts with the guard counting
+(`guest/wire/wire-guard.sh count`). Then step 6:
+
+| Question | Rows in summary.md |
+|---|---|
+| What reaches the gateway from sandbox's root and from a nested `--privileged` container: forged source IP (trusted's, gw-b's, the gw VM's bridge, loopback) and MAC, ARP claims for the gateway's and trusted's addresses, an IPv6 router advertisement, a DHCP server, frames for wire b (gw-b's and trusted's MACs, broadcast, IP to wire b); the gateway's ports over IPv4 and IPv6 link-local; the Web UI (8080) on every address of the gateway. Each row first checks that its frames reached gw-a's `lan0` (a guard counter moved) | `wire.open.*` (INFO: `EFFECT` is a finding), `wire.open.cross` (nothing on wire b) |
+| The same with the guard enforcing (below) | `wire.guarded.*` (PASS / FAIL) |
+| The zone VM tells NICs apart by MAC: sandbox sets trusted's MAC and renames its NIC, then stops; what the zone VM gets back, and sandbox on wire a again after a start | `wire.nic.returned`, `wire.nic.restart` |
+| A new project on a running gw VM: an RA and a DHCPACK on a spare cable before adoption (the gw VM must not change); the spare adopted by a new gateway (`wire-add.sh adopt`, guard enforcing, Web UI on 127.0.0.1) and its time; a ping from the cable's far end (the launcher: ARP, ICMP) | `wire.spare.*`, `wire.add.s1` |
+| What the spares cost: NICs in the guest, `systemd-analyze`, the gw VM's footprint (compare runs with `WIRE_SPARES=1` and `16`), the memory one spare takes when brought up | `wire.gw.cost`, `wire.gw.spare-up` |
+| The fallback: the gw VM restarts (poweroff, the launcher starts it again on the same cables), every gateway again (`wire-add.sh again`); how long sandbox is cut off; no wire on another's gateway (the domain only wire b allows), the adopted spare too | `wire.restart`, `wire.restart.gvproxy`, `wire.restart.wan`, `wire.add.*`, `wire.restart.same-wires`, `wire.restart.spare` |
+
+Knobs: `WIRE_SPARES` (4), `NESTED_PY` (`python:3.13-alpine`, pulled in sandbox through gw-a),
+`WIRE_LISTEN` (300: seconds wire b is captured while the attacks run; longer attacks FAIL
+`wire.*.cross`). The cost of the spares needs two runs: `WIRE_SPARES=1` and `WIRE_SPARES=16`
+(`wire.gw.cost`, `gw.time.*`).
+With `WAN=gvproxy` (the default) gvproxy v0.9.1 serves one vfkit (in the first Mac run it exited
+3 s after the gw VM's vfkit, with a failed send to the old vfkit's socket), so the restart starts a new gvproxy on the same socket before the gw VM boots again
+(`wire.restart.gvproxy`; the first one's log is `gvproxy-1.log`) and checks the gw VM's WAN after
+it (`wire.restart.wan`). If `wire.restart` fails there, try `WAN=vznat`.
+
+### Results in Docker (Linux, the real gateway image)
+
+`bash test/wire-in-docker.sh`: privileged containers as the gw VM (gw-setup.sh, sekimore-gw
+0.3.2-beta.15 per wire), sandbox and trusted (each holding a veth with the cable's MAC as eth0)
+and a spare cable's far end. 2026-12-22, kernel 7.0, no egress from this Docker host's bridge
+networks (the `works` rows then check ping and DNS to the gateway only):
+
+| Attack from sandbox (root, or nested `--privileged`) | Guard counting (today) | Guard enforcing |
+|---|---|---|
+| Router advertisement | **EFFECT**: gw-a takes a default IPv6 route via sandbox and a SLAAC address (`lan0` `accept_ra=1`, IPv6 on) | no IPv6 on `lan0`, dropped |
+| Spoofed source (trusted's 10.100.2.2, gw-b's, 172.31.1.1) | **EFFECT**: gw-a accepts and answers them (the replies do not reach wire b; where they go was not measured) | dropped at ingress |
+| Another source MAC | **EFFECT**: answered | dropped |
+| Web UI 8080 | **EFFECT**: open on 10.100.1.1 and on gw-a's WAN address 172.31.1.2; `/api/config` 375 KB, `/api/relay/tokens` 200 | dropped from `lan0` |
+| ARP claims for the gateway's and trusted's addresses at other MACs | no effect (no entry is created for them) | dropped |
+| ARP reply moving sandbox's own address to another MAC | the gateway's entry moves (sandbox cuts itself off: harmless) | dropped |
+| DHCP server | no effect (no DHCP client on `lan0`) | dropped |
+| IPv6 link-local to the gateway's ports | nothing listens on IPv6 (0.3.2-beta.15) | no IPv6 |
+| Nested container behind sandbox's docker0, forged source | leaves sandbox un-NATed and reaches gw-a | dropped at gw-a |
+| Frames for wire b (MACs, broadcast, IP) | none reach trusted's NIC or gw-b's `lan0` | same |
+| Spare cable before adoption: RA, DHCPACK | the gw VM unchanged (the spare is down, IPv6 off) | |
+| Spare adopted while the gw VM runs | `lan0` moved in under 1 s, allow list seeded about 12 s after the start; ping from the far end; Web UI bound to 127.0.0.1 (`SEKIMORE_WEB_HOST`) | |
+
+Not shown in Docker (the Mac run does): Incus's NIC handling (`wire.nic.*`), vz's virtio-net
+(does vz pass frames with a forged source MAC at all), the gw VM restart (a veth dies with its
+namespace).
+
+### Where the filter belongs
+
+- **In the gw VM, on each gateway's `lan0`, put there by the gw VM before `lan0` is up**
+  (`wire-guard.sh enforce`, from `gw-wire.sh`). One wire has one peer, so the rules are simple:
+  one MAC, one IPv4 source (10.100.n.2), ARP only for that pair, no DHCP, no IPv6 (`disable_ipv6`,
+  `accept_ra=0`, `rp_filter=1`), no 8080 from `lan0`. An nftables `netdev` ingress chain drops
+  before the gateway's stack sees anything; an `inet` input chain closes 8080 on every local
+  address. sekimore-gw uses iptables-legacy and never touches nftables, so the two do not meet.
+  The gateway container cannot be the attacker; sandbox cannot reach these rules.
+- **Not in the zone VM.** With `nictype=physical` the container's root owns the NIC: no bridge or
+  veth in the zone VM to filter on. Moving to `nictype=bridged` with Incus's
+  `security.mac_filtering` / `ipv4_filtering` would add a bridge per container (the zone VM is
+  decided to bridge nothing) and puts the check in the VM sandbox is in; a zone VM taken over
+  (the accepted residual risk) loses it. Not needed: the wire has no other host to protect.
+- **Not in the host's cable relay** (today there is none: a socketpair). A userspace relay could
+  check MACs outside both VMs, at the cost of a copy per frame; the gw VM's rules already hold.
+- The spare NICs stay down with IPv6 off in the gw VM's own namespace until adopted, and a spare
+  is adopted (moved, guarded) before the project's zone VM is attached to it.
+
+### Proposals for sekimore-gw (not changed here)
+
+1. **IPv6 on the LAN interface**: the gateway's rules are IPv4 only (iptables, no ip6tables
+   policy), and `lan0` keeps the kernel's IPv6 defaults. Set `net.ipv6.conf.<lan>.disable_ipv6=1`
+   (or `accept_ra=0` and an ip6tables `DROP` policy on INPUT and FORWARD) at start. Without it, a
+   container on the LAN gives the gateway an IPv6 default route through itself; the gateway's own
+   upstream connections (Squid, the relay) would then try IPv6 through that container whenever a
+   name has an AAAA record. TLS keeps the content, not the metadata or the availability.
+2. **Source check on the LAN**: accept from the LAN only `lan_subnets` sources (an iptables rule,
+   or `rp_filter=1`): today a forged source is forwarded and answered.
+3. **The Web UI on the LAN**: the INPUT rule for 8080 has no `-i`, so the UI is open on every
+   address, the LAN included, and serves logs, the configuration and `/api/relay/tokens` without
+   authentication. dev needs only `/api/proxy-env` and `/api/agent*` (sgw-agent setup). Split the
+   listener: those two on the LAN, the dashboard on `SEKIMORE_WEB_HOST` (loopback or an operator
+   interface; the variable exists). Until then sekimore-vm starts each gateway with
+   `SEKIMORE_WEB_HOST=127.0.0.1` and blocks 8080 from `lan0`; the guest agent gives the
+   containers the proxy environment and sgw-agent instead.
+
+### Wires for new projects: spare NICs, hotplug, restart
+
+- **vz cannot add a device to a running VM**: the configuration is fixed at start (vfkit has no
+  hot-add either). **Open question:** each running `VZNetworkDevice` has an `attachment`
+  property, and vz calls the delegate when an attachment disconnects (it is then nil). From
+  memory, not checked (Apple's documentation does not load from this environment): the property
+  is settable on a running VM since macOS 13, which would let a spare NIC take a new cable
+  without a restart. vfkit does not expose it (a patch on its REST API, as for the balloon and
+  save, would). With today's socketpair cables it is not needed: the launcher holds the spare's
+  far end and can hand it to a new zone VM.
+- **Spare NICs** work with today's socketpair cables because the zone's end can be any socket the
+  launcher holds: a spare is a cable whose far end waits for a project. `wire.spare.*` shows the
+  adoption without a restart; `wire.gw.cost` what N spares cost (the down ones hold no receive
+  buffers). The number is fixed per gw VM start; when they run out, the fallback is the restart.
+- **The restart** (`wire.restart`): every project's network is down for the gw VM's boot plus
+  the gateways' start (open TCP connections break; the zone VMs keep running and their NICs come
+  back on the same cables).
+- Recommendation: start the gw VM with spares (a handful above the projects the person has), add
+  more at the next restart that happens anyway, and look at the attachment swap (macOS) as the
+  way to avoid even that.
+
 ## Files
 
 | File | Role |
@@ -1263,6 +1534,7 @@ Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo inc
 | `run.sh` | the whole run on the Mac (bash 3.2) |
 | `kit.py` | topology (MACs, wires, allow list), seeds, disk growth, gvproxy's config, the vfkit launcher |
 | `guest/gw-setup.sh` | gw VM: modules, docker, one gateway per wire, cable NIC → `lan0` |
+| `guest/gw-wire.sh` | gw VM: one wire's gateway (create or start again, NIC → `lan0`, the guard); sourced by gw-setup.sh and `guest/wire/wire-add.sh` |
 | `guest/gw-iperf.sh` | gw VM: iperf3 server in a gateway's netns and its temporary ACCEPT rule |
 | `guest/net-download.sh` | gw / app VM: one timed download from the VM, dev or a nested container |
 | `guest/app-setup.sh` | app VM: vsock forwarders, apt via the gateway, wiring test, dev, clone, compose |
@@ -1272,7 +1544,7 @@ Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo inc
 | `sync.sh` | SYNC=1, on the Mac: runs `sync_check.py` and turns its lines into rows (sourced by run.sh) |
 | `folders.py` | SYNC=1, on the Mac: the host process (folder pairs, drivers, the sync driver) |
 | `sync_check.py` | SYNC=1: the checks, on the Mac and in `test/sync-in-docker.sh` |
-| `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, the agent unit), `evil.py` (a hostile agent) |
+| `guest/sync/` | SYNC=1, in app-a: `sync.py` (tree, protocol, agent; also imported on the host), `sync-setup.sh` (git, clone, fixtures, G15, the agent unit), `evil.py` (a hostile agent), `g15-guest.py` (a hostile sandbox against the agent) |
 | `guest/share/` | SHARE=1, in app-a: `share-setup.sh` (apt, server, fixtures, clone, in-VM timings), `share-server.sh` (nfsd + workfs + socat), `workfs.c`, `hostile.sh`, `bench.py` (also run on the Mac) |
 | `gitsync.sh` | GITSYNC=1, on the Mac: copies the fixture, runs `gitsync_check.py` per variant, turns its lines into rows (sourced by run.sh) |
 | `gitsync_check.py` | GITSYNC=1: the trials, on the Mac and in `test/gitsync-in-docker.sh` |
@@ -1290,6 +1562,7 @@ Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo inc
 | `suspend.sh` | SUSPEND=1, on the Mac: the patched vfkit's build, runs `suspend_check.py` and turns its lines into rows (sourced by run.sh) |
 | `suspend_check.py` | SUSPEND=1, on the Mac: setup, then each cycle: save, measure, host changes, restore, checks |
 | `vfkit-suspend.patch` | SUSPEND=1: `POST /vm/save`, `--restore-from`, `--machine-id` for vfkit v0.6.4 |
+| `vfkit-diskcache.patch` | DISK_CACHE=1: `cache=` and `sync=` on vfkit v0.6.4's disk devices |
 | `human.sh` | HUMAN=1, on the Mac: runs `human_check.py` and turns its lines into rows (sourced by run.sh) |
 | `human.py` | HUMAN=1, on the Mac: fetch, approve, build, deploy; the store |
 | `defcheck.py`, `human-rules.json` | HUMAN=1: the rules of step 2 and their allow lists |
@@ -1301,7 +1574,13 @@ Debug shells: `ssh -F ~/sekimore-vm-spike/ssh/config spike-zone`, then `sudo inc
 | `guest/image/` | IMAGE=1, in the image: the config and role services, the guest agent, vsock 22 |
 | `onevm.sh` | ONEVM=1, on the Mac: seeds, Remote-SSH, the bench one container at a time, memory (sourced by run.sh) |
 | `onevm.py` | ONEVM=1, on the Mac: the bench and memory rows |
+| `disk.sh` | DISK=1, on the Mac: the data disks, each guest step bounded, the files' allocation, the grow, restart and suspend (sourced by run.sh) |
+| `disk.py` | DISK=1: a file's allocation once settled, grow, POST /vm/save, the TRIM rows |
+| `guest/disk/disk-check.sh` | DISK=1, in the zone VM: one step per call (info, prep, base/fill/free/trim, size, rescan, caps, overflow, grow-live, grow-fs, poweroff) |
 | `guest/onevm/` | ONEVM=1, in the zone and solo VMs: `zone-setup.sh` (Incus, the image, the containers, their NICs), `zone-lib.sh` (into the containers), `zone-check.sh` (the checks across them), `git-fixture.sh` / `git-stress.sh` / `git-state.sh`, `bench.sh` |
+| `wire.sh` | WIRE=1, on the Mac: the hooks into the VMs, the NIC identity, the spare, the cost, the gw VM restart (sourced by run.sh) |
+| `wire-check.sh` | WIRE=1: the attacks and their rows, on the Mac and in `test/wire-in-docker.sh` |
+| `guest/wire/` | WIRE=1: `wire-attack.py` (forged frames, captures, port probes; also the launcher's probes), `wire-guard.sh` (the nftables guard on a gateway's `lan0`), `wire-add.sh` (adopt a spare, every wire again after a restart), `gwns.sh` |
 | `test/` | Linux checks that need no Mac (below); `vfkit-tap.py` stands in for vfkit's side of gvproxy's socket |
 
 ## Checked on Linux (no vz here)
@@ -1314,18 +1593,24 @@ bash test/dev-in-docker.sh                             # dev: app-setup.sh's clo
 bash test/share-in-docker.sh                           # SHARE=1: the VM side and the forwarder, Linux client
 bash test/gvproxy-in-docker.sh                         # the WAN: gvproxy for Linux, a TAP in place of the gw VM
 bash test/sync-in-docker.sh                            # SYNC=1: a container as the VM, folders.py here
+bash test/g15-in-docker.sh                             # G15: a hostile sandbox against the jailed agent (root: without the jail)
+bash test/g15-incus-qemu.sh                            # G15 on arm64 and Debian's kernel, Incus's mknod, in a QEMU VM (~15 min)
 bash test/gitsync-in-docker.sh                         # GITSYNC=1: two containers as the VMs, the relay here
 bash test/gitnfs-in-docker.sh                          # GITSYNC=1 shared copy: NFS levers, hybrid, bare repository
 bash test/names-proxy.sh                               # NAMES=1: names.py proxy against stand-in agents (one hostile)
 bash test/names-in-docker.sh                           # NAMES=1: the real agent, dev (DinD) and the proxy in containers
 bash test/mem-guest-in-docker.sh                       # MEM=1: mem-guest.sh as root in a container
 bash test/human-in-docker.sh                           # HUMAN=1: the checker's fixtures, the approval, three containers as the VMs
+bash test/wire-in-docker.sh                            # WIRE=1: the attacks against the real gateway image, the guard, a spare adopted
+python3 test/wire_test.py                              # WIRE=1: the frames, the topology, the launcher's probe
 python3 test/image_test.py                             # IMAGE=1: image.py against fake debs, mirror and registry
 bash test/image-in-docker.sh                           # IMAGE=1: the real inputs, build.sh in a container, both VMs under QEMU
 python3 test/onevm_test.py                             # ONEVM=1: onevm.py's rows, kit.py's topology
 bash test/onevm-in-docker.sh                           # ONEVM=1: zone-check.sh against privileged stand-ins (no Incus)
 bash test/onevm-incus-qemu.sh                          # ONEVM=1: the vsock seccomp rule on real Incus 6.0.4, in a QEMU VM (~10 min)
 python3.9 test/suspend_test.py                         # SUSPEND=1: sync across a suspend, a lost answer, the guest agent's clock
+python3 test/disk_test.py                              # DISK=1: disk.py's rows and measurements
+bash test/disk-incus-qemu.sh                           # DISK=1: disk-check.sh on real Incus with btrfs in QEMU, discards passed (~40 min)
 ```
 
 `names-in-docker.sh` runs `names-setup.sh` for real in a privileged container with the host's pid and

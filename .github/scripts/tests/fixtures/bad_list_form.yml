@@ -1,0 +1,7 @@
+name: t
+on: [workflow_dispatch, push]
+jobs:
+  j:
+    runs-on: [self-hosted]
+    steps:
+      - run: echo hi

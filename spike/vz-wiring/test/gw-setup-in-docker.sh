@@ -46,6 +46,7 @@ domains=$(cd "$here" && python3 -B -c 'import kit; print(" ".join(kit.ALLOW_DOMA
 docker exec spike-gwvm mkdir -p /opt/spike /etc/spike
 docker cp "$here/guest/common.sh" spike-gwvm:/opt/spike/common.sh
 docker cp "$here/guest/gw-setup.sh" spike-gwvm:/opt/spike/gw-setup.sh
+docker cp "$here/guest/gw-wire.sh" spike-gwvm:/opt/spike/gw-wire.sh
 docker cp "$here/guest/gw-iperf.sh" spike-gwvm:/opt/spike/gw-iperf.sh
 docker cp "$here/guest/net-download.sh" spike-gwvm:/opt/spike/net-download.sh
 docker exec -i spike-gwvm sh -c 'cat > /etc/spike/env' <<EOF
