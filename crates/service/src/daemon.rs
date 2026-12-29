@@ -52,6 +52,7 @@ pub fn run(paths: Paths) -> io::Result<()> {
         vmm,
     };
     let svc = Arc::new(Service::new(host, Timing::default()));
+    // `lock` stays held until the process exits
     eprintln!(
         "sekimore-vm daemon: pid {} on {}",
         std::process::id(),
@@ -61,12 +62,10 @@ pub fn run(paths: Paths) -> io::Result<()> {
         let Ok(conn) = conn else { continue };
         let svc = svc.clone();
         let api = api.clone();
-        let lock = lock.try_clone().ok();
         std::thread::spawn(move || {
             serve(&*svc, conn);
             if svc.exit_requested() {
                 let _ = std::fs::remove_file(&api);
-                drop(lock);
                 eprintln!("sekimore-vm daemon: down, exiting");
                 std::process::exit(0);
             }

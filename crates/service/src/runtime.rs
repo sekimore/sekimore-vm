@@ -380,6 +380,10 @@ impl<H: Host> Api for Service<H> {
     fn up(&self) -> Result<Status, ApiError> {
         {
             let mut g = self.claim()?;
+            for vm in g.vms.iter_mut() {
+                let name = vm.name;
+                vm.reap(|| self.host.vm_logs(name));
+            }
             if g.vms.iter().all(|v| v.state == VmState::Running) {
                 g.phase = Phase::Idle;
                 drop(g);

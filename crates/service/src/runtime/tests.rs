@@ -388,3 +388,15 @@ fn status_of_a_fresh_daemon_is_stopped_with_wires_down() {
         [("a", 1024, false), ("b", 1026, false)]
     );
 }
+
+#[test]
+fn up_restarts_a_vm_that_died_since_the_last_status() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("gw").lock().unwrap().exited = Some(1);
+    // no status in between: up itself notices the dead VMM
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    assert!(f.proc("gw").lock().unwrap().exited.is_none());
+}
