@@ -66,6 +66,9 @@ wire_up() {
   # their own resolv.conf: write through it, else replace it
   cx "$1" sh -c '[ ! -L /etc/resolv.conf ] || rm -f /etc/resolv.conf; cat > /etc/resolv.conf 2>/dev/null || { umount /etc/resolv.conf 2>/dev/null; cat > /etc/resolv.conf; }' \
     < "/tmp/spike-resolv-$1"
+  # dockerd started before the address and kept resolving through the image's stub (127.0.0.53):
+  # a pull failed until a restart (Mac run 20261229-214941). The product sets DNS before dockerd starts
+  cx "$1" sh -c 'if systemctl is-active -q docker; then systemctl restart docker; fi' || true
 }
 
 
