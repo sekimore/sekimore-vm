@@ -236,12 +236,20 @@ try {
   $elevated = (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   $sids = @(& whoami.exe /groups /fo csv /nh | ConvertFrom-Csv -Header Name, Type, SID, Attributes | ForEach-Object { $_.SID })
   $il = $sids | Where-Object { $_ -like 'S-1-16-*' } | Select-Object -First 1
-  if ($il -in @('S-1-16-12288', 'S-1-16-16384')) { $elevated = $true }
+  # A service started as a standard user runs at high integrity in session 0 without any admin
+  # right (the self-hosted runner). Elsewhere high integrity means an elevated window.
+  $session = (Get-Process -Id $PID).SessionId
+  $service = ($session -eq 0) -and -not $elevated
+  if (($il -in @('S-1-16-12288', 'S-1-16-16384')) -and -not $service) { $elevated = $true }
   if ($elevated) {
     Row 'admin.elevated' 'FAIL' 'this PowerShell is elevated; run it from a normal, non-elevated window'
     Die 'elevated: the run must show that no admin rights are needed'
   }
-  Row 'admin.elevated' 'PASS' "not elevated (integrity $il); every process below is started from this one"
+  if ($service) {
+    Row 'admin.elevated' 'PASS' "not an administrator: a service of a standard user (session 0, integrity $il); every process below is started from this one"
+  } else {
+    Row 'admin.elevated' 'PASS' "not elevated (integrity $il); every process below is started from this one"
+  }
   $sacValue = $null
   try { $sacValue = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name 'VerifiedAndReputablePolicyState' -ErrorAction Stop).VerifiedAndReputablePolicyState } catch { }
   $sac = Get-SacState $sacValue
