@@ -102,7 +102,7 @@ class Mock(unittest.TestCase):
         for line in ("halt notes", "up notes", "reload notes"):
             self.assertEqual(self.sv(line), (0, "notes"), line)                # the name, as docker prints it
         self.sv("halt notes")
-        for line in ("config notes.cpus 4", "sekimore-vm config limits.memory 24G", "rename notes memo",
+        for line in ("config notes.cpus 4", "config limits.memory 24G", "rename notes memo",
                      "config updates.auto off", "setup"):
             self.assertEqual(self.sv(line), (0, ""), line)                     # silent, as git config is
         self.assertEqual(self.sv("config memo.cpus"), (0, "4"))
@@ -111,7 +111,7 @@ class Mock(unittest.TestCase):
 
     def test_memory_and_cpus_show_only_when_asked_or_when_they_are_the_cause(self):
         self.sv("setup")
-        self.sv("sekimore-vm config limits.memory 6G")
+        self.sv("config limits.memory 6G")
         out = self.sv("init one")[1] + self.sv("ls")[1] + self.sv("status")[1]
         self.assertNotRegex(out, r"\d+G|CPU")
         self.assertRegex(self.sv("ls -v")[1], r"one +running .* 4G +2")
@@ -196,16 +196,17 @@ class Mock(unittest.TestCase):
         self.sv("clone git@git.example.com:team/shop.git", "y|y|v")
         self.assertEqual(self.sv("exec shop -- npm test"), (0, "12 passing"))
         self.sv("mock ssh shop.trusted")
-        self.assertEqual(self.sv("mock in shop.trusted sdesk exec shop -- npm test"), (0, "12 passing"))
-        clean = self.sv("mock in shop.trusted sdesk exec shop -- cat release-notes.txt")[1]
+        self.assertEqual(self.sv("mock in shop.trusted sekimore exec shop -- npm test"), (0, "12 passing"))
+        clean = self.sv("mock in shop.trusted sekimore exec shop -- cat release-notes.txt")[1]
         self.assertNotIn("\x1b", clean)
         self.assertTrue(clean.startswith("Release 1.2: faster checkout\nwarning: removed 2 control sequences"), clean)
-        raw = self.sv("mock in shop.trusted sdesk exec --raw shop -- cat release-notes.txt")[1]
+        raw = self.sv("mock in shop.trusted sekimore exec --raw shop -- cat release-notes.txt")[1]
         self.assertIn("\x1b]52;", raw)                                          # only when asked for
         self.assertEqual(self.sv("exec -it shop -- bash")[1], "shop.sandbox:/work$")
         # one direction only: the sandbox VM has no client, and the trusted VM's client does nothing else
-        self.assertEqual(self.sv("mock in shop sdesk exec shop -- id"), (1, "bash: sdesk: command not found"))
-        self.assertEqual(self.sv("mock in shop.trusted sdesk destroy shop")[0], 1)
+        self.assertEqual(self.sv("mock in shop sekimore exec shop -- id"), (1, "bash: sekimore: command not found"))
+        self.assertEqual(self.sv("mock in shop.trusted sekimore destroy shop")[0], 1)
+        self.assertEqual(self.sv("mock in shop.trusted sdesk exec shop -- id")[0], 1)          # the client there is `sekimore`
         self.assertEqual(self.sv("exec shop npm test")[0], 1)                    # no `--`
         self.sv("halt shop")
         self.assertEqual(self.sv("exec shop -- npm test"), (0, "==> shop: starting\n12 passing"))     # starts it, no hint to type
@@ -429,7 +430,7 @@ class Mock(unittest.TestCase):
 
     def test_one_zone_vm_per_project_in_memory_list_and_status(self):
         self.sv("setup")
-        self.sv("sekimore-vm config limits.memory 5G")                    # the gateway (1G) and one zone VM (4G), nothing more
+        self.sv("config limits.memory 5G")                    # the gateway (1G) and one zone VM (4G), nothing more
         self.sv("init one")
         self.assertEqual(self.sv("mock ssh one.trusted"), (0, "one.trusted:/work$"))          # the trusted zone needs no memory of its own
         self.assertEqual(self.sv("ls")[1], "NAME  STATUS\none   running")                      # one row, no second VM
@@ -859,13 +860,14 @@ class Mock(unittest.TestCase):
 
     def test_vm_settings_belong_to_sekimore_vm(self):
         self.sv("init notes")
-        self.assertEqual(self.sv("config limits.memory 24G"),
-                         (1, "error: limits.memory: a sekimore-vm setting\nhint: sekimore-vm config limits.memory 24G"))
-        self.assertEqual(self.sv("sekimore-vm config limits.memory 24G"), (0, ""))
-        self.assertEqual(self.sv("sekimore-vm config defaults.memory 2G"), (0, ""))
-        self.assertIn("limits.memory=24G", self.sv("sekimore-vm config --list")[1])
+        self.assertEqual(self.sv("config limits.memory 24G"), (0, ""))                         # Desk passes it on
+        self.assertEqual(self.sv("sekimore-vm config limits.memory"), (0, "24G"))
+        self.assertEqual(self.sv("config defaults.memory 2G"), (0, ""))
+        self.assertEqual(self.sv("sekimore-vm config defaults.cpus 3"), (0, ""))              # still works alone
+        self.assertEqual(self.sv("config defaults.cpus"), (0, "3"))
+        self.assertIn("limits.memory=24G", self.sv("config --list")[1])
         self.assertRegex(self.sv("config --show-origin notes memory")[1], r"^sekimore-vm:\[defaults\] +memory=2G$")
-        self.assertNotIn("limits", self.sv("config --list")[1])
+        self.assertEqual(self.sv("config limits.disk 9G"), (1, "error: limits.disk: no such setting\nhint: sdesk config --list"))
         self.assertEqual(self.sv("sekimore-vm config notes.memory 8G")[0], 1)                 # a project's size is Desk's
         self.assertEqual(self.sv("config notes.memory 8G")[1], "hint: sdesk reload notes")
 

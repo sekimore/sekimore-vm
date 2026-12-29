@@ -1254,13 +1254,14 @@ def cmd_config(st, args):
         table(None, rows)
         return
     if flag(args, "--list"):
-        say(*["%s=%s" % kv for kv in sorted(desk_keys(st).items())])
+        say(*["%s=%s" % kv for kv in sorted(dict(desk_keys(st), **vm_keys(st)).items())])
         return
     if not 1 <= len(args) <= 2 or "." not in args[0]:
         raise Refuse("usage: sdesk config <key> [value] | --list | --show-origin <project> [key]")
     scope, key = args[0].split(".", 1)
     if scope in ("limits", "defaults"):
-        raise Refuse("%s: a sekimore-vm setting" % args[0], "sekimore-vm config %s" % " ".join(args))
+        vm_config(st, args, DESK)   # Desk passes the VM runtime's own settings through
+        return
     if scope == "profiles":
         prof, _, k = key.rpartition(".")
         known = prof in PROFILES and k in PROFILE_KEYS
@@ -1613,12 +1614,13 @@ def mock_in(st, args):
         raise Plain("Connection to %s.%s closed by remote host." % (name, "trusted" if trusted else "sandbox"))
     if p["vm"] != "running" or trusted and p["trusted"] != "running":
         raise Refuse("(mock) %s is not running there" % name, "mock ssh %s.%s" % (name, "trusted" if trusted else "sandbox"))
-    if args[1] == "sdesk":
-        # the sandbox zone has no such client, and no path to the trusted zone or the host
+    if args[1] == "sekimore":
+        # the client in the trusted zone; the sandbox zone has no such client, and no path to the
+        # trusted zone or the host
         if not trusted:
-            raise Plain("bash: sdesk: command not found")
+            raise Plain("bash: sekimore: command not found")
         if args[2:3] != ["exec"]:
-            raise Refuse("in the trusted zone only `sdesk exec` is available")
+            raise Refuse("in the trusted zone only `sekimore exec` is available")
         cmd_exec(st, args[3:], here="the trusted zone")
     elif cmd == "docker compose up -d":
         if not p["compose"]:
@@ -1637,7 +1639,7 @@ def mock_in(st, args):
     elif args[1:3] == ["git", "commit"]:
         say("[release 4b1e7c2] %s" % args[-1])
     else:
-        raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, ./deploy.sh, ./ask-model.sh, sdesk exec")
+        raise Refuse("(mock) played here: docker compose up -d, docker compose down, curl <url>, git commit -m <text>, ./deploy.sh, ./ask-model.sh, sekimore exec")
 
 
 def mock_edit(st, args):
@@ -1862,14 +1864,15 @@ def vm_debug(st, args):
     say("root@%s:~#" % args[1])
 
 
-def vm_config(st, args):
-    """The runtime's own settings: `limits.memory` and `defaults.*`. Silent on write."""
+def vm_config(st, args, prog=VMR):
+    """The runtime's own settings: `limits.memory` and `defaults.*`. Silent on write. `sdesk config`
+    passes them through, so a person needs only sdesk."""
     if args == ["--list"]:
         say(*["%s=%s" % kv for kv in sorted(vm_keys(st).items())])
         return
     if not 1 <= len(args) <= 2 or args[0] not in vm_keys(st):
-        raise Refuse("%s: no such setting" % args[0] if args else "usage: sekimore-vm config <key> [value] | --list",
-                     "sekimore-vm config --list" if args else None)
+        raise Refuse("%s: no such setting" % args[0] if args else "usage: %s config <key> [value] | --list" % prog,
+                     "%s config --list" % prog if args else None)
     if len(args) == 1:
         say(vm_keys(st)[args[0]])
         return
@@ -2026,7 +2029,7 @@ HELP_SECTIONS = {DESK: [
         ("debug shell <vm>", "a root shell in a VM, to debug", True),
     ]),
     ("this computer", [
-        ("config limits.memory | defaults.<key> [value]", "memory limit and VM defaults", True),
+        ("config limits.memory | defaults.<key> [value]", "memory limit and VM defaults (sdesk config too)", True),
         ("doctor", "check this computer", True),
         ("version", "the version", True),
     ]),
@@ -2197,9 +2200,9 @@ JOURNEYS = [
     ("14. Run something in the sandbox", [
         ("$ sdesk exec shop -- npm test", ""),
         ("$ ssh shop.trusted", ""),
-        ("shop.trusted:/work$ sdesk exec shop -- npm test", ""),
-        ("shop.trusted:/work$ sdesk exec shop -- cat release-notes.txt", ""),
-        ("shop.trusted:/work$ sdesk exec -it shop -- bash", ""),
+        ("shop.trusted:/work$ sekimore exec shop -- npm test", ""),
+        ("shop.trusted:/work$ sekimore exec shop -- cat release-notes.txt", ""),
+        ("shop.trusted:/work$ sekimore exec -it shop -- bash", ""),
     ]),
     ("15. Deploy from the trusted zone: its rules, and credentials that stay outside", [
         ("$ sdesk config shop.trusted.add status.example.com", ""),

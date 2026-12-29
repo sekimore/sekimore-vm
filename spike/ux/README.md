@@ -907,18 +907,19 @@ $ sdesk exec shop -- npm test
 12 passing
 ```
 
-Inside the trusted zone the same command is a small client. It reaches Desk through the VM's
-request channel, and Desk relays into the sandbox zone's container:
+Inside the trusted zone the client is `sekimore` (the name of today's in-container client), with
+`exec` and nothing else. It reaches Desk through the VM's request channel, and Desk relays into
+the sandbox zone's container:
 
 ```console
 $ ssh shop.trusted
 shop.trusted:/work$
-shop.trusted:/work$ sdesk exec shop -- npm test
+shop.trusted:/work$ sekimore exec shop -- npm test
 12 passing
-shop.trusted:/work$ sdesk exec shop -- cat release-notes.txt
+shop.trusted:/work$ sekimore exec shop -- cat release-notes.txt
 Release 1.2: faster checkout
 warning: removed 2 control sequences from the sandbox's output (--raw keeps them)
-shop.trusted:/work$ sdesk exec -it shop -- bash
+shop.trusted:/work$ sekimore exec -it shop -- bash
 shop.sandbox:/work$
 ```
 
@@ -1224,7 +1225,7 @@ data set, and for what `status` and the record log show, are still to be written
 | Zone VM size (memory, cpus, disk quota, disk file), the host side of a folder (`folders.work`), per project | Desk `[projects.<name>]` | no | `sdesk config <project>.<key> <value>` |
 | Automatic updates, the names proxy | Desk `[updates]` `[names]` | no | `sdesk config` or an editor |
 | The ceiling | gateway settings | no | `sdesk config ceiling.deny_domains` |
-| Memory limit, VM defaults | sekimore-vm `[limits]` `[defaults]` | no | `sekimore-vm config` |
+| Memory limit, VM defaults | sekimore-vm `[limits]` `[defaults]` | no | `sdesk config limits.memory 24G` (passed to sekimore-vm); `sekimore-vm config` when it runs alone |
 | Secret values | OS keychain | no | `sdesk secret set` |
 | Approvals and their records | Desk | no | `sdesk approve` |
 
@@ -1363,8 +1364,9 @@ Credentials never live in a zone VM.
 
 ### exec
 
-- `sdesk exec <project> -- <command>` runs in the sandbox's container, from the host or
-  from the trusted zone. `-i` and `-t` mean what they mean for `docker exec`.
+- `sdesk exec <project> -- <command>` runs in the sandbox's container from the host;
+  `sekimore exec <project> -- <command>` does the same from the trusted zone. `-i` and `-t` mean
+  what they mean for `docker exec`.
 - From the trusted zone the path is trusted zone → Desk → sandbox zone. There is no path the other
   way: the sandbox zone has no such client and cannot reach the trusted zone.
 - Only stdin and the arguments go along. No file, no environment variable and no credential of
@@ -1373,7 +1375,7 @@ Credentials never live in a zone VM.
   or write the clipboard (OSC 52). With `-t`, colours and cursor movement pass so that a shell
   works; title and clipboard writes are still removed. `--raw` passes everything, and only
   when asked.
-- In the trusted zone the client offers `exec` and nothing else.
+- In the trusted zone the client, `sekimore`, offers `exec` and nothing else.
 
 ### Names and identity
 
@@ -1499,6 +1501,14 @@ approved separately, so that what the AI agent wrote does not run with your righ
   0.7 s, resume about 1.5 s).
 - A known secret is typed once. When a changed `config.yml` sends it to a new destination,
   `approve` marks it with a `!` line and asks a separate y/N for that item.
+- The client inside the trusted zone is `sekimore` (`sekimore exec`). `sdesk exec` is the
+  host's command.
+- `sekimore-gw` refuses changes to tenants Desk runs, with `error:` and `hint: sdesk ...`, as
+  `sekimore-vm` does for VMs.
+- `sdesk config` takes the VM runtime's `limits.*` and `defaults.*` too and passes them to
+  sekimore-vm, so a person needs only `sdesk`. `sekimore-vm config` is for running it alone.
+- Gateway messages name a zone by its tenant name (`shop.trusted`). The rules key `trusted:`
+  in `config.yml` stays part of the gateway's format.
 
 ## Open questions for a person
 
@@ -1507,10 +1517,7 @@ approved separately, so that what the AI agent wrote does not run with your righ
 | 1 | A project whose approved rules Desk cannot read (after a step back) | (a) it does not start; (b) it runs on its last approval Desk can read | (a): (b) silently brings old rules back |
 | 2 | The same secret name in two projects | (a) one shared value, with a per-project value on request; (b) always per project | (a): rotate once, and still a way out |
 | 3 | Is `.git` in the shared `/work`, seen by both zones | (a) yes, with hooks as usual (the trusted zone adds no defenses); (b) no: the trusted zone fetches from the sandbox zone as a git remote | (a): a branch the AI agent made can be pushed by the person with no extra step. To a host folder: never |
-| 4 | The client inside the trusted zone | (a) `sdesk exec`, since Desk reads the request channel; (b) a separate small command | (a), as the mock shows |
-| 5 | `sekimore-gw` writes on tenants Desk runs | (a) refused, pointing at `sdesk`, like `sekimore-vm`; (b) allowed with a warning | (a), as the mock shows |
-| 6 | `sdesk config limits.memory` | (a) refused, pointing at `sekimore-vm config`; (b) Desk passes it through | (a) in the mock. (b) would keep a person on `sdesk` alone |
-| 7 | The words a gateway message uses for a zone | (a) the tenant name Desk gave (`shop.trusted`); (b) a word of its own | (a), as the mock shows. The rules key `trusted:` in `config.yml` stays a zone word inside the gateway's format |
+| 4 | The real `sekimore-vm status` on main shows `zone only` as a wire state, a word decision 13 keeps out of sekimore-vm | (a) rename the state (for example `guest only`); (b) keep it | (a). A note only: `crates/` is not changed in this PR |
 
 Smaller choices made in the mock, to overrule if wrong: `ssh` to a stopped project starts it;
 `halt --all` exists next to Docker's `halt $(sdesk ls -q)`;
