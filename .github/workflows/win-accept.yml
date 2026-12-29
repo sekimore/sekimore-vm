@@ -36,7 +36,8 @@ jobs:
       # workspace on the machine (the next checkout's clean removes them; runner.temp would be
       # emptied as soon as the job ends). Only summary.md reaches the job log and the artifact.
       - name: Run accept.ps1
-        shell: powershell
+        # Windows PowerShell 5.1 without depending on the runner user's execution policy
+        shell: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
         run: |
           $results = Join-Path $env:GITHUB_WORKSPACE 'test\accept\results'
           New-Item -ItemType Directory -Force -Path $results | Out-Null
@@ -55,7 +56,8 @@ jobs:
       - name: Pick summary.md
         id: summary
         if: always()
-        shell: powershell
+        # Windows PowerShell 5.1 without depending on the runner user's execution policy
+        shell: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
         run: |
           $results = Join-Path $env:GITHUB_WORKSPACE 'test\accept\results'
           $out = Join-Path $env:RUNNER_TEMP 'accept-summary'
@@ -85,7 +87,8 @@ jobs:
 
       - name: Fail on FAIL rows
         if: always()
-        shell: powershell
+        # Windows PowerShell 5.1 without depending on the runner user's execution policy
+        shell: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
         run: |
           $f = Join-Path $env:RUNNER_TEMP 'accept-summary\summary.md'
           if (-not (Test-Path $f)) { Write-Output 'no summary.md'; exit 1 }
