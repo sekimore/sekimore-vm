@@ -181,10 +181,19 @@ impl Deadline<'_> {
     }
 }
 
+/// macOS refuses setsockopt (EINVAL) on a Unix socket whose peer has closed. The read or write
+/// that follows then returns EOF or an error at once, so the missing timeout does not matter.
+fn tolerate_closed(r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        r => r,
+    }
+}
+
 impl io::Read for Deadline<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let left = self.left()?;
-        self.s.set_read_timeout(Some(left))?;
+        tolerate_closed(self.s.set_read_timeout(Some(left)))?;
         self.s.read(buf)
     }
 }
@@ -192,7 +201,7 @@ impl io::Read for Deadline<'_> {
 impl io::Write for Deadline<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let left = self.left()?;
-        self.s.set_write_timeout(Some(left))?;
+        tolerate_closed(self.s.set_write_timeout(Some(left)))?;
         self.s.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
