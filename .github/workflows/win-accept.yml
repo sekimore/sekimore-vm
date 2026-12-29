@@ -1,0 +1,94 @@
+name: win-accept
+
+# Runs test/accept/accept.ps1 on the maintainer's own Windows x64 machine (self-hosted runner,
+# see test/accept/README.md). Manual only: never add pull_request, pull_request_target, push or
+# schedule here, or anyone's code could run on that machine.
+on:
+  workflow_dispatch:
+    inputs:
+      reprovision:
+        description: "Redo the two disks (accept.ps1 -Reprovision)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win-vm
+  cancel-in-progress: false
+
+jobs:
+  accept:
+    if: github.repository == 'sekimore/sekimore-vm'
+    runs-on: [self-hosted, Windows, X64, vm-win-x64]
+    timeout-minutes: 90
+    env:
+      REPROVISION: ${{ inputs.reprovision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+
+      # The rows on the console carry the machine's LAN address and paths; only summary.md is
+      # masked by the kit. So the console goes to a file that stays on the machine, and only
+      # summary.md reaches the job log and the artifact.
+      - name: Run accept.ps1
+        shell: powershell
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'accept-results'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $results
+          New-Item -ItemType Directory -Force -Path $results | Out-Null
+          $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'test\accept\accept.ps1',
+            '-FetchOpenVmm', '-Results', ('"' + $results + '"'))
+          # Start-Process joins the list with spaces and quotes nothing, hence the quotes above
+          # the input arrives as an env var only and is compared with a fixed value
+          if ($env:REPROVISION -eq 'true') { $argv += '-Reprovision' }
+          $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'accept-console.log') `
+            -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'accept-console.err')
+          "accept.ps1 exited $($p.ExitCode); its console is in accept-console.log under the runner's temp folder"
+          exit $p.ExitCode
+
+      - name: Pick summary.md
+        id: summary
+        if: always()
+        shell: powershell
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'accept-results'
+          $out = Join-Path $env:RUNNER_TEMP 'accept-summary'
+          $f = Get-ChildItem -Path $results -Recurse -Filter 'summary.md' -File -ErrorAction SilentlyContinue |
+            Sort-Object FullName | Select-Object -Last 1
+          if ($f) {
+            New-Item -ItemType Directory -Force -Path $out | Out-Null
+            Copy-Item $f.FullName (Join-Path $out 'summary.md')
+            $text = Get-Content -Raw -Encoding UTF8 $f.FullName
+            Add-Content -Encoding UTF8 -Path $env:GITHUB_STEP_SUMMARY -Value $text
+            # also in the job log, which the maintainers' tools can read without the artifact
+            Write-Output $text
+            Add-Content -Encoding ASCII -Path $env:GITHUB_OUTPUT -Value 'found=true'
+          } else {
+            Add-Content -Encoding UTF8 -Path $env:GITHUB_STEP_SUMMARY -Value 'No summary.md was written.'
+            Write-Output 'No summary.md was written.'
+            Add-Content -Encoding ASCII -Path $env:GITHUB_OUTPUT -Value 'found=false'
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.summary.outputs.found == 'true'
+        with:
+          name: win-accept-${{ github.run_id }}
+          path: ${{ runner.temp }}/accept-summary/summary.md
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Fail on FAIL rows
+        if: always()
+        shell: powershell
+        run: |
+          $f = Join-Path $env:RUNNER_TEMP 'accept-summary\summary.md'
+          if (-not (Test-Path $f)) { Write-Output 'no summary.md'; exit 1 }
+          if (Select-String -Path $f -Encoding UTF8 -Pattern '^\| [^|]* \| FAIL \|' -Quiet) {
+            Write-Output 'summary.md has FAIL rows'
+            exit 1
+          }

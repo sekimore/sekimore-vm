@@ -1,0 +1,10 @@
+name: t
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+jobs:
+  j:
+    runs-on: [vm-win-x64]
+    steps:
+      - run: echo hi
