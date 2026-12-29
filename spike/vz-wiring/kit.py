@@ -388,7 +388,8 @@ def seed(args):
             if not args.sync_canary:
                 sys.exit("--sync-canary is required with SYNC=1")
             env += [("SYNC", "1"), ("SYNC_PORT", SYNC_PORT), ("SYNC_CANARY", args.sync_canary),
-                    ("SYNC_CANARY_REL", args.sync_canary_rel), ("SYNC_REPO_URL", SYNC_REPO_URL)]
+                    ("SYNC_CANARY_REL", args.sync_canary_rel), ("SYNC_REPO_URL", SYNC_REPO_URL),
+                    ("SYNC_JAIL", os.environ.get("SYNC_JAIL", "1"))]
         if GITSYNC and vm in GITSYNC_ROLES:
             env += [("GITSYNC", "1"), ("GITSYNC_ROLE", GITSYNC_ROLES[vm]), ("GITSYNC_NFS", GITSYNC_NFS),
                     ("GITSYNC_FIXTURE", os.environ.get("GITSYNC_FIXTURE", "real"))]
@@ -415,7 +416,7 @@ def seed(args):
                                ("workfs.c", "0644"), ("bench.py", "0755")):
                 files.append(file_entry("/opt/spike/share/" + name, read(os.path.join(GUEST, "share", name)), mode))
         if sync:
-            for name, mode in (("sync.py", "0755"), ("evil.py", "0755"), ("sync-setup.sh", "0755")):
+            for name, mode in (("sync.py", "0755"), ("evil.py", "0755"), ("sync-setup.sh", "0755"), ("g15-guest.py", "0755")):
                 files.append(file_entry("/opt/spike/sync/" + name, read(os.path.join(GUEST, "sync", name)), mode))
             if not share:
                 files.append(file_entry("/opt/spike/share/hostile.sh", read(os.path.join(GUEST, "share", "hostile.sh")), "0755"))
