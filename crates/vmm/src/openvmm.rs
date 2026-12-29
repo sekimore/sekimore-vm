@@ -160,7 +160,17 @@ impl Vmm for OpenVmm {
             .spawn()
             .map_err(|e| VmmError::Io(verified.path.clone(), e))?;
         let stdin = child.stdin.take();
-        Ok(Box::new(OpenVmmProcess { child, stdin }))
+        // openvmm runs the VM in a worker child: a job of its own lets kill() take the whole tree.
+        // Without one only openvmm.exe would die while the daemon lives on.
+        let tree = match tree::Tree::of(&child) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VmmError::Io(verified.path.clone(), e));
+            }
+        };
+        Ok(Box::new(OpenVmmProcess { child, stdin, tree }))
     }
 }
 
@@ -178,6 +188,8 @@ struct OpenVmmProcess {
     child: Child,
     /// Held open: OpenVMM's REPL quits the VM when its stdin reaches EOF.
     stdin: Option<ChildStdin>,
+    /// The process tree; dropping it kills what is left.
+    tree: tree::Tree,
 }
 
 impl VmProcess for OpenVmmProcess {
@@ -200,8 +212,88 @@ impl VmProcess for OpenVmmProcess {
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        self.child.kill()?;
+        self.tree.kill();
+        // the job may already be ending it: an error here is not one if wait() returns
+        let _ = self.child.kill();
         self.child.wait().map(|_| ())
+    }
+}
+
+/// openvmm.exe and the processes it starts, in a kill-on-close job of their own (Windows). The
+/// job is nested in the daemon's. A worker started in the moment between spawn and assignment
+/// would escape it, but not the daemon's job.
+#[cfg(windows)]
+mod tree {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::null;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct Tree(HANDLE);
+
+    // SAFETY: a job handle may be used and closed from any thread
+    unsafe impl Send for Tree {}
+
+    impl Tree {
+        pub fn of(child: &Child) -> io::Result<Tree> {
+            // SAFETY: an unnamed job configured with a correctly sized struct; closed in drop
+            unsafe {
+                let job = CreateJobObjectW(null(), null());
+                if job.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let t = Tree(job);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                    || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(t)
+            }
+        }
+
+        pub fn kill(&self) {
+            // SAFETY: the handle is open until drop
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            // SAFETY: closed once; kill-on-close ends whatever is left in the job
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Elsewhere (tests, development) killing openvmm itself is all there is.
+#[cfg(not(windows))]
+mod tree {
+    pub struct Tree;
+
+    impl Tree {
+        pub fn of(_: &std::process::Child) -> std::io::Result<Tree> {
+            Ok(Tree)
+        }
+        pub fn kill(&self) {}
     }
 }
 

@@ -400,3 +400,24 @@ fn up_restarts_a_vm_that_died_since_the_last_status() {
     assert!(all(&st, VmState::Running), "{:?}", states(&st));
     assert!(f.proc("gw").lock().unwrap().exited.is_none());
 }
+
+#[test]
+fn after_down_nothing_starts_again() {
+    let svc = Service::new(Fake::new(|_| {}), fast());
+    svc.up().unwrap();
+    svc.down().unwrap();
+    assert!(matches!(svc.up(), Err(ApiError::Busy(m)) if m.contains("exiting")));
+    assert!(matches!(svc.down(), Err(ApiError::Busy(_))));
+    assert!(all(&svc.status(), VmState::Stopped));
+}
+
+#[test]
+fn up_rebuilds_when_a_relay_died() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("relay-b").lock().unwrap().exited = Some(2);
+    let st = svc.up().unwrap();
+    assert!(st.wires.iter().all(|w| w.relay), "{:?}", st.wires);
+    assert!(f.proc("relay-b").lock().unwrap().exited.is_none());
+}

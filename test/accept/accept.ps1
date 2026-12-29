@@ -99,7 +99,8 @@ function Quote-Arg([string]$a) {
 # stderr into a terminating error under Stop
 function Native([string]$exe, [string[]]$argv) {
   $ErrorActionPreference = 'Continue'
-  $o = & $exe @argv 2>&1 | Out-String
+  # each line as text: 5.1 would render native stderr as ErrorRecords and wrap them
+  $o = (& $exe @argv 2>&1 | ForEach-Object { "$_" }) -join "`n"
   return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 function Svm([string[]]$argv) { return Native $SekimoreVm $argv }
@@ -131,7 +132,8 @@ function Wait-Gone([int[]]$ids, [int]$secs) {
   } while ((Get-Date) -lt $end)
   return $left
 }
-function Run-Files { return @(Get-ChildItem -Force -Path (Join-Path $VmHome 'run') -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
+# Run-Files: the names in run\ (a missing folder is an error, not an empty list)
+function Run-Files { return @([IO.Directory]::GetFileSystemEntries((Join-Path $VmHome 'run')) | ForEach-Object { [IO.Path]::GetFileName($_) }) }
 function Get-SacState($value) {
   $v = -1
   if ($null -eq $value -or -not [int]::TryParse("$value", [ref]$v)) { return 'unknown' }
@@ -426,6 +428,7 @@ try {
     }
   }
   $st = Get-Status
+  if (-not $st) { Die 'sekimore-vm status failed' }
   foreach ($w in $WireNames) {
     $ws = Wire-Of $st $w
     if ($ws -and $ws.relay -and $ws.gw -and $ws.zone) { Row "relay.$w.link" 'PASS' "wire $w (vsock $($ws.port)): both VMs connected to its relay" }
@@ -498,11 +501,12 @@ try {
       $bad += "$dir\ ($(($rules | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights)" }) -join ', '); protected $($acl.AreAccessRulesProtected))"
     }
   }
-  $files = Run-Files
+  $files = @(Run-Files)
   $stray = @($files | Where-Object { $_ -notmatch '^(gw|zone)\.sock(_\d+)?$' })
   if ($bad.Count -eq 0 -and $stray.Count -eq 0) { Row 'host.run-dir' 'PASS' "run\, api\ and log\ open to this user only (protected DACL, one entry); run\ holds only $($files -join ' ')" }
   else { Row 'host.run-dir' 'FAIL' "open to others: $($bad -join '; '); not ours in run\: $($stray -join ' ')" }
   $st = Get-Status
+  if (-not $st) { Die 'sekimore-vm status failed' }
   $badFrames = 0
   foreach ($w in $st.wires) { $badFrames += $w.bad[0] + $w.bad[1] }
   Row 'relay.bad-frames' $(if ($badFrames -eq 0) { 'PASS' } else { 'FAIL' }) "malformed frames on both wires: $badFrames"
@@ -511,12 +515,13 @@ try {
   # --- down.clean: nothing left after down, disks kept, a second up works ----------------------------
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
   $r = Svm @('down')
-  $left = Wait-Gone $before 30
-  $files = Run-Files
+  $left = @(Wait-Gone $before 30)
+  $files = @(Run-Files)
   $apiLeft = Test-Path (Join-Path $VmHome 'api\api.sock')
   $disksKept = @($Vms | Where-Object { Test-Path (Join-Path $Disks "$($_.Name)\disk.raw") }).Count -eq 2
   $detail = "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' }); run\: $(if ($files) { $files -join ' ' } else { 'empty' }); api socket left: $apiLeft; disks kept: $disksKept"
-  $clean = $r.Code -eq 0 -and $left.Count -eq 0 -and $files.Count -eq 0 -and -not $apiLeft -and $disksKept
+  # the daemon, two openvmm and two relays at least: fewer means the process match is broken
+  $clean = $before.Count -ge 5 -and $r.Code -eq 0 -and $left.Count -eq 0 -and $files.Count -eq 0 -and -not $apiLeft -and $disksKept
   $r2 = Svm @('up')
   $st = Get-Status
   $again = $r2.Code -eq 0 -and $st -and @($st.vms | Where-Object { $_.state -eq 'running' -and $_.ctl }).Count -eq 2
@@ -529,7 +534,7 @@ try {
     $daemonPid = [int]$st.daemon.pid
     $kids = @($procs | Where-Object { [int]$_.ProcessId -ne $daemonPid } | ForEach-Object { [int]$_.ProcessId })
     Stop-Process -Id $daemonPid -Force
-    $left = Wait-Gone $kids 20
+    $left = @(Wait-Gone $kids 20)
     $r3 = Svm @('up')
     $st = Get-Status
     $back = $r3.Code -eq 0 -and $st -and @($st.vms | Where-Object { $_.state -eq 'running' -and $_.ctl }).Count -eq 2
@@ -539,7 +544,7 @@ try {
 
   $r = Svm @('down')
   if ($r.Code -ne 0) { Row 'down' 'FAIL' $r.Out }
-  Row 'admin.none' 'PASS' 'the daemon, OpenVMM (both VMs), the relays and every check ran from this non-elevated PowerShell'
+  Row 'admin.none' 'PASS' 'the daemon, OpenVMM (both VMs), the relays and every check ran from this non-elevated PowerShell (admin.elevated)'
 } catch {
   $exitCode = 1
   Write-Host "ERROR: $($_.Exception.Message)"
@@ -560,5 +565,8 @@ try {
         '-meta', $MetaFile, '-rows', $Rows, '-notes', $NotesFile) + $m)
     Write-Host $s.Out
   }
+}
+if (Test-Path $Rows) {
+  if (@(Get-Content $Rows | Where-Object { $_ -match '^\S+ FAIL' }).Count -gt 0) { $exitCode = 1 }
 }
 exit $exitCode

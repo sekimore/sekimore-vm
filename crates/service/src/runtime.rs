@@ -100,6 +100,19 @@ impl Vm {
 enum Phase {
     Idle,
     Busy,
+    /// `down` is done; the daemon exits once it has answered. Nothing starts any more.
+    Exiting,
+}
+
+struct Release<'a, H: Host>(&'a Service<H>);
+
+impl<H: Host> Drop for Release<'_, H> {
+    fn drop(&mut self) {
+        let mut g = self.0.lock();
+        if g.phase == Phase::Busy {
+            g.phase = Phase::Idle;
+        }
+    }
 }
 
 struct Inner {
@@ -160,15 +173,18 @@ impl<H: Host> Service<H> {
     /// Takes the service for `up` or `down`, or says who has it.
     fn claim(&self) -> Result<std::sync::MutexGuard<'_, Inner>, ApiError> {
         let mut g = self.lock();
-        if g.phase == Phase::Busy {
-            return Err(ApiError::Busy("another up or down is under way".into()));
+        match g.phase {
+            Phase::Busy => return Err(ApiError::Busy("another up or down is under way".into())),
+            Phase::Exiting => return Err(ApiError::Busy("the daemon is exiting".into())),
+            Phase::Idle => {}
         }
         g.phase = Phase::Busy;
         Ok(g)
     }
 
-    fn release(&self) {
-        self.lock().phase = Phase::Idle;
+    /// Back to idle when the guard drops, also on a panic.
+    fn release_on_drop(&self) -> Release<'_, H> {
+        Release(self)
     }
 
     fn bring_up(&self) -> Result<(), String> {
@@ -384,7 +400,11 @@ impl<H: Host> Api for Service<H> {
                 let name = vm.name;
                 vm.reap(|| self.host.vm_logs(name));
             }
-            if g.vms.iter().all(|v| v.state == VmState::Running) {
+            let relays_up = g
+                .relays
+                .iter_mut()
+                .all(|r| r.as_mut().is_some_and(|p| matches!(p.try_wait(), Ok(None))));
+            if relays_up && g.vms.iter().all(|v| v.state == VmState::Running) {
                 g.phase = Phase::Idle;
                 drop(g);
                 return Ok(self.status());
@@ -401,6 +421,7 @@ impl<H: Host> Api for Service<H> {
                 vm.on(Event::Start);
             }
         }
+        let _release = self.release_on_drop();
         let r = self.bring_up();
         if let Err(e) = &r {
             {
@@ -416,15 +437,17 @@ impl<H: Host> Api for Service<H> {
             }
             self.tear_down(false);
         }
-        self.release();
+        drop(_release);
         r.map(|_| self.status()).map_err(ApiError::Failed)
     }
 
     fn down(&self) -> Result<Status, ApiError> {
         drop(self.claim()?);
+        let release = self.release_on_drop();
         self.tear_down(true);
+        self.lock().phase = Phase::Exiting;
+        drop(release);
         self.exit.store(true, Ordering::SeqCst);
-        self.release();
         let mut st = self.status();
         st.daemon = None;
         Ok(st)

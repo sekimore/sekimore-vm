@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sekimore_vm_vmm::{Verified, VmProcess, VmSpec, Vmm};
 
@@ -158,17 +158,79 @@ impl VmProcess for Helper {
     }
 }
 
-/// Runs `cmd` in the guest behind OpenVMM's vsock socket `base`.
+/// The most output one control-channel command may return to the daemon.
+pub const EXEC_OUTPUT_MAX: usize = 1 << 20;
+
+/// A stream whose reads and writes fail once `end` has passed: a guest that trickles output
+/// cannot hold the daemon past the command's timeout.
+struct Deadline<'a> {
+    s: &'a mut sock::Stream,
+    end: Instant,
+}
+
+impl Deadline<'_> {
+    fn left(&self) -> io::Result<Duration> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "control channel: deadline passed",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl io::Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.left()?;
+        self.s.set_read_timeout(Some(left))?;
+        self.s.read(buf)
+    }
+}
+
+impl io::Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let left = self.left()?;
+        self.s.set_write_timeout(Some(left))?;
+        self.s.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.s.flush()
+    }
+}
+
+/// Collects output up to [`EXEC_OUTPUT_MAX`], then fails.
+struct Capped(Vec<u8>);
+
+impl io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.len() + buf.len() > EXEC_OUTPUT_MAX {
+            return Err(io::Error::other(format!(
+                "control channel: output over {EXEC_OUTPUT_MAX} bytes"
+            )));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `cmd` in the guest behind OpenVMM's vsock socket `base`. The whole exchange ends within
+/// `timeout` plus 5 s, whatever the guest sends.
 pub fn exec(base: &Path, cmd: &str, timeout: Duration) -> Result<(String, i32), String> {
     let mut s = sock::Stream::connect(base).map_err(|e| format!("{}: {e}", base.display()))?;
-    let limit = Some(timeout + Duration::from_secs(5));
-    s.set_read_timeout(limit).map_err(|e| e.to_string())?;
-    s.set_write_timeout(limit).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
+    let mut d = Deadline {
+        s: &mut s,
+        end: Instant::now() + timeout + Duration::from_secs(5),
+    };
+    let mut out = Capped(Vec::new());
     let secs = timeout.as_secs().clamp(1, u32::MAX as u64) as u32;
-    let code = sekimore_vm_proto::ctl::exec(&mut s, CTL_PORT, cmd, secs, &mut out)
+    let code = sekimore_vm_proto::ctl::exec(&mut d, CTL_PORT, cmd, secs, &mut out)
         .map_err(|e| e.to_string())?;
-    Ok((String::from_utf8_lossy(&out).into_owned(), code))
+    Ok((String::from_utf8_lossy(&out.0).into_owned(), code))
 }
 
 #[cfg(all(test, unix))]
@@ -200,6 +262,25 @@ mod tests {
         });
         let (out, code) = exec(&base, "uname -r", Duration::from_secs(2)).unwrap();
         assert_eq!((out.as_str(), code), ("uname -r", 0));
+        t.join().unwrap();
+        // a guest that answers the handshake, then trickles output for ever: cut at the deadline
+        let _ = std::fs::remove_file(&base);
+        let l = sock::Listener::bind(&base).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0u8; 64];
+            let _ = c.read(&mut b);
+            c.write_all(b"OK 1025\n").unwrap();
+            for _ in 0..100 {
+                if c.write_all(&ctl::output_record(b"x")).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let t0 = Instant::now();
+        assert!(exec(&base, "true", Duration::from_millis(100)).is_err());
+        assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
         t.join().unwrap();
         // nothing listening: an error, not a hang
         std::fs::remove_file(&base).unwrap();

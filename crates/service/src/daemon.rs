@@ -59,12 +59,15 @@ pub fn run(paths: Paths) -> io::Result<()> {
         api.display()
     );
     for conn in listener.incoming() {
-        let Ok(conn) = conn else { continue };
+        let Ok(conn) = conn else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         let svc = svc.clone();
         let api = api.clone();
         std::thread::spawn(move || {
-            serve(&*svc, conn);
-            if svc.exit_requested() {
+            // only the thread that answered down exits, after its answer is written
+            if serve(&*svc, conn) && svc.exit_requested() {
                 let _ = std::fs::remove_file(&api);
                 eprintln!("sekimore-vm daemon: down, exiting");
                 std::process::exit(0);
@@ -74,11 +77,17 @@ pub fn run(paths: Paths) -> io::Result<()> {
     Ok(())
 }
 
-fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) {
+/// Serves one request; returns whether it was a successful `down`.
+fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) -> bool {
     // a client that sends nothing does not hold a thread for ever; up may take minutes to answer
     let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut down = false;
     let (code, body) = match read_request(&mut conn) {
-        Ok(req) => route(svc, &req.method, &req.path),
+        Ok(req) => {
+            let r = route(svc, &req.method, &req.path);
+            down = req.path == sekimore_vm_api::PATH_DOWN && r.0 == 200;
+            r
+        }
         Err(HttpError::TooLarge) => (413, br#"{"error":"too large"}"#.to_vec()),
         Err(e) => (
             400,
@@ -90,6 +99,7 @@ fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) {
     };
     let _ = write_response(&mut conn, code, &body);
     let _ = conn.flush();
+    down
 }
 
 /// A client's request to the daemon. `Err` with `NotFound` or `ConnectionRefused` when none runs.
