@@ -158,3 +158,56 @@ fn read_timeouts_mid_frame_and_while_idle_lose_nothing() {
     w.stop();
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// A guest that reconnects in a loop and keeps its old connections open without reading: each
+/// old connection's writer, stuck on a peer that does not read, must still end (on Windows a
+/// shutdown does not wake a blocked send), or every reconnect would leak two threads.
+#[test]
+fn old_connections_to_a_peer_that_never_reads_do_not_leak_threads() {
+    let d = dir("l");
+    let p = [d.join("gw.sock_1024"), d.join("zone.sock_1024")];
+    let tick = Duration::from_millis(20);
+    let mut w = Wire::start(
+        p.clone(),
+        ["gw", "zone"],
+        Config {
+            tick,
+            queue_max: 64 << 10,
+            stall: Duration::from_millis(10),
+            ..Config::default()
+        },
+        Arc::new(|_: &str| {}),
+    )
+    .unwrap();
+    let mut a = Stream::connect(&p[0]).unwrap();
+    let frame = vec![0x33u8; 9000];
+    let mut held = Vec::new();
+    for round in 1..=10u64 {
+        let z = Stream::connect(&p[1]).unwrap();
+        wait_for("zone connected", &w, |s| s.ends[B].connects == round);
+        // flood the zone, which never reads: its writer blocks once the socket buffer is full
+        let before = w.stats().dirs[A].dropped;
+        let end = Instant::now() + Duration::from_secs(20);
+        while w.stats().dirs[A].dropped == before {
+            assert!(Instant::now() < end, "no drops: {:?}", w.stats());
+            for _ in 0..16 {
+                write_frame(&mut a, &frame).unwrap();
+            }
+        }
+        held.push(z); // kept open, never read
+    }
+    // the gw's two threads and the last zone connection's two remain
+    let end = Instant::now() + Duration::from_secs(20);
+    while w.live_threads() > 4 {
+        assert!(
+            Instant::now() < end,
+            "{} threads still live",
+            w.live_threads()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(w.stats().ends[B].connected);
+    w.stop();
+    drop(held);
+    std::fs::remove_dir_all(&d).unwrap();
+}

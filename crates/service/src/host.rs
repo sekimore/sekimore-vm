@@ -1,7 +1,7 @@
 //! The service's side effects behind one trait, so its logic runs against a fake in tests.
 //! [`RealHost`] starts OpenVMM and the relays (in-process) and talks to the guests over vsock.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -93,7 +93,10 @@ impl Host for RealHost {
         let p = &self.paths;
         let wire = w.name;
         // the relay's lines go to the daemon's log
-        let log = Arc::new(move |m: &str| eprintln!("relay {wire}: {m}"));
+        // not eprintln!, which panics when stderr is gone
+        let log = Arc::new(move |m: &str| {
+            let _ = writeln!(io::stderr(), "relay {wire}: {m}");
+        });
         let relay = Wire::start(
             [p.vsock_port("gw", w.port), p.vsock_port("zone", w.port)],
             ["gw", "zone"],

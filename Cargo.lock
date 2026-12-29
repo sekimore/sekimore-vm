@@ -200,6 +200,7 @@ version = "0.1.0"
 dependencies = [
  "sekimore-vm-proto",
  "uds_windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

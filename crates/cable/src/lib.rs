@@ -13,6 +13,7 @@
 //!
 //! Ported from spike/win-cable's Go relay (`sekivm-cable relay`), whose tests it keeps.
 
+mod ready;
 mod relay;
 pub mod sock;
 

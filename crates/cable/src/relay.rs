@@ -17,13 +17,14 @@ use std::time::{Duration, Instant};
 
 use sekimore_vm_proto::frame::{append_frame, Decoder, FrameError, HDR_LEN, MAX_FRAME};
 
+use crate::ready;
 use crate::sock::{Listener, Stream};
 
 /// Where the relay reports connects, disconnects and bad frames, one line each.
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// How long [`Relay::stop`] waits for its threads. A writer blocked on an end that does not read
-/// and whose socket cannot be shut down (Windows) is left behind; it ends with that connection.
+/// How long [`Relay::stop`] waits for its threads. Each one notices within a tick; this is a
+/// bound for a machine under load, after which a thread is left to end on its own.
 const JOIN_MAX: Duration = Duration::from_secs(2);
 /// How often an idle listener looks for a connection and for [`Wire::stop`].
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -38,8 +39,8 @@ pub struct Config {
     pub stall: Duration,
     /// The most bytes in one write (a frame larger than what is left starts the next write).
     pub batch_max: usize,
-    /// A reader's read timeout: how soon it notices that its connection was replaced or stopped
-    /// when the socket's shutdown does not wake it.
+    /// How soon a reader or writer that waits on its socket notices that its connection was
+    /// replaced or the relay stopped (a read timeout on Unix, a `WSAPoll` timeout on Windows).
     pub tick: Duration,
 }
 
@@ -298,6 +299,12 @@ impl Shared {
                     if link.closed() {
                         break;
                     }
+                    if let Err(e) = ready::wait(&r, false, self.cfg.tick) {
+                        if link.logged() {
+                            self.log(&format!("{name}: wait: {e}"));
+                        }
+                        break;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -349,7 +356,7 @@ impl Shared {
                 q.take(&mut batch, self.cfg.batch_max)
             };
             link.room.notify_all();
-            match w.write_all(&batch) {
+            match self.send_all(&mut w, &batch, link) {
                 Ok(()) => {
                     dir.frames.fetch_add(n, Ordering::Relaxed);
                     dir.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -365,6 +372,26 @@ impl Shared {
             }
         }
         self.detach(end, link);
+    }
+
+    /// Writes all of `buf`, waiting a tick at a time while the peer does not read; gives up
+    /// once `link` is closed (replaced or stopped).
+    fn send_all(&self, w: &mut Stream, buf: &[u8], link: &Link) -> io::Result<()> {
+        let mut off = 0;
+        while off < buf.len() {
+            match w.write(&buf[off..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => off += n,
+                Err(e) if is_timeout(&e) => {
+                    if link.closed() {
+                        return Err(io::Error::other("connection closed"));
+                    }
+                    ready::wait(w, true, self.cfg.tick)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -400,12 +427,11 @@ impl Relay {
     pub fn attach(&self, end: usize, s: Stream) -> io::Result<()> {
         assert!(end < 2, "a wire has two ends");
         let sh = &self.sh;
-        s.set_nonblocking(false)?;
-        // macOS refuses setsockopt on a socket whose peer has already closed: the read that
-        // follows sees the end of the stream at once, so the missing timeout does not matter
-        let _ = s.set_read_timeout(Some(sh.cfg.tick));
         let r = s.try_clone()?;
         let w = s.try_clone()?;
+        for h in [&s, &r, &w] {
+            ready::prepare(h, sh.cfg.tick)?;
+        }
         let mut t = lock(&sh.threads);
         if t.0 {
             return Err(io::Error::other("the relay is stopped"));
@@ -433,10 +459,36 @@ impl Relay {
         }
         t.1.retain(|h| !h.is_finished());
         let (s1, l1) = (sh.clone(), link.clone());
-        t.1.push(std::thread::spawn(move || s1.read_loop(end, &l1, r)));
-        let (s2, l2) = (sh.clone(), link);
-        t.1.push(std::thread::spawn(move || s2.write_loop(end, &l2, w)));
-        Ok(())
+        let reader = std::thread::Builder::new().spawn(move || s1.read_loop(end, &l1, r));
+        let (s2, l2) = (sh.clone(), link.clone());
+        let writer = reader.and_then(|h| {
+            t.1.push(h);
+            std::thread::Builder::new().spawn(move || s2.write_loop(end, &l2, w))
+        });
+        match writer {
+            Ok(h) => {
+                t.1.push(h);
+                Ok(())
+            }
+            Err(e) => {
+                // a reader that did start ends once its link is closed
+                sh.detach(end, &link);
+                Err(io::Error::new(
+                    e.kind(),
+                    format!("starting its threads: {e}"),
+                ))
+            }
+        }
+    }
+
+    /// Threads of this relay that have not ended yet (two per live connection), for tests.
+    #[doc(hidden)]
+    pub fn live_threads(&self) -> usize {
+        lock(&self.sh.threads)
+            .1
+            .iter()
+            .filter(|h| !h.is_finished())
+            .count()
     }
 
     pub fn stats(&self) -> Stats {
@@ -544,6 +596,12 @@ impl Wire {
         self.relay.stats()
     }
 
+    /// See [`Relay::live_threads`].
+    #[doc(hidden)]
+    pub fn live_threads(&self) -> usize {
+        self.relay.live_threads()
+    }
+
     /// Both listeners still accept.
     pub fn listening(&self) -> bool {
         !self.stop.load(Ordering::SeqCst) && self.listeners.iter().all(|h| !h.is_finished())
@@ -569,19 +627,49 @@ impl Drop for Wire {
 }
 
 fn accept_loop(end: usize, l: &Listener, relay: &Relay, stop: &AtomicBool) {
+    let name = &relay.sh.ends[end].name;
+    let (mut accept_errs, mut attach_errs) = (Repeats::default(), Repeats::default());
     while !stop.load(Ordering::SeqCst) {
         match l.accept() {
             Ok((s, _)) => {
-                if let Err(e) = relay.attach(end, s) {
-                    (relay.sh.log)(&format!("{}: attach: {e}", relay.sh.ends[end].name));
+                accept_errs.reset();
+                match relay.attach(end, s) {
+                    Ok(()) => attach_errs.reset(),
+                    Err(e) => {
+                        if let Some(n) = attach_errs.hit() {
+                            relay.sh.log(&format!("{name}: attach: {e}{n}"));
+                        }
+                    }
                 }
             }
             Err(e) if is_timeout(&e) => std::thread::sleep(ACCEPT_POLL),
             Err(e) => {
-                (relay.sh.log)(&format!("{}: accept: {e}", relay.sh.ends[end].name));
+                // EMFILE and the like repeat on every try: log the 1st, 2nd, 4th, ...
+                if let Some(n) = accept_errs.hit() {
+                    relay.sh.log(&format!("{name}: accept: {e}{n}"));
+                }
                 std::thread::sleep(ACCEPT_POLL * 5);
             }
         }
+    }
+}
+
+/// Counts an error that repeats; says when to log it: the 1st, 2nd, 4th, 8th, ... time.
+#[derive(Default)]
+struct Repeats(u64);
+
+impl Repeats {
+    /// One more; `Some(suffix)` when this one is to be logged.
+    fn hit(&mut self) -> Option<String> {
+        self.0 += 1;
+        match self.0 {
+            1 => Some(String::new()),
+            n if n.is_power_of_two() => Some(format!(" ({n} times in a row)")),
+            _ => None,
+        }
+    }
+    fn reset(&mut self) {
+        self.0 = 0;
     }
 }
 
@@ -627,6 +715,16 @@ mod tests {
         b.clear();
         assert_eq!(q.take(&mut b, 10), (1, 100));
         assert_eq!(q.bytes, 200);
+    }
+
+    #[test]
+    fn a_repeating_error_is_logged_at_powers_of_two_and_again_after_a_success() {
+        let mut r = Repeats::default();
+        let logged: Vec<u64> = (1..=40).filter(|_| r.hit().is_some()).collect();
+        assert_eq!(logged, [1, 2, 4, 8, 16, 32]);
+        r.reset();
+        assert_eq!(r.hit().as_deref(), Some(""));
+        assert_eq!(r.hit().as_deref(), Some(" (2 times in a row)"));
     }
 
     #[test]
