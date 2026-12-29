@@ -1,0 +1,10 @@
+[package]
+name = "sekimore-vm-proto"
+description = "Wire formats of sekimore-vm: the cable's frames and the host-to-guest control channel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]

@@ -1,0 +1,78 @@
+#!/bin/bash
+# Static checks of accept.ps1 in Linux PowerShell (it cannot run here: OpenVMM and WHP are
+# Windows only): it parses, has no syntax Windows PowerShell 5.1 lacks (&&, ||, ternary, ??,
+# ?.), is ASCII (5.1 reads a file without a BOM as ANSI), has LF line ends, spells every variable
+# one way (PowerShell ignores case: $r and $R are one variable) and assigns no automatic variable.
+# Needs docker; downloads PowerShell 7.5.4 for Linux (sha256 checked) into ~/.cache.
+#   bash test/accept/ps-check-in-docker.sh
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+die() { echo "ps-check-in-docker: $*" >&2; exit 1; }
+PS_VER=7.5.4
+case $(uname -m) in
+  x86_64) a=x64; sum=1fd7983fe56ca9e6233f126925edb24bf6b6b33e356b69996d925c4db94e2fef ;;
+  aarch64|arm64) a=arm64; sum=4b32d4cb86a43dfb83d5602d0294295bf22fafbf9e0785d1aaef81938cda92f8 ;;
+  *) die "no PowerShell build for $(uname -m)" ;;
+esac
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/sekimore-vm
+tgz=$cache/powershell-$PS_VER-linux-$a.tar.gz
+if [ ! -f "$tgz" ]; then
+  mkdir -p "$cache"
+  curl -fsSL --retry 3 -o "$tgz.part" "https://github.com/PowerShell/PowerShell/releases/download/v$PS_VER/powershell-$PS_VER-linux-$a.tar.gz" \
+    || die "download failed"
+  [ "$(sha256sum "$tgz.part" | cut -d' ' -f1)" = "$sum" ] || { rm -f "$tgz.part"; die "sha256 mismatch"; }
+  mv "$tgz.part" "$tgz"
+fi
+ctx=$(mktemp -d); trap 'rm -rf "$ctx"' EXIT
+cp "$tgz" "$ctx/pwsh.tgz"
+printf 'FROM debian:trixie\nADD pwsh.tgz /opt/pwsh/\nRUN chmod +x /opt/pwsh/pwsh\nENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 POWERSHELL_TELEMETRY_OPTOUT=1\n' > "$ctx/Dockerfile"
+docker build -q -t sekimore-vm-pwsh "$ctx" >/dev/null || die "docker build"
+fails=0
+f=$here/accept.ps1
+if LC_ALL=C grep -nP '[^\x00-\x7F]' "$f"; then echo "FAIL  accept.ps1 is not ASCII"; fails=$((fails + 1)); else echo "ok    accept.ps1 is ASCII"; fi
+if grep -q $'\r' "$f"; then echo "FAIL  accept.ps1 has CR"; fails=$((fails + 1)); else echo "ok    accept.ps1 has LF line ends"; fi
+cat > "$ctx/check.ps1" <<'PS'
+$ErrorActionPreference = 'Stop'
+$bad = 0
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('/k/accept.ps1', [ref]$tokens, [ref]$errs)
+if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "FAIL  parse: $($_.Extent.StartLineNumber): $($_.Message)" }; $bad++ }
+else { Write-Host 'ok    accept.ps1 parses' }
+$new = $ast.FindAll({ param($a)
+    $a -is [System.Management.Automation.Language.PipelineChainAst] -or
+    $a -is [System.Management.Automation.Language.TernaryExpressionAst] -or
+    ($a -is [System.Management.Automation.Language.BinaryExpressionAst] -and $a.Operator -eq 'QuestionQuestion') -or
+    ($a -is [System.Management.Automation.Language.MemberExpressionAst] -and $a.NullConditional) }, $true)
+if ($new.Count -gt 0) { $new | ForEach-Object { Write-Host "FAIL  not in 5.1: line $($_.Extent.StartLineNumber): $($_.Extent.Text)" }; $bad++ }
+else { Write-Host 'ok    no PowerShell 7-only syntax' }
+$vars = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)
+$spell = @{}
+foreach ($v in $vars) {
+  $n = $v.VariablePath.UserPath
+  if ($n -match ':') { continue }
+  $k = $n.ToLowerInvariant()
+  if (-not $spell.ContainsKey($k)) { $spell[$k] = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal) }
+  $null = $spell[$k].Add($n)
+}
+$clash = @($spell.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | ForEach-Object { ($_.Value | Sort-Object) -join '/' })
+if ($clash.Count -gt 0) { Write-Host "FAIL  one variable, several spellings (PowerShell ignores case): $($clash -join ', ')"; $bad++ }
+else { Write-Host "ok    every variable has one spelling ($($spell.Count) names)" }
+$auto = @('args', 'input', 'host', 'pid', 'home', 'error', 'matches', 'this', 'psitem', 'event', 'sender', 'myinvocation',
+  'profile', 'pwd', 'psboundparameters', 'executioncontext', 'foreach', 'switch', 'ofs', 'stacktrace', 'iswindows', 'islinux', 'ismacos')
+$assigned = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) |
+  ForEach-Object { $_.Left.FindAll({ param($b) $b -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) }
+$assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ForEachStatementAst] }, $true) | ForEach-Object { $_.Variable }
+$assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ParameterAst] }, $true) | ForEach-Object { $_.Name }
+$hit = @($assigned | Where-Object { $_ -and $auto -contains $_.VariablePath.UserPath.ToLowerInvariant() } | ForEach-Object { "line $($_.Extent.StartLineNumber): `$$($_.VariablePath.UserPath)" })
+if ($hit.Count -gt 0) { Write-Host "FAIL  assigns an automatic variable: $($hit -join ', ')"; $bad++ }
+else { Write-Host 'ok    no automatic variable assigned' }
+# the deny probes: a list of 3-element lists, not one flat list
+$p = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$probes' }, $true)
+# returned with a leading comma, so the pipeline does not unroll the outer list
+$probes = Invoke-Expression ('$x = ' + $p.Right.Extent.Text + '; , $x')
+if ($probes.Count -eq 1 -and $probes[0].Count -eq 3) { Write-Host 'ok    the probe list holds one probe of three fields' }
+else { Write-Host "FAIL  the probe list is $($probes.Count) items"; $bad++ }
+exit $bad
+PS
+docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" sekimore-vm-pwsh /opt/pwsh/pwsh -NoProfile -File /check.ps1 || fails=$((fails + $?))
+[ "$fails" -eq 0 ] && echo "ps-check: all ok" || { echo "ps-check: $fails failed"; exit 1; }
