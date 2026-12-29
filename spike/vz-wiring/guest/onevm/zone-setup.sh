@@ -10,7 +10,8 @@
 # Env (/etc/spike/env): SPIKE_VM ZONE_CONTAINERS ("name,mac,n ..."; the first is the bootstrap
 #   wire) GW (the first wire's gateway) DEV_VSOCK CT_MEM CT_CPUS CT_PROCS CT_DISK (each container's
 #   limits) ZONE_IDMAP (isolated, the default, or shared) ZONE_CHECKS (0: not zone-check.sh's checks,
-#   DISK=1) ZONE_EXTRA_PKGS (more packages, while the VM still has the network), and zone-check.sh's
+#   DISK=1) ZONE_EXTRA_PKGS (more packages, while the VM still has the network), ZONE_CT_EXTRA (more
+#   packages in the containers' image, comma-separated; WIRE=1: python3), and zone-check.sh's
 # shellcheck source=SCRIPTDIR/../common.sh
 . /opt/spike/common.sh
 # shellcheck disable=SC1091 # written by cloud-init
@@ -97,7 +98,7 @@ rm -rf "$img" && mkdir -p "$img/meta"
 pub=$(cat /opt/spike/onevm/authorized_keys)
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 if mmdebstrap --variant=minbase \
-     --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,bind9-dnsutils,procps,psmisc,socat,inotify-tools,git,docker.io,docker-cli,openssh-server,openssh-client,sudo,nodejs,npm,apparmor,less \
+     --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,bind9-dnsutils,procps,psmisc,socat,inotify-tools,git,docker.io,docker-cli,openssh-server,openssh-client,sudo,nodejs,npm,apparmor,less${ZONE_CT_EXTRA:+,$ZONE_CT_EXTRA} \
      --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
      --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
      --customize-hook="for h in root home/dev; do mkdir -p \"\$1/\$h/.ssh\" && echo '$pub' > \"\$1/\$h/.ssh/authorized_keys\"; done; chroot \"\$1\" chown -R dev:dev /home/dev/.ssh" \
