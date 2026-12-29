@@ -39,6 +39,8 @@ t=$(up)
 if out=$(timeout 900 python3 /opt/spike/sync/g15-guest.py --sync /opt/spike/sync/sync.py --mode jail \
     --prefix /srv/g15 --secs 2 --bench 2>&1); then g15=PASS; else g15=FAIL; fi
 printf '%s\n' "$out" | while read -r _n _st _d; do
+  # rows only: the closing tally ("0 FAIL") also has a status word in its second field
+  case $_n in g15.*) ;; *) continue ;; esac
   case $_st in PASS|FAIL|INFO) res "sync.$_n" "$_st" "$_d" ;; esac
 done
 res sync.g15 "$g15" "g15-guest.py --mode jail in $(since "$t")s: $(printf '%s\n' "$out" | tail -n 1 | cut -c1-200)"
