@@ -6,7 +6,9 @@
 #     CONNECT handshake itself) and the forwarder "fwd" to /s/<vm>.sock_1024.
 #   - "relay": the host. sekivm-cable relay on /s/gw.sock_1024 and /s/zone.sock_1024, and
 #     test/chop between the zone's forwarder and the relay, which splits the stream at random
-#     offsets (a vsock stream need not keep writes whole).
+#     offsets (a vsock stream need not keep writes whole), and test/chop -half-open in front of
+#     the gw's forwarder, which passes on the relay's close only when the forwarder writes (as
+#     vfkit does on macOS).
 # Then "sekivm-cable measure" runs the same checks as on Windows (ping, rtt, iperf3 TCP and UDP
 # both ways, every byte of a 256 MiB transfer both ways, no other link, no route out), followed by
 # restarts: the zone's forwarder, then the relay; the cable must come back each time. Finally an
@@ -48,6 +50,7 @@ start_relay() {
 }
 start_relay
 docker exec -d $P-relay sh -c 'exec chop /s/zone-chop.sock /s/zone.sock_1024 2>>/s/chop.log'
+docker exec -d $P-relay sh -c 'exec chop -half-open /s/gw-vfkit.sock /s/gw.sock_1024 2>>/s/chop-gw.log'
 start_fwd() { # <vm> <target> <addr> <mac>
   docker exec -d $P-"$1" sh -c "exec sekivm-cable fwd -connect unix:$2 -dev cable0 -mac $4 -addr $3 -mtu 1500 -state /run/sekivm/fwd.state 2>>/s/fwd-$1.log"
 }
@@ -56,7 +59,7 @@ for v in gw zone; do
     -v $P-sock:/s $P sleep infinity >/dev/null || die "run $v"
   docker exec -d $P-$v sh -c "exec sekivm-cable serve -listen unix:/s/$v.sock -hybrid 2>>/s/serve-$v.log"
 done
-start_fwd gw /s/gw.sock_1024 10.9.0.1/24 02:5e:c0:00:09:01
+start_fwd gw /s/gw-vfkit.sock 10.9.0.1/24 02:5e:c0:00:09:01
 start_fwd zone /s/zone-chop.sock 10.9.0.2/24 02:5e:c0:00:09:02
 sleep 2
 relay_pid() { docker exec $P-relay pgrep -f 'sekivm-cable relay' | head -n 1; }
@@ -101,7 +104,14 @@ check "no ping while the relay is down" '! ping_ok'
 c0=$(zone_connects); sleep 4; c1=$(zone_connects)
 echo "INFO  the zone's forwarder connected $((c1 - c0)) times in 4 s with nothing behind chop"
 check "the zone's forwarder backs off when its stream is closed at once (at most 8 connects in 4 s)" '[ $((c1 - c0)) -le 8 ]'
+docker exec $P-relay rm -f /s/relay.json   # the old relay's counters: gw_back reads the new one's
 start_relay
+# the gw's wire is quiet (only the zone pinged meanwhile) and its proxy is half-open: its own
+# keepalive must find the dead stream, not a ping and not the idle timeout
+gw_back() { for _ in $(seq 40); do docker exec $P-relay cat /s/relay.json 2>/dev/null | grep -q '"a_connected":true' && return 0; sleep 0.1; done; return 1; }
+check "the quiet gw's forwarder is on the new relay within 4 s, before any ping (keepalive, no idle timeout)" \
+  'gw_back && docker exec $P-gw grep -q " timeouts=0 " /run/sekivm/fwd.state'
+echo "INFO  new relay: $(docker exec $P-relay sh -c 'grep -o "\"[ab]_connected_ms\":[0-9]*" /s/relay.json' | tr '\n' ' ')(ms after it started)"
 check "both forwarders redial; ping again" 'wait_ping'
 measure rows2.txt -idle 0 -udp-rates 100M -xfer-bytes 67108864 >/dev/null; rc=$?
 check "measure after the restarts: no FAIL row" '[ $rc = 0 ]'

@@ -10,7 +10,8 @@ continues the same guest agent and serves the socket again, without the boot lin
 CABLE=vsock: each virtio-vsock device on a cable port (1024, 1026) in vfkit's default listen mode
 plays the guest's forwarder behind vfkit: it connects to the socket (the relay), sends a framed
 "frame from <vm> wire-<x>" every 0.5 s, logs the first frame it receives on each connection,
-touches run/fake-cable-<vm>-<x>.rx on every frame, and connects again when the stream ends."""
+touches run/fake-cable-<vm>-<x>.rx on every frame (not on the relay's keepalives, length 0), and
+connects again when the stream ends."""
 import os
 import signal
 import socket
@@ -431,7 +432,10 @@ def fake_fwd(wire, path):
                 h = c.recv(4, socket.MSG_WAITALL)
                 if len(h) < 4:
                     break
-                body = c.recv(struct.unpack(">I", h)[0], socket.MSG_WAITALL)
+                size = struct.unpack(">I", h)[0]
+                if size == 0:
+                    continue  # the relay's keepalive: no frame
+                body = c.recv(size, socket.MSG_WAITALL)
                 with open(rx, "w") as f:
                     f.write("%.2f\n" % time.time())
                 if first:

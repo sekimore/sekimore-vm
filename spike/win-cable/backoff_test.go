@@ -13,7 +13,7 @@ func TestRedialBackoff(t *testing.T) {
 		b = redialBackoff(b, 0, false)
 		seen = append(seen, b)
 	}
-	want := []time.Duration{200, 400, 800, 1600, 2000, 2000, 2000, 2000}
+	want := []time.Duration{200, 400, 800, 1000, 1000, 1000, 1000, 1000}
 	for i, w := range want {
 		if seen[i] != w*time.Millisecond {
 			t.Fatalf("failed dial %d: backoff %v, want %v (all: %v)", i, seen[i], w*time.Millisecond, seen)

@@ -324,13 +324,20 @@ Debug while the VMs are up (`-KeepVMs`):
   listener). The work dir's `run\` holds only the VMs' sockets, because a guest can connect to
   any `<base>_<port>` socket that has a listener (Issue #2, section 4).
 - **The relay** checks every length (14 to 65535 bytes) and closes a side that sends anything
-  else. It does not resynchronise. A VM that reconnects replaces its old connection. Frames sent
+  else; a length of 0 is a keepalive, consumed and never forwarded. It does not resynchronise. A VM that reconnects replaces its old connection. Frames sent
   while the other side is down are dropped and counted, like an unplugged cable. Writes are
   batched (up to 256 KiB) when more frames are already waiting.
-- **The forwarder** redials forever: 100 ms doubling to 2 s after a failed dial, and also after
-  a stream that ended within 1 s. On macOS (spike/vz-wiring's `CABLE=vsock`) vfkit accepts the
-  guest's connect before it dials the relay, so with no relay the connect succeeds and the
-  stream ends at once.
+- **The forwarder** redials forever: at once after a stream that carried the cable, 100 ms
+  doubling to 1 s after a failed dial, and also after a stream that ended within 1 s. On macOS
+  (spike/vz-wiring's `CABLE=vsock`) vfkit accepts the guest's connect before it dials the relay,
+  so with no relay the connect succeeds and the stream ends at once.
+- **Keepalives**: the relay sends each side a keepalive every second, and the forwarder sends one
+  when its stream has been quiet for a second. A stream that carried nothing for 3 s, not even a
+  keepalive, is dropped and redialled. On macOS that is how a quiet guest notices a relay that went
+  away: vfkit (tcpproxy over a vz vsock connection) closes the guest's stream only once a write
+  from the guest fails. Run 52541984243 showed it: after a relay restart the gw VM's idle
+  forwarder kept its dead stream for minutes. The forwarder's state line has `timeouts=` and
+  `last_down_ms=` (the last outage, from the end of the stream to the next one).
 - **Boot**: UEFI (mu_msvm), the Debian disk and the seed on PCIe virtio-blk, `--no-vmbus`,
   vsock on its own PCIe root port, COM1 to a file. On guest poweroff or reset, openvmm exits
   (`--guest-shutdown-action exit`, `--guest-reset-action exit`). The flags were read from the
@@ -365,6 +372,9 @@ bash test/folders-in-docker.sh      # folders (Issue #14 sync, host side) agains
   - `test/chop` sits in the zone's stream and splits it at random offsets.
   - It also restarts a forwarder and then the relay; the cable must come back each time. While
     the relay is down, chop closes the zone's streams as vfkit does: the forwarder must back off.
+  - `chop -half-open` sits in the gw's stream and passes on the relay's close only when the gw
+    writes, as vfkit does. The gw's wire is quiet during the relay restart, so its own keepalive
+    must bring it back to the new relay within 4 s, with no idle timeout.
   - It does an MTU 9000 run, and AF_VSOCK dial/listen over the loopback transport (CID 1)
     when the kernel has it.
 - These are not checked here, only on Windows:

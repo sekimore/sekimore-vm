@@ -23,7 +23,9 @@ import (
 //
 // A VM may reconnect at any time (forwarder restart, reboot): the newest connection on a side
 // replaces the old one. A frame length outside [MinFrame, MaxFrame] closes that side's
-// connection (a guest is not trusted).
+// connection (a guest is not trusted). Keepalives (length 0) are consumed, never forwarded; the
+// relay sends one to each side every keepaliveEvery (Keepalives), so a forwarder can tell a
+// dead stream from a quiet wire.
 
 type side struct {
 	name string
@@ -31,8 +33,9 @@ type side struct {
 	conn net.Conn
 	wmu  sync.Mutex // one batch at a time on conn
 
-	connects atomic.Int64
-	bad      atomic.Int64
+	connects    atomic.Int64
+	bad         atomic.Int64
+	connectedMs atomic.Int64 // the newest connection's time, ms after the relay started
 }
 
 func (s *side) current() net.Conn {
@@ -52,10 +55,32 @@ type Relay struct {
 	a, b   *side
 	ab, ba dirStats // a->b, b->a
 	logf   func(string, ...any)
+	start  time.Time
 }
 
 func NewRelay(nameA, nameB string, logf func(string, ...any)) *Relay {
-	return &Relay{a: &side{name: nameA}, b: &side{name: nameB}, logf: logf}
+	return &Relay{a: &side{name: nameA}, b: &side{name: nameB}, logf: logf, start: time.Now()}
+}
+
+// Keepalives writes a keepalive to each connected side every interval, until stop closes. A
+// failed write is left to that side's reader, which sees the connection end.
+func (r *Relay) Keepalives(every time.Duration, stop <-chan struct{}) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		for _, s := range []*side{r.a, r.b} {
+			if c := s.current(); c != nil {
+				s.wmu.Lock()
+				c.Write(keepalive)
+				s.wmu.Unlock()
+			}
+		}
+	}
 }
 
 // Attach makes c the current connection of side a (which=0) or b (which=1) and forwards its
@@ -73,6 +98,7 @@ func (r *Relay) Attach(which int, c net.Conn) {
 		old.Close()
 	}
 	src.connects.Add(1)
+	src.connectedMs.Store(max(1, time.Since(r.start).Milliseconds()))
 	r.logf("%s connected (#%d)", src.name, src.connects.Load())
 	go r.forward(src, dst, st, c)
 }
@@ -110,9 +136,11 @@ func (r *Relay) forward(src, dst *side, st *dirStats, c net.Conn) {
 		if err != nil {
 			break
 		}
-		out = append(out, f...)
-		frames++
-		bytes += int64(len(f) - hdrLen)
+		if !isKeepalive(f) {
+			out = append(out, f...)
+			frames++
+			bytes += int64(len(f) - hdrLen)
+		}
 		// write when no complete header is waiting, or the batch is full
 		if br.Buffered() < hdrLen || len(out) >= batchMax {
 			flush()
@@ -150,6 +178,9 @@ type RelayStats struct {
 	ABad       int64    `json:"a_bad"`
 	BBad       int64    `json:"b_bad"`
 	Connects   [2]int64 `json:"connects"`
+	// the newest connection of each side, ms after this relay started (0: none yet)
+	AConnectedMs int64 `json:"a_connected_ms"`
+	BConnectedMs int64 `json:"b_connected_ms"`
 }
 
 func (r *Relay) Stats() RelayStats {
@@ -159,7 +190,8 @@ func (r *Relay) Stats() RelayStats {
 		ABFrames: r.ab.Frames.Load(), ABBytes: r.ab.Bytes.Load(), ABWrites: r.ab.Writes.Load(), ABDropped: r.ab.Dropped.Load(),
 		BAFrames: r.ba.Frames.Load(), BABytes: r.ba.Bytes.Load(), BAWrites: r.ba.Writes.Load(), BADropped: r.ba.Dropped.Load(),
 		ABad: r.a.bad.Load(), BBad: r.b.bad.Load(),
-		Connects: [2]int64{r.a.connects.Load(), r.b.connects.Load()},
+		Connects:     [2]int64{r.a.connects.Load(), r.b.connects.Load()},
+		AConnectedMs: r.a.connectedMs.Load(), BConnectedMs: r.b.connectedMs.Load(),
 	}
 }
 
@@ -183,6 +215,7 @@ func cmdRelay(args []string) error {
 	}
 	lg := log.New(os.Stderr, "relay: ", log.LstdFlags|log.Lmicroseconds)
 	r := NewRelay(*na, *nb, lg.Printf)
+	go r.Keepalives(keepaliveEvery, nil)
 	for i, p := range []string{*a, *b} {
 		l, err := listenUnix(p)
 		if err != nil {

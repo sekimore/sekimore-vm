@@ -67,17 +67,24 @@ wire_run() {
     rsh spike-zone "sudo incus file push --create-dirs --mode 0755 /opt/spike/wire/wire-attack.py $_c/opt/wire/wire-attack.py" \
       || hres "wire.push.$_c" FAIL "incus file push wire-attack.py into $_c failed"
   done
-  wire_nested_pull
+  # relay.restart left wire a down (CABLE=vsock): its rows would only fail on the dead wire, so
+  # they are skipped while sandbox still does not reach gw-a (the gw VM's restart below brings
+  # the wire back, so the rows after it run)
+  _skip=
+  if [ "${CABLE_A_DOWN:-0}" = 1 ] && ! in_sandbox "ping -c 3 -W 1 -q 10.100.1.1" >/dev/null 2>&1; then
+    _skip="skipped: wire a down after relay.restart"
+  fi
+  if [ -n "$_skip" ]; then WIRE_NESTED=0; hres wire.nested.pull INFO "$_skip"; else wire_nested_pull; fi
   export WIRE_NESTED WIRE_TMP="$R/wire"
   WIRE_ALLOWED=pypi.org WIRE_DENIED=cloud.debian.org
   # shellcheck source=wire-check.sh
   . "$HERE/wire-check.sh"
-  wire_checks open
+  if [ -n "$_skip" ]; then hres wire.open INFO "$_skip (the attacks before the guard)"; else wire_checks open; fi
   for _x in a:1 b:2; do
     in_gw "bash /opt/spike/wire/wire-guard.sh enforce ${_x%:*} ${_x#*:} 02:5e:c0:00:0${_x#*:}:02" \
       || hres "wire.guard.${_x%:*}" FAIL "wire-guard.sh enforce ${_x%:*} failed"
   done
-  wire_checks guarded
+  if [ -n "$_skip" ]; then hres wire.guarded INFO "$_skip (the attacks with the guard)"; else wire_checks guarded; fi
 
   if [ "$CABLE" = vsock ]; then
     hres wire.spare INFO "not measured: CABLE=vsock has no spare NICs (a new wire would be a new vsock port and relay)"

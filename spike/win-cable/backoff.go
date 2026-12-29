@@ -8,7 +8,7 @@ import "time"
 // maxBackoff.
 const (
 	minBackoff = 100 * time.Millisecond
-	maxBackoff = 2 * time.Second
+	maxBackoff = time.Second
 	shortLived = time.Second
 )
 

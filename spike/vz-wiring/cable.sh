@@ -7,7 +7,8 @@
 #     built here for macOS) copies frames between the gw VM's end and the zone VM's.
 # The same measurements in both modes, so two runs on one Mac compare (cable.compare):
 #   idle.cpu, cable.ping.a/b, cable.tcp.* (iperf3 from sandbox/trusted to gw-a/gw-b's lan0);
-#   CABLE=vsock also relay.a.link, relay.b.link, relay.bad-frames and relay.restart.
+#   CABLE=vsock also relay.a.link, relay.b.link, relay.bad-frames, relay.restart and
+#   relay.restart.reconnect.
 # Uses run.sh's W R RESULTS TS PY KIT HERE and hres / note / alive / pid_of / is_ours / die,
 # mem.sh's mem_go, wire.sh's in_gw / in_sandbox / in_trusted.
 # shellcheck disable=SC2046,SC2086 # set -- $(...): the fields, split on purpose
@@ -18,6 +19,9 @@ CABLE_DUR=${CABLE_DUR:-10}
 CABLE_PINGS=${CABLE_PINGS:-200}
 # relay.restart: the wire must carry traffic again within this many seconds of the new relay
 CABLE_RESTART_MAX=${CABLE_RESTART_MAX:-10}
+# relay.restart.reconnect: each forwarder on the new relay within this many seconds of its start
+# (it saw the dead stream within ~1 s by its keepalive, then backs off at most 1 s)
+CABLE_RECONNECT_MAX=${CABLE_RECONNECT_MAX:-3}
 
 # cable_build: sekivm-cable for this Mac (the relay) and for the guests (linux/arm64), from
 # spike/win-cable with go (on PATH, else the one MEM=1 downloads). CABLE_HOST_BIN and
@@ -236,12 +240,18 @@ cable_bad() {
 
 # cable_restart: the relay of wire a killed (as a crash), started again: the forwarders redial
 # (on macOS through vfkit, which accepts the guest's connect first) and the wire carries traffic
-# again, the TAPs still in place
+# again, the TAPs still in place. vfkit closes a guest's stream only when the guest writes to the
+# dead relay; the gw VM's wire is quiet here (only sandbox pings), so its forwarder's keepalive
+# is what finds the dead stream. relay.restart.reconnect: when each side noticed and came back.
+# CABLE_A_DOWN=1 when wire a did not carry traffic again (wire.sh skips the wire a rows).
+# shellcheck disable=SC2034 # CABLE_A_DOWN: read by wire.sh
 cable_restart() {
+  CABLE_A_DOWN=0
   _p=$(pid_of relay-a)
   if ! is_ours "$_p" "sekivm-cable.* relay"; then hres relay.restart FAIL "no relay for wire a to kill"; return; fi
   set -- $(relay_stat a connects)
   _before=$1
+  _tk=$(now)
   kill -KILL "$_p" 2>/dev/null
   _i=0; while alive "$_p" && [ $_i -lt 20 ]; do sleep 0.1; _i=$((_i + 1)); done
   if in_sandbox "ping -c 2 -W 1 -q 10.100.1.1" >/dev/null 2>&1; then
@@ -249,8 +259,9 @@ cable_restart() {
     cable_relay_start a; return
   fi
   sleep 2   # the forwarders see the stream end and start backing off
+  rm -f "$W/run/relay-a.json"   # the old relay's counters
   _t0=$(now)
-  if ! cable_relay_start a; then hres relay.restart FAIL "the relay did not listen again: $(tail -n 1 "$W/run/relay-a.log")"; return; fi
+  if ! cable_relay_start a; then CABLE_A_DOWN=1; hres relay.restart FAIL "the relay did not listen again: $(tail -n 1 "$W/run/relay-a.log")"; return; fi
   _ok=; _n=0
   while [ "$(awk -v a="$_t0" -v b="$(now)" 'BEGIN { print (b - a < 60) }')" = 1 ]; do
     _n=$((_n + 1))
@@ -259,16 +270,65 @@ cable_restart() {
   _t1=$(now)
   _dt=$(awk -v a="$_t0" -v b="$_t1" 'BEGIN { printf "%.1f", b - a }')
   _mac=$(in_sandbox "cat /sys/class/net/eth0/address" 2>/dev/null | tr -d '\r\n')
-  sleep 1.2   # the relay writes its counters every second
+  # both ends on the new relay (the relay writes its counters every second)
+  _i=0
+  while [ "$(relay_stat a a_connected b_connected)" != "true true" ] && [ $_i -lt 10 ]; do sleep 1; _i=$((_i + 1)); done
+  sleep 1.2
   set -- $(relay_stat a a_connected b_connected connects)
-  _d="relay of wire a killed (KILL): no ping while it was down; restarted: sandbox reaches gw-a again ${_dt}s after the new relay started ($_n tries over ssh); both ends again: gw $1, zone $2 (connects gw/zone: old relay $_before, new $3); sandbox eth0 ${_mac:-?}"
+  _ga=$1 _za=$2 _cn=$3
+  _d="relay of wire a killed (KILL): no ping while it was down; restarted: sandbox reaches gw-a again ${_dt}s after the new relay started ($_n tries over ssh); both ends again: gw $_ga, zone $_za (connects gw/zone: old relay $_before, new $_cn); sandbox eth0 ${_mac:-?}"
   if [ -n "$_ok" ] && [ "$(awk -v d="$_dt" -v m="$CABLE_RESTART_MAX" 'BEGIN { print (d <= m) }')" = 1 ] && [ "$_mac" = 02:5e:c0:00:01:02 ]; then
     hres relay.restart PASS "$_d (limit ${CABLE_RESTART_MAX}s)"
   elif [ -n "$_ok" ]; then
     hres relay.restart FAIL "$_d (limit ${CABLE_RESTART_MAX}s, eth0 want 02:5e:c0:00:01:02)"
   else
-    hres relay.restart FAIL "sandbox does not reach gw-a within 60s of the new relay; gw $1, zone $2 connected (connects gw/zone: old relay $_before, new $3); sandbox eth0 ${_mac:-?}"
+    CABLE_A_DOWN=1
+    hres relay.restart FAIL "sandbox does not reach gw-a within 60s of the new relay; gw $_ga, zone $_za connected (connects gw/zone: old relay $_before, new $_cn); sandbox eth0 ${_mac:-?}; $(cable_restart_diag)"
   fi
+  cable_reconnect
+}
+
+# cable_fwd_state <gw|zone>: that VM's forwarder state line for wire a
+cable_fwd_state() {
+  case $1 in
+    gw) in_gw "cat /run/sekivm/fwd-wire-a.state" 2>/dev/null ;;
+    *) rsh spike-zone "cat /run/sekivm/fwd-wire-a.state" 2>/dev/null ;;
+  esac | head -n 1 | tr -d '\r'
+}
+
+# cable_restart_diag: each forwarder's state and last log lines, the new relay's log
+cable_restart_diag() {
+  for _v in gw zone; do
+    case $_v in
+      gw) _j=$(in_gw "journalctl -u sekivm-fwd@wire-a -n 4 --no-pager -o cat" 2>&1) ;;
+      *) _j=$(rsh spike-zone "sudo journalctl -u sekivm-fwd@wire-a -n 4 --no-pager -o cat" 2>&1) ;;
+    esac
+    printf '%s forwarder: %s; log: %s; ' "$_v" "$(cable_fwd_state "$_v")" "$(echo "$_j" | tr '\n' '|' | cut -c1-300)"
+  done
+  printf 'relay-a.log: %s' "$(tail -n 4 "$W/run/relay-a.log" 2>/dev/null | tr '\n' '|' | cut -c1-300)"
+}
+
+# cable_reconnect: per side, from the new relay's counters (one clock: ms after it started) and the
+# forwarder's last_down_ms (how long it had no stream): when it saw the stream end after the kill,
+# and when it was on the new relay. Each must be back within CABLE_RECONNECT_MAX.
+cable_reconnect() {
+  set -- $(relay_stat a a_connected_ms b_connected_ms)
+  _cms_gw=$1 _cms_zone=$2
+  _d=; _bad=
+  for _v in gw zone; do
+    _cms=$_cms_gw; [ "$_v" = zone ] && _cms=$_cms_zone
+    _st=$(cable_fwd_state "$_v")
+    _down=$(echo "$_st" | sed -n 's/.* last_down_ms=\([0-9]*\).*/\1/p')
+    _to=$(echo "$_st" | sed -n 's/.* timeouts=\([0-9]*\).*/\1/p')
+    case "$_cms" in ''|*[!0-9]*|0) _d="$_d $_v: not on the new relay ($_st);"; _bad=1; continue ;; esac
+    # stream end, in seconds after the kill: (relay start - kill) + connect - outage
+    _seen=$(awk -v k="$_tk" -v s="$_t0" -v c="$_cms" -v o="${_down:-x}" 'BEGIN { if (o == "x") print "?"; else printf "%.1f", s - k + c / 1000 - o / 1000 }')
+    _back=$(awk -v c="$_cms" 'BEGIN { printf "%.2f", c / 1000 }')
+    _d="$_d $_v: saw the stream end ${_seen}s after the kill, on the new relay ${_back}s after it started (no stream for $(awk -v o="${_down:-0}" 'BEGIN { printf "%.1f", o / 1000 }')s, idle timeouts ${_to:-?});"
+    [ "$(awk -v c="$_cms" -v m="$CABLE_RECONNECT_MAX" 'BEGIN { print (c / 1000 <= m) }')" = 1 ] || _bad=1
+  done
+  if [ -z "$_bad" ]; then hres relay.restart.reconnect PASS "${_d# } (limit ${CABLE_RECONNECT_MAX}s)"
+  else hres relay.restart.reconnect FAIL "${_d# } (limit ${CABLE_RECONNECT_MAX}s)"; fi
 }
 
 # cable_compare: this run's numbers next to a socketpair run's from the same Mac
