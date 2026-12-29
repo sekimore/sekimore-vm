@@ -41,7 +41,6 @@ fn start(d: &std::path::Path) -> (Wire, [PathBuf; 2]) {
     (w, p)
 }
 
-#[test]
 fn a_wire_listens_carries_frames_and_removes_its_sockets() {
     let d = dir("w");
     // a stale socket file from a crashed run is replaced
@@ -116,6 +115,19 @@ fn dropping_a_wire_stops_it() {
 /// Readers wake every `tick` (a read timeout) to notice a stop; on Windows that is how a reader
 /// learns it, so a timeout between two halves of a frame, or while idle, must lose nothing.
 #[test]
+fn tmp_repeat_read_timeouts() {
+    for _ in 0..50 {
+        read_timeouts_mid_frame_and_while_idle_lose_nothing();
+    }
+}
+
+#[test]
+fn tmp_repeat_wire_carries() {
+    for _ in 0..20 {
+        a_wire_listens_carries_frames_and_removes_its_sockets();
+    }
+}
+
 fn read_timeouts_mid_frame_and_while_idle_lose_nothing() {
     let d = dir("t");
     let p = [d.join("gw.sock_1024"), d.join("zone.sock_1024")];
