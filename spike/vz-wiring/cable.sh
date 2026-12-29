@@ -400,13 +400,15 @@ sbx_ns() { rsh spike-zone "sudo sh -c $(_q "nsenter -t \$(incus query /1.0/insta
 # gwa_ns <cmd>: a command as root in gw-a's network namespace
 gwa_ns() { in_gw "bash /opt/spike/wire/gwns.sh a $1"; }
 
-# mtu_set <mtu>: wire a's MTU on both ends (sandbox's eth0, gw-a's lan0); prints "<sandbox> <gw-a>"
-# as read back
+# mtu_set <mtu>: wire a's MTU on both ends (sandbox's eth0, gw-a's lan0); MTU_GOT is "<sandbox>
+# <gw-a>" as read back, MTU_ERR what the two commands said
 mtu_set() {
-  sbx_ns "ip link set dev eth0 mtu $1" >/dev/null 2>&1
-  gwa_ns "ip link set dev lan0 mtu $1" >/dev/null 2>&1
-  echo "$(sbx_ns "cat /sys/class/net/eth0/mtu" 2>/dev/null | tr -d '\r\n') $(gwa_ns "cat /sys/class/net/lan0/mtu" 2>/dev/null | tr -d '\r\n')"
+  MTU_ERR=$( { sbx_ns "ip link set dev eth0 mtu $1"; gwa_ns "ip link set dev lan0 mtu $1"; } 2>&1 | tr '\n' ' ' | cut -c1-200)
+  # ip, not /sys: nsenter -n keeps the VM's own sysfs, which shows the VM's netns
+  MTU_GOT="$(sbx_ns "ip -o link show dev eth0" 2>/dev/null | link_mtu) $(gwa_ns "ip -o link show dev lan0" 2>/dev/null | link_mtu)"
 }
+# link_mtu: the mtu field of "ip -o link show" ("?" if none)
+link_mtu() { awk '{ for (i = 1; i < NF; i++) if ($i == "mtu") m = $(i + 1) } END { print (m == "" ? "?" : m) }'; }
 
 # mtu_iperf <mtu> <key> <what> [iperf3 flags]: one iperf3 run from sandbox to gw-a's lan0; a row
 # cable.mtu.<mtu>.<key> with the rate, the retransmits and the host processes' CPU, total and per
@@ -467,9 +469,9 @@ cable_mtu_sweep() {
   mtu_gw_rules
   _tab=
   for _m in $CABLE_MTUS; do
-    set -- $(mtu_set "$_m")
+    mtu_set "$_m"; set -- $MTU_GOT
     if [ "${1:-}" != "$_m" ] || [ "${2:-}" != "$_m" ]; then
-      hres "cable.mtu.$_m" FAIL "MTU not set on both ends: sandbox eth0 ${1:-?}, gw-a lan0 ${2:-?}"
+      hres "cable.mtu.$_m" FAIL "MTU not set on both ends: sandbox eth0 ${1:-?}, gw-a lan0 ${2:-?}${MTU_ERR:+: $MTU_ERR}"
       _tab="$_tab | $_m: not set"
       continue
     fi
@@ -490,7 +492,7 @@ cable_mtu_sweep() {
     mtu_gw "$_m"
     _tab="$_tab | $_m: up $_up Mbit/s (retr $_rt, cpu $_upg%/Gbit/s), down $_dn, cpu ${_c5}% at ${_r5} Mbit/s"
   done
-  set -- $(mtu_set "$CABLE_MTU")
+  mtu_set "$CABLE_MTU"; set -- $MTU_GOT
   _r=INFO; [ "${1:-}" = "$CABLE_MTU" ] && [ "${2:-}" = "$CABLE_MTU" ] || _r=FAIL
   hres cable.mtu.table $_r "wire a (sandbox -> gw-a, CABLE=vsock; cpu: vfkit, VM processes and relays, % of one CPU)${_tab}; back at MTU $CABLE_MTU: sandbox ${1:-?}, gw-a ${2:-?}"
 }
