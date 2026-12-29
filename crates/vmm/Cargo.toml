@@ -1,0 +1,16 @@
+[package]
+name = "sekimore-vm-vmm"
+description = "The VMM adapter of sekimore-vm: a trait, OpenVMM on Windows, a stub elsewhere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }

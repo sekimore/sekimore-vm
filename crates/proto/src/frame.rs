@@ -1,0 +1,174 @@
+//! The cable's framing: each Ethernet frame is a 4-byte big-endian length, then the frame (qemu's
+//! "stream" netdev format). A stream carries frames back to back; one read is not one frame.
+//!
+//! A length outside [`MIN_FRAME`]..=[`MAX_FRAME`] means the peer is broken or hostile. The stream
+//! cannot be resynchronised, so the reader must close the connection.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+
+pub const HDR_LEN: usize = 4;
+/// An Ethernet header with no payload.
+pub const MIN_FRAME: usize = 14;
+/// A TAP device with MTU 65521 (65535 minus the 14-byte header).
+pub const MAX_FRAME: usize = 65535;
+
+#[derive(Debug)]
+pub enum FrameError {
+    /// The length field is outside [`MIN_FRAME`]..=[`MAX_FRAME`].
+    Length(u32),
+    Io(io::Error),
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FrameError::Length(n) => {
+                write!(f, "frame length {n} outside [{MIN_FRAME}, {MAX_FRAME}]")
+            }
+            FrameError::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+impl From<io::Error> for FrameError {
+    fn from(e: io::Error) -> Self {
+        FrameError::Io(e)
+    }
+}
+
+/// Reads one frame into `buf` and returns the frame without its header. `Ok(None)` is a clean
+/// end of stream before a header; an end inside a frame is `UnexpectedEof`.
+pub fn read_frame<'a, R: Read>(
+    r: &mut R,
+    buf: &'a mut [u8; MAX_FRAME],
+) -> Result<Option<&'a [u8]>, FrameError> {
+    let mut h = [0u8; HDR_LEN];
+    let mut got = 0;
+    while got < HDR_LEN {
+        match r.read(&mut h[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let n = u32::from_be_bytes(h);
+    if (n as usize) < MIN_FRAME || n as usize > MAX_FRAME {
+        return Err(FrameError::Length(n));
+    }
+    let f = &mut buf[..n as usize];
+    r.read_exact(f)?;
+    Ok(Some(f))
+}
+
+/// Writes one frame with its header. Refuses a frame the reader would refuse.
+pub fn write_frame<W: Write>(w: &mut W, frame: &[u8]) -> Result<(), FrameError> {
+    if frame.len() < MIN_FRAME || frame.len() > MAX_FRAME {
+        return Err(FrameError::Length(frame.len() as u32));
+    }
+    let mut out = Vec::with_capacity(HDR_LEN + frame.len());
+    append_frame(&mut out, frame);
+    w.write_all(&out)?;
+    Ok(())
+}
+
+/// Appends header and frame to `dst` (a batch of frames written at once).
+pub fn append_frame(dst: &mut Vec<u8>, frame: &[u8]) {
+    dst.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+    dst.extend_from_slice(frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A reader that returns at most `step` bytes per read, as a stream socket may.
+    struct Chop<R> {
+        r: R,
+        step: usize,
+    }
+
+    impl<R: Read> Read for Chop<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.step);
+            self.r.read(&mut buf[..n])
+        }
+    }
+
+    fn frame(n: usize, fill: u8) -> Vec<u8> {
+        vec![fill; n]
+    }
+
+    #[test]
+    fn frames_round_trip_back_to_back_and_split_at_any_offset() {
+        let frames = [frame(MIN_FRAME, 1), frame(1500, 2), frame(MAX_FRAME, 3)];
+        let mut s = Vec::new();
+        for f in &frames {
+            append_frame(&mut s, f);
+        }
+        for step in [1, 3, 4, 5, 7, 1500, 1 << 20] {
+            let mut r = Chop {
+                r: Cursor::new(&s),
+                step,
+            };
+            let mut buf = Box::new([0u8; MAX_FRAME]);
+            for f in &frames {
+                let got = read_frame(&mut r, &mut buf).unwrap().unwrap();
+                assert_eq!(got, &f[..], "step {step}");
+            }
+            assert!(read_frame(&mut r, &mut buf).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn lengths_outside_the_bounds_are_refused() {
+        let mut buf = Box::new([0u8; MAX_FRAME]);
+        for n in [0u32, 1, 13, 65536, u32::MAX] {
+            let mut s = n.to_be_bytes().to_vec();
+            s.extend(vec![0u8; 64]);
+            match read_frame(&mut Cursor::new(s), &mut buf) {
+                Err(FrameError::Length(x)) => assert_eq!(x, n),
+                other => panic!("{n}: {other:?}"),
+            }
+        }
+        for n in [14u32, 65535] {
+            let mut s = n.to_be_bytes().to_vec();
+            s.extend(vec![0u8; n as usize]);
+            assert!(read_frame(&mut Cursor::new(s), &mut buf).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn a_stream_that_ends_inside_a_frame_is_an_error() {
+        let mut buf = Box::new([0u8; MAX_FRAME]);
+        // inside the header
+        let e = read_frame(&mut Cursor::new(vec![0u8, 0]), &mut buf).unwrap_err();
+        assert!(matches!(e, FrameError::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        // inside the frame
+        let mut s = 100u32.to_be_bytes().to_vec();
+        s.extend([0u8; 50]);
+        let e = read_frame(&mut Cursor::new(s), &mut buf).unwrap_err();
+        assert!(matches!(e, FrameError::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+
+    #[test]
+    fn write_frame_refuses_what_read_frame_would_refuse() {
+        let mut out = Vec::new();
+        assert!(matches!(
+            write_frame(&mut out, &[0u8; 13]),
+            Err(FrameError::Length(13))
+        ));
+        assert!(matches!(
+            write_frame(&mut out, &vec![0u8; MAX_FRAME + 1]),
+            Err(FrameError::Length(_))
+        ));
+        assert!(out.is_empty());
+        write_frame(&mut out, &[7u8; 20]).unwrap();
+        assert_eq!(&out[..4], &20u32.to_be_bytes());
+    }
+}

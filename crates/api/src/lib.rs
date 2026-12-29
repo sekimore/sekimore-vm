@@ -1,0 +1,168 @@
+//! REST types of the sekimore-vm runtime: what the daemon answers on its per-user AF_UNIX socket.
+//! JSON over HTTP/1.1. Shared by the CLI and other clients.
+//!
+//! Endpoints (provisional, version 1):
+//!
+//! | Method | Path | Answer |
+//! |---|---|---|
+//! | GET | `/v1/status` | [`Status`] |
+//! | POST | `/v1/up` | [`Status`] once both VMs answer on their control channel |
+//! | POST | `/v1/down` | [`Status`]; the daemon exits after answering |
+//!
+//! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
+
+use serde::{Deserialize, Serialize};
+
+pub const PATH_STATUS: &str = "/v1/status";
+pub const PATH_UP: &str = "/v1/up";
+pub const PATH_DOWN: &str = "/v1/down";
+
+/// The state of one VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VmState {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+}
+
+impl VmState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VmState::Stopped => "stopped",
+            VmState::Starting => "starting",
+            VmState::Running => "running",
+            VmState::Stopping => "stopping",
+            VmState::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmStatus {
+    /// `gw` or `zone`.
+    pub name: String,
+    pub state: VmState,
+    /// The openvmm process, while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The guest answered on its control channel just now.
+    pub ctl: bool,
+    /// Why the VM failed, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub disk: String,
+    /// The serial console's log file.
+    pub console: String,
+}
+
+/// One wire: a cable between the gw VM and the zone VM, carried by a relay on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireStatus {
+    /// `a` or `b`.
+    pub name: String,
+    /// The vsock port both guests' forwarders connect to.
+    pub port: u32,
+    /// The relay process runs.
+    pub relay: bool,
+    /// The gw VM's end is connected to the relay.
+    pub gw: bool,
+    /// The zone VM's end is connected to the relay.
+    pub zone: bool,
+    /// Frames carried gw to zone and zone to gw.
+    pub frames: [u64; 2],
+    /// Frames dropped (the other end not connected), gw to zone and zone to gw.
+    pub dropped: [u64; 2],
+    /// Malformed frames (a length outside 14..=65535), from gw and from zone. Each closes that end.
+    pub bad: [u64; 2],
+}
+
+impl WireStatus {
+    pub fn linked(&self) -> bool {
+        self.relay && self.gw && self.zone
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub version: String,
+    /// The pinned openvmm commit the daemon starts.
+    pub openvmm_commit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    /// `None` when no daemon runs (the CLI fills in stopped VMs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonInfo>,
+    pub vms: Vec<VmStatus>,
+    pub wires: Vec<WireStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn states_are_lowercase_words() {
+        for s in [
+            VmState::Stopped,
+            VmState::Starting,
+            VmState::Running,
+            VmState::Stopping,
+            VmState::Failed,
+        ] {
+            let j = serde_json::to_string(&s).unwrap();
+            assert_eq!(j, format!("\"{}\"", s.as_str()));
+            assert_eq!(serde_json::from_str::<VmState>(&j).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn status_round_trips_and_omits_empty_fields() {
+        let st = Status {
+            daemon: None,
+            vms: vec![VmStatus {
+                name: "gw".into(),
+                state: VmState::Stopped,
+                pid: None,
+                ctl: false,
+                error: None,
+                disk: "d".into(),
+                console: "c".into(),
+            }],
+            wires: vec![],
+        };
+        let j = serde_json::to_string(&st).unwrap();
+        assert!(!j.contains("pid") && !j.contains("error") && !j.contains("daemon"));
+        assert_eq!(serde_json::from_str::<Status>(&j).unwrap(), st);
+    }
+
+    #[test]
+    fn a_wire_is_linked_only_with_the_relay_and_both_ends() {
+        let mut w = WireStatus {
+            name: "a".into(),
+            port: 1024,
+            relay: true,
+            gw: true,
+            zone: true,
+            frames: [0; 2],
+            dropped: [0; 2],
+            bad: [0; 2],
+        };
+        assert!(w.linked());
+        w.zone = false;
+        assert!(!w.linked());
+        w.zone = true;
+        w.relay = false;
+        assert!(!w.linked());
+    }
+}

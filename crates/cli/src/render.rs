@@ -1,0 +1,174 @@
+//! The CLI's text: one line per VM and one per wire, results only. `-v` adds the details.
+
+use std::fmt::Write;
+
+use sekimore_vm_api::{Status, VmState, VmStatus, WireStatus};
+
+fn vm_line(v: &VmStatus) -> String {
+    let mut s = format!("{:<5} {:<8}", v.name, v.state.as_str());
+    if let Some(pid) = v.pid {
+        let _ = write!(s, " pid {pid}");
+    }
+    if matches!(v.state, VmState::Running | VmState::Starting) {
+        s.push_str(if v.ctl { "  ctl ok" } else { "  ctl -" });
+    }
+    if let (VmState::Failed, Some(e)) = (v.state, &v.error) {
+        let _ = write!(s, "  {e}");
+    }
+    s.trim_end().to_string()
+}
+
+fn wire_word(w: &WireStatus) -> &'static str {
+    match (w.relay, w.gw, w.zone) {
+        (false, _, _) => "down",
+        (true, true, true) => "linked",
+        (true, true, false) => "gw only",
+        (true, false, true) => "zone only",
+        (true, false, false) => "waiting",
+    }
+}
+
+fn wire_line(w: &WireStatus) -> String {
+    let mut s = format!("wire {}  {}", w.name, wire_word(w));
+    let bad = w.bad[0] + w.bad[1];
+    if bad > 0 {
+        let _ = write!(s, "  bad frames {bad}");
+    }
+    s
+}
+
+pub fn render(st: &Status, verbose: bool) -> String {
+    let mut out = String::new();
+    if verbose {
+        match &st.daemon {
+            Some(d) => {
+                let _ = writeln!(
+                    out,
+                    "daemon pid {}  version {}  openvmm {}",
+                    d.pid, d.version, d.openvmm_commit
+                );
+            }
+            None => out.push_str("daemon not running\n"),
+        }
+    }
+    for v in &st.vms {
+        out.push_str(&vm_line(v));
+        out.push('\n');
+        if verbose {
+            let _ = writeln!(out, "  disk {}", v.disk);
+            let _ = writeln!(out, "  console {}", v.console);
+        }
+    }
+    for w in &st.wires {
+        out.push_str(&wire_line(w));
+        out.push('\n');
+        if verbose {
+            let _ = writeln!(
+                out,
+                "  vsock {}  frames gw>zone {} zone>gw {}  dropped {} {}  bad {} {}",
+                w.port, w.frames[0], w.frames[1], w.dropped[0], w.dropped[1], w.bad[0], w.bad[1]
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm(
+        name: &str,
+        state: VmState,
+        pid: Option<u32>,
+        ctl: bool,
+        error: Option<&str>,
+    ) -> VmStatus {
+        VmStatus {
+            name: name.into(),
+            state,
+            pid,
+            ctl,
+            error: error.map(String::from),
+            disk: format!("/d/{name}/disk.raw"),
+            console: format!("/l/{name}-com1.log"),
+        }
+    }
+
+    fn wire(name: &str, port: u32, relay: bool, gw: bool, zone: bool, bad: [u64; 2]) -> WireStatus {
+        WireStatus {
+            name: name.into(),
+            port,
+            relay,
+            gw,
+            zone,
+            frames: [5, 6],
+            dropped: [0, 1],
+            bad,
+        }
+    }
+
+    #[test]
+    fn running_is_one_line_per_vm_and_per_wire() {
+        let st = Status {
+            daemon: None,
+            vms: vec![
+                vm("gw", VmState::Running, Some(4242), true, None),
+                vm("zone", VmState::Running, Some(4250), false, None),
+            ],
+            wires: vec![
+                wire("a", 1024, true, true, true, [0, 0]),
+                wire("b", 1026, true, false, true, [0, 2]),
+            ],
+        };
+        assert_eq!(
+            render(&st, false),
+            "gw    running  pid 4242  ctl ok\n\
+             zone  running  pid 4250  ctl -\n\
+             wire a  linked\n\
+             wire b  zone only  bad frames 2\n"
+        );
+    }
+
+    #[test]
+    fn stopped_and_failed() {
+        let st = Status {
+            daemon: None,
+            vms: vec![
+                vm("gw", VmState::Stopped, None, false, None),
+                vm(
+                    "zone",
+                    VmState::Failed,
+                    None,
+                    false,
+                    Some("openvmm exited with 1"),
+                ),
+            ],
+            wires: vec![wire("a", 1024, false, true, true, [0, 0])],
+        };
+        assert_eq!(
+            render(&st, false),
+            "gw    stopped\nzone  failed    openvmm exited with 1\nwire a  down\n"
+        );
+    }
+
+    #[test]
+    fn verbose_adds_the_daemon_paths_and_counters() {
+        let st = Status {
+            daemon: Some(sekimore_vm_api::DaemonInfo {
+                pid: 7,
+                version: "0.1.0".into(),
+                openvmm_commit: "22d0ffd".into(),
+            }),
+            vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
+            wires: vec![wire("a", 1024, true, false, false, [0, 0])],
+        };
+        let out = render(&st, true);
+        assert_eq!(
+            out,
+            "daemon pid 7  version 0.1.0  openvmm 22d0ffd\n\
+             gw    starting pid 1  ctl -\n  disk /d/gw/disk.raw\n  console /l/gw-com1.log\n\
+             wire a  waiting\n  vsock 1024  frames gw>zone 5 zone>gw 6  dropped 0 1  bad 0 0\n"
+        );
+    }
+}

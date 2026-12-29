@@ -1,0 +1,267 @@
+//! OpenVMM (`openvmm.exe`), the Windows adapter. One process per VM, started as the user.
+//!
+//! - UEFI (mu_msvm firmware), `--no-vmbus`: PCIe and virtio only, every device on its own root
+//!   port of one root complex (the layout spike/win-cable ran).
+//! - vsock: the guest's connect to host port P becomes a connect to the AF_UNIX socket
+//!   `<vsock>_<P>`; the host reaches guest port P through `<vsock>` (hybrid vsock).
+//! - Guest poweroff or reset ends the process (`--guest-*-action exit`), so the owner notices.
+//! - stdin is held open and never closed: OpenVMM's REPL reads it and quits the VM at EOF. It is
+//!   also how [`VmProcess::quit`] asks it to quit.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+
+use crate::{pin, Verified, VmProcess, VmSpec, Vmm, VmmError};
+
+/// A path in an OpenVMM argument. OpenVMM splits its option values at `,` (`file:<path>,ro`), so a
+/// path with a comma would be misread: refuse it.
+fn arg_path<'a>(p: &'a Path, what: &str) -> Result<&'a str, VmmError> {
+    let s = p.to_str().ok_or_else(|| {
+        VmmError::Spec(format!(
+            "the {what} path is not valid Unicode: {}",
+            p.display()
+        ))
+    })?;
+    if s.contains(',') {
+        return Err(VmmError::Spec(format!(
+            "the {what} path has a comma, which openvmm cannot take: {s}"
+        )));
+    }
+    Ok(s)
+}
+
+fn valid_mac(m: &str) -> bool {
+    let parts: Vec<&str> = m.split(':').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The command line for `spec`.
+pub fn args(spec: &VmSpec) -> Result<Vec<String>, VmmError> {
+    if spec.disks.is_empty() {
+        return Err(VmmError::Spec(format!("{}: no disk", spec.name)));
+    }
+    let mut a: Vec<String> = vec![
+        "--uefi".into(),
+        format!(
+            "firmware={},default_boot_always_attempt",
+            arg_path(&spec.firmware, "firmware")?
+        ),
+        "--no-vmbus".into(),
+        "-p".into(),
+        spec.cpus.max(1).to_string(),
+        "-m".into(),
+        spec.mem.clone(),
+        "--pcie-root-complex".into(),
+        "rc0".into(),
+    ];
+    for i in 0..spec.disks.len() {
+        a.extend(["--pcie-root-port".into(), format!("rc0:rp{i}")]);
+    }
+    a.extend(["--pcie-root-port".into(), "rc0:vsock".into()]);
+    if spec.nic_mac.is_some() {
+        a.extend(["--pcie-root-port".into(), "rc0:net".into()]);
+    }
+    for (i, d) in spec.disks.iter().enumerate() {
+        let p = arg_path(d, "disk")?;
+        let ro = if p.to_ascii_lowercase().ends_with(".iso") {
+            ",ro"
+        } else {
+            ""
+        };
+        a.extend([
+            "--virtio-blk".into(),
+            format!("file:{p}{ro},pcie_port=rp{i}"),
+        ]);
+    }
+    a.extend([
+        "--virtio-vsock-path".into(),
+        arg_path(&spec.vsock, "vsock")?.into(),
+        "--virtio-vsock-bus".into(),
+        "pcie:vsock".into(),
+    ]);
+    if let Some(mac) = &spec.nic_mac {
+        if !valid_mac(mac) {
+            return Err(VmmError::Spec(format!("{}: not a MAC: {mac}", spec.name)));
+        }
+        a.extend([
+            "--virtio-net".into(),
+            format!("mac={}:pcie_port=net:consomme", mac.replace(':', "-")),
+        ]);
+    }
+    a.extend([
+        "--com1".into(),
+        format!("file={}", arg_path(&spec.console, "console")?),
+        "--guest-shutdown-action".into(),
+        "exit".into(),
+        "--guest-reset-action".into(),
+        "exit".into(),
+    ]);
+    Ok(a)
+}
+
+pub struct OpenVmm {
+    exe: PathBuf,
+    pin: pin::Pin,
+    target: String,
+}
+
+impl OpenVmm {
+    pub fn new(exe: PathBuf) -> OpenVmm {
+        OpenVmm {
+            exe,
+            pin: pin::openvmm(),
+            target: pin::host_target(),
+        }
+    }
+
+    pub fn commit(&self) -> &str {
+        &self.pin.commit
+    }
+}
+
+impl Vmm for OpenVmm {
+    fn verify(&self) -> Result<Verified, VmmError> {
+        Ok(self.pin.verify(&self.target, &self.exe)?)
+    }
+
+    fn start(
+        &self,
+        verified: &Verified,
+        spec: &VmSpec,
+        log: &Path,
+    ) -> Result<Box<dyn VmProcess>, VmmError> {
+        let argv = args(spec)?;
+        for d in &spec.disks {
+            if !d.is_file() {
+                return Err(VmmError::Spec(format!(
+                    "{}: no disk at {}",
+                    spec.name,
+                    d.display()
+                )));
+            }
+        }
+        let open = |ext: &str| {
+            let p = log.with_extension(ext);
+            File::create(&p).map_err(|e| VmmError::Io(p, e))
+        };
+        let (out, err) = (open("out")?, open("err")?);
+        let mut cmd = Command::new(&verified.path);
+        cmd.args(&argv)
+            .stdin(Stdio::piped())
+            .stdout(out)
+            .stderr(err);
+        no_window(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| VmmError::Io(verified.path.clone(), e))?;
+        let stdin = child.stdin.take();
+        Ok(Box::new(OpenVmmProcess { child, stdin }))
+    }
+}
+
+#[cfg(windows)]
+fn no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn no_window(_: &mut Command) {}
+
+struct OpenVmmProcess {
+    child: Child,
+    /// Held open: OpenVMM's REPL quits the VM when its stdin reaches EOF.
+    stdin: Option<ChildStdin>,
+}
+
+impl VmProcess for OpenVmmProcess {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        Ok(self.child.try_wait()?.map(|s| s.code().unwrap_or(-1)))
+    }
+
+    fn quit(&mut self) -> io::Result<()> {
+        match self.stdin.as_mut() {
+            Some(s) => {
+                s.write_all(b"quit\n")?;
+                s.flush()
+            }
+            None => Err(io::Error::other("openvmm's stdin is closed")),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()?;
+        self.child.wait().map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> VmSpec {
+        VmSpec {
+            name: "zone".into(),
+            firmware: PathBuf::from(r"C:\fw\MSVM.fd"),
+            disks: vec![
+                PathBuf::from(r"C:\vm\disk.raw"),
+                PathBuf::from(r"C:\vm\seed.ISO"),
+            ],
+            mem: "6G".into(),
+            cpus: 4,
+            vsock: PathBuf::from(r"C:\run\zone.sock"),
+            nic_mac: Some("02:5e:c0:00:00:01".into()),
+            console: PathBuf::from(r"C:\r\com1.log"),
+        }
+    }
+
+    // the spike's TestVmSpecArgs (UEFI boot), ported
+    #[test]
+    fn the_command_line_is_the_one_the_spike_ran() {
+        let got = args(&spec()).unwrap().join(" ");
+        for want in [
+            r"--uefi firmware=C:\fw\MSVM.fd,default_boot_always_attempt --no-vmbus -p 4 -m 6G --pcie-root-complex rc0",
+            "--pcie-root-port rc0:rp0 --pcie-root-port rc0:rp1 --pcie-root-port rc0:vsock --pcie-root-port rc0:net",
+            r"--virtio-blk file:C:\vm\disk.raw,pcie_port=rp0 --virtio-blk file:C:\vm\seed.ISO,ro,pcie_port=rp1",
+            r"--virtio-vsock-path C:\run\zone.sock --virtio-vsock-bus pcie:vsock",
+            "--virtio-net mac=02-5e-c0-00-00-01:pcie_port=net:consomme",
+            r"--com1 file=C:\r\com1.log --guest-shutdown-action exit --guest-reset-action exit",
+        ] {
+            assert!(got.contains(want), "args lack {want:?}:\n{got}");
+        }
+    }
+
+    #[test]
+    fn no_nic_unless_asked() {
+        let mut s = spec();
+        s.nic_mac = None;
+        let got = args(&s).unwrap().join(" ");
+        assert!(
+            !got.contains("rc0:net") && !got.contains("--virtio-net"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn paths_with_a_comma_and_bad_macs_are_refused() {
+        let mut s = spec();
+        s.disks[0] = PathBuf::from(r"C:\a,b\disk.raw");
+        assert!(matches!(args(&s), Err(VmmError::Spec(_))));
+        let mut s = spec();
+        s.nic_mac = Some("02:5e:c0:00:00".into());
+        assert!(matches!(args(&s), Err(VmmError::Spec(_))));
+        let mut s = spec();
+        s.disks.clear();
+        assert!(matches!(args(&s), Err(VmmError::Spec(_))));
+    }
+}

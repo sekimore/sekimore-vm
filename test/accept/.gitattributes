@@ -1,0 +1,2 @@
+# PowerShell 5.1 reads LF fine; keep one line ending on every checkout.
+* text=auto eol=lf

@@ -1,0 +1,17 @@
+[package]
+name = "sekimore-vm"
+description = "sekimore-vm: the CLI and the daemon, one binary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sekimore-vm"
+path = "src/main.rs"
+
+[dependencies]
+sekimore-vm-api.workspace = true
+sekimore-vm-service.workspace = true
+serde_json.workspace = true

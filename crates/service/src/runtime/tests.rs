@@ -1,0 +1,390 @@
+use super::*;
+use crate::config::WireDef;
+use crate::relay::RelayStats;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+
+#[derive(Default)]
+struct ProcState {
+    exited: Option<i32>,
+    quit: bool,
+    killed: bool,
+    /// The process exits when asked to quit.
+    exits_on_quit: bool,
+}
+
+struct FakeProc {
+    pid: u32,
+    st: Arc<StdMutex<ProcState>>,
+}
+
+impl sekimore_vm_vmm::VmProcess for FakeProc {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+    fn try_wait(&mut self) -> io::Result<Option<i32>> {
+        Ok(self.st.lock().unwrap().exited)
+    }
+    fn quit(&mut self) -> io::Result<()> {
+        let mut s = self.st.lock().unwrap();
+        s.quit = true;
+        if s.exits_on_quit {
+            s.exited = Some(0);
+        }
+        Ok(())
+    }
+    fn kill(&mut self) -> io::Result<()> {
+        let mut s = self.st.lock().unwrap();
+        s.killed = true;
+        s.exited.get_or_insert(1);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct World {
+    calls: Vec<String>,
+    procs: Vec<(String, Arc<StdMutex<ProcState>>)>,
+    /// exec "true" answers after this many probes per VM
+    ctl_after: usize,
+    probes: std::collections::HashMap<String, usize>,
+    verify_error: Option<String>,
+    /// this VM's openvmm exits during boot
+    crash_on_boot: Option<String>,
+    relay_exits: bool,
+    /// guests power off when asked
+    poweroff_works: bool,
+    quit_works: bool,
+    never_ctl: bool,
+}
+
+#[derive(Clone)]
+struct Fake(Arc<StdMutex<World>>);
+
+impl Fake {
+    fn new(f: impl FnOnce(&mut World)) -> Fake {
+        let mut w = World {
+            poweroff_works: true,
+            quit_works: true,
+            ..Default::default()
+        };
+        f(&mut w);
+        Fake(Arc::new(StdMutex::new(w)))
+    }
+    fn w(&self) -> std::sync::MutexGuard<'_, World> {
+        self.0.lock().unwrap()
+    }
+    fn proc(&self, name: &str) -> Arc<StdMutex<ProcState>> {
+        self.w()
+            .procs
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .unwrap()
+            .1
+            .clone()
+    }
+    fn calls(&self) -> Vec<String> {
+        self.w().calls.clone()
+    }
+    fn add_proc(&self, name: &str) -> Proc {
+        let mut w = self.w();
+        let st = Arc::new(StdMutex::new(ProcState {
+            exits_on_quit: w.quit_works,
+            ..Default::default()
+        }));
+        if w.crash_on_boot.as_deref() == Some(name) || (name.starts_with("relay") && w.relay_exits)
+        {
+            st.lock().unwrap().exited = Some(3);
+        }
+        let pid = 100 + w.procs.len() as u32;
+        w.procs.push((name.into(), st.clone()));
+        Box::new(FakeProc { pid, st })
+    }
+}
+
+impl Host for Fake {
+    fn vmm_commit(&self) -> String {
+        "c0ffee".into()
+    }
+    fn verify(&self) -> Result<Verified, String> {
+        self.w().calls.push("verify".into());
+        if let Some(e) = self.w().verify_error.clone() {
+            return Err(e);
+        }
+        let f = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        Ok(Verified::unchecked_for_tests(PathBuf::from("openvmm"), f))
+    }
+    fn spec(&self, vm: &str) -> VmSpec {
+        VmSpec {
+            name: vm.into(),
+            firmware: "fw".into(),
+            disks: vec![format!("{vm}.raw").into()],
+            mem: "2G".into(),
+            cpus: 2,
+            vsock: format!("{vm}.sock").into(),
+            nic_mac: None,
+            console: format!("{vm}.log").into(),
+        }
+    }
+    fn start_vm(&self, _: &Verified, spec: &VmSpec) -> Result<Proc, String> {
+        self.w().calls.push(format!("start {}", spec.name));
+        Ok(self.add_proc(&spec.name))
+    }
+    fn start_relay(&self, w: &WireDef) -> Result<Proc, String> {
+        self.w().calls.push(format!("relay {}", w.name));
+        Ok(self.add_proc(&format!("relay-{}", w.name)))
+    }
+    fn relay_stats(&self, _: &WireDef) -> Option<RelayStats> {
+        Some(RelayStats {
+            a_connected: true,
+            b_connected: true,
+            ..Default::default()
+        })
+    }
+    fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
+        let mut w = self.0.lock().unwrap();
+        w.calls.push(format!("exec {vm} {cmd}"));
+        let alive = w
+            .procs
+            .iter()
+            .rev()
+            .find(|(n, _)| n == vm)
+            .map(|(_, s)| s.clone())
+            .filter(|s| s.lock().unwrap().exited.is_none());
+        let Some(st) = alive else {
+            return Err("no listener".into());
+        };
+        if cmd == "systemctl poweroff" {
+            if w.poweroff_works {
+                st.lock().unwrap().exited = Some(0);
+            }
+            return Err("connection reset".into());
+        }
+        if w.never_ctl {
+            return Err("no answer".into());
+        }
+        let after = w.ctl_after;
+        let n = w.probes.entry(vm.into()).or_default();
+        *n += 1;
+        if *n > after {
+            Ok((String::new(), 0))
+        } else {
+            Err("no answer yet".into())
+        }
+    }
+    fn clean(&self) -> io::Result<()> {
+        self.w().calls.push("clean".into());
+        Ok(())
+    }
+    fn vm_logs(&self, vm: &str) -> String {
+        format!("{vm}.err")
+    }
+}
+
+fn fast() -> Timing {
+    Timing {
+        ctl: Duration::from_millis(200),
+        poweroff: Duration::from_millis(50),
+        quit: Duration::from_millis(50),
+        relay_settle: Duration::from_millis(1),
+        poll: Duration::from_millis(1),
+        probe: Duration::from_millis(1),
+    }
+}
+
+fn states(st: &Status) -> Vec<(String, VmState)> {
+    st.vms.iter().map(|v| (v.name.clone(), v.state)).collect()
+}
+
+fn all(st: &Status, s: VmState) -> bool {
+    st.vms.iter().all(|v| v.state == s)
+}
+
+#[test]
+fn up_checks_the_pin_clears_starts_relays_then_vms_and_waits_for_ctl() {
+    let f = Fake::new(|w| w.ctl_after = 2);
+    let svc = Service::new(f.clone(), fast());
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    assert!(st.vms.iter().all(|v| v.ctl && v.pid.is_some()));
+    assert!(st.wires.iter().all(|w| w.linked()));
+    assert_eq!(st.daemon.as_ref().unwrap().openvmm_commit, "c0ffee");
+    let c = f.calls();
+    let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
+    assert!(pos("verify") < pos("clean"));
+    assert!(pos("clean") < pos("relay a") && pos("relay b") < pos("start gw"));
+    assert!(pos("start gw") < pos("start zone"));
+    assert!(!svc.exit_requested());
+}
+
+#[test]
+fn a_second_up_is_a_no_op() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running));
+    assert!(!f.calls()[n..].iter().any(|c| c.starts_with("start")));
+}
+
+#[test]
+fn a_pin_mismatch_starts_nothing() {
+    let f = Fake::new(|w| w.verify_error = Some("not the pinned openvmm build".into()));
+    let svc = Service::new(f.clone(), fast());
+    let e = svc.up().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("pinned")),
+        "{e:?}"
+    );
+    assert!(!f
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("start") || c.starts_with("relay")));
+    let st = svc.status();
+    assert!(all(&st, VmState::Failed));
+    assert!(st.vms[0].error.as_deref().unwrap().contains("pinned"));
+}
+
+#[test]
+fn a_vmm_that_exits_during_boot_fails_up_and_takes_the_rest_down() {
+    let f = Fake::new(|w| w.crash_on_boot = Some("zone".into()));
+    let svc = Service::new(f.clone(), fast());
+    let e = svc.up().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("zone") && m.contains("exited with 3") && m.contains("zone.err")),
+        "{e:?}"
+    );
+    for p in ["gw", "relay-a", "relay-b"] {
+        assert!(
+            f.proc(p).lock().unwrap().exited.is_some(),
+            "{p} left running"
+        );
+    }
+    let st = svc.status();
+    assert!(st.vms.iter().all(|v| v.pid.is_none()));
+    assert!(st.wires.iter().all(|w| !w.relay));
+    assert_eq!(f.calls().last().unwrap(), "clean");
+}
+
+#[test]
+fn a_relay_that_exits_fails_up_before_any_vm() {
+    let f = Fake::new(|w| w.relay_exits = true);
+    let svc = Service::new(f.clone(), fast());
+    let e = svc.up().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("relay for wire a")),
+        "{e:?}"
+    );
+    assert!(!f.calls().iter().any(|c| c.starts_with("start")));
+}
+
+#[test]
+fn no_control_channel_in_time_fails_up_and_stops_the_vms() {
+    let f = Fake::new(|w| {
+        w.never_ctl = true;
+        w.poweroff_works = false;
+        w.quit_works = false;
+    });
+    let svc = Service::new(f.clone(), fast());
+    let e = svc.up().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("no control channel")),
+        "{e:?}"
+    );
+    for vm in ["gw", "zone"] {
+        let p = f.proc(vm);
+        let p = p.lock().unwrap();
+        assert!(p.quit && p.killed, "{vm}: quit, then killed");
+    }
+    assert!(all(&svc.status(), VmState::Failed));
+}
+
+#[test]
+fn down_powers_off_the_guests_stops_relays_and_cleans() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let st = svc.down().unwrap();
+    assert!(all(&st, VmState::Stopped), "{:?}", states(&st));
+    assert!(st.daemon.is_none());
+    for vm in ["gw", "zone"] {
+        let p = f.proc(vm);
+        let p = p.lock().unwrap();
+        assert_eq!(p.exited, Some(0));
+        assert!(!p.quit && !p.killed, "{vm} powered off by itself");
+        assert!(f.calls().contains(&format!("exec {vm} systemctl poweroff")));
+    }
+    for r in ["relay-a", "relay-b"] {
+        assert!(f.proc(r).lock().unwrap().killed);
+    }
+    assert_eq!(f.calls().last().unwrap(), "clean");
+    assert!(svc.exit_requested());
+}
+
+#[test]
+fn down_quits_the_repl_then_kills_when_the_guest_does_not_power_off() {
+    let f = Fake::new(|w| w.poweroff_works = false);
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    svc.down().unwrap();
+    let p = f.proc("gw");
+    let p = p.lock().unwrap();
+    assert!(p.quit && !p.killed);
+
+    let f = Fake::new(|w| {
+        w.poweroff_works = false;
+        w.quit_works = false;
+    });
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let st = svc.down().unwrap();
+    assert!(all(&st, VmState::Stopped));
+    let p = f.proc("zone");
+    let p = p.lock().unwrap();
+    assert!(p.quit && p.killed);
+}
+
+#[test]
+fn a_vm_that_dies_while_running_shows_failed_and_up_restarts_it() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("zone").lock().unwrap().exited = Some(1);
+    let st = svc.status();
+    let zone = st.vms.iter().find(|v| v.name == "zone").unwrap();
+    assert_eq!(zone.state, VmState::Failed);
+    assert!(zone.error.as_deref().unwrap().contains("exited with 1"));
+    assert!(!zone.ctl && zone.pid.is_none());
+    // up again: the leftovers go first, then a fresh start of both
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running));
+    assert!(f.proc("relay-a").lock().unwrap().exited.is_none());
+}
+
+#[test]
+fn up_and_down_refuse_while_another_runs() {
+    let svc = Service::new(Fake::new(|_| {}), fast());
+    svc.lock().phase = Phase::Busy;
+    assert!(matches!(svc.up(), Err(ApiError::Busy(_))));
+    assert!(matches!(svc.down(), Err(ApiError::Busy(_))));
+    svc.lock().phase = Phase::Idle;
+    assert!(svc.up().is_ok());
+}
+
+#[test]
+fn status_of_a_fresh_daemon_is_stopped_with_wires_down() {
+    let svc = Service::new(Fake::new(|_| {}), fast());
+    let st = svc.status();
+    assert!(all(&st, VmState::Stopped));
+    assert!(st.vms.iter().all(|v| !v.ctl && v.pid.is_none()));
+    assert_eq!(
+        st.wires
+            .iter()
+            .map(|w| (w.name.as_str(), w.port, w.relay))
+            .collect::<Vec<_>>(),
+        [("a", 1024, false), ("b", 1026, false)]
+    );
+}

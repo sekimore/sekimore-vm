@@ -1,0 +1,27 @@
+[package]
+name = "sekimore-vm-service"
+description = "The sekimore-vm daemon: owns the VMs and the relays, answers the REST API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+httparse.workspace = true
+sekimore-vm-api.workspace = true
+sekimore-vm-proto.workspace = true
+sekimore-vm-vmm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+uds_windows.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
