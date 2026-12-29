@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """UX mock of the three products (Issue #18). Python stdlib only, no VMs.
 
-    sdesk          Desk: projects, approvals, sign-in, status, names. Everyday commands are here.
+    sekimore       the entry: `sekimore vm ...`, `sekimore gw ...`, and Desk with or without `desk`
+    sekimore-desk  Desk: projects, approvals, sign-in, status, names. Everyday commands are here.
     sekimore-vm    the VM runtime: VMs, images, disks, doctor. It does not know projects.
     sekimore-gw    the gateway: rules, secrets, profiles. Under Desk it only answers questions.
 
@@ -9,7 +10,7 @@ It keeps fake state in one JSON file under $SEKIMORE_VM_MOCK_HOME (default: a fo
 system temp dir) and prints what each product would print, so a person can walk the journeys
 of README.md and say where it is confusing.
 
-    python3 svm_mock.py sdesk ...        a Desk command (likewise sekimore-vm ..., sekimore-gw ...)
+    python3 svm_mock.py sekimore ...     a command (also sekimore-desk / sekimore-vm / sekimore-gw ...)
     python3 svm_mock.py demo             play every journey in order, on a fresh state
     python3 svm_mock.py reset            forget the fake state
     python3 svm_mock.py mock ...         mock only: stands for things outside the products
@@ -27,6 +28,7 @@ of README.md and say where it is confusing.
         mock break <version>              that version's gateway will fail to start
         mock folder-gone <project>        the synced host folder was moved or deleted
         mock fill <project> <where> <G>   the disk fills: sandbox, trusted, work or nested
+        mock uninstall desk|vm|gw         this computer does not have that product
 
 Output follows git, Docker and Vagrant: nothing on success where they print nothing, a name
 where Docker prints a name, `==>` lines only for what takes long, tables only from list
@@ -47,8 +49,11 @@ import shutil
 import sys
 import tempfile
 
-DESK, VMR, GWP = "sdesk", "sekimore-vm", "sekimore-gw"
-PROGRAMS = (DESK, VMR, GWP)
+DESK, VMR, GWP = "sekimore-desk", "sekimore-vm", "sekimore-gw"     # each product's own binary
+ENTRY = "sekimore"      # the one command a person types: `sekimore vm ...`, `sekimore gw ...`, and
+                        # Desk's commands with or without `desk` (`sekimore up shop`)
+WORDS = {"desk": DESK, "vm": VMR, "gw": GWP}
+PROGRAMS = (ENTRY, DESK, VMR, GWP)
 # What each Desk version can read, and the VM runtime and gateway it is bundled with. A real Desk
 # has this built in; the list of released versions comes with the update check. A person sees
 # one version and one update: Desk's.
@@ -66,9 +71,9 @@ FEATURES = {"allow_urls": 2}  # config.yml key -> the schema that introduced it
 # other key is not applied, not even in part.
 KNOWN_KEYS = {"schema", "base_images", "allow_domains", "allow_urls", "trusted", "secrets", "profiles", "ports"}
 GATEWAY_MEMORY = 1
-GATEWAY_VM = "sdesk-gw"     # the name Desk gives the gateway's VM
+GATEWAY_VM = "desk-gw"     # the name Desk gives the gateway's VM
 RESUME = "1.5s"     # measured: save about 0.7 s, resume about 1.5 s, memory returned at once
-DESK_CONFIG = "~/.config/sdesk/config.toml"
+DESK_CONFIG = "~/.config/sekimore-desk/config.toml"
 RULES_FILE = ".sekimore/config.yml"
 ENV_FILE = ".sekimore/Dockerfile"
 LISTEN = 8800
@@ -81,9 +86,9 @@ SHARED_CACHE = {"images": 0.4, "tuned image cache": 1.6}
 DISK_WARN = 0.85    # `status` says so from this share of the disk on
 STALE_DAYS = 3      # `status` suggests suspend when a zone VM has run this many days; nothing is ever suspended for it
 # Profiles the mock knows, as a project's config.yml asks for them (approved like any rule). The
-# provider names the sign-in host, and the approval shows it (`signin`). At `sdesk login` the
+# provider names the sign-in host, and the approval shows it (`signin`). At `sekimore login` the
 # gateway hands Desk the page (`url`): Desk opens it only over https, only on the approved host,
-# and only because the person asked (`sdesk login`, or "Sign in" in Desk).
+# and only because the person asked (`sekimore login`, or "Sign in" in Desk).
 # Which account and role each maps to is each person's: gateway settings that Desk keeps.
 PROFILES = {
     "bedrock": {"provider": "aws", "zone": "sandbox", "allow": "bedrock:InvokeModel on anthropic.claude-*",
@@ -278,9 +283,9 @@ def update_itself(st):
         return
     if target in st["broken"]:
         st["skipped"].append(target)
-        say("warning: sdesk %s failed its health check; staying on %s" % (target, st["app"]))
+        say("warning: sekimore-desk %s failed its health check; staying on %s" % (target, st["app"]))
         return
-    progress("sdesk", "updated itself, %s -> %s" % (st["app"], target))
+    progress(ENTRY, "updated itself, %s -> %s" % (st["app"], target))
     switch(st, target)
 
 
@@ -308,13 +313,13 @@ def setting(st, name, key):
     """(value, where it comes from) for a per-project host setting."""
     own = st["host"]["projects"].get(name, {})
     if key in own:
-        return own[key], "sdesk [projects.%s]" % name
+        return own[key], "sekimore [projects.%s]" % name
     return st["host"]["defaults"][key], "sekimore-vm [defaults]"
 
 
 def project(st, name):
     if name not in st["projects"]:
-        raise Refuse("%s: no such project" % name, "sdesk ls -a")
+        raise Refuse("%s: no such project" % name, "sekimore ls -a")
     return st["projects"][name]
 
 
@@ -491,7 +496,7 @@ def update_hint(st, schema):
     """The command that makes a newer file readable, or None when no released version reads it.
     The gateway comes with Desk, so it is Desk's update."""
     v = first_app_reading(st, schema)
-    return "sdesk update" if v and ver(v) > ver(st["app"]) else None
+    return "sekimore update" if v and ver(v) > ver(st["app"]) else None
 
 
 def check_readable(st, name, p):
@@ -531,7 +536,7 @@ def rules_diff(st, name):
         elif word[:2] == ["trusted", "add"] and word[2] in deny:
             warnings.append("warning: %s stays blocked by your ceiling" % word[2])
         elif word[0] == "schema":
-            warnings.append("warning: %steammates need sdesk %s or newer" % (
+            warnings.append("warning: %steammates need sekimore-desk %s or newer" % (
                 "%s will be rewritten to schema %d; " % (RULES_FILE, need) if bump else "", first_app_reading(st, need)))
         elif word[0] == "secret" and (word[1], word[3]) in new_destinations(st, name, cfg):
             say("!secret %s sent to a NEW destination: %s" % (word[1], word[3]))
@@ -558,9 +563,9 @@ def yes_to(prompt):
 
 
 def approve(st, name, yes=False):
-    """`sdesk approve`: one command, two questions. The rules (the gateway's meaning) are shown and
+    """`sekimore approve`: one command, two questions. The rules (the gateway's meaning) are shown and
     asked first, then the trusted zone's Dockerfile (Desk's). Each is approved on its own, so a no
-    to one keeps the other. A mass delete is never part of it (`sdesk sync` / `restore`).
+    to one keeps the other. A mass delete is never part of it (`sekimore sync` / `restore`).
     Returns None when nothing waited, else whether everything that waited was approved."""
     p = project(st, name)
     waits, bump = rules_diff(st, name)
@@ -594,16 +599,16 @@ def profile_state(st, name, prof):
     """(what, command) when a profile cannot issue now, else (what, None)."""
     own = st["gw"]["profiles"].get(prof, {})
     if "role" not in own:
-        return "profile %s: no role" % prof, "%s config profiles.%s.role <arn>" % (DESK, prof)
+        return "profile %s: no role" % prof, "%s config profiles.%s.role <arn>" % (ENTRY, prof)
     if own.get("source", "sso") == "keys":
         if "%s.keys" % prof not in st["secrets"]:
-            return "profile %s: no keys" % prof, "%s secret set %s.keys" % (DESK, prof)
+            return "profile %s: no keys" % prof, "%s secret set %s.keys" % (ENTRY, prof)
         return "profile %s: keys" % prof, None
     signed = st["gw"]["signed_in"].get(prof)
     if signed is None:
-        return "profile %s: not signed in" % prof, "%s login %s" % (DESK, prof)
+        return "profile %s: not signed in" % prof, "%s login %s" % (ENTRY, prof)
     if signed < st["day"]:
-        return "profile %s: sign-in expired" % prof, "%s login %s" % (DESK, prof)
+        return "profile %s: sign-in expired" % prof, "%s login %s" % (ENTRY, prof)
     return "profile %s: signed in, %dh left" % (prof, SSO_HOURS), None
 
 
@@ -623,9 +628,9 @@ def gw_needs(st, name):
     elif state == "unknown":
         out.append(("config.yml has an unknown key (%s): nothing applied" % ", ".join(unknown_keys(p["config"])), ""))
     else:
-        out += [("config.yml not approved: no network", "%s approve %s" % (DESK, name))] if state == "none" else []
-        out += [("config.yml changed", "%s approve %s" % (DESK, name))] if state == "changed" else []
-    out += [("secret %s missing" % s, "%s secret set %s" % (DESK, s)) for s in missing_secrets(st, name)]
+        out += [("config.yml not approved: no network", "%s approve %s" % (ENTRY, name))] if state == "none" else []
+        out += [("config.yml changed", "%s approve %s" % (ENTRY, name))] if state == "changed" else []
+    out += [("secret %s missing" % s, "%s secret set %s" % (ENTRY, s)) for s in missing_secrets(st, name)]
     out += [s for s in (profile_state(st, name, prof) for prof in approved_profiles(p)) if s[1]]
     return out
 
@@ -637,7 +642,7 @@ def record(st, tenant, line):
 
 def notice(st, name, what, command):
     """A host notice from the gateway, shown once: what is wrong and the Desk command for it. It
-    never acts: a sign-in page, for one, is opened only by the person's own `sdesk login`."""
+    never acts: a sign-in page, for one, is opened only by the person's own `sekimore login`."""
     if (name, what) in [tuple(n) for n in st["noticed"]]:
         return ""
     st["noticed"].append([name, what])
@@ -661,7 +666,7 @@ def fit(st, who, need):
     extra = need + (0 if st["gateway"] == "running" else GATEWAY_MEMORY)
     free = st["host"]["limits"]["memory"] - sum(m for _, m in memory_users(st))
     if extra > free:
-        raise Refuse("%s: not enough memory (%dG free, needs %dG)" % (who, free, extra), "sdesk halt <project>")
+        raise Refuse("%s: not enough memory (%dG free, needs %dG)" % (who, free, extra), "sekimore halt <project>")
 
 
 def idle(st):
@@ -673,7 +678,7 @@ def start(st, name):
     p = project(st, name)
     update_itself(st)
     if rules_state(st, p) == "blocked":
-        raise Refuse("%s: its approved rules need a newer sdesk" % name, update_hint(st, p["approved"]["config"]["schema"]))
+        raise Refuse("%s: its approved rules need a newer sekimore-desk" % name, update_hint(st, p["approved"]["config"]["schema"]))
     fit(st, name, setting(st, name, "memory")[0])
     st["gateway"] = "running"
     if p["env"] != hid(p["dockerfile"]):
@@ -686,7 +691,7 @@ def resume(st, name):
     """A suspended zone VM comes back as it was, both zones; ssh sessions do not (they ended at suspend)."""
     p = project(st, name)
     if rules_state(st, p) == "blocked":
-        raise Refuse("%s: its approved rules need a newer sdesk" % name, update_hint(st, p["approved"]["config"]["schema"]))
+        raise Refuse("%s: its approved rules need a newer sekimore-desk" % name, update_hint(st, p["approved"]["config"]["schema"]))
     fit(st, name, setting(st, name, "memory")[0])
     st["gateway"] = "running"
     p["vm"], p["since"] = "running", st["day"]
@@ -737,7 +742,7 @@ def doctor(st):
     """Desk's checks: its own, and one line for each product it runs with."""
     ok = st["setup_done"]
     vm_ok = all(line.startswith("ok") for line in vm_doctor_lines(st))
-    say("ok  sekimore-vm %s" % APPS[st["app"]]["vm"] if vm_ok else "!!  sekimore-vm: sekimore-vm doctor",
+    say("ok  sekimore-vm %s" % APPS[st["app"]]["vm"] if vm_ok else "!!  sekimore-vm: sekimore vm doctor",
         "ok  sekimore-gw %s" % APPS[st["app"]]["gw"] if ok else "!!  sekimore-gw: image not fetched",
         "ok  ssh: key and Include line present" if ok else "!!  ssh: no Include line",
         "ok  browser: *.localhost resolves to this computer",
@@ -746,8 +751,8 @@ def doctor(st):
 
 
 def setup(st):
-    progress("sdesk", "fetching the guest image and the gateway image (423 MB)")
-    progress("sdesk", "adding to ~/.ssh/config: Include ~/.config/sdesk/ssh_config")
+    progress(ENTRY, "fetching the guest image and the gateway image (423 MB)")
+    progress(ENTRY, "adding to ~/.ssh/config: Include ~/.config/sekimore-desk/ssh_config")
     st["setup_done"] = True
 
 
@@ -758,11 +763,11 @@ def cmd_setup(st, args):
 
 def cmd_doctor(st, args):
     if not doctor(st):
-        raise Refuse("not set up", "sdesk setup")
+        raise Refuse("not set up", "sekimore setup")
 
 
 def cmd_version(st, args):
-    say("sdesk %s" % st["app"])
+    say("sekimore-desk %s" % st["app"])
     more("sekimore-vm %s" % APPS[st["app"]]["vm"], "sekimore-gw %s" % APPS[st["app"]]["gw"])
 
 
@@ -771,15 +776,15 @@ def needs(st, name):
     shows them as they are, with its own commands), then Desk's own."""
     p = st["projects"][name]
     out = []
-    out += [("Dockerfile changed (trusted zone)", "sdesk approve %s" % name)] if env_pending(p) else []
-    out += [("sync to the host paused, %d files deleted" % p["paused"]["count"], "sdesk restore %s" % name)] if p["paused"] else []
+    out += [("Dockerfile changed (trusted zone)", "sekimore approve %s" % name)] if env_pending(p) else []
+    out += [("sync to the host paused, %d files deleted" % p["paused"]["count"], "sekimore restore %s" % name)] if p["paused"] else []
     if p["vm"] == "running" and p["env"] != hid(p["dockerfile"]):
-        out.append(("new Dockerfile built", "sdesk reload %s" % name))
+        out.append(("new Dockerfile built", "sekimore reload %s" % name))
     if p["vm"] != "stopped" and p["restart_pending"]:
-        out.append(("settings changed", "sdesk reload %s" % name))
+        out.append(("settings changed", "sekimore reload %s" % name))
     out += [disk_line(st, name)] if disk_line(st, name) else []
     if p["folder_gone"]:
-        out.append(("host folder is gone", "sdesk config %s.folders.work <path>" % name))
+        out.append(("host folder is gone", "sekimore config %s.folders.work <path>" % name))
     return gw_needs(st, name) + out
 
 
@@ -788,10 +793,10 @@ def get_in(st, name):
     `clone` and `init` print once can be found again."""
     p = st["projects"][name]
     if p["vm"] == "running":
-        lines = ["ssh %s.sandbox | ssh %s.trusted | sdesk code %s" % (name, name, name)]
+        lines = ["ssh %s.sandbox | ssh %s.trusted | sekimore code %s" % (name, name, name)]
         return lines + ["open: %s" % url for _, _, url in port_rows(name, p)]
     verb = "resume" if p["vm"] == "suspended" else "start"
-    return ["%s: ssh %s.sandbox | sdesk up %s" % (verb, name, name)]
+    return ["%s: ssh %s.sandbox | sekimore up %s" % (verb, name, name)]
 
 
 def grouped(st, name):
@@ -800,7 +805,7 @@ def grouped(st, name):
     out = needs(st, name)
     days = st["day"] - p.get("since", st["day"])
     if p["vm"] == "running" and days >= STALE_DAYS:
-        out.append(("zone VM running %d days" % days, "sdesk suspend %s" % name))
+        out.append(("zone VM running %d days" % days, "sekimore suspend %s" % name))
     by_cmd = {}
     for what, cmd in out:
         by_cmd.setdefault(cmd, []).append(what)
@@ -814,9 +819,9 @@ def cmd_status(st, args):
         project(st, name)
     target = pending(st, manual=True)
     if target and st["host"]["updates"]["auto"] and target == pending(st):
-        say("sdesk %s downloaded: used from the next up" % target)
+        say("sekimore-desk %s downloaded: used from the next up" % target)
     elif target:
-        say("sdesk %s is out: sdesk update" % target)
+        say("sekimore-desk %s is out: sekimore update" % target)
     if len(args) == 1:
         name = args[0]
         say("%s: %s" % (name, st["projects"][name]["vm"]))
@@ -824,13 +829,13 @@ def cmd_status(st, args):
         say(*["  %s%s" % (what, ": " + cmd if cmd else "") for what, cmd in grouped(st, name)])
         return
     if not st["projects"]:
-        say("no projects: sdesk clone <git-url>")
+        say("no projects: sekimore clone <git-url>")
         return
     rows = []
     for name in args or st["projects"]:
         todo = grouped(st, name)
         pointer = ("%s: %s" % todo[0] if todo[0][1] else todo[0][0]) if len(todo) == 1 else \
-            "%d things: sdesk status %s" % (len(todo), name) if todo else ""
+            "%d things: sekimore status %s" % (len(todo), name) if todo else ""
         rows.append((name, st["projects"][name]["vm"], pointer))
     table(None, rows)
 
@@ -849,8 +854,8 @@ def disk_line(st, name):
     what = "disk %dG/%dG" % (used, limit) + "".join(", %s zone at its half" % z for z in full)
     more_ = min(limit + 20, setting(st, name, "disk_file")[0])
     if more_ > limit:
-        return what, "sdesk config %s.disk %dG" % (name, more_)
-    return what, "sdesk config %s.disk_file %dG, then reload" % (name, limit + 20)
+        return what, "sekimore config %s.disk %dG" % (name, more_)
+    return what, "sekimore config %s.disk_file %dG, then reload" % (name, limit + 20)
 
 
 def total_disk(st):
@@ -877,7 +882,7 @@ def cmd_ls(st, args):
     fmt = flag(args, "--format", True)
     everything, quiet = flag(args, "-a"), flag(args, "-q")
     if args:
-        raise Refuse("usage: sdesk ls [-a] [-q] [-v] [--format TEMPLATE]")
+        raise Refuse("usage: sekimore ls [-a] [-q] [-v] [--format TEMPLATE]")
     rows = ls_rows(st, everything)
     if quiet:
         say(*[r["Name"] for r in rows])
@@ -892,7 +897,7 @@ def cmd_ls(st, args):
 def cmd_inspect(st, args):
     """Like `docker inspect`: everything about one project, as JSON. Never a secret's value."""
     if len(args) != 1:
-        raise Refuse("usage: sdesk inspect <project>")
+        raise Refuse("usage: sekimore inspect <project>")
     name = args[0]
     p = project(st, name)
     row = ls_rows(st, True)[list(st["projects"]).index(name)]
@@ -921,9 +926,9 @@ def cmd_inspect(st, args):
 def new_project(st, name, src, kind, branch, yes):
     if not NAME_RE.match(name) or name in RESERVED:
         raise Refuse("%s: not usable as a project name (a-z, 0-9, -)" % name,
-                     "sdesk clone %s <name>" % src if kind == "git" else None)
+                     "sekimore clone %s <name>" % src if kind == "git" else None)
     if name in st["projects"]:
-        raise Refuse("%s: already a project here" % name, "sdesk clone %s %s-2" % (src, name) if kind == "git" else None)
+        raise Refuse("%s: already a project here" % name, "sekimore clone %s %s-2" % (src, name) if kind == "git" else None)
     if not st["setup_done"]:
         setup(st)
     base = re.sub(r"\.git$", "", re.split(r"[/:]", src.rstrip("/"))[-1]).lower()
@@ -945,7 +950,7 @@ def new_project(st, name, src, kind, branch, yes):
     if has_files:
         # what waits, shown inline: the rules as the gateway reads them, then the Dockerfile
         if not approve(st, name, yes=yes):
-            hints.append("sdesk approve %s" % name)
+            hints.append("sekimore approve %s" % name)
     else:
         # no .sekimore/ there and nothing is written into it: the built-in rules and the default
         # environment are all there is, so there is nothing to show and nothing to ask
@@ -953,7 +958,7 @@ def new_project(st, name, src, kind, branch, yes):
         p["trusted_env"] = {"id": hid([]), "lines": []}
     if not yes:
         ask_missing_secrets(st, name, remember=False)
-    hints += ["sdesk secret set %s" % s for s in missing_secrets(st, name) if p["approved"]]
+    hints += ["sekimore secret set %s" % s for s in missing_secrets(st, name) if p["approved"]]
     try:
         start(st, name)
         progress(name, "up%s (ssh %s.sandbox)" % ("" if p["approved"] else ", no network", name))
@@ -965,7 +970,7 @@ def cmd_clone(st, args):
     """Like `git clone <url> [name]`."""
     branch, yes = flag(args, "-b", True) or "main", flag(args, "--yes")
     if not 1 <= len(args) <= 2:
-        raise Refuse("usage: sdesk clone <git-url> [name] [-b BRANCH]")
+        raise Refuse("usage: sekimore clone <git-url> [name] [-b BRANCH]")
     src = args[0]
     name = args[1] if len(args) == 2 else re.sub(r"\.git$", "", re.split(r"[/:]", src.rstrip("/"))[-1]).lower()
     new_project(st, name, src, "git", branch, yes)
@@ -975,7 +980,7 @@ def cmd_init(st, args):
     """Like `git init`: a new empty project, or one from a folder on the host."""
     yes = flag(args, "--yes")
     if not 1 <= len(args) <= 2:
-        raise Refuse("usage: sdesk init <name> | init <folder> [name]")
+        raise Refuse("usage: sekimore init <name> | init <folder> [name]")
     src = args[0]
     if src[0] in "/~.":
         new_project(st, args[1] if len(args) == 2 else os.path.basename(src.rstrip("/")).lower(), src, "folder", "", yes)
@@ -986,7 +991,7 @@ def cmd_init(st, args):
 def cmd_restore(st, args):
     """Like `git restore`: put back what a mass delete or rewrite removed. Prints the result only."""
     if len(args) != 1:
-        raise Refuse("usage: sdesk restore <project>")
+        raise Refuse("usage: sekimore restore <project>")
     p = project(st, args[0])
     if not p["paused"]:
         raise Refuse("%s: nothing to restore" % args[0])
@@ -1000,13 +1005,13 @@ def cmd_sync(st, args):
     """A mass delete or rewrite is its own question, never part of an approval: `sync` sends it on
     to the host folder after a yes; `restore` puts the files back."""
     if len(args) != 1:
-        raise Refuse("usage: sdesk sync <project>")
+        raise Refuse("usage: sekimore sync <project>")
     p = project(st, args[0])
     if not p["paused"]:
         say("nothing paused")
         return
     if not yes_to("delete %s (%d files) in the host folder too? [y/N] " % (p["paused"]["where"], p["paused"]["count"])):
-        say("hint: sdesk restore %s" % args[0])
+        say("hint: sekimore restore %s" % args[0])
         return
     p["paused"] = None
 
@@ -1014,10 +1019,10 @@ def cmd_sync(st, args):
 def cmd_approve(st, args):
     """The rules and the trusted zone's Dockerfile, each shown and asked on its own."""
     if "--restore" in args:
-        raise Refuse("unknown option '--restore'", "sdesk restore <project>")
+        raise Refuse("unknown option '--restore'", "sekimore restore <project>")
     yes = flag(args, "--yes")
     if len(args) != 1:
-        raise Refuse("usage: sdesk approve <project>")
+        raise Refuse("usage: sekimore approve <project>")
     if approve(st, args[0], yes=yes) is None:
         say("nothing to approve")
     elif not yes:
@@ -1026,7 +1031,7 @@ def cmd_approve(st, args):
 
 def cmd_up(st, args):
     if not args:
-        raise Refuse("usage: sdesk up <project> ...")
+        raise Refuse("usage: sekimore up <project> ...")
     for name in args:
         p = project(st, name)
         if p["vm"] == "suspended":
@@ -1041,7 +1046,7 @@ def cmd_up(st, args):
 def cmd_halt(st, args):
     names = list(st["projects"]) if flag(args, "--all") else args
     if not names:
-        raise Refuse("usage: sdesk halt <project> ... | --all")
+        raise Refuse("usage: sekimore halt <project> ... | --all")
     say(*[n for n in names if stop(st, n)])
     after_stop(st)
 
@@ -1050,7 +1055,7 @@ def cmd_suspend(st, args):
     """Like `vagrant suspend`: the zone VM is saved to disk and its memory returned. Nothing keeps
     running, so ssh sessions end; `up`, `ssh`, `code`, `open` and `exec` resume it. Nothing is suspended for you."""
     if not args:
-        raise Refuse("usage: sdesk suspend <project> ...")
+        raise Refuse("usage: sekimore suspend <project> ...")
     names = [n for n in args if project(st, n)["vm"] == "running"]
     for n in names:
         st["projects"][n]["vm"] = "suspended"
@@ -1061,7 +1066,7 @@ def cmd_suspend(st, args):
 
 def cmd_reload(st, args):
     if len(args) != 1:
-        raise Refuse("usage: sdesk reload <project>")
+        raise Refuse("usage: sekimore reload <project>")
     p = project(st, args[0])
     trusted = p["trusted"]
     stop(st, args[0])
@@ -1083,19 +1088,19 @@ def zone_flag(args):
 def cmd_ssh(st, args):
     trusted = zone_flag(args)
     if len(args) != 1:
-        raise Refuse("usage: sdesk ssh <project> [--zone sandbox|trusted]")
+        raise Refuse("usage: sekimore ssh <project> [--zone sandbox|trusted]")
     mock_ssh(st, [args[0] + (".trusted" if trusted else ".sandbox")])
 
 
 def cmd_rename(st, args):
     if len(args) != 2:
-        raise Refuse("usage: sdesk rename <project> <new-name>")
+        raise Refuse("usage: sekimore rename <project> <new-name>")
     old, new = args
     p = project(st, old)
     if not NAME_RE.match(new) or new in RESERVED or new in st["projects"]:
         raise Refuse("%s: not usable as a project name, or taken" % new)
     if p["vm"] != "stopped":
-        raise Refuse("%s: is %s" % (old, p["vm"]), "sdesk halt %s" % old)
+        raise Refuse("%s: is %s" % (old, p["vm"]), "sekimore halt %s" % old)
     st["projects"] = {(new if k == old else k): v for k, v in st["projects"].items()}
     if old in st["host"]["projects"]:
         st["host"]["projects"][new] = st["host"]["projects"].pop(old)
@@ -1106,7 +1111,7 @@ def cmd_destroy(st, args):
     """Like `vagrant destroy`, but the answer is the project's name, not y."""
     yes = flag(args, "--yes")
     if len(args) != 1:
-        raise Refuse("usage: sdesk destroy <project>")
+        raise Refuse("usage: sekimore destroy <project>")
     name = args[0]
     p = project(st, name)
     if p["changed_files"]:
@@ -1153,7 +1158,7 @@ def cmd_secret(st, args):
         table(("NAME", "SET", "USED BY"), rows)
         return
     if len(args) != 2 or args[0] not in ("set", "rm"):
-        raise Refuse("usage: sdesk secret ls | secret set <name> [--project P] | secret rm <name> [--project P]")
+        raise Refuse("usage: sekimore secret ls | secret set <name> [--project P] | secret rm <name> [--project P]")
     key = "%s/%s" % (proj, args[1]) if proj else args[1]
     if args[0] == "rm":
         if key not in st["secrets"]:
@@ -1175,7 +1180,7 @@ def size_text(k, v):
 
 
 def desk_keys(st):
-    """Every setting `sdesk config` reads and writes, as key -> shown value: Desk's own, and the
+    """Every setting `sekimore config` reads and writes, as key -> shown value: Desk's own, and the
     gateway settings it keeps for the person (ceiling, trusted extras, profiles)."""
     host, gw = st["host"], st["gw"]
     keys = {"updates.auto": "on" if host["updates"]["auto"] else "off", "names.port": str(LISTEN),
@@ -1204,7 +1209,7 @@ def origins(st, name):
     gwv = "sekimore-gw:%s" % APPS[st["app"]]["gw"]
     proj = "project:%s@%s" % (RULES_FILE, p["approved"]["id"] if p["approved"] else "not-approved")
     gws = "gateway settings"
-    desk = "sdesk:[projects.%s]" % name
+    desk = "sekimore-desk:[projects.%s]" % name
     deny = st["gw"]["ceiling"]
     rows = [(gwv, "allow=%s" % d) for d in APPS[st["app"]]["rules"]]
     if rules_state(st, p) != "blocked":
@@ -1227,7 +1232,7 @@ def origins(st, name):
         rows.append(("keychain" if key else "missing", "secret.%s=%s" % (s, "(set, %s)" % ("own" if "/" in key else "shared") if key else "")))
     rows += [("project:%s" % RULES_FILE, "port.%s=%d" % kv) for kv in sorted(p["config"].get("ports", {}).items())]
     rows.append(("project:%s" % ENV_FILE, "environment=%s" % hid(p["dockerfile"])) if p["dockerfile"]
-                else ("sdesk:%s" % st["app"], "environment=default"))
+                else ("sekimore-desk:%s" % st["app"], "environment=default"))
     rows.append(("sekimore-vm:%s" % APPS[st["app"]]["vm"], "environment.layer=%s" % APP_LAYER))
     for key in ("memory", "cpus", "disk", "disk_file"):
         v, _ = setting(st, name, key)
@@ -1247,20 +1252,20 @@ def cmd_config(st, args):
     is not known applies nothing."""
     if flag(args, "--show-origin"):
         if not 1 <= len(args) <= 2:
-            raise Refuse("usage: sdesk config --show-origin <project> [key]")
+            raise Refuse("usage: sekimore config --show-origin <project> [key]")
         rows = [r for r in origins(st, args[0]) if len(args) == 1 or r[1].startswith(args[1])]
         if not rows:
-            raise Refuse("%s: no such key" % args[1], "sdesk config --show-origin %s" % args[0])
+            raise Refuse("%s: no such key" % args[1], "sekimore config --show-origin %s" % args[0])
         table(None, rows)
         return
     if flag(args, "--list"):
         say(*["%s=%s" % kv for kv in sorted(dict(desk_keys(st), **vm_keys(st)).items())])
         return
     if not 1 <= len(args) <= 2 or "." not in args[0]:
-        raise Refuse("usage: sdesk config <key> [value] | --list | --show-origin <project> [key]")
+        raise Refuse("usage: sekimore config <key> [value] | --list | --show-origin <project> [key]")
     scope, key = args[0].split(".", 1)
     if scope in ("limits", "defaults"):
-        vm_config(st, args, DESK)   # Desk passes the VM runtime's own settings through
+        vm_config(st, args, ENTRY)   # Desk passes the VM runtime's own settings through
         return
     if scope == "profiles":
         prof, _, k = key.rpartition(".")
@@ -1268,10 +1273,10 @@ def cmd_config(st, args):
     else:
         known = scope in st["projects"] and key in PROJECT_KEYS or args[0] in ("updates.auto", "names.port", "ceiling.deny_domains")
     if not known:
-        raise Refuse("%s: no such setting" % args[0], "sdesk config --list")
+        raise Refuse("%s: no such setting" % args[0], "sekimore config --list")
     if len(args) == 1:
         if args[0] not in desk_keys(st):
-            raise Refuse("%s: not set" % args[0], "sdesk config --show-origin %s" % scope if scope in st["projects"] else None)
+            raise Refuse("%s: not set" % args[0], "sekimore config --show-origin %s" % scope if scope in st["projects"] else None)
         say(desk_keys(st)[args[0]])
         return
     value, host = args[1], st["host"]
@@ -1295,15 +1300,15 @@ def cmd_config(st, args):
                 raise Refuse("%s.disk: %dG is already used" % (scope, disk_used(p)))
             if key == "disk" and size > setting(st, scope, "disk_file")[0]:
                 raise Refuse("%s.disk: more than the disk file (%dG)" % (scope, setting(st, scope, "disk_file")[0]),
-                             "sdesk config %s.disk_file %dG" % (scope, size))
+                             "sekimore config %s.disk_file %dG" % (scope, size))
             if key == "disk_file" and size < setting(st, scope, "disk")[0]:
                 raise Refuse("%s.disk_file: less than the quota (%dG)" % (scope, setting(st, scope, "disk")[0]))
             if key == "disk_file" and p["vm"] == "suspended":
-                raise Refuse("%s.disk_file: %s is suspended" % (scope, scope), "sdesk halt %s" % scope)
+                raise Refuse("%s.disk_file: %s is suspended" % (scope, scope), "sekimore halt %s" % scope)
             own[key] = size
             if key != "disk" and p["vm"] != "stopped":       # the quota applies at once; the rest at the next start
                 p["restart_pending"] = True
-                say("hint: sdesk reload %s" % scope)
+                say("hint: sekimore reload %s" % scope)
     elif args[0] == "ceiling.deny_domains":
         st["gw"]["ceiling"] = [d for d in value.split(",") if d]
     elif args[0] == "updates.auto":
@@ -1330,28 +1335,28 @@ def port_rows(name, p):
 def cmd_port(st, args):
     """Like `docker port`: what listens in a project, as URLs."""
     if len(args) != 1:
-        raise Refuse("usage: sdesk port <project>")
+        raise Refuse("usage: sekimore port <project>")
     table(("NAME", "ZONE", "URL"), port_rows(args[0], project(st, args[0])))
 
 
 def cmd_open(st, args):
     trusted = zone_flag(args)
     if not 1 <= len(args) <= 2:
-        raise Refuse("usage: sdesk open <project> [name] [--zone sandbox|trusted]")
+        raise Refuse("usage: sekimore open <project> [name] [--zone sandbox|trusted]")
     live = [r for r in port_rows(args[0], project(st, args[0])) if r[1] == ("trusted" if trusted else "sandbox")]
     if live and st["projects"][args[0]]["vm"] == "suspended":
         resume(st, args[0])
     if len(args) == 2:
         live = [r for r in live if r[0] == args[1]]
     if len(live) != 1:
-        raise Refuse("%s: %s" % (args[0], "nothing listens" if not live else "more than one: name it"), "sdesk port %s" % args[0])
+        raise Refuse("%s: %s" % (args[0], "nothing listens" if not live else "more than one: name it"), "sekimore port %s" % args[0])
     say(live[0][2])
 
 
 def cmd_code(st, args):
     trusted = zone_flag(args)
     if len(args) != 1:
-        raise Refuse("usage: sdesk code <project> [--zone sandbox|trusted]")
+        raise Refuse("usage: sekimore code <project> [--zone sandbox|trusted]")
     ensure_up(st, args[0])
     more("code --remote ssh-remote+%s.%s /work" % (args[0], "trusted" if trusted else "sandbox"))
 
@@ -1359,7 +1364,7 @@ def cmd_code(st, args):
 def cmd_logs(st, args):
     """Like `docker logs`: the container's build and start, for when something went wrong."""
     if len(args) != 1:
-        raise Refuse("usage: sdesk logs <project>")
+        raise Refuse("usage: sekimore logs <project>")
     p = project(st, args[0])
     if p["env"] is None:
         return
@@ -1380,18 +1385,18 @@ def cmd_exec(st, args, here="the host"):
     """Like `docker exec`: run a command in the sandbox's container, with the sandbox's rights
     and the sandbox's network rules. Nothing of the caller's goes along but stdin and the arguments."""
     if "--" not in args:
-        raise Refuse("usage: sdesk exec [-i] [-t] [--raw] <project> -- <command ...>")
+        raise Refuse("usage: sekimore exec [-i] [-t] [--raw] <project> -- <command ...>")
     opts, cmd = args[:args.index("--")], args[args.index("--") + 1:]
     raw = flag(opts, "--raw")
     tty = any(o in ("-t", "-it", "-ti") for o in opts)
     names = [o for o in opts if not o.startswith("-")]
     if len(names) != 1 or not cmd:
-        raise Refuse("usage: sdesk exec [-i] [-t] [--raw] <project> -- <command ...>")
+        raise Refuse("usage: sekimore exec [-i] [-t] [--raw] <project> -- <command ...>")
     name = names[0]
     if here == "the host":
         ensure_up(st, name)
     if project(st, name)["vm"] != "running":
-        raise Refuse("%s: is not running" % name, "sdesk up %s" % name if here == "the host" else None)
+        raise Refuse("%s: is not running" % name, "sekimore up %s" % name if here == "the host" else None)
     more("from %s into %s.sandbox's container, under the sandbox's network rules" % (here, name))
     if cmd[0] in ("bash", "sh") and tty:
         say("%s.sandbox:/work$" % name)      # the prompt and the window title say whose container this is
@@ -1412,7 +1417,7 @@ def cmd_update(st, args):
             # an automatic rollback already happened: never go one more version down by habit
             older = [v for v in st["released"] if ver(v) < ver(cur)]
             say("already back on %s (%s failed its health check)" % (cur, failed))
-            say(*["hint: sdesk update --to %s" % max(older, key=ver)] if older else [])
+            say(*["hint: sekimore update --to %s" % max(older, key=ver)] if older else [])
             return
         if not st["previous"]:
             raise Refuse("no earlier version is kept on this computer")
@@ -1486,10 +1491,10 @@ def mock_ssh(st, args):
         raise Plain("ssh: Could not resolve hostname %s" % (args[0] if args else ""))
     trusted = vm == "trusted"
     if name not in st["projects"]:
-        raise Refuse("%s: no such project" % args[0], "sdesk ls -a")
+        raise Refuse("%s: no such project" % args[0], "sekimore ls -a")
     p = st["projects"][name]
     if trusted and not p["trusted_env"]:
-        raise Refuse("%s: the trusted zone's Dockerfile is not approved" % name, "sdesk approve %s" % name)
+        raise Refuse("%s: the trusted zone's Dockerfile is not approved" % name, "sekimore approve %s" % name)
     if p["vm"] != "suspended":
         ask_missing_secrets(st, name)
     ensure_up(st, name)
@@ -1523,7 +1528,7 @@ def gateway_answer(st, name, p, trusted, url, quiet=False):
     for s in used:
         if not secret_key(st, name, s):
             # the request fails where the AI agent sees it; the person is told once, on the host
-            raise Plain(no + "secret %s not set" % s + notice(st, name, "secret %s missing" % s, "sdesk secret set %s" % s))
+            raise Plain(no + "secret %s not set" % s + notice(st, name, "secret %s missing" % s, "sekimore secret set %s" % s))
     if quiet:
         return
     say("HTTP/2 200")
@@ -1573,16 +1578,16 @@ def cmd_login(st, args):
     """Sign in for a profile. The only way a sign-in page opens: the person asks for it, and only the
     page the provider named when the profile was approved, over https. The URL is printed first."""
     if len(args) != 1:
-        raise Refuse("usage: sdesk login <profile>")
+        raise Refuse("usage: sekimore login <profile>")
     prof = args[0]
     users = [n for n, p in st["projects"].items() if prof in approved_profiles(p)]
     if not users:
-        raise Refuse("%s: no approved project uses this profile" % prof, "sdesk status")
+        raise Refuse("%s: no approved project uses this profile" % prof, "sekimore status")
     own = st["gw"]["profiles"].get(prof, {})
     if own.get("source") == "keys":
-        raise Refuse("%s: uses keys, not a sign-in" % prof, "sdesk secret set %s.keys" % prof)
+        raise Refuse("%s: uses keys, not a sign-in" % prof, "sekimore secret set %s.keys" % prof)
     if "role" not in own:
-        raise Refuse("%s: no role" % prof, "sdesk config profiles.%s.role <arn>" % prof)
+        raise Refuse("%s: no role" % prof, "sekimore config profiles.%s.role <arn>" % prof)
     url = PROFILES[prof]["url"]                 # the page the gateway hands over now
     named = next(p["approved"]["config"]["profiles"][prof]["signin"] for p in st["projects"].values()
                  if prof in approved_profiles(p))
@@ -1614,7 +1619,9 @@ def mock_in(st, args):
         raise Plain("Connection to %s.%s closed by remote host." % (name, "trusted" if trusted else "sandbox"))
     if p["vm"] != "running" or trusted and p["trusted"] != "running":
         raise Refuse("(mock) %s is not running there" % name, "mock ssh %s.%s" % (name, "trusted" if trusted else "sandbox"))
-    if args[1] == "sekimore":
+    if args[1] in (DESK, VMR, GWP):
+        raise Plain("bash: %s: command not found" % args[1])     # the host's binaries are not on a zone's PATH
+    elif args[1] == "sekimore":
         # the client in the trusted zone; the sandbox zone has no such client, and no path to the
         # trusted zone or the host
         if not trusted:
@@ -1729,14 +1736,14 @@ def mock_release(st, args):
         raise Refuse("mock release: the mock knows versions %s" % ", ".join(APPS))
     if args[0] not in st["released"]:
         st["released"].append(args[0])
-    say("(mock) sdesk %s is published" % args[0])
+    say("(mock) sekimore-desk %s is published" % args[0])
     if idle(st):
         update_itself(st)
 
 
 def mock_folder_gone(st, args):
     if len(args) != 1 or "folders.work" not in st["host"]["projects"].get(args[0], {}):
-        raise Refuse("mock folder-gone: first sync a folder", "sdesk config <project>.folders.work <path>")
+        raise Refuse("mock folder-gone: first sync a folder", "sekimore config <project>.folders.work <path>")
     st["projects"][args[0]]["folder_gone"] = True
     say("(mock) %s: the host folder %s is gone" % (args[0], st["host"]["projects"][args[0]]["folders.work"]))
 
@@ -1769,6 +1776,14 @@ def mock_fill(st, args):
     say("(mock) %s: %dG more in %s" % (args[0], added, args[1]))
 
 
+def mock_uninstall(st, args):
+    """This computer does not have one of the products (each can be installed alone)."""
+    if len(args) != 1 or args[0] not in WORDS:
+        raise Refuse("usage: mock uninstall desk|vm|gw")
+    st["installed"] = [p for p in installed(st) if p != WORDS[args[0]]]
+    say("(mock) %s is not installed here" % WORDS[args[0]])
+
+
 def mock_break(st, args):
     if len(args) != 1 or args[0] not in APPS:
         raise Refuse("mock break: the mock knows versions %s" % ", ".join(APPS))
@@ -1778,7 +1793,7 @@ def mock_break(st, args):
 
 MOCK = {"wait": mock_wait, "ssh": mock_ssh, "in": mock_in, "edit": mock_edit, "show": mock_show, "release": mock_release,
         "folder-gone": mock_folder_gone, "ai-work": mock_ai_work, "mass-delete": mock_mass_delete,
-        "break": mock_break, "fill": mock_fill}
+        "break": mock_break, "fill": mock_fill, "uninstall": mock_uninstall}
 
 
 def cmd_mock(st, args):
@@ -1790,7 +1805,7 @@ def cmd_mock(st, args):
 # ==== sekimore-vm: the VM runtime's own CLI ===============================================
 # For people who use the runtime alone, and to look underneath Desk. Its words are VM, image,
 # disk, container, wire, folder, listener. Desk names the VMs; a VM Desk runs is only listed
-# here, never changed: the refusal names the sdesk command.
+# here, never changed: the refusal names the sekimore command.
 
 def vms(st):
     """[(name, state, owner)] of every VM, as the runtime knows them: by the names Desk gave."""
@@ -1820,7 +1835,7 @@ def vm_ls(st, args):
 
 def vm_list(st, args, what):
     if args != ["ls"]:
-        raise Refuse("usage: sekimore-vm %s ls" % what)
+        raise Refuse("usage: sekimore vm %s ls" % what)
     if what == "container":
         table(("NAME", "VM", "STATE"), containers(st))
     elif what == "wire":
@@ -1847,26 +1862,26 @@ def vm_change(st, args, verb):
     """Starting, stopping, suspending or removing a VM. A VM Desk runs is refused: changing it here
     would leave Desk's records behind."""
     if len(args) != 1:
-        raise Refuse("usage: sekimore-vm %s <vm>" % verb)
+        raise Refuse("usage: sekimore vm %s <vm>" % verb)
     owned = {n: o for n, _, o in vms(st)}
     if args[0] not in owned:
-        raise Refuse("%s: no such VM" % args[0], "sekimore-vm ls")
+        raise Refuse("%s: no such VM" % args[0], "sekimore vm ls")
     if args[0] == GATEWAY_VM:
-        raise Refuse("%s: run by sdesk" % args[0], "sdesk status")
-    raise Refuse("%s: run by sdesk" % args[0], "sdesk %s %s" % (DESK_VERBS[verb], args[0]))
+        raise Refuse("%s: run by sekimore-desk" % args[0], "sekimore status")
+    raise Refuse("%s: run by sekimore-desk" % args[0], "sekimore %s %s" % (DESK_VERBS[verb], args[0]))
 
 
 def vm_debug(st, args):
     if len(args) != 2 or args[0] != "shell":
-        raise Refuse("usage: sekimore-vm debug shell <vm>")
+        raise Refuse("usage: sekimore vm debug shell <vm>")
     if args[1] not in [n for n, state, _ in vms(st) if state == "running"]:
-        raise Refuse("%s: not a running VM" % args[1], "sekimore-vm ls")
+        raise Refuse("%s: not a running VM" % args[1], "sekimore vm ls")
     say("root@%s:~#" % args[1])
 
 
-def vm_config(st, args, prog=VMR):
-    """The runtime's own settings: `limits.memory` and `defaults.*`. Silent on write. `sdesk config`
-    passes them through, so a person needs only sdesk."""
+def vm_config(st, args, prog="sekimore vm"):
+    """The runtime's own settings: `limits.memory` and `defaults.*`. Silent on write. `sekimore config`
+    passes them through, so a person needs only `sekimore`."""
     if args == ["--list"]:
         say(*["%s=%s" % kv for kv in sorted(vm_keys(st).items())])
         return
@@ -1884,12 +1899,12 @@ def vm_doctor(st, args):
     lines = vm_doctor_lines(st)
     say(*lines)
     if not all(line.startswith("ok") for line in lines):
-        raise Refuse("images not fetched", "sdesk setup")
+        raise Refuse("images not fetched", "sekimore setup")
 
 
 def updated_by_desk(prog):
     def refuse(st, args):
-        raise Refuse("%s is updated by sdesk" % prog, "sdesk update")
+        raise Refuse("%s is updated by sekimore-desk" % prog, "sekimore update")
     return refuse
 
 
@@ -1902,7 +1917,7 @@ VM_COMMANDS.update({v: (lambda v: lambda st, args: vm_change(st, args, v))(v) fo
 
 # ==== sekimore-gw: the gateway's own CLI ==================================================
 # For a gateway used alone (a router, say). Under Desk it lists and reports; a change goes
-# through sdesk, which keeps the approvals and the person's settings. Its words are tenant,
+# through Desk, which keeps the approvals and the person's settings. Its words are tenant,
 # rule, secret, profile, record: never a VM or a zone, which it does not know.
 
 def tenants(st):
@@ -1925,7 +1940,7 @@ def gw_status(st, args):
     known = {t: (n, tr) for t, n, tr in tenants(st)}
     for t in args:
         if t not in known:
-            raise Refuse("%s: no such tenant" % t, "sekimore-gw tenant ls")
+            raise Refuse("%s: no such tenant" % t, "sekimore gw tenant ls")
     if len(args) == 1:
         say(*tenant_lines(st, args[0], *known[args[0]]))
         return
@@ -1934,8 +1949,8 @@ def gw_status(st, args):
 
 def gw_tenant(st, args):
     if args != ["ls"]:
-        raise Refuse("this gateway is run by sdesk: tenants come and go with it", "sdesk ls -a") if args[:1] == ["rm"] \
-            else Refuse("usage: sekimore-gw tenant ls")
+        raise Refuse("this gateway is run by sekimore-desk: tenants come and go with it", "sekimore ls -a") if args[:1] == ["rm"] \
+            else Refuse("usage: sekimore gw tenant ls")
     table(("NAME", "RULES", "OWNER"), [(t, st["projects"][n]["approved"]["id"] if st["projects"][n]["approved"] else "-", DESK)
                                        for t, n, _ in tenants(st)])
 
@@ -1944,20 +1959,20 @@ def gw_log(st, args):
     """`log [-n N] [tenant]`: the record log, oldest first; -n keeps the last N lines."""
     n = flag(args, "-n", True)
     if len(args) > 1:
-        raise Refuse("usage: sekimore-gw log [-n N] [tenant]")
+        raise Refuse("usage: sekimore gw log [-n N] [tenant]")
     lines = [line for line in st["gw"]["log"] if not args or "  %s  " % args[0] in line]
     say(*(lines[-whole(n):] if n else lines))
 
 
 def run_by_desk(verb):
-    """A change the gateway would make on its own when used alone: under Desk, the sdesk command."""
+    """A change the gateway would make on its own when used alone: under Desk, the sekimore command."""
     def refuse(st, args):
         rest = [a for a in args if not a.startswith("-")]
         if verb == "approve" and rest:
-            hint = "sdesk approve %s" % rest[0].split(".")[0]
+            hint = "sekimore approve %s" % rest[0].split(".")[0]
         else:
-            hint = " ".join(["sdesk", verb] + args)
-        raise Refuse("this gateway is run by sdesk: changes go through it", hint)
+            hint = " ".join([ENTRY, verb] + args)
+        raise Refuse("this gateway is run by sekimore-desk: changes go through it", hint)
     return refuse
 
 
@@ -2011,7 +2026,7 @@ HELP_SECTIONS = {DESK: [
         ("config <key> [value] | --list", "read or write a setting", False),
         ("config --show-origin <project> [key]", "where each value comes from", False),
     ]),
-    ("sdesk itself", [
+    ("Desk itself", [
         ("setup", "fetch the images, add the ssh line", False),
         ("doctor", "check this computer", False),
         ("version", "the version", False),
@@ -2025,11 +2040,11 @@ HELP_SECTIONS = {DESK: [
         ("image ls | disk ls", "images and disks", True),
     ]),
     ("VMs", [
-        ("up | down | suspend | rm <vm>", "a VM of your own; sdesk runs its own", True),
+        ("up | down | suspend | rm <vm>", "a VM of your own; Desk runs its own", True),
         ("debug shell <vm>", "a root shell in a VM, to debug", True),
     ]),
     ("this computer", [
-        ("config limits.memory | defaults.<key> [value]", "memory limit and VM defaults (sdesk config too)", True),
+        ("config limits.memory | defaults.<key> [value]", "memory limit and VM defaults (sekimore config too)", True),
         ("doctor", "check this computer", True),
         ("version", "the version", True),
     ]),
@@ -2040,23 +2055,54 @@ HELP_SECTIONS = {DESK: [
         ("log", "the record log", True),
         ("version", "the version", True),
     ]),
-    ("change (run alone only; under sdesk, sdesk does it)", [
-        ("approve | secret | login | config", "the same verbs as sdesk", True),
+    ("change (run alone only; under Desk, `sekimore <verb>` does it)", [
+        ("approve | secret | login | config", "the same verbs as Desk", True),
     ]),
 ]}
 
 
-def help_text(prog, everything):
-    rows = [(head, [(u, d) for u, d, common in cmds if everything or common]) for head, cmds in HELP_SECTIONS[prog]]
-    width = max(len(u) for _, cmds in rows for u, _ in cmds)
-    lines = ["usage: %s <command> [-v]" % prog]
+LABEL = {DESK: ENTRY, VMR: "sekimore vm", GWP: "sekimore gw"}     # how each product's commands are typed
+PRODUCT_LINES = [("desk", DESK, "desk <command>", "Desk; its commands work without `desk` too"),
+                 ("vm", VMR, "vm <command>", "the VM runtime (sekimore-vm)"),
+                 ("gw", GWP, "gw <command>", "the gateway (sekimore-gw)")]
+
+
+def installed(st):
+    return st.get("installed", [DESK, VMR, GWP])
+
+
+def help_text(prog, everything, st=None):
+    """`git help` style. `prog` None is `sekimore help`: Desk's commands when Desk is installed,
+    then the installed products, and only those."""
+    sections = list(HELP_SECTIONS[prog]) if prog else []
+    if prog is None:
+        if DESK in installed(st):
+            sections = list(HELP_SECTIONS[DESK])
+        sections.append(("products", [(u, d, True) for _, product, u, d in PRODUCT_LINES if product in installed(st)]))
+    rows = [(head, [(u, d) for u, d, common in cmds if everything or common]) for head, cmds in sections]
+    width = max([len(u) for _, cmds in rows for u, _ in cmds] or [0])
+    lines = ["usage: %s <command> [-v]" % (LABEL[prog] if prog else ENTRY)]
     for head, cmds in rows:
         if cmds:
             lines += ["", head] + ["   %s   %s" % (u.ljust(width), d) for u, d in cmds]
-    if prog == DESK:
+    if prog in (None, DESK) and (prog or DESK in installed(st)):
         lines += ["", "mock only: demo, reset, mock ... (see the top of this file)" if everything
-                  else "'sdesk help --all' lists every command."]
+                  else "'sekimore help --all' lists every command."]
     return "\n".join(lines)
+
+
+def route(args):
+    """(product, its arguments) for a command line: `sekimore vm ...` and `sekimore gw ...` go to
+    their product, `sekimore desk ...` and any other `sekimore ...` to Desk. Each product's own
+    binary takes its commands directly. None for `sekimore` alone or `sekimore help`."""
+    first, rest = args[0], args[1:]
+    if first != ENTRY:
+        return first, rest
+    if not rest or rest[0] in ("help", "-h", "--help"):
+        return None, rest[1:]
+    if rest[0] in WORDS:
+        return WORDS[rest[0]], rest[1:]
+    return DESK, rest
 
 
 def run(args):
@@ -2071,16 +2117,25 @@ def run(args):
     if args[:1] == ["demo"]:
         return demo()
     if not args or args[0] not in PROGRAMS + ("mock",):
-        say("usage: svm_mock.py sdesk|sekimore-vm|sekimore-gw <command> ... | mock ... | demo | reset")
-        return 2
-    prog, args = args[0], args[1:]
-    if prog != "mock" and (not args or args[0] in ("help", "-h", "--help")):
-        say(help_text(prog, "--all" in args))
-        return 0
-    if prog != "mock" and args[0] not in TABLES[prog]:
-        say("%s: '%s' is not a %s command. See '%s help'." % (prog, args[0], prog, prog))
+        say("usage: svm_mock.py sekimore|sekimore-desk|sekimore-vm|sekimore-gw <command> ... | mock ... | demo | reset")
         return 2
     st = load()
+    if args[0] == "mock":
+        prog, args = "mock", args[1:]
+    else:
+        prog, args = route(args)
+        if prog is None:
+            say(help_text(None, "--all" in args, st))
+            return 0
+        if prog not in installed(st):
+            say("error: %s is not installed" % prog)
+            return 1
+        if not args or args[0] in ("help", "-h", "--help"):
+            say(help_text(prog, "--all" in args))
+            return 0
+        if args[0] not in TABLES[prog]:
+            say("%s: '%s' is not a %s command. See '%s help'." % (LABEL[prog], args[0], LABEL[prog], LABEL[prog]))
+            return 2
     code = 0
     try:
         (cmd_mock if prog == "mock" else TABLES[prog][args[0]])(st, list(args if prog == "mock" else args[1:]))
@@ -2100,48 +2155,48 @@ GIT = "git@git.example.com:team/"
 # person's approval adds one; writes are recorded with the writer). See "Not in the mock yet" in README.in.md.
 JOURNEYS = [
     ("1. Install", [
-        ("$ sdesk setup", ""),
-        ("$ sdesk help", ""),
+        ("$ sekimore setup", ""),
+        ("$ sekimore help", ""),
     ]),
     ("2. New project: a teammate's repo, a repo without our files, an empty one", [
-        ("$ sdesk clone %sshop.git" % GIT, "y|y|value-1"),
-        ("$ sdesk clone %stool.git" % GIT, ""),
-        ("$ sdesk init notes", ""),
+        ("$ sekimore clone %sshop.git" % GIT, "y|y|value-1"),
+        ("$ sekimore clone %stool.git" % GIT, ""),
+        ("$ sekimore init notes", ""),
     ]),
     ("3. Get in: ssh and VS Code", [
         ("$ ssh shop.sandbox", ""),
-        ("$ sdesk code shop", ""),
-        ("$ sdesk halt shop", ""),
+        ("$ sekimore code shop", ""),
+        ("$ sekimore halt shop", ""),
         ("$ ssh shop.sandbox", ""),
-        ("$ sdesk status shop", ""),
+        ("$ sekimore status shop", ""),
     ]),
     ("4. Several projects at once", [
-        ("$ sdesk clone %sblog.git" % GIT, "y|y|"),
-        ("$ sdesk halt tool notes", ""),
-        ("$ sdesk up blog", ""),
-        ("$ sdesk status", ""),
-        ("$ sdesk clone %sshop.git" % GIT, ""),
-        ("$ sdesk clone %sshop.git shop-fix -b fix" % GIT, "y|y"),
-        ("$ sdesk ls", ""),
-        ("$ sdesk ls -a -v", ""),
+        ("$ sekimore clone %sblog.git" % GIT, "y|y|"),
+        ("$ sekimore halt tool notes", ""),
+        ("$ sekimore up blog", ""),
+        ("$ sekimore status", ""),
+        ("$ sekimore clone %sshop.git" % GIT, ""),
+        ("$ sekimore clone %sshop.git shop-fix -b fix" % GIT, "y|y"),
+        ("$ sekimore ls", ""),
+        ("$ sekimore ls -a -v", ""),
     ]),
     ("5. Change a rule", [
         ("$ mock edit shop --allow api.example.com", ""),
-        ("$ sdesk status", ""),
-        ("$ sdesk approve shop", "y"),
-        ("$ sdesk config --show-origin shop", ""),
-        ("$ sdesk config ceiling.deny_domains gist.github.com", ""),
+        ("$ sekimore status", ""),
+        ("$ sekimore approve shop", "y"),
+        ("$ sekimore config --show-origin shop", ""),
+        ("$ sekimore config ceiling.deny_domains gist.github.com", ""),
         ("$ mock edit blog --allow gist.github.com", ""),
-        ("$ sdesk approve blog", "y"),
+        ("$ sekimore approve blog", "y"),
     ]),
     ("6. The environment: Dockerfile and compose", [
         ("$ mock edit shop --dockerfile RUN apt-get install -y ripgrep", ""),
-        ("$ sdesk status", ""),
-        ("$ sdesk reload shop", ""),
-        ("$ sdesk approve shop", "y"),
+        ("$ sekimore status", ""),
+        ("$ sekimore reload shop", ""),
+        ("$ sekimore approve shop", "y"),
         ("shop.sandbox:/work$ docker compose up -d", ""),
-        ("$ sdesk port shop", ""),
-        ("$ sdesk open shop web", ""),
+        ("$ sekimore port shop", ""),
+        ("$ sekimore open shop web", ""),
     ]),
     ("7. Two zones per project: the AI agent prepares, you finish", [
         ("$ mock ai-work blog", ""),
@@ -2149,106 +2204,106 @@ JOURNEYS = [
         ("$ ssh blog.trusted", ""),
         ("blog.trusted:/work$ git commit -m release", ""),
         ("blog.trusted:/work$ curl -sI https://deploy.example.com/", ""),
-        ("$ sdesk secret set deploy_token", "value-2"),
+        ("$ sekimore secret set deploy_token", "value-2"),
         ("blog.trusted:/work$ curl -sI https://deploy.example.com/", ""),
         ("blog.trusted:/work$ docker compose up -d", ""),
-        ("$ sdesk port blog", ""),
+        ("$ sekimore port blog", ""),
         ("$ mock mass-delete blog", ""),
-        ("$ sdesk sync blog", "n"),
-        ("$ sdesk restore blog", ""),
+        ("$ sekimore sync blog", "n"),
+        ("$ sekimore restore blog", ""),
     ]),
     ("8. Secrets: see, rotate, separate", [
-        ("$ sdesk secret ls", ""),
-        ("$ sdesk secret set npm_token", "value-3"),
-        ("$ sdesk secret set npm_token --project blog", "value-4"),
-        ("$ sdesk config --show-origin blog secret", ""),
+        ("$ sekimore secret ls", ""),
+        ("$ sekimore secret set npm_token", "value-3"),
+        ("$ sekimore secret set npm_token --project blog", "value-4"),
+        ("$ sekimore config --show-origin blog secret", ""),
     ]),
-    ("9. A project config written for a newer sdesk", [
+    ("9. A project config written for a newer Desk", [
         ("$ mock edit shop-fix --allow-url https://api.example.com/v1/", ""),
         ("$ mock edit shop-fix --schema 2", ""),
         ("$ mock release 0.5.0", ""),
-        ("$ sdesk status", ""),
-        ("$ sdesk approve shop-fix", ""),
+        ("$ sekimore status", ""),
+        ("$ sekimore approve shop-fix", ""),
     ]),
-    ("10. sdesk updates itself", [
-        ("$ sdesk reload shop-fix", ""),
-        ("$ sdesk ls", ""),
-        ("$ sdesk approve shop-fix", "y"),
-        ("$ sdesk update", "y"),
+    ("10. Desk updates itself", [
+        ("$ sekimore reload shop-fix", ""),
+        ("$ sekimore ls", ""),
+        ("$ sekimore approve shop-fix", "y"),
+        ("$ sekimore update", "y"),
     ]),
     ("11. Teammates on older and newer versions, same repo", [
         ("$ mock edit shop --allow-url https://api.example.com/v2/", ""),
-        ("$ sdesk approve shop", "y"),
+        ("$ sekimore approve shop", "y"),
     ]),
     ("12. Destroy a project, halt everything, rename", [
-        ("$ sdesk destroy blog", "blog"),
-        ("$ sdesk secret ls", ""),
-        ("$ sdesk halt --all", ""),
-        ("$ sdesk rename shop-fix shop2", ""),
+        ("$ sekimore destroy blog", "blog"),
+        ("$ sekimore secret ls", ""),
+        ("$ sekimore halt --all", ""),
+        ("$ sekimore rename shop-fix shop2", ""),
     ]),
     ("13. An update that breaks, and going back", [
-        ("$ sdesk up shop", ""),
+        ("$ sekimore up shop", ""),
         ("$ mock release 0.5.1", ""),
         ("$ mock break 0.5.1", ""),
-        ("$ sdesk update", "y"),
-        ("$ sdesk update --rollback", ""),
-        ("$ sdesk update --to 0.4.0", "y"),
-        ("$ sdesk up shop", ""),
-        ("$ sdesk update", ""),
-        ("$ sdesk ls -a", ""),
+        ("$ sekimore update", "y"),
+        ("$ sekimore update --rollback", ""),
+        ("$ sekimore update --to 0.4.0", "y"),
+        ("$ sekimore up shop", ""),
+        ("$ sekimore update", ""),
+        ("$ sekimore ls -a", ""),
     ]),
     ("14. Run something in the sandbox", [
-        ("$ sdesk exec shop -- npm test", ""),
+        ("$ sekimore exec shop -- npm test", ""),
         ("$ ssh shop.trusted", ""),
         ("shop.trusted:/work$ sekimore exec shop -- npm test", ""),
         ("shop.trusted:/work$ sekimore exec shop -- cat release-notes.txt", ""),
         ("shop.trusted:/work$ sekimore exec -it shop -- bash", ""),
     ]),
     ("15. Deploy from the trusted zone: its rules, and credentials that stay outside", [
-        ("$ sdesk config shop.trusted.add status.example.com", ""),
-        ("$ sdesk config --show-origin shop trusted", ""),
+        ("$ sekimore config shop.trusted.add status.example.com", ""),
+        ("$ sekimore config --show-origin shop trusted", ""),
         ("$ mock edit shop --profile dev-a", ""),
-        ("$ sdesk approve shop", "y"),
+        ("$ sekimore approve shop", "y"),
         ("shop.trusted:/work$ ./deploy.sh", ""),
-        ("$ sdesk config profiles.dev-a.role arn:aws:iam::111122223333:role/shop-deploy", ""),
-        ("$ sdesk login dev-a", ""),
-        ("$ sdesk config --show-origin shop profile", ""),
+        ("$ sekimore config profiles.dev-a.role arn:aws:iam::111122223333:role/shop-deploy", ""),
+        ("$ sekimore login dev-a", ""),
+        ("$ sekimore config --show-origin shop profile", ""),
         ("shop.sandbox:/work$ ./deploy.sh", ""),
         ("shop.trusted:/work$ ./deploy.sh", "y"),
     ]),
     ("16. The AI agent points a known secret at a new host", [
         ("$ mock edit shop --secret-to npm_token=api.example.net", ""),
-        ("$ sdesk approve shop", "y|n"),
-        ("$ sdesk approve shop", "y|y"),
+        ("$ sekimore approve shop", "y|n"),
+        ("$ sekimore approve shop", "y|y"),
     ]),
     ("17. A zone VM left running for days, suspend", [
-        ("$ sdesk status", ""),
+        ("$ sekimore status", ""),
         ("$ mock wait 9", ""),
-        ("$ sdesk status shop", ""),
-        ("$ sdesk suspend shop", ""),
-        ("$ sdesk ls", ""),
+        ("$ sekimore status shop", ""),
+        ("$ sekimore suspend shop", ""),
+        ("$ sekimore ls", ""),
         ("shop.trusted:/work$ git commit -m release", ""),
         ("$ ssh shop.sandbox", ""),
-        ("$ sdesk halt shop", ""),
-        ("$ sdesk status", ""),
+        ("$ sekimore halt shop", ""),
+        ("$ sekimore status", ""),
     ]),
     ("18. Sign-in: the gateway asks, you choose when", [
         ("$ ssh shop.sandbox", ""),
         ("$ mock edit shop --profile bedrock", ""),
-        ("$ sdesk approve shop", "y"),
-        ("$ sdesk config profiles.bedrock.role arn:aws:iam::111122223333:role/model-user", ""),
+        ("$ sekimore approve shop", "y"),
+        ("$ sekimore config profiles.bedrock.role arn:aws:iam::111122223333:role/model-user", ""),
         ("shop.sandbox:/work$ ./ask-model.sh", ""),
-        ("$ sdesk status shop", ""),
-        ("$ sdesk login bedrock", ""),
+        ("$ sekimore status shop", ""),
+        ("$ sekimore login bedrock", ""),
         ("shop.sandbox:/work$ ./ask-model.sh", ""),
     ]),
     ("19. Underneath: sekimore-vm and sekimore-gw", [
-        ("$ sekimore-vm status", ""),
-        ("$ sekimore-vm suspend shop", ""),
-        ("$ sekimore-vm container ls", ""),
-        ("$ sekimore-gw status shop.trusted", ""),
-        ("$ sekimore-gw approve shop.sandbox", ""),
-        ("$ sekimore-gw log -n 3", ""),
+        ("$ sekimore vm status", ""),
+        ("$ sekimore vm suspend shop", ""),
+        ("$ sekimore vm container ls", ""),
+        ("$ sekimore gw status shop.trusted", ""),
+        ("$ sekimore gw approve shop.sandbox", ""),
+        ("$ sekimore gw log -n 3", ""),
     ]),
 ]
 

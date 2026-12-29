@@ -50,10 +50,10 @@ class Mock(unittest.TestCase):
         return r.returncode, r.stdout.rstrip("\n")
 
     def sv(self, line, answer=""):
-        """A command line as typed; without a program in front it is an `sdesk` command."""
+        """A command line as typed; without a program in front it is a Desk command typed as `sekimore ...`."""
         words = line.split()
         if words[0] not in svm_mock.PROGRAMS + ("mock", "demo", "reset"):
-            words = [svm_mock.DESK] + words
+            words = [svm_mock.ENTRY] + words
         return self.run_args(words, answer)
 
     def assertQuiet(self):
@@ -95,7 +95,7 @@ class Mock(unittest.TestCase):
 
     def test_success_is_quiet_and_lists_come_only_from_list_commands(self):
         self.sv("setup")
-        self.assertEqual(self.sv("status"), (0, "no projects: sdesk clone <git-url>"))
+        self.assertEqual(self.sv("status"), (0, "no projects: sekimore clone <git-url>"))
         self.assertEqual(self.sv("ls -a"), (0, "NAME  STATUS"))
         out = self.sv("init notes")[1]
         self.assertEqual(out, "==> notes: building\n==> notes: up (ssh notes.sandbox)")
@@ -117,15 +117,15 @@ class Mock(unittest.TestCase):
         self.assertRegex(self.sv("ls -v")[1], r"one +running .* 4G +2")
         code, out = self.sv("init two")
         self.assertEqual(code, 1)
-        self.assertIn("error: two: not enough memory (1G free, needs 4G)\nhint: sdesk halt <project>", out)
+        self.assertIn("error: two: not enough memory (1G free, needs 4G)\nhint: sekimore halt <project>", out)
         self.assertEqual(self.sv("up two")[0], 1)
         self.sv("halt one")
         self.assertEqual(self.sv("up two")[0], 0)
 
     def test_errors_are_one_line_and_a_hint(self):
         self.sv("init notes")
-        for line, hint in (("up nope", "hint: sdesk ls -a"), ("rename notes other", "hint: sdesk halt notes"),
-                           ("open notes", "hint: sdesk port notes"), ("config nope.x 1", "hint: sdesk config --list")):
+        for line, hint in (("up nope", "hint: sekimore ls -a"), ("rename notes other", "hint: sekimore halt notes"),
+                           ("open notes", "hint: sekimore port notes"), ("config nope.x 1", "hint: sekimore config --list")):
             code, out = self.sv(line)
             self.assertEqual(code, 1, line)
             self.assertEqual(len(out.splitlines()), 2, out)
@@ -145,12 +145,12 @@ class Mock(unittest.TestCase):
 
     def test_declined_rules_mean_no_network_and_no_secret_prompt(self):
         code, out = self.sv("clone git@git.example.com:team/shop.git", "n|typed-too-early")
-        self.assertIn("==> sdesk: fetching", out)                 # the first command sets up
+        self.assertIn("==> sekimore: fetching", out)                 # the first command sets up
         self.assertNotIn("secret npm_token", out)                       # no value asked for unapproved rules
         self.assertIn("==> shop: up, no network", out)
-        self.assertIn("hint: sdesk approve shop", out)
-        self.assertEqual(self.sv("status")[1], "shop  running  2 things: sdesk status shop")
-        self.assertIn("  config.yml not approved: no network, Dockerfile changed (trusted zone): sdesk approve shop",
+        self.assertIn("hint: sekimore approve shop", out)
+        self.assertEqual(self.sv("status")[1], "shop  running  2 things: sekimore status shop")
+        self.assertIn("  config.yml not approved: no network, Dockerfile changed (trusted zone): sekimore approve shop",
                       self.sv("status shop")[1])
         self.assertRegex(self.sv("secret ls")[1], r"npm_token +no +shop")
 
@@ -176,14 +176,14 @@ class Mock(unittest.TestCase):
         self.assertGreater(len(commands), 20)
         self.assertEqual(len({re.match(r"^   \S.*?\S {3,}", line).end() for line in commands}), 1, full)
         self.assertIn("\nproject lifecycle\n", full)
-        self.assertLessEqual(len([line for line in short.splitlines() if line.startswith("   ")]), 12)
-        self.assertEqual(short.splitlines()[-1], "'sdesk help --all' lists every command.")
+        self.assertLessEqual(len([line for line in short.split("\nproducts\n")[0].splitlines() if line.startswith("   ")]), 12)
+        self.assertEqual(short.splitlines()[-1], "'sekimore help --all' lists every command.")
 
     def test_a_missing_secret_is_asked_for_at_up_and_ssh_only_with_a_terminal(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|y|")       # skipped at clone
         self.sv("halt shop")
         self.assertEqual(self.sv("up shop", None)[1], "shop")           # no terminal: nothing is asked
-        self.assertIn("  secret npm_token missing: sdesk secret set npm_token", self.sv("status shop")[1])
+        self.assertIn("  secret npm_token missing: sekimore secret set npm_token", self.sv("status shop")[1])
         self.sv("halt shop")
         self.assertEqual(self.sv("up shop", "")[1], "secret npm_token (Enter to skip): \nshop")   # asked, skipped
         self.assertEqual(self.sv("mock ssh shop.sandbox", "x")[1], "shop.sandbox:/work$")           # not asked twice
@@ -206,7 +206,7 @@ class Mock(unittest.TestCase):
         # one direction only: the sandbox VM has no client, and the trusted VM's client does nothing else
         self.assertEqual(self.sv("mock in shop sekimore exec shop -- id"), (1, "bash: sekimore: command not found"))
         self.assertEqual(self.sv("mock in shop.trusted sekimore destroy shop")[0], 1)
-        self.assertEqual(self.sv("mock in shop.trusted sdesk exec shop -- id")[0], 1)          # the client there is `sekimore`
+        self.assertEqual(self.sv("mock in shop.trusted sekimore-desk status"), (1, "bash: sekimore-desk: command not found"))        # no host binary on the zone's PATH
         self.assertEqual(self.sv("exec shop npm test")[0], 1)                    # no `--`
         self.sv("halt shop")
         self.assertEqual(self.sv("exec shop -- npm test"), (0, "==> shop: starting\n12 passing"))     # starts it, no hint to type
@@ -251,9 +251,9 @@ class Mock(unittest.TestCase):
         code, out = self.sv("mock in shop.trusted ./deploy.sh")                                              # no values of this person
         self.assertEqual(code, 1)
         self.assertIn("sekimore-gw: profile dev-a: no role\n(mock) host notice: shop: profile dev-a: no role: "
-                      "sdesk config profiles.dev-a.role <arn>", out)
+                      "sekimore config profiles.dev-a.role <arn>", out)
         self.sv("config profiles.dev-a.role arn:aws:iam::111122223333:role/shop-deploy")
-        self.assertIn("profile dev-a: not signed in: sdesk login dev-a", self.sv("status shop")[1])
+        self.assertIn("profile dev-a: not signed in: sekimore login dev-a", self.sv("status shop")[1])
         self.sv("login dev-a")
         self.assertEqual(self.sv("mock in shop ./deploy.sh"), (1, "deploy.sh: no credentials"))              # never for the sandbox
         code, out = self.sv("mock in shop.trusted ./deploy.sh", "n")
@@ -262,7 +262,7 @@ class Mock(unittest.TestCase):
         self.assertIn("not allowed on the host", out)
         self.assertTrue(self.sv("mock in shop.trusted ./deploy.sh", "y")[1].endswith("deploy.sh: deployed"))
         self.assertEqual(self.sv("mock in shop.trusted ./deploy.sh"), (0, "deploy.sh: deployed"))            # not asked again
-        self.assertIn("shop.trusted  profile dev-a issued, allowed on the host", self.sv("sekimore-gw log")[1])
+        self.assertIn("shop.trusted  profile dev-a issued, allowed on the host", self.sv("sekimore gw log")[1])
         self.sv("halt shop")
         self.sv("mock ssh shop.trusted")
         self.assertIn("allow?", self.sv("mock in shop.trusted ./deploy.sh", "y")[1])                         # until a halt
@@ -271,7 +271,7 @@ class Mock(unittest.TestCase):
         self.sv("clone git@git.example.com:team/shop.git", "y|y|v")
         self.sv("mock edit shop --profile dev-a")
         self.assertIn("profiles:\n  dev-a:\n    provider: aws\n    zone: trusted", self.sv("mock show shop")[1])  # shared: the file
-        self.assertRegex(self.sv("status")[1], r"^shop +running +config\.yml changed: sdesk approve shop$")
+        self.assertRegex(self.sv("status")[1], r"^shop +running +config\.yml changed: sekimore approve shop$")
         self.assertNotIn("role", self.sv("mock show shop")[1])                                              # values are not in the file
         self.assertEqual(self.sv("approve shop", "n")[1].splitlines()[-1], "approve the rules? [y/N] n")  # a rule change like any other
         self.sv("approve shop", "y")
@@ -311,15 +311,15 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("up shop", "|")[0], 0)                        # skipped twice at up
         self.assertRegex(self.sv("ls")[1], r"shop +running")
         out = self.sv("status shop")[1]
-        self.assertIn("  secret npm_token missing: sdesk secret set npm_token\n", out)
-        self.assertIn("  secret other_token missing: sdesk secret set other_token", out)
+        self.assertIn("  secret npm_token missing: sekimore secret set npm_token\n", out)
+        self.assertIn("  secret other_token missing: sekimore secret set other_token", out)
 
     def test_a_request_that_needs_a_missing_secret_fails_clearly_and_notifies_once(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|y|")
         first = self.sv("mock in shop curl -sI https://registry.npmjs.org/")
         self.assertEqual(first[0], 1)
         self.assertIn("sekimore-gw: secret npm_token not set\n", first[1])
-        self.assertIn("(mock) host notice: shop: secret npm_token missing: sdesk secret set npm_token", first[1])
+        self.assertIn("(mock) host notice: shop: secret npm_token missing: sekimore secret set npm_token", first[1])
         again = self.sv("mock in shop curl -sI https://registry.npmjs.org/")[1]
         self.assertIn("not set", again)
         self.assertNotIn("notice", again)
@@ -352,7 +352,7 @@ class Mock(unittest.TestCase):
         self.assertIn("+secret  npm_token -> api.example.net (sandbox)", out)
         self.assertIn("\n!secret npm_token sent to a NEW destination: api.example.net\n", out)
         self.assertTrue(out.endswith("approve the rules? [y/N] y\nsend npm_token to api.example.net? [y/N] n"), out)
-        self.assertIn("config.yml changed: sdesk approve shop", self.sv("status")[1])                       # declined: nothing approved
+        self.assertIn("config.yml changed: sekimore approve shop", self.sv("status")[1])                       # declined: nothing approved
         self.assertIn("NEW destination", self.sv("approve shop", "y|n")[1])                  # and asked again
         self.assertNotIn("value", self.sv("approve shop", "y|y")[1])                          # typed once: no value asked
         self.assertQuiet()
@@ -385,7 +385,7 @@ class Mock(unittest.TestCase):
         self.sv("mock wait 7")
         # one zone VM per project: one line, and it suggests suspend
         self.assertRegex(self.sv("status")[1],
-                         r"^shop +running +zone VM running %d days: sdesk suspend shop$" % (svm_mock.STALE_DAYS + 6))
+                         r"^shop +running +zone VM running %d days: sekimore suspend shop$" % (svm_mock.STALE_DAYS + 6))
         self.assertEqual(self.sv("status shop")[0], 0)
         self.assertRegex(self.sv("ls")[1], r"shop +running")                                  # still running
         self.sv("halt shop")
@@ -393,7 +393,7 @@ class Mock(unittest.TestCase):
         self.sv("up shop")                                                                    # the clock starts again
         self.assertQuiet()
         self.sv("mock wait %d" % svm_mock.STALE_DAYS)
-        self.assertIn("zone VM running %d days: sdesk suspend shop" % svm_mock.STALE_DAYS, self.sv("status")[1])
+        self.assertIn("zone VM running %d days: sekimore suspend shop" % svm_mock.STALE_DAYS, self.sv("status")[1])
         self.sv("suspend shop")
         self.assertQuiet()                                                                    # not stale while suspended
         self.sv("mock ssh shop.sandbox")                                                       # resumed: the clock starts again
@@ -407,7 +407,7 @@ class Mock(unittest.TestCase):
         self.assertEqual(self.sv("ls")[1], "NAME  STATUS\nshop  suspended")                  # like `docker ps` with a paused one
         self.assertEqual(self.sv("ls -a --format {{.Name}}={{.Status}}")[1], "shop=suspended")
         self.assertEqual(self.sv("status")[1], "shop  suspended")
-        self.assertEqual(self.sv("status shop")[1], "shop: suspended\n  resume: ssh shop.sandbox | sdesk up shop")
+        self.assertEqual(self.sv("status shop")[1], "shop: suspended\n  resume: ssh shop.sandbox | sekimore up shop")
         # nothing keeps running: a session open across suspend has ended
         self.assertEqual(self.sv("mock in shop.trusted git commit -m x"), (1, "Connection to shop.trusted closed by remote host."))
         self.assertEqual(self.sv("mock ssh shop.sandbox"), (0, "resumed shop (1.5s)\nshop.sandbox:/work$"))
@@ -423,7 +423,7 @@ class Mock(unittest.TestCase):
         self.sv("suspend shop")
         self.assertEqual(self.sv("exec shop -- npm test"), (0, "resumed shop (1.5s)\n12 passing"))
         self.sv("suspend shop")
-        self.assertEqual(self.sv("rename shop x"), (1, "error: shop: is suspended\nhint: sdesk halt shop"))
+        self.assertEqual(self.sv("rename shop x"), (1, "error: shop: is suspended\nhint: sekimore halt shop"))
         self.assertEqual(self.sv("halt shop"), (0, "shop"))                                   # halt stops a suspended one fully
         self.assertEqual(self.sv("ls -a --format {{.Name}}={{.Status}}")[1], "shop=stopped")
         self.assertEqual(self.sv("ssh shop")[1], "==> shop: starting\nshop.sandbox:/work$")   # a cold start, not a resume
@@ -443,13 +443,13 @@ class Mock(unittest.TestCase):
         self.assertIn("not enough memory", out)
         self.sv("suspend one")                                                                # memory returned at once
         self.assertEqual(self.sv("up two")[0], 0)
-        self.assertEqual(self.sv("up one"), (1, "error: one: not enough memory (0G free, needs 4G)\nhint: sdesk halt <project>"))
+        self.assertEqual(self.sv("up one"), (1, "error: one: not enough memory (0G free, needs 4G)\nhint: sekimore halt <project>"))
         self.assertEqual(self.sv("ls -a --format {{.Name}}={{.Status}}")[1], "one=suspended\ntwo=running")
 
     def test_status_of_one_project_says_how_to_get_in(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|y|v")
         self.assertEqual(self.sv("status shop"),
-                         (0, "shop: running\n  ssh shop.sandbox | ssh shop.trusted | sdesk code shop"))
+                         (0, "shop: running\n  ssh shop.sandbox | ssh shop.trusted | sekimore code shop"))
         self.assertEqual(self.sv("status")[1], "shop  running")                               # only for one named project
         self.assertEqual(self.sv("ls")[1], "NAME  STATUS\nshop  running")                     # ls stays terse
         self.sv("halt shop")
@@ -457,32 +457,32 @@ class Mock(unittest.TestCase):
 
     def test_status_names_every_state_and_its_next_command(self):
         sv = self.sv
-        self.assertEqual(sv("status")[1], "no projects: sdesk clone <git-url>")
+        self.assertEqual(sv("status")[1], "no projects: sekimore clone <git-url>")
         walk = [                                       # (what moves the project, what `status shop` must then say)
-            ("clone git@git.example.com:team/shop.git|n|n", ["shop: running", "not approved: no network", ": sdesk approve shop"]),
-            ("approve shop|y|y|", ["ssh shop.sandbox | ssh shop.trusted", "secret npm_token missing: sdesk secret set npm_token"]),
+            ("clone git@git.example.com:team/shop.git|n|n", ["shop: running", "not approved: no network", ": sekimore approve shop"]),
+            ("approve shop|y|y|", ["ssh shop.sandbox | ssh shop.trusted", "secret npm_token missing: sekimore secret set npm_token"]),
             ("secret set npm_token|v", ["shop: running"]),
             ("mock in shop docker compose up -d", ["open: http://web.shop.localhost:8800/"]),
-            ("mock edit shop --allow example.org", ["config.yml changed: sdesk approve shop"]),
+            ("mock edit shop --allow example.org", ["config.yml changed: sekimore approve shop"]),
             ("approve shop|y", []),
-            ("mock edit shop --dockerfile RUN true", ["new Dockerfile built: sdesk reload shop",
-                                                      "Dockerfile changed (trusted zone): sdesk approve shop"]),
-            ("reload shop", ["Dockerfile changed (trusted zone): sdesk approve shop"]),
+            ("mock edit shop --dockerfile RUN true", ["new Dockerfile built: sekimore reload shop",
+                                                      "Dockerfile changed (trusted zone): sekimore approve shop"]),
+            ("reload shop", ["Dockerfile changed (trusted zone): sekimore approve shop"]),
             ("approve shop|y", []),
-            ("config shop.memory 2G", ["settings changed: sdesk reload shop"]),
+            ("config shop.memory 2G", ["settings changed: sekimore reload shop"]),
             ("reload shop", []),
-            ("mock mass-delete shop", ["412 files deleted: sdesk restore shop"]),
+            ("mock mass-delete shop", ["412 files deleted: sekimore restore shop"]),
             ("restore shop", []),
             ("config shop.folders.work ~/shop", []),
-            ("mock folder-gone shop", ["host folder is gone: sdesk config shop.folders.work <path>"]),
+            ("mock folder-gone shop", ["host folder is gone: sekimore config shop.folders.work <path>"]),
             ("config shop.folders.work ~/shop2", []),
-            ("mock fill shop nested 30", ["disk 34G/40G: sdesk config shop.disk 60G"]),
+            ("mock fill shop nested 30", ["disk 34G/40G: sekimore config shop.disk 60G"]),
             ("config shop.disk 60G", []),                                    # a quota applies at once
-            ("mock wait %d" % svm_mock.STALE_DAYS, ["zone VM running 3 days: sdesk suspend shop"]),
-            ("suspend shop", ["shop: suspended", "resume: ssh shop.sandbox | sdesk up shop"]),
-            ("halt shop", ["shop: stopped", "start: ssh shop.sandbox | sdesk up shop"]),
+            ("mock wait %d" % svm_mock.STALE_DAYS, ["zone VM running 3 days: sekimore suspend shop"]),
+            ("suspend shop", ["shop: suspended", "resume: ssh shop.sandbox | sekimore up shop"]),
+            ("halt shop", ["shop: stopped", "start: ssh shop.sandbox | sekimore up shop"]),
             ("config updates.auto off", []),
-            ("mock release 0.5.0", ["sdesk 0.5.0 is out: sdesk update"]),
+            ("mock release 0.5.0", ["sekimore-desk 0.5.0 is out: sekimore update"]),
         ]
         for step, expected in walk:
             line, _, answer = step.partition("|")
@@ -495,7 +495,7 @@ class Mock(unittest.TestCase):
                 for text in gone:
                     self.assertNotIn(text, out, step)
         sv("destroy shop --yes")
-        self.assertEqual(sv("status shop"), (1, "error: shop: no such project\nhint: sdesk ls -a"))
+        self.assertEqual(sv("status shop"), (1, "error: shop: no such project\nhint: sekimore ls -a"))
 
     def test_what_a_command_prints_once_status_says_again(self):
         """Every `hint:` and every `(ssh X)` a successful command prints is in `status <project>` afterwards."""
@@ -523,26 +523,26 @@ class Mock(unittest.TestCase):
         self.sv("mock fill shop work 29")                                           # 33G of 40G: under 85%
         self.assertNotIn("disk", self.sv("status shop")[1])
         self.sv("mock fill shop work 1")
-        self.assertEqual(self.sv("status")[1], "shop  running  disk 34G/40G: sdesk config shop.disk 60G")
+        self.assertEqual(self.sv("status")[1], "shop  running  disk 34G/40G: sekimore config shop.disk 60G")
         self.assertEqual(self.sv("config shop.disk 20G"), (1, "error: shop.disk: 34G is already used"))
         self.assertEqual(self.sv("config shop.disk 60G"), (0, ""))                  # at once: no reload, no hint
-        self.assertEqual(self.sv("status shop")[1].splitlines()[1:], ["  ssh shop.sandbox | ssh shop.trusted | sdesk code shop"])
+        self.assertEqual(self.sv("status shop")[1].splitlines()[1:], ["  ssh shop.sandbox | ssh shop.trusted | sekimore code shop"])
         self.sv("init blog")
         self.assertEqual(self.sv("mock fill blog sandbox 100")[1], "(mock) blog: 18G more in sandbox")   # a zone's root stops at half
-        self.assertIn("  disk 22G/40G, sandbox zone at its half: sdesk config blog.disk 60G", self.sv("status blog")[1])
+        self.assertIn("  disk 22G/40G, sandbox zone at its half: sekimore config blog.disk 60G", self.sv("status blog")[1])
 
     def test_the_disk_file_is_rare_and_needs_a_stop(self):
         self.sv("init shop")
         self.assertEqual(self.sv("config shop.disk 120G"),
-                         (1, "error: shop.disk: more than the disk file (100G)\nhint: sdesk config shop.disk_file 120G"))
+                         (1, "error: shop.disk: more than the disk file (100G)\nhint: sekimore config shop.disk_file 120G"))
         self.sv("config shop.disk 100G")
         self.sv("mock fill shop work 90")
-        self.assertIn("disk 94G/100G: sdesk config shop.disk_file 120G, then reload", self.sv("status shop")[1])
+        self.assertIn("disk 94G/100G: sekimore config shop.disk_file 120G, then reload", self.sv("status shop")[1])
         self.sv("suspend shop")
-        self.assertEqual(self.sv("config shop.disk_file 120G"), (1, "error: shop.disk_file: shop is suspended\nhint: sdesk halt shop"))
+        self.assertEqual(self.sv("config shop.disk_file 120G"), (1, "error: shop.disk_file: shop is suspended\nhint: sekimore halt shop"))
         self.sv("up shop")
-        self.assertEqual(self.sv("config shop.disk_file 120G")[1], "hint: sdesk reload shop")
-        self.assertIn("settings changed: sdesk reload shop", self.sv("status shop")[1])
+        self.assertEqual(self.sv("config shop.disk_file 120G")[1], "hint: sekimore reload shop")
+        self.assertIn("settings changed: sekimore reload shop", self.sv("status shop")[1])
         self.assertEqual(self.sv("config shop.disk_file 50G"), (1, "error: shop.disk_file: less than the quota (100G)"))
         self.sv("halt shop")
         self.assertEqual(self.sv("config shop.disk_file 140G"), (0, ""))           # stopped: used at the next start
@@ -550,10 +550,10 @@ class Mock(unittest.TestCase):
     def test_a_setting_changed_while_suspended_keeps_its_reload_line(self):
         self.sv("init shop")
         self.sv("suspend shop")
-        self.assertEqual(self.sv("config shop.memory 2G")[1], "hint: sdesk reload shop")
-        self.assertIn("settings changed: sdesk reload shop", self.sv("status shop")[1])
+        self.assertEqual(self.sv("config shop.memory 2G")[1], "hint: sekimore reload shop")
+        self.assertIn("settings changed: sekimore reload shop", self.sv("status shop")[1])
         self.sv("up shop")
-        self.assertIn("settings changed: sdesk reload shop", self.sv("status shop")[1])
+        self.assertIn("settings changed: sekimore reload shop", self.sv("status shop")[1])
         self.sv("reload shop")
         self.assertNotIn("reload", self.sv("status shop")[1])
 
@@ -586,10 +586,10 @@ class Mock(unittest.TestCase):
         self.sv("init one")
         self.sv("init two")
         self.assertNotIn("updated itself", self.sv("mock release 0.5.0")[1])     # something runs
-        self.assertIn("sdesk 0.5.0 downloaded: used from the next up", self.sv("status")[1])
+        self.assertIn("sekimore-desk 0.5.0 downloaded: used from the next up", self.sv("status")[1])
         self.assertEqual(self.sv("halt one")[1], "one")                         # two still runs
-        self.assertEqual(self.sv("version")[1], "sdesk 0.4.0")
-        self.assertEqual(self.sv("halt two")[1], "two\n==> sdesk: updated itself, 0.4.0 -> 0.5.0")
+        self.assertEqual(self.sv("version")[1], "sekimore-desk 0.4.0")
+        self.assertEqual(self.sv("halt two")[1], "two\n==> sekimore: updated itself, 0.4.0 -> 0.5.0")
         self.assertQuiet()
 
     def test_a_release_while_idle_is_taken_at_once_and_a_bad_one_is_skipped(self):
@@ -597,7 +597,7 @@ class Mock(unittest.TestCase):
         self.sv("halt one")
         self.assertIn("updated itself, 0.4.0 -> 0.5.0", self.sv("mock release 0.5.0")[1])
         self.sv("mock break 0.5.1")
-        self.assertIn("warning: sdesk 0.5.1 failed its health check; staying on 0.5.0", self.sv("mock release 0.5.1")[1])
+        self.assertIn("warning: sekimore-desk 0.5.1 failed its health check; staying on 0.5.0", self.sv("mock release 0.5.1")[1])
         self.assertEqual(self.sv("up one")[1], "one")                           # not tried again
         self.assertEqual(self.sv("update")[1], "already up to date")
 
@@ -605,10 +605,10 @@ class Mock(unittest.TestCase):
         self.sv("setup")
         self.assertEqual(self.sv("config updates.auto off"), (0, ""))
         self.assertNotIn("updated itself", self.sv("mock release 0.5.0")[1])
-        self.assertEqual(self.sv("status")[1].splitlines()[0], "sdesk 0.5.0 is out: sdesk update")
+        self.assertEqual(self.sv("status")[1].splitlines()[0], "sekimore-desk 0.5.0 is out: sekimore update")
         self.sv("init one")
         self.assertEqual(self.sv("update", "n")[1], "restart 1 running project now? [y/N] n")
-        self.assertEqual(self.sv("version")[1], "sdesk 0.4.0")
+        self.assertEqual(self.sv("version")[1], "sekimore-desk 0.4.0")
         self.sv("halt one")
         self.assertEqual(self.sv("update")[1], "updated to 0.5.0")              # nothing runs: no question
 
@@ -629,7 +629,7 @@ class Mock(unittest.TestCase):
         self.assertNotIn("approve?", out)
         self.assertNotIn("warning:", self.sv("destroy tool", "x")[1])           # so the repo has no change of ours
         self.sv("mock edit tool --allow example.org")                           # the project adds its own rules later
-        self.assertIn("config.yml changed: sdesk approve tool", self.sv("status")[1])
+        self.assertIn("config.yml changed: sekimore approve tool", self.sv("status")[1])
 
     def test_inspect_is_json_about_one_project(self):
         import json
@@ -638,7 +638,7 @@ class Mock(unittest.TestCase):
         self.assertEqual(info["Secrets"], {"deploy_token": "missing", "npm_token": "missing"})
         self.assertEqual(info["Ssh"]["trusted"], "blog.trusted")
         self.assertEqual(info["Rules"]["builtIn"], ["deb.debian.org"])
-        self.assertIn({"what": "secret npm_token missing", "use": "sdesk secret set npm_token"}, info["Needs"])
+        self.assertIn({"what": "secret npm_token missing", "use": "sekimore secret set npm_token"}, info["Needs"])
         self.assertIn("build: FROM debian:13", self.sv("logs blog")[1])
 
     def test_old_app_refuses_a_newer_file_and_unknown_keys(self):
@@ -649,19 +649,19 @@ class Mock(unittest.TestCase):
 
     def test_folder_project_and_moved_folder(self):
         self.assertIn("==> tool: copying ~/code/Tool", self.sv("init ~/code/Tool")[1])
-        self.assertRegex(self.sv("config --show-origin tool folders")[1], r"sdesk:\[projects\.tool\] +folders\.work=~/code/Tool")
+        self.assertRegex(self.sv("config --show-origin tool folders")[1], r"sekimore-desk:\[projects\.tool\] +folders\.work=~/code/Tool")
         self.sv("mock folder-gone tool")
-        self.assertIn("host folder is gone: sdesk config tool.folders.work <path>", self.sv("status")[1])
+        self.assertIn("host folder is gone: sekimore config tool.folders.work <path>", self.sv("status")[1])
         self.sv("config tool.folders.work ~/work/tool")
         self.assertQuiet()
 
     def test_setting_a_vm_size_hints_one_reload(self):
         self.sv("init notes")
-        self.assertEqual(self.sv("config notes.memory 8G")[1], "hint: sdesk reload notes")
-        self.assertIn("settings changed: sdesk reload notes", self.sv("status")[1])
+        self.assertEqual(self.sv("config notes.memory 8G")[1], "hint: sekimore reload notes")
+        self.assertIn("settings changed: sekimore reload notes", self.sv("status")[1])
         self.sv("reload notes")
         self.assertRegex(self.sv("ls -v")[1], r"notes .* 8G")
-        self.assertRegex(self.sv("config --show-origin notes memory")[1], r"sdesk:\[projects\.notes\] +memory=8G")
+        self.assertRegex(self.sv("config --show-origin notes memory")[1], r"sekimore-desk:\[projects\.notes\] +memory=8G")
 
     def test_destroy_needs_the_name_and_rollback_needs_history(self):
         self.sv("init notes")
@@ -673,9 +673,9 @@ class Mock(unittest.TestCase):
         self.sv("init notes")
         self.assertEqual(self.sv("restore notes"), (1, "error: notes: nothing to restore"))
         self.sv("mock mass-delete notes")
-        self.assertIn("files deleted: sdesk restore notes", self.sv("status")[1])
+        self.assertIn("files deleted: sekimore restore notes", self.sv("status")[1])
         self.assertEqual(self.sv("approve notes", "n")[1], "nothing to approve")            # a delete is not an approval
-        self.assertEqual(self.sv("sync notes", "n")[1].splitlines()[-1], "hint: sdesk restore notes")
+        self.assertEqual(self.sv("sync notes", "n")[1].splitlines()[-1], "hint: sekimore restore notes")
         self.assertEqual(self.sv("restore notes"), (0, "notes: restored src/ (412 files)"))
         self.assertQuiet()
         self.sv("mock mass-delete notes")
@@ -688,7 +688,7 @@ class Mock(unittest.TestCase):
         self.sv("init notes")
         self.sv("mock mass-delete notes")
         self.assertEqual(self.sv("approve notes --restore"),
-                         (1, "error: unknown option '--restore'\nhint: sdesk restore <project>"))
+                         (1, "error: unknown option '--restore'\nhint: sekimore restore <project>"))
         self.assertIn("sync to the host paused", self.sv("status")[1])
         self.assertNotIn("--restore", self.sv("help --all")[1])
         self.assertIn("restore <project>", self.sv("help --all")[1])
@@ -733,13 +733,13 @@ class Mock(unittest.TestCase):
     def test_sekimore_vm_never_says_project_rule_secret_tenant_or_zone(self):
         self.busy()
         text = self.outputs([
-            "sekimore-vm help", "sekimore-vm help --all", "sekimore-vm status", "sekimore-vm ls",
-            "sekimore-vm container ls", "sekimore-vm wire ls", "sekimore-vm folder ls", "sekimore-vm listener ls",
-            "sekimore-vm image ls", "sekimore-vm disk ls", "sekimore-vm doctor", "sekimore-vm version",
-            "sekimore-vm config --list", "sekimore-vm config limits.memory", "sekimore-vm config nope.x 1",
-            "sekimore-vm suspend shop", "sekimore-vm down sdesk-gw", "sekimore-vm rm nope", "sekimore-vm up",
-            "sekimore-vm debug shell shop", "sekimore-vm debug shell notes", "sekimore-vm frobnicate",
-            "sekimore-vm update", "sekimore-vm container"])
+            "sekimore vm help", "sekimore vm help --all", "sekimore vm status", "sekimore vm ls",
+            "sekimore vm container ls", "sekimore vm wire ls", "sekimore vm folder ls", "sekimore vm listener ls",
+            "sekimore vm image ls", "sekimore vm disk ls", "sekimore vm doctor", "sekimore vm version",
+            "sekimore vm config --list", "sekimore vm config limits.memory", "sekimore vm config nope.x 1",
+            "sekimore vm suspend shop", "sekimore vm down desk-gw", "sekimore vm rm nope", "sekimore vm up",
+            "sekimore vm debug shell shop", "sekimore vm debug shell notes", "sekimore vm frobnicate",
+            "sekimore vm update", "sekimore vm container"])
         self.assertIn("shop", text)                                     # it did list things
         self.assertNotRegex(text, r"(?i)\b(projects?|rules?|secrets?|tenants?|zones?)\b")
 
@@ -747,11 +747,11 @@ class Mock(unittest.TestCase):
         self.busy()
         self.sv("mock edit shop --allow example.org")
         text = self.outputs([
-            "sekimore-gw help", "sekimore-gw help --all", "sekimore-gw status", "sekimore-gw status shop.trusted",
-            "sekimore-gw status nope", "sekimore-gw tenant ls", "sekimore-gw tenant rm shop.sandbox", "sekimore-gw log",
-            "sekimore-gw log -n 1 shop.sandbox", "sekimore-gw version", "sekimore-gw approve shop.sandbox",
-            "sekimore-gw secret set npm_token", "sekimore-gw login dev-a", "sekimore-gw config ceiling.deny_domains x",
-            "sekimore-gw frobnicate", "sekimore-gw update"])
+            "sekimore gw help", "sekimore gw help --all", "sekimore gw status", "sekimore gw status shop.trusted",
+            "sekimore gw status nope", "sekimore gw tenant ls", "sekimore gw tenant rm shop.sandbox", "sekimore gw log",
+            "sekimore gw log -n 1 shop.sandbox", "sekimore gw version", "sekimore gw approve shop.sandbox",
+            "sekimore gw secret set npm_token", "sekimore gw login dev-a", "sekimore gw config ceiling.deny_domains x",
+            "sekimore gw frobnicate", "sekimore gw update"])
         # what the gateway says inside a zone, too: its 403 lines
         for url in ("https://example.org/", "https://registry.npmjs.org/", "https://api.cloud.example.com/", "https://nope.example/"):
             text += "\n".join(line for line in self.sv("mock in shop curl -sI %s" % url)[1].splitlines() if line.startswith("sekimore-gw:"))
@@ -759,17 +759,17 @@ class Mock(unittest.TestCase):
         self.assertIn("shop.sandbox", text)
         self.assertNotRegex(text, r"(?i)\b(VMs?|zones?|projects?)\b")
 
-    def test_desk_owned_vms_and_tenants_are_refused_with_one_error_and_one_sdesk_hint(self):
+    def test_desk_owned_vms_and_tenants_are_refused_with_one_error_and_one_sekimore_hint(self):
         self.busy()
-        cases = {"sekimore-vm suspend shop": "sdesk suspend shop", "sekimore-vm down shop": "sdesk halt shop",
-                 "sekimore-vm stop notes": "sdesk halt notes", "sekimore-vm rm shop": "sdesk destroy shop",
-                 "sekimore-vm up notes": "sdesk up notes", "sekimore-vm down sdesk-gw": "sdesk status",
-                 "sekimore-vm update": "sdesk update", "sekimore-gw update": "sdesk update",
-                 "sekimore-gw approve shop.trusted": "sdesk approve shop",
-                 "sekimore-gw secret set npm_token": "sdesk secret set npm_token",
-                 "sekimore-gw login dev-a": "sdesk login dev-a",
-                 "sekimore-gw config ceiling.deny_domains x": "sdesk config ceiling.deny_domains x",
-                 "sekimore-gw tenant rm shop.sandbox": "sdesk ls -a"}
+        cases = {"sekimore vm suspend shop": "sekimore suspend shop", "sekimore vm down shop": "sekimore halt shop",
+                 "sekimore vm stop notes": "sekimore halt notes", "sekimore vm rm shop": "sekimore destroy shop",
+                 "sekimore vm up notes": "sekimore up notes", "sekimore vm down desk-gw": "sekimore status",
+                 "sekimore vm update": "sekimore update", "sekimore gw update": "sekimore update",
+                 "sekimore gw approve shop.trusted": "sekimore approve shop",
+                 "sekimore gw secret set npm_token": "sekimore secret set npm_token",
+                 "sekimore gw login dev-a": "sekimore login dev-a",
+                 "sekimore gw config ceiling.deny_domains x": "sekimore config ceiling.deny_domains x",
+                 "sekimore gw tenant rm shop.sandbox": "sekimore ls -a"}
         before = self.sv("ls -a --format {{.Name}}={{.Status}}")[1]
         for line, hint in cases.items():
             code, out = self.sv(line)
@@ -779,7 +779,7 @@ class Mock(unittest.TestCase):
             self.assertEqual(out.splitlines()[1], "hint: " + hint, line)
         self.assertEqual(self.sv("ls -a --format {{.Name}}={{.Status}}")[1], before)      # nothing changed
         self.assertEqual(self.sv("config ceiling.deny_domains")[1], "")
-        self.assertEqual(self.sv("sekimore-vm rm nope"), (1, "error: nope: no such VM\nhint: sekimore-vm ls"))
+        self.assertEqual(self.sv("sekimore vm rm nope"), (1, "error: nope: no such VM\nhint: sekimore vm ls"))
 
     def test_a_sign_in_page_never_opens_on_a_gateway_request_alone(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|y|v")
@@ -788,28 +788,28 @@ class Mock(unittest.TestCase):
         self.sv("config profiles.bedrock.role arn:aws:iam::111122223333:role/model-user")
         first = self.sv("mock in shop ./ask-model.sh")
         self.assertEqual(first, (1, "ask-model.sh: no credentials\nsekimore-gw: profile bedrock: not signed in\n"
-                                    "(mock) host notice: shop: profile bedrock: not signed in: sdesk login bedrock"))
+                                    "(mock) host notice: shop: profile bedrock: not signed in: sekimore login bedrock"))
         self.assertNotIn("notice", self.sv("mock in shop ./ask-model.sh")[1])                 # one notice, not one per request
         text = self.outputs(["status", "status shop", "halt shop", "up shop", "mock ssh shop.sandbox", "ssh shop --trusted",
-                             "mock in shop ./ask-model.sh", "inspect shop", "sekimore-gw status shop.sandbox"])
+                             "mock in shop ./ask-model.sh", "inspect shop", "sekimore gw status shop.sandbox"])
         self.assertNotIn("browser", text)
         self.assertNotIn("https://", text)
-        self.assertIn("profile bedrock: not signed in: sdesk login bedrock", self.sv("status shop")[1])   # still not signed in
+        self.assertIn("profile bedrock: not signed in: sekimore login bedrock", self.sv("status shop")[1])   # still not signed in
         out = self.sv("login bedrock")[1].splitlines()
         self.assertEqual(out, ["https://example.awsapps.com/start/#/device?user_code=WDQB-XLRT", "(mock) browser opened"])
         self.assertEqual(self.sv("mock in shop ./ask-model.sh"), (0, "ask-model.sh: 200 OK"))
         self.sv("mock wait 1")                                                                 # the sign-in ends; asked again, never opened
         out = self.sv("mock in shop ./ask-model.sh")[1]
-        self.assertIn("profile bedrock: sign-in expired: sdesk login bedrock", out)
+        self.assertIn("profile bedrock: sign-in expired: sekimore login bedrock", out)
         self.assertNotIn("browser", out + self.sv("status")[1])
 
     def test_login_opens_only_an_https_page_on_the_approved_host(self):
         self.sv("clone git@git.example.com:team/shop.git", "y|y|v")
-        self.assertEqual(self.sv("login legacy"), (1, "error: legacy: no approved project uses this profile\nhint: sdesk status"))
+        self.assertEqual(self.sv("login legacy"), (1, "error: legacy: no approved project uses this profile\nhint: sekimore status"))
         self.sv("mock edit shop --profile legacy")
         self.sv("mock edit shop --profile drift")
         self.assertIn("+profile drift (aws, trusted, sign-in example.awsapps.com):", self.sv("approve shop", "y")[1])
-        self.assertEqual(self.sv("login legacy"), (1, "error: legacy: no role\nhint: sdesk config profiles.legacy.role <arn>"))
+        self.assertEqual(self.sv("login legacy"), (1, "error: legacy: no role\nhint: sekimore config profiles.legacy.role <arn>"))
         self.sv("config profiles.legacy.role arn:aws:iam::111122223333:role/old")
         self.sv("config profiles.drift.role arn:aws:iam::111122223333:role/drift")
         self.assertEqual(self.sv("login legacy"),
@@ -828,14 +828,14 @@ class Mock(unittest.TestCase):
         self.assertLess(rules, out.index("+FROM debian:13"))                                  # the rules first, then the Dockerfile
         self.assertLess(out.index("+FROM debian:13"), env)
         status = self.sv("status shop")[1]
-        self.assertIn("Dockerfile changed (trusted zone): sdesk approve shop", status)        # a no to one keeps the other
+        self.assertIn("Dockerfile changed (trusted zone): sekimore approve shop", status)        # a no to one keeps the other
         self.assertNotIn("config.yml", status)
         self.assertEqual(self.sv("mock in shop curl -sI https://github.com/")[1], "HTTP/2 200")
         out = self.sv("approve shop", "y")[1]
         self.assertNotIn("config.yml", out)                                                   # only what waits is asked
         self.assertEqual(out.count("? [y/N]"), 1)
         self.sv("clone git@git.example.com:team/blog.git", "n|y")
-        self.assertIn("config.yml not approved: no network: sdesk approve blog", self.sv("status blog")[1])
+        self.assertIn("config.yml not approved: no network: sekimore approve blog", self.sv("status blog")[1])
         self.assertNotIn("Dockerfile", self.sv("status blog")[1])
         self.sv("mock mass-delete blog")
         self.assertNotIn("delete", self.sv("approve blog", "n")[1])                           # a mass delete is never part of it
@@ -855,23 +855,23 @@ class Mock(unittest.TestCase):
         for line in ("config nope.x 1", "config shop.colour red", "config ceiling.deny x", "config updates.when now"):
             code, out = self.sv(line)
             self.assertEqual(code, 1, line)
-            self.assertEqual(out.splitlines()[-1], "hint: sdesk config --list", line)
+            self.assertEqual(out.splitlines()[-1], "hint: sekimore config --list", line)
         self.assertEqual(self.sv("config --list")[1], before)
 
     def test_vm_settings_belong_to_sekimore_vm(self):
         self.sv("init notes")
         self.assertEqual(self.sv("config limits.memory 24G"), (0, ""))                         # Desk passes it on
-        self.assertEqual(self.sv("sekimore-vm config limits.memory"), (0, "24G"))
+        self.assertEqual(self.sv("sekimore vm config limits.memory"), (0, "24G"))
         self.assertEqual(self.sv("config defaults.memory 2G"), (0, ""))
-        self.assertEqual(self.sv("sekimore-vm config defaults.cpus 3"), (0, ""))              # still works alone
+        self.assertEqual(self.sv("sekimore vm config defaults.cpus 3"), (0, ""))              # still works alone
         self.assertEqual(self.sv("config defaults.cpus"), (0, "3"))
         self.assertIn("limits.memory=24G", self.sv("config --list")[1])
         self.assertRegex(self.sv("config --show-origin notes memory")[1], r"^sekimore-vm:\[defaults\] +memory=2G$")
-        self.assertEqual(self.sv("config limits.disk 9G"), (1, "error: limits.disk: no such setting\nhint: sdesk config --list"))
-        self.assertEqual(self.sv("sekimore-vm config notes.memory 8G")[0], 1)                 # a project's size is Desk's
-        self.assertEqual(self.sv("config notes.memory 8G")[1], "hint: sdesk reload notes")
+        self.assertEqual(self.sv("config limits.disk 9G"), (1, "error: limits.disk: no such setting\nhint: sekimore config --list"))
+        self.assertEqual(self.sv("sekimore vm config notes.memory 8G")[0], 1)                 # a project's size is Desk's
+        self.assertEqual(self.sv("config notes.memory 8G")[1], "hint: sekimore reload notes")
 
-    def test_status_lines_point_at_sdesk_commands_only(self):
+    def test_status_lines_point_at_sekimore_commands_only(self):
         self.sv("clone git@git.example.com:team/shop.git", "n|n")
         self.sv("mock edit shop --profile bedrock")
         self.sv("mock mass-delete shop")
@@ -885,38 +885,71 @@ class Mock(unittest.TestCase):
         self.sv("approve shop", "y|y|")
         texts.append(self.sv("status shop")[1])
         text = "\n".join(texts)
-        self.assertGreater(text.count(": sdesk "), 8)
+        self.assertGreater(text.count(": sekimore "), 8)
         self.assertNotRegex(text, r"sekimore-(vm|gw) |\bgw ")
         for line in text.splitlines():
             if line.startswith("  ") and ":" in line and not line.startswith(("  ssh ", "  open: ", "  start: ", "  resume: ")):
-                self.assertRegex(line, r": sdesk [a-z]", line)
+                self.assertRegex(line, r": sekimore [a-z]", line)
 
     def test_one_visible_update(self):
         self.sv("init one")
-        self.assertEqual(self.sv("version -v")[1], "sdesk 0.4.0\nsekimore-vm 0.1.0\nsekimore-gw 0.5.0")
+        self.assertEqual(self.sv("version -v")[1], "sekimore-desk 0.4.0\nsekimore-vm 0.1.0\nsekimore-gw 0.5.0")
         self.sv("mock release 0.5.0")
-        self.assertEqual(self.sv("status")[1].splitlines()[0], "sdesk 0.5.0 downloaded: used from the next up")
+        self.assertEqual(self.sv("status")[1].splitlines()[0], "sekimore-desk 0.5.0 downloaded: used from the next up")
         out = self.sv("update", "y")[1]
         self.assertEqual(out, "restart 1 running project now? [y/N] y\nupdated to 0.5.0; restarted one")
         self.assertNotRegex(out, r"sekimore-(vm|gw)")
-        self.assertEqual(self.sv("version")[1], "sdesk 0.5.0")
-        self.assertEqual(self.sv("sekimore-vm version")[1], "sekimore-vm 0.1.1")               # moved with Desk
-        self.assertEqual(self.sv("sekimore-gw version")[1], "sekimore-gw 0.5.1")
+        self.assertEqual(self.sv("version")[1], "sekimore-desk 0.5.0")
+        self.assertEqual(self.sv("sekimore vm version")[1], "sekimore-vm 0.1.1")               # moved with Desk
+        self.assertEqual(self.sv("sekimore gw version")[1], "sekimore-gw 0.5.1")
         for prog in ("sekimore-vm", "sekimore-gw"):
-            self.assertEqual(self.sv(prog + " update"), (1, "error: %s is updated by sdesk\nhint: sdesk update" % prog))
-        self.assertNotIn("update", self.sv("sekimore-vm help --all")[1] + self.sv("sekimore-gw help --all")[1])
+            self.assertEqual(self.sv(prog + " update"), (1, "error: %s is updated by sekimore-desk\nhint: sekimore update" % prog))
+        self.assertNotIn("update", self.sv("sekimore vm help --all")[1] + self.sv("sekimore gw help --all")[1])
+
+    def test_one_entry_command_routes_to_each_product(self):
+        self.busy()
+        for short, long in (("status", "sekimore desk status"), ("ls -a", "sekimore desk ls -a"),
+                            ("status shop", "sekimore-desk status shop"), ("version", "sekimore desk version")):
+            self.assertEqual(self.sv(short), self.sv(long), short)                            # Desk with or without `desk`
+        self.assertEqual(self.sv("sekimore vm ls"), self.sv("sekimore-vm ls"))
+        self.assertEqual(self.sv("sekimore gw tenant ls"), self.sv("sekimore-gw tenant ls"))
+        # vm and gw commands always need their word
+        self.assertEqual(self.sv("container ls"), (2, "sekimore: 'container' is not a sekimore command. See 'sekimore help'."))
+        self.assertEqual(self.sv("sekimore vm nope")[0], 2)
+        self.assertIn("usage: sekimore vm <command>", self.sv("sekimore vm help")[1])
+
+    def test_a_product_that_is_not_installed_gives_one_error_line(self):
+        self.busy()
+        self.sv("mock uninstall vm")
+        self.assertEqual(self.sv("sekimore vm ls"), (1, "error: sekimore-vm is not installed"))
+        self.assertEqual(self.sv("sekimore-vm ls"), (1, "error: sekimore-vm is not installed"))
+        self.sv("mock uninstall desk")
+        for line in ("status", "sekimore desk status", "up shop"):
+            self.assertEqual(self.sv(line), (1, "error: sekimore-desk is not installed"), line)
+        self.assertEqual(self.sv("sekimore gw tenant ls")[0], 0)                               # the gateway still answers
+
+    def test_sekimore_help_lists_the_installed_products_only(self):
+        self.sv("setup")
+        products = lambda: [line.split()[0] for line in self.sv("help")[1].split("\nproducts\n")[1].splitlines()
+                            if line.startswith("   ")]
+        self.assertEqual(products(), ["desk", "vm", "gw"])
+        self.sv("mock uninstall gw")
+        self.assertEqual(products(), ["desk", "vm"])
+        self.sv("mock uninstall desk")
+        out = self.sv("help")[1]
+        self.assertEqual(out, "usage: sekimore <command> [-v]\n\nproducts\n   vm <command>   the VM runtime (sekimore-vm)")
 
     def test_success_is_quiet_in_every_product(self):
         self.busy()
         for line in ("config profiles.dev-a.role arn:aws:iam::111122223333:role/x", "config shop.trusted.add a.example.com",
-                     "config ceiling.deny_domains b.example.com", "sekimore-vm config limits.memory 20G",
-                     "sekimore-vm config defaults.cpus 4", "approve shop", "secret rm npm_token"):
+                     "config ceiling.deny_domains b.example.com", "sekimore vm config limits.memory 20G",
+                     "sekimore vm config defaults.cpus 4", "approve shop", "secret rm npm_token"):
             code, out = self.sv(line)
             self.assertEqual(code, 0, line)
             self.assertIn(out, ("", "nothing to approve"), line)
         self.sv("secret set npm_token", "s3cret-value")
         text = self.outputs(["status", "status shop", "inspect shop", "config --list", "config --show-origin shop",
-                             "secret ls", "sekimore-gw status", "sekimore-gw log", "sekimore-vm status"])
+                             "secret ls", "sekimore gw status", "sekimore gw log", "sekimore vm status"])
         self.assertNotIn("s3cret-value", text)
 
 
