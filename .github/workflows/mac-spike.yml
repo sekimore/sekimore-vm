@@ -91,6 +91,8 @@ jobs:
             mkdir -p "$RUNNER_TEMP/spike-summary"
             cp "${dir}summary.md" "$RUNNER_TEMP/spike-summary/summary.md"
             cat "${dir}summary.md" >> "$GITHUB_STEP_SUMMARY"
+            # also in the job log, which the maintainers' tools can read without the artifact
+            cat "${dir}summary.md"
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             echo "No summary.md was written." >> "$GITHUB_STEP_SUMMARY"
