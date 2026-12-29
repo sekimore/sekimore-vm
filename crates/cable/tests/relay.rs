@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_cable::{Config, Relay, Stats, A, B};
-use sekimore_vm_proto::frame::{append_frame, Decoder, MAX_FRAME, MIN_FRAME};
+use sekimore_vm_proto::frame::{append_frame, Decoder, KEEPALIVE, MAX_FRAME, MIN_FRAME};
 
 /// A small deterministic generator (xorshift), so the tests need no dependency.
 struct Rng(u64);
@@ -82,7 +82,10 @@ fn read_n(mut r: &UnixStream, n: usize) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
     while got.len() < n {
         while let Some(f) = d.next_frame().unwrap() {
-            got.push(f.to_vec());
+            if !f.is_empty() {
+                // not a keepalive
+                got.push(f.to_vec());
+            }
         }
         if got.len() >= n {
             break;
@@ -97,16 +100,24 @@ fn read_n(mut r: &UnixStream, n: usize) -> Vec<Vec<u8>> {
 
 /// Reads frames until nothing comes for `quiet`.
 fn read_all(mut r: &UnixStream, quiet: Duration) -> Vec<Vec<u8>> {
-    r.set_read_timeout(Some(quiet)).unwrap();
+    // the relay's keepalives keep coming: quiet means no frame, not no byte
+    r.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
     let mut d = Decoder::new(0);
     let mut got = Vec::new();
+    let mut last = Instant::now();
     loop {
         while let Some(f) = d.next_frame().unwrap() {
-            got.push(f.to_vec());
+            if !f.is_empty() {
+                // not a keepalive
+                got.push(f.to_vec());
+                last = Instant::now();
+            }
         }
         match d.fill(&mut r) {
-            Ok(0) | Err(_) => return got,
+            Ok(0) => return got,
             Ok(_) => {}
+            Err(_) if last.elapsed() >= quiet => return got,
+            Err(_) => {}
         }
     }
 }
@@ -212,7 +223,7 @@ fn frames_cross_both_ways_whole_and_in_order_with_counters() {
 fn a_bad_length_or_garbage_closes_only_that_end() {
     let mut garbage = vec![0xffu8; 64];
     garbage[..4].copy_from_slice(b"GET ");
-    let cases: Vec<Vec<u8>> = [0u32, 13, 65536, u32::MAX]
+    let cases: Vec<Vec<u8>> = [1u32, 13, 65536, u32::MAX]
         .iter()
         .map(|n| {
             let mut v = n.to_be_bytes().to_vec();
@@ -442,4 +453,93 @@ fn a_flood_of_connects_leaves_one_connection_per_end() {
         .filter(|l| l.starts_with("gw connected"))
         .count();
     assert_eq!(connected, 14);
+}
+
+fn fast_keepalive() -> Config {
+    Config {
+        keepalive: Duration::from_millis(50),
+        ..Config::default()
+    }
+}
+
+/// Arrival times of the relay's records on `c` for `d`; every byte must belong to a keepalive.
+fn keepalives_for(mut c: &UnixStream, d: Duration) -> Vec<Instant> {
+    c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    let end = Instant::now() + d;
+    let mut times = Vec::new();
+    let mut pending = 0usize;
+    let mut b = [0u8; 4096];
+    while Instant::now() < end {
+        match c.read(&mut b) {
+            Ok(0) => panic!("closed"),
+            Ok(n) => {
+                assert!(b[..n].iter().all(|&x| x == 0), "a frame, not a keepalive");
+                pending += n;
+                while pending >= 4 {
+                    pending -= 4;
+                    times.push(Instant::now());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    times
+}
+
+#[test]
+fn an_idle_end_is_sent_keepalives_and_is_never_dropped() {
+    let (r, _) = relay(fast_keepalive());
+    let a = guest(&r, A);
+    // alone and quiet: the relay keeps writing keepalives and keeps the connection
+    let t = keepalives_for(&a, Duration::from_millis(600));
+    assert!(t.len() >= 5, "{} keepalives in 600 ms", t.len());
+    let s = r.stats();
+    assert!(s.ends[A].connected && s.ends[A].connects == 1);
+    assert_eq!(
+        (s.dirs[B].frames, s.dirs[B].writes, s.dirs[B].dropped),
+        (0, 0, 0)
+    );
+    r.stop();
+}
+
+#[test]
+fn keepalives_from_a_guest_are_consumed_not_forwarded_or_counted() {
+    let (r, _) = relay(Config::default());
+    // with the other end absent they are not dropped frames either
+    let a = guest(&r, A);
+    for _ in 0..50 {
+        (&a).write_all(&KEEPALIVE).unwrap();
+    }
+    let b = guest(&r, B);
+    let f = frames(&mut Rng(21), 3);
+    let mut s = Vec::new();
+    for x in &f {
+        s.extend(KEEPALIVE);
+        append_frame(&mut s, x);
+        s.extend(KEEPALIVE);
+    }
+    write_chopped(&a, &mut Rng(6), &s);
+    same("frames only", &f, &read_n(&b, f.len()));
+    let st = wait_for("counted", &r, |s| s.dirs[A].frames == 3);
+    assert_eq!((st.dirs[A].dropped, st.ends[A].bad), (0, 0));
+    assert!(st.ends[A].connected);
+    r.stop();
+}
+
+#[test]
+fn an_end_that_does_not_read_does_not_delay_the_other_ends_keepalives() {
+    let (r, _) = relay(Config {
+        queue_max: 16 << 10,
+        ..fast_keepalive()
+    });
+    let (a, _b) = (guest(&r, A), guest(&r, B));
+    // the zone never reads: flood it until its writer is stuck and frames for it are dropped
+    let big: Vec<Vec<u8>> = (0..400).map(|_| vec![1u8; 9000]).collect();
+    (&a).write_all(&encode(&big)).unwrap();
+    wait_for("the zone stuck", &r, |s| s.dirs[A].dropped > 0);
+    let t = keepalives_for(&a, Duration::from_millis(800));
+    assert!(t.len() >= 6, "{} keepalives in 800 ms", t.len());
+    let gap = t.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+    assert!(gap < Duration::from_millis(400), "a gap of {gap:?}");
+    r.stop();
 }

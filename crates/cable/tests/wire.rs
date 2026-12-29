@@ -10,6 +10,16 @@ use sekimore_vm_cable::sock::Stream;
 use sekimore_vm_cable::{hybrid_port_path, Config, Stats, Wire, A, B};
 use sekimore_vm_proto::frame::{read_frame, write_frame, MAX_FRAME};
 
+/// The next frame that is not a keepalive.
+fn read_data(s: &mut Stream, buf: &mut [u8; MAX_FRAME]) -> Vec<u8> {
+    loop {
+        let f = read_frame(s, buf).unwrap().unwrap();
+        if !f.is_empty() {
+            return f.to_vec();
+        }
+    }
+}
+
 fn dir(tag: &str) -> PathBuf {
     // short: macOS allows 104 bytes in a socket path and its temp folder is long
     let d = std::env::temp_dir().join(format!("svc-{tag}-{}", std::process::id()));
@@ -61,9 +71,9 @@ fn a_wire_listens_carries_frames_and_removes_its_sockets() {
         let mut f = vec![0x5a; 60 + i as usize];
         f[..4].copy_from_slice(&i.to_be_bytes());
         write_frame(&mut a, &f).unwrap();
-        assert_eq!(read_frame(&mut b, &mut buf).unwrap().unwrap(), &f[..]);
+        assert_eq!(read_data(&mut b, &mut buf), &f[..]);
         write_frame(&mut b, &f).unwrap();
-        assert_eq!(read_frame(&mut a, &mut buf).unwrap().unwrap(), &f[..]);
+        assert_eq!(read_data(&mut a, &mut buf), &f[..]);
     }
     // a garbage length closes that end only
     a.write_all(&[0, 0, 0, 1]).unwrap();
@@ -145,11 +155,11 @@ fn read_timeouts_mid_frame_and_while_idle_lose_nothing() {
         a.write_all(&enc[..cut]).unwrap();
         std::thread::sleep(tick * 5);
         a.write_all(&enc[cut..]).unwrap();
-        assert_eq!(read_frame(&mut b, &mut buf).unwrap().unwrap(), &f[..]);
+        assert_eq!(read_data(&mut b, &mut buf), &f[..]);
         // idle, then another whole frame
         std::thread::sleep(tick * 5);
         write_frame(&mut a, &f).unwrap();
-        assert_eq!(read_frame(&mut b, &mut buf).unwrap().unwrap(), &f[..]);
+        assert_eq!(read_data(&mut b, &mut buf), &f[..]);
     }
     // the writer counts a frame after its send returns, which can be after the peer read it
     wait_for("four frames counted", &w, |s| s.dirs[A].frames == 4);

@@ -1,8 +1,13 @@
 //! The cable's framing: each Ethernet frame is a 4-byte big-endian length, then the frame (qemu's
 //! "stream" netdev format). A stream carries frames back to back; one read is not one frame.
 //!
-//! A length outside [`MIN_FRAME`]..=[`MAX_FRAME`] means the peer is broken or hostile. The stream
-//! cannot be resynchronised, so the reader must close the connection.
+//! A length of 0 is a keepalive ([`KEEPALIVE`]): no frame follows, and nobody forwards it. The relay
+//! sends one to each end every second and the guest's forwarder sends one after a quiet second, so
+//! either side can tell a dead stream from a quiet wire (spike/win-cable's `frame.go`). Readers
+//! return it as an empty frame.
+//!
+//! Any other length outside [`MIN_FRAME`]..=[`MAX_FRAME`] means the peer is broken or hostile. The
+//! stream cannot be resynchronised, so the reader must close the connection.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -12,10 +17,17 @@ pub const HDR_LEN: usize = 4;
 pub const MIN_FRAME: usize = 14;
 /// A TAP device with MTU 65521 (65535 minus the 14-byte header).
 pub const MAX_FRAME: usize = 65535;
+/// A keepalive record: a header with length 0 and no frame.
+pub const KEEPALIVE: [u8; HDR_LEN] = [0; HDR_LEN];
+
+/// Whether a length is refused: anything outside the frame bounds but a keepalive's 0.
+fn bad_len(n: u32) -> bool {
+    n != 0 && ((n as usize) < MIN_FRAME || n as usize > MAX_FRAME)
+}
 
 #[derive(Debug)]
 pub enum FrameError {
-    /// The length field is outside [`MIN_FRAME`]..=[`MAX_FRAME`].
+    /// The length field is outside [`MIN_FRAME`]..=[`MAX_FRAME`] and not a keepalive's 0.
     Length(u32),
     Io(io::Error),
 }
@@ -24,7 +36,10 @@ impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FrameError::Length(n) => {
-                write!(f, "frame length {n} outside [{MIN_FRAME}, {MAX_FRAME}]")
+                write!(
+                    f,
+                    "frame length {n} outside [{MIN_FRAME}, {MAX_FRAME}] (0: a keepalive)"
+                )
             }
             FrameError::Io(e) => e.fmt(f),
         }
@@ -39,8 +54,9 @@ impl From<io::Error> for FrameError {
     }
 }
 
-/// Reads one frame into `buf` and returns the frame without its header. `Ok(None)` is a clean
-/// end of stream before a header; an end inside a frame is `UnexpectedEof`.
+/// Reads one frame into `buf` and returns the frame without its header; a keepalive is an empty
+/// frame. `Ok(None)` is a clean end of stream before a header; an end inside a frame is
+/// `UnexpectedEof`.
 pub fn read_frame<'a, R: Read>(
     r: &mut R,
     buf: &'a mut [u8; MAX_FRAME],
@@ -57,7 +73,7 @@ pub fn read_frame<'a, R: Read>(
         }
     }
     let n = u32::from_be_bytes(h);
-    if (n as usize) < MIN_FRAME || n as usize > MAX_FRAME {
+    if bad_len(n) {
         return Err(FrameError::Length(n));
     }
     let f = &mut buf[..n as usize];
@@ -65,7 +81,8 @@ pub fn read_frame<'a, R: Read>(
     Ok(Some(f))
 }
 
-/// Writes one frame with its header. Refuses a frame the reader would refuse.
+/// Writes one frame with its header. Refuses a frame the reader would refuse, and an empty one
+/// (write [`KEEPALIVE`] for a keepalive).
 pub fn write_frame<W: Write>(w: &mut W, frame: &[u8]) -> Result<(), FrameError> {
     if frame.len() < MIN_FRAME || frame.len() > MAX_FRAME {
         return Err(FrameError::Length(frame.len() as u32));
@@ -114,8 +131,8 @@ impl Decoder {
         Ok(n)
     }
 
-    /// The next whole frame without its header, `Ok(None)` when it has not all arrived yet. A
-    /// length outside the bounds is refused as soon as its header is in.
+    /// The next whole frame without its header (empty: a keepalive), `Ok(None)` when it has not
+    /// all arrived yet. A length outside the bounds is refused as soon as its header is in.
     pub fn next_frame(&mut self) -> Result<Option<&[u8]>, FrameError> {
         let avail = self.end - self.start;
         if avail < HDR_LEN {
@@ -125,7 +142,7 @@ impl Decoder {
             .try_into()
             .expect("four bytes");
         let n = u32::from_be_bytes(h);
-        if (n as usize) < MIN_FRAME || n as usize > MAX_FRAME {
+        if bad_len(n) {
             return Err(FrameError::Length(n));
         }
         let n = n as usize;
@@ -194,7 +211,7 @@ mod tests {
     #[test]
     fn lengths_outside_the_bounds_are_refused() {
         let mut buf = Box::new([0u8; MAX_FRAME]);
-        for n in [0u32, 1, 13, 65536, u32::MAX] {
+        for n in [1u32, 13, 65536, u32::MAX] {
             let mut s = n.to_be_bytes().to_vec();
             s.extend(vec![0u8; 64]);
             match read_frame(&mut Cursor::new(s), &mut buf) {
@@ -275,7 +292,7 @@ mod tests {
 
     #[test]
     fn the_decoder_refuses_a_bad_length_before_its_body_arrives() {
-        for n in [0u32, 13, 65536, u32::MAX] {
+        for n in [1u32, 13, 65536, u32::MAX] {
             let mut d = Decoder::new(0);
             d.fill(&mut Cursor::new(n.to_be_bytes())).unwrap();
             assert!(matches!(d.next_frame(), Err(FrameError::Length(x)) if x == n));
@@ -288,5 +305,41 @@ mod tests {
         while d.fill(&mut c).unwrap() > 0 {}
         assert!(d.next_frame().unwrap().is_none());
         assert_eq!(d.buffered(), 54);
+    }
+
+    #[test]
+    fn a_zero_length_is_a_keepalive_read_as_an_empty_frame_by_both_readers() {
+        let mut s = KEEPALIVE.to_vec();
+        append_frame(&mut s, &frame(MIN_FRAME, 9));
+        s.extend(KEEPALIVE);
+        // read_frame
+        let mut buf = Box::new([0u8; MAX_FRAME]);
+        let mut c = Cursor::new(&s);
+        assert_eq!(read_frame(&mut c, &mut buf).unwrap().unwrap(), &[] as &[u8]);
+        assert_eq!(
+            read_frame(&mut c, &mut buf).unwrap().unwrap().len(),
+            MIN_FRAME
+        );
+        assert_eq!(read_frame(&mut c, &mut buf).unwrap().unwrap(), &[] as &[u8]);
+        assert!(read_frame(&mut c, &mut buf).unwrap().is_none());
+        // the decoder, a byte at a time
+        let mut d = Decoder::new(0);
+        let mut r = Chop {
+            r: Cursor::new(&s),
+            step: 1,
+        };
+        let mut got = Vec::new();
+        loop {
+            while let Some(f) = d.next_frame().unwrap() {
+                got.push(f.len());
+            }
+            if d.fill(&mut r).unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(got, [0, MIN_FRAME, 0]);
+        assert_eq!(d.buffered(), 0);
+        // writing a keepalive is explicit: an empty frame is refused
+        assert!(write_frame(&mut Vec::new(), &[]).is_err());
     }
 }

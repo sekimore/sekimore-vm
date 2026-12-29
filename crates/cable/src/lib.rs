@@ -8,6 +8,9 @@
 //! - Frames are 4-byte big-endian length-prefixed Ethernet frames (`sekimore_vm_proto::frame`). A
 //!   length outside 14..=65535 is counted and closes that end's connection; the other end stays.
 //! - A new connection on an end replaces the old one (a forwarder restart, a reboot).
+//! - A length of 0 is a keepalive: consumed, never forwarded, not counted. Each end is sent one
+//!   after a second without a write, so its forwarder can tell a dead stream from a quiet wire.
+//!   An end that sends nothing is not dropped (as spike/win-cable's Go relay).
 //! - Frames waiting for an end are bounded in bytes ([`Config::queue_max`]): when an end stops
 //!   reading, frames for it are dropped and counted, and the relay's memory stays bounded.
 //!

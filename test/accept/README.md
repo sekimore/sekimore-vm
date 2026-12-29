@@ -25,6 +25,7 @@ What it does:
    - Wire a uses vsock 1024 and wire b uses 1026.
    - The control channel uses 1025.
    - The disks are reused; `-Reprovision` redoes them.
+   - Disks provisioned before the cable keepalives (PR #64) carry a forwarder that takes the relay's keepalives for bad frames: run once with `-Reprovision`.
 3. `sekimore-vm up`, `status` and `down`, with the checks below.
 
 Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, serial consoles and the daemon's log.
