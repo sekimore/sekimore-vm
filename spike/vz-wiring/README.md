@@ -1396,8 +1396,8 @@ Knobs: `WIRE_SPARES` (4), `NESTED_PY` (`python:3.13-alpine`, pulled in sandbox t
 `WIRE_LISTEN` (300: seconds wire b is captured while the attacks run; longer attacks FAIL
 `wire.*.cross`). The cost of the spares needs two runs: `WIRE_SPARES=1` and `WIRE_SPARES=16`
 (`wire.gw.cost`, `gw.time.*`).
-With `WAN=gvproxy` (the default) gvproxy v0.9.1 serves one vfkit and exits a few seconds after
-it is gone, so the restart starts a new gvproxy on the same socket before the gw VM boots again
+With `WAN=gvproxy` (the default) gvproxy v0.9.1 serves one vfkit (in the first Mac run it exited
+3 s after the gw VM's vfkit, with a failed send to the old vfkit's socket), so the restart starts a new gvproxy on the same socket before the gw VM boots again
 (`wire.restart.gvproxy`; the first one's log is `gvproxy-1.log`) and checks the gw VM's WAN after
 it (`wire.restart.wan`). If `wire.restart` fails there, try `WAN=vznat`.
 

@@ -86,10 +86,11 @@ wire_run() {
 
 # wire_nested_pull: the nested image, pulled by sandbox's dockerd through gw-a. dockerd resolves
 # registry names itself, from sandbox's /etc/resolv.conf (daemon.json's "dns" is only for the
-# containers it runs). The image's resolv.conf is the zone VM's (mmdebstrap copies it: systemd-
-# resolved's stub, 127.0.0.53, and no resolved in the image) until wire_up writes gw-a there, and
-# dockerd starts before that. If the pull fails: what dockerd and the file looked like, then once
-# more after a dockerd restart (WIRE_NESTED: 1 when the image is there)
+# containers it runs; Go re-reads the file at most every 5 s). The image's resolv.conf is the zone
+# VM's as mmdebstrap copied it (resolved's stub, 127.0.0.53; no resolved in the image) until
+# wire_up writes gw-a there. If the pull fails: the file and dockerd's start, then one more pull
+# after a dockerd restart, which tells a stale dockerd from a wrong file (WIRE_NESTED: 1 when the
+# image is there, so the nested rows still run; the row stays FAIL)
 wire_nested_pull() {
   _pull="timeout 600 docker pull -q $NESTED_PY"
   if _o=$(in_sandbox "$_pull" 2>&1); then WIRE_NESTED=1; hres wire.nested.pull PASS "docker pull $NESTED_PY in sandbox through gw-a"; return 0; fi
@@ -99,7 +100,7 @@ wire_nested_pull() {
   in_sandbox "systemctl restart docker && for i in \$(seq 60); do docker info >/dev/null 2>&1 && break; sleep 1; done" >/dev/null 2>&1
   if _o=$(in_sandbox "$_pull" 2>&1); then
     WIRE_NESTED=1
-    hres wire.nested.pull INFO "docker pull $NESTED_PY in sandbox: failed ($_e), passed after a dockerd restart (dockerd kept a resolver older than the file); before the restart: $_dg"
+    hres wire.nested.pull FAIL "docker pull $NESTED_PY in sandbox: failed ($_e), passed after a dockerd restart; before the restart: $_dg"
   else
     WIRE_NESTED=0
     hres wire.nested.pull FAIL "docker pull $NESTED_PY in sandbox: $_e; again after a dockerd restart: $(echo "$_o" | tail -n 1 | cut -c1-200); before the restart: $_dg; no nested rows"
@@ -163,8 +164,8 @@ wire_restart() {
   while alive "$_p" && [ $_i -lt 120 ]; do sleep 1; _i=$((_i + 1)); done
   if alive "$_p"; then hres wire.restart FAIL "the gw VM's vfkit did not exit within 120s of poweroff"; return; fi
   _t1=$(date +%s)
-  # gvproxy (v0.9.1) serves one vfkit: once that vfkit is gone it exits (a few seconds later, at
-  # its first write to the old peer), so the restarted gw VM would boot with no WAN. A new
+  # gvproxy (v0.9.1) serves one vfkit: in the first Mac run it exited 3 s after that vfkit did
+  # (a failed send to the old vfkit's socket), and the restarted gw VM booted with no WAN. A new
   # gvproxy on the same socket before the gw VM starts again
   if [ "${WAN:-}" = gvproxy ]; then wire_gvproxy_again || { hres wire.restart FAIL "no gvproxy for the restarted gw VM"; return; }; fi
   echo boot > "$W/run/restore-gw"
