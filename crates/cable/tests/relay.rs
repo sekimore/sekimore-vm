@@ -126,7 +126,10 @@ fn same(dir: &str, want: &[Vec<u8>], got: &[Vec<u8>]) {
 /// The end of the stream (or a reset) within 5 s: the relay closed this connection. Nothing may
 /// arrive before it.
 fn closed_by_relay(mut c: &UnixStream) -> bool {
-    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // macOS refuses setsockopt (EINVAL) once the peer has closed: closed, then
+    if c.set_read_timeout(Some(Duration::from_secs(5))).is_err() {
+        return true;
+    }
     let mut b = [0u8; 1];
     match c.read(&mut b) {
         Ok(0) => true,
@@ -303,9 +306,13 @@ fn a_reconnecting_receiver_gets_no_partial_batch_from_the_old_connection() {
     let b2 = guest(&r, B);
     wait_for("zone back", &r, |s| s.ends[B].connects == 2);
     let g = frames(&mut Rng(12), 20);
-    (&a).write_all(&encode(&g)).unwrap();
-    // the rest of the big frames may still come first, but only whole ones
-    let got = read_all(&b2, Duration::from_millis(500));
+    // the rest of the big frames may still come first, but only whole ones. Read while the gw
+    // writes: a zone that does not read would have them dropped (macOS socket buffers are small)
+    let got = std::thread::scope(|sc| {
+        let rd = sc.spawn(|| read_all(&b2, Duration::from_secs(1)));
+        (&a).write_all(&encode(&g)).unwrap();
+        rd.join().unwrap()
+    });
     assert!(got.len() >= g.len(), "{} frames", got.len());
     let (old, new) = got.split_at(got.len() - g.len());
     same("after reconnect", &g, new);
