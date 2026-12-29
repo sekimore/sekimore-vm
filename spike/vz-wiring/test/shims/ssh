@@ -7,6 +7,8 @@ for a in "$@"; do case $a in spike-*) host=${a#spike-} ;; esac; done
 n=$(printf '%s' "$*" | tr -d '\\')
 # fresh <file>: touched by fake-vfkit.py's forwarder within the last 2 s (a frame arrived)
 fresh() { [ -f "$1" ] && [ $(( $(date +%s) - $(stat -c %Y "$1") )) -le 2 ]; }
+# FAKE_WIRE_A_DOWN=1: wire a never carries traffic again after relay.restart (sandbox's -q pings fail)
+if [ "${FAKE_WIRE_A_DOWN:-}" = 1 ]; then case $n in *"-W 1 -q 10.100.1.1"*) exit 1 ;; esac; fi
 case $n in
   # cable.sh's pings: with CABLE=vsock answered while the wire's relay runs and frames reach the
   # zone VM's forwarder over it; with socketpair cables always

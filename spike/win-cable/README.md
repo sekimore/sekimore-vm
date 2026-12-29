@@ -337,7 +337,9 @@ Debug while the VMs are up (`-KeepVMs`):
   away: vfkit (tcpproxy over a vz vsock connection) closes the guest's stream only once a write
   from the guest fails. Run 52541984243 showed it: after a relay restart the gw VM's idle
   forwarder kept its dead stream for minutes. The forwarder's state line has `timeouts=` and
-  `last_down_ms=` (the last outage, from the end of the stream to the next one).
+  `last_down_ms=` (the last outage, from the end of the stream to the next one). A guest
+  provisioned before keepalives takes them for bad frames and loses its stream every second: run
+  `run.ps1 -Reprovision` once.
 - **Boot**: UEFI (mu_msvm), the Debian disk and the seed on PCIe virtio-blk, `--no-vmbus`,
   vsock on its own PCIe root port, COM1 to a file. On guest poweroff or reset, openvmm exits
   (`--guest-shutdown-action exit`, `--guest-reset-action exit`). The flags were read from the
