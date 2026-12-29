@@ -37,5 +37,6 @@ cargo test
 - [spike/wiring](spike/wiring/) — one gateway per wire, emulated with containers on Linux
 - [spike/vz-wiring](spike/vz-wiring/) — the same wiring in vz VMs on an Apple-silicon Mac (Issue #3)
 - [spike/win-cable](spike/win-cable/) — two OpenVMM VMs on Windows wired by a cable over vsock, no admin rights (Issue #2)
+- [spike/ux](spike/ux/) — the journeys and a CLI mock for one `sekimore` command over three products: sekimore-desk, sekimore-vm and sekimore-gw (Issue #18)
 
 License: Apache-2.0

@@ -25,7 +25,7 @@ fn restrict(dir: &Path) -> io::Result<()> {
 }
 
 /// Puts this process in a job object that kills every process in it when its last handle
-/// closes. Children (openvmm.exe, its worker, the relays) inherit the job, so they end with the
+/// closes. Children (openvmm.exe and its worker) inherit the job, so they end with the
 /// daemon even when it is killed. The handle is never closed: it closes when the process ends.
 #[cfg(windows)]
 pub fn join_kill_on_close_job() -> io::Result<()> {

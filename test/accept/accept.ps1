@@ -3,8 +3,9 @@ sekimore-vm acceptance, slice 1 (Issue #58): up / status / down on Windows x64, 
 
   powershell -ExecutionPolicy Bypass -File test\accept\accept.ps1
 
-Builds sekimore-vm.exe (cargo) and the spike's sekivm-cable (Go), prepares the two disks the
-spike's way (cloud-init seed, provisioning boot), then runs sekimore-vm up / status / down and
+Builds sekimore-vm.exe (cargo; the cable relays run inside its daemon) and the spike's
+sekivm-cable (Go: the guests' forwarder, and the kit's host helpers for the disks, exec and the
+summary), prepares the two disks the spike's way (cloud-init seed, provisioning boot), then runs sekimore-vm up / status / down and
 checks the rows of the issue. Writes test\accept\results\<timestamp>\summary.md. See README.md.
 Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads a file without a BOM as ANSI).
 #>
@@ -18,7 +19,8 @@ param(
   [string]$Firmware = '',
   [int]$ProvisionTimeout = 1500,
   [int]$ScanTo = 2048,
-  [switch]$Reprovision
+  [switch]$Reprovision,
+  [switch]$FetchOpenVmm
 )
 
 Set-StrictMode -Version 2
@@ -115,12 +117,11 @@ function Exec-Guest([string]$sockBase, [string]$cmd, [int]$timeout = 20) {
   return Native $Tool @('exec', '-sock', $sockBase, '-timeout', "$timeout", '--', $cmd)
 }
 function Ex([string]$vm, [string]$cmd, [int]$timeout = 20) { return Exec-Guest (Join-Path $VmHome "run\$vm.sock") $cmd $timeout }
-# Ours: the processes of this run: openvmm.exe (and its worker) from our path, the relays and the daemon
+# Ours: the processes of this run: openvmm.exe (and its worker) from our path and the daemon (the relays run in it)
 function Ours {
   $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
   return @($all | Where-Object {
-      ($_.ExecutablePath -and ($_.ExecutablePath -eq $OpenVmm -or $_.ExecutablePath -eq $SekimoreVm)) -or
-      ($_.ExecutablePath -eq $Tool -and $_.CommandLine -and $_.CommandLine.Contains((Join-Path $VmHome 'run')))
+      $_.ExecutablePath -and ($_.ExecutablePath -eq $OpenVmm -or $_.ExecutablePath -eq $SekimoreVm)
     })
 }
 function Wait-Gone([int[]]$ids, [int]$secs) {
@@ -148,8 +149,43 @@ function Get-Downloads {
   } catch { }
   return $dl
 }
-# Find-OpenVmm: -OpenVmm, else the fork's artifact zip in Downloads whose COMMIT.txt is the pinned commit
+# Fetch-OpenVmm: the pinned zip from the fork's release (zip_url, zip_sha256 in pin.json). Refuses a
+# zip or an openvmm.exe that is not the pinned one; a cached zip is checked again on every run.
+function Fetch-OpenVmm {
+  $url = ''; $zipWant = ''
+  if ($PinX64.PSObject.Properties['zip_url']) { $url = [string]$PinX64.zip_url }
+  if ($PinX64.PSObject.Properties['zip_sha256']) { $zipWant = ([string]$PinX64.zip_sha256).ToLower() }
+  if (-not $url -or $zipWant -notmatch '^[0-9a-f]{64}$') {
+    Die 'third_party/openvmm/pin.json has no zip_url and zip_sha256 for x86_64-windows: -FetchOpenVmm needs them; use the zip in Downloads or -OpenVmm'
+  }
+  if ($url -notlike 'https://github.com/sekimore/openvmm/releases/download/*') { Die "zip_url $url is not a release asset of sekimore/openvmm" }
+  $zip = Join-Path $Work ('dl\' + $url.Substring($url.LastIndexOf('/') + 1))
+  if (-not (Test-Path $zip)) {
+    Note "downloading $url"
+    & curl.exe -fL --proto '=https' --tlsv1.2 --retry 3 -o "$zip.part" $url
+    if ($LASTEXITCODE -ne 0) { Remove-Item -Force -ErrorAction SilentlyContinue "$zip.part"; Die "download failed: $url" }
+    Move-Item -Force "$zip.part" $zip
+  }
+  $zipGot = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+  if ($zipGot -ne $zipWant) { Remove-Item -Force $zip; Die "zip sha256 $zipGot is not the pinned $zipWant ($url); removed it" }
+  # unpacked again on every run, so a changed copy from an earlier run is never used
+  $dst = Join-Path $Work ('openvmm\release-' + $Pin.commit.Substring(0, 9))
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$dst.part", $dst
+  if (Test-Path $dst) { Die "could not remove $dst (an openvmm.exe from it still running?)" }
+  Expand-Archive -Path $zip -DestinationPath "$dst.part" -Force
+  Move-Item "$dst.part" $dst
+  $exe = Join-Path $dst $PinX64.file
+  if (-not (Test-Path -PathType Leaf $exe)) { Die "no $($PinX64.file) at the top of $zip" }
+  $exeGot = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+  if ($exeGot -ne $PinX64.sha256) { Die "$($PinX64.file) in $zip has sha256 $exeGot, not the pinned $($PinX64.sha256)" }
+  return $exe
+}
+# Find-OpenVmm: -OpenVmm, -FetchOpenVmm, else the fork's artifact zip in Downloads whose COMMIT.txt is the pinned commit
 function Find-OpenVmm {
+  if ($FetchOpenVmm) {
+    if ($OpenVmm) { Die 'give -OpenVmm or -FetchOpenVmm, not both' }
+    return Fetch-OpenVmm
+  }
   if ($OpenVmm) {
     if (-not (Test-Path -PathType Leaf $OpenVmm)) { Die "no file $OpenVmm (-OpenVmm)" }
     return (Resolve-Path $OpenVmm).Path
@@ -177,7 +213,7 @@ function Find-OpenVmm {
     $hit = Get-ChildItem -Path $dst -Recurse -Filter 'openvmm.exe' -File | Select-Object -First 1
     if ($hit) { return $hit.FullName }
   }
-  Die "no $($PinX64.ci_artifact)*.zip with COMMIT.txt $($Pin.commit) in $dl`: download that artifact of sekimore/openvmm (spike/win-cable/README.md, -OpenVmmFork), or give -OpenVmm"
+  Die "no $($PinX64.ci_artifact)*.zip with COMMIT.txt $($Pin.commit) in $dl`: download that artifact of sekimore/openvmm (spike/win-cable/README.md, -OpenVmmFork), or give -OpenVmm or -FetchOpenVmm"
 }
 # openvmm's command line for the provisioning boot (the runtime's, plus the seed and a NIC)
 function Prov-Args($vm) {
@@ -200,12 +236,20 @@ try {
   $elevated = (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   $sids = @(& whoami.exe /groups /fo csv /nh | ConvertFrom-Csv -Header Name, Type, SID, Attributes | ForEach-Object { $_.SID })
   $il = $sids | Where-Object { $_ -like 'S-1-16-*' } | Select-Object -First 1
-  if ($il -in @('S-1-16-12288', 'S-1-16-16384')) { $elevated = $true }
+  # A service started as a standard user runs at high integrity in session 0 without any admin
+  # right (the self-hosted runner). Elsewhere high integrity means an elevated window.
+  $session = (Get-Process -Id $PID).SessionId
+  $service = ($session -eq 0) -and -not $elevated
+  if (($il -in @('S-1-16-12288', 'S-1-16-16384')) -and -not $service) { $elevated = $true }
   if ($elevated) {
     Row 'admin.elevated' 'FAIL' 'this PowerShell is elevated; run it from a normal, non-elevated window'
     Die 'elevated: the run must show that no admin rights are needed'
   }
-  Row 'admin.elevated' 'PASS' "not elevated (integrity $il); every process below is started from this one"
+  if ($service) {
+    Row 'admin.elevated' 'PASS' "not an administrator: a service of a standard user (session 0, integrity $il); every process below is started from this one"
+  } else {
+    Row 'admin.elevated' 'PASS' "not elevated (integrity $il); every process below is started from this one"
+  }
   $sacValue = $null
   try { $sacValue = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name 'VerifiedAndReputablePolicyState' -ErrorAction Stop).VerifiedAndReputablePolicyState } catch { }
   $sac = Get-SacState $sacValue
@@ -230,7 +274,9 @@ try {
   }
   Row 'openvmm.pin' 'PASS' "openvmm.exe matches third_party/openvmm/pin.json (commit $($Pin.commit.Substring(0, 9)))"
 
-  # --- the tools: sekimore-vm (cargo) and the spike's sekivm-cable (Go) ------------------------
+  # --- the tools: sekimore-vm (cargo, with the relays) and the spike's sekivm-cable (Go) ---------
+  # sekivm-cable: linux/amd64 is the guests' forwarder; windows/amd64 is only the kit's helper here
+  # (sparsecopy, seed, launch, exec, summary). It is not a relay any more.
   if (-not $SekimoreVm) {
     $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
     if (-not $cargo) { Die 'no cargo.exe: install Rust for this user (rustup-init.exe; the x86_64-pc-windows-gnu host needs no Visual Studio), or give -SekimoreVm' }
@@ -273,7 +319,7 @@ try {
     Pop-Location
   }
   $ver = (Svm @('--version')).Out
-  Row 'tool.build' 'INFO' "$ver; sekivm-cable (spike/win-cable) for windows/amd64 and linux/amd64 with $((Native $Go @('version')).Out)"
+  Row 'tool.build' 'INFO' "$ver (relays in-process, crates/cable); sekivm-cable (spike/win-cable) for linux/amd64 (guest forwarder) and windows/amd64 (kit helper) with $((Native $Go @('version')).Out)"
 
   # --- UEFI firmware and the Debian image, as the spike gets them --------------------------------
   if (-not $Firmware) {
@@ -310,7 +356,6 @@ try {
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
-  $env:SEKIMORE_VM_CABLE = $Tool
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run of this script
 
@@ -520,14 +565,14 @@ try {
   $apiLeft = Test-Path (Join-Path $VmHome 'api\api.sock')
   $disksKept = @($Vms | Where-Object { Test-Path (Join-Path $Disks "$($_.Name)\disk.raw") }).Count -eq 2
   $detail = "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' }); run\: $(if ($files) { $files -join ' ' } else { 'empty' }); api socket left: $apiLeft; disks kept: $disksKept"
-  # the daemon, two openvmm and two relays at least: fewer means the process match is broken
-  $clean = $before.Count -ge 5 -and $r.Code -eq 0 -and $left.Count -eq 0 -and $files.Count -eq 0 -and -not $apiLeft -and $disksKept
+  # the daemon and two openvmm at least (the relays are threads of the daemon): fewer means the process match is broken
+  $clean = $before.Count -ge 3 -and $r.Code -eq 0 -and $left.Count -eq 0 -and $files.Count -eq 0 -and -not $apiLeft -and $disksKept
   $r2 = Svm @('up')
   $st = Get-Status
   $again = $r2.Code -eq 0 -and $st -and @($st.vms | Where-Object { $_.state -eq 'running' -and $_.ctl }).Count -eq 2
   Row 'down.clean' $(if ($clean -and $again) { 'PASS' } else { 'FAIL' }) "$detail; second up: $(if ($again) { 'both running, ctl ok' } else { $r2.Out })"
 
-  # --- daemon.crash: killing the daemon takes the VMs and relays with it; up rebuilds from the disks ---
+  # --- daemon.crash: killing the daemon takes the VMs (and its relays) with it; up rebuilds from the disks ---
   $st = Get-Status
   if ($st -and $st.PSObject.Properties['daemon'] -and $st.daemon) {
     $procs = @(Ours)
@@ -538,8 +583,8 @@ try {
     $r3 = Svm @('up')
     $st = Get-Status
     $back = $r3.Code -eq 0 -and $st -and @($st.vms | Where-Object { $_.state -eq 'running' -and $_.ctl }).Count -eq 2
-    $d = "killed the daemon (pid $daemonPid); $($kids.Count) processes (openvmm, its workers, relays) gone: $(if ($left) { "no, left $($left -join ' ')" } else { 'yes' }); next up: $(if ($back) { 'both running, ctl ok' } else { $r3.Out })"
-    Row 'daemon.crash' $(if ($left.Count -eq 0 -and $kids.Count -ge 4 -and $back) { 'PASS' } else { 'FAIL' }) $d
+    $d = "killed the daemon (pid $daemonPid); $($kids.Count) processes (openvmm and its workers) gone: $(if ($left) { "no, left $($left -join ' ')" } else { 'yes' }); next up: $(if ($back) { 'both running, ctl ok' } else { $r3.Out })"
+    Row 'daemon.crash' $(if ($left.Count -eq 0 -and $kids.Count -ge 2 -and $back) { 'PASS' } else { 'FAIL' }) $d
   } else { Row 'daemon.crash' 'FAIL' 'no daemon in status after the second up' }
 
   $r = Svm @('down')
@@ -556,7 +601,7 @@ try {
       Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f)
     }
   }
-  foreach ($f in @('daemon.log', 'relay-a.err', 'relay-b.err')) { Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f) }
+  foreach ($f in @('daemon.log')) { Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f) }
   Stop-Transcript | Out-Null
   if (Test-Path $Tool) {
     $m = @('-mask', "$env:USERPROFILE=<profile>", '-mask', "$env:COMPUTERNAME=<computer>")

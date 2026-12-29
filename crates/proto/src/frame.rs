@@ -82,6 +82,72 @@ pub fn append_frame(dst: &mut Vec<u8>, frame: &[u8]) {
     dst.extend_from_slice(frame);
 }
 
+/// A resumable frame reader for a stream with read timeouts: [`Decoder::fill`] takes whatever one
+/// read returns, [`Decoder::next_frame`] hands out whole frames. A timeout between two reads loses
+/// nothing, which [`read_frame`] cannot promise.
+pub struct Decoder {
+    buf: Box<[u8]>,
+    start: usize,
+    end: usize,
+}
+
+impl Decoder {
+    /// A decoder whose buffer holds `cap` bytes, at least one largest frame with its header.
+    pub fn new(cap: usize) -> Decoder {
+        Decoder {
+            buf: vec![0u8; cap.max(HDR_LEN + MAX_FRAME)].into_boxed_slice(),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// One read from `r` into the buffer. `Ok(0)` is the end of the stream.
+    pub fn fill<R: Read>(&mut self, r: &mut R) -> io::Result<usize> {
+        // keep room for a whole frame after what is buffered
+        if self.start > 0 && self.buf.len() - self.end < HDR_LEN + MAX_FRAME {
+            self.buf.copy_within(self.start..self.end, 0);
+            self.end -= self.start;
+            self.start = 0;
+        }
+        let n = r.read(&mut self.buf[self.end..])?;
+        self.end += n;
+        Ok(n)
+    }
+
+    /// The next whole frame without its header, `Ok(None)` when it has not all arrived yet. A
+    /// length outside the bounds is refused as soon as its header is in.
+    pub fn next_frame(&mut self) -> Result<Option<&[u8]>, FrameError> {
+        let avail = self.end - self.start;
+        if avail < HDR_LEN {
+            return Ok(None);
+        }
+        let h: [u8; HDR_LEN] = self.buf[self.start..self.start + HDR_LEN]
+            .try_into()
+            .expect("four bytes");
+        let n = u32::from_be_bytes(h);
+        if (n as usize) < MIN_FRAME || n as usize > MAX_FRAME {
+            return Err(FrameError::Length(n));
+        }
+        let n = n as usize;
+        if avail < HDR_LEN + n {
+            return Ok(None);
+        }
+        let from = self.start + HDR_LEN;
+        self.start = from + n;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+        Ok(Some(&self.buf[from..from + n]))
+    }
+
+    /// Bytes of a frame that has not all arrived. Non-zero at the end of the stream: it ended
+    /// inside a frame.
+    pub fn buffered(&self) -> usize {
+        self.end - self.start
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,5 +236,57 @@ mod tests {
         assert!(out.is_empty());
         write_frame(&mut out, &[7u8; 20]).unwrap();
         assert_eq!(&out[..4], &20u32.to_be_bytes());
+    }
+    #[test]
+    fn the_decoder_takes_any_split_and_keeps_state_across_reads() {
+        let frames = [
+            frame(MIN_FRAME, 1),
+            frame(1500, 2),
+            frame(MAX_FRAME, 3),
+            frame(60, 4),
+        ];
+        let mut s = Vec::new();
+        for f in &frames {
+            append_frame(&mut s, f);
+        }
+        for step in [1, 3, 4, 5, 7, 1500, 70000, 1 << 20] {
+            let mut r = Chop {
+                r: Cursor::new(&s),
+                step,
+            };
+            // the smallest buffer: compaction happens on most fills
+            let mut d = Decoder::new(0);
+            let mut got = Vec::new();
+            loop {
+                while let Some(f) = d.next_frame().unwrap() {
+                    got.push(f.to_vec());
+                }
+                if d.fill(&mut r).unwrap() == 0 {
+                    break;
+                }
+            }
+            assert_eq!(d.buffered(), 0, "step {step}");
+            assert_eq!(got.len(), frames.len(), "step {step}");
+            for (g, f) in got.iter().zip(&frames) {
+                assert_eq!(g, f, "step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_decoder_refuses_a_bad_length_before_its_body_arrives() {
+        for n in [0u32, 13, 65536, u32::MAX] {
+            let mut d = Decoder::new(0);
+            d.fill(&mut Cursor::new(n.to_be_bytes())).unwrap();
+            assert!(matches!(d.next_frame(), Err(FrameError::Length(x)) if x == n));
+        }
+        // a stream that ends inside a frame leaves bytes buffered
+        let mut d = Decoder::new(0);
+        let mut s = 100u32.to_be_bytes().to_vec();
+        s.extend([0u8; 50]);
+        let mut c = Cursor::new(s);
+        while d.fill(&mut c).unwrap() > 0 {}
+        assert!(d.next_frame().unwrap().is_none());
+        assert_eq!(d.buffered(), 54);
     }
 }

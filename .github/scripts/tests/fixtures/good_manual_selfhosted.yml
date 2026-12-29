@@ -1,0 +1,8 @@
+name: t
+on:
+  workflow_dispatch:
+jobs:
+  j:
+    runs-on: [self-hosted, macOS, ARM64, vm-mac-arm64]
+    steps:
+      - run: echo hi

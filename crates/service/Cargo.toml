@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 httparse.workspace = true
 sekimore-vm-api.workspace = true
+sekimore-vm-cable.workspace = true
 sekimore-vm-proto.workspace = true
 sekimore-vm-vmm.workspace = true
 serde.workspace = true

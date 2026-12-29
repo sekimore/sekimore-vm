@@ -1,0 +1,12 @@
+name: t
+on:
+  workflow_dispatch:
+    inputs:
+      reprovision:
+        type: boolean
+        default: false
+jobs:
+  j:
+    runs-on: [self-hosted, Windows, X64, vm-win-x64]
+    steps:
+      - run: echo hi
