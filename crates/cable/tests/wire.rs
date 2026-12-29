@@ -161,6 +161,8 @@ fn read_timeouts_mid_frame_and_while_idle_lose_nothing() {
         write_frame(&mut a, &f).unwrap();
         assert_eq!(read_data(&mut b, &mut buf), &f[..]);
     }
+    // the writer counts a frame after its send returns, which can be after the peer read it
+    wait_for("four frames counted", &w, |s| s.dirs[A].frames == 4);
     let s = w.stats();
     assert_eq!((s.ends[A].bad, s.ends[B].bad), (0, 0));
     assert_eq!(s.dirs[A].frames, 4);
