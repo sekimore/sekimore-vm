@@ -51,22 +51,22 @@ gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
 ```
 
-It runs `accept.ps1 -FetchOpenVmm` and prints `summary.md` in the job log; only `summary.md` is uploaded. The console (unmasked addresses and paths) stays in the runner's temp folder.
+It runs `accept.ps1 -FetchOpenVmm` and prints `summary.md` in the job log; only `summary.md` is uploaded. The console (unmasked addresses and paths) stays on the machine, in `test\accept\results\console.log` of the workspace, until the next run's checkout cleans it.
 
 Setting up the machine (once):
 
 - A dedicated standard (not admin) local user, `sekimore-runner`. Nothing in the job needs admin rights; `accept.ps1` stops if it runs elevated.
 - As that user: Rust with `rustup-init.exe` (per user), Go and Git. `accept.ps1` downloads Go into its work folder if it is missing.
 - As that user: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, so the runner's generated step scripts run.
-- The runner (org runner group `home`, labels `self-hosted, Windows, X64, vm-win-x64`) unpacked under that user's profile, e.g. `C:\Users\sekimore-runner\actions-runner`, and installed as a Windows service that logs on as `sekimore-runner` (not `NETWORK SERVICE`, not `LocalSystem`).
+- The runner (org runner group `home`, labels `self-hosted, Windows, X64, vm-win-x64`) unpacked under that user's profile, e.g. `C:\Users\sekimore-runner\actions-runner`, and installed as a Windows service that logs on as `sekimore-runner` (not `NETWORK SERVICE`, not `LocalSystem`). Installing the service needs an admin once (it grants the user "Log on as a service"); the runs do not.
 - Windows Hypervisor Platform on and Smart App Control off, as above.
 
 What the job writes, all under the `sekimore-runner` profile:
 
 | Where | What |
 |---|---|
-| `actions-runner\_work\` | the checkout and cargo's `target\` |
-| `actions-runner\_work\_temp\` | the results folder, the console log, the picked `summary.md` |
+| `actions-runner\_work\` | the checkout, cargo's `target\`, and `test\accept\results\` (results and console log) |
+| `actions-runner\_work\_temp\` | the picked `summary.md` (emptied after the job) |
 | `%LOCALAPPDATA%\sekimore-vm-accept\` | the work folder: tools, Go, the OpenVMM zip, disks (about 25 GB) |
 | `%USERPROFILE%\.cargo\`, `%USERPROFILE%\.rustup\`, `%LOCALAPPDATA%\go-build\` | the toolchains' caches |
 

@@ -32,23 +32,24 @@ jobs:
           clean: true
 
       # The rows on the console carry the machine's LAN address and paths; only summary.md is
-      # masked by the kit. So the console goes to a file that stays on the machine, and only
-      # summary.md reaches the job log and the artifact.
+      # masked by the kit. So the console goes to a file next to the results, which stay in the
+      # workspace on the machine (the next checkout's clean removes them; runner.temp would be
+      # emptied as soon as the job ends). Only summary.md reaches the job log and the artifact.
       - name: Run accept.ps1
         shell: powershell
         run: |
-          $results = Join-Path $env:RUNNER_TEMP 'accept-results'
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $results
+          $results = Join-Path $env:GITHUB_WORKSPACE 'test\accept\results'
           New-Item -ItemType Directory -Force -Path $results | Out-Null
-          $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'test\accept\accept.ps1',
-            '-FetchOpenVmm', '-Results', ('"' + $results + '"'))
-          # Start-Process joins the list with spaces and quotes nothing, hence the quotes above
+          $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'test\accept\accept.ps1', '-FetchOpenVmm')
           # the input arrives as an env var only and is compared with a fixed value
           if ($env:REPROVISION -eq 'true') { $argv += '-Reprovision' }
-          $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'accept-console.log') `
-            -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'accept-console.err')
-          "accept.ps1 exited $($p.ExitCode); its console is in accept-console.log under the runner's temp folder"
+          # no -Wait: it would also wait for any daemon or openvmm.exe left behind, until the timeout
+          $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -NoNewWindow -PassThru `
+            -RedirectStandardOutput (Join-Path $results 'console.log') `
+            -RedirectStandardError (Join-Path $results 'console.err')
+          $null = $p.Handle  # keeps the exit code readable after the process ends
+          $p.WaitForExit()
+          "accept.ps1 exited $($p.ExitCode); its console is in test\accept\results\console.log on the machine"
           exit $p.ExitCode
 
       - name: Pick summary.md
@@ -56,7 +57,7 @@ jobs:
         if: always()
         shell: powershell
         run: |
-          $results = Join-Path $env:RUNNER_TEMP 'accept-results'
+          $results = Join-Path $env:GITHUB_WORKSPACE 'test\accept\results'
           $out = Join-Path $env:RUNNER_TEMP 'accept-summary'
           $f = Get-ChildItem -Path $results -Recurse -Filter 'summary.md' -File -ErrorAction SilentlyContinue |
             Sort-Object FullName | Select-Object -Last 1
