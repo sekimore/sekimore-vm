@@ -224,7 +224,7 @@ SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
 
 ## Signing in to a forge
 
-Not usable yet: sekimore-gw does not judge the requests to a forge yet.
+Not tried with a real forge yet, only with a stand-in for one.
 
 The gateway can add your token to the requests of a zone to GitHub, or to a GitHub Enterprise Server.
 The zones never have it. The project's rules name it (`secrets:`, see sekimore-gw), you approve them, and:

@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/sekimore/sekimore-gw",
-  "commit": "7374520f254659b0c4794be6c4c26e3863f296ae",
-  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/7374520f254659b0c4794be6c4c26e3863f296ae.tar.gz",
-  "tarball_sha256": "59869db34853933b239f1e2219cf7d431da006aa919635478511fabbfc8849d2",
-  "note": "sekimore-gw PR #64 before its merge: secrets asked of the host. To be moved to main. Cargo.toml has the filter of signatures and the reader of rules from the same commit"
+  "commit": "a54cf90aa46942ed7efaaa7e1da82cd939f0d292",
+  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/a54cf90aa46942ed7efaaa7e1da82cd939f0d292.tar.gz",
+  "tarball_sha256": "8a4f42557346ccebdb49b5772c71b9130cbf9ade6f28bb62764e58cdcf63791c",
+  "note": "sekimore-gw main with PR #79: the sign-in, secrets asked of the host, and the requests to a forge judged. Cargo.toml has the filter of signatures and the reader of rules from the same commit"
 }
