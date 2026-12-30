@@ -55,9 +55,9 @@ tar -xzf "$b/src.tar.gz" -C "$b" || fail "unpack the source"
 src=$b/sekimore-gw-$COMMIT
 [ -f "$src/packaging/deb/build.sh" ] || fail "no packaging/deb/build.sh in the source"
 log "building sekimore-gw $COMMIT with $(rustc --version)"
-(cd "$src" && CARGO_HOME=$b/cargo cargo build --release --locked -p sekimore-gw) || fail "cargo build ($(rustc --version))"
+# the service, and the command for the containers, which the package has too
+deb=$(cd "$src" && CARGO_HOME=$b/cargo bash packaging/deb/build.sh | tail -n 1) || fail "packaging/deb/build.sh ($(rustc --version))"
 t_build=$(date +%s)
-deb=$(cd "$src" && CARGO_HOME=$b/cargo BIN=target/release/sekimore-gw bash packaging/deb/build.sh | tail -n 1) || fail "packaging/deb/build.sh"
 [ -f "$src/$deb" ] || fail "no package from build.sh ($deb)"
 # apt installs the package's dependencies (iproute2, nftables) as well
 DEBIAN_FRONTEND=noninteractive apt-get -q install -y "$src/$deb" || fail "apt-get install $(basename "$deb")"
