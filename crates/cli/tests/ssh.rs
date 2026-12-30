@@ -56,7 +56,7 @@ impl Home {
                 assert_eq!(m, MAGIC);
                 let s = Start::read_after_magic(&mut c).unwrap();
                 assert!(s.root && s.tty.is_none() && s.argv[2].contains("sshd -i"));
-                assert!(s.argv[4].starts_with("ssh-ed25519 ") && s.argv[4].len() == 80);
+                assert!(s.argv[4].starts_with("ecdsa-sha2-nistp521 ") && s.argv[4].len() == 252);
                 ToHost::Started.write(&mut c).unwrap();
                 for b in &says {
                     let _ = ToHost::Stdout(b.clone()).write(&mut c);
@@ -147,13 +147,13 @@ fn the_configuration_is_the_zones_asked_for_and_ssh_reads_it() {
     assert!(c.contains("Host sekimore-vm.trusted") && !c.contains("sandbox"));
     assert!(text(&o.stdout).contains("  Include \""));
     assert!(!text(&o.stdout).contains("issues/44"));
-    let key = read(&h.ssh("id_ed25519"));
+    let key = read(&h.ssh("id_ecdsa"));
 
     let o = h.set_up(&["--sandbox"]);
     let t = text(&o.stdout);
     assert!(t.contains("can read and change your files and run programs on this computer"));
     assert!(t.contains("No setting prevents it") && t.contains("issues/44"));
-    assert_eq!(read(&h.ssh("id_ed25519")), key, "the key stays");
+    assert_eq!(read(&h.ssh("id_ecdsa")), key, "the key stays");
     // what ssh makes of it, with a person's own settings after it
     let own = h.0.join("own");
     h.write_own(&format!(
@@ -266,11 +266,6 @@ fn what_the_persons_configuration_changes_is_refused_and_named() {
         ("", "Host *\n  SendEnv SECRET_*", "sendenv SECRET_*"),
         (
             "",
-            "Host *\n  IdentityFile ~/.ssh/mine",
-            "identityfile ~/.ssh/mine",
-        ),
-        (
-            "",
             "Host *\n  LocalForward 18273 127.0.0.1:80",
             "localforward 18273",
         ),
@@ -284,6 +279,20 @@ fn what_the_persons_configuration_changes_is_refused_and_named() {
         ),
         ("ForwardX11 yes", "", "forwardx11 yes"),
     ];
+    // `ssh -G` asks for a shell, these come true for a command
+    let varying = [
+        (
+            "",
+            "Match exec \"exit 0\"\n  SendEnv LANG",
+            "Match exec \"exit 0\"",
+        ),
+        (
+            "Match user dev\n  Compression yes\nMatch all",
+            "",
+            "Match user dev",
+        ),
+    ];
+    let cases = cases.into_iter().chain(varying);
     let h = Home::new("person", vec![format!("{KEY}\nin").into_bytes()]);
     for (before, after, named) in cases {
         h.included(before, after);
@@ -304,7 +313,9 @@ fn what_the_persons_configuration_changes_is_refused_and_named() {
     h.included(
         "",
         "Host * !sekimore-vm.*\n  RemoteForward 18272 127.0.0.1:80\n  ForwardAgent yes\n\
-         Host *\n  SendEnv LANG LC_*\n  Compression yes\n  ServerAliveInterval 60",
+         Match host !sekimore-vm.*,* exec \"exit 0\"\n  RemoteForward 18272 127.0.0.1:80\n\
+         Host *\n  SendEnv LANG LC_*\n  Compression yes\n  ServerAliveInterval 60\n\
+         \x20 IgnoreUnknown UseKeychain\n  UseKeychain yes\n  IdentityFile ~/.ssh/svm-not-there",
     );
     let o = h.set_up(&["--check"]);
     assert!(o.status.success(), "{}", text(&o.stderr));
@@ -338,4 +349,24 @@ fn the_persons_configuration_is_looked_at_before_the_line_is_in_it() {
         .to_str()
         .unwrap()
         .contains(".try")));
+}
+
+/// OpenSSH 10 has criteria that `ssh -G` without a command answers otherwise than the connection.
+#[test]
+fn a_match_on_the_command_is_refused_where_ssh_has_it() {
+    let h = Home::new("command", vec![]);
+    for m in ["sessiontype exec", "command *", "command sh"] {
+        h.included("", "");
+        let line = read(Path::new(&h.own()));
+        h.write_own(&format!(
+            "{line}Match {m}\n  RemoteForward 18272 127.0.0.1:80\n"
+        ));
+        for o in [h.set_up(&["--check"]), h.proxy("sandbox")] {
+            let e = text(&o.stderr);
+            // an ssh that does not know the word stops with its own message
+            let named = e.contains(&format!("Match {m}   (")) || e.contains("ssh -G: ");
+            assert!(!o.status.success() && named, "{m}: {e}");
+            assert!(o.stdout.is_empty());
+        }
+    }
 }

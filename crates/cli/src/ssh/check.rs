@@ -5,9 +5,7 @@
 //! reaches a port of the host. ssh itself says what it would use (`ssh -G`). Each difference from
 //! our file alone counts, unless it is known to do no harm: an option we do not know is refused.
 
-use std::ffi::OsStr;
-use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 /// Options that open nothing to the zone, whatever their value is.
@@ -32,6 +30,7 @@ const HARMLESS: &[&str] = &[
     "gssapiauthentication",
     "hashknownhosts",
     "hostbasedacceptedalgorithms",
+    "ignoreunknown",
     "ipqos",
     "kexalgorithms",
     "loglevel",
@@ -60,12 +59,37 @@ fn everywhere(line: &str) -> bool {
         .is_some_and(|v| ["LANG", "COLORTERM", "NO_COLOR"].contains(&v) || v.starts_with("LC_"))
 }
 
+/// Criteria of a `Match` that come out otherwise with another command line or a moment later:
+/// `ssh -G` asks for a shell, an editor starts a command.
+const VARYING: &[&str] = &["command", "exec", "sessiontype", "tagged", "user"];
+
+/// In our own file, and never true (each ssh knows both words): ssh has to tell of it, or it would not tell of the others.
+pub const CANARY: &str = "host sekimore-vm.none user canary";
+
 /// The option and its value; of a variable its name only.
 fn shown(line: &str) -> &str {
     match line.starts_with("setenv ") {
         true => line.split('=').next().unwrap_or(line),
         false => line,
     }
+}
+
+/// A key of the person is not offered: ssh passes over kinds that `PubkeyAcceptedKeyTypes` does not
+/// name, and ours is of a rare one. A key of that kind would be.
+fn other_kind_of_key(line: &str) -> bool {
+    let Some(f) = line.strip_prefix("identityfile ") else {
+        return false;
+    };
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let f = match (f.strip_prefix("~/"), home) {
+        (Some(rest), Some(h)) => Path::new(&h).join(rest),
+        _ => f.into(),
+    };
+    let mut public = f.clone().into_os_string();
+    public.push(".pub");
+    ![Path::new(&public), &f]
+        .iter()
+        .any(|f| std::fs::read(f).is_ok_and(|b| b.starts_with(super::KEY_TYPE.as_bytes())))
 }
 
 /// What `all` has that `ours` has not. `None` when our host is not in `all` at all.
@@ -77,16 +101,61 @@ fn differences(ours: &str, all: &str) -> Option<Vec<String>> {
     for l in all.lines().map(str::trim_end) {
         ours_is_there |= l == *proxy;
         let key = l.split(' ').next().unwrap_or_default();
-        if !ours.contains(&l) && !HARMLESS.contains(&key) && !everywhere(l) {
+        let fine = HARMLESS.contains(&key) || everywhere(l) || other_kind_of_key(l);
+        if !ours.contains(&l) && !fine {
             d.push(shown(l).to_string());
         }
     }
     ours_is_there.then_some(d)
 }
 
+/// The `Match` lines that may come out otherwise when ssh connects, from what `ssh -G -vvv` says of
+/// each: `checking match for '<criteria>'`, then `<file> line <n>: [not ]matched '<one of them>'`.
+/// One that another criterion keeps from our host is none.
+fn varying(log: &str) -> Result<Vec<String>, String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut canary = false;
+    let mut lines = log.lines().map(str::trim_end).peekable();
+    while let Some(l) = lines.next() {
+        let Some((_, l)) = l.split_once("checking match for '") else {
+            continue;
+        };
+        let criteria = l.rsplit_once("' host ").map_or(l, |(c, _)| c);
+        let (mut place, mut kept) = (None, false);
+        while let Some(l) = lines.next_if(|l| !l.contains("checking match for '")) {
+            let Some((at, what)) = l.split_once("matched '") else {
+                continue;
+            };
+            let at = at.split_once(": ").map_or(at, |(_, a)| a);
+            let (at, not) = match at.strip_suffix("not ") {
+                Some(a) => (a, true),
+                None => (at, false),
+            };
+            place.get_or_insert(at.trim_end_matches([':', ' ']));
+            let name = what.trim_start_matches('!');
+            let name = name.split([' ', '=', '\'']).next().unwrap_or_default();
+            kept |= not && !VARYING.contains(&name.to_lowercase().as_str());
+        }
+        canary |= criteria == CANARY && kept;
+        let varies = criteria
+            .split(|c: char| c.is_whitespace() || "=\"!".contains(c))
+            .any(|w| VARYING.contains(&w.to_lowercase().as_str()));
+        if varies && !kept {
+            let s = format!("Match {criteria}   ({})", place.unwrap_or("place unknown"));
+            if !found.contains(&s) {
+                found.push(s);
+            }
+        }
+    }
+    match canary {
+        true => Ok(found),
+        false => Err("this ssh does not say which Match lines it reads".into()),
+    }
+}
+
 fn ask(file: Option<&Path>, host: &str) -> Result<Child, String> {
     let mut c = Command::new("ssh");
-    c.arg("-G");
+    c.args(["-G", "-vvv"]);
     if let Some(f) = file {
         c.arg("-F").arg(f);
     }
@@ -98,15 +167,15 @@ fn ask(file: Option<&Path>, host: &str) -> Result<Child, String> {
         .map_err(|e| format!("ssh -G: {e}"))
 }
 
-fn answer(c: Child) -> Result<String, String> {
+/// What ssh would use, and what it says on the way there.
+fn answer(c: Child) -> Result<(String, String), String> {
     let o = c.wait_with_output().map_err(|e| format!("ssh -G: {e}"))?;
+    let log = String::from_utf8_lossy(&o.stderr).into_owned();
     if !o.status.success() {
-        return Err(format!(
-            "ssh -G: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
-        ));
+        let e: Vec<&str> = log.lines().filter(|l| !l.starts_with("debug")).collect();
+        return Err(format!("ssh -G: {}", e.join("\n")));
     }
-    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    Ok((String::from_utf8_lossy(&o.stdout).into_owned(), log))
 }
 
 /// The person's file as messages have it.
@@ -114,53 +183,81 @@ pub fn name(file: Option<&Path>) -> String {
     file.map_or("~/.ssh/config".into(), |f| f.display().to_string())
 }
 
+/// What `file` changes for `host`; `None` when our host is not in it.
+fn problems(ours: &Path, file: Option<&Path>, host: &str) -> Result<Option<Vec<String>>, String> {
+    // both at once: this runs at the start of each connection
+    let (a, b) = (ask(Some(ours), host)?, ask(file, host)?);
+    let ((a, _), (b, log)) = (answer(a)?, answer(b)?);
+    let Some(mut d) = differences(&a, &b) else {
+        return Ok(None);
+    };
+    d.extend(varying(&log)?);
+    Ok(Some(d))
+}
+
+/// The configuration for all users of this computer, which ssh reads after the person's.
+fn system() -> PathBuf {
+    match std::env::var_os("ProgramData") {
+        Some(d) if cfg!(windows) => Path::new(&d).join("ssh").join("ssh_config"),
+        _ => "/etc/ssh/ssh_config".into(),
+    }
+}
+
+/// `Include` lines for our file and then `others`, as a configuration of its own for one question.
+fn with_ours(ours: &Path, others: &[&str], host: &str) -> Result<Option<Vec<String>>, String> {
+    let quoted = |p: &str| format!("Include \"{}\"\n", p.replace('\\', "/"));
+    let mut text = quoted(&ours.display().to_string());
+    others.iter().for_each(|o| text += &quoted(o));
+    let tmp = ours.with_extension(format!("{}.try", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let r = problems(ours, Some(&tmp), host);
+    let _ = std::fs::remove_file(&tmp);
+    r
+}
+
+fn refusal(ours: &Path, person: Option<&Path>, host: &str, found: &[String]) -> String {
+    let system = system();
+    let of_system = match person {
+        None => with_ours(ours, &[&system.display().to_string()], host),
+        Some(_) => Ok(None),
+    };
+    let of_system = of_system.ok().flatten().unwrap_or_default();
+    let mut s = format!("the ssh configuration changes the connection to {host}:");
+    for f in found {
+        s += &format!("\n  {f}");
+        if of_system.contains(f) && !f.starts_with("Match ") {
+            s += &format!("   ({})", system.display());
+        }
+    }
+    s + &format!(
+        "\nPut the Include line first in {}, and keep what changes it from the zones:\n  \
+         Host * !sekimore-vm.*                for: Host *\n  \
+         Match host !sekimore-vm.*,* ...      for: Match ...",
+        name(person)
+    )
+}
+
 /// Is our host in the person's configuration (`None`: the one ssh reads by itself), and as we wrote
 /// it? `Ok(false)`: it is not there.
 pub fn check(ours: &Path, person: Option<&Path>, host: &str) -> Result<bool, String> {
-    // both at once: this runs at the start of each connection
-    let (a, b) = (ask(Some(ours), host)?, ask(person, host)?);
-    let (a, b) = (answer(a)?, answer(b)?);
-    let Some(d) = differences(&a, &b) else {
-        return Ok(false);
-    };
-    if d.is_empty() {
-        return Ok(true);
+    match problems(ours, person, host)? {
+        None => Ok(false),
+        Some(d) if d.is_empty() => Ok(true),
+        Some(d) => Err(refusal(ours, person, host, &d)),
     }
-    Err(format!(
-        "{} changes the connection to {host}:\n  {}\n\
-         Put the Include line first in it, and write \"Host * !sekimore-vm.*\" for each \"Host *\".",
-        name(person),
-        d.join("\n  ")
-    ))
 }
 
 /// The same before the person has added the Include line: as if it were the first one.
-pub fn check_before(
-    ours: &Path,
-    include: &str,
-    person: Option<&Path>,
-    host: &str,
-) -> Result<(), String> {
-    let system = match std::env::var_os("ProgramData") {
-        Some(d) if cfg!(windows) => Path::new(&d).join("ssh").join("ssh_config"),
-        _ => "/etc/ssh/ssh_config".into(),
-    };
-    let quoted = |p: &Path| format!("\"{}\"", p.display()).replace('\\', "/");
-    let mut text = format!("{include}\n");
-    match person {
-        Some(p) => text += &format!("Include {}\n", quoted(p)),
-        None => text += &format!("Include ~/.ssh/config\nInclude {}\n", quoted(&system)),
-    }
-    let tmp = ours.with_extension(OsStr::new(&format!("{}.try", std::process::id())));
-    std::fs::File::create(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let r = check(ours, Some(&tmp), host);
-    let _ = std::fs::remove_file(&tmp);
-    match r {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(format!("ssh does not read {}", ours.display())),
-        Err(e) => Err(e.replace(&tmp.display().to_string(), &name(person))),
+pub fn check_before(ours: &Path, person: Option<&Path>, host: &str) -> Result<(), String> {
+    let system = system().display().to_string();
+    let found = match person {
+        Some(p) => with_ours(ours, &[&p.display().to_string()], host),
+        None => with_ours(ours, &["~/.ssh/config", &system], host),
+    }?;
+    match found {
+        Some(d) if d.is_empty() => Ok(()),
+        Some(d) => Err(refusal(ours, person, host, &d)),
+        None => Err(format!("ssh does not read {}", ours.display())),
     }
 }
 
@@ -184,7 +281,6 @@ mod tests {
             "sendenv LANGUAGE_KEY",
             "sendenv *",
             "sendenv LC",
-            "identityfile ~/.ssh/id_ed25519",
             "certificatefile /c",
             "anoptionofnextyear yes",
         ] {
@@ -202,5 +298,118 @@ mod tests {
         );
         // not our host at all: another ProxyCommand, or none
         assert_eq!(differences(OURS, "user me\n"), None);
+    }
+
+    #[test]
+    fn what_opens_something_is_never_harmless() {
+        for key in [
+            "addkeystoagent",
+            "canonicalizehostname",
+            "certificatefile",
+            "clearallforwardings",
+            "controlmaster",
+            "controlpath",
+            "dynamicforward",
+            "forwardagent",
+            "forwardx11",
+            "forwardx11trusted",
+            "gatewayports",
+            "globalknownhostsfile",
+            "gssapidelegatecredentials",
+            "hostkeyalgorithms",
+            "hostname",
+            "identitiesonly",
+            "identityagent",
+            "knownhostscommand",
+            "localcommand",
+            "localforward",
+            "passwordauthentication",
+            "permitlocalcommand",
+            "pkcs11provider",
+            "preferredauthentications",
+            "proxycommand",
+            "proxyjump",
+            "pubkeyacceptedalgorithms",
+            "pubkeyacceptedkeytypes",
+            "remotecommand",
+            "remoteforward",
+            "securitykeyprovider",
+            "stricthostkeychecking",
+            "tunnel",
+            "updatehostkeys",
+            "user",
+            "userknownhostsfile",
+            "verifyhostkeydns",
+        ] {
+            let all = format!("{OURS}{key} x\n");
+            assert_eq!(differences(OURS, &all), Some(vec![format!("{key} x")]));
+        }
+    }
+
+    #[test]
+    fn a_key_of_the_person_counts_only_when_it_is_of_our_kind() {
+        let d = std::env::temp_dir().join(format!("svm-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let line = |n: &str| format!("identityfile {}", d.join(n).display());
+        std::fs::write(d.join("a.pub"), "ssh-ed25519 AAAA me").unwrap();
+        std::fs::write(d.join("b.pub"), "ecdsa-sha2-nistp521 AAAA me").unwrap();
+        let of = |n: &str| differences(OURS, &format!("{OURS}{}\n", line(n)));
+        assert_eq!(of("a"), Some(vec![]));
+        assert_eq!(of("not-there"), Some(vec![]));
+        assert_eq!(of("b"), Some(vec![line("b")]));
+        assert_eq!(of("b.pub"), Some(vec![line("b.pub")]));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // as OpenSSH 9.2 and 10.0 print it
+    fn log(criteria: &str, each: &str) -> String {
+        let canary = format!(
+            "debug2: checking match for '{CANARY}' host h originally h\r\n\
+             debug3: /o line 3: not matched 'host \"h\"' \r\n\
+             debug3: /o line 3: not matched 'command \"\"' \r\n"
+        );
+        format!("{canary}debug2: checking match for '{criteria}' host h originally h\r\n{each}debug2: match not found\r\n")
+    }
+
+    #[test]
+    fn a_match_that_may_come_out_otherwise_is_found_with_its_place() {
+        let v = |c: &str, each: &str| varying(&log(c, each)).unwrap();
+        assert_eq!(
+            v(
+                "sessiontype exec",
+                "debug3: /c d line 1: not matched 'sessiontype \"shell\"' \r\n"
+            ),
+            ["Match sessiontype exec   (/c d line 1)"]
+        );
+        for (c, each) in [
+            (
+                "exec \"true\"",
+                "debug3: /c line 5: matched 'exec \"true\"' \r\n",
+            ),
+            (
+                "host * Command=sh",
+                "debug3: /c line 5: matched 'host \"h\"' \r\n",
+            ),
+            (
+                "!user dev",
+                "debug3: /c line 5: not matched 'user \"dev\"' \r\n",
+            ),
+        ] {
+            assert_eq!(v(c, each).len(), 1, "{c}");
+        }
+        // kept from our host, or the same each time
+        for (c, each) in [
+            ("host !sekimore-vm.*,* exec \"x\"", "debug3: /c line 3: not matched 'host \"h\"' \r\ndebug3: /c line 3: skipped exec \"x\"\r\n"),
+            ("host foo", "debug3: /c line 3: not matched 'host \"h\"' \r\n"),
+            ("all", "debug3: /c line 3: matched 'all \"\"' \r\n"),
+        ] {
+            assert!(v(c, each).is_empty(), "{c}");
+        }
+    }
+
+    #[test]
+    fn an_ssh_that_does_not_tell_is_refused() {
+        assert!(varying("").is_err());
+        assert!(varying("debug1: Reading configuration data /c\n").is_err());
     }
 }

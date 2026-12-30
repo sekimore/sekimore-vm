@@ -62,26 +62,33 @@ impl Files {
         self.dir.join("config")
     }
     fn key(&self) -> PathBuf {
-        self.dir.join("id_ed25519")
+        self.dir.join("id_ecdsa")
     }
     fn public_key(&self) -> PathBuf {
-        self.dir.join("id_ed25519.pub")
+        self.dir.join("id_ecdsa.pub")
     }
     fn known_hosts(&self, zone: Zone) -> PathBuf {
         self.dir.join(format!("known_hosts.{}", zone.as_str()))
     }
 }
 
-/// `ssh-ed25519 <base64>` and nothing else: the form of a public key line. A comment is cut off.
-fn public_key(line: &str) -> Option<String> {
+/// Of our own key. A rare one, and the only one that our configuration lets ssh offer: keys that a
+/// person has for every host are of other kinds, so the zone does not see them.
+const KEY_TYPE: &str = "ecdsa-sha2-nistp521";
+const HOST_KEY_TYPE: &str = "ssh-ed25519";
+
+/// `<kind> <base64>` and nothing else: the form of a public key line. A comment is cut off.
+fn public_key(kind: &str, line: &str) -> Option<String> {
+    // the name's length and the name, and what else each key of the kind begins with
+    let (begin, len) = match kind {
+        KEY_TYPE => ("AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACF", 232),
+        _ => ("AAAAC3NzaC1lZDI1NTE5AAAAI", 68),
+    };
     let mut w = line.split(' ');
-    let (kind, key) = (w.next()?, w.next()?);
+    let (k, key) = (w.next()?, w.next()?);
+    let body = key.trim_end_matches('=');
     let b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-    // 51 bytes: the name's length and the name, the key's length and the key
-    let ok = kind == "ssh-ed25519"
-        && key.len() == 68
-        && key.starts_with("AAAAC3NzaC1lZDI1NTE5AAAAI")
-        && key.bytes().all(b64);
+    let ok = k == kind && key.len() == len && key.starts_with(begin) && body.bytes().all(b64);
     ok.then(|| format!("{kind} {key}"))
 }
 
@@ -142,7 +149,7 @@ Host {name}
   PreferredAuthentications publickey
   PasswordAuthentication no
   HostbasedAuthentication no
-  PubkeyAcceptedKeyTypes ssh-ed25519
+  PubkeyAcceptedKeyTypes {KEY_TYPE}
   HostKeyAlgorithms ssh-ed25519
   UserKnownHostsFile {known}
   GlobalKnownHostsFile none
@@ -168,6 +175,8 @@ Host {name}
             zone = z.as_str()
         ));
     }
+    // closes nothing and opens nothing: see `check::CANARY`
+    s.push_str(&format!("\nMatch {}\n", check::CANARY));
     Some(s)
 }
 
@@ -272,7 +281,18 @@ fn write_config(paths: &Paths, zones: &[Zone], file: Option<PathBuf>) -> Result<
     if !(files.key().exists() && files.public_key().exists()) {
         let _ = std::fs::remove_file(files.key());
         let o = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C", "sekimore-vm", "-f"])
+            .args([
+                "-q",
+                "-t",
+                "ecdsa",
+                "-b",
+                "521",
+                "-N",
+                "",
+                "-C",
+                "sekimore-vm",
+                "-f",
+            ])
             .arg(files.key())
             .stdin(Stdio::null())
             .output()
@@ -322,7 +342,7 @@ fn write_config(paths: &Paths, zones: &[Zone], file: Option<PathBuf>) -> Result<
         // wrong in it already, or going to be: said now, and again by each connection
         if !check::check(&files.config(), file, &host(z))? {
             there = false;
-            check::check_before(&files.config(), &include, file, &host(z))?;
+            check::check_before(&files.config(), file, &host(z))?;
         }
     }
     if !there {
@@ -373,7 +393,9 @@ impl HostKey {
             return if line.len() > 200 { Err(odd()) } else { Ok(()) };
         };
         let rest = line.split_off(n + 1);
-        let key = std::str::from_utf8(&line[..n]).ok().and_then(public_key);
+        let key = std::str::from_utf8(&line[..n])
+            .ok()
+            .and_then(|l| public_key(HOST_KEY_TYPE, l));
         let key = key.ok_or_else(odd)?;
         replace(&self.known_hosts, &format!("{} {key}\n", self.name))?;
         self.line = None;
@@ -417,7 +439,7 @@ fn proxy(zone: Zone, home: &Path, file: Option<&Path>) -> Result<u8, String> {
     let files = Files::new(&paths);
     let key = std::fs::read_to_string(files.public_key())
         .ok()
-        .and_then(|k| public_key(k.trim_end()))
+        .and_then(|k| public_key(KEY_TYPE, k.trim_end()))
         .ok_or("no key: run sekimore-vm ssh-config")?;
     // before the zone gets a byte: ssh has nothing to talk to yet
     if !check::check(&files.config(), file, &host(zone))? {
@@ -450,9 +472,9 @@ mod tests {
 
     #[test]
     fn a_public_key_is_one_of_ours_and_nothing_more() {
-        assert_eq!(public_key(KEY).as_deref(), Some(KEY));
+        assert_eq!(public_key(HOST_KEY_TYPE, KEY).as_deref(), Some(KEY));
         assert_eq!(
-            public_key(&format!("{KEY} a comment")).as_deref(),
+            public_key(HOST_KEY_TYPE, &format!("{KEY} a comment")).as_deref(),
             Some(KEY)
         );
         for bad in [
@@ -468,7 +490,7 @@ mod tests {
             &KEY.replace("AAAAC3", "BBBBC3"),
             &format!("@cert-authority * {KEY}"),
         ] {
-            assert_eq!(public_key(bad), None, "{bad:?}");
+            assert_eq!(public_key(HOST_KEY_TYPE, bad), None, "{bad:?}");
         }
     }
 

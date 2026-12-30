@@ -113,8 +113,15 @@ ssh sekimore-vm.sandbox               # VS Code: Remote-SSH: Connect to Host...,
 - `ssh` in a terminal shows what the zone prints as it is: it can set the clipboard, for one. `shell` and
   `exec` take that out.
 - **A `Host *` of yours acts on the zones too**: a `RemoteForward` in it would let the zone reach this
-  computer. Write `Host * !sekimore-vm.*` instead. `--check` and each connection look at what `ssh -G` says,
-  and refuse with the lines that are in the way.
+  computer. `--check` and each connection ask `ssh -G`, and refuse with what is in the way. Write
+  `Host * !sekimore-vm.*` for `Host *`, and `Match host !sekimore-vm.*,* ...` for a `Match` on `command`,
+  `exec`, `sessiontype`, `user` or `tagged`: how those come out is only known when ssh connects.
+- Further `IdentityFile` lines may stay: ssh offers the zone no key but ours, which is ECDSA P-521. A key of
+  yours of that kind is refused.
+- The check cannot see: options on ssh's command line (`-R`, `-A`, `-o`, `-P`, `-F`); a connection that is open
+  already (`-S`); another `ssh` than the one in the `PATH`; an alias of yours with
+  `HostName sekimore-vm.sandbox`. `SendEnv` of `LANG`, `LC_*`, `COLORTERM` and `NO_COLOR` is let through, as
+  macOS and Debian set it for every host: put no secret into a variable of such a name.
 - VS Code with `remote.SSH.configFile`: `ssh-config --sandbox --file <that file>`, and the `Include` line
   goes in there.
 - VS Code fetches its server and extensions from inside the zone. Either the zone's rules allow
