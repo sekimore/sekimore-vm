@@ -73,6 +73,10 @@ fn about(q: &FolderQuestion) -> String {
     let mut s = format!("{what} ({wher})");
     for (is, why) in [
         (q.new_in_vm, "the zone's folder is a new one"),
+        (
+            q.record_lost,
+            "the record of what both sides had could not be read",
+        ),
         (q.all_gone, "one side has lost all its files"),
         (
             q.history_full,
@@ -407,6 +411,7 @@ mod tests {
             conflicts: 0,
             lately: 0,
             new_in_vm: false,
+            record_lost: false,
             all_gone: false,
             history_full: false,
             paths: vec!["src/a".into(), "src/b".into()],

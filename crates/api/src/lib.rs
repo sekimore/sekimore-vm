@@ -193,6 +193,8 @@ pub struct FolderQuestion {
     pub lately: usize,
     /// The zone's folder is a new one.
     pub new_in_vm: bool,
+    /// The record of what both sides had could not be read.
+    pub record_lost: bool,
     pub all_gone: bool,
     /// Older versions of the person's would leave the history.
     pub history_full: bool,

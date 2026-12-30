@@ -136,6 +136,7 @@ impl Home {
     }
 
     /// The folder's part of `status`, once it has this in it.
+    #[track_caller]
     fn until(&self, want: &str) -> String {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
@@ -145,7 +146,11 @@ impl Home {
                 assert_eq!((code, err.as_str()), (0, ""));
                 return out[at..].to_owned();
             }
-            assert!(Instant::now() < end, "never {want:?}:\n{out}{err}");
+            assert!(
+                Instant::now() < end,
+                "never {want:?}:\n{out}{err}zone: {:?}",
+                std::fs::read_dir(self.d.join("zone")).map(|d| d.count())
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
