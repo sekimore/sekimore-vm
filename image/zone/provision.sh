@@ -75,6 +75,8 @@ for i in 1 2 3 4 5; do
 done
 [ -n "$ok" ] || fail "apt-get install $pkgs"
 t_apt=$(date +%s)
+# what of that was the downloads: "<lists>, <packages>", as apt says it
+fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-zone-image.log | paste -sd, - | sed 's/,/, /g')
 
 # what Incus and the containers' dockerd need from the kernel (the containers cannot load modules)
 MODULES="overlay br_netfilter bridge veth nf_tables nft_compat nft_chain_nat nft_ct nft_masq nf_nat
@@ -113,6 +115,7 @@ incus image delete "$IMG" >/dev/null 2>&1
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
   --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static \
+  --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
@@ -424,5 +427,5 @@ v=$(systemd-analyze verify sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep
 
 apt-get -q clean
 sync
-echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s, incus $((t_incus - t_apt))s, image $((t_image - t_incus))s, total $(($(date +%s) - t0))s;$checks" > "$out"
+echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s ($fetched), incus $((t_incus - t_apt))s, image $((t_image - t_incus))s ($(head -n 1 /tmp/sekivm-debs) MB of packages, installed after $(($(tail -n 1 /tmp/sekivm-debs) - t_incus))s), total $(($(date +%s) - t0))s;$checks" > "$out"
 log "$(cat "$out")"
