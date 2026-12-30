@@ -246,6 +246,10 @@ sekimore-vm logout github    # forgets it here, and says where to revoke it
   showed. If not, stop.
 - Revoked or expired: a zone's requests are refused, with the command to run. After two refusals within
   an hour a zone does not get that token until you sign in again, or until the hour is over.
+- `logout` does not cut a transfer that is under way: it already has the token. `sekimore-vm approve
+  --withdraw` cuts it.
+- After a withdrawal and a new approval git in the zone fails (`certificate signer not trusted`) until
+  the gateway's files are brought into it again. sekimore-vm does not do that yet.
 - `log/daemon.log` has when a token was given to which zone, at most one line a minute; never the token.
 
 The sign-in runs as an OAuth app. On github.com it is the GitHub CLI's, unless you name another one in
