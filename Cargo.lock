@@ -351,6 +351,7 @@ dependencies = [
  "sekimore-vm-guest-agent",
  "sekimore-vm-proto",
  "sekimore-vm-service",
+ "sekimore-vm-sync",
  "sekimore-vm-vmm",
  "serde",
  "serde_json",
