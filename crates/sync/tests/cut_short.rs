@@ -196,6 +196,15 @@ fn a_full_disk_on_either_side() {
         for i in 5..40 {
             std::fs::remove_file(p.path(far, &format!("d/{i:02}"))).unwrap();
         }
+        // some of them had arrived: most of the project goes, and that is asked about
+        let s = p.until("asked, or done", |s| {
+            s.question.is_some() || s.state == sekimore_vm_sync::host::State::Synced
+        });
+        if let Some(q) = s.question {
+            let _ = p
+                .handle
+                .answer(&q.id, sekimore_vm_sync::host::Answer::Apply);
+        }
         let s = p.settle();
         p.same();
         assert_eq!((s.error, p.tree(side).len()), (None, 7));
