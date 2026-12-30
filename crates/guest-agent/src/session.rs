@@ -187,7 +187,8 @@ fn write_unless(to: &mut File, mut b: &[u8], over: &AtomicBool) -> io::Result<()
                 if over.load(Ordering::SeqCst) {
                     return Err(e);
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                // not for longer: `over` is looked at in between
+                sys::wait_writable(to, Duration::from_millis(50));
             }
             Err(e) => return Err(e),
         }

@@ -662,7 +662,7 @@ try {
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
   $r = Svm @('down')
   $left = @(Wait-Gone $before 30)
-  Enter-Closed
+  Enter-Closed $r.Out
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
 } catch {
   $exitCode = 1
