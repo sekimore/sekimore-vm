@@ -33,8 +33,8 @@ step() {
 }
 # a step that must fail does: a wrong exit code, a missing text, both; and two that are right
 _rows=$ROWS ROWS=$R/control; : > "$ROWS"
-step code '' 'exit 128'; step text there 'echo here'; step both there 'exit 1'
-step right there 'echo there'; step expected there 'echo there; exit 6' '6|28'
+{ step code '' 'exit 128'; step text there 'echo here'; step both there 'exit 1'
+  step right there 'echo there'; step expected there 'echo there; exit 6' '6|28'; } > /dev/null
 _got=$(cut -d' ' -f2 "$ROWS" | tr '\n' ' '); ROWS=$_rows N=0
 [ "$_got" = "FAIL FAIL FAIL PASS PASS " ] || die "the steps do not notice a failure: $_got"
 row walk.control PASS "a step with a wrong exit code or without its text is a FAIL"
@@ -91,6 +91,11 @@ step claude.there "[0-9]+\.[0-9]+" 'sekimore-vm exec sandbox -- bash -lc "claude
 
 step shell.claude "^[0-9.]+ \(Claude Code\)" "$PY \$KIT/in-shell.py 'claude --version' 'exit' -- sekimore-vm shell sandbox"
 
+# 9. ssh, as an editor uses it; a file of the run stands in for ~/.ssh/config, which is not touched
+step ssh.config "Include" ': > $W/ssh-of-walk && sekimore-vm ssh-config --sandbox --file $W/ssh-of-walk | tee $W/ssh-said && grep "^  Include " $W/ssh-said > $W/ssh-of-walk'
+step ssh.check "sekimore-vm.sandbox: ok" 'sekimore-vm ssh-config --check'
+step ssh "^[0-9.]+ \(Claude Code\)" 'ssh -F $W/ssh-of-walk sekimore-vm.sandbox "id -un; cd /work/workspace && claude --version"'
+
 # 8. a commit out
 step commit '' 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && git switch -q -c try && echo walk > walk.txt && git add walk.txt && git -c user.name=walk -c user.email=walk@example.com commit -q -m walk"'
 step code.out "walk.txt" 'cd $VM && sekimore-vm exec sandbox -- git -C /work/workspace bundle create - zone-base..try > /tmp/try.bundle && git fetch /tmp/try.bundle try:zone/try && git log -p zone-base..zone/try'
@@ -104,6 +109,7 @@ lookup restart.gw.lookup pypi.org
 step still.there "walk" 'sekimore-vm exec sandbox -- bash -lc "cat /work/workspace/walk.txt && rustc --version && claude --version"'
 step still.closed "Could not resolve host" 'sekimore-vm exec sandbox -- curl -sS -m 10 https://github.com/' 6
 step refused "github.com" "python3 \$VM/test/accept/ctl.py \$W/home/run/gw.sock 30 'sekimore-gw records tenant/sandbox/first | grep refused'"
+step ssh.remove '' 'sekimore-vm ssh-config --remove && rm -f $W/ssh-of-walk $W/ssh-said'
 step withdraw "both zones are closed" 'sekimore-vm approve demo --withdraw'
 step all.closed '' 'sekimore-vm exec sandbox -- curl -sS -m 10 https://pypi.org/' '6|28'
 step down.last '' 'sekimore-vm down'
