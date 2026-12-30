@@ -83,10 +83,10 @@ fn a_wire_listens_carries_frames_and_removes_its_sockets() {
         s.ends[A].bad == 1 && !s.ends[A].connected
     });
     // a frame counts once its write has returned, which may be after the peer has read it
-    let s = wait_for("all counted", &w, |s| {
+    wait_for("all counted", &w, |s| {
         (s.dirs[A].frames, s.dirs[B].frames) == (100, 100)
     });
-    assert!(s.ends[B].connected);
+    assert!(w.stats().ends[B].connected);
     w.stop();
     assert!(!w.listening());
     assert!(!p[0].exists() && !p[1].exists());
