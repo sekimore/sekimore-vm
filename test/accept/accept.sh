@@ -358,7 +358,8 @@ _n=0; for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] && _n=$((_n + 1)); d
 # --- the pin: a copy of vfkit with one byte more must be refused before anything starts ---------
 MOD=$WORK/bin/vfkit-modified
 rm -f "$MOD"
-cp "$VFKIT" "$MOD" && echo x >> "$MOD" && chmod 755 "$MOD"
+# Homebrew installs vfkit read-only (0555) and cp keeps the mode: make the copy writable first
+cp "$VFKIT" "$MOD" && chmod 755 "$MOD" && echo x >> "$MOD" || die "could not make a modified copy of vfkit at $MOD"
 MOD_SHA=$(sha256 "$MOD")
 [ "$MOD_SHA" != "$VF_SHA" ] || die "the modified copy of vfkit has the same sha256"
 "$SVM" down >/dev/null 2>&1
