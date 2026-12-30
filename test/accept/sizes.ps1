@@ -84,8 +84,28 @@ try {
   Row 'sizes.given' $(if ($r.Code -eq 0 -and $bad.Count -eq 0 -and $written) { 'PASS' } else { 'FAIL' }) "the sizes of small.toml: $(Sz-Text $small)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); two files to keep written: $(if ($written) { 'yes' } else { "no ($f0)" }); exit $($r.Code)$(if ($r.Code) { ": $($r.Out)" })"
   $null = Svm @('down')
 
-  # no settings: this computer's defaults
+  # settings without sizes: the disk stays as it is, memory follows. Then a file that is not there
+  [IO.File]::WriteAllText($SzConfig, '', $Utf8); $env:SEKIMORE_VM_CONFIG = $SzConfig
+  $r = Svm @('up'); $s = (Get-Status).sizes; $is = Sz-Is; $bad = @(Sz-Bad $s $is); $kept = Sz-Kept $written
+  $got = "$($s.disk_mib) $($s.work_mib) $($s.sandbox.disk_mib) $($s.trusted.disk_mib)"; $def = @(Sz-Defaults)
+  $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $got -eq '20480 4096 4096 4096' -and $s.memory_mib -eq $def[0]
+  Row 'sizes.keep' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the sizes gone from the settings: the disk (all, /work, sandbox, trusted) keeps 20480 4096 4096 4096, is $got; memory by default $($def[0]), is $($s.memory_mib); inside: $(Sz-Text $is)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); files: $kept; exit $($r.Code)$(if ($r.Code) { ": $($r.Out)" })"
+  $null = Svm @('down')
+  # its record gone, too: the same, and `up` says what to write
+  Remove-Item -Force -ErrorAction SilentlyContinue "$SzDisks\zone\sizes.json"
+  $r = Svm @('up'); $s = (Get-Status).sizes; $is = Sz-Is; $bad = @(Sz-Bad $s $is); $kept = Sz-Kept $written
+  $got = "$($s.disk_mib) $($s.work_mib) $($s.sandbox.disk_mib) $($s.trusted.disk_mib)"
+  $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $got -eq '20480 4096 4096 4096' -and $r.Out -match 'nothing is recorded of the zone VM.*disk = "60G"'
+  Row 'sizes.no-record' $(if ($ok) { 'PASS' } else { 'FAIL' }) "no sizes in the settings and no record: the disk keeps 20480 4096 4096 4096, is $got; inside: $(Sz-Text $is)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); files: $kept; exit $($r.Code), $(@($r.Out -split "`n" | Where-Object { $_ -match '^note' }) -join ' ')"
+  $null = Svm @('down')
   $env:SEKIMORE_VM_CONFIG = Join-Path $Work 'no-such.toml'
+  $r = Svm @('up')
+  $env:SEKIMORE_VM_CONFIG = $SzConfig
+  $n = @((Get-Status).vms | Where-Object { $_.PSObject.Properties['pid'] -and $_.pid }).Count
+  Row 'sizes.no-file' $(if ($r.Code -eq 1 -and $r.Out -match 'no-such\.toml is not there' -and $n -eq 0) { 'PASS' } else { 'FAIL' }) "SEKIMORE_VM_CONFIG names a file that is not there: up exits $($r.Code), VMs running: $n; $($r.Out)"
+
+  # this computer's defaults, on a disk marked as new, as the image build leaves it
+  [IO.File]::WriteAllText("$SzDisks\zone\sizes.json", '{"new": true, "disk_mib": 20480}', $Utf8)
   $t0 = Get-Date
   $r = Svm @('up')
   $secs = ((Get-Date) - $t0).TotalSeconds
@@ -96,7 +116,7 @@ try {
   $kept = Sz-Kept $written
   $bad = @(Sz-Bad $s $is)
   $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $defOk -and $got -eq $want -and @(Sz-Notes $st).Count -eq 0
-  Row 'sizes.default' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("the same disk with this computer's sizes ({0:N0} GiB memory for the zone VM, disk {1:N0} GiB), up in {2:N1}s: {3}; files from before: {4}{5}; wanted: memory {8}, disk {9} or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) {10}, got {11}; notes: {6}; exit {7}" -f ($s.memory_mib / 1024), ($s.disk_mib / 1024), $secs, (Sz-Text $is), $kept, $(if ($bad) { "; not as wanted: $($bad -join ', ')" }), (@(Sz-Notes $st) -join ' | '), $r.Code, $def[0], $def[1], $want, $got)
+  Row 'sizes.default' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("the disk as new, with this computer's sizes ({0:N0} GiB memory for the zone VM, disk {1:N0} GiB), up in {2:N1}s: {3}; files from before: {4}{5}; wanted: memory {8}, disk {9} or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) {10}, got {11}; notes: {6}; exit {7}" -f ($s.memory_mib / 1024), ($s.disk_mib / 1024), $secs, (Sz-Text $is), $kept, $(if ($bad) { "; not as wanted: $($bad -join ', ')" }), (@(Sz-Notes $st) -join ' | '), $r.Code, $def[0], $def[1], $want, $got)
   $h = ''
   for ($i = 0; $i -lt 20 -and $h -notmatch '^ok [23]\d\d'; $i++) { $h = Zn "https $SB $AllowHost $ip" 30 }
   Row 'sizes.default.net' $(if ($h -match '^ok [23]\d\d') { 'PASS' } else { 'FAIL' }) "sandbox reaches https://$AllowHost/ with those sizes: $h"

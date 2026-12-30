@@ -177,10 +177,17 @@ disk = "150G"         # its root, home and nested containers
 
 - `up` puts the approved rules in force first and returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
   VMs keep running.
-- They count from the zone VM's next start (`down`, then `up`). An existing disk grows, nothing in it is lost.
-- A disk does not shrink: `up` refuses a smaller one and starts nothing.
+- They count from the zone VM's next start (`down`, then `up`).
+- **A disk grows for good.** It does not shrink: `up` refuses a smaller one and starts nothing. So it grows only
+  when you write a larger number; nothing in it is lost. A part's number (`work`, or `disk` of sandbox or
+  trusted) makes the whole disk larger too when it does not fit: 60 GiB more for sandbox may take the disk from
+  160 GiB to 222. Without a number it keeps what it was made with. Memory, CPUs and processes follow the
+  settings each time, both ways.
+- What the disk's parts have is in `sizes.json` next to `disk.raw`. Put both back together from a copy. Without the
+  record a disk stays as it is, and numbers for it are refused until one `up` without them has asked the VM.
+- If `SEKIMORE_VM_CONFIG` names a file that is not there, `up` and `approve` refuse.
 - The disk is a sparse file and takes space only as it fills. When the computer itself has little left,
-  `up` and `status` say so.
+  `up` and `status` say so. With less than 5 GiB left, `up` starts nothing.
 - A backup or copy program that does not know sparse files writes the disk's full size, up to 160 GiB: leave
   the VMs' disks out of the backup.
 - The containers' parts always fit in the VM together with what it needs itself: a container that uses all

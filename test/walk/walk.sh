@@ -111,9 +111,17 @@ step code.out "walk.txt" 'cd $VM && sekimore-vm exec sandbox -- git -C /work/wor
 step down '' 'sekimore-vm down'
 step up.again "rules sandbox +demo .* in force" 'sekimore-vm up'
 lookup up.again.lookup pypi.org
+
+# a larger disk, by the line a person writes; here in a file of the run, not in ~/.config
+step still.there "walk" 'sekimore-vm exec sandbox -- bash -lc "cat /work/workspace/walk.txt && rustc --version && claude --version"'
+step down.grow '' 'sekimore-vm down'
+step grow.setting 'disk = "200G"' 'printf "[vm]\ndisk = \"200G\"\n" > $W/config.toml && cat $W/config.toml'
+export SEKIMORE_VM_CONFIG=$W/config.toml
+step up.grow "zone  running.*disk 200 GiB" 'sekimore-vm up'
+step grow.inside "/work$" 'sekimore-vm exec sandbox -- df -h / /work'
 step restart.gw "rules sandbox +demo .* in force" 'sekimore-vm restart gw'
 lookup restart.gw.lookup pypi.org
-step still.there "walk" 'sekimore-vm exec sandbox -- bash -lc "cat /work/workspace/walk.txt && rustc --version && claude --version"'
+step grow.still.there "walk" 'sekimore-vm exec sandbox -- bash -lc "cat /work/workspace/walk.txt && rustc --version && claude --version"'
 step still.closed "Could not resolve host" 'sekimore-vm exec sandbox -- curl -sS -m 10 https://github.com/' 6
 step refused "github.com" "python3 \$VM/test/accept/ctl.py \$W/home/run/gw.sock 30 'sekimore-gw records tenant/sandbox/first | grep refused'"
 step ssh.remove '' 'sekimore-vm ssh-config --remove && rm -f $W/ssh-of-walk $W/ssh-said'

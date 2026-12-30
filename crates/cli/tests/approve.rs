@@ -134,6 +134,7 @@ impl Host {
         let dir = PathBuf::from(format!("/tmp/sva-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("api")).unwrap();
+        std::fs::create_dir_all(dir.join("sekimore-vm")).unwrap();
         std::fs::write(dir.join("config.yml"), CONFIG).unwrap();
         let world = Arc::new(Mutex::new(World {
             managed: None,
@@ -184,7 +185,8 @@ impl Host {
         let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
             .args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env("SEKIMORE_VM_CONFIG", self.dir.join("config.toml"))
+            .env_remove("SEKIMORE_VM_CONFIG")
+            .env("XDG_CONFIG_HOME", &self.dir)
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(Stdio::null())
             .output()
@@ -224,7 +226,8 @@ impl Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
             .args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env("SEKIMORE_VM_CONFIG", self.dir.join("config.toml"))
+            .env_remove("SEKIMORE_VM_CONFIG")
+            .env("XDG_CONFIG_HOME", &self.dir)
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(end.try_clone().unwrap())
             .stdout(end.try_clone().unwrap())
@@ -516,6 +519,7 @@ fn the_approved_copy_is_compared_with_the_keys_it_was_approved_with() {
     assert_eq!(w.applied[2]["caller_keys"], json!([]));
 }
 
+<<<<<<< HEAD
 /// A wire that is late keeps no zone closed: the rules are in force before the wait.
 #[test]
 fn restart_puts_the_rules_in_force_and_then_waits_for_the_wires() {
@@ -576,12 +580,37 @@ fn restart_with_an_older_daemon_says_how_to_get_the_new_one() {
         err.contains("no such path: /v1/wires. The daemon is an older one: down, then up, brings the new daemon\n"),
         "{err}"
     );
+=======
+/// Named and not there: neither the ceiling nor the sizes in it are left out unseen.
+#[test]
+fn settings_that_are_named_and_gone_are_refused() {
+    let h = Host::new("named");
+    h.approve();
+    let applied = h.applied();
+    for args in [&["up"][..], &["approve", "shop", "--file", &h.file()]] {
+        let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
+            .args(args)
+            .env("SEKIMORE_VM_HOME", &h.dir)
+            .env("SEKIMORE_VM_CONFIG", h.dir.join("gone.toml"))
+            .env_remove("SEKIMORE_VM_APPROVALS")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("gone.toml is not there, and SEKIMORE_VM_CONFIG names it"),
+            "{err}"
+        );
+    }
+    assert_eq!(h.applied(), applied);
+>>>>>>> e6129ce7a5595af14a9401dd6e354b3df024b666
 }
 
 #[test]
 fn a_ceiling_that_went_away_opens_nothing_silently() {
     let h = Host::new("ceiling");
-    let f = h.dir.join("config.toml");
+    let f = h.dir.join("sekimore-vm/config.toml");
     std::fs::write(
         &f,
         "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.remove = [\"pypi.org\"]\n",

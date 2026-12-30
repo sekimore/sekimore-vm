@@ -304,6 +304,10 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
 }
 
 fn up(paths: &Paths, o: &Opts) -> ExitCode {
+    // this terminal's settings, which the rules use; the daemon checks its own
+    if let Err(e) = paths.check_settings() {
+        return fail("up", e);
+    }
     if !daemon::running(paths) {
         if let Err(e) = start_daemon(paths) {
             return fail("up", e);
