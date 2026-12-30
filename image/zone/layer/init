@@ -59,7 +59,7 @@ ours $P/etc/apparmor/parser.conf /etc/apparmor/parser.conf
 for d in abi abstractions tunables; do ours $P/etc/apparmor.d/$d /etc/apparmor.d/$d; done
 
 # docker run --init mounts this into the nested container, read-only. From the layer it may not: that mount is
-# nosuid,nodev, and runc asks for one without
+# nosuid,nodev, and docker asks for one without (for the binds of docker run -v it keeps them)
 mkdir -p /var/lib/sekimore && cp $P/libexec/tini-static /var/lib/sekimore/docker-init || say "docker run --init will not work"
 
 # login shells keep the PATH of the image's ENV
