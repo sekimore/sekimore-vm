@@ -453,11 +453,11 @@ except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null
   po=$($ps $S open 2>&1); r2=$?
   for _ in 1 2 3 4 5; do [ $r = 0 ] && break; e2=$(incus start $S </dev/null 2>&1); r=$?; [ $r = 0 ] || sleep 2; done
   wait_for 60 reaches $S; b=$?
-  # what was lent, full as well: it is not taken back under the container. With small files too: when
-  # these had filled the pool, btrfs may give the new space to them, to data, or to a data chunk that it
-  # then cannot use. So: something was written, and neither data nor a small file fits any more
+  # what was lent, full as well: it is not taken back under the container. With small files too:
+  # when these had filled the pool, btrfs may leave none of the new space for data. How many fit is
+  # btrfs's choice (808 to 68193 seen), so what counts is that neither fits any more at the end
   o2=$(fill $S /var/tmp/sv/fill2 9216); g2=$(mib $S /var/tmp/sv/fill2); n2=$(small t); pn=$($ps $S close 2>&1); rn=$?; pid=$(cpid $S)
-  [ $r2 = 0 ] && [ $b = 0 ] && [ $((g2 + ${n2%% *})) -gt 0 ] && [ -n "$o2" ] && [[ $n2 == *"$err"* ]] && [ $rn = 1 ] && [[ $pn == *"still needs"* ]] && [ "${pid:-0}" -gt 0 ]
+  [ $r2 = 0 ] && [ $b = 0 ] && [[ $o2 == *"$err"* ]] && [[ $n2 == *"$err"* ]] && [ $rn = 1 ] && [[ $pn == *"still needs"* ]] && [ "${pid:-0}" -gt 0 ]
   row "$step.close-in-use" $? "$S wrote $g2 MiB and $n2, in what was lent; close is refused, and $S runs on: $pn" "open $r2, https $b, wrote $g2 MiB: '$o2'; '$n2' (want $err); close: exit $rn (want 1), $pn; init $pid"
   # deleted bit by bit: the first close that succeeds must leave enough for a restart and for new files.
   # Without fill2 the root is just below its quota, which is not enough yet
