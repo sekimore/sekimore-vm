@@ -51,6 +51,21 @@ fn changes_go_both_ways_and_old_versions_are_kept() {
     assert!(!p.path("vm", "d").exists());
 }
 
+/// As another program: macOS gives no notice of what this process writes, which is right for the
+/// sync and not for a test.
+fn write_elsewhere(p: &std::path::Path, c: &str) {
+    if cfg!(unix) {
+        let mut sh = std::process::Command::new("sh");
+        let s = sh
+            .args(["-c", "printf %s \"$1\" > \"$2\"", "sh", c])
+            .arg(p)
+            .status();
+        assert!(s.unwrap().success());
+    } else {
+        fs::write(p, c).unwrap();
+    }
+}
+
 #[test]
 fn a_notice_is_faster_than_the_poll() {
     let p = Pair::synced(
@@ -66,7 +81,7 @@ fn a_notice_is_faster_than_the_poll() {
         ("host", "vm", "3"),
         ("vm", "host", "4"),
     ] {
-        p.write(from, "d/a", c);
+        write_elsewhere(&p.path(from, "d/a"), c);
         p.until(to, |_| {
             fs::read_to_string(p.path(to, "d/a")).is_ok_and(|s| s == c)
         });
@@ -684,4 +699,28 @@ mod unix {
         p.settle();
         p.same();
     }
+}
+
+/// Junctions are the links anybody may make on Windows.
+#[cfg(windows)]
+#[test]
+fn a_junction_is_a_link() {
+    let mut p = Pair::new(opts());
+    let canary = p.dir.join("canary");
+    fs::create_dir(&canary).unwrap();
+    fs::write(canary.join("secret"), "s").unwrap();
+    common::junction(&canary, &p.path("host", "j"));
+    common::junction(&canary, &p.path("vm", "k"));
+    p.write("vm", "j/x", "through the link?");
+    p.write("host", "k/x", "through the link?");
+    p.write("vm", "ok", "1");
+    p.start();
+    let s = p.settle();
+    assert_eq!(p.read("host", "ok"), "1");
+    assert_eq!(
+        common::tree(&canary).into_iter().collect::<Vec<_>>(),
+        [("secret".into(), "s".into())]
+    );
+    assert!(!p.path("vm", "j/secret").exists() && !p.path("host", "k/secret").exists());
+    assert_eq!(s.skipped_count, 2, "{:?}", s.skipped);
 }

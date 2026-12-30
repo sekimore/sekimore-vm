@@ -253,3 +253,14 @@ pub fn tree(d: &Path) -> BTreeMap<String, String> {
     walk(d, "", &mut out);
     out
 }
+
+#[cfg(windows)]
+pub fn junction(to: &Path, at: &Path) {
+    let s = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(at)
+        .arg(to)
+        .output();
+    let s = s.unwrap();
+    assert!(s.status.success(), "{}", String::from_utf8_lossy(&s.stderr));
+}

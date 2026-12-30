@@ -1,16 +1,13 @@
 //! A process killed, and a disk full, in the middle of the work.
-#![cfg(unix)]
 
 mod common;
 
-use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{opts, tree, Pair};
-use sekimore_vm_sync::host::{Folder, State};
+use sekimore_vm_sync::host::Folder;
 
 const CHILD: &str = "SEKIMORE_SYNC_TEST_CHILD";
 
@@ -92,6 +89,7 @@ fn killed_at_any_moment() {
 }
 
 /// `SEKIMORE_SYNC_TEST_SMALL_DISK`: a directory on a file system of a few MiB (small-disk-test.sh).
+#[cfg(unix)]
 #[test]
 fn a_full_disk_on_either_side() {
     let Some(small) = std::env::var_os("SEKIMORE_SYNC_TEST_SMALL_DISK").map(PathBuf::from) else {
@@ -103,8 +101,8 @@ fn a_full_disk_on_either_side() {
         let mut p = Pair::new(opts());
         // this side's folder is on the small disk
         let disk = small.join(side);
-        fs::create_dir(&disk).unwrap();
-        fs::remove_dir(p.path(side, "")).unwrap();
+        std::fs::create_dir(&disk).unwrap();
+        std::fs::remove_dir(p.path(side, "")).unwrap();
         std::os::unix::fs::symlink(&disk, p.dir.join(side)).unwrap();
         p.write(side, "mine", "mine");
         for i in 0..40 {
@@ -114,7 +112,7 @@ fn a_full_disk_on_either_side() {
         let s = p.until("told", |s| {
             s.error.as_ref().is_some_and(|e| e.contains("full"))
         });
-        assert_eq!(s.state, State::Syncing);
+        assert_eq!(s.state, sekimore_vm_sync::host::State::Syncing);
         std::thread::sleep(Duration::from_millis(500));
         for (f, c) in p
             .tree(side)
@@ -131,13 +129,13 @@ fn a_full_disk_on_either_side() {
         assert_eq!(p.read(far, "mine"), "mine");
         // room again: the rest follows by itself
         for i in 5..40 {
-            fs::remove_file(p.path(far, &format!("d/{i:02}"))).unwrap();
+            std::fs::remove_file(p.path(far, &format!("d/{i:02}"))).unwrap();
         }
         let s = p.settle();
         p.same();
         assert_eq!((s.error, p.tree(side).len()), (None, 7));
-        p.life.store(0, Ordering::SeqCst);
+        p.life.store(0, std::sync::atomic::Ordering::SeqCst);
         p.stop();
-        fs::remove_dir_all(&disk).unwrap();
+        std::fs::remove_dir_all(&disk).unwrap();
     }
 }

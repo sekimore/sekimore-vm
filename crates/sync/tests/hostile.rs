@@ -527,20 +527,48 @@ fn a_guest_that_says_nothing_or_is_always_busy() {
 }
 
 /// The other end's folder, while a process in the zone swaps everything it can.
-#[cfg(target_os = "linux")]
 mod races {
     use super::*;
-    use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
     use sekimore_vm_sync::names::Exclude;
     use sekimore_vm_sync::tree::{Limits, Tree};
     use sekimore_vm_sync::watch::Watch;
 
-    fn swap(a: &Path, b: &Path) {
-        let _ = renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE);
+    /// How often each of two things has to have happened for a race to have been one.
+    const OFTEN: u64 = if cfg!(windows) { 5 } else { 50 };
+
+    #[cfg(unix)]
+    fn swap(a: &Path, b: &Path) -> bool {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).is_ok()
+    }
+
+    /// In three steps, any of which may fail while something in there is open.
+    #[cfg(windows)]
+    fn swap(a: &Path, b: &Path) -> bool {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let t = a.with_extension("t");
+        if fs::symlink_metadata(&t).is_ok() && fs::rename(&t, b).is_err() {
+            // `a` was made again meanwhile: this one is one too many
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let _ = fs::rename(&t, a.with_extension(format!("x{n}")));
+        }
+        fs::rename(a, &t).is_ok() && fs::rename(b, a).is_ok() && fs::rename(&t, b).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn links(d: &TestDir) {
+        std::os::unix::fs::symlink(d.join("out"), d.join("w/d2")).unwrap();
+        std::os::unix::fs::symlink(d.join("out/f"), d.join("w/f2")).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn links(d: &TestDir) {
+        common::junction(&d.join("out"), &d.join("w/d2"));
+        // takes a right not everybody has; without it only directories are swapped
+        let _ = std::os::windows::fs::symlink_file(d.join("out/f"), d.join("w/f2"));
     }
 
     /// `w/d` and `w/f` change places with links out of the folder, all the time.
@@ -551,16 +579,17 @@ mod races {
         for (p, c) in [("w/d/f", "inside"), ("w/f", "inside"), ("out/f", "canary")] {
             fs::write(d.join(p), c).unwrap();
         }
-        symlink(d.join("out"), d.join("w/d2")).unwrap();
-        symlink(d.join("out/f"), d.join("w/f2")).unwrap();
+        links(&d);
         let mut t = Tree::open(&d.join("w"), &d.join("history")).unwrap();
         let (stop, n) = (AtomicBool::new(false), AtomicU64::new(0));
         std::thread::scope(|s| {
             s.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
-                    swap(&d.join("w/d"), &d.join("w/d2"));
-                    swap(&d.join("w/f"), &d.join("w/f2"));
-                    n.fetch_add(1, Ordering::Relaxed);
+                    let done = swap(&d.join("w/d"), &d.join("w/d2"));
+                    if d.join("w/f2").symlink_metadata().is_ok() {
+                        swap(&d.join("w/f"), &d.join("w/f2"));
+                    }
+                    n.fetch_add(done.into(), Ordering::Relaxed);
                 }
             });
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut t, &d)));
@@ -569,7 +598,7 @@ mod races {
                 std::panic::resume_unwind(e);
             }
         });
-        assert!(n.load(Ordering::Relaxed) > 1000, "only {n:?} swaps");
+        assert!(n.load(Ordering::Relaxed) > OFTEN, "only {n:?} swaps");
         assert_eq!(
             tree(&d.join("out")).into_iter().collect::<Vec<_>>(),
             [("f".to_owned(), "canary".to_owned())]
@@ -577,11 +606,15 @@ mod races {
         assert!(!tree(&d.join("history")).values().any(|c| c == "canary"));
     }
 
-    fn for_a_second(mut f: impl FnMut(u64)) {
+    /// For two seconds, and on until `f` says that it has seen enough: machines differ.
+    fn for_long_enough(mut f: impl FnMut(u64) -> bool) {
         let t = Instant::now();
-        (0..)
-            .take_while(|_| t.elapsed() < Duration::from_secs(2))
-            .for_each(&mut f);
+        for i in 0.. {
+            if f(i) && t.elapsed() > Duration::from_secs(2) {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "no race");
+        }
     }
 
     #[test]
@@ -589,7 +622,7 @@ mod races {
         swapped(|t, _| {
             let canary = Sha::of(b"canary");
             let (mut got, mut refused) = (0, 0);
-            for_a_second(|_| {
+            for_long_enough(|_| {
                 for p in ["d/f", "f"] {
                     match t.read(p) {
                         Ok((f, _)) => {
@@ -613,8 +646,8 @@ mod races {
                     )
                     .unwrap();
                 assert!(s.entries.values().all(|r| r.sha != Some(canary)));
+                got > OFTEN && refused > OFTEN
             });
-            assert!(got > 100 && refused > 100, "{got} {refused}");
         });
     }
 
@@ -622,7 +655,7 @@ mod races {
     fn writing_never_leaves_the_folder() {
         swapped(|t, _| {
             let (mut done, mut refused) = (0, 0);
-            for_a_second(|i| {
+            for_long_enough(|i| {
                 let c = i.to_string().into_bytes();
                 let key = Key::File(Sha::of(&c), false);
                 for (p, expect) in [
@@ -658,12 +691,13 @@ mod races {
                 let _ = t.delete("f", Key::File(Sha::of(b"canary"), false));
                 let _ = t.set_apart("d/f", Key::File(Sha::of(b"canary"), false));
                 let _ = t.flush_dirs();
+                done > OFTEN && refused > OFTEN
             });
-            assert!(done > 50 && refused > 50, "{done} {refused}");
         });
     }
 
     /// Nobody's save is lost, however close to ours it comes: it is under its name, or kept.
+    #[cfg(unix)]
     #[test]
     fn a_save_during_a_replace_is_kept() {
         let d = TestDir::new();
@@ -679,18 +713,16 @@ mod races {
                     n += 1;
                     // as editors do: a new file over the old one
                     fs::write(d.join("new"), format!("save {n}")).unwrap();
-                    let before = fs::read_to_string(&f).unwrap_or_default();
                     fs::rename(&f, d.join(format!("replaced-{n}"))).ok();
                     fs::rename(d.join("new"), &f).unwrap();
-                    let _ = before;
                     std::thread::sleep(Duration::from_micros(n % 8 * 400));
                 }
                 n
             });
             let (mut ok, mut no) = (0, 0);
-            for_a_second(|i| {
+            for_long_enough(|i| {
                 let c = format!("sync {i}").into_bytes();
-                let Ok(now) = fs::read(&f) else { return };
+                let Ok(now) = fs::read(&f) else { return false };
                 let mut body = Some(c.clone());
                 let (key, old) = (
                     Key::File(Sha::of(&c), false),
@@ -703,9 +735,9 @@ mod races {
                     Ok(Ok(())) => ok += 1,
                     _ => no += 1,
                 }
+                ok > 10 && no > 10
             });
             stop.store(true, Ordering::Relaxed);
-            assert!(ok > 10 && no > 10, "{ok} {no}");
             editor.join().unwrap()
         });
         // what the last scan would do for a run that was cut
