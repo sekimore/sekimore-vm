@@ -16,7 +16,8 @@
 //! ```
 //!
 //! The containers' parts, with a reserve for the VM, never exceed the VM: one container that takes
-//! all of its part leaves the others theirs. Disks grow and never shrink.
+//! all of its part leaves the others theirs. Disks grow and never shrink, so only a number in the
+//! settings makes one grow: without one it keeps what it was made with.
 
 use std::io;
 use std::path::Path;
@@ -33,6 +34,10 @@ const GW_MEMORY: u64 = 2 * GIB;
 const PART_MIN: u64 = 4 * GIB;
 /// A warning when the host has less left than this.
 const HOST_LOW: u64 = 20 * GIB;
+/// No start when it has less than this: a full disk damages what the VMs write.
+const HOST_FULL: u64 = 5 * GIB;
+/// The disk as the image build makes it: without a record, its sizes are still to be decided.
+const IMAGE_DISK: u64 = 20 * GIB;
 
 const SCRIPT: &str = include_str!("../../../image/zone/sizes.sh");
 const READY: &str = include_str!("../../../image/zone/ready.sh");
@@ -83,8 +88,19 @@ pub struct Have {
     pub sandbox: u64,
     pub trusted: u64,
     pub work: u64,
-    /// The default it was made with: what is free on the host changes, this does not.
-    pub default_disk: Option<u64>,
+    /// There is a record of this disk.
+    pub recorded: bool,
+    /// What was asked for at the last start. The parts may have got less (a full disk).
+    pub asked: Option<Asked>,
+}
+
+/// The disk sizes of a start: what a disk keeps while the settings have no number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct Asked {
+    disk: u64,
+    work: u64,
+    sandbox: u64,
+    trusted: u64,
 }
 
 /// `16G`, `512M`, also with `iB`: in MiB.
@@ -187,6 +203,13 @@ fn vm_disk(disk: u64) -> u64 {
     (6 * GIB + disk / 50).max(8 * GIB)
 }
 
+/// `/work`, sandbox and trusted: weight, least, most.
+const DISK_PARTS: [(u64, u64, u64); 3] = [
+    (3, PART_MIN, u64::MAX),
+    (5, PART_MIN, u64::MAX),
+    (1, PART_MIN, 16 * GIB),
+];
+
 /// The smallest disk with room for these parts.
 fn disk_for(parts: u64) -> u64 {
     let d = (parts + 8 * GIB).max((parts + 6 * GIB) * 50 / 49 + 1);
@@ -240,6 +263,11 @@ fn compute(v: &Vm, c: &Computer, have: &Have) -> Result<ZoneSizes, String> {
     }
 
     let given = opt("vm.disk", &v.disk)?;
+    // no other size of the disk: what was asked for before, which a part has or is still to get
+    let kept = have
+        .asked
+        .filter(|a| given.is_none_or(|d| d == a.disk))
+        .map_or([0; 3], |a| [a.work, a.sandbox, a.trusted]);
     let parts = [
         ("vm.work", opt("vm.work", &v.work)?, have.work),
         (
@@ -265,20 +293,20 @@ fn compute(v: &Vm, c: &Computer, have: &Have) -> Result<ZoneSizes, String> {
             return e(format!("{key}: at least {}", gib(PART_MIN)));
         }
     }
-    let w = [
-        (3, PART_MIN, u64::MAX),
-        (5, PART_MIN, u64::MAX),
-        (1, PART_MIN, 16 * GIB),
-    ];
-    let least: u64 = parts
-        .iter()
-        .map(|(_, want, have)| want.unwrap_or(PART_MIN.max(*have)))
+    let mut wants: [Option<u64>; 3] = std::array::from_fn(|i| {
+        parts[i]
+            .1
+            .or((kept[i] > 0).then_some(kept[i].max(parts[i].2)))
+    });
+    let least: u64 = (0..parts.len())
+        .map(|i| wants[i].unwrap_or(PART_MIN.max(parts[i].2)))
         .sum();
     let disk = given.unwrap_or_else(|| {
-        let d = have
-            .default_disk
-            .unwrap_or_else(|| default_disk(c))
-            .max(have.disk);
+        let d = match have.asked {
+            Some(a) => a.disk.max(have.disk),
+            None if have.recorded || have.disk > IMAGE_DISK => have.disk,
+            None => default_disk(c).max(have.disk),
+        };
         if least + vm_disk(d) > d {
             disk_for(least)
         } else {
@@ -288,9 +316,8 @@ fn compute(v: &Vm, c: &Computer, have: &Have) -> Result<ZoneSizes, String> {
     let own = vm_disk(disk);
     // Shared out as on an empty disk, so that a start which reached less wants the same again. A
     // part that has more already keeps that, and the others share the rest
-    let mut wants = parts.map(|p| p.1);
     let [work, sandbox_disk, trusted_disk] = loop {
-        let out = share(wants, disk.saturating_sub(own), w);
+        let out = share(wants, disk.saturating_sub(own), DISK_PARTS);
         match (0..parts.len()).find(|i| wants[*i].is_none() && out[*i] < parts[*i].2) {
             Some(i) => wants[i] = Some(parts[i].2),
             None => break out,
@@ -345,13 +372,13 @@ fn record(paths: &Paths) -> std::path::PathBuf {
     paths.disk("zone").with_file_name("sizes.json")
 }
 
-/// The record: what the disk has, and the default size it was made with.
+/// The record: what the disk has, and what was asked for.
 #[derive(serde::Serialize, Deserialize)]
 struct Record {
     #[serde(flatten)]
     is: ZoneSizes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    default_disk: Option<u64>,
+    asked: Option<Asked>,
 }
 
 fn have(paths: &Paths) -> Have {
@@ -366,7 +393,8 @@ fn have(paths: &Paths) -> Have {
             sandbox: r.is.sandbox.disk_mib,
             trusted: r.is.trusted.disk_mib,
             work: r.is.work_mib,
-            default_disk: r.default_disk,
+            asked: r.asked,
+            recorded: true,
         },
         _ => Have {
             disk,
@@ -380,14 +408,53 @@ pub fn wanted(paths: &Paths) -> Result<ZoneSizes, String> {
     let mut c =
         crate::sys::computer(&paths.disks).map_err(|e| format!("this computer's size: {e}"))?;
     c.free += crate::sys::allocated_mib(&paths.disk("zone")).unwrap_or(0);
+    paths.check_settings()?;
     read(&paths.settings)
         .and_then(|v| compute(&v, &c, &have(paths)))
         .map_err(|e| format!("{}: {e}", paths.settings.display()))
 }
 
+/// What is to be said of a disk whose record does not tell all. Before `fit_disk`, which changes it.
+pub fn disk_note(paths: &Paths) -> Option<String> {
+    let v = read(&paths.settings).ok()?;
+    odd_disk(&v, &have(paths), &paths.settings)
+}
+
+fn odd_disk(v: &Vm, have: &Have, settings: &Path) -> Option<String> {
+    if v.disk.is_some() || have.asked.is_some() {
+        return None;
+    }
+    if !have.recorded {
+        return (have.disk > IMAGE_DISK).then(|| {
+            format!(
+                "nothing is recorded of the zone VM's disk, so it keeps its {}. To make it larger, for good, write into {} under [vm]: disk = \"{}G\"",
+                gib(have.disk),
+                settings.display(),
+                have.disk.div_ceil(GIB) + 40
+            )
+        });
+    }
+    // an early build gave one part what was the others'
+    let fair = share(
+        [None; 3],
+        have.disk.saturating_sub(vm_disk(have.disk)),
+        DISK_PARTS,
+    );
+    let given = v.work.is_some() || v.sandbox.disk.is_some() || v.trusted.disk.is_some();
+    let uneven = have.work > fair[0] || have.sandbox > fair[1] || have.trusted > fair[2];
+    (uneven && !given).then(|| {
+        "the parts of the zone VM's disk are not as they should be, from an early build: better build its image again, which makes a new disk (what is in the zones is lost)".into()
+    })
+}
+
 /// Makes the zone VM's disk as long as it is to be. The VM must not run.
 pub fn fit_disk(paths: &Paths, s: &ZoneSizes) -> Result<(), String> {
     let p = paths.disk("zone");
+    if let Some((free, may_grow)) = space(paths, s.disk_mib) {
+        if let Some(e) = full(free, may_grow) {
+            return Err(e);
+        }
+    }
     let r = (|| {
         let f = std::fs::OpenOptions::new().write(true).open(&p)?;
         let want = s.disk_mib << 20;
@@ -466,14 +533,16 @@ pub fn applied(want: &ZoneSizes, out: &str) -> (ZoneSizes, Vec<String>) {
 }
 
 /// Remembers what the disk has, for the next start and for `status`.
-pub fn remember(paths: &Paths, s: &ZoneSizes) -> Result<(), String> {
+pub fn remember(paths: &Paths, asked: &ZoneSizes, is: &ZoneSizes) -> Result<(), String> {
     let f = record(paths);
-    let default_disk = read(&paths.settings)
-        .is_ok_and(|v| v.disk.is_none())
-        .then_some(s.disk_mib);
     let r = Record {
-        is: s.clone(),
-        default_disk,
+        is: is.clone(),
+        asked: Some(Asked {
+            disk: asked.disk_mib,
+            work: asked.work_mib,
+            sandbox: asked.sandbox.disk_mib,
+            trusted: asked.trusted.disk_mib,
+        }),
     };
     let b = serde_json::to_vec_pretty(&r).map_err(|e| e.to_string())?;
     let tmp = f.with_extension("new");
@@ -484,9 +553,25 @@ pub fn remember(paths: &Paths, s: &ZoneSizes) -> Result<(), String> {
 
 /// What a person has to know about the space on the host.
 pub fn host_note(paths: &Paths, disk_mib: u64) -> Option<String> {
+    let (free, may_grow) = space(paths, disk_mib)?;
+    low(free, may_grow)
+}
+
+/// What is free on the host, and what the zone VM's disk may still take of it.
+fn space(paths: &Paths, disk_mib: u64) -> Option<(u64, u64)> {
     let free = crate::sys::free_mib(&paths.disks).ok()?;
     let takes = crate::sys::allocated_mib(&paths.disk("zone")).unwrap_or(0);
-    low(free, disk_mib.saturating_sub(takes))
+    Some((free, disk_mib.saturating_sub(takes)))
+}
+
+fn full(free: u64, may_grow: u64) -> Option<String> {
+    (free < HOST_FULL && free < may_grow).then(|| {
+        format!(
+            "this computer has only {} left on its disk: no start below {}, as a full disk damages what the VMs write. Make room, then up",
+            gib(free),
+            gib(HOST_FULL)
+        )
+    })
 }
 
 fn low(free: u64, may_grow: u64) -> Option<String> {
@@ -514,6 +599,37 @@ mod tests {
 
     fn vm(t: &str) -> Vm {
         toml::from_str::<File>(t).unwrap().vm
+    }
+
+    fn asked(s: &ZoneSizes) -> Option<Asked> {
+        Some(Asked {
+            disk: s.disk_mib,
+            work: s.work_mib,
+            sandbox: s.sandbox.disk_mib,
+            trusted: s.trusted.disk_mib,
+        })
+    }
+
+    /// The disk after a start with `s` that reached everything.
+    fn after(s: &ZoneSizes) -> Have {
+        Have {
+            disk: s.disk_mib,
+            work: s.work_mib,
+            sandbox: s.sandbox.disk_mib,
+            trusted: s.trusted.disk_mib,
+            recorded: true,
+            asked: asked(s),
+        }
+    }
+
+    fn disk_of(s: &ZoneSizes) -> [u64; 4] {
+        [
+            s.disk_mib,
+            s.work_mib,
+            s.sandbox.disk_mib,
+            s.trusted.disk_mib,
+        ]
+        .map(|m| m / GIB)
     }
 
     fn fits(s: &ZoneSizes) {
@@ -564,7 +680,8 @@ mod tests {
                     sandbox: s.sandbox.disk_mib,
                     trusted,
                     work,
-                    default_disk: Some(s.disk_mib),
+                    recorded: true,
+                    asked: asked(&s),
                 };
                 assert_eq!(
                     compute(&Vm::default(), &pc(mem, cpus, disk), &have).unwrap(),
@@ -664,7 +781,7 @@ mod tests {
         c.free = 700 * GIB;
         let have = Have {
             disk: s.disk_mib,
-            default_disk: Some(s.disk_mib),
+            asked: asked(&s),
             ..Default::default()
         };
         assert_eq!(of(&c, &have), s);
@@ -694,6 +811,70 @@ mod tests {
                 && s.work_mib >= 20 * GIB,
             "{s:?}"
         );
+    }
+
+    /// Growth is for good: settings that are gone do not cause it, a number does.
+    #[test]
+    fn a_disk_grows_only_by_a_number() {
+        let c = pc(32, 10, 1024);
+        let small = "[vm]\ndisk = \"20G\"\nwork = \"4G\"\n[vm.sandbox]\ndisk = \"4G\"\n[vm.trusted]\ndisk = \"4G\"\n";
+        let image = Have {
+            disk: 20 * GIB,
+            ..Default::default()
+        };
+        let made = after(&compute(&vm(small), &c, &image).unwrap());
+        let of = |t: &str, h: &Have| disk_of(&compute(&vm(t), &c, h).unwrap());
+        assert_eq!(of("", &made), [20, 4, 4, 4]);
+        // only the disk's: memory follows the settings
+        assert_eq!(compute(&vm(""), &c, &made).unwrap().memory_mib, 16 * GIB);
+        // the disk's number shares it out anew, a part's number is for that part
+        assert_eq!(of("[vm]\ndisk = \"160G\"\n", &made), [160, 51, 83, 16]);
+        assert_eq!(of("[vm]\nwork = \"50G\"\n", &made), [66, 50, 4, 4]);
+        // the number stays, or goes again: the same
+        let grown = after(&compute(&vm("[vm]\ndisk = \"160G\"\n"), &c, &made).unwrap());
+        assert_eq!(of("[vm]\ndisk = \"160G\"\n", &grown), [160, 51, 83, 16]);
+        assert_eq!(of("", &grown), [160, 51, 83, 16]);
+        // the file grew and the VM did not come up: the parts are still to follow
+        let cut = Have {
+            disk: 160 * GIB,
+            ..made
+        };
+        assert_eq!(of("[vm]\ndisk = \"160G\"\n", &cut), [160, 51, 83, 16]);
+        // the image's own disk gets the defaults, one that was larger already does not
+        assert_eq!(of("", &image)[0], 160);
+        let lost = Have {
+            disk: 60 * GIB,
+            ..Default::default()
+        };
+        assert_eq!(of("", &lost)[0], 60);
+    }
+
+    #[test]
+    fn a_disk_without_a_whole_record_is_said_once() {
+        let f = Path::new("/c.toml");
+        let say = |t: &str, h: &Have| odd_disk(&vm(t), h, f);
+        let mut h = Have {
+            disk: 20 * GIB,
+            ..Default::default()
+        };
+        assert_eq!(say("", &h), None);
+        h.disk = 60 * GIB;
+        let n = say("", &h).unwrap();
+        assert!(
+            n.contains("keeps its 60 GiB")
+                && n.ends_with("into /c.toml under [vm]: disk = \"100G\""),
+            "{n}"
+        );
+        assert_eq!(say("[vm]\ndisk = \"100G\"\n", &h), None);
+        // a record of an early build: right, then with trusted's part too large
+        let mut h = Have {
+            asked: None,
+            ..after(&compute(&Vm::default(), &pc(32, 10, 1024), &Have::default()).unwrap())
+        };
+        assert_eq!(say("", &h), None);
+        h.trusted = 40 * GIB;
+        assert!(say("", &h).unwrap().contains("build its image again"));
+        assert_eq!(say("[vm.trusted]\ndisk = \"40G\"\n", &h), None);
     }
 
     #[test]
@@ -726,5 +907,10 @@ mod tests {
         assert!(low(12 * GIB, 100 * GIB)
             .unwrap()
             .contains("only 12 GiB left"));
+        assert_eq!(full(5 * GIB, 100 * GIB), None);
+        assert_eq!(full(3 * GIB, 2 * GIB), None);
+        assert!(full(3 * GIB, 100 * GIB)
+            .unwrap()
+            .contains("only 3 GiB left on its disk: no start"));
     }
 }

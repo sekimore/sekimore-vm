@@ -96,6 +96,7 @@ struct World {
     /// what sizes.sh in the zone VM prints, and its exit code
     sizes_out: (String, i32),
     remembered: Option<ZoneSizes>,
+    disk_note: Option<String>,
     /// what ready.sh in the zone VM prints
     ready: Option<Result<(String, i32), String>>,
     space: Option<String>,
@@ -291,7 +292,10 @@ impl Host for Fake {
         self.w().calls.push(format!("disk {}", s.disk_mib));
         Ok(())
     }
-    fn remember(&self, s: &ZoneSizes) -> Result<(), String> {
+    fn disk_note(&self) -> Option<String> {
+        self.w().disk_note.clone()
+    }
+    fn remember(&self, _: &ZoneSizes, s: &ZoneSizes) -> Result<(), String> {
         self.w().remembered = Some(s.clone());
         Ok(())
     }
