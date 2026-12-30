@@ -292,6 +292,8 @@ for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] || die "provisioning faile
 [ "$IMAGES_ONLY" = 0 ] || finish 0
 
 # --- up ------------------------------------------------------------------------------------------
+# a run that was stopped inside approve.sh may have left the key readable by others, which `up` refuses
+[ ! -f "$VMHOME/approvals/key" ] || chmod 600 "$VMHOME/approvals/key"
 t0=$(date +%s)
 _r=$(svm up)
 UP_SECS=$(( $(date +%s) - t0 ))
@@ -312,6 +314,11 @@ _e=$(for f in "$HERE/guest/zone.sh" "$HERE/guest/probe.py" "$HERE/guest/vsock-pr
   done
   for f in "$HERE/guest/gw.sh" "$HERE/guest/probe.py" "$HERE/guest/records.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
 [ -z "$_e" ] || die "could not copy the helpers into the guests: $_e"
+
+# ... and its rules approved, and the gateway waiting for them instead of the image's own
+[ ! -d "$VMHOME/approvals" ] || svm approve --withdraw >/dev/null
+_o=$(gw own-rules 60)
+case $_o in ok*) note "the image's own rules: $_o" ;; *) die "the gw VM did not get the image's own rules back: $_o" ;; esac
 
 # --- the containers run; the helpers into them ---------------------------------------------------
 _o=$(zn ready 110)
