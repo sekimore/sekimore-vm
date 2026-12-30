@@ -16,7 +16,7 @@ Work in progress.
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
 | `crates/proto` | wire formats: the cable's frames, the control channel, sessions in the containers |
 | `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; built there with Debian's `rustc` |
-| `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream; not joined to the daemon yet |
+| `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream. The daemon runs the first while the zone VM is up |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
@@ -33,9 +33,12 @@ sekimore-vm approve <project> --withdraw    # close both zones
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
+sekimore-vm config shop.folders.work ~/src/shop    # sync this folder with the zones' /work; --unset ends it
+sekimore-vm sync shop       # the answer to a paused folder: go on
+sekimore-vm restore shop    # or put the files back
 ```
 
-Both run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
+`exec` and `shell` run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
 environment goes in except the terminal's kind.
 
 - What a container writes on your terminal is cleaned: no clipboard, no window title, no links.
@@ -48,6 +51,32 @@ environment goes in except the terminal's kind.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
 - A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
   `docker run`) goes on until `down`.
+
+## A folder of the host in `/work`
+
+```toml
+# ~/.config/sekimore-vm/config.toml; `sekimore-vm config` writes the first two lines
+[projects.shop.folders.work]
+host = "~/src/shop"
+options = { history = "5GiB" }    # of replaced and removed files; this is the default
+```
+
+- Changes go both ways while the zone VM is up. `status` shows the state, `status -v` what is left out
+  and why. The zone VM's image does not contain the other half yet: `status` says so.
+- One folder: the zones share one `/work`. A second one is refused.
+- Changed on both sides: the zone's version keeps the name, yours stays next to it as
+  `<name>.sync-conflict-<time>-host`.
+- It stops and asks before the zone deletes or replaces very much: more than 200 files in ten minutes,
+  more than half of them (from 10 on), all of them, or anything after the zone's disk was made anew.
+- What it replaces or removes on the host goes to `sync/<project>/work/history` in sekimore-vm's state
+  folder: for 30 days, the last version of a file longer. When it is full, the zone's versions go
+  first; before yours go, it asks.
+- Not synced: `.git`, `.hg`, `.jj`, `node_modules`, `target`, `dist`, `.venv`, `.DS_Store`, links,
+  special files, files over 2 GiB, names that Windows or macOS cannot hold or that hide what they are.
+- Your home folder, folders in it that begin with a dot (`~/.ssh`), and those with sekimore-vm's own
+  files are refused.
+- **What the zone writes there is not to be trusted.** Programs of the host act on some files by
+  themselves: `.vscode/tasks.json`, `.envrc`, a `Makefile`. They are synced; look before you open or run.
 
 ## Rules
 

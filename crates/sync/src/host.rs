@@ -52,7 +52,8 @@ pub struct Options {
     pub interval: Duration,
     /// Between scans of everything, where both sides do: what notices miss is found by them.
     pub poll: Duration,
-    /// As long as such scans find nothing that notices missed, each comes later than the one before, up to this.
+    /// As long as such scans find nothing that notices missed, each comes later than the one
+    /// before, up to this.
     pub poll_max: Duration,
     /// Bytes of replaced and removed files that are kept on the host.
     pub history_max: u64,
