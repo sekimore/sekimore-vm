@@ -58,8 +58,8 @@ impl Home {
                 c.read_exact(&mut m).unwrap();
                 assert_eq!(m, MAGIC);
                 let s = Start::read_after_magic(&mut c).unwrap();
-                assert!(s.root && s.tty.is_none() && s.argv[2].contains("sshd -i"));
-                assert!(s.argv[4].starts_with("ecdsa-sha2-nistp521 ") && s.argv[4].len() == 252);
+                assert!(s.root && s.tty.is_none() && s.argv[3].contains("AuthorizedKeysFile="));
+                assert!(s.argv[5].starts_with("ecdsa-sha2-nistp521 ") && s.argv[5].len() == 252);
                 ToHost::Started.write(&mut c).unwrap();
                 for b in &says {
                     let _ = ToHost::Stdout(b.clone()).write(&mut c);
