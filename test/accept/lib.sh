@@ -33,8 +33,9 @@ META=$R/meta.txt
 NOTES=$R/notes.md
 : > "$ROWS"; : > "$META"; : > "$NOTES"
 # Ctrl-C goes to every process of the terminal, so also to this tee. It must outlive the script:
-# without it the first echo of finish ends the script (SIGPIPE), and the VMs stay up
-exec > >(trap '' INT TERM HUP PIPE; exec tee -a "$R/run.log") 2>&1
+# without it the first echo of finish ends the script (SIGPIPE), and the VMs stay up. -i: some tees
+# do not keep an INT that is ignored
+exec > >(trap '' INT TERM HUP PIPE; exec tee -i -a "$R/run.log") 2>&1
 
 note() { echo "== $*"; }
 row() { # step result detail
@@ -131,7 +132,7 @@ finish() {
   grep -q '^[^ ]* FAIL' "$ROWS" && _rc=1
   exit "$_rc"
 }
-trap 'echo "interrupted"; row run FAIL "interrupted"; finish 1' INT TERM HUP
+trap 'trap "" PIPE; echo "interrupted"; row run FAIL "interrupted"; finish 1' INT TERM HUP
 # any other early exit (set -u, a failed command in a subshell that ended the script) still
 # writes summary.md, with the end of the log: the run on the self-hosted Mac shows nothing else
 on_exit() {
