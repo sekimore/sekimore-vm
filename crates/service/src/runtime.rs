@@ -325,12 +325,14 @@ impl<H: Host> Service<H> {
                 .host
                 .exec(name, "systemctl poweroff", Duration::from_secs(10));
         }
+        let mut forced = Vec::new();
         if !running.is_empty() {
             self.wait_exit(self.timing.poweroff);
             {
                 let mut g = self.lock();
                 for vm in g.vms.iter_mut() {
                     if let Some(p) = vm.proc.as_mut() {
+                        forced.push(vm.name);
                         let _ = p.quit();
                     }
                 }
@@ -351,6 +353,12 @@ impl<H: Host> Service<H> {
             } else {
                 VmState::Stopped
             };
+            if mark_stopped && forced.contains(&vm.name) {
+                vm.error = Some(format!(
+                    "did not power off within {} s: stopped by force",
+                    self.timing.poweroff.as_secs()
+                ));
+            }
         }
         for r in g.relays.iter_mut() {
             if let Some(mut r) = r.take() {

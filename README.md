@@ -45,7 +45,8 @@ environment goes in except the terminal's kind.
 - A container can make its prompt look like your own. `shell` says on a line of its own which zone it
   enters, and when it ended.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
-- A command ends with its client: close the window and it is gone.
+- A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
+  `docker run`) goes on until `down`.
 
 ## Rules
 

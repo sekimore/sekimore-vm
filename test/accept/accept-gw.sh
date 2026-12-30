@@ -525,5 +525,5 @@ _l=$(wait_gone 30 $_b)
 # the daemon, two vfkit, gvproxy and their guards at least: fewer means the process match is broken
 [ $_c = 0 ] && [ -z "$_l" ] && [ "$_n" -ge 7 ]
 row down "$(verdict_of $?)" "down exit $_c; $_n processes before (daemon, guards, vfkit, gvproxy), left: ${_l:-none}"
-enter_closed
+enter_closed "$_r"
 finish 0
