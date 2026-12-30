@@ -1,0 +1,11 @@
+name: t
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  j:
+    runs-on: [macOS-15]
+    environment:
+      name: Release
+    steps:
+      - run: echo hi

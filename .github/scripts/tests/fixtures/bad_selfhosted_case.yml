@@ -1,0 +1,8 @@
+name: t
+on:
+  push:
+jobs:
+  j:
+    runs-on: [Self-Hosted, VM-Mac-Arm64]
+    steps:
+      - run: echo hi

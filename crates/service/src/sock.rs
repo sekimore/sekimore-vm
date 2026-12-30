@@ -14,9 +14,9 @@ pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
 pub use uds_windows::{UnixListener as Listener, UnixStream as Stream};
 
-/// The longest AF_UNIX path: `sun_path` is 108 bytes, less the closing NUL. Counted in UTF-8
-/// bytes. (macOS allows 104; its paths are shorter.)
-pub const PATH_MAX: usize = 107;
+/// The longest AF_UNIX path: `sun_path` is 108 bytes (104 on macOS), less the closing NUL.
+/// Counted in UTF-8 bytes.
+pub const PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
 
 /// Refuses a path that does not fit a socket address (a long profile name would hit it).
 pub fn check_path(path: &Path) -> io::Result<()> {
@@ -50,7 +50,8 @@ mod tests {
         assert!(check_path(Path::new(&"a".repeat(PATH_MAX))).is_ok());
         assert!(check_path(Path::new(&"a".repeat(PATH_MAX + 1))).is_err());
         // bytes, not characters: a non-ASCII user name takes up to 3 bytes per character
-        assert!(check_path(Path::new(&"\u{5929}".repeat(36))).is_err());
-        assert!(check_path(Path::new(&"\u{5929}".repeat(35))).is_ok());
+        let n = PATH_MAX / 3;
+        assert!(check_path(Path::new(&"\u{5929}".repeat(n + 1))).is_err());
+        assert!(check_path(Path::new(&"\u{5929}".repeat(n))).is_ok());
     }
 }

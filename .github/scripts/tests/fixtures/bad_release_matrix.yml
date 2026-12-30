@@ -1,0 +1,13 @@
+name: t
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  j:
+    strategy:
+      matrix:
+        os: [macos-latest]
+    runs-on: ${{ matrix.os }}
+    environment: release
+    steps:
+      - run: echo hi

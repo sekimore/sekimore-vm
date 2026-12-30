@@ -2,9 +2,9 @@
 //!
 //! `up` checks the pinned VMM, clears what an earlier run left, starts one relay per wire, starts
 //! both VMs and waits for both control channels. `down` powers the guests off over the control
-//! channel, waits for the VMM to exit (then asks its REPL to quit, then kills it), stops the
-//! relays and removes the sockets. Disks stay. `restart` boots one VM again (the gw VM after
-//! a poweroff or a crash) while the other VM and the relays keep running.
+//! channel, waits for the VMM to exit (then asks the VMM itself to quit, then kills it), stops
+//! the relays and removes the sockets. Disks stay. `restart` boots one VM again (the gw VM
+//! after a poweroff or a crash) while the other VM and the relays keep running.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -87,14 +87,14 @@ impl Vm {
     }
 
     /// Notices a VMM that exited by itself.
-    fn reap(&mut self, logs: impl FnOnce() -> String) {
+    fn reap(&mut self, vmm: &str, logs: impl FnOnce() -> String) {
         let Some(p) = self.proc.as_mut() else { return };
         if let Ok(Some(code)) = p.try_wait() {
             self.proc = None;
             let was = self.state;
             self.on(Event::Exited);
             if self.state == VmState::Failed && was != VmState::Failed {
-                self.error = Some(format!("openvmm exited with {code}; see {}", logs()));
+                self.error = Some(format!("{vmm} exited with {code}; see {}", logs()));
             }
         }
     }
@@ -150,6 +150,7 @@ impl<H: Host> Service<H> {
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").into(),
             openvmm_commit: host.vmm_commit(),
+            vmm: host.vmm_describe(),
         };
         Service {
             host,
@@ -193,6 +194,11 @@ impl<H: Host> Service<H> {
 
     fn bring_up(&self) -> Result<(), String> {
         let verified = self.host.verify()?;
+        // a VMM left by a daemon that was killed is still ending: its sockets and disk first
+        let specs: Vec<VmSpec> = self.lock().vms.iter().map(|v| v.spec.clone()).collect();
+        for s in &specs {
+            self.host.wait_free(s)?;
+        }
         self.host
             .clean()
             .map_err(|e| format!("clearing the run directory: {e}"))?;
@@ -229,7 +235,7 @@ impl<H: Host> Service<H> {
                         continue;
                     }
                     let name = vm.name;
-                    vm.reap(|| self.host.vm_logs(name));
+                    vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
                     if vm.state == VmState::Failed {
                         return Err(format!(
                             "{}: {}",
@@ -271,7 +277,7 @@ impl<H: Host> Service<H> {
             let mut g = self.lock();
             for vm in g.vms.iter_mut() {
                 let name = vm.name;
-                vm.reap(|| self.host.vm_logs(name));
+                vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
                 if vm.proc.is_some() {
                     vm.on(Event::Stop);
                 }
@@ -380,7 +386,7 @@ impl<H: Host> Service<H> {
             let mut g = self.lock();
             for v in g.vms.iter_mut() {
                 let name = v.name;
-                v.reap(|| self.host.vm_logs(name));
+                v.reap(self.host.vmm_name(), || self.host.vm_logs(name));
             }
             let Some(i) = g.vms.iter().position(|v| v.name == vm) else {
                 return Err((false, format!("no VM named {vm}")));
@@ -405,6 +411,9 @@ impl<H: Host> Service<H> {
             i
         };
         self.stop_one(i);
+        // the VMM that just exited may still hold the VM (vfkit's disk lock)
+        let spec = self.lock().vms[i].spec.clone();
+        self.host.wait_free(&spec).map_err(|e| (true, e))?;
         self.host
             .clean_vm(vm)
             .map_err(|e| (true, format!("clearing {vm}'s socket: {e}")))?;
@@ -466,7 +475,7 @@ impl<H: Host> Api for Service<H> {
             for vm in g.vms.iter_mut() {
                 if !busy {
                     let name = vm.name;
-                    vm.reap(|| self.host.vm_logs(name));
+                    vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
                 }
             }
             let vms = g
@@ -514,7 +523,7 @@ impl<H: Host> Api for Service<H> {
             let mut g = self.claim()?;
             for vm in g.vms.iter_mut() {
                 let name = vm.name;
-                vm.reap(|| self.host.vm_logs(name));
+                vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
             }
             let relays_up = g
                 .relays

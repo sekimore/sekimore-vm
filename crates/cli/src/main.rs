@@ -41,6 +41,12 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    // the daemon starts each VMM process under this binary as its guard (Unix)
+    #[cfg(unix)]
+    if cmd == sekimore_vm_vmm::guard::ARG {
+        let code = sekimore_vm_vmm::guard::main(&args[1..]);
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
     if cmd == "gw-config" {
         return gw_config(&args[1..]);
     }

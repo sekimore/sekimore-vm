@@ -47,7 +47,7 @@ pub struct VmStatus {
     /// `gw` or `zone`.
     pub name: String,
     pub state: VmState,
-    /// The openvmm process, while it runs.
+    /// The VMM process (openvmm, vfkit), while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     /// The guest answered on its control channel just now.
@@ -92,8 +92,12 @@ impl WireStatus {
 pub struct DaemonInfo {
     pub pid: u32,
     pub version: String,
-    /// The pinned openvmm commit the daemon starts.
+    /// The pinned commit of the VMM the daemon starts (openvmm, or vfkit's source on macOS).
+    /// The field keeps its first name.
     pub openvmm_commit: String,
+    /// The VMM and its pinned version, e.g. `openvmm <commit>` or `vfkit v0.6.4 <commit>`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vmm: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

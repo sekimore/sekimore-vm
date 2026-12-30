@@ -104,6 +104,84 @@ What the job writes, all under the `sekimore-runner` profile:
 
 To check on the machine before the first run: that the service session is not elevated (medium integrity), and that Windows Hypervisor Platform works from it.
 
+## Slice 1b: up / status / down on macOS (Issue #59)
+
+One command, as a normal user (no sudo), at the repository root:
+
+```
+VFKIT=/opt/homebrew/bin/vfkit bash test/accept/accept.sh
+```
+
+Prerequisites:
+
+- A Mac with Apple silicon, python3 and curl. Rust and Go are used from PATH, else installed
+  into the work folder (`~/.sekimore-vm-accept`; `--work DIR` for another, without spaces or
+  commas).
+- vfkit. No built vfkit is pinned yet (`third_party/vfkit/pin.json` pins its source for the
+  release build), so `VFKIT=` names the one to start. The script gives its sha256 to the daemon as
+  `SEKIMORE_VM_VFKIT_SHA256`, which the daemon honours only while the pin has no build for the
+  Mac, and reports `vfkit.pin` as INFO. Once a build is pinned, `vfkit.pin` is PASS or FAIL.
+- gvproxy: downloaded from the release in `third_party/gvproxy/pin.json` and refused unless its
+  sha256 matches; or `GVPROXY=` names a copy with that sha256.
+- About 20 GB free. The first run takes 15 to 25 minutes, later runs a few minutes.
+
+What it does, as on Windows:
+
+1. Builds `sekimore-vm` with cargo, and spike/win-cable's `sekivm-cable` with Go: for linux/arm64
+   it is the guests' forwarder and control agent, for darwin/arm64 only the kit's helper (seed,
+   summary).
+2. Disks: Debian 13 genericcloud arm64, a cloud-init seed and one provisioning boot (vfkit with
+   a vz NAT NIC). `--reprovision` redoes them.
+3. `sekimore-vm up`, `status` and `down`, with the rows of slice 1. The guest commands go over the
+   control channel through vfkit's socket for port 1025 (`ctl.py`; no handshake on macOS).
+
+How the runtime differs from Windows:
+
+- vfkit has one virtio-vsock device per VM. The control port is vfkit's `connect` socket
+  (`run/<vm>.sock`); each wire's port is `listen`, so vfkit dials the relay's socket
+  (`run/<vm>.sock_<port>`). No other host port is reachable from a guest (`*.vsock.scan`).
+- vfkit's REST endpoint is only on a unix socket, `run/<vm>-vfkit.sock`.
+- The gw VM's WAN is a NIC on gvproxy, which the daemon starts with the VM; its socket, config and
+  token are in `net/`.
+- Each vfkit and gvproxy runs under a guard (`sekimore-vm __guard`) that holds a pipe from the
+  daemon: when the daemon dies, also by SIGKILL, the guard ends its process. All of them stay in
+  the daemon's process group. The guard locks the VM's disk (`disk.raw.lock`, flock) before it
+  starts vfkit, and vfkit inherits the lock: a next `up` waits until a vfkit left from before has
+  ended, so two never share a disk.
+- vfkit and gvproxy are copied into `exe/` (mode 700) while their sha256 is checked; the copies
+  run, so a change to `VFKIT` after the check does not change what starts.
+
+| Row | PASS when |
+|---|---|
+| `admin.elevated`, `admin.none` | not root; `admin.none` from `admin.elevated` and the users of the processes checked (`host.users`) |
+| `vfkit.pin`, `vfkit.pin.mismatch`, `vfkit.exec`, `vmm.locks` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing; the copies in `exe/` run; each vfkit holds its disk's lock and gvproxy its NAT's |
+| `gw.start`, `zone.start`, `*.ctl` | both VMs run (vfkit as this user, its parent the guard, the guard's the daemon) and answer on the control channel; `up.time` says how long `up` took |
+| `*.cable.a`, `*.cable.b`, `relay.a.link`, `relay.b.link` | both wires connected at both ends |
+| `cable.ping.*`, `cable.tcp.*`, `cable.mtu` | ping and TCP (iperf3) cross each wire both ways; the wires' MTU is 65520 |
+| `gvproxy.api`, `gvproxy.host-loopback`, `host.tcp-listen` | the gw VM gets no answer but 401 from gvproxy's API, and cannot reach the Mac's loopback through gvproxy's host address; no process of ours listens on TCP |
+| `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the Mac's LAN address (a listener this script opens), the LAN gateway nor a public address over either wire. Each destination is first reached from the gw VM (else FAIL, or SKIP for the LAN gateway when no port answers), and each probe first reaches iperf3 on the gw VM's wire address |
+| `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. The home, `api/`, `run/`, `net/`, `log/`, `exe/` and the disks' folder are mode 700 and the user's; `run/` and `net/` hold only the VMs' sockets and the NAT's files |
+| `relay.bad-frames`, `relay.counters` | no malformed frame on either wire; the counters (INFO) |
+| `down.clean` | after `down` there are no daemon, guard, vfkit or gvproxy processes, no sockets, and the disks are kept; a second `up` works |
+| `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
+| `disk.lock` | SIGKILL to the daemon and `up` at once, while the old vfkit still runs: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |
+
+### On the self-hosted runner (`mac-accept` workflow)
+
+`.github/workflows/mac-accept.yml` runs this script on a maintainer's Mac (labels `self-hosted,
+macOS, ARM64, vm-mac-arm64`, the runner of `mac-spike`; the two share the concurrency group
+`mac-vm`). It is started by hand only:
+
+```
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
+```
+
+It uses the runner's Homebrew vfkit (`VFKIT=/opt/homebrew/bin/vfkit`) until a build is pinned.
+Only `summary.md` is printed in the job log and uploaded; the console (unmasked addresses and
+paths) stays in `test/accept/results/console.log` of the workspace until the next checkout
+cleans it. The disks stay in `~/.sekimore-vm-accept` between runs.
+
 ## Linux check of the scripts
 
 `accept.ps1`, `accept-gw.ps1` and `lib.ps1` (their shared helpers): parse, 5.1 syntax, ASCII, variable spellings:

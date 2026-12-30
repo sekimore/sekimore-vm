@@ -1,0 +1,10 @@
+name: t
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  j:
+    runs-on: big-mac
+    environment: release
+    steps:
+      - run: echo hi

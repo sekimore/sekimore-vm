@@ -125,6 +125,18 @@ impl OpenVmm {
 }
 
 impl Vmm for OpenVmm {
+    fn name(&self) -> &'static str {
+        "openvmm"
+    }
+
+    fn describe(&self) -> String {
+        format!("openvmm {}", self.pin.commit)
+    }
+
+    fn hybrid_vsock(&self) -> bool {
+        true
+    }
+
     fn verify(&self) -> Result<Verified, VmmError> {
         Ok(self.pin.verify(&self.target, &self.exe)?)
     }
@@ -312,7 +324,11 @@ mod tests {
             mem: "6G".into(),
             cpus: 4,
             vsock: PathBuf::from(r"C:\run\zone.sock"),
+            ctl_port: 1025,
+            vsock_listen: vec![(1024, PathBuf::from(r"C:\run\zone.sock_1024"))],
             nic_mac: Some("02:5e:c0:00:00:01".into()),
+            nat_dir: PathBuf::from(r"C:\net"),
+            api: PathBuf::from(r"C:\run\zone-vmm.sock"),
             console: PathBuf::from(r"C:\r\com1.log"),
         }
     }

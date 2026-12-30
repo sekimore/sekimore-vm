@@ -1,0 +1,11 @@
+name: t
+on:
+  workflow_dispatch:
+jobs:
+  j:
+    runs-on: vm-mac-arm64
+    environment:
+      name: release
+      url: https://example.com
+    steps:
+      - run: echo hi

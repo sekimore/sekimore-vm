@@ -1,0 +1,94 @@
+name: mac-accept
+
+# Runs test/accept/accept.sh on the maintainer's own Mac (self-hosted runner, see
+# test/accept/README.md). Manual only: never add pull_request, pull_request_target, push or
+# schedule here, or anyone's code could run on that machine.
+on:
+  workflow_dispatch:
+    inputs:
+      reprovision:
+        description: "Redo the two disks (accept.sh --reprovision)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-vm
+  cancel-in-progress: false
+
+jobs:
+  accept:
+    if: github.repository == 'sekimore/sekimore-vm'
+    runs-on: [self-hosted, macOS, ARM64, vm-mac-arm64]
+    timeout-minutes: 90
+    env:
+      REPROVISION: ${{ inputs.reprovision }}
+      # No pinned vfkit build is published yet (third_party/vfkit/pin.json has no binary hash):
+      # the runner's Homebrew vfkit, which accept.sh reports as vfkit.pin INFO.
+      VFKIT: /opt/homebrew/bin/vfkit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+
+      # The console carries the Mac's addresses and home path; only summary.md is masked. So the
+      # console goes to a file next to the results, which stay in the workspace on the machine
+      # until the next checkout cleans them. Only summary.md reaches the job log and the artifact.
+      - name: Run accept.sh
+        shell: bash
+        run: |
+          set -u
+          results=$GITHUB_WORKSPACE/test/accept/results
+          mkdir -p "$results"
+          # the input arrives as an env var only and is compared with a fixed value
+          args=()
+          if [ "$REPROVISION" = true ]; then args+=(--reprovision); fi
+          rc=0
+          bash test/accept/accept.sh ${args[@]+"${args[@]}"} </dev/null >"$results/console.log" 2>&1 || rc=$?
+          echo "accept.sh exited $rc; its console is in test/accept/results/console.log on the machine"
+          exit $rc
+
+      - name: Pick summary.md
+        id: summary
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          results=$GITHUB_WORKSPACE/test/accept/results
+          # folder names are timestamps, so the last one in glob order is the newest
+          dir=
+          for d in "$results"/*/; do [ -f "${d}summary.md" ] && dir=$d; done
+          if [ -n "$dir" ]; then
+            mkdir -p "$RUNNER_TEMP/accept-summary"
+            cp "${dir}summary.md" "$RUNNER_TEMP/accept-summary/summary.md"
+            cat "${dir}summary.md" >> "$GITHUB_STEP_SUMMARY"
+            # also in the job log, which the maintainers' tools can read without the artifact
+            cat "${dir}summary.md"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No summary.md was written." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.summary.outputs.found == 'true'
+        with:
+          name: mac-accept-${{ github.run_id }}
+          path: ${{ runner.temp }}/accept-summary/summary.md
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Fail on FAIL rows
+        if: always()
+        shell: bash
+        run: |
+          set -eu
+          f="$RUNNER_TEMP/accept-summary/summary.md"
+          [ -f "$f" ] || { echo "no summary.md" >&2; exit 1; }
+          if grep -q '^| [^|]* | FAIL |' "$f"; then
+            echo "summary.md has FAIL rows" >&2
+            exit 1
+          fi

@@ -1,0 +1,229 @@
+name: release-macos
+
+# Builds the macOS binaries (sekimore-vm and the pinned vfkit), signs them with the hardened
+# runtime, notarizes them and attaches them to a draft release. See docs/release.md.
+#   push of a v* tag   build -> release (Developer ID, notarization; environment `release`)
+#                      -> draft-release
+#   workflow_dispatch  build -> dry-run (signed ad hoc, no secrets)
+# GitHub-hosted runners only: the self-hosted runners never get the signing secrets.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The Rust release builds use; CI follows stable.
+  RUST_TOOLCHAIN: 1.101.0
+
+jobs:
+  # No environment and no secrets: everything that compiles runs here.
+  build:
+    name: build (unsigned)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag is on main
+        if: github.event_name == 'push'
+        run: .github/scripts/check-tag-on-main.sh
+      # dtolnay/rust-toolchain has no release tags; the commit is the head of its `stable` branch.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+      - name: Build
+        run: .github/scripts/macos-build.sh "$RUNNER_TEMP/dist"
+      - name: Hash
+        id: hash
+        run: |
+          sums=$(.github/scripts/macos-hash.sh "$RUNNER_TEMP/dist")
+          echo "$sums"
+          echo "sha256=$sums" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-unsigned
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  dry-run:
+    name: dry run (ad hoc)
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # download the build artifact of this run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: .github/scripts/macos-fetch-build.sh "$RUNNER_TEMP/dist"
+      - name: Sign ad hoc and verify
+        run: .github/scripts/macos-sign.sh - "$RUNNER_TEMP/dist"
+      - name: Smoke test
+        run: .github/scripts/macos-smoke.sh "$RUNNER_TEMP/dist"
+      - name: Package
+        run: |
+          name="sekimore-vm-dryrun-${GITHUB_SHA::7}-macos-arm64"
+          mkdir -p "$RUNNER_TEMP/out"
+          # the zip unpacks into a folder named like the zip
+          ditto "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$name"
+          ditto -c -k --keepParent "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out/$name.zip"
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 "$name.zip" | tee SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-dryrun
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Signs what `build` made; compiles nothing and runs nothing it signed while the key is there.
+  release:
+    name: sign and notarize
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    # Required reviewers and the v* deployment-tag rule are set on the environment.
+    environment: release
+    permissions:
+      contents: read
+      actions: read # download the build artifact of this run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag is on main
+        run: .github/scripts/check-tag-on-main.sh
+      - name: Download the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: .github/scripts/macos-fetch-build.sh "$RUNNER_TEMP/dist"
+      - name: Import the signing certificate into a temporary keychain
+        env:
+          P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+        run: |
+          umask 077
+          kc="$RUNNER_TEMP/release.keychain-db"
+          p12="$RUNNER_TEMP/sign.p12"
+          trap 'rm -f "$p12"' EXIT
+          kcpw=$(openssl rand -hex 32)
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$p12"
+          # `security import` takes the .p12 password only as -P (argv). The runner is a fresh
+          # single-job VM, and nothing but this job's own steps runs on it.
+          security import "$p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" >/dev/null
+          # put the keychain in the search list, keeping the others
+          old=$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//')
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$kc" $old
+          # select the identity by its SHA-1; its name is not printed
+          id=$(security find-identity -v -p codesigning "$kc" | awk '/"Developer ID Application: / { print $2; exit }')
+          if [ -z "$id" ]; then echo "no Developer ID Application identity in the .p12" >&2; exit 1; fi
+          echo "KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+      - name: Sign and verify
+        run: .github/scripts/macos-sign.sh "$SIGN_IDENTITY" "$RUNNER_TEMP/dist"
+      # The certificate leaves the machine before anything else runs.
+      - name: Remove the keychain
+        if: always()
+        run: |
+          kc="$RUNNER_TEMP/release.keychain-db"
+          if [ -e "$kc" ]; then security delete-keychain "$kc" || true; fi
+          rm -f "$RUNNER_TEMP/sign.p12"
+      - name: Smoke test
+        run: .github/scripts/macos-smoke.sh "$RUNNER_TEMP/dist"
+      - name: Package
+        run: |
+          name="sekimore-vm-${GITHUB_REF_NAME}-macos-arm64"
+          mkdir -p "$RUNNER_TEMP/out"
+          # the zip unpacks into a folder named like the zip
+          ditto "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$name"
+          ditto -c -k --keepParent "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out/$name.zip"
+          echo "ZIP=$RUNNER_TEMP/out/$name.zip" >> "$GITHUB_ENV"
+      - name: Notarize
+        env:
+          NOTARY_KEY_P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: .github/scripts/macos-notarize.sh "$ZIP"
+      # Bare Mach-O binaries (and zips) cannot be stapled: Gatekeeper looks the ticket up online.
+      - name: Check notarization
+        run: |
+          for f in vfkit sekimore-vm; do
+            p="$RUNNER_TEMP/dist/$f"
+            echo "== $f"
+            # spctl's verdict for a bare binary is informational ("does not seem to be an app"
+            # is possible); origin= names the certificate's owner, so it is not printed.
+            spctl -a -t exec -vv "$p" 2>&1 | grep -v '^origin=' || true
+            ok=
+            for _ in 1 2 3 4 5 6; do
+              if codesign --verify --strict --check-notarization -R='notarized' "$p" 2>/dev/null; then ok=1; break; fi
+              sleep 20
+            done
+            if [ -z "$ok" ]; then echo "ERROR: $f: no notarization ticket found" >&2; exit 1; fi
+            echo "notarized"
+          done
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 ./*.zip | sed 's| \./| |' | tee SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 1
+
+  # A job of its own so that the job holding the signing secrets never has a write token.
+  draft-release:
+    name: attach to a draft release
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the draft release and upload its assets
+      actions: read # download the artifact of this run
+    steps:
+      - name: Download the artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name macos-arm64 --dir out
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != "true" ]; then
+              echo "ERROR: release $tag is already published; not changing its assets" >&2
+              exit 1
+            fi
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$tag" --generate-notes
+          fi
+          # SHA256SUMS of the macOS assets, named so that other platforms can add theirs
+          mv out/SHA256SUMS out/SHA256SUMS-macos-arm64
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber out/*
