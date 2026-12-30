@@ -54,6 +54,23 @@ SZ1=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ1" "$_is"); _k=$(sz_kept)
 row sizes.default "$(verdict_of $?)" "the same disk with this Mac's sizes ($(( $(sz_get "$SZ1" '["memory_mib"]') / 1024 )) GiB memory for the zone VM, disk $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 )) GiB), up in ${_s}s: $_is; files from before: $_k${_b:+; not as wanted: $_b}; exit $_c; notes: $(printf '%s' "$SZ1" | json_get "' | '.join(s.get('notes', []))"); the disk takes $(du -m "$WORK/vm-sizes/zone/disk.raw" | cut -f1) MiB on the Mac"
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
 ok23 "$_h"; row sizes.default.net "$(verdict_of $?)" "sandbox reaches https://$ALLOW/ with those sizes: $_h"
+# --- what the zone VM takes of the Mac: idle, during work like a large build, and after it. The memory
+# is a process of Apple's (com.apple.Virtualization.VirtualMachine): the one that has the zone's disk open
+sz_vm_pid() { for _p in $(pgrep -f com.apple.Virtualization.VirtualMachine); do lsof -p "$_p" 2>/dev/null | grep -q 'vm-sizes/zone/disk.raw' && echo "$_p" && return; done; }
+SZ_PID=$(sz_vm_pid)
+sz_takes() { # MiB: resident, and what the system counts for the process
+  _rs=$(ps -o rss= -p "$SZ_PID" 2>/dev/null | tr -dc 0-9); _fp=$(footprint "$SZ_PID" 2>/dev/null | sed -n 's/.*[Ff]ootprint: *\([0-9.]* [KMG]B\).*/\1/p' | head -n 1)
+  echo "$(( ${_rs:-0} / 1024 )) MiB resident, footprint ${_fp:-not known}, inside used $(sz_num "free -m | awk '/^Mem:/ { print \$3 }'") and cache $(sz_num "free -m | awk '/^Mem:/ { print \$6 }'") MiB"
+}
+if [ -n "$SZ_PID" ]; then
+  sleep 30; _m0=$(sz_takes); _mb=$(( $(sz_get "$SZ1" '["sandbox"]["memory_mib"]') * 6 / 10 ))
+  zn "load $_mb" 600 >/dev/null & _lp=$!
+  _pk=0
+  while kill -0 $_lp 2>/dev/null; do _v=$(ps -o rss= -p "$SZ_PID" | tr -dc 0-9); [ "${_v:-0}" -gt $_pk ] && _pk=$_v; sleep 1; done
+  _m1=$(sz_takes); sleep 60; _m2=$(sz_takes)
+  ex zone 'sync; echo 3 > /proc/sys/vm/drop_caches' 60 >/dev/null; sleep 20; _m3=$(sz_takes)
+  row sizes.memory INFO "what the zone VM takes of the Mac. Idle: $_m0. Then sandbox filled $_mb MiB of memory and wrote and read a file; most resident: $(( _pk / 1024 )) MiB. At its end: $_m1. A minute later: $_m2. With the caches in the VM dropped: $_m3"
+else row sizes.memory INFO "not measured: no process of the Virtualization framework has the zone's disk open"; fi
 svm down >/dev/null
 
 SEKIMORE_VM_CONFIG=$SZ_CONFIG

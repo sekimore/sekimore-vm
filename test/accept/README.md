@@ -135,6 +135,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
 | `sizes.default`, `sizes.default.net` | a copy of the same disks started without settings: this computer's defaults are in force inside, files from before are there, sandbox has its network |
+| `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
 | `sizes.shrink` | a smaller disk in the settings: `up` refuses it and starts nothing |
 | `sizes.grow` | larger sizes in the settings are there after the next start, with the files |
 | `rules.tty.no`, `.typed-ahead`, `.yes` | macOS: `approve` on a terminal (a pty, `at-tty.py`): `n` and Enter alone approve nothing, a `y` typed before the question does not answer it, `y` after it puts the version in force |

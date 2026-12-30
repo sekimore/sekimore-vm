@@ -66,6 +66,17 @@ try {
   for ($i = 0; $i -lt 20 -and $h -notmatch '^ok [23]\d\d'; $i++) { $h = Zn "https $SB $AllowHost $ip" 30 }
   Row 'sizes.default.net' $(if ($h -match '^ok [23]\d\d') { 'PASS' } else { 'FAIL' }) "sandbox reaches https://$AllowHost/ with those sizes: $h"
 
+  # what the zone VM takes of this computer: idle, during work like a large build, and after it
+  $szPid = [int](Vm-Of $st 'zone').pid
+  function Sz-Takes { $p = Get-Process -Id $szPid; return ('{0:N0} MiB in the working set, {1:N0} private, inside used {2} and cache {3} MiB' -f ($p.WorkingSet64 / 1MB), ($p.PrivateMemorySize64 / 1MB), (Sz-Num "free -m | awk '/^Mem:/ { print `$3 }'"), (Sz-Num "free -m | awk '/^Mem:/ { print `$6 }'")) }
+  Start-Sleep -Seconds 30
+  $m0 = Sz-Takes; $mb = [int]($s.sandbox.memory_mib * 0.6)
+  $null = Zn "load $mb" 600
+  $peak = (Get-Process -Id $szPid).PeakWorkingSet64 / 1MB
+  $m1 = Sz-Takes; Start-Sleep -Seconds 60; $m2 = Sz-Takes
+  $null = Ex 'zone' 'sync; echo 3 > /proc/sys/vm/drop_caches' 60; Start-Sleep -Seconds 20; $m3 = Sz-Takes
+  Row 'sizes.memory' 'INFO' ("what the zone VM takes of the computer. Idle: {0}. Then sandbox filled {1} MiB of memory and wrote and read a file; most: {2:N0} MiB. At its end: {3}. A minute later: {4}. With the caches in the VM dropped: {5}" -f $m0, $mb, $peak, $m1, $m2, $m3)
+
   $null = Svm @('down')
   [IO.File]::WriteAllText($SzConfig, "[vm]`ndisk = `"20G`"`n", $Utf8)
   $env:SEKIMORE_VM_CONFIG = $SzConfig

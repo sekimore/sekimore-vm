@@ -20,6 +20,9 @@
 #   zone.sh keep <src> <tag> <name> <ip>    probe.py keep in the container, in the background
 #   zone.sh kept <src> <tag>            what it printed
 #   zone.sh unkeep <src> <tag>          ends it
+#   zone.sh load <MiB>                  in sandbox, like a large build: a process that fills that much
+#                                       memory and holds it for 10 s, then a file of the same size (6 GiB
+#                                       at most) written and read, and removed
 #   zone.sh attack <args...>            wire-attack.py <args...> as root in sandbox (its eth0 is wire a)
 #   zone.sh attack-v6 on                sandbox's eth0 for the IPv6 attacks: IPv6 on, no RA, no DAD
 #   zone.sh mac-ping <mac> <own mac> <gw>   sandbox's eth0 at another MAC, ping, and back: ping's exit
@@ -110,6 +113,14 @@ case ${1:-} in
     ;;
   unkeep)
     incus exec "$(ct "$2")" -- systemctl stop "sekivm-keep-$3" >/dev/null 2>&1; echo ok
+    ;;
+  load)
+    f=$2; [ "$f" -le 6144 ] || f=6144
+    incus exec sandbox -- python3 -c 'import sys, time
+b = [bytes([i % 251 + 1]) * (64 << 20) for i in range(int(sys.argv[1]) // 64)]
+time.sleep(10)' "$2" </dev/null 2>&1 | tail -n 1
+    incus exec sandbox -- sh -c 'dd if=/dev/urandom of=/root/load bs=1M count="$1" 2>/dev/null; cat /root/load > /dev/null; rm /root/load' sh "$f" </dev/null 2>&1 | tail -n 1
+    echo loaded
     ;;
   attack)
     shift
