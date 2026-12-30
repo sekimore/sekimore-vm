@@ -1,29 +1,53 @@
 #!/bin/bash
-# The zone side of accept-gw.ps1's and accept-gw.sh's rows, run as root in the zone VM over the
-# control channel. One line of output per call. Wire a is eth0 in the sandbox container and wire
+# The zone side of accept-gw.ps1's rows, run as root in the zone VM over the control channel. One
+# line of output per call unless said otherwise. Wire a is eth0 in the sandbox container and wire
 # b eth0 in trusted (image/zone/provision.sh): a probe runs in the container whose address or
 # gateway it names (10.100.1.x: sandbox, 10.100.2.x: trusted).
-#   zone.sh push                        this script, probe.py and wire-attack.py into both containers
+#   zone.sh ready                       waits (90 s) until both containers run and answer: "ok" or why not
+#   zone.sh push                        the scripts next to this one into both containers
 #   zone.sh setup                       each container's eth0 and routes
 #   zone.sh dns <server> <name>         probe.py's DNS query: ok rcode=<n> answers=<ip,...>
+#   zone.sh ports <server> <port...>    probe.py's TCP connects to the gateway: a line per port
 #   zone.sh https <src> <name> <ip>     curl https://<name>/ to <ip>: "ok <code>" or "fail <why>"
 #   zone.sh httpsk <src> <name> <ip>    the same without checking the certificate: only the gateway
 #                                       can make it fail (a deny row's control)
 #   zone.sh nosni <src> <ip>            curl https://<ip>/ (no SNI): the same
+#   zone.sh attack <args...>            wire-attack.py <args...> as root in sandbox (its eth0 is wire a)
+#   zone.sh attack-v6 on                sandbox's eth0 for the IPv6 attacks: IPv6 on, no RA, no DAD
+#   zone.sh mac-ping <mac> <own mac> <gw>   sandbox's eth0 at another MAC, ping, and back: ping's exit code
+#   zone.sh capture <secs>              in the background: marked frames on trusted's eth0 (wire b)
+#   zone.sh captured                    what it saw: "marker <n> frames <n>"
 #   zone.sh watch <src> <name> <ip>     in the container, in the background (a transient unit):
 #                                       /run/sekivm-reach gets "down <epoch>" at the first failure
 #                                       of that https request, then "up <epoch>" when it passes again
-#   zone.sh reach <src>                 what the watch wrote
+#   zone.sh reach <src>                 what the watch wrote (two lines at most)
+#   zone.sh wire <src>                  what a restart must keep: the forwarder's PID and connects,
+#                                       eth0's ifindex, MAC, MTU, address and default route
+#   zone.sh diag                        for the notes when the containers do not run (many lines)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 IN=/opt/sekivm/accept
 ct() { case $1 in 10.100.1.*) echo sandbox ;; 10.100.2.*) echo trusted ;; *) echo "zone.sh: no container for $1" >&2; exit 2 ;; esac; }
+wire_of() { case $1 in sandbox) echo a ;; *) echo b ;; esac; }
+one() { tr '\t\n' '  ' | sed 's/  */ /g; s/ $//'; }
 case ${1:-} in
+  ready)
+    why=
+    for _ in $(seq 90); do
+      why=
+      for c in sandbox trusted; do
+        incus exec "$c" -- true >/dev/null 2>&1 </dev/null || why="$why $c does not answer ($(incus list "^$c\$" -c s -f csv 2>&1 | one));"
+      done
+      [ -z "$why" ] && break
+      sleep 1
+    done
+    if [ -z "$why" ]; then echo ok; else echo "fail:$why"; fi
+    ;;
   push)
     r=
     for c in sandbox trusted; do
-      for f in zone.sh probe.py wire-attack.py; do
-        incus file push --create-dirs --mode 0755 "$here/$f" "$c$IN/$f" >/dev/null 2>&1 || r="$r $c:$f"
+      for f in "$here"/*.sh "$here"/*.py; do
+        incus file push --create-dirs --mode 0755 "$f" "$c$IN/${f##*/}" >/dev/null 2>&1 || r="$r $c:${f##*/}"
       done
     done
     if [ -z "$r" ]; then echo ok; else echo "fail:$r"; fi
@@ -37,6 +61,10 @@ case ${1:-} in
   dns)
     incus exec "$(ct "$2")" -- python3 "$IN/probe.py" dns "$2" "$3" --timeout 3
     ;;
+  ports)
+    s=$2; shift 2
+    incus exec "$(ct "$s")" -- python3 "$IN/probe.py" ports "$s" "$@" --timeout 1
+    ;;
   https|httpsk|nosni)
     url=https://$3/
     case $1 in
@@ -47,9 +75,29 @@ case ${1:-} in
     o=$(incus exec "$(ct "$2")" -- curl -sS -o /dev/null -m 10 "${extra[@]}" -w '%{http_code}' "$url" 2>&1); rc=$?
     if [ "$rc" = 0 ]; then echo "ok $o"; else echo "fail curl exit $rc: $(echo "$o" | tr '\n' ' ' | cut -c1-160)"; fi
     ;;
+  attack)
+    shift
+    incus exec sandbox -- python3 "$IN/wire-attack.py" "$@" 2>&1
+    ;;
+  attack-v6)
+    incus exec sandbox -- sysctl -qw net.ipv6.conf.eth0.disable_ipv6=0 net.ipv6.conf.eth0.accept_ra=0 net.ipv6.conf.eth0.accept_dad=0 2>&1 && echo ok
+    ;;
+  mac-ping)
+    incus exec sandbox -- ip link set eth0 address "$2" || { echo "could not set $2"; exit 0; }
+    incus exec sandbox -- ping -c 2 -W 1 "$4" >/dev/null 2>&1; rc=$?
+    incus exec sandbox -- ip link set eth0 address "$3" || { echo "could not set $3 back"; exit 0; }
+    echo "$rc"
+    ;;
+  capture)
+    # shellcheck disable=SC2016 # expanded in the container
+    incus exec trusted -- sh -c 'rm -f /run/sekivm-cap.txt; systemctl reset-failed sekivm-cap.service 2>/dev/null; systemd-run --quiet --collect --unit=sekivm-cap -p StandardOutput=file:/run/sekivm-cap.txt timeout "$1" python3 "$2/wire-attack.py" listen eth0 "$3"' sh "$(($2 + 10))" "$IN" "$2" && echo capturing
+    ;;
+  captured)
+    incus exec trusted -- cat /run/sekivm-cap.txt 2>&1
+    ;;
   watch)
     c=$(ct "$2")
-    incus exec "$c" -- sh -c 'rm -f /run/sekivm-reach; systemctl stop sekivm-reach.service >/dev/null 2>&1; systemctl reset-failed sekivm-reach.service >/dev/null 2>&1'
+    incus exec "$c" -- sh -c 'systemctl stop sekivm-reach.service >/dev/null 2>&1; systemctl reset-failed sekivm-reach.service >/dev/null 2>&1; rm -f /run/sekivm-reach'
     incus exec "$c" -- systemd-run --quiet --collect --unit=sekivm-reach bash "$IN/zone.sh" watch-loop "$3" "$4" && echo watching
     ;;
   watch-loop)
@@ -65,6 +113,15 @@ case ${1:-} in
   reach)
     incus exec "$(ct "$2")" -- cat /run/sekivm-reach 2>/dev/null
     ;;
+  wire)
+    c=$(ct "$2"); w=$(wire_of "$c")
+    # shellcheck disable=SC2016 # expanded in the container
+    echo "fwd-pid=$(systemctl show -p MainPID --value "sekivm-fwd@$w.service") connects=$(sed -n 's/.*connects=\([0-9]*\).*/\1/p' "/run/sekivm/fwd-$w.state" 2>/dev/null) state=$(cut -d' ' -f1 "/run/sekivm/fwd-$w.state" 2>/dev/null | one) eth0=[$(incus exec "$c" -- sh -c 'cd /sys/class/net/eth0 && cat ifindex address mtu; ip -4 -o addr show dev eth0 | awk "{ print \$4 }"; ip -4 route show default' 2>&1 | one)]"
+    ;;
+  diag)
+    systemctl status --no-pager -n 20 sekivm-wire-taps.service sekivm-zones.service incus.service sekivm-fwd@a.service sekivm-fwd@b.service 2>&1 | cut -c1-240 | tail -n 90
+    for c in sandbox trusted; do incus info --show-log "$c" 2>&1 | tail -n 15 | cut -c1-240; done
+    ;;
   *)
-    echo "usage: zone.sh push|setup|dns|https|httpsk|nosni|watch|reach ..." >&2; exit 2 ;;
+    sed -n 's/^#   zone.sh /zone.sh /p' "$0" >&2; exit 2 ;;
 esac

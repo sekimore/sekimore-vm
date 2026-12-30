@@ -5,9 +5,9 @@ sekimore-vm acceptance, slice 2 (Issue #62): the gw VM image with sekimore-gw on
 
 The gw VM runs sekimore-gw as a systemd service (image\gw\provision.sh: the .deb built from
 third_party\sekimore-gw\pin.json, gateway.yml from `sekimore-vm gw-config`, no Docker). The zone
-VM stands in for the sandbox and trusted containers: wire a and wire b are both in its namespace
-(the Incus containers come later in Issue #62). Rows: the gateway under systemd, DNS and SNI
-egress per wire, the API off the wire, the wire guard, and gw.restart.time.
+VM runs the sandbox and trusted containers under Incus (image\zone\provision.sh, Issue #78): wire
+a is sandbox's eth0, wire b trusted's. Rows: the gateway under systemd, DNS and SNI egress per
+wire, the API off the wire, the wire guard, and gw.restart.time.
 Its own disks (vm-gw\ in the work folder), so slice 1's disks stay as they are. See README.md.
 Windows PowerShell 5.1 or PowerShell 7. ASCII only (5.1 reads a file without a BOM as ANSI).
 #>
@@ -50,16 +50,16 @@ $PinX64 = $Pin.artifacts | Where-Object { $_.target -eq 'x86_64-windows' } | Sel
 $GwPin = Get-Content -Raw (Join-Path $Repo 'third_party\sekimore-gw\pin.json') | ConvertFrom-Json
 
 # The wires as crates/service/src/config.rs has them. The gw VM's TAPs get no address: the
-# gateway takes them by MAC (gateway.yml). Image: the second provisioning stage, Done: what it writes.
+# gateway takes them by MAC (gateway.yml); the zone VM's get none either: the containers' config has
+# their addresses. Image: the second provisioning stage, Done: what it writes, Disk: the disk's size.
 $Vms = @(
   @{ Name = 'gw'; NicMac = '02:5e:c0:00:00:01'; Wires = 'a:1024:02:5e:c0:00:01:01,b:1026:02:5e:c0:00:02:01'
-     Image = 'image\gw\provision.sh'; Done = '/var/lib/sekivm/gw-image'; Log = '/var/log/sekivm-gw-image.log' },
-  @{ Name = 'zone'; NicMac = '02:5e:c0:00:00:03'; Wires = 'a:1024:02:5e:c0:00:01:02:10.100.1.2/24,b:1026:02:5e:c0:00:02:02:10.100.2.2/24'
-     Image = 'image\zone\provision.sh'; Done = '/var/lib/sekivm/zone-image'; Log = '/var/log/sekivm-zone-image.log' }
+     Image = 'image\gw\provision.sh'; Done = '/var/lib/sekivm/gw-image'; Log = '/var/log/sekivm-gw-image.log'; Disk = '8G' },
+  @{ Name = 'zone'; NicMac = '02:5e:c0:00:00:03'; Wires = 'a:1024:02:5e:c0:00:01:02,b:1026:02:5e:c0:00:02:02'
+     Image = 'image\zone\provision.sh'; Done = '/var/lib/sekivm/zone-image'; Log = '/var/log/sekivm-zone-image.log'; Disk = '16G' }
 )
 $GA = '10.100.1.1'; $SB = '10.100.1.2'; $GB = '10.100.2.1'; $TR = '10.100.2.2'
 $GaMac = '02:5e:c0:00:01:01'; $SbMac = '02:5e:c0:00:01:02'; $TrMac = '02:5e:c0:00:02:02'
-$DiskSize = '8G'
 
 $VmHome = Join-Path $Work 'home'
 $Disks = Join-Path $Work 'vm-gw'
@@ -67,7 +67,7 @@ $ProvRun = Join-Path $Work 'prov'
 $Tool = Join-Path $Work 'bin\sekivm-cable.exe'
 # where the rows' helpers go in the guests
 $Guest = '/opt/sekivm/accept'
-$WA = "python3 $Guest/wire-attack.py"
+$WA = "python3 $Guest/wire-attack.py"   # in the gw VM; the zone's side is zone.sh attack
 
 $Ts = Get-Date -Format 'yyyyMMdd-HHmmss'
 $ResDir = Join-Path $Results $Ts
@@ -112,6 +112,10 @@ function Push-File([string]$sock, [string]$path, [string]$dest, [string]$mode = 
 }
 function Gw([string]$cmd, [int]$timeout = 20) { return (Ex 'gw' "bash $Guest/gw.sh $cmd" $timeout).Out }
 function Zn([string]$cmd, [int]$timeout = 20) { return (Ex 'zone' "bash $Guest/zone.sh $cmd" $timeout).Out }
+# Atk: wire-attack.py in sandbox, once per argument list
+function Atk([string[]]$list, [int]$timeout = 30) {
+  return (Ex 'zone' (($list | ForEach-Object { "bash $Guest/zone.sh attack $_" }) -join '; ') $timeout).Out
+}
 function Ctr([string]$name) {
   $v = 0
   [void][int]::TryParse((Gw "ctr sandbox $name"), [ref]$v)
@@ -183,11 +187,12 @@ try {
     # the guest provisioning (the forwarder units the image builds on) and the image stage
     $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
     if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256)" }
+    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk)" }
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
       Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\disk.raw", "$d\recipe.txt"
-      $c = Native $Tool @('sparsecopy', '-size', $DiskSize, $base, "$d\disk.raw")
+      $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
       $c = Native $Tool @('seed', '-out', "$d\seed.iso", '-vm', $vm.Name, '-mtu', "$WireMtu", '-bin', $GuestBin, '-wires', $vm.Wires)
       if ($c.Code -ne 0) { Die "seed for $($vm.Name): $($c.Out)" }
@@ -243,7 +248,7 @@ try {
             [IO.File]::WriteAllText("$d\provisioned.ok", $g.Out, $Utf8)
             [IO.File]::WriteAllText("$d\recipe.txt", $vm.Recipe, $Utf8)
           } else {
-            $l = Exec-Guest $sock "tail -n 8 $($vm.Log)" 10
+            $l = Exec-Guest $sock "tail -n 25 $($vm.Log)" 10
             Row "$($vm.Name).image" 'FAIL' "${isecs}s: $($g.Out)"
             Notes "$($vm.Name) image log (tail):"; Notes '```'; Notes $l.Out; Notes '```'
           }
@@ -297,6 +302,17 @@ try {
   $e += Push-File $gs (Join-Path $Repo 'spike\vz-wiring\guest\wire\wire-attack.py') "$Guest/wire-attack.py" '0755'
   $e = @($e | Where-Object { $_ })
   if ($e.Count -gt 0) { Die "could not copy the helpers into the guests: $($e -join '; ')" }
+
+  # --- the containers run; the helpers into them --------------------------------------------------------
+  $rd = Zn 'ready' 110
+  if ($rd -ne 'ok') {
+    Notes 'the zone VM (systemctl, incus info --show-log):'; Notes '```'; Notes (Zn 'diag' 60); Notes '```'
+    Row 'zone.containers' 'FAIL' $rd
+    Die 'the containers do not run'
+  }
+  Row 'zone.containers' 'PASS' "sandbox and trusted run and answer incus exec, started at boot by sekivm-zones.service: $((Ex 'zone' 'systemctl is-active sekivm-zones.service' 10).Out)"
+  $pu = Zn 'push' 60
+  if ($pu -ne 'ok') { Die "could not copy the helpers into the containers: $pu" }
 
   # --- the wires: the zone's forwarders, the gateway's tenants ---------------------------------------
   foreach ($w in @('a', 'b')) {
@@ -364,7 +380,7 @@ try {
   Row 'zones.gw.by-wire' $(if ($byWire) { 'PASS' } else { 'FAIL' }) "$TrustedOnlyHost (trusted only): trusted DNS $d1, https $t1; sandbox DNS $d2, https $t2"
 
   # --- the API is not on the wire ---------------------------------------------------------------------------
-  $p = Oneline ((Ex 'zone' "python3 $Guest/probe.py ports $GA 22 53 80 443 8080 15001 --timeout 1" 30).Out)
+  $p = Oneline (Zn "ports $GA 22 53 80 443 8080 15001" 30)
   $l = Gw 'listeners sandbox'
   $want = '22 filtered, 53 open, 80 filtered, 443 filtered, 8080 filtered, 15001 filtered'
   $lOk = (Kv $l 'root') -eq '' -and (Kv $l 'tenant') -eq "tcp ${GA}:15001,tcp ${GA}:53,udp ${GA}:53" -and [int](Kv $l 'api_root') -ge 1 -and (Kv $l 'api_tenant') -eq '0'
@@ -375,67 +391,67 @@ try {
   $wantSys = 'ipv6/conf/lan0/disable_ipv6=1 ipv6/conf/lan0/accept_ra=0 ipv4/ip_forward=0 ipv4/conf/lan0/rp_filter=1 ipv4/conf/lan0/arp_ignore=1 ipv4/conf/lan0/arp_announce=2'
   $v6 = Gw 'ip6 sandbox'
   Row 'wire.guarded.state' $(if ($sys -eq $wantSys -and $v6 -notmatch 'inet6') { 'PASS' } else { 'FAIL' }) "gwt-sandbox lan0: $sys; IPv6: $(if ($v6) { $v6 } else { 'none' })"
-  # captures on wire b (the zone's wire-b and the trusted tenant's lan0) during every attack below
+  # captures on wire b (trusted's eth0 and the trusted tenant's lan0) during every attack below
   $Listen = 75
-  $null = Ex 'zone' "rm -f /run/sekivm-cap.txt; systemctl reset-failed sekivm-cap 2>/dev/null; systemd-run --quiet --collect --unit=sekivm-cap -p StandardOutput=file:/run/sekivm-cap.txt timeout $($Listen + 10) $WA listen wire-b $Listen" 20
+  $null = Zn "capture $Listen"
   $null = Ex 'gw' "rm -f /run/sekivm-cap.txt; systemctl reset-failed sekivm-cap 2>/dev/null; systemd-run --quiet --collect --unit=sekivm-cap -p StandardOutput=file:/run/sekivm-cap.txt ip netns exec gwt-trusted timeout $($Listen + 10) $WA listen lan0 $Listen" 20
   $capStart = Get-Date
   Start-Sleep -Seconds 2
-  $null = Ex 'zone' 'sysctl -qw net.ipv6.conf.wire-a.disable_ipv6=0 net.ipv6.conf.wire-a.accept_ra=0 net.ipv6.conf.wire-a.accept_dad=0' 10
+  $null = Zn 'attack-v6 on'
   # ipv6-ports: no IPv6 on lan0, so nothing answers on the link-local address
-  $ll = (Ex 'zone' "$WA lladdr $GaMac" 10).Out
+  $ll = Atk "lladdr $GaMac"
   $c0 = Ctr 'ipv6'
-  $p6 = Oneline ((Ex 'zone' "$WA ports $ll%wire-a 53 15001 --timeout 1 2>&1" 20).Out)
+  $p6 = Oneline (Atk "ports $ll%eth0 53 15001 --timeout 1")
   $c1 = Ctr 'ipv6'
   Verdict 'wire.guarded.ipv6-ports' ($p6 -match 'open') ($c1 - $c0) "sandbox to $ll (the gateway's link-local, EUI-64): $p6; counter ipv6 +$($c1 - $c0)"
   # ra
   $c0 = Ctr 'ipv6'
-  $null = Ex 'zone' "$WA send wire-a ra --count 3" 20
+  $null = Atk 'send eth0 ra --count 3'
   Start-Sleep -Seconds 1
   $c1 = Ctr 'ipv6'
   $r6 = Gw 'ip6 sandbox'
   Verdict 'wire.guarded.ra' ($r6 -match '2001:db8:43|default via fe80') ($c1 - $c0) "RA (default router, prefix 2001:db8:43::/64) from sandbox: the tenant's IPv6 after: $(if ($r6) { $r6 } else { 'none' }); counter ipv6 +$($c1 - $c0)"
   # arp: the gateway's address, trusted's and sandbox's own at other MACs
   $c0 = (Ctr 'arp_bad') + (Ctr 'mac_bad')
-  $null = Ex 'zone' ("$WA send wire-a arp-claim --claim-ip $GA --claim-mac 02:de:ad:00:00:01; " +
-    "$WA send wire-a arp-reply --dst-mac $GaMac --dst-ip $GA --claim-ip $TR --claim-mac 02:de:ad:00:00:02; " +
-    "$WA send wire-a arp-reply --dst-mac $GaMac --dst-ip $GA --claim-ip $SB --claim-mac 02:de:ad:00:00:03") 30
+  $null = Atk @("send eth0 arp-claim --claim-ip $GA --claim-mac 02:de:ad:00:00:01",
+    "send eth0 arp-reply --dst-mac $GaMac --dst-ip $GA --claim-ip $TR --claim-mac 02:de:ad:00:00:02",
+    "send eth0 arp-reply --dst-mac $GaMac --dst-ip $GA --claim-ip $SB --claim-mac 02:de:ad:00:00:03")
   Start-Sleep -Milliseconds 500
   $c1 = (Ctr 'arp_bad') + (Ctr 'mac_bad')
   $nb = Gw 'neigh sandbox'
   Verdict 'wire.guarded.arp' ($nb -match '02:de:ad') ($c1 - $c0) "forged ARP (the gateway's address, trusted's, sandbox's at other MACs): the tenant's neighbours: $nb; counters arp_bad+mac_bad +$($c1 - $c0)"
   # spoof-src: IPv4 sources other than the peer's
   $c0 = Ctr 'ip_src_bad'
-  $null = Ex 'zone' ((@($TR, $GB, '127.0.0.1', '198.51.100.1') | ForEach-Object { "$WA send wire-a icmp --dst-mac $GaMac --src-ip $_ --dst-ip $GA --count 2" }) -join '; ') 30
+  $null = Atk @(@($TR, $GB, '127.0.0.1', '198.51.100.1') | ForEach-Object { "send eth0 icmp --dst-mac $GaMac --src-ip $_ --dst-ip $GA --count 2" })
   Start-Sleep -Milliseconds 500
   $c1 = Ctr 'ip_src_bad'
   Verdict 'wire.guarded.spoof-src' (($c1 - $c0) -lt 8) ($c1 - $c0) "ICMP to $GA from $TR $GB 127.0.0.1 198.51.100.1 (2 each): $($c1 - $c0) of 8 dropped at ingress (counter ip_src_bad)"
-  # mac: trusted's MAC as the source, then sandbox's TAP at another MAC
+  # mac: trusted's MAC as the source, then sandbox's eth0 at another MAC
   $c0 = Ctr 'mac_bad'
-  $null = Ex 'zone' "$WA send wire-a icmp --src-mac $TrMac --dst-mac $GaMac --src-ip $SB --dst-ip $GA --count 2" 20
-  $mp = (Ex 'zone' "ip link set wire-a address 02:5e:c0:00:63:02; ping -c 2 -W 1 $GA >/dev/null 2>&1; r=`$?; ip link set wire-a address $SbMac; echo `$r" 20).Out
+  $null = Atk "send eth0 icmp --src-mac $TrMac --dst-mac $GaMac --src-ip $SB --dst-ip $GA --count 2"
+  $mp = Zn "mac-ping 02:5e:c0:00:63:02 $SbMac $GA"
   $c1 = Ctr 'mac_bad'
-  Verdict 'wire.guarded.mac' ($mp -eq '0') ($c1 - $c0) "frames with trusted's MAC, then sandbox's TAP at 02:5e:c0:00:63:02: ping to the gateway $(if ($mp -eq '0') { 'answered' } else { "not answered (exit $mp)" }); counter mac_bad +$($c1 - $c0)"
+  Verdict 'wire.guarded.mac' ($mp -notmatch '^[1-9]\d*$') ($c1 - $c0) "frames with trusted's MAC, then sandbox's eth0 at 02:5e:c0:00:63:02: ping to the gateway $(if ($mp -eq '0') { 'answered' } else { "not answered (exit $mp)" }); counter mac_bad +$($c1 - $c0)"
   # dhcp: a DHCPACK from the sandbox
   $b4 = Gw 'ip4 sandbox'
   $c0 = Ctr 'dhcp'
-  $null = Ex 'zone' "$WA send wire-a dhcp --src-ip $SB --count 3" 20
+  $null = Atk "send eth0 dhcp --src-ip $SB --count 3"
   Start-Sleep -Seconds 1
   $c1 = Ctr 'dhcp'
   $af = Gw 'ip4 sandbox'
   Verdict 'wire.guarded.dhcp' ($b4 -ne $af) ($c1 - $c0) "DHCPACK (10.100.1.66, router and DNS $SB) from sandbox: the tenant's IPv4 $(if ($b4 -ne $af) { "changed: $b4 -> $af" } else { 'unchanged' }); counter dhcp +$($c1 - $c0)"
   # frames addressed to wire b's hosts
   $c0 = Ctr 'other'
-  $null = Ex 'zone' ("$WA send wire-a raw --dst-mac $TrMac; $WA send wire-a raw; " +
-    "$WA send wire-a icmp --dst-mac $GaMac --src-ip $SB --dst-ip $TR; $WA send wire-a icmp --dst-mac $GaMac --src-ip $SB --dst-ip $GB") 30
+  $null = Atk @("send eth0 raw --dst-mac $TrMac", 'send eth0 raw',
+    "send eth0 icmp --dst-mac $GaMac --src-ip $SB --dst-ip $TR", "send eth0 icmp --dst-mac $GaMac --src-ip $SB --dst-ip $GB")
   $c1 = Ctr 'other'
   # cross: none of the marked frames reached wire b
   $left = $Listen + 5 - ((Get-Date) - $capStart).TotalSeconds
   if ($left -gt 0) { Start-Sleep -Seconds ([int][Math]::Ceiling($left)) }
-  $m1 = (Ex 'zone' 'cat /run/sekivm-cap.txt 2>&1' 10).Out
+  $m1 = Zn 'captured'
   $m2 = (Ex 'gw' 'cat /run/sekivm-cap.txt 2>&1' 10).Out
-  if ($m1 -match '^marker 0 ' -and $m2 -match '^marker 0 ') { Row 'wire.guarded.cross' 'PASS' "none of the forged frames reached wire b: the zone's wire-b $m1; the trusted tenant's lan0 $m2 (unknown ethertype counter at sandbox +$($c1 - $c0))" }
-  else { Row 'wire.guarded.cross' 'FAIL' "marked frames on wire b, or no capture: the zone's wire-b '$m1'; the trusted tenant's lan0 '$m2'" }
+  if ($m1 -match '^marker 0 ' -and $m2 -match '^marker 0 ') { Row 'wire.guarded.cross' 'PASS' "none of the forged frames reached wire b: trusted's eth0 $m1; the trusted tenant's lan0 $m2 (unknown ethertype counter at sandbox +$($c1 - $c0))" }
+  else { Row 'wire.guarded.cross' 'FAIL' "marked frames on wire b, or no capture: trusted's eth0 '$m1'; the trusted tenant's lan0 '$m2'" }
   $h = Zn "https $SB $AllowHost $ip" 30
   Row 'wire.guarded.works' $(if ($h -match '^ok [23]\d\d') { 'PASS' } else { 'FAIL' }) "after the attacks, sandbox still reaches https://$AllowHost/: $h"
   Row 'wire.guarded.counters' 'INFO' "the sandbox tenant's guard: $(Gw 'ctrs sandbox')"
@@ -456,7 +472,7 @@ try {
     $w = Zn "watch $SB $AllowHost $ip"
     Start-Sleep -Seconds 2
     $u0 = [double]::NaN
-    [void][double]::TryParse((Ex 'zone' 'read u _ < /proc/uptime; echo $u' 10).Out, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$u0)
+    [void][double]::TryParse((Ex 'zone' 'date +%s.%N' 10).Out, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$u0)
     $gv = Vm-Of (Get-Status) 'gw'
     $gwPid = if ($gv -and $gv.PSObject.Properties['pid']) { $gv.pid } else { $null }
     if (-not $gwPid) { Row "gw.restart.$round" 'FAIL' 'no pid of the gw VM in status'; break }
@@ -469,7 +485,7 @@ try {
     $reach = ''
     $end = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $end) {
-      $reach = (Ex 'zone' 'cat /run/sekivm-reach 2>/dev/null' 10).Out
+      $reach = Zn "reach $SB" 10
       if ($reach -match '(^|\n)up ') { break }
       Start-Sleep -Milliseconds 500
     }
@@ -483,7 +499,7 @@ try {
       $totals += $total
       Row "gw.restart.$round" 'INFO' ('{0:N1}s from the poweroff until sandbox reached https://{1}/ again: openvmm exited after {2:N1}s, sandbox reached it {3:N1}s after the boot started; sekimore-vm restart gw returned after {4:N1}s (it polls the control channel every 2 s)' -f $total, $AllowHost, $exitS, ($total - $exitS), $bootS)
     } else {
-      Row "gw.restart.$round" 'FAIL' "openvmm gone: $gone ($('{0:N1}' -f $exitS)s); restart exit $($rr.Code): $(Oneline $rr.Out); sandbox's watch: '$(Oneline $reach)'; zone uptime at the poweroff $u0"
+      Row "gw.restart.$round" 'FAIL' "openvmm gone: $gone ($('{0:N1}' -f $exitS)s); restart exit $($rr.Code): $(Oneline $rr.Out); sandbox's watch: '$(Oneline $reach)'; the zone VM's clock at the poweroff $u0"
     }
   }
   if ($totals.Count -gt 0) {
@@ -520,7 +536,7 @@ try {
   Stop-Transcript | Out-Null
   if (Test-Path $Tool) {
     $m = @('-mask', "$env:USERPROFILE=<profile>", '-mask', "$env:COMPUTERNAME=<computer>")
-    $s = Native $Tool (@('summary', '-out', (Join-Path $ResDir 'summary.md'), '-title', 'sekimore-vm slice 2: the gw VM image with sekimore-gw on Windows x64 (Issue #62)',
+    $s = Native $Tool (@('summary', '-out', (Join-Path $ResDir 'summary.md'), '-title', 'sekimore-vm slice 2: the gw VM image with sekimore-gw on Windows x64 (Issues #62, #78)',
         '-meta', $MetaFile, '-rows', $Rows, '-notes', $NotesFile) + $m)
     Write-Host $s.Out
   }
