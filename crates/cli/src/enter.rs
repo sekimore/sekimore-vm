@@ -16,7 +16,7 @@ use sekimore_vm_service::sock::Stream;
 use crate::tty;
 
 /// The exit code when it is not the command's: as docker's.
-const FAILED: u8 = 125;
+pub const FAILED: u8 = 125;
 /// A command whose reader went away (`exec ... | head`): as if SIGPIPE had ended it.
 const PIPE_CLOSED: u8 = 141;
 /// How often the window's size is looked at. Windows has no signal for it.
@@ -107,7 +107,7 @@ fn run(paths: &Paths, shell: bool, a: Args) -> Result<ExitCode, String> {
         true => Some(tty::RawMode::enter().map_err(|e| format!("the terminal: {e}"))?),
         false => None,
     };
-    let end = session(conn, shell);
+    let end = session(conn, shell, |b| tty::write(&mut io::stdout(), b));
     if let Some(m) = raw_mode {
         // cut off, the daemon did not put the terminal back
         m.leave(end.is_err());
@@ -116,7 +116,7 @@ fn run(paths: &Paths, shell: bool, a: Args) -> Result<ExitCode, String> {
 }
 
 /// Asks the daemon for the session; the connection carries records from here on.
-fn connect(paths: &Paths, zone: &str, req: &ExecRequest) -> Result<Stream, String> {
+pub fn connect(paths: &Paths, zone: &str, req: &ExecRequest) -> Result<Stream, String> {
     let mut s = Stream::connect(paths.api_socket()).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             "the VMs do not run: sekimore-vm up starts them".to_string()
@@ -190,8 +190,13 @@ impl Window {
     }
 }
 
-/// Runs until the command ends. The threads for stdin and the size end with the process.
-fn session(mut conn: Stream, shell: bool) -> Result<u8, String> {
+/// Runs until the command ends, with its stdout for `out`. The threads for stdin and the size end
+/// with the process.
+pub fn session(
+    mut conn: Stream,
+    shell: bool,
+    mut out: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<u8, String> {
     let to = conn.try_clone().map_err(|e| e.to_string())?;
     let to = Arc::new(Mutex::new(to));
     let window = Arc::new(Window::default());
@@ -227,10 +232,10 @@ fn session(mut conn: Stream, shell: bool) -> Result<u8, String> {
             }
         });
     }
-    let (mut out, mut err) = (io::stdout(), io::stderr());
+    let mut err = io::stderr();
     loop {
         let written = match ToHost::read(&mut conn) {
-            Ok(Some(ToHost::Stdout(b))) => tty::write(&mut out, &b),
+            Ok(Some(ToHost::Stdout(b))) => out(&b),
             Ok(Some(ToHost::Stderr(b))) => tty::write(&mut err, &b),
             Ok(Some(ToHost::Taken(n))) => {
                 window.take(n as usize);
@@ -246,6 +251,7 @@ fn session(mut conn: Stream, shell: bool) -> Result<u8, String> {
         match written {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(PIPE_CLOSED),
+            Err(e) if e.kind() == io::ErrorKind::Other => return Err(e.to_string()),
             Err(e) => return Err(format!("writing the output: {e}")),
         }
     }

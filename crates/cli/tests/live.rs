@@ -252,6 +252,127 @@ fn closed(home: &std::path::Path) -> Result<String, String> {
     )
 }
 
+fn ssh(home: &std::path::Path, args: &[&str], host: &str, cmd: &str) -> Out {
+    let o = Command::new("ssh")
+        .arg("-F")
+        .arg(home.join("ssh").join("config"))
+        .args(args)
+        .args([host, cmd])
+        .stdin(Stdio::null())
+        .output();
+    match o {
+        Ok(o) => Out {
+            code: o.status.code(),
+            out: o.stdout,
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        },
+        Err(e) => Out {
+            code: None,
+            out: vec![],
+            err: format!("ssh: {e}"),
+        },
+    }
+}
+
+fn ssh_session(home: &std::path::Path, zone: &str) -> Result<String, String> {
+    let h = format!("sekimore-vm.{zone}");
+    let t = Instant::now();
+    let o = ssh(
+        home,
+        &[],
+        &h,
+        "cat /etc/sekivm-container; id -un; id -nG; echo oops >&2; exit 7",
+    );
+    let s = t.elapsed().as_secs_f32();
+    let t = o.text();
+    let l: Vec<&str> = t.lines().collect();
+    let ok = l.len() == 3
+        && l[..2] == [zone, "dev"]
+        && l[2].split(' ').any(|g| g == "docker")
+        && o.err == "oops\n"
+        && o.code == Some(7);
+    check(ok, format!("without a question, {s:.1} s: {}", o.all()))
+}
+
+/// GET / of a port of the zone through ssh's SOCKS port, as VS Code reaches its server.
+fn through_socks(socks: u16, port: u16) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", socks))?;
+    c.set_read_timeout(Some(Duration::from_secs(20)))?;
+    c.write_all(&[5, 1, 0])?;
+    let mut b = [0u8; 2];
+    c.read_exact(&mut b)?;
+    c.write_all(&[&[5, 1, 0, 1, 127, 0, 0, 1][..], &port.to_be_bytes()].concat())?;
+    let mut b = [0u8; 10];
+    c.read_exact(&mut b)?;
+    if b[1] != 0 {
+        return Err(std::io::Error::other(format!("SOCKS answer {}", b[1])));
+    }
+    c.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+    let mut s = String::new();
+    c.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// What VS Code does: starts a server that outlives the connection, and reaches it over another.
+fn ssh_editor(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    let start = "d=$(mktemp -d); echo svm-$((40+2)) > $d/index.html; cd $d; \
+                 setsid nohup timeout 90 python3 -m http.server 18271 --bind 127.0.0.1 >/dev/null 2>&1 < /dev/null & sleep 1; echo up";
+    let o = ssh(home, &[], h, start);
+    if o.text() != "up\n" {
+        return Err(format!("the server did not start: {}", o.all()));
+    }
+    let socks = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map_err(|e| e.to_string())?
+        .port();
+    let mut c = Command::new("ssh")
+        .arg("-F")
+        .arg(home.join("ssh").join("config"))
+        .args(["-N", "-D", &format!("127.0.0.1:{socks}"), h])
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut got = String::new();
+    let ok = until(20, || {
+        got = through_socks(socks, 18271).unwrap_or_else(|e| e.to_string());
+        got.contains("svm-42")
+    });
+    let _ = c.kill();
+    let _ = c.wait();
+    check(
+        ok,
+        format!(
+            "a server started over one connection answers over the SOCKS port of the next: {got:?}"
+        ),
+    )
+}
+
+fn ssh_refused(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    let fail = [
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-R",
+        "127.0.0.1:18272:127.0.0.1:9",
+    ];
+    let r = ssh(home, &fail, h, "echo in");
+    let root = ssh(home, &["-l", "root"], h, "echo in");
+    let ok = r.out.is_empty()
+        && r.err.contains("forwarding failed")
+        && root.out.is_empty()
+        && root.err.contains("Permission denied");
+    check(
+        ok,
+        format!(
+            "a port of the zone to the host (-R): {}; root: {}",
+            r.all(),
+            root.all()
+        ),
+    )
+}
+
 #[test]
 #[ignore = "needs running VMs"]
 fn rows() {
@@ -267,6 +388,25 @@ fn rows() {
     row("way-in", way_in());
     row("shell", shell(&home));
     row("shell.closed", closed(&home));
+    let made = Command::new(program())
+        .args(["ssh-config", "--sandbox"])
+        .output()
+        .unwrap();
+    println!("{}", String::from_utf8_lossy(&made.stdout));
+    println!("{}", String::from_utf8_lossy(&made.stderr));
+    row("ssh.sandbox", ssh_session(&home, "sandbox"));
+    row("ssh.trusted", ssh_session(&home, "trusted"));
+    row("ssh.editor", ssh_editor(&home));
+    row("ssh.refused", ssh_refused(&home));
+    let gone = Command::new(program())
+        .args(["ssh-config", "--remove"])
+        .status()
+        .unwrap();
+    let left = std::fs::read_dir(home.join("ssh")).map_or(0, |d| d.count());
+    row(
+        "ssh.removed",
+        check(gone.success() && left == 0, format!("files left: {left}")),
+    );
     let mut ms: Vec<u128> = (0..7)
         .map(|_| {
             let t = Instant::now();

@@ -9,6 +9,9 @@
 //!                                  a terminal in the zone's container
 //! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
 //!                                  a command in it: stdin, stdout, stderr and the exit code
+//! sekimore-vm ssh-config [--sandbox]|--remove
+//!                                  the SSH configuration for editors, for ~/.ssh/config to include
+//! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
 //!                                  print the gw VM's gateway.yml: one tenant per wire
 //! sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid>
@@ -30,6 +33,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 
 mod enter;
 mod render;
+mod ssh;
 mod tty;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
@@ -68,6 +72,12 @@ fn main() -> ExitCode {
     if matches!(cmd, "shell" | "exec") {
         return enter::main(cmd, &args[1..]);
     }
+    if cmd == "ssh-config" {
+        return ssh::ssh_config(&args[1..]);
+    }
+    if cmd == "ssh-proxy" {
+        return ssh::ssh_proxy(&args[1..]);
+    }
     let mut rest = &args[1..];
     if cmd == "restart" {
         // only the gw VM restarts on its own: the zone VM's wires end at the gateway
@@ -96,7 +106,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("{USAGE}\n{}", enter::USAGE);
+        println!("{USAGE}\n{}\n{}", enter::USAGE, ssh::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {

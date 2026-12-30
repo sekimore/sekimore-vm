@@ -40,6 +40,26 @@ environment goes in except the terminal's kind.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
 - A command ends with its client: close the window and it is gone.
 
+### SSH, for VS Code Remote-SSH
+
+```
+sekimore-vm ssh-config --sandbox     # once; without --sandbox only trusted
+```
+
+Put the `Include` line it prints first in `~/.ssh/config`. Then `ssh sekimore-vm.sandbox`, or in VS
+Code *Remote-SSH: Connect to Host...*, `sekimore-vm.sandbox`, folder `/work`.
+
+- **VS Code in sandbox: what runs there, the AI too, can act on this computer through VS Code**
+  ([Issue #44](https://github.com/sekimore/sekimore-vm/issues/44)). `ssh`, `shell` and `exec` in a
+  terminal do not have this.
+- Nothing listens: `ssh` runs `sekimore-vm ssh-proxy`, which starts an `sshd` in the container for
+  this connection. The key is for this alone, the host key is checked without a question.
+- Forwarding goes from the host into the container only. No agent, no X11, no `-R`.
+- After the container or the VM started again, connect again (VS Code: *Reload Window*). After a
+  `down`, `sekimore-vm up` first: a connection starts no VM.
+- `sekimore-vm ssh-config --remove` deletes the key and the configuration. The `Include` line does
+  nothing then.
+
 Checks on Linux:
 
 ```
