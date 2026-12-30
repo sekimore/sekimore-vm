@@ -24,7 +24,7 @@ What it does:
 2. Disks: the spike's seed method. Each disk is a sparse copy of Debian 13 genericcloud, with a cloud-init seed and one provisioning boot.
    - Wire a uses vsock 1024 and wire b uses 1026.
    - The control channel uses 1025.
-   - The disks are reused; `-Reprovision` redoes them. In `accept-gw` a finished zone disk whose recipe has changed is redone only with it: without, the script refuses (Issue #148). Another reason to redo them: a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
+   - The disks are reused; `-Reprovision` redoes them. In `accept-gw` a finished zone disk whose recipe has changed is redone only with it: without, the script refuses (Issue #148). `-RedoChanged`, for the runner only, redoes it too. Another reason to redo them: a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
    - Disks provisioned before the cable keepalives (PR #64) carry a forwarder that takes the relay's keepalives for bad frames: run once with `-Reprovision`.
 3. `sekimore-vm up`, `status` and `down`, with the checks below.
 
