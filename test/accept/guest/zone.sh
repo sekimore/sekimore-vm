@@ -225,7 +225,10 @@ while True: b.append(b"x" * (16 << 20))' </dev/null > "/run/sekivm-full-$c" 2>&1
           [ -z "$ours" ] || no "still trusts $ours"; [ -z "$cmd" ] || no "still has the command"
           echo "none$bad"; exit
         fi
-        [ "$(ls "$g" | tr "\n" " ")" = "ca.crt gitconfig sekimore sekimore.licenses.txt " ] || no "files: $(ls -A "$g")"
+        for f in ca.crt gitconfig sekimore services.json; do [ -s $g/$f ] || no "no $f"; done
+        # a device file would open wherever the mount lets it
+        o=$(sed -n "s|^[^/]*/[^ ]* $g \([^ ]*\) .*|\1|p" /proc/self/mountinfo)
+        for f in ro nosuid nodev; do case ",$o," in *",$f,"*) ;; *) no "mounted ${o:-not at all}, without $f" ;; esac; done
         its=$(openssl x509 -noout -subject -in $g/ca.crt 2>/dev/null | cn)
         [ -n "$ours" ] && [ "$ours" = "$its" ] || no "trusts ${ours:-none}, not $its alone"
         openssl verify -no-CAfile -CApath /etc/ssl/certs $g/ca.crt >/dev/null 2>&1 || no "not found in /etc/ssl/certs"
