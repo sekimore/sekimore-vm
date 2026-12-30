@@ -15,12 +15,16 @@ struct ProcState {
 
 struct FakeProc {
     pid: u32,
+    boot: Boot,
     st: Arc<StdMutex<ProcState>>,
 }
 
 impl sekimore_vm_vmm::VmProcess for FakeProc {
     fn pid(&self) -> u32 {
         self.pid
+    }
+    fn boot(&self) -> Boot {
+        self.boot.clone()
     }
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
         Ok(self.st.lock().unwrap().exited)
@@ -77,6 +81,10 @@ struct World {
     poweroff_works: bool,
     quit_works: bool,
     never_ctl: bool,
+    /// the gw VM boots this kernel directly
+    gw_kernel: Option<String>,
+    /// the boot files are not the pinned ones
+    boot_error: Option<String>,
     /// starting this VM kills the other one's process (it dies during a restart)
     kills_other_on_start: Option<String>,
 }
@@ -121,7 +129,11 @@ impl Fake {
         }
         let pid = 100 + w.procs.len() as u32;
         w.procs.push((name.into(), st.clone()));
-        Box::new(FakeProc { pid, st })
+        let boot = match &w.gw_kernel {
+            Some(r) if name == "gw" => Boot::Direct { release: r.clone() },
+            _ => Boot::Uefi,
+        };
+        Box::new(FakeProc { pid, boot, st })
     }
 }
 
@@ -141,6 +153,7 @@ impl Host for Fake {
         VmSpec {
             name: vm.into(),
             firmware: "fw".into(),
+            boot: format!("{vm}-boot").into(),
             disks: vec![format!("{vm}.raw").into()],
             mem: "2G".into(),
             cpus: 2,
@@ -160,6 +173,10 @@ impl Host for Fake {
             self.proc(other).lock().unwrap().exited = Some(1);
         }
         Ok(self.add_proc(&spec.name))
+    }
+    fn check_boot(&self, spec: &VmSpec) -> Result<(), String> {
+        self.w().calls.push(format!("check {}", spec.name));
+        self.w().boot_error.clone().map_or(Ok(()), Err)
     }
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
         self.w().calls.push(format!("relay {}", w.name));
@@ -562,4 +579,60 @@ fn a_zone_that_dies_while_the_gw_restarts_does_not_take_the_new_gw_down() {
     assert!(f.proc("gw").lock().unwrap().exited.is_none());
     let z = st.vms.iter().find(|v| v.name == "zone").unwrap();
     assert_eq!(z.state, VmState::Failed);
+}
+
+#[test]
+fn the_status_says_how_each_vm_was_booted() {
+    let f = Fake::new(|w| w.gw_kernel = Some("6.12.1".into()));
+    let svc = Service::new(f.clone(), fast());
+    assert!(svc.status().vms.iter().all(|v| v.boot.is_none()));
+    let st = svc.up().unwrap();
+    let how = |n: &str| {
+        let v = st.vms.iter().find(|v| v.name == n).unwrap();
+        (v.boot.clone(), v.kernel.clone())
+    };
+    assert_eq!(how("gw"), (Some("direct".into()), Some("6.12.1".into())));
+    assert_eq!(how("zone"), (Some("uefi".into()), None));
+}
+
+#[test]
+fn a_direct_boot_that_ends_or_never_answers_names_the_kernel() {
+    let f = Fake::new(|w| w.gw_kernel = Some("6.12.1".into()));
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.w().crash_on_boot = Some("gw".into());
+    let e = svc.restart("gw").unwrap_err().to_string();
+    assert!(
+        e.contains("exited with 3") && e.contains("/lib/modules/6.12.1") && e.contains("gw.err"),
+        "{e}"
+    );
+    f.w().crash_on_boot = None;
+    svc.up().unwrap();
+    f.w().never_ctl = true;
+    let e = svc.restart("gw").unwrap_err().to_string();
+    assert!(
+        e.contains("no control channel") && e.contains("/lib/modules/6.12.1"),
+        "{e}"
+    );
+    // a VM that ran and died later says nothing about its boot
+    f.w().never_ctl = false;
+    svc.up().unwrap();
+    f.proc("gw").lock().unwrap().exited = Some(1);
+    let st = svc.status();
+    let e = st.vms[0].error.as_deref().unwrap();
+    assert!(!e.contains("modules"), "{e}");
+}
+
+#[test]
+fn a_restart_with_changed_boot_files_is_refused_and_leaves_the_vm_running() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let gw = f.proc("gw");
+    f.w().boot_error = Some("vmlinuz: sha256 a, want b".into());
+    let e = svc.restart("gw").unwrap_err().to_string();
+    assert!(e.contains("want b"), "{e}");
+    assert!(gw.lock().unwrap().exited.is_none());
+    assert!(all(&svc.status(), VmState::Running));
+    assert!(!f.calls().iter().any(|c| c.contains("poweroff")));
 }

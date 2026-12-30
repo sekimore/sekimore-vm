@@ -1,6 +1,7 @@
 //! OpenVMM (`openvmm.exe`), the Windows adapter. One process per VM, started as the user.
 //!
-//! - UEFI (mu_msvm firmware), `--no-vmbus`: PCIe and virtio only, every device on its own root
+//! - UEFI (mu_msvm firmware), or the image's kernel and initrd directly ([`crate::boot`]).
+//!   `--no-vmbus`: PCIe and virtio only, every device on its own root
 //!   port of one root complex (the layout spike/win-cable ran).
 //! - vsock: the guest's connect to host port P becomes a connect to the AF_UNIX socket
 //!   `<vsock>_<P>`; the host reaches guest port P through `<vsock>` (hybrid vsock).
@@ -13,6 +14,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
+use crate::boot::{self, Boot, Direct};
 use crate::{pin, Verified, VmProcess, VmSpec, Vmm, VmmError};
 
 /// A path in an OpenVMM argument. OpenVMM splits its option values at `,` (`file:<path>,ro`), so a
@@ -40,17 +42,32 @@ fn valid_mac(m: &str) -> bool {
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The command line for `spec`.
-pub fn args(spec: &VmSpec) -> Result<Vec<String>, VmmError> {
+/// The command line for `spec`. `direct`: the checked kernel and initrd; `None`: UEFI.
+pub fn args(spec: &VmSpec, direct: Option<&Direct>) -> Result<Vec<String>, VmmError> {
     if spec.disks.is_empty() {
         return Err(VmmError::Spec(format!("{}: no disk", spec.name)));
     }
-    let mut a: Vec<String> = vec![
-        "--uefi".into(),
-        format!(
-            "firmware={},default_boot_always_attempt",
-            arg_path(&spec.firmware, "firmware")?
-        ),
+    let mut a: Vec<String> = match direct {
+        // --hv: the hypervisor's clock and enlightenments, which UEFI boot has by default.
+        // OpenVMM puts "panic=-1 debug" before our command line; the console is ours to name.
+        Some(d) => vec![
+            "--hv".into(),
+            "--kernel".into(),
+            arg_path(&d.kernel, "kernel")?.into(),
+            "--initrd".into(),
+            arg_path(&d.initrd, "initrd")?.into(),
+            "--cmdline".into(),
+            format!("console=ttyS0 {}", d.cmdline()),
+        ],
+        None => vec![
+            "--uefi".into(),
+            format!(
+                "firmware={},default_boot_always_attempt",
+                arg_path(&spec.firmware, "firmware")?
+            ),
+        ],
+    };
+    a.extend([
         "--no-vmbus".into(),
         "-p".into(),
         spec.cpus.max(1).to_string(),
@@ -58,7 +75,7 @@ pub fn args(spec: &VmSpec) -> Result<Vec<String>, VmmError> {
         spec.mem.clone(),
         "--pcie-root-complex".into(),
         "rc0".into(),
-    ];
+    ]);
     for i in 0..spec.disks.len() {
         a.extend(["--pcie-root-port".into(), format!("rc0:rp{i}")]);
     }
@@ -147,7 +164,14 @@ impl Vmm for OpenVmm {
         spec: &VmSpec,
         log: &Path,
     ) -> Result<Box<dyn VmProcess>, VmmError> {
-        let argv = args(spec)?;
+        let direct = boot::resolve(&spec.boot, None)?;
+        let argv = args(spec, direct.as_ref())?;
+        if direct.is_none() && !spec.firmware.is_file() {
+            return Err(VmmError::Spec(format!(
+                "no firmware at {}",
+                spec.firmware.display()
+            )));
+        }
         for d in &spec.disks {
             if !d.is_file() {
                 return Err(VmmError::Spec(format!(
@@ -182,7 +206,12 @@ impl Vmm for OpenVmm {
                 return Err(VmmError::Io(verified.path.clone(), e));
             }
         };
-        Ok(Box::new(OpenVmmProcess { child, stdin, tree }))
+        Ok(Box::new(OpenVmmProcess {
+            child,
+            stdin,
+            tree,
+            direct,
+        }))
     }
 }
 
@@ -202,11 +231,17 @@ struct OpenVmmProcess {
     stdin: Option<ChildStdin>,
     /// The process tree; dropping it kills what is left.
     tree: tree::Tree,
+    /// The kernel and initrd it booted, held against replacement.
+    direct: Option<Direct>,
 }
 
 impl VmProcess for OpenVmmProcess {
     fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    fn boot(&self) -> Boot {
+        self.direct.as_ref().map(Direct::boot).unwrap_or_default()
     }
 
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
@@ -317,6 +352,7 @@ mod tests {
         VmSpec {
             name: "zone".into(),
             firmware: PathBuf::from(r"C:\fw\MSVM.fd"),
+            boot: PathBuf::from(r"C:\vm\boot"),
             disks: vec![
                 PathBuf::from(r"C:\vm\disk.raw"),
                 PathBuf::from(r"C:\vm\seed.ISO"),
@@ -336,7 +372,7 @@ mod tests {
     // the spike's TestVmSpecArgs (UEFI boot), ported
     #[test]
     fn the_command_line_is_the_one_the_spike_ran() {
-        let got = args(&spec()).unwrap().join(" ");
+        let got = args(&spec(), None).unwrap().join(" ");
         for want in [
             r"--uefi firmware=C:\fw\MSVM.fd,default_boot_always_attempt --no-vmbus -p 4 -m 6G --pcie-root-complex rc0",
             "--pcie-root-port rc0:rp0 --pcie-root-port rc0:rp1 --pcie-root-port rc0:vsock --pcie-root-port rc0:net",
@@ -350,10 +386,33 @@ mod tests {
     }
 
     #[test]
+    fn direct_boot_replaces_only_the_firmware() {
+        let d = std::env::temp_dir().join(format!("svm-openvmm-boot-{}", std::process::id()));
+        boot::pinned_for_tests(&d);
+        let b = boot::resolve(&d, None).unwrap().unwrap();
+        let got = args(&spec(), Some(&b)).unwrap();
+        let (k, r) = (d.join(boot::KERNEL), d.join(boot::INITRD));
+        assert_eq!(
+            got[..7],
+            [
+                "--hv",
+                "--kernel",
+                k.to_str().unwrap(),
+                "--initrd",
+                r.to_str().unwrap(),
+                "--cmdline",
+                &format!("console=ttyS0 {}", b.cmdline())
+            ]
+        );
+        assert_eq!(got[7..], args(&spec(), None).unwrap()[2..]);
+        assert!(!got.contains(&"--uefi".to_string()));
+    }
+
+    #[test]
     fn no_nic_unless_asked() {
         let mut s = spec();
         s.nic_mac = None;
-        let got = args(&s).unwrap().join(" ");
+        let got = args(&s, None).unwrap().join(" ");
         assert!(
             !got.contains("rc0:net") && !got.contains("--virtio-net"),
             "{got}"
@@ -364,12 +423,12 @@ mod tests {
     fn paths_with_a_comma_and_bad_macs_are_refused() {
         let mut s = spec();
         s.disks[0] = PathBuf::from(r"C:\a,b\disk.raw");
-        assert!(matches!(args(&s), Err(VmmError::Spec(_))));
+        assert!(matches!(args(&s, None), Err(VmmError::Spec(_))));
         let mut s = spec();
         s.nic_mac = Some("02:5e:c0:00:00".into());
-        assert!(matches!(args(&s), Err(VmmError::Spec(_))));
+        assert!(matches!(args(&s, None), Err(VmmError::Spec(_))));
         let mut s = spec();
         s.disks.clear();
-        assert!(matches!(args(&s), Err(VmmError::Spec(_))));
+        assert!(matches!(args(&s, None), Err(VmmError::Spec(_))));
     }
 }
