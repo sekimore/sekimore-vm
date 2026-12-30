@@ -24,7 +24,7 @@ What it does:
 2. Disks: the spike's seed method. Each disk is a sparse copy of Debian 13 genericcloud, with a cloud-init seed and one provisioning boot.
    - Wire a uses vsock 1024 and wire b uses 1026.
    - The control channel uses 1025.
-   - The disks are reused; `-Reprovision` redoes them. So does a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
+   - The disks are reused; `-Reprovision` redoes them. In `accept-gw` a finished zone disk whose recipe has changed is redone only with it: without, the script refuses (Issue #148). `-RedoChanged`, for the runner only, redoes it too. Another reason to redo them: a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
    - Disks provisioned before the cable keepalives (PR #64) carry a forwarder that takes the relay's keepalives for bad frames: run once with `-Reprovision`.
 3. `sekimore-vm up`, `status` and `down`, with the checks below.
 
@@ -142,6 +142,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.approve` | the version shown, given by its id, is in force in the running gw VM: sandbox gets the common host only, trusted also its own |
 | `rules.open.taken-away`, `rules.open.withdraw` | connections that are open when the rules change: an approval that takes a host away cuts the one to it within 2 s and leaves those still allowed, a withdrawal cuts both zones' (the gw VM's own to the same servers go on, and the gateway is the same process) |
 | `rules.request` | a later edit of the file opens nothing; `status` says that it waits |
+| `rules.restart-gw.first` | right after `restart gw` returned, the first DNS query of each zone is answered (Issue #138); with the times at which the gw VM's forwarders were connected |
 | `rules.restart-gw`, `rules.gateway-crash` | after `restart gw` the approved version is in force again without a question; after a crash of the service the zones are closed, `status` says so, `up` brings it back |
 | `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
 | `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
@@ -149,7 +150,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
-| `sizes.default`, `sizes.default.net` | a copy of the same disks started without settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
+| `sizes.keep` | on a copy of the disks, the sizes gone from the settings: the disk and its parts stay as they are, memory follows the default, files are there |
+| `sizes.no-record` | the same with the disk's record gone: nothing grows, and `up` says what to write to make it larger |
+| `sizes.no-file` | `SEKIMORE_VM_CONFIG` names a file that is not there: `up` refuses and no VM starts |
+| `sizes.default`, `sizes.default.net` | the same copy marked as new, as the image build leaves it, and without sizes in the settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
 | `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
 | `sizes.both-full` | with the defaults, sandbox and trusted at their memory limits at the same time, then over them: each is stopped by its own limit, the VM as a whole does not run out of memory, sandbox has its network after it |
 | `sizes.again` | `down` and `up` twice more: the same sizes, no note |
@@ -158,6 +162,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.tty.no`, `.typed-ahead`, `.yes` | macOS: `approve` on a terminal (a pty, `at-tty.py`): `n` and Enter alone approve nothing, a `y` typed before the question does not answer it, `y` after it puts the version in force |
 | `rules.key-mode`, `rules.key-readable` | macOS, instead of `rules.key-acl`: `approvals/` is 700 and the key 600, this user's, without an access list; `up` refuses a key that others can read |
 | `rules.down-up` | after `down` and `up` the approved version is in force again without a question |
+| `sign.sandbox` | macOS: `git_signing: true` approved, the key in a throwaway ssh-agent on the host (not the person's): with the bundle's files a commit in sandbox is signed without any other setting, and good by the key's public half; the host's log has one signature more |
+| `sign.trusted` | the same files in trusted sign nothing |
+| `sign.no-rule` | an approval without `git_signing`: the commit in the same container fails, the rest of the rules works, the host's log has no signature more |
+| `sign.back` | the image's own rules, without the files and the agent, for the rows that follow |
 | `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
 | `zones.<c>.unprivileged`, `zones.idmap`, `zones.escape.uid-to-trusted-rootfs` | neither container's root is the VM's; their uid ranges do not overlap; sandbox's root uid outside its container cannot write trusted's root (trusted's can: the control) |
 | `zones.<c>.wire`, `zones.vm.no-wire`, `zones.vm.no-bridge`, `zones.sandbox.to-trusted-wire`, `zones.escape.nic` | each container has its wire as eth0, address and route from its config; the VM has neither wire nor a bridge; sandbox gets neither a page from trusted nor an answer from trusted's gateway (trusted gets each: the control). A TCP connection alone says nothing: the gateway takes it itself, then judges it |
@@ -339,7 +347,17 @@ python3 test/accept/ctl.py $W/home/run/zone.sock 120 'systemctl is-system-runnin
 target/release/sekimore-vm down
 ```
 
-The first command makes the images and starts nothing. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
+The first command makes the images and starts nothing. After a `git pull` it refuses when the zone's image has changed: a new one deletes everything in the zone (Issue #148). Take your work out, then `--reprovision`. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
+
+### A person's first day, command by command (`test/walk`)
+
+```
+bash test/walk/walk.sh
+```
+
+Runs on macOS what a person types on the first day, each command as one row `walk.NN.<name>` with its exit code and its time: make the images, `up`, approve rules on a terminal, install tools, put a repository in as a git bundle, close github.com, build, run a container, `shell` and ssh, take a commit out, `down` and `up`, a larger disk, `restart gw`, withdraw. It says nothing about a sign-in or an editor: those need a person.
+
+The disks have the Mac's default sizes. The folder is its own, `~/.sekimore-vm-walk`, and goes at the end; it refuses to run for a user with a `~/.config/sekimore-vm/config.toml`. It makes and deletes the branches `zone-base` and `zone/try` in this clone, so use a clone that has no such branches of yours.
 
 ### On the self-hosted runner (`mac-accept` workflow)
 
@@ -351,6 +369,7 @@ macOS, ARM64, vm-mac-arm64`, the runner of `mac-spike`; the two share the concur
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f walk=true
 ```
 
 It uses the runner's Homebrew vfkit (`VFKIT=/opt/homebrew/bin/vfkit`) until a build is pinned.

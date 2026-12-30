@@ -1,0 +1,13 @@
+# While the tools are installed (step 4 of walk.sh).
+schema: 1
+allow_domains:
+  - .debian.org
+  - github.com
+  - release-assets.githubusercontent.com
+  - objects.githubusercontent.com
+  - nodejs.org
+  - static.rust-lang.org
+  - claude.ai
+  - downloads.claude.ai
+  - index.crates.io
+  - static.crates.io

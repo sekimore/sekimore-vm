@@ -88,6 +88,32 @@ $p = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.Assignm
 $probes = Invoke-Expression ('$x = ' + $p.Right.Extent.Text + '; , $x')
 if ($probes.Count -eq 1 -and $probes[0].Count -eq 3) { Write-Host 'ok    the probe list holds one probe of three fields' }
 else { Write-Host "FAIL  the probe list is $($probes.Count) items"; $bad++ }
+# a used zone is refused, and no file changes
+. /k/lib.ps1
+$z = '/tmp/zone'; $null = New-Item -ItemType Directory $z
+foreach ($t in @(@('no disk', @(), 'new', $false), @('an unfinished one', @('disk.raw'), 'new', $false), @('a finished one of another recipe', @('disk.raw', 'provisioned.ok', 'recipe.txt'), 'new', $true), @('the same recipe', @(), 'old', $false))) {
+  foreach ($f in $t[1]) { [IO.File]::WriteAllText("$z/$f", "old`n") }
+  $before = @(Get-ChildItem $z | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks) $($_.Length)" }) -join ','
+  $said = ''; try { Keep-Zone $z $t[2] } catch { $said = "$_" }
+  $after = @(Get-ChildItem $z | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks) $($_.Length)" }) -join ','
+  if (($said -match 'deletes everything in the zone.*disk\.raw.*-Reprovision') -eq $t[3] -and $after -eq $before) { Write-Host "ok    Keep-Zone: $($t[0])" }
+  else { Write-Host "FAIL  Keep-Zone: $($t[0]): '$said', files $before, then $after"; $bad++ }
+}
+# sizes.ps1's copy of a VM has the disk's record, and an `up` that failed is told in its own words
+Set-StrictMode -Version Latest
+foreach ($f in $asts['sizes.ps1'].FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -in 'Sz-Copy', 'Sz-Status' }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }
+$Disks = '/tmp/disks'; $SzDisks = '/tmp/sizes'; $Tool = 'tool'
+function Native($exe, $argv) { return [pscustomobject]@{ Code = 0; Out = '' } }
+$null = New-Item -ItemType Directory "$Disks/zone/boot", "$Disks/gw"
+[IO.File]::WriteAllText("$Disks/zone/sizes.json", 'record'); [IO.File]::WriteAllText("$Disks/zone/boot/kernel", 'k')
+foreach ($v in 'gw', 'zone') { Sz-Copy ([pscustomobject]@{ Name = $v; Disk = '20G' }) }
+$got = @(Get-ChildItem -Recurse -File $SzDisks | ForEach-Object { $_.FullName.Substring(11) } | Sort-Object) -join ' '
+if ($got -eq 'zone/boot/kernel zone/sizes.json') { Write-Host 'ok    Sz-Copy: the record of the disk and the boot files go with it' }
+else { Write-Host "FAIL  Sz-Copy: '$got'"; $bad++ }
+function Get-Status { return [pscustomobject]@{ vms = @() } }
+$said = ''; try { $null = Sz-Status ([pscustomobject]@{ Code = 1; Out = 'why not' }) } catch { $said = "$_" }
+if ($said -match 'exited 1: why not') { Write-Host 'ok    Sz-Status: a failed up is told in its own words' }
+else { Write-Host "FAIL  Sz-Status: '$said'"; $bad++ }
 exit $bad
 PS
 docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" sekimore-vm-pwsh /opt/pwsh/pwsh -NoProfile -File /check.ps1 || fails=$((fails + $?))

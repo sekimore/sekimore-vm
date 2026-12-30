@@ -14,6 +14,10 @@ on:
         description: "Slice 2 instead: the gw and zone VM images and their rows (accept-gw.sh, Issue #79)"
         type: boolean
         default: false
+      walk:
+        description: "Instead of both: a person's first day with the zones, command by command (test/walk/walk.sh)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,16 +34,19 @@ jobs:
     env:
       REPROVISION: ${{ inputs.reprovision }}
       GW_IMAGE: ${{ inputs.gw_image }}
+      WALK: ${{ inputs.walk }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # the walk puts this repository into a zone, and a shallow clone makes no whole bundle
+          fetch-depth: 0
           clean: true
 
       # The console carries the Mac's addresses and home path; only summary.md is masked. So the
       # console goes to a file next to the results, which stay in the workspace on the machine
       # until the next checkout cleans them. Only summary.md reaches the job log and the artifact.
-      - name: Run accept.sh or accept-gw.sh
+      - name: Run accept.sh, accept-gw.sh or walk.sh
         shell: bash
         run: |
           set -u
@@ -47,9 +54,12 @@ jobs:
           mkdir -p "$results"
           # the inputs arrive as env vars only and are compared with fixed values
           file=accept.sh args=()
-          # slice 2 makes its disks anew each time and leaves none on the machine
-          if [ "$GW_IMAGE" = true ]; then file=accept-gw.sh args=(--remove-disks); fi
+          # slice 2 makes its disks anew each time and leaves none on the machine;
+          # --redo-changed for those of a run that was cut off
+          if [ "$GW_IMAGE" = true ]; then file=accept-gw.sh args=(--remove-disks --redo-changed); fi
           if [ "$REPROVISION" = true ]; then args+=(--reprovision); fi
+          # the walk has a folder of its own, made anew each time
+          if [ "$WALK" = true ]; then file=../walk/walk.sh args=(); fi
           # accept.sh fetches the pinned vfkit. While third_party/vfkit/pin.json has no build: the
           # runner's Homebrew vfkit, which accept.sh reports as vfkit.pin INFO.
           if ! grep -q '"artifacts"' third_party/vfkit/pin.json; then export VFKIT=/opt/homebrew/bin/vfkit; fi

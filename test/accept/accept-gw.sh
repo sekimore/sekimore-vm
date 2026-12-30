@@ -3,12 +3,13 @@
 # zone VM image with Incus, on Apple silicon. The rows are accept-gw.ps1's (Windows), named alike;
 # a row that has no counterpart here is INFO and says why.
 #
-#   bash test/accept/accept-gw.sh [--reprovision] [--images-only] [--remove-disks] [--work DIR] [--results DIR]
+#   bash test/accept/accept-gw.sh [--reprovision] [--redo-changed] [--images-only] [--remove-disks] [--work DIR] [--results DIR]
 #
 # The images are made by the same scripts as on Windows (image/gw/provision.sh and boot.sh,
 # image/zone/provision.sh), in Debian's arm64 image, by the pinned vfkit. Its own disks (vm-gw/ in
 # the work folder), so slice 1b's stay as they are; --remove-disks removes them at the end. --images-only
-# stops when they are made.
+# stops when they are made. A finished zone disk whose recipe has changed is redone only with
+# --reprovision, or with --redo-changed, which is for a runner: nobody works in its zones.
 # The environment variables are accept.sh's, and RESTART_ROUNDS (3). See README.md.
 #
 # macOS bash 3.2 and BSD tools. Needs python3.
@@ -18,6 +19,7 @@
 set -u
 
 REPROVISION=0
+REDO_CHANGED=0
 REMOVE_DISKS=0
 IMAGES_ONLY=0
 WORK=${WORK:-$HOME/.sekimore-vm-accept}
@@ -26,11 +28,12 @@ RESULTS=$HERE/results
 while [ $# -gt 0 ]; do
   case $1 in
     --reprovision) REPROVISION=1 ;;
+    --redo-changed) REDO_CHANGED=1 ;;
     --images-only) IMAGES_ONLY=1 ;;
     --remove-disks) REMOVE_DISKS=1 ;;
     --work) WORK=$2; shift ;;
     --results) RESULTS=$2; shift ;;
-    *) echo "usage: accept-gw.sh [--reprovision] [--images-only] [--remove-disks] [--work DIR] [--results DIR]" >&2; exit 2 ;;
+    *) echo "usage: accept-gw.sh [--reprovision] [--redo-changed] [--images-only] [--remove-disks] [--work DIR] [--results DIR]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -170,9 +173,17 @@ printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$GW_COMMIT" "$(pin_get 
 recipe() {
   _x="$(sha256 "$SPIKE/guest/provision.sh") $(sha256 "$REPO/image/$1/provision.sh") $(vm_wires "$1") mtu $WIRE_MTU disk $(vm_disk_gb "$1")"
   [ "$1" = gw ] && _x="$_x $(sha256 "$GW_YML") $(sha256 "$PIN_ENV") $(sha256 "$REPO/image/gw/boot.sh")"
-  [ "$1" = zone ] && _x="$_x $(agent_hash)"
+  _x="$_x $(agent_hash)"
   echo "$_x"
 }
+# A person's work is on the zone's disk (Issue #148): a finished one is not deleted unasked.
+keep_zone() {
+  d=$DISKS/zone
+  [ "$REPROVISION$REDO_CHANGED" = 00 ] && [ -f "$d/provisioned.ok" ] && [ -f "$d/disk.raw" ] || return 0
+  [ "$(cat "$d/recipe.txt" 2>/dev/null)" != "$(recipe zone)" ] || return 0
+  die "no disk was changed: this sekimore-vm makes the zone VM's disk anew, and that deletes everything in the zone (/work, tools, sign-ins): $d/disk.raw. Take out what you want to keep, then run again with --reprovision; or go back to the sekimore-vm you had"
+}
+keep_zone
 TODO=
 for vm in $VMS; do
   d=$DISKS/$vm
@@ -180,6 +191,8 @@ for vm in $VMS; do
   if [ "$REPROVISION" = 1 ] || [ "$(cat "$d/recipe.txt" 2>/dev/null)" != "$(recipe "$vm")" ] || [ ! -f "$d/provisioned.ok" ] || [ ! -f "$d/disk.raw" ]; then
     rm -f "${d:?}/provisioned.ok" "${d:?}/disk.raw" "${d:?}/recipe.txt" "${d:?}/efi-vars" "${d:?}/seed.iso" "${d:?}/sizes.json"
     rm -rf "${d:?}/boot"
+    # its sizes are decided at the first start; without this mark a disk keeps what it has
+    [ "$vm" != zone ] || printf '{"new": true, "disk_mib": %s}' $(($(vm_disk_gb zone) * 1024)) > "$d/sizes.json"
     new_disk "$vm" "$(vm_disk_gb "$vm")" "$(vm_wires "$vm")"
     TODO="$TODO $vm"
   else
@@ -195,7 +208,8 @@ start_image() {
       push_file "$_s" "$GW_YML" $_dir/gateway.yml 0644
       push_file "$_s" "$PIN_ENV" $_dir/pin.env 0644
       push_file "$_s" "$REPO/image/gw/boot.sh" $_dir/boot.sh 0755
-    else push_agent "$_s"; fi)
+    fi
+    push_agent "$_s")
   [ -z "$_e" ] || { echo "$_e"; return; }
   _e=$(prov_ex "$1" "systemd-run --quiet --collect --unit=sekivm-image bash $_dir/provision.sh" 20) || echo "systemd-run: $_e"
 }
@@ -520,6 +534,8 @@ enter_rows
 . "$HERE/kernel.sh"
 # shellcheck source=SCRIPTDIR/approve.sh
 . "$HERE/approve.sh"
+# shellcheck source=SCRIPTDIR/sign.sh
+. "$HERE/sign.sh"
 
 deny_rows
 boot_rows

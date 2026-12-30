@@ -29,7 +29,13 @@ struct World {
     broken: Option<&'static str>,
     /// What `up` answers of the containers.
     not_ready: Vec<String>,
+    /// The key the gateway takes from the settings with the next rules, for the sandbox.
+    signing: Option<&'static str>,
     applied_at_ready: usize,
+    /// The gw VM is gone by the time of the wait.
+    gw_gone: bool,
+    /// A daemon from before the wait for the wires.
+    old: bool,
 }
 
 impl World {
@@ -73,6 +79,7 @@ impl World {
                 row["applied"] = json!({"project": body["project"], "trusted": body["trusted"],
                     "approval_id": body["approval_id"], "key": self.managed.as_ref().unwrap()[0]});
                 row["allow_domains"] = 1.into();
+                row["git_signing"] = self.signing.filter(|_| *t == "sandbox").into();
                 self.applied.push(body.clone());
                 (200, json!({"name": t, "token": token}))
             }
@@ -90,13 +97,21 @@ impl World {
 
     fn daemon(&mut self, path: &str, body: &[u8]) -> Value {
         let vm = |n: &str| json!({"name": n, "state": "running", "ctl": true, "disk": "d", "console": "c"});
+        // it has a key and an agent, and does not know what the gateway has
+        let daemon =
+            json!({"pid": 7, "version": "0", "openvmm_commit": "", "signing": {"on": true}});
         match path {
-            "/v1/status" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
-            "/v1/up" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
-            "/v1/ready" => {
+            "/v1/status" | "/v1/up" | "/v1/vms/gw/restart" => {
+                json!({"daemon": daemon, "vms": [vm("gw"), vm("zone")], "wires": []})
+            }
+            "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
                 self.applied_at_ready = self.applied.len();
-                json!({"vms": [vm("gw"), vm("zone")], "wires": [], "not_ready": self.not_ready})
+                let mut gw = vm("gw");
+                if self.gw_gone {
+                    gw["state"] = "failed".into();
+                }
+                json!({"daemon": daemon, "vms": [gw, vm("zone")], "wires": [], "not_ready": self.not_ready})
             }
             "/v1/vms/gw/gateway" => {
                 let (code, body) = self.gateway(&serde_json::from_slice(body).unwrap());
@@ -126,6 +141,7 @@ impl Host {
         let dir = PathBuf::from(format!("/tmp/sva-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("api")).unwrap();
+        std::fs::create_dir_all(dir.join("sekimore-vm")).unwrap();
         std::fs::write(dir.join("config.yml"), CONFIG).unwrap();
         let world = Arc::new(Mutex::new(World {
             managed: None,
@@ -138,7 +154,10 @@ impl Host {
                 "held_back": [], "approved_error": null}),
             turn: 0,
             not_ready: vec![],
+            signing: None,
             applied_at_ready: 0,
+            gw_gone: false,
+            old: false,
             applied: vec![],
             checks: vec![],
             broken: None,
@@ -152,8 +171,14 @@ impl Host {
                 let Ok(r) = read_request(&mut c) else {
                     continue;
                 };
-                let b = w.lock().unwrap().daemon(&r.path, &r.body);
-                write_response(&mut c, 200, b.to_string().as_bytes()).unwrap();
+                let mut w = w.lock().unwrap();
+                let (code, b) = if w.old && r.path == "/v1/wires" {
+                    (404, json!({"error": "no such path: /v1/wires"}))
+                } else {
+                    (200, w.daemon(&r.path, &r.body))
+                };
+                drop(w);
+                write_response(&mut c, code, b.to_string().as_bytes()).unwrap();
             }
         });
         Host { dir, world }
@@ -168,7 +193,8 @@ impl Host {
         let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
             .args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env("SEKIMORE_VM_CONFIG", self.dir.join("config.toml"))
+            .env_remove("SEKIMORE_VM_CONFIG")
+            .env("XDG_CONFIG_HOME", &self.dir)
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(Stdio::null())
             .output()
@@ -208,7 +234,8 @@ impl Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
             .args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env("SEKIMORE_VM_CONFIG", self.dir.join("config.toml"))
+            .env_remove("SEKIMORE_VM_CONFIG")
+            .env("XDG_CONFIG_HOME", &self.dir)
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(end.try_clone().unwrap())
             .stdout(end.try_clone().unwrap())
@@ -251,7 +278,7 @@ fn without_a_terminal_it_shows_the_changes_and_changes_nothing() {
         "zones   sandbox, trusted\n",
         "now     sandbox closed, trusted closed\n",
         "opens:\n  both zones  allow_domains  pypi.org  (line 3)\n  trusted     trusted.add    deploy.example  (line 5)\n",
-        "cut off by your ceiling:\n  allow_domains gist.example: stays closed, by .example\n",
+        "cut off by your ceiling:\n  both zones  allow_domains gist.example: stays closed, by .example\n",
         "not supported yet, has no effect:\n  name\n",
         "config.toml is not there\n",
     ] {
@@ -500,10 +527,97 @@ fn the_approved_copy_is_compared_with_the_keys_it_was_approved_with() {
     assert_eq!(w.applied[2]["caller_keys"], json!([]));
 }
 
+/// Named and not there: neither the ceiling nor the sizes in it are left out unseen.
+#[test]
+fn settings_that_are_named_and_gone_are_refused() {
+    let h = Host::new("named");
+    h.approve();
+    let applied = h.applied();
+    for args in [&["up"][..], &["approve", "shop", "--file", &h.file()]] {
+        let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
+            .args(args)
+            .env("SEKIMORE_VM_HOME", &h.dir)
+            .env("SEKIMORE_VM_CONFIG", h.dir.join("gone.toml"))
+            .env_remove("SEKIMORE_VM_APPROVALS")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("gone.toml is not there, and SEKIMORE_VM_CONFIG names it"),
+            "{err}"
+        );
+    }
+    assert_eq!(h.applied(), applied);
+}
+
+/// A wire that is late keeps no zone closed: the rules are in force before the wait.
+#[test]
+fn restart_puts_the_rules_in_force_and_then_waits_for_the_wires() {
+    let h = Host::new("restart");
+    h.approve();
+    let before = h.applied();
+    h.world.lock().unwrap().not_ready = vec!["trusted has no network: wire b".into()];
+    let (code, out, err) = h.run(&["restart", "gw"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains(
+            "restart: trusted has no network: wire b. Run sekimore-vm up to wait once more"
+        ),
+        "{err}"
+    );
+    // both VMs run: that `up` ends no work
+    assert!(!err.contains("starts both VMs again"), "{err}");
+    assert!(out.contains("in force"), "{out}");
+    let applied = h.applied();
+    assert!(applied > before);
+    assert_eq!(h.world.lock().unwrap().applied_at_ready, applied);
+    h.world.lock().unwrap().not_ready.clear();
+    let (code, out, err) = h.run(&["restart", "gw"]);
+    assert_eq!(code, 0, "{out}{err}");
+}
+
+/// `up` then powers off the VM that still runs, too: it is said before a person types it.
+#[test]
+fn with_a_vm_gone_the_next_up_is_said_to_end_the_work_in_the_containers() {
+    let h = Host::new("gone");
+    h.approve();
+    {
+        let mut w = h.world.lock().unwrap();
+        w.gw_gone = true;
+        w.not_ready = vec!["the gw VM does not run".into()];
+    }
+    let ends = "it starts both VMs again, what runs in the containers ends\n";
+    for (args, next) in [
+        (&["restart", "gw"][..], "Run sekimore-vm up"),
+        (&["up"], "Run up again"),
+    ] {
+        let (code, out, err) = h.run(args);
+        assert_eq!(code, 1, "{out}{err}");
+        let want = format!("{}: the gw VM does not run. {next}: {ends}", args[0]);
+        assert!(err.contains(&want), "{err}");
+    }
+}
+
+#[test]
+fn restart_with_an_older_daemon_says_how_to_get_the_new_one() {
+    let h = Host::new("old");
+    h.approve();
+    h.world.lock().unwrap().old = true;
+    let (code, out, err) = h.run(&["restart", "gw"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("in force"), "{out}");
+    assert!(
+        err.contains("no such path: /v1/wires. The daemon is an older one: down, then up, brings the new daemon\n"),
+        "{err}"
+    );
+}
+
 #[test]
 fn a_ceiling_that_went_away_opens_nothing_silently() {
     let h = Host::new("ceiling");
-    let f = h.dir.join("config.toml");
+    let f = h.dir.join("sekimore-vm/config.toml");
     std::fs::write(
         &f,
         "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.remove = [\"pypi.org\"]\n",
@@ -645,4 +759,64 @@ fn up_says_which_container_is_late_after_it_put_the_rules_in_force() {
     assert_eq!(h.world.lock().unwrap().applied_at_ready, applied);
     h.world.lock().unwrap().not_ready.clear();
     assert_eq!(h.run(&["up"]).0, 0);
+}
+
+#[test]
+fn a_key_that_comes_or_changes_after_the_approval_is_told() {
+    const A: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const B: &str = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
+    let h = Host::new("signing");
+    let settings = |k: &str| {
+        let t = format!("[git_signing]\nkey = \"{k}\"\n");
+        std::fs::create_dir_all(h.dir.join("sekimore-vm")).unwrap();
+        std::fs::write(h.dir.join("sekimore-vm/config.toml"), t).unwrap();
+    };
+    let gateway_takes = |k| h.world.lock().unwrap().signing = Some(k);
+    let status = || h.run(&["status"]).1;
+    h.world.lock().unwrap().check["held_back"] = json!([{"key": "git_signing", "entry": "true",
+        "whole": true, "by": ["no git_signing.key in the settings"], "by_count": 1}]);
+    // the order of the README: the rules first, then the key
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &h.file()]);
+    for want in [
+        "any commit or tag, for any repository and with any author's name, unseen",
+        "the next up opens it without a question",
+        "; git_signing opens later, without a question: see above\n",
+    ] {
+        assert!(out.contains(want), "{want}\n--\n{out}");
+    }
+    h.approve();
+    settings(A);
+    let out = status();
+    assert!(
+        out.contains(&format!("signing  off  no zone has key {A}: ")),
+        "{out}"
+    );
+    gateway_takes(A);
+    let (code, out, _) = h.run(&["up"]);
+    let on = format!("signing with key {A} is now on");
+    assert_eq!((code, out.matches(&on).count()), (0, 1), "{out}");
+    let out = status();
+    assert!(out.contains("signing  on\n"), "{out}");
+    assert!(out.contains(&format!("; git_signing: key {A}\n")), "{out}");
+    // nothing new, nothing told
+    let (_, out, _) = h.run(&["up"]);
+    assert!(!out.contains("is now on"), "{out}");
+
+    settings(B);
+    let out = status();
+    assert!(
+        out.contains(&format!("signing  off  key {B} counts after the next up")),
+        "{out}"
+    );
+    let (_, out, _) = h.run(&["approve", "shop"]);
+    assert!(out.contains(&format!("; git_signing: key {B}\n")), "{out}");
+    gateway_takes(B);
+    let (code, out, err) = h.run(&["up", "--json"]);
+    assert_eq!(code, 0);
+    assert!(
+        err.contains(&format!("signing with key {B} is now on")),
+        "{err}"
+    );
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["daemon"]["signing"]["on"], true);
 }

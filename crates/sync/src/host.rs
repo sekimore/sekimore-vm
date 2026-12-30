@@ -166,6 +166,8 @@ struct Control {
     stop: bool,
     /// Everything is to be looked at.
     look: bool,
+    /// Rounds that came to their end.
+    rounds: u64,
     remote: Option<Remote>,
 }
 
@@ -213,6 +215,13 @@ impl Handle {
         if let Some(r) = &c.remote {
             r.wake();
         }
+    }
+
+    /// For tests: how often both sides were looked at, and what was found was told. One that ends
+    /// may have begun before anything that was done just now; the second from here on did not.
+    #[doc(hidden)]
+    pub fn rounds(&self) -> u64 {
+        self.lock().rounds
     }
 
     fn stopped(&self) -> bool {
@@ -499,6 +508,7 @@ impl Folder {
         loop {
             let began = Instant::now();
             let worked = self.round(&mut conn, &mut watch, full)?;
+            self.handle.lock().rounds += 1;
             let noticed = watch.ok() && self.vm_watching;
             let (least, most) = if noticed {
                 (self.opts.poll, self.opts.poll_max)
@@ -1000,6 +1010,15 @@ impl Folder {
             self.next_due = Some(self.next_due.map_or(t, |d| d.min(t)));
         }
         let pending = left.len() + changing.len();
+        // What was written has been in no listing yet: it is compared once more, and nothing is
+        // said to be the same before that.
+        if let Some(c) = &mut self.changed {
+            c.extend(self.done.iter().cloned());
+        }
+        if !self.done.is_empty() {
+            self.next_due = Some(now);
+        }
+        let pending = pending + self.done.len();
         self.dirty = pending > 0;
         self.answered(&acts);
         self.publish(pending);

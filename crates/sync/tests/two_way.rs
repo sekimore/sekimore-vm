@@ -4,9 +4,9 @@ mod common;
 
 use std::fs;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{opts, Pair};
+use common::{opts, Pair, LONG};
 use sekimore_vm_sync::host::{Answer, Folder, Options, State, Status};
 
 #[test]
@@ -221,7 +221,7 @@ fn many_deletes_ask_first() {
     p.settle();
     for side in ["vm", "host"] {
         let far = if side == "vm" { "host" } else { "vm" };
-        fs::remove_dir_all(p.path(side, "d")).unwrap();
+        p.at_once(|p| fs::remove_dir_all(p.path(side, "d")).unwrap());
         let q = p
             .until("a question about all", |s| {
                 s.question
@@ -238,7 +238,7 @@ fn many_deletes_ask_first() {
             (q.on_host > 0, q.paths.len(), q.paths[0].as_str()),
             (side == "vm", 12, "d/00")
         );
-        std::thread::sleep(Duration::from_millis(600));
+        p.rounds(5);
         assert!(files.iter().all(|(f, c)| p.read(far, f) == *c));
         assert!(p
             .handle
@@ -260,7 +260,7 @@ fn many_deletes_ask_first() {
         p.same();
         assert_eq!(p.tree(side).len(), 14);
     }
-    fs::remove_dir_all(p.path("vm", "d")).unwrap();
+    p.at_once(|p| fs::remove_dir_all(p.path("vm", "d")).unwrap());
     let q = p
         .until("a question about all", |s| {
             s.question.as_ref().is_some_and(|q| q.on_host == 12)
@@ -279,8 +279,8 @@ fn many_deletes_ask_first() {
 fn an_answer_is_for_what_was_shown() {
     let names: Vec<String> = (0..8).map(|i| format!("f{i}")).collect();
     let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "0")).collect();
-    let p = Pair::synced(Options { mass: 3, ..opts() }, &files);
-    (0..6).for_each(|i| p.write("vm", &names[i], "rewritten"));
+    let mut p = Pair::synced(Options { mass: 3, ..opts() }, &files);
+    p.at_once(|p| (0..6).for_each(|i| p.write("vm", &names[i], "rewritten")));
     let q = p
         .until("a question", |s| {
             s.question.as_ref().is_some_and(|q| q.on_host == 6)
@@ -306,9 +306,9 @@ fn few_deletes_at_a_time_add_up() {
     (0..4).for_each(|i| fs::remove_file(p.path("vm", &names[i])).unwrap());
     p.settle();
     assert_eq!(p.tree("host").len(), 8);
-    p.stop();
-    p.start();
-    (4..7).for_each(|i| fs::remove_file(p.path("vm", &names[i])).unwrap());
+    p.at_once(|p| {
+        (4..7).for_each(|i| fs::remove_file(p.path("vm", &names[i])).unwrap());
+    });
     let q = p
         .until("a question about three", |s| {
             s.question.as_ref().is_some_and(|q| q.on_host == 3)
@@ -340,14 +340,14 @@ fn an_undone_delete_ends_the_question() {
 #[test]
 fn a_side_that_lost_everything_asks() {
     for side in ["vm", "host"] {
-        let p = Pair::synced(opts(), &[("a", "0"), ("d/b", "0")]);
-        fs::remove_dir_all(p.path(side, "d")).unwrap();
-        fs::remove_file(p.path(side, "a")).unwrap();
-        // the first look may still find one of them
-        let far = if side == "vm" { "host" } else { "vm" };
-        p.until("asked, or taken one by one", |s| {
-            s.state == State::Paused || p.tree(far).is_empty()
+        let mut p = Pair::synced(opts(), &[("a", "0"), ("d/b", "0")]);
+        // one after the other they would be single deletes, which nobody is asked about
+        p.at_once(|p| {
+            fs::remove_dir_all(p.path(side, "d")).unwrap();
+            fs::remove_file(p.path(side, "a")).unwrap();
         });
+        let far = if side == "vm" { "host" } else { "vm" };
+        p.rounds(5);
         let s = p.handle.status();
         assert!(s.question.is_some_and(|q| q.all_gone), "{side}");
         assert_eq!(p.tree(far).len(), 3);
@@ -402,7 +402,7 @@ fn a_new_disk_with_other_contents_asks() {
         p.start();
         let asked = |s: &Status| s.question.is_some();
         p.until("a question", asked);
-        std::thread::sleep(Duration::from_millis(500));
+        p.rounds(5);
         assert_eq!(
             (p.read("host", "a"), p.tree("host").len()),
             ("mine".into(), 3)
@@ -560,7 +560,9 @@ fn a_history_full_of_the_persons_versions_asks() {
     p.settle();
     (0..2).for_each(|i| p.write("vm", &format!("{i}"), "zone"));
     assert_eq!(p.settle().question, None);
-    (2..4).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    p.at_once(|p| {
+        (2..4).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    });
     let full = |s: &Status| {
         s.question
             .as_ref()
@@ -581,7 +583,9 @@ fn a_history_full_of_the_persons_versions_asks() {
     assert_eq!(p.read("vm", "3").len(), 30_000);
     assert!(p.history("host").contains(&"0".repeat(30_000)));
     // the person lets the oldest go
-    (2..4).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    p.at_once(|p| {
+        (2..4).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    });
     let q = p
         .until("a question", |s| {
             s.question.as_ref().is_some_and(|q| q.on_host == 2)
@@ -728,13 +732,28 @@ fn a_file_being_written_waits() {
         },
         &[("a", "0")],
     );
-    let mut text = String::new();
-    for i in 0..20 {
-        text += &i.to_string();
+    let (mut text, mut writes) = (String::new(), 0);
+    let began = Instant::now();
+    while writes < 20 {
+        assert!(
+            began.elapsed() < LONG,
+            "this machine never writes often enough"
+        );
+        let last = Instant::now();
+        text += &writes.to_string();
         p.write("vm", "log", &text);
         p.handle.wake();
         std::thread::sleep(Duration::from_millis(60));
-        assert!(!p.path("host", "log").exists(), "after {i}");
+        writes += 1;
+        let there = p.path("host", "log").exists();
+        // a machine that stood still for longer has made it a file that is written no more
+        if last.elapsed() < Duration::from_millis(400) {
+            assert!(!there, "after {writes}");
+        } else {
+            fs::remove_file(p.path("vm", "log")).unwrap();
+            p.settle();
+            (text, writes) = (String::new(), 0);
+        }
     }
     p.settle();
     assert_eq!(p.read("host", "log"), text);
