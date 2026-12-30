@@ -189,6 +189,7 @@ fn a_folder_from_the_settings_to_the_zone_and_back() {
         assert!(Instant::now() < end);
         std::thread::sleep(Duration::from_millis(20));
     }
+    h.until("folder shop.work  synced\n");
     assert!(h.d.join("u/state/sync/shop/work/base").exists());
     let v: serde_json::Value = serde_json::from_str(&h.cli(&["status", "--json"]).1).unwrap();
     assert_eq!(v["folders"][0]["project"], "shop");
