@@ -48,20 +48,23 @@ impl sekimore_vm_vmm::VmProcess for FakeProc {
 }
 
 /// A relay: running until stopped (`killed`) or marked dead (`exited`).
-struct FakeRelay(Arc<StdMutex<ProcState>>);
+struct FakeRelay(Arc<StdMutex<usize>>, Arc<StdMutex<ProcState>>);
 
 impl Relay for FakeRelay {
     fn running(&self) -> bool {
-        self.0.lock().unwrap().exited.is_none()
+        self.1.lock().unwrap().exited.is_none()
     }
     fn stats(&self) -> sekimore_vm_cable::Stats {
         let mut s = sekimore_vm_cable::Stats::default();
-        s.ends[0].connected = true;
+        // the gw VM's end connects after so many looks
+        let mut late = self.0.lock().unwrap();
+        s.ends[0].connected = *late == 0;
+        *late = late.saturating_sub(1);
         s.ends[1].connected = true;
         s
     }
     fn stop(&mut self) {
-        let mut s = self.0.lock().unwrap();
+        let mut s = self.1.lock().unwrap();
         s.killed = true;
         s.exited.get_or_insert(1);
     }
@@ -96,6 +99,8 @@ struct World {
     /// what sizes.sh in the zone VM prints, and its exit code
     sizes_out: (String, i32),
     remembered: Option<ZoneSizes>,
+    /// looks until the gw VM's end of a wire is connected
+    late: Arc<StdMutex<usize>>,
     /// what ready.sh in the zone VM prints
     ready: Option<Result<(String, i32), String>>,
     space: Option<String>,
@@ -219,7 +224,7 @@ impl Host for Fake {
         let p = self.add_proc(&format!("relay-{}", w.name));
         let st = self.proc(&format!("relay-{}", w.name));
         drop(p);
-        Ok(Box::new(FakeRelay(st)))
+        Ok(Box::new(FakeRelay(self.w().late.clone(), st)))
     }
     fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
         let mut w = self.0.lock().unwrap();
@@ -307,6 +312,7 @@ fn fast() -> Timing {
         quit: Duration::from_millis(50),
         poll: Duration::from_millis(1),
         probe: Duration::from_millis(1),
+        wires: Duration::from_millis(100),
     }
 }
 
@@ -827,6 +833,25 @@ fn ready_waits_for_the_containers_and_keeps_the_vms_when_one_is_late() {
     let st = svc.ready();
     assert_eq!(st.not_ready, ["the containers were not asked: timed out"]);
     assert!(all(&svc.status(), VmState::Running));
+}
+
+#[test]
+fn a_restart_and_ready_wait_for_both_wires() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let late = f.w().late.clone();
+    *late.lock().unwrap() = 5;
+    let st = svc.restart("gw").unwrap();
+    assert!(st.not_ready.is_empty(), "{:?}", st.not_ready);
+    assert!(st.wires.iter().all(|w| w.linked()));
+    // one that does not come is said, and the VMs stay
+    *late.lock().unwrap() = usize::MAX;
+    let want = "trusted has no network: wire b, the gw VM is not connected to it";
+    let st = svc.restart("gw").unwrap();
+    assert!(st.not_ready.contains(&want.to_string()), "{st:?}");
+    assert!(all(&st, VmState::Running));
+    assert!(svc.ready().not_ready.contains(&want.to_string()));
 }
 
 #[test]

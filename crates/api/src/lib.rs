@@ -133,8 +133,8 @@ pub struct Status {
     /// reached). Some are from inside the zone VM.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// In the answer to [`PATH_READY`] only: the containers that could not be used within its time limit,
-    /// each with why. The VMs run.
+    /// In the answers to [`PATH_READY`] and [`PATH_RESTART_GW`] only: the wires that are not connected
+    /// and the containers that could not be used within the time limit, each with why. The VMs run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_ready: Vec<String>,
 }

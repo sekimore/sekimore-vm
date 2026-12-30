@@ -307,7 +307,16 @@ fn status(paths: &Paths, o: &Opts) -> ExitCode {
 fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {
     // a poweroff (up to 60s), then a boot (up to 300s for the control channel)
     match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(420)) {
-        Ok(Some(st)) => with_rules("restart", paths, &st, o),
+        Ok(Some(st)) => {
+            let code = with_rules("restart", paths, &st, o);
+            if st.not_ready.is_empty() {
+                return code;
+            }
+            fail(
+                "restart",
+                format!("the gw VM runs, but {}", st.not_ready.join("; ")),
+            )
+        }
         Ok(None) => fail("restart", "no daemon runs: run up"),
         Err(e) => fail("restart", e),
     }

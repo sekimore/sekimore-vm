@@ -81,6 +81,8 @@ pub struct Timing {
     pub poll: Duration,
     /// One control-channel probe in `status`.
     pub probe: Duration,
+    /// For both ends of the wires to connect, once the VMs answer.
+    pub wires: Duration,
 }
 
 impl Default for Timing {
@@ -91,6 +93,8 @@ impl Default for Timing {
             quit: Duration::from_secs(10),
             poll: Duration::from_secs(2),
             probe: Duration::from_secs(3),
+            // the gw VM waits up to 10 s for the gateway to take a wire, then tries again
+            wires: Duration::from_secs(20),
         }
     }
 }
@@ -318,10 +322,44 @@ impl<H: Host> Service<H> {
         Ok(())
     }
 
+    /// Waits until every wire is connected at both ends, or `timing.wires`: what a zone sends before
+    /// is lost, and a DNS query is not sent again for seconds. The wires that are not, each with why.
+    fn wait_wires(&self) -> Vec<String> {
+        let end = Instant::now() + self.timing.wires;
+        loop {
+            let open: Vec<String> = {
+                let g = self.lock();
+                WIRES
+                    .iter()
+                    .zip(&g.relays)
+                    .filter_map(|(w, r)| {
+                        let st = r.as_ref().filter(|r| r.running()).map(|r| r.stats());
+                        let s = relay::wire_status(w.name, w.port, st.is_some(), st.as_ref());
+                        let why = match (s.relay, s.gw, s.zone) {
+                            (true, true, true) => return None,
+                            (false, ..) => "its relay does not run",
+                            (_, false, _) => "the gw VM is not connected to it",
+                            _ => "the zone VM is not connected to it",
+                        };
+                        Some(format!(
+                            "{} has no network: wire {}, {why}",
+                            w.tenant, w.name
+                        ))
+                    })
+                    .collect()
+            };
+            if open.is_empty() || Instant::now() >= end {
+                return open;
+            }
+            std::thread::sleep(self.timing.poll.min(Duration::from_millis(20)));
+        }
+    }
+
     /// The status once the containers can be used. One that cannot in time is said, not an
     /// error: the VMs keep running, so a person can look into it.
     fn when_ready(&self) -> Status {
-        let not_ready =
+        let mut not_ready = self.wait_wires();
+        not_ready.extend(
             match self
                 .host
                 .exec("zone", &sizes::ready_script(READY_LIMIT), READY_TIMEOUT)
@@ -329,7 +367,8 @@ impl<H: Host> Service<H> {
                 Ok((out, 0)) => sizes::not_ready(&out),
                 Ok((_, code)) => vec![format!("the containers were not asked: exit {code}")],
                 Err(e) => vec![format!("the containers were not asked: {e}")],
-            };
+            },
+        );
         Status {
             not_ready,
             ..self.status()
@@ -751,7 +790,7 @@ impl<H: Host> Api for Service<H> {
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
         drop(self.claim()?);
         let release = self.release_on_drop();
-        let r = self.restart_vm(vm);
+        let r = self.restart_vm(vm).map(|()| self.wait_wires());
         if let Err((true, e)) = &r {
             let mut g = self.lock();
             if let Some(v) = g.vms.iter_mut().find(|v| v.name == vm) {
@@ -763,8 +802,11 @@ impl<H: Host> Api for Service<H> {
             }
         }
         drop(release);
-        r.map(|_| self.status())
-            .map_err(|(_, e)| ApiError::Failed(e))
+        r.map(|not_ready| Status {
+            not_ready,
+            ..self.status()
+        })
+        .map_err(|(_, e)| ApiError::Failed(e))
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {

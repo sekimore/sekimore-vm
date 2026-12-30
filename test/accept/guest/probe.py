@@ -85,6 +85,23 @@ def cmd_dns(a):
     return out(True, "rcode=%d answers=%s" % (rcode, ",".join(ips)))
 
 
+def cmd_first(a):
+    """The first answer at all: which query got it, and when. A new one after 1 s without."""
+    t0 = time.monotonic()
+    for n in range(1, 16):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1.0)
+        try:
+            s.sendto(dns_query(a.name, 1), (a.server, 53))
+            s.recvfrom(4096)
+            return out(True, "query %d, %d ms" % (n, (time.monotonic() - t0) * 1000))
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return out(False, "no answer to 15 queries")
+
+
 def recv_exact(s, n):
     b = b""
     while len(b) < n:
@@ -283,6 +300,9 @@ def main():
     d.add_argument("--type", default="A")
     d.add_argument("--tcp", action="store_true")
     d.add_argument("--timeout", type=float, default=TIMEOUT)
+    f = sub.add_parser("first")
+    f.add_argument("server")
+    f.add_argument("name")
     for n in ("tls", "http", "tcp", "talk", "hold", "keep", "pipeline", "raw"):
         p = sub.add_parser(n)
         p.add_argument("host")

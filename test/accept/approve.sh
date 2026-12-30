@@ -112,6 +112,9 @@ row rules.request "$(verdict_of $?)" "the project's file now asks for $DENIED, n
 
 # a wire may need some seconds to be connected again. Until then nothing gets through, and nothing more than allowed
 _r=$(svm restart gw); _c=$?; _t0=$(date +%s); _more=no; _n1=
+_f=$(zn "first $ALLOW" 40)
+[[ $_f == 'sandbox ok query 1, '*', trusted ok query 1, '* ]]
+row rules.restart-gw.first "$(verdict_of $?)" "restart gw returns once both zones can use their network: the first DNS query of each is answered: $_f; exit $_c; in the gw VM, seconds after its boot: $(ex gw "journalctl -b -o short-monotonic --no-pager -u sekimore-gw -u sekivm-fwd@a -u sekivm-fwd@b | grep -E 'Started|connected' | cut -c1-150 | tail -n 8" 20)"
 for _i in $(seq 10); do
   _n=$(ap_net); [ "$_n" = "$AP_YES" ] && break
   _n1=${_n1:-$_n}
