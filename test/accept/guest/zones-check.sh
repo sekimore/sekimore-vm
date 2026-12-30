@@ -504,11 +504,10 @@ lxc.seccomp.profile =" </dev/null
   refused restart.no-seccomp "$S set to run without a seccomp filter" "*no seccomp filter (mode 0;*" back
   stop_ct $S; incus config set $S raw.lxc="$(grep -v '^lxc.cgroup2.devices' <<<"$raw")" </dev/null
   refused restart.no-devices "$S set to run without its device limit" "*may open this VM's *: no device limit*" back
-  # a limit that LXC cannot set: no start either, and by LXC itself
+  # a limit that is there and lets the disk through: the hook looks at what it does, not at its lines
   stop_ct $S; incus config set $S raw.lxc="$raw
-lxc.cgroup2.devices.allow = nonsense" </dev/null; e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?; back; b=$?
-  [ $r != 0 ] && [ $st = 0 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
-  row restart.bad-devices $? "$S with a device limit that cannot be set: incus start fails (exit $r) and it stays stopped; as it was before, it starts (control)" "incus start exit $r (want not 0), stopped: $st (0: yes), back $b; $(echo "$e" | tail -n 1)"
+lxc.cgroup2.devices.allow = b $(lsblk -dno MAJ:MIN "$(findmnt -no SOURCE /)" | tr -d ' ') rwm" </dev/null
+  refused restart.bad-devices "$S set to run with a device limit that lets this VM's disk through" "*may open this VM's *: no device limit*" back
   # the config names the right profile, and it is gone by the time the hook looks: an earlier hook
   # unloads it (LXC has set it for the init by then, so LXC itself has nothing to say)
   mkdir -p /usr/local/lib/sekivm-test
