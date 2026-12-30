@@ -8,6 +8,7 @@ $ApFile = Join-Path $ApDir 'config.yml'
 # not the settings of the person whose machine this is
 $ApOldConfig = $env:SEKIMORE_VM_CONFIG
 $env:SEKIMORE_VM_CONFIG = Join-Path $ApDir 'settings.toml'
+[IO.File]::Delete($env:SEKIMORE_VM_CONFIG)   # what an earlier run, perhaps of another version, left
 
 # the whole version, as the command that is printed has it; status shows its first 12 digits
 function Ap-Id([string]$out) { if ($out -match '--id ([0-9a-f]{64})(\s|$)') { return $Matches[1] }; return 'none' }
