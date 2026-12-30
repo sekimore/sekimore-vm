@@ -5,17 +5,18 @@
 #
 #   bash test/walk/walk.sh [--work DIR]
 #
-# Each command runs with the environment a new terminal has after the exports below. Its disks go at the end.
+# Each command runs with the environment a new terminal has after the exports below. Its folder goes at the end, or with
+# --work only the disks in it. It is not the folder of accept-gw.sh, nor one with a person's zone.
 # shellcheck disable=SC2034,SC2154,SC2086,SC2016
 HERE=$(cd "$(dirname "$0")/../accept" && pwd)
 WALK=$(cd "$(dirname "$0")" && pwd)
-WORK=$HOME/.sekimore-vm-accept RESULTS=$HERE/results SELF=walk.sh TITLE="A first day with the zones, macOS"
-[ "${1:-}" != --work ] || WORK=$2
+WORK=$HOME/.sekimore-vm-walk RESULTS=$HERE/results SELF=walk.sh TITLE="A first day with the zones, macOS"
+OWN=1; [ "${1:-}" != --work ] || { WORK=$2; OWN=0; }
 DISKS=$WORK/vm-gw VMS="gw zone" SVM=
 # shellcheck source=SCRIPTDIR/../accept/lib.sh
 . "$HERE/lib.sh"
 verdict_of() { if [ "$1" = 0 ]; then echo PASS; else echo FAIL; fi; }
-at_finish() { [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; }
+at_finish() { [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED$OWN" != 01 ] || rm -rf "${WORK:?}"; }
 
 assert_host
 N=0
@@ -55,7 +56,7 @@ lookup() {
 }
 
 # 1. the images
-step images '' 'cd $VM && bash test/accept/accept-gw.sh --images-only' || finish 1
+step images '' 'cd $VM && bash test/accept/accept-gw.sh --images-only --work $W' || finish 1
 # its results are a part of this run's, and not the newest run
 _d=$(ls -d "$RESULTS"/*/ | tail -n 1); _d=${_d%/}; [ "$_d" = "$R" ] || mv "$_d" "$R/images"
 SVM=$REPO/target/release/sekimore-vm TOOL=$WORK/bin/sekivm-cable
