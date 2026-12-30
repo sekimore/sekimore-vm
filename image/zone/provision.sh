@@ -553,7 +553,7 @@ exec 8> "/run/sekivm/build-$c.lock"
 if [ -n "$cancel" ]; then
   if flock -n 8; then echo "no build of $c runs"; exit 1; fi
   [ -z "${1:-}" ] || [ "$1" = "$(cat "$d/owner" 2>/dev/null)" ] || { echo "another build of $c runs"; exit 1; }
-  touch "$d/cancel"; kill -TERM "$(cat "$d/pid")" 2>/dev/null || :
+  touch "$d/cancel"; kill -TERM "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null || :
   flock -w 60 8 || { echo "ERROR: the build of $c does not end" >&2; exit 1; }
   cat "$d/state"; exit 0
 fi
