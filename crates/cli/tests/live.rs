@@ -1,0 +1,619 @@
+//! The acceptance rows of `exec` and `shell`, on a machine whose VMs run (SEKIMORE_VM_HOME says
+//! where): the same on Windows and macOS. test/accept/enter.ps1 runs it and takes its lines:
+//!
+//! ```text
+//! cargo test -p sekimore-vm --test live -- --ignored --nocapture
+//! ROW enter.<step> PASS|FAIL|INFO <detail>
+//! ```
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+mod terminal;
+use terminal::{program, Terminal};
+
+struct Out {
+    code: Option<i32>,
+    out: Vec<u8>,
+    err: String,
+}
+
+impl Out {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.out).into_owned()
+    }
+    fn all(&self) -> String {
+        format!(
+            "exit {:?}, stdout {:?}, stderr {:?}",
+            self.code,
+            self.text(),
+            self.err
+        )
+    }
+}
+
+fn exec(args: &[&str], stdin: &[u8]) -> Out {
+    let mut c = Command::new(program())
+        .arg("exec")
+        .args(args)
+        .env("SVM_CANARY", "from-the-host")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut i, stdin) = (c.stdin.take().unwrap(), stdin.to_vec());
+    std::thread::spawn(move || i.write_all(&stdin));
+    let o = c.wait_with_output().unwrap();
+    Out {
+        code: o.status.code(),
+        out: o.stdout,
+        err: String::from_utf8_lossy(&o.stderr).into_owned(),
+    }
+}
+
+fn row(step: &str, r: Result<String, String>) {
+    let (word, d) = match &r {
+        Ok(d) => ("PASS", d),
+        Err(d) => ("FAIL", d),
+    };
+    let d: String = d.replace(char::is_control, " ").chars().take(700).collect();
+    println!("ROW enter.{step} {word} {d}");
+}
+
+fn check(ok: bool, d: String) -> Result<String, String> {
+    if ok {
+        Ok(d)
+    } else {
+        Err(d)
+    }
+}
+
+/// How many processes of the zone have `tag` in their command line. `[x]` keeps the search from
+/// finding itself.
+fn running(zone: &str, tag: &str) -> usize {
+    let p = format!("[{}]{}", &tag[..1], &tag[1..]);
+    let o = exec(&[zone, "--root", "--", "pgrep", "-fc", &p], b"");
+    o.text().trim().parse().unwrap_or(usize::MAX)
+}
+
+fn until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    false
+}
+
+fn streams(zone: &str) -> Result<String, String> {
+    let sh = "cat /etc/sekivm-container; id -un; id -nG; pwd; echo $HOME; echo oops >&2; exit 7";
+    let o = exec(&[zone, "--", "sh", "-c", sh], b"");
+    let t = o.text();
+    let l: Vec<&str> = t.lines().collect();
+    let ok = l.len() == 5
+        && [l[0], l[1], l[3], l[4]] == [zone, "dev", "/work", "/home/dev"]
+        && l[2].split(' ').any(|g| g == "docker")
+        && o.err == "oops\n"
+        && o.code == Some(7);
+    check(ok, o.all())
+}
+
+fn bytes() -> Result<String, String> {
+    // every byte, no pattern a transfer could hide behind; larger than all buffers on the way
+    let mut x = 1u32;
+    let data: Vec<u8> = (0..8 << 20)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        })
+        .collect();
+    let t = Instant::now();
+    let o = exec(&["sandbox", "--", "cat"], &data);
+    let s = t.elapsed().as_secs_f32();
+    let d = format!(
+        "{} of {} bytes back in {s:.1} s, exit {:?} {}",
+        o.out.len(),
+        data.len(),
+        o.code,
+        o.err
+    );
+    check(o.out == data && o.code == Some(0), d)
+}
+
+fn arguments() -> Result<String, String> {
+    let args = [
+        "a b",
+        "$HOME",
+        "",
+        "*",
+        "\"q\"",
+        "two\nlines",
+        "-n",
+        "--root",
+        "back\\",
+    ];
+    let o = exec(&[&["sandbox", "printf", "%s|"][..], &args].concat(), b"");
+    // and a command that begins with a dash is a command
+    let dash = exec(&["sandbox", "--", "--help"], b"");
+    check(
+        o.text() == args.join("|") + "|" && dash.code == Some(127),
+        format!("{}; -- --help: {}", o.all(), dash.all()),
+    )
+}
+
+/// 200 kB into the terminal at once: to a program that reads, and to one that does not and whose
+/// window is then closed. The way in works on.
+fn paste(home: &std::path::Path) -> Result<String, String> {
+    let text = "0123456789".repeat(20_000);
+    let sum = exec(&["sandbox", "--", "sha256sum"], text.as_bytes()).text();
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send("stty raw -echo; echo go-$((40+2)); head -c 200000 | sha256sum; stty sane\r");
+    t.see("go-42", 20)?;
+    t.send(&text);
+    t.see(&sum[..64], 60)?;
+    t.send("exit\r");
+    let code = t.exit_code(20);
+    let (started, gone) = unread(home, &text)?;
+    check(
+        code == Some(0) && started && gone,
+        format!("200000 bytes arrived unchanged; unread by sleep, the window closed: it ran {started}, ended {gone}"),
+    )
+}
+
+/// Closes the window while its program has not read what was typed: did it run, and end?
+fn unread(home: &std::path::Path, text: &str) -> Result<(bool, bool), String> {
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send("stty raw -echo; echo go-$((40+2)); sleep 4274\r");
+    t.see("go-42", 20)?;
+    t.send(text);
+    std::thread::sleep(Duration::from_secs(1));
+    let started = running("sandbox", "sleep 4274") == 1;
+    t.close();
+    let gone = until(20, || running("sandbox", "sleep 4274") == 0);
+    Ok((started, gone))
+}
+
+fn root() -> Result<String, String> {
+    let o = exec(
+        &[
+            "sandbox",
+            "--root",
+            "--",
+            "sh",
+            "-c",
+            "id -u; cat /proc/self/uid_map",
+        ],
+        b"",
+    );
+    // root of the container only: its uid 0 is another one outside
+    let t = o.text();
+    let mut w = t.split_whitespace();
+    let ok = w.next() == Some("0") && w.next() == Some("0") && w.next().is_some_and(|u| u != "0");
+    check(ok, o.all())
+}
+
+fn codes() -> Result<String, String> {
+    let c = |a: &[&str]| exec(&[&["sandbox", "--"], a].concat(), b"").code;
+    let got = [
+        c(&["true"]),
+        c(&["sh", "-c", "exit 255"]),
+        c(&["sh", "-c", "kill -9 $$"]),
+        c(&["/no/such"]),
+    ];
+    check(
+        got == [Some(0), Some(255), Some(137), Some(127)],
+        format!("exit 0, exit 255, killed by 9, no such program: {got:?}"),
+    )
+}
+
+/// The command ends with its client, also one that ignores the hang-up. It leaves nothing to
+/// clean up: what it starts ends within half a second.
+fn killed() -> Result<String, String> {
+    let sh = "trap '' HUP TERM INT; while :; do sleep 0.5; done # svm-4271";
+    let mut c = Command::new(program())
+        .args(["exec", "sandbox", "--", "sh", "-c", sh])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = until(20, || running("sandbox", "svm-4271") > 0);
+    let _ = c.kill();
+    let _ = c.wait();
+    let gone = until(20, || running("sandbox", "svm-4271") == 0);
+    check(
+        started && gone,
+        format!("the client killed: its command, which ignores the hang-up, ran {started}, ended {gone}"),
+    )
+}
+
+/// What a session shows the sandbox. The same two lists in the VM do show the way in: the control,
+/// which the script brings in SVM_VM_SEES.
+fn way_in() -> Result<String, String> {
+    let sh = "ls /proc/$$/fd | tr '\\n' ' '; echo; env | grep -c -e CANARY -e SSH -e SEKIMORE; \
+              grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'; \
+              grep -c /run/ /proc/net/unix; ps -eo args | grep -c '[s]ystemd'";
+    let o = exec(&["sandbox", "--root", "--", "sh", "-c", sh], b"");
+    let (t, vm) = (o.text(), std::env::var("SVM_VM_SEES").unwrap_or_default());
+    let l: Vec<&str> = t.lines().map(str::trim).collect();
+    let some = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0);
+    let vm: Vec<&str> = vm.split_whitespace().collect();
+    let ok = l.len() == 6
+        && l[..4] == ["0 1 2", "0", "0", "0"]
+        && some(l[4])
+        && some(l[5])
+        && vm.len() == 2
+        && vm.iter().all(|n| some(n));
+    check(
+        ok,
+        format!(
+            "in sandbox: descriptors, variables of the host, sockets and processes of the way in \
+             (want 0 1 2, 0, 0, 0), then all sockets and systemd's processes (some): {l:?}; the \
+             way in's in the VM (some): {vm:?} {}",
+            o.err
+        ),
+    )
+}
+
+fn shell(home: &std::path::Path) -> Result<String, String> {
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send("echo at $(stty size) $(id -un) $(tty) $TERM\r");
+    t.see("at 33 77 dev /dev/pts/", 20)?;
+    t.resize(40, 100);
+    std::thread::sleep(Duration::from_secs(1));
+    t.send("echo at $(stty size)\r");
+    t.see("at 40 100", 20)?;
+    t.send("sleep 4272\r");
+    std::thread::sleep(Duration::from_secs(1));
+    t.send("\x03");
+    t.send("echo code-$?-$((40+2))\r");
+    t.see("code-130-42", 20)?;
+    // the clipboard and the title: what comes out has no trace of them
+    t.send("printf 'A\\033]0;svm-%s\\007\\033]52;c;svm-%s\\007B-%s\\n' $((70+7)) $((80+8)) $((90+9))\r");
+    t.see("AB-99", 20)?;
+    let s = t.seen();
+    if s.contains("svm-77") || s.contains("svm-88") {
+        return Err(format!("the title or the clipboard went through: {s:?}"));
+    }
+    // the control: the same bytes uncleaned do show
+    let cmd = "printf 'A\\033]0;svm-%s\\007\\033]52;c;svm-%s\\007B-%s\\n' 77 88 99";
+    let raw = Terminal::start(home, &["exec", "sandbox", "--raw", "--", "sh", "-c", cmd]);
+    raw.see("svm-77", 20)
+        .map_err(|e| format!("no title without cleaning either: {e}"))?;
+    t.send("yes\r");
+    std::thread::sleep(Duration::from_secs(2));
+    let t0 = Instant::now();
+    t.send("\x03");
+    t.send("echo flood-$((1+1))\r");
+    t.see("flood-2", 60)?;
+    let flood = t0.elapsed().as_secs_f32();
+    t.send("exit 9\r");
+    let code = t.exit_code(20);
+    check(
+        code == Some(9) && t.at_rest(),
+        format!("a login shell of dev with the window's size, 33x77 then 40x100; Ctrl-C ends sleep (130), and a flood of output in {flood:.1} s; title and clipboard dropped, which --raw lets through; exit 9 comes back as {code:?}"),
+    )
+}
+
+fn closed(home: &std::path::Path) -> Result<String, String> {
+    let mut t = Terminal::start(home, &["shell", "trusted", "--root"]);
+    t.see("# ", 30)?;
+    t.send("sleep 4273\r");
+    let started = until(20, || running("trusted", "sleep 4273") == 1);
+    t.close();
+    let gone = until(20, || running("trusted", "sleep 4273") == 0);
+    check(
+        started && gone,
+        format!("the window closed while a program ran in trusted's shell: started {started}, ended {gone}"),
+    )
+}
+
+/// Stands in for ~/.ssh/config, which is not touched here.
+fn own_config(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("enter-ssh-config")
+}
+
+/// Sets SSH up with a person's configuration that says `more` after the Include line.
+fn ssh_set_up(home: &std::path::Path, more: &str) -> Result<(), String> {
+    let own = own_config(home);
+    std::fs::write(&own, "").map_err(|e| e.to_string())?;
+    let o = Command::new(program())
+        .args(["ssh-config", "--sandbox", "--file"])
+        .arg(&own)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let t = String::from_utf8_lossy(&o.stdout).into_owned();
+    let Some(line) = t.lines().find(|l| l.starts_with("  Include ")) else {
+        let e = String::from_utf8_lossy(&o.stderr).into_owned();
+        return Err(format!("no Include line: {t} {e}"));
+    };
+    std::fs::write(&own, format!("{line}\n{more}\n")).map_err(|e| e.to_string())
+}
+
+/// What the check refused, for a public log: the file is of a person's computer, so nothing but the
+/// names of options is said, and how many lines there were besides.
+fn options(err: &str) -> String {
+    let (mut names, mut others, mut in_list) = (Vec::new(), 0, false);
+    for l in err.lines().map(str::trim_end) {
+        if l.starts_with("sekimore-vm: ") && l.contains(" changes the connection to ") {
+            in_list = true;
+            continue;
+        }
+        in_list &= !l.starts_with("Put the Include line");
+        let word = l.strip_prefix("  ").and_then(|l| l.split(' ').next());
+        match word {
+            Some(w)
+                if in_list
+                    && !w.is_empty()
+                    && (w == "Match" || w.bytes().all(|b| b.is_ascii_lowercase())) =>
+            {
+                names.push(w)
+            }
+            _ => others += 1,
+        }
+    }
+    format!("refused {names:?}, {others} other lines")
+}
+
+#[test]
+fn nothing_of_a_persons_files_gets_into_the_row() {
+    let refused = "sekimore-vm: ssh-proxy: the ssh configuration changes the connection to sekimore-vm.sandbox:\r\n  \
+                   sendenv ALICE_CORP\r\n  Match exec \"corp\"   (/etc/ssh/alice-corp.conf line 3)\r\n\
+                   Put the Include line first in /home/alice/c, and keep what changes it from the zones:\r\n  \
+                   Host * !sekimore-vm.*                for: Host *\r\n";
+    for (err, want) in [
+        ("", "refused [], 0 other lines"),
+        (
+            "/etc/ssh/alice-corp.conf: line 3: Bad configuration option: x\n",
+            "refused [], 1 other lines",
+        ),
+        (
+            "alice@db.corp.example is here\n  alice\n",
+            "refused [], 2 other lines",
+        ),
+        (refused, "refused [\"sendenv\", \"Match\"], 2 other lines"),
+    ] {
+        assert_eq!(options(err), want);
+    }
+}
+
+/// The configuration that this system has for everybody passes the check of its own ssh.
+fn ssh_plain(home: &std::path::Path) -> Result<String, String> {
+    let system = match std::env::var("ProgramData") {
+        Ok(d) if cfg!(windows) => format!("{}/ssh/ssh_config", d.replace('\\', "/")),
+        _ => "/etc/ssh/ssh_config".into(),
+    };
+    let there = std::path::Path::new(&system).exists();
+    ssh_set_up(home, &format!("Include \"{system}\""))?;
+    let v = Command::new("ssh").arg("-V").output();
+    let v = v.map_or_else(
+        |e| e.to_string(),
+        |o| String::from_utf8_lossy(&o.stderr).trim().into(),
+    );
+    let o = ssh(home, &[], "sekimore-vm.sandbox", "echo in");
+    ssh_set_up(home, "")?;
+    check(
+        o.text() == "in\n" && o.code == Some(0),
+        format!(
+            "{v}, {system} there: {there}, exit {:?}, {}",
+            o.code,
+            options(&o.err)
+        ),
+    )
+}
+
+/// A person's `Host *` that would open a way back: no connection, and the reason.
+fn ssh_person(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    ssh_set_up(
+        home,
+        "Host *\n  RemoteForward 18272 127.0.0.1:9\n  SendEnv SVM_SECRET",
+    )?;
+    let bad = ssh(home, &[], h, "echo in");
+    ssh_set_up(
+        home,
+        "Host * !sekimore-vm.*\n  RemoteForward 18272 127.0.0.1:9",
+    )?;
+    let good = ssh(home, &[], h, "echo in");
+    let ok = bad.out.is_empty()
+        && bad.err.contains("remoteforward 18272")
+        && bad.err.contains("sendenv SVM_SECRET")
+        && good.text() == "in\n"
+        && good.code == Some(0);
+    check(
+        ok,
+        format!(
+            "with Host *: {}; with Host * !sekimore-vm.*: {}",
+            bad.all(),
+            good.all()
+        ),
+    )
+}
+
+fn ssh(home: &std::path::Path, args: &[&str], host: &str, cmd: &str) -> Out {
+    let o = Command::new("ssh")
+        .arg("-F")
+        .arg(own_config(home))
+        .args(args)
+        .args([host, cmd])
+        .stdin(Stdio::null())
+        .output();
+    match o {
+        Ok(o) => Out {
+            code: o.status.code(),
+            out: o.stdout,
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        },
+        Err(e) => Out {
+            code: None,
+            out: vec![],
+            err: format!("ssh: {e}"),
+        },
+    }
+}
+
+fn ssh_session(home: &std::path::Path, zone: &str) -> Result<String, String> {
+    let h = format!("sekimore-vm.{zone}");
+    let t = Instant::now();
+    let o = ssh(
+        home,
+        &[],
+        &h,
+        "cat /etc/sekivm-container; id -un; id -nG; echo oops >&2; exit 7",
+    );
+    let s = t.elapsed().as_secs_f32();
+    let t = o.text();
+    let l: Vec<&str> = t.lines().collect();
+    let ok = l.len() == 3
+        && l[..2] == [zone, "dev"]
+        && l[2].split(' ').any(|g| g == "docker")
+        && o.err == "oops\n"
+        && o.code == Some(7);
+    check(ok, format!("without a question, {s:.1} s: {}", o.all()))
+}
+
+/// GET / of a port of the zone through ssh's SOCKS port, as VS Code reaches its server.
+fn through_socks(socks: u16, port: u16) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", socks))?;
+    c.set_read_timeout(Some(Duration::from_secs(20)))?;
+    c.write_all(&[5, 1, 0])?;
+    let mut b = [0u8; 2];
+    c.read_exact(&mut b)?;
+    c.write_all(&[&[5, 1, 0, 1, 127, 0, 0, 1][..], &port.to_be_bytes()].concat())?;
+    let mut b = [0u8; 10];
+    c.read_exact(&mut b)?;
+    if b[1] != 0 {
+        return Err(std::io::Error::other(format!("SOCKS answer {}", b[1])));
+    }
+    c.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+    let mut s = String::new();
+    c.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// What VS Code does: starts a server that outlives the connection, and reaches it over another.
+fn ssh_editor(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    let start = "d=$(mktemp -d); echo svm-$((40+2)) > $d/index.html; cd $d; \
+                 setsid nohup timeout 90 python3 -m http.server 18271 --bind 127.0.0.1 >/dev/null 2>&1 < /dev/null & sleep 1; echo up";
+    let o = ssh(home, &[], h, start);
+    if o.text() != "up\n" {
+        return Err(format!("the server did not start: {}", o.all()));
+    }
+    let socks = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map_err(|e| e.to_string())?
+        .port();
+    let mut c = Command::new("ssh")
+        .arg("-F")
+        .arg(own_config(home))
+        .args(["-N", "-D", &format!("127.0.0.1:{socks}"), h])
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut got = String::new();
+    let ok = until(20, || {
+        got = through_socks(socks, 18271).unwrap_or_else(|e| e.to_string());
+        got.contains("svm-42")
+    });
+    let _ = c.kill();
+    let _ = c.wait();
+    check(
+        ok,
+        format!(
+            "a server started over one connection answers over the SOCKS port of the next: {got:?}"
+        ),
+    )
+}
+
+fn ssh_refused(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    let fail = [
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-R",
+        "127.0.0.1:18272:127.0.0.1:9",
+    ];
+    let r = ssh(home, &fail, h, "echo in");
+    let root = ssh(home, &["-l", "root"], h, "echo in");
+    let ok = r.out.is_empty()
+        && r.err.contains("forwarding failed")
+        && root.out.is_empty()
+        && root.err.contains("Permission denied");
+    check(
+        ok,
+        format!(
+            "a port of the zone to the host (-R): {}; root: {}",
+            r.all(),
+            root.all()
+        ),
+    )
+}
+
+/// For `enter.down`: Incus keeps the operation of such a session until the VM stops (Issue #128).
+#[test]
+#[ignore = "needs running VMs"]
+fn leftover() {
+    let home = PathBuf::from(std::env::var_os("SEKIMORE_VM_HOME").expect("SEKIMORE_VM_HOME"));
+    assert_eq!(
+        unread(&home, &"0123456789".repeat(20_000)),
+        Ok((true, true))
+    );
+}
+
+#[test]
+#[ignore = "needs running VMs"]
+fn rows() {
+    let home = PathBuf::from(std::env::var_os("SEKIMORE_VM_HOME").expect("SEKIMORE_VM_HOME"));
+    println!();
+    row("exec.sandbox", streams("sandbox"));
+    row("exec.trusted", streams("trusted"));
+    row("exec.bytes", bytes());
+    row("exec.arguments", arguments());
+    row("exec.codes", codes());
+    row("exec.root", root());
+    row("exec.killed", killed());
+    row("way-in", way_in());
+    row("shell", shell(&home));
+    row("shell.closed", closed(&home));
+    row("shell.paste", paste(&home));
+    if let Err(e) = ssh_set_up(&home, "") {
+        println!("ssh-config: {e}");
+    }
+    row("ssh.sandbox", ssh_session(&home, "sandbox"));
+    row("ssh.trusted", ssh_session(&home, "trusted"));
+    row("ssh.editor", ssh_editor(&home));
+    row("ssh.refused", ssh_refused(&home));
+    row("ssh.plain", ssh_plain(&home));
+    row("ssh.person", ssh_person(&home));
+    let gone = Command::new(program())
+        .args(["ssh-config", "--remove"])
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(own_config(&home));
+    let left = std::fs::read_dir(home.join("ssh")).map_or(0, |d| d.count());
+    row(
+        "ssh.removed",
+        check(gone.success() && left == 0, format!("files left: {left}")),
+    );
+    let mut ms: Vec<u128> = (0..7)
+        .map(|_| {
+            let t = Instant::now();
+            exec(&["sandbox", "--", "true"], b"");
+            t.elapsed().as_millis()
+        })
+        .collect();
+    ms.sort();
+    println!(
+        "ROW enter.time INFO exec sandbox -- true: median {} ms of {ms:?}",
+        ms[3]
+    );
+    println!("DONE");
+}

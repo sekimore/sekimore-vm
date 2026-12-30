@@ -15,6 +15,8 @@
 #   - everything a container needs at start is its config, not set at run time: the hooks that make
 #     its wire's eth0 with address and default route (raw.lxc), and /etc/resolv.conf in its root
 #     before its first start, so its dockerd starts with the gateway as DNS
+# And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
+# port and runs what the host asks for in the containers.
 # Disk: the pools and /work are loop files whose sizes, with a reserve for the VM, fit on the disk
 # (disk-room.sh). So none of them can take the space of another, or the VM's. A container that filled
 # its pool may not start again (Incus writes there at each start): pool-spare.sh lends it the rest.
@@ -64,7 +66,7 @@ for c in $CONTAINERS; do
   echo "CT=${c%%:*}" >> "/etc/sekivm/wire-$w.env"
 done
 
-pkgs="incus-base mmdebstrap btrfs-progs apparmor jq curl ca-certificates"
+pkgs="incus-base mmdebstrap btrfs-progs apparmor jq curl ca-certificates rustc"
 ok=
 for i in 1 2 3 4 5; do
   # shellcheck disable=SC2086 # a list of packages
@@ -106,7 +108,9 @@ done
 t_incus=$(date +%s)
 
 # the containers' image: Debian with systemd, docker, git, python3 and busybox-static (the rows'
-# probes and nested container), built here from Debian's archive for this VM's architecture. With
+# probes and nested container), sshd (never listening: sekimore-vm ssh-proxy starts one per
+# connection, with a host key of its own; no ban on logins while the container starts, so that an
+# editor is back at once), built here from Debian's archive for this VM's architecture. With
 # trixie-security and trixie-updates, for the build and in the container: mmdebstrap adds neither
 # when it is given a mirror
 img=/var/lib/sekivm-image
@@ -114,11 +118,12 @@ rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
-  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static \
+  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static,openssh-server \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
+  --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; mkdir -p "$1/etc/systemd/system-generators"; ln -s /dev/null "$1/etc/systemd/system-generators/systemd-ssh-generator"; ln -s /dev/null "$1/etc/tmpfiles.d/systemd-nologin.conf"; rm -f "$1"/etc/ssh/ssh_host_*' \
   --customize-hook='for n in trixie trixie-security trixie-updates; do chroot "$1" apt-cache policy | grep -q ",n=$n," || { echo "no $n among the package sources"; exit 1; }; done' \
   trixie "$img/rootfs.tar" \
   'deb http://deb.debian.org/debian trixie main' \
@@ -250,7 +255,7 @@ EOF
   # unpacking need
   incus init "$IMG" "$name" -s "$name" -c security.nesting=true \
     -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
-    -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false \
+    -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false -c boot.host_shutdown_timeout=25 \
     -c raw.apparmor="$VSOCK_AA" -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
     >/tmp/sekivm-init.err 2>&1 || fail "incus init $name: $(tail -n 1 /tmp/sekivm-init.err | cut -c1-160)"
   incus config device set "$name" root size="$CT_DISK" >/dev/null 2>/tmp/sekivm-quota.err \
@@ -406,6 +411,12 @@ EOF
   [ -z "$(ip -o link show type tun)" ] || fail "a TAP in the VM after $name stopped: $(ip -o link show type tun | head -n 1)"
   checks="$checks $name: eth0 $a$m, /work nosuid,nodev, vsock refused, dockerd up;"
 done
+
+# the guest agent, from the next boot on; the compiler was for it alone
+agent=$(dirname "$0")/agent.sh
+bash "$agent" build || fail "building the guest agent"
+DEBIAN_FRONTEND=noninteractive apt-get -q purge -y --autoremove rustc >/dev/null || fail "purging rustc"
+bash "$agent" install || fail "installing the guest agent"
 
 room=$(/usr/local/lib/sekivm/disk-room.sh) || fail "the disk is too small:$room"
 

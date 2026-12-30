@@ -1,0 +1,16 @@
+[package]
+name = "sekimore-vm-guest-agent"
+description = "The zone VM's side of the control channel: sessions in its containers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sekivm-agent"
+path = "src/main.rs"
+
+# Nothing but std: the zone VM's image builds it with Debian's rustc alone (image/zone/agent.sh)
+[dependencies]
+sekimore-vm-proto.workspace = true

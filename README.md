@@ -14,7 +14,8 @@ Work in progress.
 | `crates/api` | REST types (serde), shared with other clients |
 | `crates/approve` | the person's approval of a project's rules: key, approved copies, review. The CLI links it, the daemon does not; an orchestrator takes it over |
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
-| `crates/proto` | wire formats: the cable's frames, the control channel |
+| `crates/proto` | wire formats: the cable's frames, the control channel, sessions in the containers |
+| `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; built there with Debian's `rustc` |
 | `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream; not joined to the daemon yet |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
@@ -30,7 +31,26 @@ sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
+sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
+sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
 ```
+
+Both run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
+environment goes in except the terminal's kind.
+
+- What a container writes on your terminal is cleaned: no clipboard, no window title, no links.
+  `exec` on a terminal keeps text and colours only.
+- `exec --raw`, a pipe and a file get the exact bytes. So does what comes after the pipe:
+  `exec ... | less -R`, and `exec` over an `ssh` without a terminal, put them on your terminal
+  uncleaned.
+- A container can make its prompt look like your own. `shell` says on a line of its own which zone it
+  enters, and when it ended.
+- `exec` exits with the command's code; 125 is sekimore-vm's own failure.
+- A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
+  `docker run`) goes on until `down`.
+- `down` gives each container 25 s for a clean stop, then kills it: what was not written by then can be
+  lost. Docker's own limit is 10 s per container. A database that needs longer wants
+  `docker run --stop-timeout 20`, not much more.
 
 ## Rules
 
@@ -74,6 +94,96 @@ The approval key, the approved copies and their history are in `approvals/` of s
 (`SEKIMORE_VM_APPROVALS` for another one). No VM reaches it; any program of the same user does.
 Do not put it in a folder a zone can write to. On macOS and Linux a key that others can read is refused.
 
+### SSH, for VS Code Remote-SSH
+
+```
+sekimore-vm ssh-config --sandbox      # once; without --sandbox only trusted
+```
+
+Put the `Include` line it prints first in `~/.ssh/config`, then:
+
+```
+sekimore-vm ssh-config --check
+ssh sekimore-vm.sandbox               # VS Code: Remote-SSH: Connect to Host..., folder /work
+```
+
+- **VS Code in sandbox: the AI there can read and change your files and run programs on this computer.
+  No setting prevents it** ([Issue #44](https://github.com/sekimore/sekimore-vm/issues/44)).
+  `sekimore-vm shell sandbox` does not have this risk.
+- `ssh` in a terminal shows what the zone prints as it is: it can set the clipboard, for one. `shell` and
+  `exec` take that out.
+- **A `Host *` of yours acts on the zones too**: a `RemoteForward` in it would let the zone reach this
+  computer. `--check` and each connection ask `ssh -G`, and refuse with what is in the way. Write
+  `Host * !sekimore-vm.*` for `Host *`, and `Match host !sekimore-vm.*,* ...` for a `Match` on `command`,
+  `exec`, `sessiontype`, `user` or `tagged`: how those come out is only known when ssh connects.
+- Further `IdentityFile` lines may stay: ssh offers the zone no key but ours, which is ECDSA P-521. A key of
+  yours of that kind is refused, and one whose kind cannot be looked up: named with `%u` or `${HOME}`, or in an
+  old file format without its `.pub`.
+- The check cannot see: options on ssh's command line (`-R`, `-o`, `-F`); a connection that is open
+  already (`-S`); another `ssh` than the one in the `PATH`; an alias of yours with
+  `HostName sekimore-vm.sandbox`. `SendEnv` of `LANG`, `LC_*`, `COLORTERM` and `NO_COLOR` is let through, as
+  macOS and Debian set it for every host: put no secret into a variable of such a name.
+- VS Code with `remote.SSH.configFile`: `ssh-config --sandbox --file <that file>`, and the `Include` line
+  goes in there.
+- VS Code fetches its server and extensions from inside the zone. Either the zone's rules allow
+  `update.code.visualstudio.com`, `vscode.download.prss.microsoft.com`, `.vscode-cdn.net`,
+  `marketplace.visualstudio.com`, `.vscode-unpkg.net`, `.gallerycdn.vsassets.io` and
+  `.gallery.vsassets.io`; or VS Code's settings have the computer fetch them:
+  `"remote.SSH.localServerDownload": "always"`, `"remote.downloadExtensionsLocally": true`. Neither has been
+  tried with VS Code yet.
+- Windows: with the `ssh` that comes with Windows. Git's own may not find the included file.
+- Nothing listens: `ssh` runs `sekimore-vm ssh-proxy`, which starts an `sshd` in the container for
+  this connection. The key is for this alone, the host key is checked without a question.
+- Forwarding goes from the host into the container only. No agent, no X11, no `-R`.
+- After the container or the VM started again, connect again (VS Code: *Reload Window*). After a
+  `down`, `sekimore-vm up` first: a connection starts no VM.
+- `sekimore-vm ssh-config --remove` deletes the key and the configuration. The `Include` line does
+  nothing then.
+
+### Sizes
+
+The zone VM gets half of the computer's memory (32 GiB at most; three eighths of less than 24 GiB), all
+CPUs but two, and a disk that may grow to 160 GiB (less on a small disk: two fifths of it, and half of what
+is free when the VM first starts, at most). Most of it is the sandbox's. `status` shows it,
+`status -v` with the containers' parts.
+
+| Memory of the computer | zone VM | sandbox | trusted |
+|---|---|---|---|
+| 16 GiB | 6 GiB | 4.0 GiB | 0.9 GiB |
+| 32 GiB | 16 GiB | 13.2 GiB | 1.5 GiB |
+| 64 GiB | 32 GiB | 27.9 GiB | 2.5 GiB |
+
+The gw VM has 2 GiB more. Of 160 GiB of disk, sandbox may use 83, `/work` 51, trusted 16.
+
+**The computer gets the memory back only at `down`.** What the VM has used once stays with it, also when
+the work in it is over. If you need more of it for other programs, give the VM less: `memory` below.
+
+Other sizes go into the settings file; what you leave out is worked out from the rest:
+
+```toml
+[vm]
+memory = "12G"
+cpus = 8
+disk = "300G"
+work = "100G"         # /work, which both containers have
+
+[vm.sandbox]          # also [vm.trusted]
+memory = "10G"
+cpus = 6
+disk = "150G"         # its root, home and nested containers
+```
+
+- `up` puts the approved rules in force first and returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
+  VMs keep running.
+- They count from the zone VM's next start (`down`, then `up`). An existing disk grows, nothing in it is lost.
+- A disk does not shrink: `up` refuses a smaller one and starts nothing.
+- The disk is a sparse file and takes space only as it fills. When the computer itself has little left,
+  `up` and `status` say so.
+- A backup or copy program that does not know sparse files writes the disk's full size, up to 160 GiB: leave
+  the VMs' disks out of the backup.
+- The containers' parts always fit in the VM together with what it needs itself: a container that uses all
+  of its own cannot take the other's.
+
 Checks on Linux:
 
 ```
@@ -81,6 +191,34 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## Signed commits
+
+Not usable yet: the gw VM's part, in its image and in sekimore-gw, is still to come.
+
+A zone can have git sign commits and tags with your SSH key, which stays in your ssh-agent. It is
+off until you name the key when the daemon starts:
+
+```
+ssh-keygen -lf ~/.ssh/id_ed25519.pub    # the fingerprint, SHA256:...
+SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
+```
+
+- Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
+- Only signatures of git with this one key: no login, no other key, no list of them.
+- Nobody sees what is signed, only its hash. Code in the zone can have any commit or tag signed in
+  your name. Best use a key for this alone.
+- `sekimore-vm status` says whether it is on and, if no signature can be given now, why.
+- `log/daemon.log` has a line with the hash for each signature. If it cannot be written, there is
+  no signature.
+- After 10,000 signatures in the 24 hours from the first one it stops, for all zones: no person makes
+  as many. `sekimore-vm status` says so. Look at the log, which has every hash and the time. If those
+  are not yours, something in a zone or in the gw VM asked for them: take the key out of the agent
+  (`ssh-add -d`) and make the VMs anew before you go on. `sekimore-vm down` and `up` lifts the stop, or
+  the end of the 24 hours.
+- With `ssh-add -c` the agent asks you each time. It cannot tell which zone asks or for what, and
+  after a yes the next question can come at once. While a question is open, your own programs wait
+  for the agent too.
 
 ## Spikes
 

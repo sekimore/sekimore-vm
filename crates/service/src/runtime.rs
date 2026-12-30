@@ -7,11 +7,11 @@
 //! after a poweroff or a crash) while the other VM and the relays keep running.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
+    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus, ZoneSizes,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::{is_newer, Boot};
@@ -20,7 +20,18 @@ use sekimore_vm_vmm::{Verified, VmSpec};
 use crate::config::{VMS, WIRES};
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
+use crate::signing::Signing;
+use crate::sizes;
+use crate::sock::Stream;
 use crate::state::{next, Event};
+
+/// Incus's start, the containers' start, then pools that grow while their files move.
+const SIZES_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// For each container, from the request on.
+const READY_LIMIT: Duration = Duration::from_secs(120);
+/// The script's last look at each container comes on top.
+const READY_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -43,11 +54,21 @@ mod gateway;
 pub trait Api: Send + Sync {
     fn status(&self) -> Status;
     fn up(&self) -> Result<Status, ApiError>;
+    /// Waits until the containers can be used; one that cannot in time is in `not_ready`.
+    fn ready(&self) -> Status;
     fn down(&self) -> Result<Status, ApiError>;
     /// Powers `vm` off when it runs and boots it again. The other VM and the relays keep
     /// running, so it needs them up.
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
         Err(ApiError::Failed(format!("restart {vm}: not supported")))
+    }
+    /// A new connection to the zone VM's control port, for a session ([`crate::enter`]).
+    fn open_zone(&self) -> Result<Stream, ApiError> {
+        Err(ApiError::Failed("no zone VM".into()))
+    }
+    /// The same for the gw VM, for the stream of signatures ([`crate::signing`]).
+    fn open_gw(&self) -> Result<Stream, ApiError> {
+        Err(ApiError::Failed("no gw VM".into()))
     }
     /// Passes one request on to sekimore-gw's API in the running gw VM.
     fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
@@ -169,6 +190,10 @@ struct Inner {
     vms: Vec<Vm>,
     relays: Vec<Option<Box<dyn Relay>>>,
     verified: Option<Verified>,
+    /// What the running zone VM was asked to be, and what it is.
+    sizes: Option<(ZoneSizes, ZoneSizes)>,
+    /// What its start had to say.
+    notes: Vec<String>,
 }
 
 pub struct Service<H: Host> {
@@ -177,6 +202,7 @@ pub struct Service<H: Host> {
     inner: Mutex<Inner>,
     exit: AtomicBool,
     info: DaemonInfo,
+    signing: Arc<Signing>,
 }
 
 impl<H: Host> Service<H> {
@@ -196,6 +222,7 @@ impl<H: Host> Service<H> {
             version: env!("CARGO_PKG_VERSION").into(),
             openvmm_commit: host.vmm_commit(),
             vmm: host.vmm_describe(),
+            signing: Default::default(),
         };
         Service {
             host,
@@ -205,10 +232,19 @@ impl<H: Host> Service<H> {
                 vms,
                 relays: WIRES.iter().map(|_| None).collect(),
                 verified: None,
+                sizes: None,
+                notes: Vec::new(),
             }),
             exit: AtomicBool::new(false),
             info,
+            signing: Arc::default(),
         }
+    }
+
+    /// What `status` says of signatures.
+    pub fn with_signing(mut self, signing: Arc<Signing>) -> Self {
+        self.signing = signing;
+        self
     }
 
     /// `down` finished: the daemon should exit once it has answered.
@@ -241,8 +277,17 @@ impl<H: Host> Service<H> {
         let verified = self.host.verify()?;
         // a VMM left by a daemon that was killed is still ending: its sockets and disk first
         let specs: Vec<VmSpec> = self.lock().vms.iter().map(|v| v.spec.clone()).collect();
+        let sizes = self.host.sizes()?;
         for s in &specs {
             self.host.wait_free(s)?;
+        }
+        if let Some(s) = &sizes {
+            self.host.fit_disk(s)?;
+            let mut g = self.lock();
+            if let Some(vm) = g.vms.iter_mut().find(|v| v.name == "zone") {
+                vm.spec.mem = format!("{}M", s.memory_mib);
+                vm.spec.cpus = s.cpus;
+            }
         }
         self.host
             .clean()
@@ -261,7 +306,86 @@ impl<H: Host> Service<H> {
             }
             g.verified = Some(verified);
         }
-        self.wait_ctl(None)
+        self.wait_ctl(None)?;
+        sizes.map_or(Ok(()), |s| self.apply_sizes(s))
+    }
+
+    /// Gives the containers in the zone VM that just started their parts. An error when a limit
+    /// is not in force: one container could take what is the other's.
+    fn apply_sizes(&self, want: ZoneSizes) -> Result<(), String> {
+        let (out, code) = self
+            .host
+            .exec("zone", &sizes::script(&want), SIZES_TIMEOUT)
+            .map_err(|e| format!("the containers' sizes: {e}"))?;
+        if code != 0 {
+            let out: String = out
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .collect();
+            return Err(format!(
+                "the containers' limits are not in force: {}",
+                out.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        }
+        let (is, mut notes) = sizes::applied(&want, &out);
+        if let Err(e) = self.host.remember(&is) {
+            notes.push(format!("the zone VM's sizes were not kept: {e}"));
+        }
+        let mut g = self.lock();
+        g.sizes = Some((want, is));
+        g.notes = notes;
+        Ok(())
+    }
+
+    /// The status once the containers can be used. One that cannot in time is said, not an
+    /// error: the VMs keep running, so a person can look into it.
+    fn when_ready(&self) -> Status {
+        let not_ready =
+            match self
+                .host
+                .exec("zone", &sizes::ready_script(READY_LIMIT), READY_TIMEOUT)
+            {
+                Ok((out, 0)) => sizes::not_ready(&out),
+                Ok((_, code)) => vec![format!("the containers were not asked: exit {code}")],
+                Err(e) => vec![format!("the containers were not asked: {e}")],
+            };
+        Status {
+            not_ready,
+            ..self.status()
+        }
+    }
+
+    /// The sizes and what is to be said of them, for the status.
+    fn sizes_now(&self) -> (Option<ZoneSizes>, Vec<String>) {
+        let (now, mut notes) = {
+            let g = self.lock();
+            (g.sizes.clone(), g.notes.clone())
+        };
+        let next = self.host.sizes();
+        let sizes = match (now, next) {
+            (Some((asked, is)), Ok(Some(next))) => {
+                if next != asked {
+                    notes.push(format!(
+                        "the settings ask for {} at the zone VM's next start: down, then up",
+                        sizes::summary(&next)
+                    ));
+                }
+                Some(is)
+            }
+            (Some((_, is)), Ok(None)) => Some(is),
+            (now, Err(e)) => {
+                notes.push(format!("the next up will refuse the settings: {e}"));
+                now.map(|(_, is)| is)
+            }
+            (None, Ok(next)) => next,
+        };
+        if let Some(n) = sizes
+            .as_ref()
+            .and_then(|s| self.host.space_note(s.disk_mib))
+        {
+            notes.push(n);
+        }
+        (sizes, notes)
     }
 
     /// Waits until every starting VM (`only`: that one) answers on its control channel; an error
@@ -342,12 +466,14 @@ impl<H: Host> Service<H> {
                 .host
                 .exec(name, "systemctl poweroff", Duration::from_secs(10));
         }
+        let mut forced = Vec::new();
         if !running.is_empty() {
             self.wait_exit(self.timing.poweroff);
             {
                 let mut g = self.lock();
                 for vm in g.vms.iter_mut() {
                     if let Some(p) = vm.proc.as_mut() {
+                        forced.push(vm.name);
                         let _ = p.quit();
                     }
                 }
@@ -368,6 +494,9 @@ impl<H: Host> Service<H> {
             } else {
                 VmState::Stopped
             };
+            if mark_stopped && forced.contains(&vm.name) {
+                vm.error = Some(self.by_force());
+            }
         }
         for r in g.relays.iter_mut() {
             if let Some(mut r) = r.take() {
@@ -375,17 +504,27 @@ impl<H: Host> Service<H> {
             }
         }
         g.verified = None;
+        g.sizes = None;
+        g.notes.clear();
         drop(g);
         let _ = self.host.clean();
     }
 
+    fn by_force(&self) -> String {
+        format!(
+            "did not power off within {} s: stopped by force; what it had not written may be lost",
+            self.timing.poweroff.as_secs()
+        )
+    }
+
     /// Powers the VM at `i` off (poweroff, then quit, then kill), as `tear_down` does for all.
-    fn stop_one(&self, i: usize) {
+    /// `true`: it did not power off by itself.
+    fn stop_one(&self, i: usize) -> bool {
         let name = {
             let mut g = self.lock();
             let vm = &mut g.vms[i];
             if vm.proc.is_none() {
-                return;
+                return false;
             }
             vm.on(Event::Stop);
             vm.name
@@ -399,11 +538,11 @@ impl<H: Host> Service<H> {
                 let mut g = self.lock();
                 let vm = &mut g.vms[i];
                 match vm.proc.as_mut().map(|p| p.try_wait()) {
-                    None => return,
+                    None => return step > 0,
                     Some(Ok(Some(_))) => {
                         vm.proc = None;
                         vm.on(Event::Exited);
-                        return;
+                        return step > 0;
                     }
                     _ => {}
                 }
@@ -425,11 +564,12 @@ impl<H: Host> Service<H> {
             let _ = p.kill();
             vm.on(Event::Exited);
         }
+        true
     }
 
     /// `Err((false, why))`: refused, nothing was touched; `Err((true, why))`: the VM did not
-    /// come back.
-    fn restart_vm(&self, vm: &str) -> Result<(), (bool, String)> {
+    /// come back. `Ok(true)`: it runs again, but had to be stopped by force before.
+    fn restart_vm(&self, vm: &str) -> Result<bool, (bool, String)> {
         let i = {
             let mut g = self.lock();
             for v in g.vms.iter_mut() {
@@ -461,7 +601,7 @@ impl<H: Host> Service<H> {
         let spec = self.lock().vms[i].spec.clone();
         // a VM whose next boot cannot be prepared is left running
         let direct = self.host.prepare_boot(&spec).map_err(|e| (false, e))?;
-        self.stop_one(i);
+        let forced = self.stop_one(i);
         // the VMM that just exited may still hold the VM (vfkit's disk lock)
         self.host.wait_free(&spec).map_err(|e| (true, e))?;
         self.host
@@ -487,7 +627,18 @@ impl<H: Host> Service<H> {
             v.proc = Some(p);
         }
         let name = self.lock().vms[i].name;
-        self.wait_ctl(Some(name)).map_err(|e| (true, e))
+        self.wait_ctl(Some(name)).map_err(|e| (true, e))?;
+        Ok(forced)
+    }
+
+    fn open(&self, vm: &str) -> Result<Stream, ApiError> {
+        let up = |v: &Vm| v.name == vm && v.state == VmState::Running;
+        if !self.lock().vms.iter().any(up) {
+            return Err(ApiError::Busy(format!(
+                "the {vm} VM does not run: sekimore-vm up starts it"
+            )));
+        }
+        self.host.open(vm).map_err(ApiError::Failed)
     }
 
     /// Waits until every VMM has exited, or `d`.
@@ -578,10 +729,17 @@ impl<H: Host> Api for Service<H> {
             .zip(relays)
             .map(|(w, st)| relay::wire_status(w.name, w.port, st.is_some(), st.as_ref()))
             .collect();
+        let (sizes, notes) = self.sizes_now();
         Status {
-            daemon: Some(self.info.clone()),
+            daemon: Some(DaemonInfo {
+                signing: self.signing.status(),
+                ..self.info.clone()
+            }),
             vms,
             wires,
+            sizes,
+            notes,
+            not_ready: Vec::new(),
         }
     }
 
@@ -633,6 +791,10 @@ impl<H: Host> Api for Service<H> {
         r.map(|_| self.status()).map_err(ApiError::Failed)
     }
 
+    fn ready(&self) -> Status {
+        self.when_ready()
+    }
+
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
         drop(self.claim()?);
         let release = self.release_on_drop();
@@ -648,8 +810,21 @@ impl<H: Host> Api for Service<H> {
             }
         }
         drop(release);
-        r.map(|_| self.status())
-            .map_err(|(_, e)| ApiError::Failed(e))
+        let forced = r.map_err(|(_, e)| ApiError::Failed(e))?;
+        let mut st = self.status();
+        // in this answer only: the VM that runs now has no fault
+        if let Some(v) = st.vms.iter_mut().find(|v| forced && v.name == vm) {
+            v.error = Some(format!("before the restart it {}", self.by_force()));
+        }
+        Ok(st)
+    }
+
+    fn open_zone(&self) -> Result<Stream, ApiError> {
+        self.open("zone")
+    }
+
+    fn open_gw(&self) -> Result<Stream, ApiError> {
+        self.open("gw")
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
