@@ -332,8 +332,8 @@ struct Asked {
     q: Question,
     changes: Changes,
     since: Instant,
-    /// It is what an answer left open: that is asked however few they are, once. A log that is
-    /// written all the time would keep the folder waiting for ever otherwise.
+    /// Asked only because an answer left it open, though it is few. When it changes once more it is
+    /// a change like any other: a log that is written all the time does not keep the folder waiting.
     rest: bool,
 }
 
@@ -343,8 +343,6 @@ struct Given {
     changes: Changes,
     /// It has begun, and some of it was still to be done.
     any: bool,
-    /// What it leaves open is asked.
-    asks: bool,
 }
 
 impl Given {
@@ -543,18 +541,17 @@ impl Folder {
                 Err(e) => Err(e),
             };
             let r = r.and_then(|l| self.session(l));
-            {
-                let mut c = self.handle.lock();
-                (c.remote, c.waits) = (None, None);
-            }
+            let mut c = self.handle.lock();
+            // both at once: in between it would be "synced"
+            (c.remote, c.waits) = (None, None);
             if let Err(Broken(why)) = r {
                 self.broken = Some(why.clone());
-                let mut c = self.handle.lock();
                 if c.status.state != State::Failed {
                     c.status.state = State::Waiting;
                     c.status.error = Some(shown(&why));
                 }
             }
+            drop(c);
             if !self.handle.sleep(self.opts.retry) {
                 break;
             }
@@ -823,14 +820,15 @@ impl Folder {
                 })
             });
             let heard = Self::listing(conn, vm, changed, limits);
-            self.handle.waits(Some((began, "the host's folder")));
+            if heard.is_ok() {
+                self.handle.waits(Some((began, "the host's folder")));
+            }
             (
                 mine.join()
                     .unwrap_or_else(|_| Err(io::Error::other("the scan failed"))),
                 heard,
             )
         });
-        self.handle.waits(None);
         let host = host.map(|d| {
             let any = !d.set.is_empty() || !d.gone.is_empty();
             if !d.gone.is_empty() {
@@ -848,6 +846,7 @@ impl Folder {
             self.dirty = true; // also when the other side's listing did not get here
         }
         let heard = heard?;
+        self.handle.waits(None);
         let worked = began.elapsed();
         self.missed = heard.missed || self.tree.missed;
         match (host, &heard.failed) {
@@ -903,7 +902,6 @@ impl Folder {
             answer: a,
             changes: q.changes,
             any: false,
-            asks: !q.rest,
         });
         true
     }
@@ -1096,7 +1094,7 @@ impl Folder {
             }
         }
         for (p, k) in agreed {
-            self.base.set(&p, k, By::Host);
+            self.base.agree(&p, k);
         }
         clash.extend(self.in_the_way(&acts));
         if !clash.is_empty() {
@@ -1218,11 +1216,8 @@ impl Folder {
             self.next_due = Some(self.next_due.map_or(t, |d| d.min(t)));
         }
         let pending = left.len() + changing.len() + held;
-        // What was written has been in no listing yet: it is compared once more, and nothing is
-        // said to be the same before that.
-        if let Some(c) = &mut self.changed {
-            c.extend(self.done.iter().cloned());
-        }
+        // What was written has been in no listing yet: it is compared once more, as it is in
+        // `since`, and nothing is said to be the same before that. No notice may come of it.
         if !self.done.is_empty() {
             self.next_due = Some(now);
         }
@@ -1372,13 +1367,14 @@ impl Folder {
             .map(|(p, r)| cost(p, r.size))
             .sum();
         let history_full = need > 0 && !self.tree.history.fits(need);
-        let left = self.given.as_ref().is_some_and(|g| !g.any && g.asks);
+        let left = self.given.as_ref().is_some_and(|g| !g.any);
         let stands = |a: &&Act| {
             let asked = self.asked.as_ref().filter(|q| q.rest);
             asked.is_some_and(|q| q.changes.get(&(a.side, a.path.clone())) == Some(&a.new))
         };
         let rest = hits.iter().filter(open).any(|a| left || stands(a));
-        if most <= self.opts.mass && !share && !all_gone && !history_full && !unknown && !rest {
+        let few = most <= self.opts.mass && !share && !all_gone && !history_full && !unknown;
+        if few && !rest {
             let undone = self.asked.take(); // by whoever did it
             self.no_longer_shown(undone);
             return None;
@@ -1415,7 +1411,7 @@ impl Folder {
             q,
             changes,
             since: Instant::now(),
-            rest,
+            rest: few,
         });
         self.no_longer_shown(before);
         Some(held)

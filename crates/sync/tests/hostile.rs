@@ -687,11 +687,38 @@ fn a_file_that_always_changes_gives_the_host_pauses() {
     );
 }
 
+/// Neither side gives a notice of what the sync wrote there, and the next look at everything is far
+/// away. It is looked at again all the same, and "synced" said.
+#[test]
+fn what_was_written_is_looked_at_soon() {
+    let h = Host::new();
+    let far = Duration::from_secs(3600);
+    let o = Options {
+        poll: far,
+        poll_max: far,
+        interval: far,
+        ..opts()
+    };
+    let mut honest = guest(vec![]);
+    h.run(
+        o,
+        |s| s.state == State::Synced && s.synced == 1,
+        0,
+        Box::new(move |c, m| match m {
+            Msg::Wait { ms } => {
+                c.recv_until(Instant::now() + Duration::from_millis(ms))?;
+                c.send(&Msg::Waited { watching: true })
+            }
+            m => honest(c, m),
+        }),
+    );
+}
+
 /// What the person had is counted, whoever wrote it last and whatever the zone has added: rubbish,
 /// new versions, or other files under the same names.
 #[test]
 fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
-    for how in ["added", "rewrote", "made anew"] {
+    for how in ["added", "rewrote", "made anew", "another disk"] {
         let h = Host::new();
         let n = 60;
         let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
@@ -699,7 +726,7 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
             fs::write(h.folder.join(p), format!("mine {p}")).unwrap();
         }
         let mut honest = guest(vec![]);
-        let (mut had, mut step, mut steady) = (0, 0, 0);
+        let (mut had, mut step, mut steady, mut relisted) = (0, 0, 0, false);
         let all = names.clone();
         h.run(
             opts(),
@@ -716,6 +743,29 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
                         }
                         return c.flush();
                     }
+                    // the same files, on a disk that calls itself another one
+                    Msg::Hello { .. } if step > 1 => {
+                        relisted = true;
+                        return c.send(&Msg::Welcome {
+                            protocol: PROTOCOL,
+                            tree: "another".into(),
+                        });
+                    }
+                    Msg::Scan { .. } if std::mem::take(&mut relisted) => {
+                        let junk = (0..400).map(|i| (format!("junk{i}"), file(b"evil")));
+                        let mine = all
+                            .iter()
+                            .map(|p| (p.clone(), file(format!("mine {p}").as_bytes())));
+                        let set = junk.chain(mine).chain([("mine".into(), file(b"mine"))]);
+                        return c.send(&Msg::Listing {
+                            now: i64::MAX,
+                            set: set.collect(),
+                            gone: vec![],
+                            odd: vec![],
+                            missed: false,
+                            more: false,
+                        });
+                    }
                     Msg::Scan { .. } if had > n => {
                         // each step once the one before is done: nothing was asked for some rounds
                         steady += 1;
@@ -731,6 +781,9 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
                                     set = (0..400)
                                         .map(|i| (format!("junk{i}"), file(b"evil")))
                                         .collect();
+                                }
+                                ("another disk", 2) => {
+                                    return Err(io::Error::other("the other disk"))
                                 }
                                 ("rewrote", 2) => set = all.iter().map(evil).collect(),
                                 // few enough at a time, and back under the same names
@@ -775,14 +828,16 @@ fn a_question_that_moves_can_be_answered() {
             fs::write(h.folder.join(format!("f{i:03}")), format!("mine {i}")).unwrap();
         }
         let mut honest = guest(vec![]);
-        let (mut had, mut scans) = (0, 0);
+        let (mut had, mut scans, mut back) = (0, 0, Vec::new());
         let read = std::cell::RefCell::new(None::<(Instant, String)>);
         let taken = std::cell::Cell::new(0);
+        let answered = std::cell::RefCell::new(String::new());
         h.run(
             opts(),
             |s| {
                 let mut read = read.borrow_mut();
-                if let (Some(q), None) = (&s.question, &*read) {
+                let new = |q: &&Question| *answered.borrow() != q.id;
+                if let (Some(q), None) = (s.question.as_ref().filter(new), &*read) {
                     *read = Some((Instant::now(), q.id.clone()));
                 }
                 // somebody who reads for longer than the question stays the same
@@ -791,21 +846,32 @@ fn a_question_that_moves_can_be_answered() {
                     let r = h.handle.lock().unwrap().as_ref().unwrap().answer(id, answer);
                     r.expect("the question that was shown");
                     taken.set(taken.get() + 1);
+                    answered.replace(id.clone());
                     *read = None;
                 }
                 let mine = (1..n).filter(|i| h.folder.join(format!("f{i:03}")).exists());
                 let mine = mine.count();
-                match answer {
+                // the one that goes on changing is asked about once more, and not for ever
+                taken.get() > 0 && s.question.is_none() && match answer {
                     Answer::Apply => mine == 0,
                     Answer::Restore => h.asked.lock().unwrap().iter().any(
-                        |m| matches!(m, Msg::Put { files } if files.iter().any(|f| f.path == "f123") && taken.get() > 0),
+                        |m| matches!(m, Msg::Put { files } if files.iter().any(|f| f.path == "f123")),
                     ),
                 }
             },
             5,
             Box::new(move |c, m| {
                 match &m {
-                    Msg::Put { files } => had += files.len(),
+                    Msg::Put { files } => {
+                        had += files.len();
+                        if scans > 8 {
+                            // it was put back, and is there
+                            back.extend(files.iter().map(|f| {
+                                let c = format!("mine {}", f.path[1..].parse::<u32>().unwrap());
+                                (f.path.clone(), file(c.as_bytes()))
+                            }));
+                        }
+                    }
                     Msg::Scan { .. } if had > n => {
                         scans += 1;
                         if scans < 3 {
@@ -814,10 +880,10 @@ fn a_question_that_moves_can_be_answered() {
                         let all = (1..n).map(|i| format!("f{i:03}"));
                         let gone = if scans == 8 { all.collect() } else { vec![] };
                         let moving = format!("version {scans}");
-                        let set = match scans > 8 {
-                            true => vec![("f000".to_owned(), file(moving.as_bytes()))],
-                            false => vec![],
-                        };
+                        let mut set = std::mem::take(&mut back);
+                        if scans > 8 {
+                            set.push(("f000".to_owned(), file(moving.as_bytes())));
+                        }
                         return c.send(&Msg::Listing {
                             now: i64::MAX,
                             set,
