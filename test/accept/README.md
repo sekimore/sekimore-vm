@@ -24,7 +24,7 @@ What it does:
 2. Disks: the spike's seed method. Each disk is a sparse copy of Debian 13 genericcloud, with a cloud-init seed and one provisioning boot.
    - Wire a uses vsock 1024 and wire b uses 1026.
    - The control channel uses 1025.
-   - The disks are reused; `-Reprovision` redoes them. So does a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
+   - The disks are reused; `-Reprovision` redoes them. In `accept-gw` a finished zone disk whose recipe has changed is redone only with it: without, the script refuses (Issue #148). `-RedoChanged`, for the runner only, redoes it too. Another reason to redo them: a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
    - Disks provisioned before the cable keepalives (PR #64) carry a forwarder that takes the relay's keepalives for bad frames: run once with `-Reprovision`.
 3. `sekimore-vm up`, `status` and `down`, with the checks below.
 
@@ -128,6 +128,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.approve` | the version shown, given by its id, is in force in the running gw VM: sandbox gets the common host only, trusted also its own |
 | `rules.open.taken-away`, `rules.open.withdraw` | connections that are open when the rules change: an approval that takes a host away cuts the one to it within 2 s and leaves those still allowed, a withdrawal cuts both zones' (the gw VM's own to the same servers go on, and the gateway is the same process) |
 | `rules.request` | a later edit of the file opens nothing; `status` says that it waits |
+| `rules.restart-gw.first` | right after `restart gw` returned, the first DNS query of each zone is answered (Issue #138); with the times at which the gw VM's forwarders were connected |
 | `rules.restart-gw`, `rules.gateway-crash` | after `restart gw` the approved version is in force again without a question; after a crash of the service the zones are closed, `status` says so, `up` brings it back |
 | `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
 | `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
@@ -135,7 +136,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
-| `sizes.default`, `sizes.default.net` | a copy of the same disks started without settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
+| `sizes.keep` | on a copy of the disks, the sizes gone from the settings: the disk and its parts stay as they are, memory follows the default, files are there |
+| `sizes.no-record` | the same with the disk's record gone: nothing grows, and `up` says what to write to make it larger |
+| `sizes.no-file` | `SEKIMORE_VM_CONFIG` names a file that is not there: `up` refuses and no VM starts |
+| `sizes.default`, `sizes.default.net` | the same copy marked as new, as the image build leaves it, and without sizes in the settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
 | `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
 | `sizes.both-full` | with the defaults, sandbox and trusted at their memory limits at the same time, then over them: each is stopped by its own limit, the VM as a whole does not run out of memory, sandbox has its network after it |
 | `sizes.again` | `down` and `up` twice more: the same sizes, no note |
@@ -325,7 +329,7 @@ python3 test/accept/ctl.py $W/home/run/zone.sock 120 'systemctl is-system-runnin
 target/release/sekimore-vm down
 ```
 
-The first command makes the images and starts nothing. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
+The first command makes the images and starts nothing. After a `git pull` it refuses when the zone's image has changed: a new one deletes everything in the zone (Issue #148). Take your work out, then `--reprovision`. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
 
 ### On the self-hosted runner (`mac-accept` workflow)
 

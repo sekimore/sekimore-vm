@@ -192,6 +192,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     // read once: from here on only these bytes
     let req = Request::read(&file).map_err(|e| format!("{}: {e}", shown(&file)))?;
     let version = req.version();
+    paths.check_settings()?;
     let settings = settings::load(&paths.settings)?;
     let gw = Rest(paths);
     // a copy that is damaged or gone is nothing to compare with: all of the file is new then
