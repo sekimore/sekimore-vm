@@ -22,11 +22,24 @@ CABLE_RESTART_MAX=${CABLE_RESTART_MAX:-10}
 # relay.restart.reconnect: each forwarder on the new relay within this many seconds of its start
 # (it saw the dead stream within ~1 s by its keepalive, then backs off at most 1 s)
 CABLE_RECONNECT_MAX=${CABLE_RECONNECT_MAX:-3}
+# the wires' MTU at boot (kit.py puts it in cable.env; each forwarder sets it on its TAP); 65520 by
+# Issue #67: the least CPU per Gbit/s and at a fixed rate, and the gateway handles it
+CABLE_MTU=${CABLE_MTU:-65520}
+export CABLE_MTU
+# CABLE=vsock (Issue #67): wire a measured at each of these MTUs, set on both ends at run time
+# ("1500 9000 16384 65520"); empty: no sweep
+CABLE_MTUS=${CABLE_MTUS:-}
+CABLE_RATE=${CABLE_RATE:-500M}
 
 # cable_build: sekivm-cable for this Mac (the relay) and for the guests (linux/arm64), from
 # spike/win-cable with go (on PATH, else the one MEM=1 downloads). CABLE_HOST_BIN and
 # CABLE_GUEST_BIN name prebuilt ones instead. Exports CABLE_GUEST_BIN for kit.py seed.
 cable_build() {
+  # 65521: the largest frame (sekivm-cable's MaxFrame, 65535) less the 14-byte Ethernet header
+  for _m in $CABLE_MTU $CABLE_MTUS; do
+    case $_m in ''|*[!0-9]*) die "CABLE_MTU and CABLE_MTUS take MTUs from 1280 to 65521: '$_m'" ;; esac
+    [ "$_m" -ge 1280 ] && [ "$_m" -le 65521 ] || die "CABLE_MTU and CABLE_MTUS take MTUs from 1280 to 65521: $_m"
+  done
   if [ -n "${CABLE_HOST_BIN:-}" ] || [ -n "${CABLE_GUEST_BIN:-}" ]; then
     [ -x "${CABLE_HOST_BIN:-}" ] && [ -f "${CABLE_GUEST_BIN:-}" ] \
       || die "CABLE_HOST_BIN and CABLE_GUEST_BIN must both name a sekivm-cable (this Mac's, executable; linux/arm64)"
@@ -381,6 +394,157 @@ EOF
   hres cable.compare INFO "$_txt"
 }
 
+# ---- the MTU sweep (CABLE_MTUS, Issue #67) ---------------------------------------------------
+# sbx_ns <cmd>: a command as root in sandbox's network namespace (from the zone VM, nsenter: the
+# container's own capabilities play no part)
+sbx_ns() { rsh spike-zone "sudo sh -c $(_q "nsenter -t \$(incus query /1.0/instances/sandbox/state | jq -r .pid) -n $1")"; }
+# gwa_ns <cmd>: a command as root in gw-a's network namespace
+gwa_ns() { in_gw "bash /opt/spike/wire/gwns.sh a $1"; }
+
+# mtu_set <mtu>: wire a's MTU on both ends (sandbox's eth0, gw-a's lan0); MTU_GOT is "<sandbox>
+# <gw-a>" as read back, MTU_ERR what the two commands said
+mtu_set() {
+  MTU_ERR=$( { sbx_ns "ip link set dev eth0 mtu $1"; gwa_ns "ip link set dev lan0 mtu $1"; } 2>&1 | tr '\n' ' ' | cut -c1-200)
+  # ip, not /sys: nsenter -n keeps the VM's own sysfs, which shows the VM's netns
+  MTU_GOT="$(sbx_ns "ip -o link show dev eth0" 2>/dev/null | link_mtu) $(gwa_ns "ip -o link show dev lan0" 2>/dev/null | link_mtu)"
+}
+# link_mtu: the mtu field of "ip -o link show" ("?" if none)
+link_mtu() { awk '{ for (i = 1; i < NF; i++) if ($i == "mtu") m = $(i + 1) } END { print (m == "" ? "?" : m) }'; }
+
+# mtu_iperf <mtu> <key> <what> [iperf3 flags]: one iperf3 run from sandbox to gw-a's lan0; a row
+# cable.mtu.<mtu>.<key> with the rate, the retransmits and the host processes' CPU, total and per
+# Gbit/s. Sets MI_V (Mbit/s), MI_CPU (total %), MI_PG (% per Gbit/s), MI_RT (retransmits).
+mtu_iperf() {
+  _m=$1 _k=$2 _w=$3; shift 3
+  MI_V=; MI_CPU=; MI_PG=; MI_RT=
+  _c0=$(cpu_snap); _t0=$(now)
+  _o=$(in_sandbox "timeout $((CABLE_DUR + 30)) iperf3 -c 10.100.1.1 -t $CABLE_DUR -f m --connect-timeout 5000 $*" 2>&1)
+  _t1=$(now); _c1=$(cpu_snap)
+  MI_V=$(echo "$_o" | awk '/receiver/ { for (i = 1; i < NF; i++) if ($(i + 1) == "Mbits/sec") v = $i } END { print v }')
+  MI_RT=$(echo "$_o" | awk '/sender/ { for (i = 1; i < NF; i++) if ($i == "Mbits/sec" && $(i + 1) ~ /^[0-9]+$/) r = $(i + 1) } END { print r }')
+  if [ -z "$MI_V" ]; then
+    hres "cable.mtu.$_m.$_k" FAIL "not measured ($_w, MTU $_m): $(echo "$_o" | tail -n 1 | cut -c1-160)"
+    return 1
+  fi
+  _d=$(cpu_diff "$_c0" "$_c1" "$(awk -v a="$_t0" -v b="$_t1" 'BEGIN { print b - a }')")
+  MI_CPU=$(echo "$_d" | sed -n 's/.*; total \([0-9.]*\)%$/\1/p')
+  MI_PG=$(awk -v c="$MI_CPU" -v v="$MI_V" 'BEGIN { if (c != "" && v > 0) printf "%.1f", c / (v / 1000) }')
+  hres "cable.mtu.$_m.$_k" PASS "$MI_V Mbit/s $_w, MTU $_m, ${CABLE_DUR}s TCP, retransmits ${MI_RT:-?}; cpu ${MI_PG:-?}% per Gbit/s; $_d"
+  cable_kv "mtu.$_m.$_k" "$MI_V"
+  cable_kv "mtu.$_m.$_k.cpu" "$MI_CPU"
+}
+
+# mtu_gw <mtu>: what the gateway makes of sandbox's larger MTU on the way to the internet: HTTPS
+# through gw-a (down and up, more than one frame each way; only the GET decides), and the MSS and path MTU of a
+# connection to the allowed domain as sandbox's kernel has them
+mtu_gw() {
+  _u=https://${WIRE_ALLOWED:-pypi.org}/
+  _g=$(in_sandbox "curl -s -m 20 -o /dev/null -w '%{http_code} %{size_download}B %{time_total}s' $_u" | tr -d '\r\n')
+  _p=$(in_sandbox "head -c 65536 /dev/zero | curl -s -m 20 -o /dev/null -w '%{http_code} %{size_upload}B' --data-binary @- $_u" | tr -d '\r\n')
+  # a slow download keeps one connection open while ss (the zone VM's, in sandbox's netns) reads
+  # its MSS and PMTU
+  _ss=$(rsh spike-zone "sudo sh -c $(_q "incus exec sandbox -- curl -s -m 6 --limit-rate 20k -o /dev/null ${_u}simple/ < /dev/null & sleep 3
+    nsenter -t \$(incus query /1.0/instances/sandbox/state | jq -r .pid) -n ss -tin state established '( dport = :443 )' | grep -o -e 'mss:[0-9]*' -e 'pmtu:[0-9]*' -e 'advmss:[0-9]*' | sort -u | tr '\n' ' '; wait")" 2>/dev/null | tr -d '\r' | tr '\n' ' ' | sed 's/ *$//')
+  _r=INFO
+  case $_g in 2*|3*) ;; *) _r=FAIL ;; esac
+  hres "cable.mtu.$1.gw" $_r "sandbox (MTU $1) through gw-a: GET $_u $_g; POST 64 KiB: ${_p:-no answer}; sandbox's TCP to :443: ${_ss:-not seen}"
+}
+
+# gwa_snmp: gw-a's IP and ICMP counters that large UDP moves: "unreach=N frag_ok=N frag_creates=N
+# frag_fails=N forwarded=N" (/proc/net/snmp follows the netns nsenter -n entered)
+gwa_snmp() {
+  gwa_ns "cat /proc/net/snmp" 2>/dev/null | awk '
+    $1 == "Ip:" || $1 == "Icmp:" { if (!($1 in h)) { h[$1] = $0; next } n = split(h[$1], k); split($0, v)
+      for (i = 2; i <= n; i++) c[$1 k[i]] = v[i] }
+    END { printf "unreach=%s frag_ok=%s frag_creates=%s frag_fails=%s forwarded=%s\n", c["Icmp:OutDestUnreachs"],
+      c["Ip:FragOKs"], c["Ip:FragCreates"], c["Ip:FragFails"], c["Ip:ForwDatagrams"] }'
+}
+# snmp_delta <before> <after>: the counters that changed, "name +N, ..." ("none")
+snmp_delta() {
+  printf '%s\n%s\n' "$1" "$2" | awk '
+    NR == 1 { for (i = 1; i <= NF; i++) { split($i, p, "="); a[p[1]] = p[2]; o[i] = p[1] } n = NF; next }
+    { for (i = 1; i <= NF; i++) { split($i, p, "="); b[p[1]] = p[2] } }
+    END { for (i = 1; i <= n; i++) { k = o[i]; if (b[k] != a[k]) s = s (s == "" ? "" : ", ") k " +" (b[k] - a[k]) }
+      print (s == "" ? "none" : s) }'
+}
+
+# mtu_udp <mtu>: large UDP from sandbox through gw-a, whose WAN stays at 1500: DNS answers from
+# gw-a's resolver (A, and TXT / ANY, which can exceed 1500 bytes); an 8000-byte datagram to the allowed domain's UDP 443 with
+# DF (gw-a should answer "fragmentation needed", and sandbox's kernel lower the path MTU) and
+# without (gw-a should fragment it); a QUIC GET when sandbox's curl has HTTP/3. Sandbox's route
+# cache is flushed first, so each MTU starts with no learned path MTU.
+mtu_udp() {
+  _uh=${WIRE_ALLOWED:-pypi.org}
+  _p=/opt/wire/udp-probe.py
+  sbx_ns "ip route flush cache" >/dev/null 2>&1
+  _dns=
+  for _t in A TXT ANY; do
+    _dns="$_dns github.com $_t: $(in_sandbox "python3 $_p dns 10.100.1.1 github.com $_t" 2>&1 | tail -n 1 | tr -d '\r');"
+  done
+  _c0=$(gwa_snmp)
+  _df=$(in_sandbox "python3 $_p send $_uh 443 8000 df" 2>&1 | tail -n 1 | tr -d '\r')
+  _c1=$(gwa_snmp)
+  sbx_ns "ip route flush cache" >/dev/null 2>&1
+  _nd=$(in_sandbox "python3 $_p send $_uh 443 8000 nodf" 2>&1 | tail -n 1 | tr -d '\r')
+  _c2=$(gwa_snmp)
+  _q=$(in_sandbox "if curl -V 2>/dev/null | grep -q HTTP3; then curl --http3-only -s -m 15 -o /dev/null -w 'HTTP/%{http_version} %{http_code} %{errormsg}' https://$_uh/; else echo 'not tried: no HTTP/3 in curl'; fi" 2>&1 | tail -n 1 | tr -d '\r')
+  sbx_ns "ip route flush cache" >/dev/null 2>&1
+  _r=INFO
+  case $_dns in *" A: bytes="*) ;; *) _r=FAIL ;; esac
+  hres "cable.mtu.$1.udp" $_r "sandbox (MTU $1) through gw-a (WAN 1500): DNS from gw-a's resolver (EDNS 65000, UDP only):$_dns 8000 B to $_uh:443 with DF: $_df, gw-a $(snmp_delta "$_c0" "$_c1"); without DF: $_nd, gw-a $(snmp_delta "$_c1" "$_c2"); QUIC GET: $_q"
+}
+
+# mtu_gw_rules: how gw-a's ruleset treats sandbox's TCP (MSS clamping, redirects to a proxy) and
+# the MTU of its other links
+mtu_gw_rules() {
+  _x=$(in_gw "docker exec gw-a sh -c 'iptables-save 2>/dev/null; nft list ruleset 2>/dev/null' | grep -i -e TCPMSS -e 'maxseg' -e REDIRECT -e TPROXY -e 'dnat' | sort -u | head -n 8 | tr '\n' '|'" 2>/dev/null | cut -c1-600)
+  _l=$(gwa_ns "ip -o link show" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "mtu") printf "%s %s, ", $2, $(i + 1) }')
+  _w=$(in_gw "ip -o route get 1.1.1.1" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' | head -n 1)
+  _wm=; [ -n "$_w" ] && _wm=$(in_gw "cat /sys/class/net/$_w/mtu" 2>/dev/null | tr -d '\r\n')
+  hres cable.mtu.gw-rules INFO "gw-a's links: ${_l%, }; the gw VM's WAN ${_w:-?} mtu ${_wm:-?}; MSS / proxy rules in gw-a: ${_x:-none matched}"
+}
+
+# cable_mtu_sweep: wire a at each MTU of CABLE_MTUS: a ping with DF of a full frame each way, iperf3
+# up and down at full speed and up at CABLE_RATE, the gateway's way out; then wire a back at
+# CABLE_MTU. One table row at the end.
+cable_mtu_sweep() {
+  [ -n "$CABLE_MTUS" ] || return 0
+  if [ "$CABLE" != vsock ]; then hres cable.mtu INFO "not measured: CABLE_MTUS needs CABLE=vsock"; return 0; fi
+  note "   wire a at MTU $CABLE_MTUS"
+  rsh spike-zone "sudo incus file push --create-dirs --mode 0755 /opt/spike/wire/udp-probe.py sandbox/opt/wire/udp-probe.py" \
+    || hres cable.mtu.push FAIL "incus file push udp-probe.py into sandbox failed"
+  mtu_gw_rules
+  _tab=
+  for _m in $CABLE_MTUS; do
+    mtu_set "$_m"; set -- $MTU_GOT
+    if [ "${1:-}" != "$_m" ] || [ "${2:-}" != "$_m" ]; then
+      hres "cable.mtu.$_m" FAIL "MTU not set on both ends: sandbox eth0 ${1:-?}, gw-a lan0 ${2:-?}${MTU_ERR:+: $MTU_ERR}"
+      _tab="$_tab | $_m: not set"
+      continue
+    fi
+    _s=$((_m - 28))
+    _a=$(sbx_ns "ping -c 3 -i 0.2 -W 2 -M do -s $_s -q 10.100.1.1" 2>&1 | grep -o '[0-9]* received' | cut -d' ' -f1)
+    _b=$(gwa_ns "ping -c 3 -i 0.2 -W 2 -M do -s $_s -q 10.100.1.2" 2>&1 | grep -o '[0-9]* received' | cut -d' ' -f1)
+    _r=PASS; [ "${_a:-0}" -ge 2 ] && [ "${_b:-0}" -ge 2 ] || _r=FAIL
+    hres "cable.mtu.$_m.frame" $_r "ping with DF, $_s bytes of payload (frame $((_m + 14))): sandbox -> gw-a ${_a:-0}/3, gw-a -> sandbox ${_b:-0}/3"
+    _up='?'; _upg='?'; _dn='?'; _c5='?'; _r5='?'; _rt='?'
+    if _o=$(in_gw "bash /opt/spike/gw-iperf.sh start a" 2>&1); then
+      mtu_iperf "$_m" tcp.up "sandbox -> gw-a" && { _up=$MI_V; _upg=$MI_PG; _rt=$MI_RT; }
+      mtu_iperf "$_m" tcp.down "gw-a -> sandbox" -R && _dn=$MI_V
+      mtu_iperf "$_m" cpu500 "sandbox -> gw-a at $CABLE_RATE" -b "$CABLE_RATE" && { _r5=$MI_V; _c5=$MI_CPU; }
+    else
+      hres "cable.mtu.$_m.tcp" FAIL "not measured: no iperf3 server in gw-a: $(echo "$_o" | tail -n 1 | cut -c1-160)"
+    fi
+    in_gw "bash /opt/spike/gw-iperf.sh stop a" >/dev/null 2>&1
+    mtu_gw "$_m"
+    mtu_udp "$_m"
+    _tab="$_tab | $_m: up $_up Mbit/s (retr $_rt, cpu $_upg%/Gbit/s), down $_dn, cpu ${_c5}% at ${_r5} Mbit/s"
+  done
+  mtu_set "$CABLE_MTU"; set -- $MTU_GOT
+  _r=INFO; [ "${1:-}" = "$CABLE_MTU" ] && [ "${2:-}" = "$CABLE_MTU" ] || _r=FAIL
+  hres cable.mtu.table $_r "wire a (sandbox -> gw-a, CABLE=vsock; cpu: vfkit, VM processes and relays, % of one CPU)${_tab}; back at MTU $CABLE_MTU: sandbox ${1:-?}, gw-a ${2:-?}"
+}
+
 # cable_run: the cable rows (wire.sh, before the attacks: the guard is still counting, nothing
 # else runs)
 cable_run() {
@@ -407,6 +571,7 @@ cable_run() {
     hres cable.tcp.b INFO "not measured: no iperf3 server in gw-b: $(echo "$_s" | tail -n 1 | cut -c1-160)"
   fi
   in_gw "bash /opt/spike/gw-iperf.sh stop b" >/dev/null 2>&1
+  cable_mtu_sweep
   if [ "$CABLE" = vsock ]; then
     cable_bad   # before the restart: the new relay's counters start at 0
     cable_restart

@@ -59,7 +59,7 @@ for w in $CABLE_WIRES; do
   IFS=, read -r dev port mac addr <<EOW
 $w
 EOW
-  printf 'PORT=%s\nMAC=%s\nADDR=%s\nMTU=%s\n' "$port" "$mac" "$addr" "${CABLE_MTU:-1500}" > "/etc/sekivm/$dev.env"
+  printf 'PORT=%s\nMAC=%s\nADDR=%s\nMTU=%s\n' "$port" "$mac" "$addr" "${CABLE_MTU:-65520}" > "/etc/sekivm/$dev.env"
   units="$units sekivm-fwd@$dev.service"
 done
 systemctl daemon-reload

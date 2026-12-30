@@ -24,7 +24,7 @@ What it does:
 2. Disks: the spike's seed method. Each disk is a sparse copy of Debian 13 genericcloud, with a cloud-init seed and one provisioning boot.
    - Wire a uses vsock 1024 and wire b uses 1026.
    - The control channel uses 1025.
-   - The disks are reused; `-Reprovision` redoes them.
+   - The disks are reused; `-Reprovision` redoes them. So does a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
    - Disks provisioned before the cable keepalives (PR #64) carry a forwarder that takes the relay's keepalives for bad frames: run once with `-Reprovision`.
 3. `sekimore-vm up`, `status` and `down`, with the checks below.
 
@@ -37,6 +37,7 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 | `gw.start`, `zone.start`, `*.ctl` | both VMs run and answer on the control channel |
 | `*.cable.a`, `*.cable.b`, `relay.a.link`, `relay.b.link` | both wires connected at both ends |
 | `cable.ping.*`, `cable.tcp.*` | ping and TCP (iperf3) cross each wire both ways |
+| `cable.mtu.<n>.frame`, `.tcp.up`, `.tcp.down`, `.cpu500`, `cable.mtu.table` | `-MtuSweep` only (Issue #67): wire a at MTU 1500, 9000, 16384 and 65520 on both TAPs: a full frame with DF each way; iperf3 up, down and up at 500 Mbit/s, with the CPU of the openvmm processes and the daemon (the relays), total and per Gbit/s; wire a back at 1500 after |
 | `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the host's LAN address, the LAN gateway nor a public address over either wire |
 | `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. `run\`, `api\` and `log\` are open to the user only, and `run\` holds only the VMs' sockets |
 | `relay.bad-frames` | no malformed frame on either wire |

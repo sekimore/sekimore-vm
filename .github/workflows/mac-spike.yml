@@ -36,6 +36,19 @@ on:
           - "1"
           - "2"
           - "3"
+      wire_mtu:
+        description: "wire mode, cable=vsock only: the wires' MTU at boot"
+        type: choice
+        default: "65520"
+        options:
+          - "1500"
+          - "9000"
+          - "16384"
+          - "65520"
+      mtu_sweep:
+        description: "wire mode, cable=vsock only: also measure wire a at MTU 1500, 9000, 16384 and 65520 (Issue #67)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,6 +66,8 @@ jobs:
       MODE: ${{ inputs.mode }}
       WIRE_SPARES_INPUT: ${{ inputs.wire_spares }}
       CABLE_INPUT: ${{ inputs.cable }}
+      WIRE_MTU_INPUT: ${{ inputs.wire_mtu }}
+      MTU_SWEEP_INPUT: ${{ inputs.mtu_sweep }}
       SPIKE_RESULTS: ${{ github.workspace }}/spike/vz-wiring/results
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +82,9 @@ jobs:
           # Inputs arrive as env vars only and are checked against fixed values.
           case "$WIRE_SPARES_INPUT" in 1|2|3) ;; *) echo "bad wire_spares" >&2; exit 1 ;; esac
           case "$CABLE_INPUT" in socketpair|vsock) ;; *) echo "bad cable" >&2; exit 1 ;; esac
-          unset SHARE SYNC NAMES MEM HUMAN GITSYNC ONEVM SUSPEND IMAGE DISK WIRE WIRE_SPARES CABLE
+          case "$WIRE_MTU_INPUT" in 1500|9000|16384|65520) ;; *) echo "bad wire_mtu" >&2; exit 1 ;; esac
+          case "$MTU_SWEEP_INPUT" in true|false) ;; *) echo "bad mtu_sweep" >&2; exit 1 ;; esac
+          unset SHARE SYNC NAMES MEM HUMAN GITSYNC ONEVM SUSPEND IMAGE DISK WIRE WIRE_SPARES CABLE CABLE_MTU CABLE_MTUS
           case "$MODE" in
             default) ;;
             sync) export SYNC=1 ;;
@@ -79,7 +96,10 @@ jobs:
             suspend) export SUSPEND=1 ;;
             disk) export DISK=1 ;;
             wire) export WIRE=1 WIRE_SPARES="$WIRE_SPARES_INPUT"
-              if [ "$CABLE_INPUT" = vsock ]; then export CABLE=vsock; fi ;;
+              if [ "$CABLE_INPUT" = vsock ]; then
+                export CABLE=vsock CABLE_MTU="$WIRE_MTU_INPUT"
+                if [ "$MTU_SWEEP_INPUT" = true ]; then export CABLE_MTUS="1500 9000 16384 65520"; fi
+              fi ;;
             *) echo "bad mode" >&2; exit 1 ;;
           esac
           # No terminal here, so run.sh does not wait for Enter at the end.

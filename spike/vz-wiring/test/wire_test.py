@@ -144,6 +144,7 @@ class Topology(unittest.TestCase):
             with open(os.path.join(d, "vm", "zone", "seed", "user-data")) as f:
                 zone = f.read()
             self.assertIn("/opt/spike/wire/wire-attack.py", zone)
+            self.assertIn("/opt/spike/wire/udp-probe.py", zone)
             # the env file is one of the base64 contents
             envs = [base64.b64decode(c).decode() for c in re.findall(r'"content": "([A-Za-z0-9+/=]{8,})"', zone)]
             self.assertTrue(any("ZONE_CT_EXTRA='python3,iperf3'" in e and "ZONE_CHECKS='0'" in e for e in envs))

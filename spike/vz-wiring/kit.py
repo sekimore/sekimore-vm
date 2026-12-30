@@ -518,7 +518,8 @@ def onevm_seed(vm, pubkey, args, common):
     for name in ONEVM_FILES:
         files.append(file_entry("/opt/spike/onevm/" + name, read(os.path.join(GUEST, "onevm", name)), "0755"))
     if WIRE:
-        files.append(file_entry("/opt/spike/wire/wire-attack.py", read(os.path.join(GUEST, "wire", "wire-attack.py")), "0755"))
+        for name in ("wire-attack.py", "udp-probe.py"):
+            files.append(file_entry("/opt/spike/wire/" + name, read(os.path.join(GUEST, "wire", name)), "0755"))
     if DISK:
         files.append(file_entry("/opt/spike/disk/disk-check.sh", read(os.path.join(GUEST, "disk", "disk-check.sh")), "0755"))
     files += cable_files(vm, args)
@@ -557,7 +558,7 @@ def cable_files(vm, args):
             # the zone VM's bootstrap wire (zone-setup.sh's first container), as netplan set it
             addr, boot = "10.100.%d.2/24" % WIRES[w], "10.100.%d.1" % WIRES[w]
         items.append("wire-%s,%d,%s,%s" % (w, cable_port(w), mac, addr))
-    env = [("CABLE_WIRES", " ".join(items)), ("CABLE_MTU", os.environ.get("CABLE_MTU", "1500")), ("CABLE_BOOT", boot)]
+    env = [("CABLE_WIRES", " ".join(items)), ("CABLE_MTU", os.environ.get("CABLE_MTU", "65520")), ("CABLE_BOOT", boot)]
     return [file_entry(CABLE_UP, read(os.path.join(GUEST, "cable", "cable-up.sh")), "0755"),
             file_entry("/etc/spike/cable.env", shell_env(env).encode(), "0644")]
 
