@@ -311,7 +311,7 @@ _e=$(for f in "$HERE/guest/zone.sh" "$HERE/guest/probe.py" "$HERE/guest/vsock-pr
     "$REPO/spike/vz-wiring/guest/wire/wire-attack.py" "$REPO/spike/vz-wiring/guest/onevm/zone-lib.sh"; do
     push_file "$VMHOME/run/zone.sock" "$f" "$GUEST/${f##*/}" 0755
   done
-  for f in "$HERE/guest/gw.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
+  for f in "$HERE/guest/gw.sh" "$HERE/guest/records.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
 [ -z "$_e" ] || die "could not copy the helpers into the guests: $_e"
 
 # --- the containers run; the helpers into them ---------------------------------------------------
@@ -392,6 +392,20 @@ _want='22 filtered, 53 open, 80 filtered, 443 filtered, 8080 filtered, 15001 fil
 [ "$_p" = "$_want" ] && [ -z "$(kv "$_l" root)" ] && [ "$(kv "$_l" tenant)" = "tcp $GA:15001,tcp $GA:53,udp $GA:53" ] \
   && [ "$(kv "$_l" api_root)" -ge 1 ] && [ "$(kv "$_l" api_tenant)" = 0 ]
 row gw.api.not-on-wire "$(verdict_of $?)" "from sandbox to $GA: $_p (want: $_want); gw: $_l"
+
+# --- the API and the records (Issue #93), once traffic has passed ---------------------------------
+rec() { ex gw "bash $GUEST/records.sh $1" 20; }
+_v=$(rec api)
+[[ $_v == *'"approval_schema"'* && $_v == *'"rules_schema"'* ]]
+row gw.api.version "$(verdict_of $?)" "GET /v1/version on the unix socket in the gw VM: $_v"
+_s=$(rec "seen sandbox $ALLOW $DENIED"); _st=$(rec state)
+[ "$(kv "$_s" allowed-dns)" = 1 ] && [ "$(kv "$_s" allowed-tls)" = 1 ] && [ "$(kv "$_s" refused)" -ge 1 ] && [[ $_st == *'"state": "ok"'* ]]
+row gw.records "$(verdict_of $?)" "sandbox's records have $ALLOW as allowed (asked for and connected to) and $DENIED as refused: $_s; $_st"
+_r=$(rec room)
+_ok=1; [[ $_r =~ ^limit=([0-9]+)\ used=([0-9]+)\ free=([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ] \
+  && [ "${BASH_REMATCH[3]}" -ge $((512 + BASH_REMATCH[1] - BASH_REMATCH[2])) ] && _ok=0
+row gw.records.room "$(verdict_of $_ok)" "the records at their bound leave the gw VM's disk 512 MiB or more (MiB): $_r"
+_mark=$(rec mark)
 
 # --- the wire guard: attacks from the zone side of wire a, judged at the sandbox tenant -------------
 _s=$(gw 'sysctls sandbox' | sed 's/ *$//')
@@ -539,6 +553,10 @@ row zones.wire.gw-restart "$(verdict_of $?)" "after $NT restarts of the gw VM ea
 systemd_row gw.systemd.boot 'after the gw VM restarts, the service again under systemd'
 _h=$(https $SB)
 ok23 "$_h"; row zones.a.after-restart "$(verdict_of $?)" "sandbox reaches https://$ALLOW/ after the restarts: $_h"
+_m=$(rec mark)
+_re='^manage=[0-9a-f]{16} first=[0-9a-f]{16} source=tenant/sandbox\.[A-Za-z0-9_]+$'
+[[ $_m =~ $_re ]] && [ "$_m" = "$_mark" ]
+row gw.records.restart "$(verdict_of $?)" "after the gw VM restarted, the first records are the same, sandbox's under the same source: $_mark -> $_m; $(rec state)"
 _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])")
 [ "$_b" = 0 ]; row relay.bad-frames "$(verdict_of $?)" "malformed frames on both wires: ${_b:-?}"
 
