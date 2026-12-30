@@ -18,6 +18,8 @@ fn main() -> std::process::ExitCode {
         Config {
             incus: "incus".into(),
             control: control.into(),
+            files: "/run/sekivm/gateway".into(),
+            hook: "/usr/local/lib/sekivm/gateway-in.sh".into(),
         },
     );
     eprintln!("sekivm-agent: vsock port {port}: {e}");

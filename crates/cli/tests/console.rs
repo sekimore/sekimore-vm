@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use sekimore_vm_api::enter::exec_zone;
 use sekimore_vm_api::Status;
-use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, MAGIC};
+use sekimore_vm_proto::enter::{Ask, Start, ToGuest, ToHost, MAGIC};
 use sekimore_vm_service::enter;
 use sekimore_vm_service::http::read_request;
 use sekimore_vm_service::runtime::{Api, ApiError};
@@ -41,7 +41,9 @@ fn zone(mut c: Stream) {
     let mut m = [0u8; 4];
     c.read_exact(&mut m).unwrap();
     assert_eq!(m, MAGIC);
-    let s = Start::read_after_magic(&mut c).unwrap();
+    let Ask::Session(s) = Ask::read_after_magic(&mut c).unwrap() else {
+        panic!("no session")
+    };
     let t = s.tty.unwrap();
     let say = |mut c: &Stream, s: String| ToHost::Stdout(s.into_bytes()).write(&mut c).unwrap();
     ToHost::Started.write(&mut c).unwrap();
