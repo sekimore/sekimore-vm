@@ -111,8 +111,13 @@ try {
 
   # a wire may need some seconds to be connected again. Until then nothing gets through, and nothing more than allowed
   $r = Svm @('restart', 'gw'); $t0 = Get-Date; $more = 'no'; $first = ''
+  $o = Zn "first $AllowHost $TrustedOnlyHost $DeniedHost $ip $ip2" 60
+  $f, $dns = $o -split ' \| ', 2
+  $dns = "$dns, $((Ex 'gw' "bash $Guest/gw.sh direct $AllowHost" 30).Out)"
+  $times = (Ex 'gw' "journalctl -b -o short-monotonic --no-pager -u sekimore-gw -u sekivm-fwd@a -u sekivm-fwd@b | grep -E 'Started|connected' | cut -c1-150 | tail -n 8" 20).Out
+  Row 'rules.restart-gw.first' $(if ($r.Code -eq 0 -and $f -match '^sandbox ok query 1, .*, trusted ok query 1, ') { 'PASS' } else { 'FAIL' }) "restart gw returns once both zones can use their network: the first DNS query of each is answered: $f; exit $($r.Code); in the gw VM, seconds after its boot: $times"
   for ($i = 0; $i -lt 10; $i++) {
-    $dns = Ap-Net
+    if ($i) { $dns = Ap-Net }
     if ($dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')) { break }
     if (-not $first) { $first = "; the first look: $dns" }
     if ($dns -match "(sandbox ($TrustedOnlyHost|$DeniedHost)|trusted $DeniedHost) (yes|odd)") { $more = $dns }
