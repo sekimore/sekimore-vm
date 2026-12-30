@@ -103,6 +103,7 @@ impl Home {
                     incus: incus.clone(),
                     control: "/nonexistent".into(),
                     signing: None,
+                    api: None,
                 },
             )
         })
@@ -457,6 +458,7 @@ fn the_agent_passes_the_control_channel_on() {
         incus: "incus".into(),
         control: Path::new(&control).into(),
         signing: None,
+        api: None,
     };
     let t = std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));
     let mut out = Vec::new();

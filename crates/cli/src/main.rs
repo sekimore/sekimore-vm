@@ -12,6 +12,8 @@
 //! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
+//! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
+//! sekimore-vm logout <name> [--host <forge>]   forget that token
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
 //!                                  print the gw VM's gateway.yml: one tenant per wire
 //! sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid>
@@ -33,6 +35,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
 mod enter;
+mod login;
 mod render;
 mod tty;
 
@@ -74,6 +77,12 @@ fn main() -> ExitCode {
     if matches!(cmd, "shell" | "exec") {
         return enter::main(cmd, &args[1..]);
     }
+    if matches!(cmd, "login" | "logout") {
+        return match Paths::from_env() {
+            Some(p) => login::main(&p, cmd, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
+    }
     if cmd == "approve" {
         return match Paths::from_env() {
             Some(p) => approve::main(&p, &args[1..]),
@@ -108,7 +117,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("{USAGE}\n{}", enter::USAGE);
+        println!("{USAGE}\n{}\n{}", login::USAGE, enter::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {

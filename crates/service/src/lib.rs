@@ -11,6 +11,7 @@ pub mod host;
 pub mod http;
 pub mod relay;
 pub mod runtime;
+pub mod secrets;
 pub mod signing;
 pub mod sock;
 pub mod state;

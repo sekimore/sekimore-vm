@@ -25,6 +25,8 @@ struct World {
     applied: Vec<Value>,
     /// Every check's body.
     checks: Vec<Value>,
+    /// What the daemon may give the gateway.
+    secrets: Value,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
 }
@@ -99,6 +101,10 @@ impl World {
                 self.tenants.clear();
                 json!({})
             }
+            "/v1/secrets/approved" => {
+                self.secrets = serde_json::from_slice(body).unwrap();
+                json!({})
+            }
             p => panic!("{p}"),
         }
     }
@@ -130,6 +136,7 @@ impl Host {
             turn: 0,
             applied: vec![],
             checks: vec![],
+            secrets: Value::Null,
             broken: None,
         }));
         let l = UnixListener::bind(dir.join("api/api.sock")).unwrap();
@@ -347,6 +354,37 @@ fn withdrawing_closes_both_zones() {
     let (_, out, _) = h.run(&["up"]);
     assert!(out.ends_with("rules  nothing approved\n"), "{out}");
     assert_eq!(h.applied(), 2);
+}
+
+/// From the approved copy, not from the file as it is now or from the gateway.
+#[test]
+fn the_daemon_learns_which_secrets_are_approved() {
+    let h = Host::new("secrets");
+    let forge = "forges: [{host: github.com, repos: [{name: sekimore/x}]}]\n";
+    let open = CONFIG.replace(
+        "- pypi.org",
+        "- pypi.org\n  - github.com\n  - api.github.com",
+    );
+    let yml = format!(
+        "{open}{forge}secrets: {{github: {{to: [api.github.com], as: forge, zone: both}}}}\n"
+    );
+    std::fs::write(h.file(), yml).unwrap();
+    h.approve();
+    let both = json!({"project": "shop", "secrets": [
+        {"zone": "sandbox", "name": "github", "host": "github.com"},
+        {"zone": "trusted", "name": "github", "host": "github.com"}]});
+    assert_eq!(h.world.lock().unwrap().secrets, both);
+    // a new daemon knows none; the file asks for more meanwhile
+    std::fs::write(
+        h.file(),
+        "secrets: {other: {to: [a.example], as: bearer}}\n",
+    )
+    .unwrap();
+    h.world.lock().unwrap().secrets = Value::Null;
+    h.run(&["up"]);
+    assert_eq!(h.world.lock().unwrap().secrets, both);
+    h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
 }
 
 #[test]

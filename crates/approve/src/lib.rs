@@ -41,6 +41,52 @@ pub struct Zone {
     pub peer_address: String,
 }
 
+/// A secret of a project's rules, for one zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Secret {
+    pub trusted: bool,
+    pub name: String,
+    /// The one forge it is for, if it is for one.
+    pub forge: Option<String>,
+}
+
+/// The secrets of an approved copy, read by the gateway's own reader, but here: the gw VM does not
+/// say which names it may ask for.
+pub fn secrets(config: &[u8], caller_keys: &[String]) -> Result<Vec<Secret>, String> {
+    use sekimore_gw_config::rules::Project;
+    use sekimore_gw_config::secrets::As;
+    let p = Project::read(config, caller_keys).map_err(|e| review::safe(&e.to_string()))?;
+    let mut out: Vec<Secret> = Vec::new();
+    for trusted in [false, true] {
+        let all = p
+            .secrets(trusted)
+            .map_err(|e| review::safe(&e.to_string()))?;
+        let mut names: Vec<&str> = all.iter().map(|b| b.name.as_str()).collect();
+        names.dedup();
+        for name in names {
+            if out.iter().any(|s| s.trusted == trusted && s.name == name) {
+                continue;
+            }
+            let of = |host: &str| {
+                all.iter()
+                    .any(|b| b.name == name && b.host == host && b.r#as == As::Forge)
+            };
+            let mut forges = p
+                .forges
+                .iter()
+                .filter(|f| of(&f.host) || of(&f.api))
+                .map(|f| &f.host);
+            let forge = forges.next().filter(|_| forges.next().is_none());
+            out.push(Secret {
+                trusted,
+                name: name.into(),
+                forge: forge.cloned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// The keys of today's `config.yml` that sekimore-gw does not have (yet), and what that means.
 /// Any other key it does not know makes it refuse the file.
 pub const NOT_YET: [(&str, &str); 16] = [

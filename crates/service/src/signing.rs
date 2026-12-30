@@ -252,8 +252,17 @@ fn keep_open(api: &dyn Api, mut signer: Signer, start: Duration) {
     }
 }
 
-/// `start` is for the gw VM to take the stream; an open one may be silent as long as it likes.
 fn open(api: &dyn Api, start: Duration) -> Result<crate::sock::Stream, Option<String>> {
+    open_kind(api, start, signing::KIND_SIGNING)
+}
+
+/// `start` is for the gw VM to take the stream; an open one may be silent as long as it likes.
+/// `Err(None)`: the VM does not run.
+pub(crate) fn open_kind(
+    api: &dyn Api,
+    start: Duration,
+    kind: u8,
+) -> Result<crate::sock::Stream, Option<String>> {
     let mut s = api.open_gw().map_err(|e| match e {
         ApiError::Busy(_) => None,
         ApiError::Failed(m) => Some(one_line(&m)),
@@ -261,7 +270,7 @@ fn open(api: &dyn Api, start: Duration) -> Result<crate::sock::Stream, Option<St
     let failed = |e: String| Some(one_line(&e));
     s.set_read_timeout(Some(start))
         .map_err(|e| failed(e.to_string()))?;
-    signing::start(&mut s)
+    signing::start(&mut s, kind)
         .map_err(|e| failed(e.to_string()))?
         .map_err(failed)?;
     s.set_read_timeout(None)
@@ -531,4 +540,4 @@ fn connect(agent: &Path) -> io::Result<std::fs::File> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

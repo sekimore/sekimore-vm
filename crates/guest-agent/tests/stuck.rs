@@ -51,9 +51,13 @@ fn a_stream_of_signatures_ends_when_the_host_went() {
             incus: "/nonexistent".into(),
             control: "/nonexistent".into(),
             signing: Some(path.clone()),
+            api: None,
         };
         let t = std::thread::spawn(move || serve(guest, &cfg));
-        assert_eq!(signing::start(&mut host).unwrap(), Ok(()));
+        assert_eq!(
+            signing::start(&mut host, signing::KIND_SIGNING).unwrap(),
+            Ok(())
+        );
         (host, t, gateway.accept().unwrap().0)
     };
     let (host, old, at_gateway) = open();
@@ -118,6 +122,7 @@ fn unread_input_does_not_keep_a_session() {
             incus: incus.clone(),
             control: "/nonexistent".into(),
             signing: None,
+            api: None,
         };
         let t = std::thread::spawn(move || serve(guest, &cfg));
         let start = Start {

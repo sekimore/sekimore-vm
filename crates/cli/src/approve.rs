@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use sekimore_vm_api::{
-    ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, PATH_GATEWAY,
-    PATH_GATEWAY_KEYS, PATH_STATUS,
+    ApprovedSecret, ApprovedSecrets, ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys, Status,
+    VmState, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_SECRETS_APPROVED, PATH_STATUS,
 };
 use sekimore_vm_approve::key::Key;
 use sekimore_vm_approve::review::{review, safe};
@@ -26,10 +26,10 @@ use crate::{fail, USAGE};
 
 const PROJECT_FILE: &str = ".sekimore/config.yml";
 
-struct Rest<'a>(&'a Paths);
+pub struct Rest<'a>(pub &'a Paths);
 
 impl Rest<'_> {
-    fn post<T: serde::de::DeserializeOwned>(
+    pub fn post<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         body: &impl Serialize,
@@ -282,9 +282,17 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     let approval = store
         .approve(&project, &file, &req, others, settings.limits(&project))
         .map_err(|e| format!("keeping the approval: {e}"))?;
-    apply(&gw, &zs, &key, &approval, &req.bytes, &settings.document).map_err(|e| {
+    let named = name_secrets(paths, &approval, &req.bytes);
+    let applied = apply(&gw, &zs, &key, &approval, &req.bytes, &settings.document);
+    applied.map_err(|e| {
         format!(
             "approved {}, but not in force (up tries again): {e}",
+            short(&version)
+        )
+    })?;
+    named.map_err(|e| {
+        format!(
+            "approved {} and in force, but without its secrets: {e}",
             short(&version)
         )
     })?;
@@ -352,12 +360,50 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
             )
         }
     };
+    if daemon::running(paths) {
+        send_secrets(paths, &ApprovedSecrets::default())
+            .map_err(|e| format!("{done}, but not closed: {e}"))?;
+    }
     // a gateway that does not run has forgotten its rules
     if gw_state(paths)? != VmState::Stopped {
         close(&Rest(paths), &zones()).map_err(|e| format!("{done}, but not closed: {e}"))?;
     }
     println!("{done}: both zones are closed");
     Ok(true)
+}
+
+/// Tells the daemon which secrets the approved rules have: only those does it give the gateway.
+fn name_secrets(paths: &Paths, a: &Approval, config: &[u8]) -> Result<(), String> {
+    let all = match sekimore_vm_approve::secrets(config, &a.caller_keys) {
+        Ok(v) => v,
+        Err(e) => {
+            // those of the rules before go in any case
+            send_secrets(paths, &ApprovedSecrets::default())?;
+            return Err(e);
+        }
+    };
+    let zs = zones();
+    let secrets = zs.iter().flat_map(|z| {
+        all.iter()
+            .filter(|s| s.trusted == z.trusted)
+            .map(|s| ApprovedSecret {
+                zone: z.name.clone(),
+                name: s.name.clone(),
+                host: s.forge.clone(),
+            })
+    });
+    send_secrets(
+        paths,
+        &ApprovedSecrets {
+            project: a.project.clone(),
+            secrets: secrets.collect(),
+        },
+    )
+}
+
+fn send_secrets(paths: &Paths, s: &ApprovedSecrets) -> Result<(), String> {
+    let r = Rest(paths).post::<Value>(PATH_SECRETS_APPROVED, s);
+    r.map(|_| ()).map_err(|e| format!("secrets: {e}"))
 }
 
 fn gw_state(paths: &Paths) -> Result<VmState, String> {
@@ -597,20 +643,23 @@ pub fn again(paths: &Paths) -> Result<(), String> {
             gone.join(", "),
             a.project
         );
-        return Err(match close(&Rest(paths), &zones()) {
+        let named = send_secrets(paths, &ApprovedSecrets::default());
+        return Err(match close(&Rest(paths), &zones()).and(named) {
             Ok(()) => format!("closed both zones: {why}"),
             Err(e) => format!("the zones are to be closed, and may not be ({e}): {why}"),
         });
     }
-    apply(
+    let named = name_secrets(paths, &a, &config);
+    let applied = apply(
         &Rest(paths),
         &zones(),
         &key,
         &a,
         &config,
         &settings.document,
-    )
-    .map_err(not)
+    );
+    applied.map_err(not)?;
+    named.map_err(|e| format!("the approved rules are in force, but without their secrets: {e}"))
 }
 
 /// Nothing is approved: rules that a failed withdrawal left in the gateway go.

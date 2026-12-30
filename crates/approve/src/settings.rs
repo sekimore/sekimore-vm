@@ -9,6 +9,10 @@
 //! [projects.shop]
 //! trusted.add = ["status.example"]
 //! trusted.remove = ["pypi.org"]
+//!
+//! [forges."ghes.example"]                # not for the gateway: who signs in there (`login`)
+//! oauth_client_id = "..."
+//! scopes = ["repo", "project", "security_events"]
 //! ```
 
 use std::io;
@@ -23,6 +27,16 @@ struct File {
     ceiling: Ceiling,
     #[serde(default)]
     projects: std::collections::BTreeMap<String, Project>,
+    #[serde(default, skip_serializing)]
+    forges: std::collections::BTreeMap<String, Forge>,
+}
+
+/// How the person signs in to a forge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forge {
+    pub oauth_client_id: Option<String>,
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -57,6 +71,8 @@ pub struct Settings {
     pub ceiling: Vec<String>,
     /// What a project's trusted zone does not get on this computer.
     removed: std::collections::BTreeMap<String, Vec<String>>,
+    /// By the forge's host.
+    pub forges: std::collections::BTreeMap<String, Forge>,
     /// There is a file.
     pub there: bool,
 }
@@ -107,6 +123,7 @@ fn parse(text: &str, there: bool) -> Result<Settings, String> {
             .into_iter()
             .map(|(n, p)| (n, p.trusted.remove))
             .collect(),
+        forges: f.forges,
         there,
     })
 }
@@ -118,12 +135,18 @@ mod tests {
     #[test]
     fn the_ceiling_and_the_projects_reach_the_gateway() {
         let s = parse(
-            "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.add = [\"a.example\"]\n",
+            "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.add = [\"a.example\"]\n[forges.\"ghes.example\"]\noauth_client_id = \"x\"\n",
             true,
         )
         .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&s.document).unwrap();
         assert_eq!(v["schema"], 1);
+        // the gateway does not know this section and would refuse it
+        assert!(v.get("forges").is_none());
+        assert_eq!(
+            s.forges["ghes.example"].oauth_client_id.as_deref(),
+            Some("x")
+        );
         assert_eq!(s.ceiling, ["gist.example"]);
         assert_eq!(v["ceiling"]["deny_domains"][0], "gist.example");
         assert_eq!(v["projects"]["shop"]["trusted"]["add"][0], "a.example");
