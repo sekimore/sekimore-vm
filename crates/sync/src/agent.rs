@@ -4,29 +4,38 @@
 //! the folder's open directory ([`crate::os::Dir`]) and is to run as the folder's owner, not as
 //! root. The host believes nothing it says.
 
-use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::model::{Key, Rec};
+use crate::history::{By, Keep};
+use crate::model::Key;
 use crate::names::{path_problem, Exclude};
-use crate::tree::{Fail, Limits, Scan, Tree, CHUNK};
+use crate::tree::{Fail, Limits, Tree, CHUNK};
 use crate::watch::Watch;
 use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, PROTOCOL};
 use crate::{BATCH_FILES, HISTORY_DAYS, STAGE_FILES};
 
 /// How long a stalled host is waited for in the middle of something.
 const TIMEOUT: Duration = Duration::from_secs(600);
+/// How long the program of the last link has to end.
+const LAST_ONE: Duration = Duration::from_secs(10);
 /// A listing is cut into messages of about this many bytes.
 const PART: usize = 256 * 1024;
+/// The history on this side. Only what the host does fills it, so the oldest simply goes.
+const HISTORY_MAX: u64 = 1 << 30;
 const WAIT_MAX: Duration = Duration::from_secs(300);
+
+const OLDEST_GOES: Keep = Keep {
+    by: By::Host,
+    force: true,
+};
 
 struct Agent {
     conn: Conn,
     tree: Tree,
     watch: Watch,
-    listed: BTreeMap<String, Rec>,
     /// Something changed after the last scan began.
     changed: bool,
 }
@@ -48,7 +57,7 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
         }
     }
     let opened = open(folder, private);
-    let (tree, id) = match opened {
+    let (tree, id, _lock) = match opened {
         Ok(r) => r,
         Err(e) => {
             conn.send(&Msg::Failed {
@@ -57,7 +66,6 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
             return conn.drain();
         }
     };
-    tree.prune_history(HISTORY_DAYS);
     conn.send(&Msg::Welcome {
         protocol: PROTOCOL,
         tree: id,
@@ -66,7 +74,6 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
         conn,
         tree,
         watch: Watch::default(),
-        listed: BTreeMap::new(),
         changed: false,
     };
     let r = a.run(folder);
@@ -76,8 +83,13 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
     }
 }
 
-fn open(folder: &Path, private: &Path) -> io::Result<(Tree, String)> {
-    let tree = Tree::open(folder, &private.join("history"))?;
+fn open(folder: &Path, private: &Path) -> io::Result<(Tree, String, File)> {
+    let lock = alone(private)?;
+    let mut tree = Tree::open(folder, &private.join("history"))?;
+    tree.history.max = HISTORY_MAX;
+    tree.history.prune(HISTORY_DAYS);
+    // anybody in the zone can make a file that looks like one
+    tree.leftovers = By::Vm;
     let f = private.join("tree-id");
     let id = match std::fs::read_to_string(&f) {
         Ok(s) if !s.is_empty() => s,
@@ -92,7 +104,28 @@ fn open(folder: &Path, private: &Path) -> io::Result<(Tree, String)> {
             id
         }
     };
-    Ok((tree, id))
+    Ok((tree, id, lock))
+}
+
+/// The one before may still write what it had received when its link ended. Nothing is looked at
+/// until it is done.
+fn alone(private: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(private)?;
+    let lock = File::create(private.join("lock"))?;
+    let until = Instant::now() + LAST_ONE;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(_) if Instant::now() > until => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "another one still works in it",
+                ))
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 fn outcome(r: Result<(), Fail>) -> Outcome {
@@ -123,6 +156,7 @@ impl Agent {
                     exclude,
                     entries,
                     file,
+                    full,
                 } => {
                     let exclude = Exclude::new(&exclude);
                     if !watching {
@@ -134,7 +168,7 @@ impl Agent {
                         );
                         watching = true;
                     }
-                    self.scan(&exclude, Limits { entries, file })?;
+                    self.scan(&exclude, Limits { entries, file }, full)?;
                 }
                 Msg::Wait { ms } => self.wait(Duration::from_millis(ms).min(WAIT_MAX))?,
                 Msg::Cancel => {}
@@ -146,7 +180,7 @@ impl Agent {
         }
     }
 
-    fn scan(&mut self, exclude: &Exclude, limits: Limits) -> io::Result<()> {
+    fn scan(&mut self, exclude: &Exclude, limits: Limits, full: bool) -> io::Result<()> {
         // before anything is looked at, so a file is never taken for older than it is
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -163,10 +197,10 @@ impl Agent {
             Ok(())
         };
         self.changed = false;
-        self.watch.begin();
-        let r = self.tree.scan(exclude, limits, &mut self.watch, &mut tick);
-        self.watch.end();
-        let Scan { entries, odd } = match r {
+        let r = self
+            .tree
+            .scan(exclude, limits, &mut self.watch, full, &mut tick);
+        let delta = match r {
             Ok(s) => s,
             Err(e) => {
                 self.conn.check()?;
@@ -194,27 +228,26 @@ impl Agent {
                 }
             };
         }
-        for (p, r) in &entries {
-            if self.listed.get(p) != Some(r) {
-                set.push((p.clone(), *r));
-                count!(p.len() + 160);
-            }
+        for (p, r) in delta.set {
+            let n = p.len() + 160;
+            set.push((p, r));
+            count!(n);
         }
-        for p in self.listed.keys().filter(|p| !entries.contains_key(*p)) {
-            gone.push(p.clone());
-            count!(p.len() + 8);
+        for p in delta.gone {
+            let n = p.len() + 8;
+            gone.push(p);
+            count!(n);
         }
-        for (p, why) in odd {
+        for (p, why) in self.tree.odd() {
             // a name that is no name may be as long as the file system lets it: cut for showing
             let p: String = p.chars().take(1000).collect();
             // control characters grow to six bytes in JSON
             let n = p.len() * 6 + why.len() + 16;
-            odds.push((p, why));
+            odds.push((p, why.clone()));
             count!(n);
         }
         let _ = size;
         part!(false);
-        self.listed = entries;
         self.conn.flush()
     }
 
@@ -263,9 +296,14 @@ impl Agent {
         let mut out = Vec::with_capacity(files.len());
         for group in files.chunks(STAGE_FILES) {
             out.extend(
-                receive(&mut self.conn, &mut self.tree, group)?
-                    .into_iter()
-                    .map(outcome),
+                receive(
+                    &mut self.conn,
+                    &mut self.tree,
+                    group,
+                    &[OLDEST_GOES; STAGE_FILES],
+                )?
+                .into_iter()
+                .map(outcome),
             );
             self.conn.send(&Msg::Busy)?;
         }
@@ -280,7 +318,9 @@ impl Agent {
                 return Err(self.conn.refuse("a bad path"));
             }
             out.push(match op {
-                Op::Delete { path, expect } => outcome(self.tree.delete(&path, expect)),
+                Op::Delete { path, expect } => {
+                    outcome(self.tree.delete(&path, expect, OLDEST_GOES))
+                }
                 Op::Mkdir { path } => outcome(self.tree.mkdir(&path)),
                 Op::Rmdir { path } => match self.tree.rmdir(&path) {
                     Ok(false) => Outcome::NotEmpty,
@@ -308,9 +348,10 @@ pub(crate) fn receive(
     conn: &mut Conn,
     tree: &mut Tree,
     group: &[PutFile],
+    keep: &[Keep],
 ) -> io::Result<Vec<Result<(), Fail>>> {
     let mut out: Vec<Result<(), Fail>> = Vec::with_capacity(group.len());
-    let (mut staged, mut at) = (Vec::new(), Vec::new());
+    let (mut staged, mut at, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     for (i, f) in group.iter().enumerate() {
         let mut body = conn.body(f.size);
         let r = if path_problem(&f.path).is_some() {
@@ -323,13 +364,14 @@ pub(crate) fn receive(
             Ok(s) if whole => {
                 staged.push(s);
                 at.push(i);
+                kept.push(keep[i]);
                 out.push(Ok(()));
             }
             Ok(_) => out.push(Err(Fail::Changed("it could not be read to its end"))),
             Err(e) => out.push(Err(e)),
         }
     }
-    for (i, r) in at.into_iter().zip(tree.commit(staged)) {
+    for (i, r) in at.into_iter().zip(tree.commit(staged, &kept)) {
         out[i] = r;
     }
     Ok(out)
