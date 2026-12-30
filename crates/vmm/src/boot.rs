@@ -1,0 +1,463 @@
+//! Direct kernel boot: the VMM loads the kernel and the initrd itself, without UEFI and GRUB.
+//!
+//! The two files belong to the VM's image. They are taken once, when the image is built, before
+//! anything untrusted runs in the VM, and lie next to the disk on the host, where no guest can
+//! write:
+//!
+//! ```text
+//! <vm>/boot/vmlinuz      the kernel (x86_64: a bzImage; aarch64: the uncompressed Image)
+//! <vm>/boot/initrd.img   its initrd
+//! <vm>/boot/boot.json    their sha256 and size, the kernel's release, the root partition
+//! ```
+//!
+//! - No `boot.json`: the VM boots with UEFI from its disk, as before. The status says which.
+//! - A `boot.json` whose files are missing or differ: the VM does not start. There is no silent
+//!   way back to UEFI.
+//! - The files are hashed at every start, and what was hashed is what the VMM loads: on Windows
+//!   they stay open without write or delete sharing while the VM runs, on Unix the VMM gets a
+//!   copy made while hashing, in a folder open to the user only.
+//! - Nothing is read from the disk or from a running guest at a boot. The file names are fixed
+//!   and the command line is built here; `boot.json` gives only the root partition's UUID.
+//! - A kernel installed inside the VM is not what boots: the kernel changes with the image
+//!   (disk, kernel and initrd together).
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{pin, VmmError};
+
+pub const KERNEL: &str = "vmlinuz";
+pub const INITRD: &str = "initrd.img";
+pub const MANIFEST: &str = "boot.json";
+const FORMAT: u32 = 1;
+/// Far above any real kernel or initrd.
+const FILE_MAX: u64 = 512 << 20;
+
+/// On the command line of a direct boot, and of no other: the image's initrd then checks that
+/// the disk has the kernel's modules.
+pub const MARK: &str = "sekivm.boot=direct";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pinned {
+    sha256: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: u32,
+    /// `uname -r` of the kernel, for the messages and the status.
+    release: String,
+    /// The root partition's GPT UUID.
+    root_partuuid: String,
+    kernel: Pinned,
+    initrd: Pinned,
+}
+
+/// How a VM boots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Boot {
+    /// The disk's own boot loader, with UEFI.
+    #[default]
+    Uefi,
+    /// The image's kernel, loaded by the VMM.
+    Direct { release: String },
+}
+
+/// The checked files of one direct boot. Hold it while the VM runs.
+#[derive(Debug)]
+pub struct Direct {
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
+    pub release: String,
+    root_partuuid: String,
+    _files: [File; 2],
+}
+
+fn err(msg: String) -> VmmError {
+    VmmError::Spec(msg)
+}
+
+fn valid_release(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".+-_~".contains(&b))
+}
+
+fn valid_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
+}
+
+/// Why these bytes, a file's first ones, are not a kernel the VMM can load on `arch`.
+fn not_a_kernel(head: &[u8], arch: &str) -> Option<&'static str> {
+    if arch == "aarch64" {
+        if head.get(0x38..0x3c) == Some(b"ARM\x64") {
+            return None;
+        }
+        return Some("not an uncompressed arm64 Image (a gzip vmlinuz must be unpacked first)");
+    }
+    if head.get(0x202..0x206) == Some(b"HdrS") {
+        None
+    } else {
+        Some("not an x86 bzImage")
+    }
+}
+
+impl Manifest {
+    fn check(&self) -> Result<(), String> {
+        if self.format != FORMAT {
+            return Err(format!("format {}, want {FORMAT}", self.format));
+        }
+        if !valid_release(&self.release) {
+            return Err(format!("not a kernel release: {:?}", self.release));
+        }
+        if !valid_uuid(&self.root_partuuid) {
+            return Err(format!("not a partition UUID: {:?}", self.root_partuuid));
+        }
+        for (n, p) in [(KERNEL, &self.kernel), (INITRD, &self.initrd)] {
+            if !pin::is_sha256(&p.sha256) {
+                return Err(format!("{n}: not a sha256: {:?}", p.sha256));
+            }
+            if p.size == 0 || p.size > FILE_MAX {
+                return Err(format!("{n}: size {}", p.size));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The manifest in `dir`; `None` when there is none.
+fn manifest(dir: &Path) -> Result<Option<Manifest>, VmmError> {
+    let p = dir.join(MANIFEST);
+    let f = match File::open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(VmmError::Io(p, e)),
+    };
+    let mut b = Vec::new();
+    f.take(1 << 16)
+        .read_to_end(&mut b)
+        .map_err(|e| VmmError::Io(p.clone(), e))?;
+    let m: Manifest =
+        serde_json::from_slice(&b).map_err(|e| err(format!("{}: {e}", p.display())))?;
+    m.check()
+        .map_err(|e| err(format!("{}: {e}", p.display())))?;
+    Ok(Some(m))
+}
+
+/// Opens the file `name` of `dir` and checks it against `want`: held (Windows), or copied to
+/// `copy` while hashing (Unix).
+fn open_checked(
+    dir: &Path,
+    name: &str,
+    want: &Pinned,
+    copy: Option<&Path>,
+) -> Result<(PathBuf, File), VmmError> {
+    let p = dir.join(name);
+    let bad = |what: String| {
+        err(format!(
+            "{}: {what}. Direct boot takes only the files the image was built with: build the image again",
+            p.display()
+        ))
+    };
+    let mut f = match pin::open_exclusive(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(bad("no such file".into())),
+        Err(e) => return Err(VmmError::Io(p, e)),
+    };
+    let io = |e| VmmError::Io(p.clone(), e);
+    let size = f.metadata().map_err(io)?.len();
+    if size != want.size {
+        return Err(bad(format!("{size} bytes, want {}", want.size)));
+    }
+    // no more than the size is read, whatever the file does meanwhile
+    let mut src = (&mut f).take(want.size);
+    let Some(copy) = copy else {
+        let got = pin::sha256_hex(&mut src).map_err(io)?;
+        if got != want.sha256 {
+            return Err(bad(format!("sha256 {got}, want {}", want.sha256)));
+        }
+        return Ok((p, f));
+    };
+    let cio = |e| VmmError::Io(copy.to_path_buf(), e);
+    match std::fs::remove_file(copy) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(cio(e)),
+        _ => {}
+    }
+    let mut out = pin::create_private(copy).map_err(cio)?;
+    let got = pin::copy_hashing(&mut src, &mut out).map_err(io)?;
+    if got != want.sha256 {
+        drop(out);
+        let _ = std::fs::remove_file(copy);
+        return Err(bad(format!("sha256 {got}, want {}", want.sha256)));
+    }
+    Ok((copy.to_path_buf(), out))
+}
+
+/// The checked files in `dir`, or `None` when it has no [`MANIFEST`] (UEFI). `copy`: a folder
+/// open to the user only and a prefix for the copies' names (Unix).
+pub fn resolve(dir: &Path, copy: Option<(&Path, &str)>) -> Result<Option<Direct>, VmmError> {
+    let Some(m) = manifest(dir)? else {
+        return Ok(None);
+    };
+    let to = |name: &str| copy.map(|(d, prefix)| d.join(format!("{prefix}-{name}")));
+    let (kernel, kf) = open_checked(dir, KERNEL, &m.kernel, to(KERNEL).as_deref())?;
+    let (initrd, rf) = open_checked(dir, INITRD, &m.initrd, to(INITRD).as_deref())?;
+    Ok(Some(Direct {
+        kernel,
+        initrd,
+        release: m.release,
+        root_partuuid: m.root_partuuid,
+        _files: [kf, rf],
+    }))
+}
+
+impl Direct {
+    /// The kernel command line, without what the VMM's backend adds (the console).
+    ///
+    /// `loglevel` and `systemd.log_level` come after OpenVMM's own `debug`, which would make both
+    /// log at debug level. A panic resets the VM, which ends the VMM, so the daemon notices.
+    pub fn cmdline(&self) -> String {
+        format!(
+            "root=PARTUUID={} ro panic=-1 loglevel=7 systemd.log_level=info {MARK}",
+            self.root_partuuid
+        )
+    }
+
+    pub fn boot(&self) -> Boot {
+        Boot::Direct {
+            release: self.release.clone(),
+        }
+    }
+}
+
+/// What the image's builder knows about the two files it took from the VM.
+pub struct Taken<'a> {
+    pub release: &'a str,
+    pub root_partuuid: &'a str,
+    /// The sha256 the VM computed of its own files: the transfer is checked against them.
+    pub kernel_sha256: &'a str,
+    pub initrd_sha256: &'a str,
+}
+
+/// Writes `dir`'s [`MANIFEST`] for the kernel and the initrd that lie there, last and at once,
+/// so a first build
+/// that stops half-way leaves UEFI. An older manifest stays as it was, and with other files next
+/// to it the VM does not start: an image's builder removes the folder first. `arch`: the guest's, as `std::env::consts::ARCH`.
+pub fn pin_files(dir: &Path, t: &Taken, arch: &str) -> Result<(), VmmError> {
+    let measure = |name: &str, want: &str| -> Result<(Pinned, Vec<u8>), VmmError> {
+        let p = dir.join(name);
+        let io = |e| VmmError::Io(p.clone(), e);
+        let mut f = File::open(&p).map_err(io)?;
+        let mut head = Vec::new();
+        (&mut f).take(4096).read_to_end(&mut head).map_err(io)?;
+        f.seek(SeekFrom::Start(0)).map_err(io)?;
+        let size = f.metadata().map_err(io)?.len();
+        let sha256 = pin::sha256_hex(&mut f).map_err(io)?;
+        if sha256 != want {
+            return Err(err(format!(
+                "{}: sha256 {sha256}, the VM's file has {want}",
+                p.display()
+            )));
+        }
+        Ok((Pinned { sha256, size }, head))
+    };
+    let (kernel, head) = measure(KERNEL, t.kernel_sha256)?;
+    if let Some(why) = not_a_kernel(&head, arch) {
+        return Err(err(format!("{}: {why}", dir.join(KERNEL).display())));
+    }
+    let (initrd, _) = measure(INITRD, t.initrd_sha256)?;
+    let m = Manifest {
+        format: FORMAT,
+        release: t.release.into(),
+        root_partuuid: t.root_partuuid.into(),
+        kernel,
+        initrd,
+    };
+    m.check().map_err(err)?;
+    let part = dir.join(format!("{MANIFEST}.part"));
+    let io = |e| VmmError::Io(part.clone(), e);
+    let mut f = File::create(&part).map_err(io)?;
+    let json = serde_json::to_string_pretty(&m).map_err(|e| err(e.to_string()))?;
+    f.write_all(json.as_bytes())
+        .and_then(|_| f.write_all(b"\n"))
+        .and_then(|_| f.sync_all())
+        .map_err(io)?;
+    drop(f);
+    std::fs::rename(&part, dir.join(MANIFEST)).map_err(io)
+}
+
+/// Files for tests here and of the backends: a folder with a stand-in kernel and initrd, pinned.
+#[cfg(test)]
+pub(crate) fn pinned_for_tests(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let mut k = vec![0u8; 1024];
+    k[0x202..0x206].copy_from_slice(b"HdrS");
+    std::fs::write(dir.join(KERNEL), &k).unwrap();
+    std::fs::write(dir.join(INITRD), b"initrd").unwrap();
+    let sha = |b: &[u8]| pin::sha256_hex(&mut &b[..]).unwrap();
+    pin_files(
+        dir,
+        &Taken {
+            release: "6.12.1+deb13-cloud-amd64",
+            root_partuuid: "fa6159d0-1def-4585-9286-ac4187b0fdcd",
+            kernel_sha256: &sha(&k),
+            initrd_sha256: &sha(b"initrd"),
+        },
+        "x86_64",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("svm-boot-{}-{name}", std::process::id()));
+        pinned_for_tests(&d);
+        d
+    }
+
+    fn message(r: Result<Option<Direct>, VmmError>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn without_a_manifest_it_is_uefi_whatever_else_lies_there() {
+        let d = dir("none");
+        std::fs::remove_file(d.join(MANIFEST)).unwrap();
+        assert!(resolve(&d, None).unwrap().is_none());
+        assert!(resolve(&d.join("gone"), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_pinned_files_boot_with_a_command_line_built_here() {
+        let d = dir("ok");
+        let b = resolve(&d, None).unwrap().unwrap();
+        assert_eq!(b.kernel, d.join(KERNEL));
+        assert_eq!(b.initrd, d.join(INITRD));
+        assert_eq!(
+            b.cmdline(),
+            "root=PARTUUID=fa6159d0-1def-4585-9286-ac4187b0fdcd ro panic=-1 loglevel=7 systemd.log_level=info sekivm.boot=direct"
+        );
+        assert_eq!(
+            b.boot(),
+            Boot::Direct {
+                release: "6.12.1+deb13-cloud-amd64".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_changed_a_grown_or_a_missing_file_is_refused_not_booted_with_uefi() {
+        let d = dir("changed");
+        std::fs::write(d.join(INITRD), b"inotrd").unwrap();
+        let e = message(resolve(&d, None));
+        assert!(
+            e.contains(INITRD) && e.contains("sha256") && e.contains("build the image again"),
+            "{e}"
+        );
+        std::fs::write(d.join(INITRD), b"initrd and more").unwrap();
+        assert!(message(resolve(&d, None)).contains("15 bytes, want 6"));
+        std::fs::remove_file(d.join(INITRD)).unwrap();
+        assert!(message(resolve(&d, None)).contains("no such file"));
+    }
+
+    #[test]
+    fn the_copy_is_what_was_hashed_and_a_mismatch_leaves_none() {
+        let d = dir("copy");
+        let priv_dir = d.join("exe");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        let b = resolve(&d, Some((&priv_dir, "gw"))).unwrap().unwrap();
+        assert_eq!(b.kernel, priv_dir.join("gw-vmlinuz"));
+        assert_eq!(std::fs::read(&b.initrd).unwrap(), b"initrd");
+        drop(b);
+        // again over the copies of the last start, and with a changed file
+        assert!(resolve(&d, Some((&priv_dir, "gw"))).unwrap().is_some());
+        std::fs::write(d.join(INITRD), b"inotrd").unwrap();
+        assert!(resolve(&d, Some((&priv_dir, "gw"))).is_err());
+        assert!(!priv_dir.join("gw-initrd.img").exists());
+    }
+
+    /// The file cannot be replaced between the check and the VMM's load.
+    #[cfg(windows)]
+    #[test]
+    fn the_files_are_held_while_the_vm_runs() {
+        let d = dir("held");
+        let b = resolve(&d, None).unwrap().unwrap();
+        assert!(std::fs::write(d.join(KERNEL), b"x").is_err());
+        assert!(std::fs::remove_file(d.join(INITRD)).is_err());
+        assert!(
+            std::fs::read(d.join(KERNEL)).is_ok(),
+            "the VMM can still read it"
+        );
+        drop(b);
+        assert!(std::fs::remove_file(d.join(INITRD)).is_ok());
+    }
+
+    #[test]
+    fn a_manifest_that_is_not_ours_is_refused() {
+        let d = dir("manifest");
+        let good = std::fs::read_to_string(d.join(MANIFEST)).unwrap();
+        for (from, to) in [
+            ("\"format\": 1", "\"format\": 2"),
+            // nothing on the command line but the partition
+            (
+                "fa6159d0-1def-4585-9286-ac4187b0fdcd",
+                "x init=/bin/sh -4585-9286-ac4187b0fd",
+            ),
+            ("6.12.1+deb13", "6.12.1 deb13"),
+            // no file names in it
+            ("\"release\"", "\"path\": \"/etc/passwd\", \"release\""),
+            ("\"size\": 6", "\"size\": 0"),
+            ("{", "["),
+        ] {
+            assert!(good.contains(from), "{from}");
+            std::fs::write(d.join(MANIFEST), good.replacen(from, to, 1)).unwrap();
+            let e = message(resolve(&d, None));
+            assert!(e.contains(MANIFEST), "{to}: {e}");
+        }
+        std::fs::write(d.join(MANIFEST), b"").unwrap();
+        assert!(resolve(&d, None).is_err());
+    }
+
+    #[test]
+    fn only_a_complete_transfer_of_a_loadable_kernel_is_pinned() {
+        let d = dir("pin");
+        std::fs::remove_file(d.join(MANIFEST)).unwrap();
+        let k = std::fs::read(d.join(KERNEL)).unwrap();
+        let ks = pin::sha256_hex(&mut &k[..]).unwrap();
+        let rs = pin::sha256_hex(&mut &b"initrd"[..]).unwrap();
+        let t = |kernel_sha256, initrd_sha256, release| Taken {
+            release,
+            root_partuuid: "fa6159d0-1def-4585-9286-ac4187b0fdcd",
+            kernel_sha256,
+            initrd_sha256,
+        };
+        let e = pin_files(&d, &t(&ks, &ks, "6.1"), "x86_64").unwrap_err();
+        assert!(e.to_string().contains("the VM's file has"), "{e}");
+        let e = pin_files(&d, &t(&ks, &rs, "6.1"), "aarch64").unwrap_err();
+        assert!(e.to_string().contains("uncompressed arm64 Image"), "{e}");
+        assert!(pin_files(&d, &t(&ks, &rs, "6.1 init=/x"), "x86_64").is_err());
+        assert!(!d.join(MANIFEST).exists());
+        pin_files(&d, &t(&ks, &rs, "6.1"), "x86_64").unwrap();
+        assert!(resolve(&d, None).unwrap().is_some());
+        let mut arm = vec![0u8; 64];
+        arm[0x38..0x3c].copy_from_slice(b"ARM\x64");
+        assert_eq!(not_a_kernel(&arm, "aarch64"), None);
+        assert!(not_a_kernel(&arm, "x86_64").is_some());
+        assert!(not_a_kernel(b"", "x86_64").is_some());
+    }
+}

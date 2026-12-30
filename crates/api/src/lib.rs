@@ -52,6 +52,12 @@ pub struct VmStatus {
     pub pid: Option<u32>,
     /// The guest answered on its control channel just now.
     pub ctl: bool,
+    /// How the running VM was booted: `direct` (the image's kernel, loaded by the VMM) or `uefi`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
+    /// The kernel of a direct boot (`uname -r`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
     /// Why the VM failed, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -142,6 +148,8 @@ mod tests {
                 state: VmState::Stopped,
                 pid: None,
                 ctl: false,
+                boot: None,
+                kernel: None,
                 error: None,
                 disk: "d".into(),
                 console: "c".into(),
@@ -149,7 +157,12 @@ mod tests {
             wires: vec![],
         };
         let j = serde_json::to_string(&st).unwrap();
-        assert!(!j.contains("pid") && !j.contains("error") && !j.contains("daemon"));
+        assert!(
+            !j.contains("pid")
+                && !j.contains("boot")
+                && !j.contains("error")
+                && !j.contains("daemon")
+        );
         assert_eq!(serde_json::from_str::<Status>(&j).unwrap(), st);
     }
 

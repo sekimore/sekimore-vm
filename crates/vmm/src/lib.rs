@@ -5,6 +5,7 @@
 //! - [`openvmm`]: OpenVMM, the Windows adapter. It also builds on other systems (tests).
 //! - [`vfkit`]: vfkit, the macOS adapter, with [`gvproxy`] for a VM's NIC. Its command line
 //!   builds everywhere (tests); it starts VMs on Unix.
+//! - [`boot`]: the kernel and initrd of a VM that boots without UEFI, checked at every start.
 //! - [`guard`]: the process between the daemon and each VMM process on Unix, which ends the VMM
 //!   when the daemon dies (Unix has no kill-on-close job object).
 //! - [`stub`]: refuses to start (tests).
@@ -14,6 +15,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod boot;
 pub mod guard;
 pub mod gvproxy;
 pub mod openvmm;
@@ -55,6 +57,9 @@ pub struct VmSpec {
     pub name: String,
     /// OpenVMM: the UEFI firmware. vfkit: the VM's EFI variable store (created when missing).
     pub firmware: PathBuf,
+    /// Where the image's kernel and initrd are ([`boot`]). With a `boot.json` there the VMM boots
+    /// them directly; without one, UEFI boots the first disk.
+    pub boot: PathBuf,
     /// virtio-blk disks; the first one boots. A `.iso` is attached read-only.
     pub disks: Vec<PathBuf>,
     /// Memory, `<n>G` or `<n>M` (e.g. `2G`).
@@ -112,6 +117,10 @@ impl Verified {
 /// One running VM process.
 pub trait VmProcess: Send {
     fn pid(&self) -> u32;
+    /// How it was booted.
+    fn boot(&self) -> boot::Boot {
+        boot::Boot::Uefi
+    }
     /// `Some(code)` once the process has exited (-1 when it has no code).
     fn try_wait(&mut self) -> io::Result<Option<i32>>;
     /// Asks the VMM itself to quit (not the guest).
@@ -132,6 +141,11 @@ pub trait Vmm: Send + Sync {
     /// uses the VM's disk or NAT, so the sockets can be cleared and the VM started again.
     fn wait_free(&self, _spec: &VmSpec) -> Result<(), VmmError> {
         Ok(())
+    }
+    /// Whether `spec` could start now, as far as its boot files go: asked before a running VM is
+    /// stopped to boot again. [`Vmm::start`] checks again.
+    fn check_boot(&self, spec: &VmSpec) -> Result<(), VmmError> {
+        boot::resolve(&spec.boot, None).map(|_| ())
     }
     /// Starts a VM from `spec` with the binary `verified` returned. The VMM's stdout and stderr
     /// go to `log` (`.out` and `.err` are appended to it).

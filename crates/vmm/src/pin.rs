@@ -297,7 +297,7 @@ fn absolute(path: &Path) -> Result<(), PinError> {
 }
 
 /// Copies `src` to `dst` and returns the sha256 of the bytes copied.
-fn copy_hashing<R: Read, W: io::Write>(src: &mut R, dst: &mut W) -> io::Result<String> {
+pub(crate) fn copy_hashing<R: Read, W: io::Write>(src: &mut R, dst: &mut W) -> io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
@@ -312,7 +312,7 @@ fn copy_hashing<R: Read, W: io::Write>(src: &mut R, dst: &mut W) -> io::Result<S
 }
 
 #[cfg(unix)]
-fn create_private(p: &Path) -> io::Result<File> {
+pub(crate) fn create_private(p: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
@@ -322,7 +322,7 @@ fn create_private(p: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn create_private(p: &Path) -> io::Result<File> {
+pub(crate) fn create_private(p: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -376,7 +376,7 @@ pub fn sha256_hex<R: Read>(r: &mut R) -> io::Result<String> {
 }
 
 #[cfg(windows)]
-fn open_exclusive(path: &Path) -> io::Result<File> {
+pub(crate) fn open_exclusive(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
     // read sharing only: other processes may read (and execute) it, not write, rename or delete it
@@ -387,7 +387,7 @@ fn open_exclusive(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(windows))]
-fn open_exclusive(path: &Path) -> io::Result<File> {
+pub(crate) fn open_exclusive(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
