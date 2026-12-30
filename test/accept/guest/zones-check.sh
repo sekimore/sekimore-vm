@@ -482,8 +482,9 @@ lxc.apparmor.profile = unconfined" </dev/null 2>&1; incus start $S </dev/null 2>
     for c in $S $T; do
       e=$(incus exec "$c" -- true </dev/null 2>&1) && continue
       bad="$bad restart $i: incus exec $c: $e;"
-      { echo "== $c after restart $i of incusd: $e"; grep -h . "/var/log/incus/$c/forkexec.log" "/var/log/incus/$c/lxc.log" 2>&1 | tail -n 12; grep incus /sys/kernel/security/apparmor/profiles
-        tr -d '\0' < "/proc/$(cpid "$c")/attr/current"; dmesg | grep -i apparmor | tail -n 5; journalctl -u incus -n 12 --no-pager -o cat; } >> /run/sekivm-diag 2>&1
+      { echo "== $c after restart $i of incusd: $e"; ls -l "/var/log/incus/$c" "/run/incus/$c"; tail -n 15 "/var/log/incus/$c/forkexec.log"; echo "-- lxc.log"; tail -n 8 "/var/log/incus/$c/lxc.log"
+        echo "-- its monitor"; for p in $(pgrep -f "lxc monitor.*$c"); do cat "/proc/$p/wchan" "/proc/$p/stack"; ls -l "/proc/$p/fd" | grep -c socket; done
+        sleep 5; echo "-- 5 s later: $(incus exec "$c" -- true </dev/null 2>&1; echo $?)"; systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5; echo "-- after another restart: $(incus exec "$c" -- true </dev/null 2>&1; echo $?)"; } >> /run/sekivm-diag 2>&1
     done
     [ -z "$bad" ] || break
   done
