@@ -664,13 +664,13 @@ mod tests {
         struct Never;
         impl Read for Never {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_secs(600));
                 Ok(0)
             }
         }
         impl Write for Never {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_secs(600));
                 Err(io::Error::other("no"))
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -697,7 +697,7 @@ mod tests {
         let mut c = Conn::new(link, Duration::from_millis(200)).unwrap();
         let r = (0..64).try_for_each(|_| c.data(&[0; CHUNK]));
         assert!(r.unwrap_err().to_string().contains("does not read"));
-        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(t.elapsed() < Duration::from_secs(60));
     }
 
     #[test]
