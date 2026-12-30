@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
-use crate::boot::{self, Boot, Direct};
+use crate::boot::{Boot, Direct};
 use crate::{pin, Verified, VmProcess, VmSpec, Vmm, VmmError};
 
 /// A path in an OpenVMM argument. OpenVMM splits its option values at `,` (`file:<path>,ro`), so a
@@ -53,9 +53,9 @@ pub fn args(spec: &VmSpec, direct: Option<&Direct>) -> Result<Vec<String>, VmmEr
         Some(d) => vec![
             "--hv".into(),
             "--kernel".into(),
-            arg_path(&d.kernel, "kernel")?.into(),
+            arg_path(d.kernel(), "kernel")?.into(),
             "--initrd".into(),
-            arg_path(&d.initrd, "initrd")?.into(),
+            arg_path(d.initrd(), "initrd")?.into(),
             "--cmdline".into(),
             format!("console=ttyS0 {}", d.cmdline()),
         ],
@@ -162,9 +162,9 @@ impl Vmm for OpenVmm {
         &self,
         verified: &Verified,
         spec: &VmSpec,
+        direct: Option<Direct>,
         log: &Path,
     ) -> Result<Box<dyn VmProcess>, VmmError> {
-        let direct = boot::resolve(&spec.boot, None)?;
         let argv = args(spec, direct.as_ref())?;
         if direct.is_none() && !spec.firmware.is_file() {
             return Err(VmmError::Spec(format!(
@@ -388,10 +388,10 @@ mod tests {
     #[test]
     fn direct_boot_replaces_only_the_firmware() {
         let d = std::env::temp_dir().join(format!("svm-openvmm-boot-{}", std::process::id()));
-        boot::pinned_for_tests(&d);
-        let b = boot::resolve(&d, None).unwrap().unwrap();
+        crate::boot::pinned_for_tests(&d);
+        let b = crate::boot::resolve(&d, None).unwrap().unwrap();
         let got = args(&spec(), Some(&b)).unwrap();
-        let (k, r) = (d.join(boot::KERNEL), d.join(boot::INITRD));
+        let (k, r) = (d.join(crate::boot::KERNEL), d.join(crate::boot::INITRD));
         assert_eq!(
             got[..7],
             [

@@ -776,7 +776,9 @@ impl Tree {
         }
         let names: Vec<(&str, &str)> = staged.iter().map(|s| (&*s.path, &*s.tmp)).collect();
         if let Err(e) = ahead(&names) {
-            return all(e.to_string());
+            let r = all(e.to_string());
+            self.failed.extend(staged); // it may have been noted all the same
+            return r;
         }
         staged
             .into_iter()
@@ -806,8 +808,9 @@ impl Tree {
 
     /// Whether a file got its name before the process ended: then its temporary name is gone, or
     /// holds the version it took the place of. What the name holds would not tell, once somebody
-    /// has edited it. To be asked before the next scan clears up; a file that did not get there
-    /// is removed.
+    /// has edited it. To be asked before the next scan clears up. A file that did not get there
+    /// is removed; but where nothing has the name, it gets it now: without an exchange (Windows)
+    /// the process may have ended between "the old one is away" and "the new one is there".
     pub fn placed(&mut self, path: &str, tmp: &str, key: Key) -> bool {
         let Key::File(sha, _) = key else { return false };
         if !tmp.starts_with(TMP_PREFIX) || tmp.contains(['/', '\\']) {
@@ -826,6 +829,12 @@ impl Tree {
             match is {
                 Ok(Some(s)) if s != sha => {}
                 Ok(Some(_)) => {
+                    let name = split(path).1;
+                    if matches!(dir.stat(name), Ok(None)) && dir.rename_new(n, &dir, name).is_ok() {
+                        self.touched(path);
+                        self.unsynced.insert(split(path).0.to_owned(), dir);
+                        return true;
+                    }
                     let _ = dir.remove_file(n);
                     return false;
                 }
@@ -1172,6 +1181,40 @@ fn troubled(f: &Found, limits: Limits) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testdir::TestDir;
+
+    /// A process that ended after the note, at each point where the names can stand then.
+    #[test]
+    fn what_a_kill_left_gets_its_name_or_goes() {
+        let key = |c: &str| Key::File(Sha::of(c.as_bytes()), false);
+        for (name_is, want) in [(Some("old"), false), (Some("edited"), false), (None, true)] {
+            let d = TestDir::new();
+            std::fs::create_dir(d.join("w")).unwrap();
+            std::fs::write(d.join("w/f"), "old").unwrap();
+            let mut t = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+            let mut body = Some(b"new".to_vec());
+            let s = t.stage("f", key("new"), Some(key("old")), &mut || Ok(body.take()));
+            let mut tmp = String::new();
+            let r = t.commit(vec![s.unwrap()], &[], &mut |names| {
+                tmp = names[0].1.to_owned();
+                Err(io::Error::other("the end"))
+            });
+            assert!(r[0].is_err() && t.has_failed());
+            // the kill: nothing is cleared up. The file is closed by then
+            std::mem::forget(t);
+            match name_is {
+                Some(c) => std::fs::write(d.join("w/f"), c).unwrap(),
+                None => std::fs::remove_file(d.join("w/f")).unwrap(),
+            }
+            let mut t = Tree::open(&d.join("w"), &d.join("h2")).unwrap();
+            assert_eq!(t.placed("f", &tmp, key("new")), want, "{name_is:?}");
+            let now = std::fs::read_to_string(d.join("w/f")).unwrap();
+            assert_eq!(now, name_is.unwrap_or("new"));
+            assert_eq!(std::fs::read_dir(d.join("w")).unwrap().count(), 1);
+            // and nothing under the temporary name: it had arrived
+            assert!(t.placed("f", &tmp, key("new")));
+        }
+    }
 
     #[test]
     fn dates() {

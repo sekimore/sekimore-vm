@@ -4,7 +4,7 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{opts, tree, Pair};
 use sekimore_vm_sync::host::Folder;
@@ -119,9 +119,12 @@ fn an_edit_of_what_arrived_before_a_kill_is_no_conflict() {
         c.kill().unwrap();
         c.wait().unwrap();
         let here: Vec<usize> = (0..n)
-            .filter(|i| p.read("host", &format!("v/{i}")) == big(round, *i))
+            .filter(|i| {
+                // where files cannot be exchanged (Windows) a name may be missing after a kill
+                std::fs::read_to_string(p.path("host", &format!("v/{i}")))
+                    .is_ok_and(|c| c == big(round, *i))
+            })
             .collect();
-        eprintln!("round {round} wait {wait}: {} here", here.len());
         // towards the middle of the work, however fast this machine is
         wait = match here.len() {
             0 => wait * 5 / 4,
@@ -195,7 +198,7 @@ fn edits_on_one_side_never_conflict() {
     let dir = p.dir.to_path_buf();
     let kills = 60;
     // where the kills hit: files that arrived on the other side
-    let (mut arrived, mut slow) = (0, 0);
+    let mut arrived = 0;
     for round in 1..=kills {
         let edit = || {
             for i in 0..edited {
@@ -217,15 +220,27 @@ fn edits_on_one_side_never_conflict() {
             std::thread::sleep(Duration::from_millis(100));
             edit();
         }
-        // a slow machine: later, until the kills hit something
-        let more = if arrived < edited { round * 40 } else { slow };
-        slow = more;
-        std::thread::sleep(Duration::from_millis(150 + round * 5 + more));
+        let there = || {
+            (0..edited)
+                .filter(|i| {
+                    // on Windows the name is away for a moment while its file is replaced
+                    std::fs::read_to_string(p.path("vm", &format!("h/{i}")))
+                        .is_ok_and(|c| c == format!("{round}:{i}"))
+                })
+                .count()
+        };
+        // every fourth kill comes at any time, the others in the work, however slow the machine is
+        if round % 4 != 0 {
+            let end = Instant::now() + Duration::from_secs(30);
+            while there() == 0 {
+                assert!(Instant::now() < end, "round {round}: nothing arrives");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(round * 7 % 60));
         c.kill().unwrap();
         c.wait().unwrap();
-        arrived += (0..edited)
-            .filter(|i| p.read("vm", &format!("h/{i}")) == format!("{round}:{i}"))
-            .count();
+        arrived += there();
     }
     assert!(arrived > 0, "every kill came too early to show anything");
     p.start();
@@ -286,15 +301,6 @@ fn a_full_disk_on_either_side() {
         // room again: the rest follows by itself
         for i in 5..40 {
             std::fs::remove_file(p.path(far, &format!("d/{i:02}"))).unwrap();
-        }
-        // some of them had arrived: most of the project goes, and that is asked about
-        let s = p.until("asked, or done", |s| {
-            s.question.is_some() || s.state == sekimore_vm_sync::host::State::Synced
-        });
-        if let Some(q) = s.question {
-            let _ = p
-                .handle
-                .answer(&q.id, sekimore_vm_sync::host::Answer::Apply);
         }
         let s = p.settle();
         p.same();

@@ -62,6 +62,13 @@ pub struct VmStatus {
     /// The kernel of a direct boot (`uname -r`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
+    /// A direct boot: Debian has this newer kernel, and only a new image brings it. The guest looks
+    /// for it, so it is a hint: a guest that was taken over can keep it back or make it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newer_kernel: Option<String>,
+    /// When the guest last looked (Unix time, by the guest); absent: never, as far as it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_checked: Option<u64>,
     /// Why the VM failed, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -176,6 +183,8 @@ mod tests {
                 ctl: false,
                 boot: None,
                 kernel: None,
+                newer_kernel: None,
+                kernel_checked: None,
                 error: None,
                 disk: "d".into(),
                 console: "c".into(),

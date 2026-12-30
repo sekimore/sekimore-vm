@@ -14,7 +14,7 @@ use sekimore_vm_api::{
     DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
 };
 use sekimore_vm_cable::Stats;
-use sekimore_vm_vmm::boot::Boot;
+use sekimore_vm_vmm::boot::{is_newer, Boot};
 use sekimore_vm_vmm::{Verified, VmSpec};
 
 use crate::config::{VMS, WIRES};
@@ -82,6 +82,26 @@ impl Default for Timing {
             probe: Duration::from_secs(3),
         }
     }
+}
+
+/// The probe of a VM with a direct boot, which also reads what the guest knows of Debian's newest
+/// kernel (image/gw/boot.sh writes it: `<release> <Unix time>`).
+const READ_KERNEL_HINT: &str = "cat /var/lib/sekivm/newest-kernel 2>/dev/null; true";
+
+/// The newer kernel than `running` that the guest's answer names, and when it looked. The answer is
+/// the guest's: only a well-formed one counts, and nothing else of it is passed on.
+fn kernel_hint(answer: &str, running: &str) -> (Option<String>, Option<u64>) {
+    let mut w = answer.split_whitespace();
+    let (Some(release), Some(at), None) = (w.next(), w.next(), w.next()) else {
+        return (None, None);
+    };
+    let Ok(at) = at.parse() else {
+        return (None, None);
+    };
+    (
+        is_newer(release, running).then(|| release.to_string()),
+        Some(at),
+    )
 }
 
 struct Vm {
@@ -234,7 +254,9 @@ impl<H: Host> Service<H> {
         {
             let mut g = self.lock();
             for i in 0..g.vms.len() {
-                let p = self.host.start_vm(&verified, &g.vms[i].spec)?;
+                let spec = &g.vms[i].spec;
+                let direct = self.host.prepare_boot(spec)?;
+                let p = self.host.start_vm(&verified, spec, direct)?;
                 g.vms[i].proc = Some(p);
             }
             g.verified = Some(verified);
@@ -437,8 +459,8 @@ impl<H: Host> Service<H> {
             i
         };
         let spec = self.lock().vms[i].spec.clone();
-        // a VM that could not boot again is left running
-        self.host.check_boot(&spec).map_err(|e| (false, e))?;
+        // a VM whose next boot cannot be prepared is left running
+        let direct = self.host.prepare_boot(&spec).map_err(|e| (false, e))?;
         self.stop_one(i);
         // the VMM that just exited may still hold the VM (vfkit's disk lock)
         self.host.wait_free(&spec).map_err(|e| (true, e))?;
@@ -460,7 +482,7 @@ impl<H: Host> Service<H> {
             };
             let p = self
                 .host
-                .start_vm(verified, &v.spec)
+                .start_vm(verified, &v.spec, direct)
                 .map_err(|e| (true, e))?;
             v.proc = Some(p);
         }
@@ -522,6 +544,8 @@ impl<H: Host> Api for Service<H> {
                         Boot::Uefi => None,
                         Boot::Direct { release } => Some(release),
                     }),
+                    newer_kernel: None,
+                    kernel_checked: None,
                     error: v.error.clone(),
                     disk: v.spec.disks[0].display().to_string(),
                     console: v.spec.console.display().to_string(),
@@ -536,10 +560,17 @@ impl<H: Host> Api for Service<H> {
         };
         for v in vms.iter_mut() {
             if matches!(v.state, VmState::Running | VmState::Starting) {
-                v.ctl = matches!(
-                    self.host.exec(&v.name, "true", self.timing.probe),
-                    Ok((_, 0))
-                );
+                let cmd = if v.kernel.is_some() {
+                    READ_KERNEL_HINT
+                } else {
+                    "true"
+                };
+                if let Ok((out, 0)) = self.host.exec(&v.name, cmd, self.timing.probe) {
+                    v.ctl = true;
+                    if let Some(k) = &v.kernel {
+                        (v.newer_kernel, v.kernel_checked) = kernel_hint(&out, k);
+                    }
+                }
             }
         }
         let wires = WIRES

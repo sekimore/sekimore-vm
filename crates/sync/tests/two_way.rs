@@ -1154,31 +1154,59 @@ fn the_agent_ends_after_a_host_that_left_without_a_word() {
     }
 }
 
-/// What arrived and is deleted at once was in no listing of its side: that it is gone is no change
-/// there. It is one all the same.
+/// What arrived and is deleted or renamed at once was in no listing of its side: that it is gone is
+/// no change there. It is one all the same, and nobody is told "synced" meanwhile.
 #[test]
-fn what_is_deleted_as_soon_as_it_arrives_is_gone() {
-    let keep: Vec<String> = (0..40).map(|i| format!("keep/{i}")).collect(); // no question
+fn what_goes_as_soon_as_it_arrived_is_gone() {
+    let keep: Vec<String> = (0..60).map(|i| format!("keep/{i}")).collect(); // no question
     let keep: Vec<(&str, &str)> = keep.iter().map(|k| (k.as_str(), "0")).collect();
-    let mut p = Pair::synced(opts(), &keep);
-    for round in 0..20 {
-        let (from, to) = match round % 2 {
-            0 => ("host", "vm"),
-            _ => ("vm", "host"),
-        };
-        let d = format!("new{round}");
-        p.write(from, &format!("{d}/f"), "1");
-        p.until("it arrives", |_| p.path(to, &format!("{d}/f")).exists());
-        // at once, or once the folder says that it is done
-        if round % 4 > 1 {
-            p.until("synced", |s| s.state == State::Synced);
+    let p = Pair::synced(opts(), &keep);
+    let mut round = 0;
+    for (from, to) in [("host", "vm"), ("vm", "host")] {
+        for said in [false, true] {
+            for how in [
+                "delete a file",
+                "delete a folder",
+                "rename a file",
+                "rename a folder",
+            ] {
+                round += 1;
+                let what = format!("{how} on the {to}, {said}");
+                let (d, f) = (format!("new{round}"), format!("new{round}/f"));
+                p.write(from, &f, "1");
+                p.until(&what, |_| p.path(to, &f).exists());
+                // at once, or as soon as the folder says that it is done
+                if said {
+                    p.until(&what, |s| s.state == State::Synced);
+                }
+                let (at, away) = match how.ends_with("file") {
+                    true => (&f, format!("{d}/g")),
+                    false => (&d, format!("{d}-g")),
+                };
+                let at = p.path(to, at);
+                let change = || match how {
+                    "delete a file" => fs::remove_file(&at),
+                    "delete a folder" => fs::remove_dir_all(&at),
+                    _ => fs::rename(&at, p.path(to, &away)),
+                };
+                // Windows: it may be in use for a moment
+                while change().is_err() && at.exists() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // the first "synced" is already true
+                p.until(&what, |s| {
+                    s.state == State::Syncing || !p.path(from, &f).exists()
+                });
+                p.until(&what, |s| s.state == State::Synced);
+                assert!(
+                    !p.path(from, &f).exists(),
+                    "{what}: synced, and it is there"
+                );
+                p.settle();
+                p.same();
+                assert!(!at.exists(), "{what}: it came back");
+                assert_eq!(p.path(from, &away).exists(), how.starts_with("rename"));
+            }
         }
-        while fs::remove_dir_all(p.path(to, &d)).is_err() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        p.until("it goes", |_| !p.path(from, &d).exists());
-        p.settle();
-        p.same();
     }
-    p.stop();
 }

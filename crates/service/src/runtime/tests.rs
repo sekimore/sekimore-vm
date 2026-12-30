@@ -4,6 +4,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use sekimore_vm_vmm::boot::Direct;
+
 #[derive(Default)]
 struct ProcState {
     exited: Option<i32>,
@@ -83,7 +85,9 @@ struct World {
     never_ctl: bool,
     /// the gw VM boots this kernel directly
     gw_kernel: Option<String>,
-    /// the boot files are not the pinned ones
+    /// what the gw VM's guest says about Debian's newest kernel
+    kernel_hint: String,
+    /// the boot files are not the pinned ones, or could not be copied
     boot_error: Option<String>,
     /// starting this VM kills the other one's process (it dies during a restart)
     kills_other_on_start: Option<String>,
@@ -166,7 +170,7 @@ impl Host for Fake {
             console: format!("{vm}.log").into(),
         }
     }
-    fn start_vm(&self, _: &Verified, spec: &VmSpec) -> Result<Proc, String> {
+    fn start_vm(&self, _: &Verified, spec: &VmSpec, _: Option<Direct>) -> Result<Proc, String> {
         self.w().calls.push(format!("start {}", spec.name));
         if self.w().kills_other_on_start.as_deref() == Some(spec.name.as_str()) {
             let other = if spec.name == "gw" { "zone" } else { "gw" };
@@ -174,9 +178,9 @@ impl Host for Fake {
         }
         Ok(self.add_proc(&spec.name))
     }
-    fn check_boot(&self, spec: &VmSpec) -> Result<(), String> {
-        self.w().calls.push(format!("check {}", spec.name));
-        self.w().boot_error.clone().map_or(Ok(()), Err)
+    fn prepare_boot(&self, spec: &VmSpec) -> Result<Option<Direct>, String> {
+        self.w().calls.push(format!("prepare {}", spec.name));
+        self.w().boot_error.clone().map_or(Ok(None), Err)
     }
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
         self.w().calls.push(format!("relay {}", w.name));
@@ -214,7 +218,15 @@ impl Host for Fake {
         let n = w.probes.entry(vm.into()).or_default();
         *n += 1;
         if *n > after {
-            Ok((String::new(), 0))
+            let hint = cmd == READ_KERNEL_HINT;
+            Ok((
+                if hint {
+                    w.kernel_hint.clone()
+                } else {
+                    String::new()
+                },
+                0,
+            ))
         } else {
             Err("no answer yet".into())
         }
@@ -268,7 +280,7 @@ fn up_checks_the_pin_clears_starts_relays_then_vms_and_waits_for_ctl() {
     let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
     assert!(pos("verify") < pos("wait gw") && pos("wait zone") < pos("clean"));
     assert!(pos("clean") < pos("relay a") && pos("relay b") < pos("start gw"));
-    assert!(pos("start gw") < pos("start zone"));
+    assert!(pos("start gw") < pos("start zone") && pos("clean") < pos("prepare gw"));
     assert!(!svc.exit_requested());
 }
 
@@ -492,6 +504,7 @@ fn restart_boots_the_gw_vm_again_and_leaves_the_zone_and_the_relays() {
     assert!(f.proc("relay-a").lock().unwrap().exited.is_none());
     let c = &f.calls()[n..];
     let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
+    assert!(pos("prepare gw") < pos("exec gw systemctl poweroff"));
     assert!(pos("exec gw systemctl poweroff") < pos("clean gw"));
     assert!(pos("clean gw") < pos("start gw"));
     assert!(
@@ -624,7 +637,7 @@ fn a_direct_boot_that_ends_or_never_answers_names_the_kernel() {
 }
 
 #[test]
-fn a_restart_with_changed_boot_files_is_refused_and_leaves_the_vm_running() {
+fn a_restart_whose_boot_cannot_be_prepared_is_refused_and_leaves_the_vm_running() {
     let f = Fake::new(|_| {});
     let svc = Service::new(f.clone(), fast());
     svc.up().unwrap();
@@ -635,4 +648,39 @@ fn a_restart_with_changed_boot_files_is_refused_and_leaves_the_vm_running() {
     assert!(gw.lock().unwrap().exited.is_none());
     assert!(all(&svc.status(), VmState::Running));
     assert!(!f.calls().iter().any(|c| c.contains("poweroff")));
+}
+
+#[test]
+fn the_status_names_a_newer_kernel_when_the_guest_knows_one() {
+    let f = Fake::new(|w| w.gw_kernel = Some("6.12.1+deb13-cloud-arm64".into()));
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let new = "6.12.9+deb13-cloud-arm64";
+    for (says, newer, checked) in [
+        (format!("{new} 1767000000\n"), Some(new), Some(1767000000)),
+        // the one that runs, or an older one
+        ("6.12.1+deb13-cloud-arm64 5\n".into(), None, Some(5)),
+        ("6.11.9+deb13-cloud-arm64 5\n".into(), None, Some(5)),
+        // no file; and what no honest guest writes
+        (String::new(), None, None),
+        (format!("{new}\n"), None, None),
+        (format!("{new} soon\n"), None, None),
+        (format!("{new} 5 run this\n"), None, None),
+        ("6.12.9\u{1b}[2J-cloud-arm64 5\n".into(), None, Some(5)),
+    ] {
+        f.w().kernel_hint = says.clone();
+        let st = svc.status();
+        let gw = &st.vms[0];
+        assert!(gw.ctl);
+        assert_eq!(
+            (gw.newer_kernel.as_deref(), gw.kernel_checked),
+            (newer, checked),
+            "{says:?}"
+        );
+        // the zone VM boots with UEFI: it is not asked
+        assert_eq!(
+            (&st.vms[1].newer_kernel, st.vms[1].kernel_checked),
+            (&None, None)
+        );
+    }
 }
