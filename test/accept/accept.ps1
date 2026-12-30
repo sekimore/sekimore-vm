@@ -85,6 +85,8 @@ try {
   # --- the runtime's environment -----------------------------------------------------------------
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
+  # the images' sizes, not those this computer would give
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Here 'small.toml'
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run of this script
@@ -97,7 +99,7 @@ try {
     $mtuFile = "$d\wire-mtu.txt"
     $mtuWas = if (Test-Path $mtuFile) { ([IO.File]::ReadAllText($mtuFile)).Trim() } else { '1500' }
     if ($Reprovision -or $mtuWas -ne "$WireMtu" -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
-      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\disk.raw"
+      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\sizes.json", "$d\disk.raw"
       [IO.File]::WriteAllText($mtuFile, "$WireMtu", $Utf8)
       $c = Native $Tool @('sparsecopy', '-size', $DiskSize, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }

@@ -134,6 +134,13 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
+| `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
+| `sizes.default`, `sizes.default.net` | a copy of the same disks started without settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
+| `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
+| `sizes.both-full` | with the defaults, sandbox and trusted at their memory limits at the same time, then over them: each is stopped by its own limit, the VM as a whole does not run out of memory, sandbox has its network after it |
+| `sizes.again` | `down` and `up` twice more: the same sizes, no note |
+| `sizes.shrink` | a smaller disk in the settings: `up` refuses it and starts nothing |
+| `sizes.grow` | larger sizes in the settings are there after the next start, with the files |
 | `rules.tty.no`, `.typed-ahead`, `.yes` | macOS: `approve` on a terminal (a pty, `at-tty.py`): `n` and Enter alone approve nothing, a `y` typed before the question does not answer it, `y` after it puts the version in force |
 | `rules.key-mode`, `rules.key-readable` | macOS, instead of `rules.key-acl`: `approvals/` is 700 and the key 600, this user's, without an access list; `up` refuses a key that others can read |
 | `rules.down-up` | after `down` and `up` the approved version is in force again without a question |
@@ -293,13 +300,13 @@ bash test/accept/accept-gw.sh --images-only
 W=~/.sekimore-vm-accept
 export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
 SEKIMORE_VM_GVPROXY=$(ls -t $W/bin/gvproxy-v* | head -n 1)
-export SEKIMORE_VM_GVPROXY
+export SEKIMORE_VM_GVPROXY SEKIMORE_VM_CONFIG=$PWD/test/accept/small.toml
 target/release/sekimore-vm up
 python3 test/accept/ctl.py $W/home/run/zone.sock 120 'systemctl is-system-running --wait; incus exec sandbox -- curl -sSI --retry 20 --retry-delay 1 --retry-all-errors https://github.com/'
 target/release/sekimore-vm down
 ```
 
-The first command makes the images and starts nothing. `up` returns when both VMs answer; the containers start a little later, which the wait in the next command is for. The gateway lets sandbox reach github.com, and trusted also api.github.com.
+The first command makes the images and starts nothing. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
 
 ### On the self-hosted runner (`mac-accept` workflow)
 
