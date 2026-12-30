@@ -267,6 +267,8 @@ fn the_token_is_in_no_file_no_log_no_argument_and_no_output_of_the_host() {
             seen.push((f, b));
         }
     }
+    // also what is written over later
+    files(&d, &mut seen);
     std::fs::write(d.join("who"), "").unwrap();
     let mut out = String::new();
     for l in BufReader::new(login.stdout.take().unwrap()).lines() {
@@ -301,7 +303,7 @@ fn the_token_is_in_no_file_no_log_no_argument_and_no_output_of_the_host() {
     files(&d, &mut seen);
     let log = seen
         .iter()
-        .find(|(p, _)| p.ends_with("daemon.log"))
+        .rfind(|(p, _)| p.ends_with("daemon.log"))
         .unwrap();
     let log = String::from_utf8_lossy(&log.1);
     assert!(log.contains("github for sandbox: given"), "{log}");
