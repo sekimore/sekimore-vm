@@ -65,6 +65,8 @@ WA="python3 $GUEST/wire-attack.py"   # in the gw VM; the zone's side is zone.sh 
 . "$HERE/lib.sh"
 # shellcheck source=SCRIPTDIR/boot.sh
 . "$HERE/boot.sh"
+# shellcheck source=SCRIPTDIR/deny.sh
+. "$HERE/deny.sh"
 
 now() { "$PY" -c 'import time; print("%.3f" % time.time())'; }
 calc() { awk "BEGIN { printf \"%.${2:-1}f\", $1 }"; }
@@ -498,6 +500,7 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
 
+deny_rows
 boot_rows
 
 # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ---------

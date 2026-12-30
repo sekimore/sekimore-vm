@@ -262,6 +262,7 @@ The rows are slice 2's, by the same names. What differs:
 | `gw.boot.copies`, `gw.boot.copies.gone` | the kernel and the initrd in vfkit's command line are copies in `exe/` with the pinned sha256, readable by this user only; there are only those of the running VM, and none after `down` |
 | `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
 | `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
+| `zones.deny.host`, `zones.deny.lan` | not on Windows yet. From sandbox through the gateway, by address and under the allowed name: nothing arrives at a listener on this Mac's LAN address, and the LAN's gateway does not answer; the gw VM itself reaches both (the control) |
 | `cleanup.down` | only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks |
 
 To start the two VMs by hand from those disks:
