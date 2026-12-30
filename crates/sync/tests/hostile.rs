@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{opts, tcp_pair, tree};
-use sekimore_vm_sync::host::{Folder, Options, State, Status};
+use sekimore_vm_sync::host::{Folder, Options, Question, State, Status};
 use sekimore_vm_sync::model::{Key, Rec, RecKind, Sha};
 use sekimore_vm_sync::testdir::TestDir;
 use sekimore_vm_sync::wire::{Conn, Msg, Outcome, PROTOCOL};
@@ -33,6 +33,8 @@ struct Host {
     dir: TestDir,
     folder: PathBuf,
     asked: Arc<Mutex<Vec<Msg>>>,
+    /// The last question it had, also when a new link has begun since.
+    question: Mutex<Option<Question>>,
 }
 
 impl Host {
@@ -47,6 +49,7 @@ impl Host {
             dir,
             folder,
             asked: Arc::default(),
+            question: Mutex::default(),
         }
     }
 
@@ -73,6 +76,9 @@ impl Host {
         });
         let began = Instant::now();
         while began.elapsed() < t && handle.status().state != State::Failed {
+            if let Some(q) = handle.status().question {
+                *self.question.lock().unwrap() = Some(q);
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         let s = handle.status();
@@ -861,7 +867,7 @@ fn a_new_disk_at_every_link_multiplies_nothing() {
         let links = links.iter().filter(|m| matches!(m, Msg::Hello { .. }));
         assert!(links.count() > 2, "{trick}: {s:#?}");
         assert_eq!(tree(&h.folder), before, "{trick}: {s:#?}");
-        let q = s.question.expect(trick);
+        let q = h.question.lock().unwrap().take().expect(trick);
         assert!(q.new_in_vm && q.conflicts > 90, "{trick}: {q:#?}");
     }
 }
