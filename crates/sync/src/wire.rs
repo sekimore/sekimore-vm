@@ -40,6 +40,8 @@ pub enum Msg {
         exclude: Vec<String>,
         entries: usize,
         file: u64,
+        /// Look at everything, whatever was noticed.
+        full: bool,
     },
     /// Answered when something changes, after `ms`, or when the next message arrives.
     Wait {
