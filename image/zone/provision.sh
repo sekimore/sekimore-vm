@@ -507,7 +507,7 @@ cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 # sha256 of the file), log and log.old (the last LOG_KIB to twice that, readable while it runs).
 # All that comes back from the container is what its root wants it to be: checked here before it is used.
 set -eu
-LOG_KIB=2048 FILE_KIB=1024 SECS=${BUILD_SECS:-3600} FREE_MIB=1024
+LOG_KIB=2048 FILE_KIB=1024 SECS=${BUILD_SECS:-3600} FREE_MIB=1024 KEEP_MIB=512
 lib=/usr/local/lib/sekivm tag=sekivm-build:latest
 cancel=; [ "${1:-}" != --cancel ] || { cancel=1; shift; }
 c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] && [ "$c" != trusted ] || { echo "usage: ct-build.sh [--cancel] sandbox [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
@@ -521,13 +521,15 @@ if [ -n "$cancel" ]; then
   cat "$d/state"; exit 0
 fi
 flock -n 8 || { echo "ERROR: a build of $c runs already" >&2; exit 1; }
-rm -f "$d/cancel" "$d/pid" "$d/log.old"; : > "$d/log"
+rm -f "$d/cancel" "$d/full" "$d/pid" "$d/log.old"; : > "$d/log"
 id='' t0=$(date +%s)
 state() { echo "$*" > "$d/state.new"; mv "$d/state.new" "$d/state"; }
 fail() { state "FAIL $id $*"; echo "ERROR: $*" >&2; trap - EXIT; exit 1; }
 trap 'state "FAIL $id ended early"' EXIT
 inside() { incus exec "$c" -T --cwd / -- "$@"; }
 one() { tr -d '\000-\037\177' | cut -c1-300; }
+# MiB free in the container's pool
+free() { echo $(($(btrfs filesystem usage -b "/var/lib/incus/storage-pools/$c" | awk '/Free \(estimated\):/ { print $3 }') / 1048576)); }
 # text for a person's screen, a line at a time, its end kept when it is long
 keep() {
   stdbuf -oL tr -d '\000-\010\013-\037\177' | while :; do
@@ -548,18 +550,24 @@ for a in "$@"; do
   args+=(--build-arg "$a")
 done
 [ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ] || fail "$c does not run, and the build runs in it"
-free=$(($(btrfs filesystem usage -b "/var/lib/incus/storage-pools/$c" | awk '/Free \(estimated\):/ { print $3 }') / 1048576))
+free=$(free)
 [ "$free" -ge $FREE_MIB ] || fail "$free MiB free in $c's pool, a build needs $FREE_MIB at least"
 state "building $id"
 echo "building $id in $c, $free MiB free in its pool"
 
 old=$(inside docker image inspect -f '{{.Id}}' "$tag" </dev/null 2>/dev/null | one) || old=
 set +e
+# a container whose pool is full may not start again: a build is stopped before that
+while sleep 3; do [ "$(free)" -ge $KEEP_MIB ] || { touch "$d/full"; kill -TERM "$(cat "$d/pid")"; break; }; done >/dev/null 2>&1 8>&- & guard=$!
 # its own process group ends with it: incus exec passes the signal on, docker then stops the build
 { timeout -k 30 "$SECS" incus exec "$c" -T --cwd / --env DOCKER_BUILDKIT=1 -- docker buildx build --builder default --progress plain --tag "$tag" "${args[@]}" - < "$d/Dockerfile" 2>&1 & echo $! > "$d/pid"; wait $!; echo $? > "$d/rc"; } | keep
-rc=$(cat "$d/rc"); rm -f "$d/pid"
+rc=$(cat "$d/rc"); rm -f "$d/pid"; kill $guard 2>/dev/null; wait $guard 2>/dev/null
 set -e
 if [ -e "$d/cancel" ]; then fail "cancelled after $(($(date +%s) - t0)) s"; fi
+if [ -e "$d/full" ] && [ "$rc" != 0 ]; then
+  inside docker builder prune -f </dev/null >/dev/null 2>&1 || :
+  fail "stopped: less than $KEEP_MIB MiB were free in $c's pool; $(free) MiB are after deleting what the build left"
+fi
 [ "$rc" != 124 ] && [ "$rc" != 137 ] || fail "stopped after $SECS s, the time a build has"
 if [ "$rc" != 0 ]; then
   step=$(cat "$d/log.old" "$d/log" 2>/dev/null | sed -n 's/^ > \(\[.*\)/\1/p' | tail -n 1 | sed 's/:$//' | one)
@@ -580,6 +588,12 @@ jq -e '(.[0].Config.Env // []) | length <= 100 and all(length <= 8192 and test("
   jq -j '.[0] | "user.sekivm.user=" + (.Config.User // ""), "\u0000", "user.sekivm.workdir=" + (.Config.WorkingDir // ""), "\u0000", "user.sekivm.image=" + .Id, "\u0000"' "$s/image"
   printf 'user.sekivm.dockerfile=%s\0' "$id"; } > "$s/settings"
 runs=$(jq -r '.[0].Config | [(select((.Entrypoint // []) != []) | "ENTRYPOINT"), (select((.Cmd // []) != []) | "CMD")] | join(" and ")' "$s/image")
+
+# once more as the new container's root, next to the one in use
+need=$(jq -r '.[0].Size | if type == "number" and . >= 0 and . < 1e15 then . / 1048576 | ceil else 0 end' "$s/image"); free=$(free)
+. "/etc/sekivm/ct-$c.env"; most=$(($(numfmt --from=iec-i "${DISK%B}") / 1048576))
+[ "$need" -le "$most" ] || fail "the image has $need MiB, and the root of $c may hold $most"
+[ $((free - need)) -ge $KEEP_MIB ] || fail "the image has $need MiB and $free are free in $c's pool, of which $KEEP_MIB have to stay"
 
 ct=$(inside docker create "$tag" x </dev/null 2>"$s/err" | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
 o=$(inside docker export "$ct" </dev/null 2>"$s/err" | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
