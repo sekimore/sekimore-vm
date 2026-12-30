@@ -232,7 +232,7 @@ try {
       Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\sizes.json", "$d\disk.raw", "$d\recipe.txt"
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$d\boot"
       # its sizes are decided at the first start; without this mark a disk keeps what it has
-      if ($vm.Name -eq 'zone') { [IO.File]::WriteAllText("$d\sizes.json", '{"new": true}', $Utf8) }
+      if ($vm.Name -eq 'zone') { [IO.File]::WriteAllText("$d\sizes.json", "{`"new`": true, `"disk_mib`": $([int]($vm.Disk.TrimEnd('G')) * 1024)}", $Utf8) }
       $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
       $c = Native $Tool @('seed', '-out', "$d\seed.iso", '-vm', $vm.Name, '-mtu', "$WireMtu", '-bin', $GuestBin, '-wires', $vm.Wires)

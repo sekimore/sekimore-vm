@@ -115,6 +115,8 @@ disk = "150G"         # its root, home and nested containers
   trusted) makes the whole disk larger too when it does not fit: 60 GiB more for sandbox may take the disk from
   160 GiB to 222. Without a number it keeps what it was made with. Memory, CPUs and processes follow the
   settings each time, both ways.
+- What the disk's parts have is in `sizes.json` next to `disk.raw`. Put both back together from a copy. Without the
+  record a disk stays as it is, and numbers for it are refused until one `up` without them has asked the VM.
 - If `SEKIMORE_VM_CONFIG` names a file that is not there, `up` and `approve` refuse.
 - The disk is a sparse file and takes space only as it fills. When the computer itself has little left,
   `up` and `status` say so. With less than 5 GiB left, `up` starts nothing.

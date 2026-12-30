@@ -101,7 +101,7 @@ try {
     if ($Reprovision -or $mtuWas -ne "$WireMtu" -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
       Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\sizes.json", "$d\disk.raw"
       [IO.File]::WriteAllText($mtuFile, "$WireMtu", $Utf8)
-      if ($vm.Name -eq 'zone') { [IO.File]::WriteAllText("$d\sizes.json", '{"new": true}', $Utf8) }
+      if ($vm.Name -eq 'zone') { [IO.File]::WriteAllText("$d\sizes.json", "{`"new`": true, `"disk_mib`": $([int]($DiskSize.TrimEnd('G')) * 1024)}", $Utf8) }
       $c = Native $Tool @('sparsecopy', '-size', $DiskSize, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
       $c = Native $Tool @('seed', '-out', "$d\seed.iso", '-vm', $vm.Name, '-mtu', "$WireMtu", '-bin', $GuestBin, '-wires', $vm.Wires)

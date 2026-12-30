@@ -178,7 +178,7 @@ for vm in $VMS; do
     rm -f "${d:?}/provisioned.ok" "${d:?}/disk.raw" "${d:?}/recipe.txt" "${d:?}/efi-vars" "${d:?}/seed.iso" "${d:?}/sizes.json"
     rm -rf "${d:?}/boot"
     # its sizes are decided at the first start; without this mark a disk keeps what it has
-    [ "$vm" != zone ] || echo '{"new": true}' > "$d/sizes.json"
+    [ "$vm" != zone ] || printf '{"new": true, "disk_mib": %s}' $(($(vm_disk_gb zone) * 1024)) > "$d/sizes.json"
     new_disk "$vm" "$(vm_disk_gb "$vm")" "$(vm_wires "$vm")"
     TODO="$TODO $vm"
   else

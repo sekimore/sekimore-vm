@@ -105,7 +105,7 @@ try {
   Row 'sizes.no-file' $(if ($r.Code -eq 1 -and $r.Out -match 'no-such\.toml is not there' -and $n -eq 0) { 'PASS' } else { 'FAIL' }) "SEKIMORE_VM_CONFIG names a file that is not there: up exits $($r.Code), VMs running: $n; $($r.Out)"
 
   # this computer's defaults, on a disk marked as new, as the image build leaves it
-  [IO.File]::WriteAllText("$SzDisks\zone\sizes.json", '{"new": true}', $Utf8)
+  [IO.File]::WriteAllText("$SzDisks\zone\sizes.json", '{"new": true, "disk_mib": 20480}', $Utf8)
   $t0 = Get-Date
   $r = Svm @('up')
   $secs = ((Get-Date) - $t0).TotalSeconds

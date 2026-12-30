@@ -19,7 +19,7 @@
 //! all of its part leaves the others theirs. Disks grow and never shrink, so only a number in the
 //! settings makes one grow: without one it keeps what it was made with.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use sekimore_vm_api::{ContainerSizes, ZoneSizes};
@@ -299,6 +299,23 @@ fn compute(v: &Vm, c: &Computer, have: &Have) -> Result<ZoneSizes, String> {
             return e(format!("{key}: at least {}", gib(PART_MIN)));
         }
     }
+    // a number for a part of which nobody knows what it has could be the smaller one, and be recorded
+    if !new {
+        let first = |key: &str| {
+            e(format!(
+                "{key}: nothing is recorded of the zone VM's disk, so what its parts have is not known yet. Take the line out and run up once: it asks the VM. Then write the number again"
+            ))
+        };
+        for (i, (key, want, have_part)) in parts.iter().enumerate() {
+            if *have_part == 0 && want.is_some() && *want != have.asked.map(|_| kept[i]) {
+                return first(key);
+            }
+        }
+        let known = have.asked.is_some() || parts.iter().all(|p| p.2 > 0);
+        if !known && given.is_some_and(|d| d > have.disk) {
+            return first("vm.disk");
+        }
+    }
     let mut wants: [Option<u64>; 3] =
         std::array::from_fn(|i| parts[i].1.or(keep.then_some(kept[i])));
     let least = |wants: &[Option<u64>; 3]| -> u64 {
@@ -400,10 +417,12 @@ struct Record {
     asked: Option<Asked>,
 }
 
-/// The image build writes `{"new": true}` in the record's place.
+/// The image build writes `{"new": true, "disk_mib": 20480}` in the record's place: of a disk of this
+/// length and no other, so that one put back beside it is not taken for new.
 #[derive(Deserialize)]
 struct Mark {
     new: bool,
+    disk_mib: u64,
 }
 
 fn have(paths: &Paths) -> Have {
@@ -421,7 +440,7 @@ fn have(paths: &Paths) -> Have {
         },
         _ => Have {
             disk,
-            new: serde_json::from_slice::<Mark>(&b).is_ok_and(|m| m.new),
+            new: serde_json::from_slice::<Mark>(&b).is_ok_and(|m| m.new && m.disk_mib == disk),
             ..Default::default()
         },
     }
@@ -469,7 +488,8 @@ fn odd_disk(v: &Vm, have: &Have, settings: &Path) -> Option<String> {
     })
 }
 
-/// Makes the zone VM's disk as long as it is to be. The VM must not run.
+/// Makes the zone VM's disk as long as it is to be. The VM must not run. The image build's mark goes
+/// here, before the VM writes anything: a disk with data must never count as new.
 pub fn fit_disk(paths: &Paths, s: &ZoneSizes) -> Result<(), String> {
     let p = paths.disk("zone");
     if let Some((free, may_grow)) = space(paths, s.disk_mib) {
@@ -477,6 +497,15 @@ pub fn fit_disk(paths: &Paths, s: &ZoneSizes) -> Result<(), String> {
             return Err(e);
         }
     }
+    // what the parts have is not known until the VM says it; written before the disk grows, as that
+    // is where a full or read-only folder shows
+    let first = if have(paths).new {
+        let mut is = s.clone();
+        (is.work_mib, is.sandbox.disk_mib, is.trusted.disk_mib) = (0, 0, 0);
+        Some(write_aside(paths, s, &is)?)
+    } else {
+        None
+    };
     let r = (|| {
         let f = std::fs::OpenOptions::new().write(true).open(&p)?;
         let want = s.disk_mib << 20;
@@ -487,7 +516,8 @@ pub fn fit_disk(paths: &Paths, s: &ZoneSizes) -> Result<(), String> {
         }
         Ok::<_, io::Error>(())
     })();
-    r.map_err(|e| format!("making {} {} long: {e}", p.display(), gib(s.disk_mib)))
+    r.map_err(|e| format!("making {} {} long: {e}", p.display(), gib(s.disk_mib)))?;
+    first.map_or(Ok(()), |tmp| put_in_place(paths, &tmp))
 }
 
 /// What the zone VM is given to run after each start.
@@ -575,7 +605,15 @@ pub fn settled(want: &ZoneSizes, is: &ZoneSizes) -> ZoneSizes {
 
 /// Remembers what the disk has, for the next start and for `status`.
 pub fn remember(paths: &Paths, asked: &ZoneSizes, is: &ZoneSizes) -> Result<(), String> {
-    let f = record(paths);
+    put_in_place(paths, &write_aside(paths, asked, is)?)
+}
+
+/// The record in a file next to its place.
+fn write_aside(
+    paths: &Paths,
+    asked: &ZoneSizes,
+    is: &ZoneSizes,
+) -> Result<std::path::PathBuf, String> {
     let r = Record {
         is: is.clone(),
         asked: Some(Asked {
@@ -586,10 +624,19 @@ pub fn remember(paths: &Paths, asked: &ZoneSizes, is: &ZoneSizes) -> Result<(), 
         }),
     };
     let b = serde_json::to_vec_pretty(&r).map_err(|e| e.to_string())?;
-    let tmp = f.with_extension("new");
-    std::fs::write(&tmp, b)
-        .and_then(|()| std::fs::rename(&tmp, &f))
-        .map_err(|e| format!("{}: {e}", f.display()))
+    let tmp = record(paths).with_extension("new");
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(&b)?;
+            f.sync_all()
+        })
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    Ok(tmp)
+}
+
+fn put_in_place(paths: &Paths, tmp: &Path) -> Result<(), String> {
+    let f = record(paths);
+    std::fs::rename(tmp, &f).map_err(|e| format!("{}: {e}", f.display()))
 }
 
 /// What a person has to know about the space on the host.
@@ -741,6 +788,7 @@ mod tests {
             &pc(16, 8, 512),
             &Have {
                 disk: 20 * GIB,
+                new: true,
                 ..Default::default()
             },
         )
@@ -892,7 +940,11 @@ mod tests {
             assert_eq!(of("", &lost), [gib, 0, 0, 0]);
             let t = format!("[vm]\ndisk = \"{gib}G\"\n");
             assert_eq!(of(&t, &lost), [gib, 0, 0, 0]);
-            assert_eq!(of("[vm]\ndisk = \"200G\"\n", &lost)[0], 200);
+            // the parts may be larger than a number says: first `up` asks the VM
+            for t in ["[vm]\ndisk = \"200G\"\n", "[vm.sandbox]\ndisk = \"10G\"\n"] {
+                let e = compute(&vm(t), &c, &lost).unwrap_err();
+                assert!(e.contains("run up once: it asks the VM"), "{e}");
+            }
         }
         // a record without what was asked: the parts it has, also when they are uneven
         let early = Have {
@@ -979,8 +1031,39 @@ mod tests {
         crate::sys::make_sparse(&disk).unwrap();
         disk.set_len(20 << 30).unwrap();
         assert!(!have(&paths).new);
-        std::fs::write(record(&paths), "{\"new\": true}\r\n").unwrap();
+        // of a disk of another length, or of one it does not name: put back beside a fresh mark
+        for m in ["{\"new\": true}", "{\"new\": true, \"disk_mib\": 40960}"] {
+            std::fs::write(record(&paths), m).unwrap();
+            assert!(!have(&paths).new, "{m}");
+        }
+        let mark = "{\"new\": true, \"disk_mib\": 20480}\r\n";
+        std::fs::write(record(&paths), mark).unwrap();
         assert!(have(&paths).new);
+        // the first start takes the mark away before the VM runs, and one that failed then wants the same
+        let c = pc(16, 8, 512);
+        let grown = compute(
+            &vm("[vm]\ndisk = \"30G\"\nwork = \"6G\"\n"),
+            &c,
+            &have(&paths),
+        )
+        .unwrap();
+        fit_disk(&paths, &grown).unwrap();
+        let h = have(&paths);
+        assert_eq!(
+            (h.new, h.disk, h.work, h.asked),
+            (false, 30 * GIB, 0, asked(&grown))
+        );
+        for t in ["", "[vm]\ndisk = \"30G\"\nwork = \"6G\"\n"] {
+            assert_eq!(disk_of(&compute(&vm(t), &c, &h).unwrap()), disk_of(&grown));
+        }
+        assert!(compute(&vm("[vm]\nwork = \"5G\"\n"), &c, &h).is_err());
+        // where the record cannot be written, the disk does not grow
+        disk.set_len(20 << 30).unwrap();
+        std::fs::write(record(&paths), mark).unwrap();
+        std::fs::create_dir(record(&paths).with_extension("new")).unwrap();
+        assert!(fit_disk(&paths, &grown).unwrap_err().contains("sizes.new"));
+        assert_eq!((have(&paths).new, have(&paths).disk), (true, 20 * GIB));
+        std::fs::remove_dir(record(&paths).with_extension("new")).unwrap();
         let c = pc(16, 8, 512);
         let mut s = compute(&vm("[vm]\ndisk = \"20G\"\n"), &c, &have(&paths)).unwrap();
         remember(&paths, &s, &s).unwrap();
@@ -994,6 +1077,25 @@ mod tests {
         s.disk_mib += 1;
         remember(&paths, &s, &s).unwrap();
         assert_eq!((have(&paths).work, have(&paths).new), (0, false));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The daemon's own look, whatever the command line checked before.
+    #[test]
+    fn the_daemon_starts_nothing_without_the_file_it_was_named() {
+        let d = std::env::temp_dir().join(format!("sekivm-named-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("c.toml");
+        let paths = Paths::from_lookup(|k| match k {
+            "SEKIMORE_VM_HOME" => Some(d.clone()),
+            "SEKIMORE_VM_CONFIG" => Some(f.clone()),
+            _ => None,
+        })
+        .unwrap();
+        let e = wanted(&paths).unwrap_err();
+        assert!(e.contains("c.toml is not there"), "{e}");
+        std::fs::write(&f, "[vm]\ncpus = 1\n").unwrap();
+        assert_eq!(wanted(&paths).unwrap().cpus, 1);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

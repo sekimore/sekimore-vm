@@ -101,7 +101,7 @@ row sizes.no-file "$(verdict_of $?)" "SEKIMORE_VM_CONFIG names a file that is no
 
 # this Mac's defaults, on a disk marked as new, as the image build leaves it
 SEKIMORE_VM_CONFIG=$SZ_CONFIG
-echo '{"new": true}' > "$WORK/vm-sizes/zone/sizes.json"
+echo '{"new": true, "disk_mib": 20480}' > "$WORK/vm-sizes/zone/sizes.json"
 _t0=$(date +%s); _r=$(svm up); _c=$?; _s=$(( $(date +%s) - _t0 ))
 SZ1=$(status_json); SZ_D=$(sz_get "$SZ1" '["disk_mib"]'); SZ_M=$(sz_get "$SZ1" '["memory_mib"]')
 read -r _dm _dk < <(sz_defaults); _w=$(sz_want "$SZ_D" "$_dm"); _p=$(sz_parts "$SZ1")
