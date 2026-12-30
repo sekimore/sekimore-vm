@@ -23,6 +23,10 @@ use serde::{Deserialize, Serialize};
 struct File {
     #[serde(default)]
     ceiling: Ceiling,
+    /// The VMs' sizes: the runtime's, not for the gateway.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    vm: serde::de::IgnoredAny,
     #[serde(default)]
     projects: std::collections::BTreeMap<String, Project>,
 }

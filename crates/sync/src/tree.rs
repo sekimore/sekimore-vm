@@ -1220,6 +1220,52 @@ mod tests {
         }
     }
 
+    /// As in the zone VM: `/work` is a file system of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_history_may_be_on_another_file_system() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let d = TestDir::new();
+        let h = Gone(format!("/dev/shm/sekimore-sync-test-{}", std::process::id()).into());
+        std::fs::create_dir_all(&h.0).unwrap();
+        let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
+        if dev(&d) == dev(&h.0) {
+            return eprintln!("one file system here: nothing tested");
+        }
+        let key = |c: &str| Key::File(Sha::of(c.as_bytes()), false);
+        let keep = Keep {
+            by: By::Host,
+            force: true,
+            apart: false,
+        };
+        std::fs::create_dir(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/gone"), "deleted").unwrap();
+        std::fs::write(d.join("f"), "old").unwrap();
+        std::fs::set_permissions(d.join("f"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut t = Tree::open(&d, &h.0).unwrap();
+        assert!(t.delete("sub/gone", key("deleted"), keep).is_ok());
+        let mut body = Some(b"new".to_vec());
+        let s = t.stage("f", key("new"), Some(key("old")), &mut || Ok(body.take()));
+        let r = t.commit(vec![s.unwrap()], &[keep], &mut |_| Ok(()));
+        assert!(r[0].is_ok());
+        assert!(!d.join("sub/gone").exists());
+        assert_eq!(std::fs::read_to_string(d.join("f")).unwrap(), "new");
+        let mut kept: Vec<_> = std::fs::read_dir(h.0.join("host"))
+            .unwrap()
+            .flatten()
+            .flat_map(|t| ["f", "sub/gone"].map(|f| std::fs::read_to_string(t.path().join(f)).ok()))
+            .flatten()
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["deleted", "old"]);
+    }
+
     #[test]
     fn dates() {
         for (s, want) in [
