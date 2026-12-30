@@ -936,3 +936,22 @@ fn a_key_that_comes_or_changes_after_the_approval_is_told() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["daemon"]["signing"]["on"], true);
 }
+
+/// The rules hold, their secrets do not come: `up` fails, and still tells of the key.
+#[test]
+fn up_says_that_the_daemon_was_not_told_of_the_secrets_and_that_signing_is_on() {
+    const A: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let h = Host::new("upnosecrets");
+    h.approve();
+    h.world.lock().unwrap().old_daemon = true;
+    let without = "the approved rules are in force, but without their secrets: ";
+    let on = format!(". And signing with key {A} is now on");
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains(without) && !err.contains("is now on"), "{err}");
+    h.world.lock().unwrap().signing = Some(A);
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains(without) && err.contains(&on), "{err}");
+    assert_eq!(h.applied(), 6);
+}
