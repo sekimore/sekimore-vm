@@ -58,6 +58,8 @@ mod tests {
                 state,
                 pid: None,
                 ctl: false,
+                boot: None,
+                kernel: None,
                 error: None,
                 disk: String::new(),
                 console: String::new(),

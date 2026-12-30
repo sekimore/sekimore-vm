@@ -57,6 +57,15 @@ pub fn render(st: &Status, verbose: bool) -> String {
         out.push('\n');
         if verbose {
             let _ = writeln!(out, "  disk {}", v.disk);
+            match (&v.boot, &v.kernel) {
+                (Some(b), Some(k)) => {
+                    let _ = writeln!(out, "  boot {b}  kernel {k}");
+                }
+                (Some(b), None) => {
+                    let _ = writeln!(out, "  boot {b}");
+                }
+                (None, _) => {}
+            }
             let _ = writeln!(out, "  console {}", v.console);
         }
     }
@@ -78,6 +87,25 @@ pub fn render(st: &Status, verbose: bool) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn how_a_vm_was_booted_shows_with_v_only() {
+        let mut v = vm("gw", VmState::Running, Some(1), true, None);
+        v.boot = Some("direct".into());
+        v.kernel = Some("6.12.1".into());
+        let mut z = vm("zone", VmState::Running, Some(2), true, None);
+        z.boot = Some("uefi".into());
+        let st = Status {
+            daemon: None,
+            vms: vec![v, z, vm("off", VmState::Stopped, None, false, None)],
+            wires: vec![],
+        };
+        let out = render(&st, true);
+        assert!(out.contains("  boot direct  kernel 6.12.1\n"), "{out}");
+        assert!(out.contains("  boot uefi\n"), "{out}");
+        assert_eq!(out.matches("  boot ").count(), 2, "{out}");
+        assert!(!render(&st, false).contains("boot"));
+    }
+
     fn vm(
         name: &str,
         state: VmState,
@@ -90,6 +118,8 @@ mod tests {
             state,
             pid,
             ctl,
+            boot: None,
+            kernel: None,
             error: error.map(String::from),
             disk: format!("/d/{name}/disk.raw"),
             console: format!("/l/{name}-com1.log"),

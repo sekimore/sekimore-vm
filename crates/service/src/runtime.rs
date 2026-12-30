@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{DaemonInfo, Status, VmState, VmStatus};
 use sekimore_vm_cable::Stats;
+use sekimore_vm_vmm::boot::Boot;
 use sekimore_vm_vmm::{Verified, VmSpec};
 
 use crate::config::{VMS, WIRES};
@@ -80,6 +81,17 @@ struct Vm {
 }
 
 impl Vm {
+    /// What a boot that failed before the first answer had to do with a direct boot, for its
+    /// error: the kernel is the image's, so the disk may have come to lack its modules.
+    fn direct_hint(&self) -> String {
+        match self.proc.as_ref().map(|p| p.boot()) {
+            Some(Boot::Direct { release }) if self.state == VmState::Starting => format!(
+                " (direct boot of kernel {release}: if the disk has no /lib/modules/{release} any more, build the image again)"
+            ),
+            _ => String::new(),
+        }
+    }
+
     fn on(&mut self, ev: Event) {
         if let Some(s) = next(self.state, ev) {
             self.state = s;
@@ -88,13 +100,14 @@ impl Vm {
 
     /// Notices a VMM that exited by itself.
     fn reap(&mut self, vmm: &str, logs: impl FnOnce() -> String) {
+        let hint = self.direct_hint();
         let Some(p) = self.proc.as_mut() else { return };
         if let Ok(Some(code)) = p.try_wait() {
             self.proc = None;
             let was = self.state;
             self.on(Event::Exited);
             if self.state == VmState::Failed && was != VmState::Failed {
-                self.error = Some(format!("{vmm} exited with {code}; see {}", logs()));
+                self.error = Some(format!("{vmm} exited with {code}{hint}; see {}", logs()));
             }
         }
     }
@@ -262,8 +275,9 @@ impl<H: Host> Service<H> {
                 }
             }
             if Instant::now() >= end {
+                let hints: String = self.lock().vms.iter().map(Vm::direct_hint).collect();
                 return Err(format!(
-                    "no control channel within {}s",
+                    "no control channel within {}s{hints}",
                     self.timing.ctl.as_secs()
                 ));
             }
@@ -410,9 +424,11 @@ impl<H: Host> Service<H> {
             }
             i
         };
+        let spec = self.lock().vms[i].spec.clone();
+        // a VM that could not boot again is left running
+        self.host.check_boot(&spec).map_err(|e| (false, e))?;
         self.stop_one(i);
         // the VMM that just exited may still hold the VM (vfkit's disk lock)
-        let spec = self.lock().vms[i].spec.clone();
         self.host.wait_free(&spec).map_err(|e| (true, e))?;
         self.host
             .clean_vm(vm)
@@ -486,6 +502,14 @@ impl<H: Host> Api for Service<H> {
                     state: v.state,
                     pid: v.proc.as_ref().map(|p| p.pid()),
                     ctl: false,
+                    boot: v.proc.as_ref().map(|p| match p.boot() {
+                        Boot::Uefi => "uefi".into(),
+                        Boot::Direct { .. } => "direct".into(),
+                    }),
+                    kernel: v.proc.as_ref().and_then(|p| match p.boot() {
+                        Boot::Uefi => None,
+                        Boot::Direct { release } => Some(release),
+                    }),
                     error: v.error.clone(),
                     disk: v.spec.disks[0].display().to_string(),
                     console: v.spec.console.display().to_string(),

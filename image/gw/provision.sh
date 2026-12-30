@@ -174,7 +174,10 @@ apt-get -q clean
 rm -rf "$b"
 if command -v docker >/dev/null || command -v dockerd >/dev/null || command -v containerd >/dev/null; then fail "a container runtime is installed"; fi
 for c in cargo rustc gcc cc; do command -v "$c" >/dev/null && fail "$c is still installed"; done
+t_boot=$(date +%s)
+bash "$(dirname "$0")/boot.sh" || fail "boot.sh"
+t_kernel=$(date +%s)
 sync
 ver=$(dpkg-query -W -f '${Version}' sekimore-gw)
-echo "ok sekimore-gw $ver ($COMMIT) built in $((t_build - t_apt))s with Debian's rustc, apt $((t_apt - t0))s ($fetched), total $(($(date +%s) - t0))s; $chk" > "$out"
+echo "ok sekimore-gw $ver ($COMMIT) built in $((t_build - t_apt))s with Debian's rustc, apt $((t_apt - t0))s ($fetched), kernel and boot $((t_kernel - t_boot))s, total $(($(date +%s) - t0))s; $chk" > "$out"
 log "$(cat "$out")"

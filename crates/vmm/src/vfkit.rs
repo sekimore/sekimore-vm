@@ -1,7 +1,8 @@
 //! vfkit, the macOS adapter (Virtualization.framework). One vfkit process per VM, started as the
 //! user (vfkit carries the virtualization entitlement), each under a [`crate::guard`].
 //!
-//! - UEFI from the disk (`--bootloader efi`), the variable store next to the disk.
+//! - UEFI from the disk (`--bootloader efi`), the variable store next to the disk; or the image's
+//!   kernel and initrd directly (`--bootloader linux`, [`crate::boot`]).
 //! - One virtio-vsock device. The control port is `connect`: vfkit binds a socket and each
 //!   connection to it is a stream to that guest port, with no handshake. Each port a guest may
 //!   connect to is `listen`: vfkit dials the host socket the host listens on (a wire's relay). No
@@ -18,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::boot::Direct;
 use crate::{pin, Verified, VmSpec, VmmError};
 
 /// A path in a vfkit option. vfkit splits its option values at `,`, so a path with a comma would
@@ -60,8 +62,14 @@ pub fn mem_mib(mem: &str) -> Option<u64> {
 }
 
 /// The command line for `spec`. `nat`: gvproxy's socket for the NIC (required when the spec has
-/// one). `create_vars`: the EFI variable store does not exist yet.
-pub fn args(spec: &VmSpec, nat: Option<&Path>, create_vars: bool) -> Result<Vec<String>, VmmError> {
+/// one). `create_vars`: the EFI variable store does not exist yet. `direct`: the checked kernel
+/// and initrd; `None`: UEFI.
+pub fn args(
+    spec: &VmSpec,
+    nat: Option<&Path>,
+    create_vars: bool,
+    direct: Option<&Direct>,
+) -> Result<Vec<String>, VmmError> {
     if spec.disks.is_empty() {
         return Err(VmmError::Spec(format!("{}: no disk", spec.name)));
     }
@@ -73,11 +81,20 @@ pub fn args(spec: &VmSpec, nat: Option<&Path>, create_vars: bool) -> Result<Vec<
         "--memory".into(),
         mib.to_string(),
         "--bootloader".into(),
-        format!(
-            "efi,variable-store={}{}",
-            arg_path(&spec.firmware, "EFI variable store")?,
-            if create_vars { ",create" } else { "" }
-        ),
+        match direct {
+            // the command line has no comma (boot.rs builds it)
+            Some(d) => format!(
+                "linux,kernel={},initrd={},cmdline=console=hvc0 {}",
+                arg_path(&d.kernel, "kernel")?,
+                arg_path(&d.initrd, "initrd")?,
+                d.cmdline()
+            ),
+            None => format!(
+                "efi,variable-store={}{}",
+                arg_path(&spec.firmware, "EFI variable store")?,
+                if create_vars { ",create" } else { "" }
+            ),
+        },
     ];
     for d in &spec.disks {
         let p = arg_path(d, "disk")?;
@@ -293,6 +310,8 @@ mod run {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use crate::boot::{self, Boot, Direct};
+
     use super::{args, gvproxy_lock, lock_path, Vfkit};
     use crate::guard::{self, Guarded};
     use crate::{gvproxy, Verified, VmProcess, VmSpec, Vmm, VmmError};
@@ -454,7 +473,8 @@ mod run {
                 .nic_mac
                 .as_ref()
                 .map(|_| gvproxy::files(&spec.nat_dir, &spec.name).socket);
-            let argv = args(spec, nat_sock.as_deref(), create_vars)?;
+            let direct = boot::resolve(&spec.boot, Some((&self.exec_dir, &spec.name)))?;
+            let argv = args(spec, nat_sock.as_deref(), create_vars, direct.as_ref())?;
             // a vfkit that was killed leaves the sockets it bound, and binding again would fail
             remove_stale(&spec.vsock)?;
             remove_stale(&spec.api)?;
@@ -482,6 +502,7 @@ mod run {
                 vm,
                 nat,
                 api: spec.api.clone(),
+                direct,
             }))
         }
     }
@@ -491,6 +512,7 @@ mod run {
         /// gvproxy, for a VM with a NIC; ended with the VM.
         nat: Option<Guarded>,
         api: std::path::PathBuf,
+        direct: Option<Direct>,
     }
 
     /// `POST /vm/state` on vfkit's REST socket.
@@ -520,6 +542,10 @@ mod run {
     impl VmProcess for VfkitProcess {
         fn pid(&self) -> u32 {
             self.vm.pid()
+        }
+
+        fn boot(&self) -> Boot {
+            self.direct.as_ref().map(Direct::boot).unwrap_or_default()
         }
 
         fn try_wait(&mut self) -> io::Result<Option<i32>> {
@@ -582,6 +608,7 @@ mod tests {
         VmSpec {
             name: "gw".into(),
             firmware: PathBuf::from("/h/vm/gw/efi-vars"),
+            boot: PathBuf::from("/h/vm/gw/boot"),
             disks: vec![
                 PathBuf::from("/h/vm/gw/disk.raw"),
                 PathBuf::from("/h/vm/gw/seed.ISO"),
@@ -604,7 +631,7 @@ mod tests {
     // spike/vz-wiring's kit.py vfkit_argv with CABLE=vsock and gvproxy, ported
     #[test]
     fn the_command_line_is_the_one_the_spike_ran() {
-        let got = args(&spec(), Some(Path::new("/h/net/gw-wan.sock")), true)
+        let got = args(&spec(), Some(Path::new("/h/net/gw-wan.sock")), true, None)
             .unwrap()
             .join(" ");
         for want in [
@@ -624,10 +651,29 @@ mod tests {
     }
 
     #[test]
+    fn direct_boot_replaces_only_the_boot_loader() {
+        let d = std::env::temp_dir().join(format!("svm-vfkit-boot-{}", std::process::id()));
+        crate::boot::pinned_for_tests(&d);
+        let b = crate::boot::resolve(&d, None).unwrap().unwrap();
+        let nat = Some(Path::new("/h/net/gw-wan.sock"));
+        let got = args(&spec(), nat, false, Some(&b)).unwrap();
+        let mut want = args(&spec(), nat, false, None).unwrap();
+        want[5] = format!(
+            "linux,kernel={},initrd={},cmdline=console=hvc0 {}",
+            b.kernel.display(),
+            b.initrd.display(),
+            b.cmdline()
+        );
+        assert_eq!(got, want);
+        // vfkit splits the option at commas
+        assert_eq!(got[5].matches(',').count(), 3, "{}", got[5]);
+    }
+
+    #[test]
     fn an_existing_variable_store_is_kept_and_no_nic_unless_asked() {
         let mut s = spec();
         s.nic_mac = None;
-        let got = args(&s, None, false).unwrap().join(" ");
+        let got = args(&s, None, false, None).unwrap().join(" ");
         assert!(
             got.contains("variable-store=/h/vm/gw/efi-vars --device"),
             "{got}"
@@ -643,7 +689,7 @@ mod tests {
         let mut s = spec();
         s.disks[0] = PathBuf::from("/a,b/disk.raw");
         assert!(matches!(
-            args(&s, Some(Path::new("/n")), true),
+            args(&s, Some(Path::new("/n")), true, None),
             Err(VmmError::Spec(_))
         ));
         for bad in [
@@ -656,7 +702,7 @@ mod tests {
             s.api = PathBuf::from(bad);
             assert!(
                 matches!(
-                    args(&s, Some(Path::new("/n")), true),
+                    args(&s, Some(Path::new("/n")), true, None),
                     Err(VmmError::Spec(_))
                 ),
                 "{bad}"
@@ -665,28 +711,31 @@ mod tests {
         let mut s = spec();
         s.nic_mac = Some("02:5e:c0:00:00".into());
         assert!(matches!(
-            args(&s, Some(Path::new("/n")), true),
+            args(&s, Some(Path::new("/n")), true, None),
             Err(VmmError::Spec(_))
         ));
         // a NIC without the NAT's socket
-        assert!(matches!(args(&spec(), None, true), Err(VmmError::Spec(_))));
+        assert!(matches!(
+            args(&spec(), None, true, None),
+            Err(VmmError::Spec(_))
+        ));
         let mut s = spec();
         s.disks.clear();
         assert!(matches!(
-            args(&s, Some(Path::new("/n")), true),
+            args(&s, Some(Path::new("/n")), true, None),
             Err(VmmError::Spec(_))
         ));
         let mut s = spec();
         s.mem = "lots".into();
         assert!(matches!(
-            args(&s, Some(Path::new("/n")), true),
+            args(&s, Some(Path::new("/n")), true, None),
             Err(VmmError::Spec(_))
         ));
         let mut s = spec();
         s.vsock_listen
             .push((1025, PathBuf::from("/h/run/gw.sock_1025")));
         assert!(matches!(
-            args(&s, Some(Path::new("/n")), true),
+            args(&s, Some(Path::new("/n")), true, None),
             Err(VmmError::Spec(_))
         ));
     }
