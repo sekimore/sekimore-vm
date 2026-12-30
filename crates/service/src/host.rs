@@ -80,7 +80,15 @@ impl Host for RealHost {
     }
 
     fn verify(&self) -> Result<Verified, String> {
-        self.vmm.verify().map_err(|e| e.to_string())
+        let v = self.vmm.verify().map_err(|e| e.to_string())?;
+        // not eprintln!, which panics when stderr is gone
+        let _ = writeln!(
+            io::stderr(),
+            "verified {} sha256 {}",
+            v.path.display(),
+            v.sha256
+        );
+        Ok(v)
     }
 
     fn spec(&self, vm: &str) -> VmSpec {

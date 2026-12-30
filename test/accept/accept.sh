@@ -357,14 +357,18 @@ _n=0; for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] && _n=$((_n + 1)); d
 
 # --- the pin: a copy of vfkit with one byte more must be refused before anything starts ---------
 MOD=$WORK/bin/vfkit-modified
-cp "$VFKIT" "$MOD" && printf '\0' >> "$MOD" && chmod 755 "$MOD"
+rm -f "$MOD"
+cp "$VFKIT" "$MOD" && echo x >> "$MOD" && chmod 755 "$MOD"
+MOD_SHA=$(sha256 "$MOD")
+[ "$MOD_SHA" != "$VF_SHA" ] || die "the modified copy of vfkit has the same sha256"
+"$SVM" down >/dev/null 2>&1
 SEKIMORE_VM_VFKIT=$MOD
 _r=$(svm up); _c=$?
 _left=$(pgrep -f -- "$MOD" | tr '\n' ' ')
 if [ "$_c" != 0 ] && echo "$_r" | grep -q 'not the pinned' && [ -z "$_left" ]; then
   row vfkit.pin.mismatch PASS "up refused a modified vfkit: $_r"
 else
-  row vfkit.pin.mismatch FAIL "exit $_c, vfkit-modified started: ${_left:-none}: $_r"
+  row vfkit.pin.mismatch FAIL "exit $_c, vfkit-modified (sha256 $MOD_SHA) started: ${_left:-none}: $_r; daemon: $(tail_of "$VMHOME/log/daemon.log" 4)"
 fi
 "$SVM" down >/dev/null 2>&1
 SEKIMORE_VM_VFKIT=$VFKIT
