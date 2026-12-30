@@ -10,6 +10,7 @@ set -u
 out=/var/lib/sekivm/zone-image
 mkdir -p /var/lib/sekivm
 rm -f "$out"
+trap '[ -s "$out" ] || echo "FAIL exited early (line $LINENO)" > "$out"' EXIT
 exec >> /var/log/sekivm-zone-image.log 2>&1
 fail() { echo "zone-image: FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
 pkgs="curl ca-certificates"

@@ -257,10 +257,10 @@ fn gw_config(args: &[String]) -> ExitCode {
             if !ok {
                 return fail("gw-config", format!("{flag}: not a valid name: {n:?}"));
             }
-            if tcp {
-                a.tcp.push(n.to_string());
-            } else {
-                a.domains.push(n.to_string());
+            // sekimore-gw refuses a duplicate in allow_tcp; one is enough in either list
+            let list = if tcp { &mut a.tcp } else { &mut a.domains };
+            if !list.iter().any(|x| x == n) {
+                list.push(n.to_string());
             }
         }
     }

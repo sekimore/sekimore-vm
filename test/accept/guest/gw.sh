@@ -44,7 +44,7 @@ case ${1:-} in
     ;;
   image)
     docker=$(for c in docker dockerd containerd podman; do command -v "$c"; done | paste -sd' ' -)
-    echo "image=[$(cat /var/lib/sekivm/gw-image 2>&1)] package=$(dpkg-query -W -f '${Version}' sekimore-gw 2>&1) cargo=$(command -v cargo || echo none) containers=[${docker:-none}] resolv=[$(grep '^nameserver' /etc/resolv.conf | one)] kernel=$(uname -r)"
+    echo "image=[$(cat /var/lib/sekivm/gw-image 2>&1)] package=$(dpkg-query -W -f '${Version}' sekimore-gw 2>&1) toolchain=[$(for c in cargo rustc gcc cc; do command -v "$c"; done | paste -sd' ' -)] containers=[${docker:-none}] resolv=[$(grep '^nameserver' /etc/resolv.conf | one)] kernel=$(uname -r)"
     ;;
   systemd)
     pid=$(systemctl show -P MainPID sekimore-gw)
@@ -59,8 +59,12 @@ case ${1:-} in
     since=$(date '+%Y-%m-%d %H:%M:%S')
     sleep 1
     systemctl "$1" sekimore-gw 2>&1 | one
-    for _ in $(seq 50); do systemctl is-active -q sekimore-gw && break; sleep 0.1; done
-    sleep 0.5
+    # restart returns at READY (Type=notify); reload only sends SIGHUP: wait for its log line
+    want='ready tenants'; [ "$1" = reload ] && want='reloaded tenants'
+    for _ in $(seq 100); do
+      journalctl -u sekimore-gw --since "$since" -o cat --no-pager | grep -q "$want" && break
+      sleep 0.1
+    done
     lines=$(journalctl -u sekimore-gw --since "$since" -o cat --no-pager | grep -E 'tenant .* up|ready tenants|reloaded|refused|failed' | one)
     echo "active=$(systemctl is-active sekimore-gw) nrestarts=$(systemctl show -P NRestarts sekimore-gw) log=[$lines]"
     ;;

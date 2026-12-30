@@ -77,6 +77,8 @@ struct World {
     poweroff_works: bool,
     quit_works: bool,
     never_ctl: bool,
+    /// starting this VM kills the other one's process (it dies during a restart)
+    kills_other_on_start: Option<String>,
 }
 
 #[derive(Clone)]
@@ -149,6 +151,10 @@ impl Host for Fake {
     }
     fn start_vm(&self, _: &Verified, spec: &VmSpec) -> Result<Proc, String> {
         self.w().calls.push(format!("start {}", spec.name));
+        if self.w().kills_other_on_start.as_deref() == Some(spec.name.as_str()) {
+            let other = if spec.name == "gw" { "zone" } else { "gw" };
+            self.proc(other).lock().unwrap().exited = Some(1);
+        }
         Ok(self.add_proc(&spec.name))
     }
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
@@ -533,4 +539,18 @@ fn a_restart_that_does_not_come_back_shows_the_vm_failed() {
     // up rebuilds it
     f.w().crash_on_boot = None;
     assert!(all(&svc.up().unwrap(), VmState::Running));
+}
+
+#[test]
+fn a_zone_that_dies_while_the_gw_restarts_does_not_take_the_new_gw_down() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.w().kills_other_on_start = Some("gw".into());
+    let st = svc.restart("gw").unwrap_or_else(|e| panic!("{e:?}"));
+    let gw = st.vms.iter().find(|v| v.name == "gw").unwrap();
+    assert_eq!(gw.state, VmState::Running);
+    assert!(f.proc("gw").lock().unwrap().exited.is_none());
+    let z = st.vms.iter().find(|v| v.name == "zone").unwrap();
+    assert_eq!(z.state, VmState::Failed);
 }

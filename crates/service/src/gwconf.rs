@@ -14,10 +14,20 @@ pub struct Allow {
 }
 
 /// A name as `allow_domains` takes it: lowercase letters, digits, `-` and `.`, optionally
-/// starting with `.` (the name and every name below it). Anything else is refused here, so the
+/// starting with `.` (the name and every name below it, not a whole top-level domain). Not an
+/// IPv4 address. Anything else is refused here, as sekimore-gw would refuse it, and the
 /// generated file needs no quoting rules beyond plain double quotes.
 pub fn valid_domain(d: &str) -> bool {
-    let name = d.strip_prefix('.').unwrap_or(d);
+    let (name, under) = match d.strip_prefix('.') {
+        Some(n) => (n, true),
+        None => (d, false),
+    };
+    if under && !name.contains('.') {
+        return false;
+    }
+    if name.parse::<std::net::Ipv4Addr>().is_ok() {
+        return false;
+    }
     !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|l| {
@@ -30,12 +40,10 @@ pub fn valid_domain(d: &str) -> bool {
         })
 }
 
-/// `host:port` for `allow_tcp`: a valid name and a port number.
+/// `host:22` for `allow_tcp`: a valid name, and port 22, the only one sekimore-gw takes so far.
 pub fn valid_host_port(s: &str) -> bool {
     match s.rsplit_once(':') {
-        Some((h, p)) => {
-            !h.starts_with('.') && valid_domain(h) && p.parse::<u16>().is_ok_and(|n| n > 0)
-        }
+        Some((h, p)) => !h.starts_with('.') && valid_domain(h) && p == "22",
         None => false,
     }
 }
@@ -138,6 +146,9 @@ mod tests {
             "a:b",
             "a\nb",
             "*.example",
+            ".com",
+            "192.0.2.1",
+            ".192.0.2.1",
         ] {
             assert!(!valid_domain(no), "{no:?}");
         }
@@ -146,8 +157,10 @@ mod tests {
             "git.example",
             ".git.example:22",
             "git.example:0",
+            "git.example:443",
             "git.example:x",
             ":22",
+            "192.0.2.1:22",
         ] {
             assert!(!valid_host_port(no), "{no:?}");
         }

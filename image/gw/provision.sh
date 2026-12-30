@@ -18,12 +18,14 @@ here=/opt/sekivm/image
 out=/var/lib/sekivm/gw-image
 mkdir -p /var/lib/sekivm
 rm -f "$out"
+# whatever ends the script (set -u, the OOM killer), the host gets an answer
+trap '[ -s "$out" ] || echo "FAIL exited early (line $LINENO)" > "$out"' EXIT
 exec >> /var/log/sekivm-gw-image.log 2>&1
 log() { echo "gw-image: $*"; }
 fail() { log "FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
 t0=$(date +%s)
-# shellcheck source=/dev/null
-. "$here/pin.env"
+pin() { sed -n "s/^$1=//p" "$here/pin.env"; }
+COMMIT=$(pin COMMIT); TARBALL_URL=$(pin TARBALL_URL); TARBALL_SHA256=$(pin TARBALL_SHA256)
 [ -f "$here/gateway.yml" ] || fail "no $here/gateway.yml"
 case $COMMIT in *[!0-9a-f]*|'') fail "bad COMMIT in pin.env" ;; esac
 case $TARBALL_SHA256 in *[!0-9a-f]*|'') fail "bad TARBALL_SHA256 in pin.env" ;; esac
@@ -53,9 +55,8 @@ log "building sekimore-gw $COMMIT with $(rustc --version)"
 t_build=$(date +%s)
 deb=$(cd "$src" && BIN=target/release/sekimore-gw bash packaging/deb/build.sh | tail -n 1) || fail "packaging/deb/build.sh"
 [ -f "$src/$deb" ] || fail "no package from build.sh ($deb)"
-install -D -m 0644 "$src/$deb" "/var/lib/sekivm/$(basename "$deb")"
 # apt installs the package's dependencies (iproute2, nftables) as well
-DEBIAN_FRONTEND=noninteractive apt-get -q install -y "/var/lib/sekivm/$(basename "$deb")" || fail "apt-get install $(basename "$deb")"
+DEBIAN_FRONTEND=noninteractive apt-get -q install -y "$src/$deb" || fail "apt-get install $(basename "$deb")"
 # the package starts the service with its default configuration (no tenants): stop it until
 # the wires exist at the next boot
 systemctl stop sekimore-gw.service
@@ -81,6 +82,10 @@ install -d /etc/systemd/network
 { echo '# sekimore-vm: the wires belong to sekimore-gw'; echo '[Match]'; echo "MACAddress=${macs# }"; echo; echo '[Link]'; echo 'Unmanaged=yes'; } \
   > /etc/systemd/network/10-sekimore-gw-wire.network
 
+# udev must not give the TAPs a MAC of its own (MACAddressPolicy=persistent) after ours
+{ echo '# sekimore-vm: the wires keep the MAC wire-taps.sh gives them'; echo '[Match]'; echo 'OriginalName=wire-*'; echo; echo '[Link]'; echo 'MACAddressPolicy=none'; } \
+  > /etc/systemd/network/10-sekivm-wire.link
+
 install -d /usr/local/lib/sekivm
 cat > /usr/local/lib/sekivm/wire-taps.sh <<'EOF'
 #!/bin/sh
@@ -100,9 +105,24 @@ for f in /etc/sekivm/wire-*.env; do
   has_mac "$MAC" && continue
   ip tuntap add dev "wire-$w" mode tap
   ip link set dev "wire-$w" address "$MAC" mtu "$MTU"
+  ip -o link show dev "wire-$w" | grep -qi "link/ether $MAC " || { echo "wire-$w does not have $MAC" >&2; exit 1; }
 done
 EOF
 chmod 0755 /usr/local/lib/sekivm/wire-taps.sh
+cat > /usr/local/lib/sekivm/wire-ready.sh <<'EOF'
+#!/bin/sh
+# Waits (10 s at most) until the gateway has put the wire's TAP into the tenant's namespace as
+# lan0, with its MAC, and brought it up behind the guard: the forwarder must not create or bring
+# up lan0 itself. Usage: wire-ready.sh <tenant> <mac>
+i=0
+while [ $i -lt 100 ]; do
+  ip -n "gwt-$1" -o link show lan0 2>/dev/null | grep -i "link/ether $2 " | grep -q '[<,]UP[,>]' && exit 0
+  sleep 0.1; i=$((i + 1))
+done
+echo "lan0 with $2 is not up in gwt-$1" >&2
+exit 1
+EOF
+chmod 0755 /usr/local/lib/sekivm/wire-ready.sh
 cat > /etc/systemd/system/sekivm-wire-taps.service <<'EOF'
 [Unit]
 Description=sekimore-vm: the wires' TAP devices for sekimore-gw (down, no address)
@@ -135,6 +155,7 @@ After=sekimore-gw.service
 StartLimitIntervalSec=0
 
 [Service]
+ExecStartPre=/usr/local/lib/sekivm/wire-ready.sh ${TENANT} ${MAC}
 ExecStart=
 ExecStart=/usr/sbin/ip netns exec gwt-${TENANT} /usr/local/bin/sekivm-cable fwd -connect vsock:2:${PORT} -dev lan0 -mac ${MAC} -mtu ${MTU} -state /run/sekivm/fwd-%i.state
 EOF
@@ -143,13 +164,14 @@ systemctl enable sekivm-wire-taps.service sekimore-gw.service >/dev/null 2>&1 ||
 v=$(systemd-analyze verify sekimore-gw.service sekivm-wire-taps.service sekivm-fwd@a.service 2>&1 | grep -v '^$' | head -n 3)
 [ -z "$v" ] || log "systemd-analyze verify: $v"
 
-# the toolchain and the build go; the image keeps only what the gateway needs
+# the toolchain and the build go, and the guest provisioning's measuring tools; python3 stays
+# (cloud-init's; the acceptance rows use it)
 # shellcheck disable=SC2086 # a list of packages
-DEBIAN_FRONTEND=noninteractive apt-get -q purge -y --autoremove $build_pkgs >/dev/null || log "purging the toolchain failed"
+DEBIAN_FRONTEND=noninteractive apt-get -q purge -y --autoremove $build_pkgs iperf3 socat jq >/dev/null || log "purging the toolchain failed"
 apt-get -q clean
 rm -rf "$b"
 if command -v docker >/dev/null || command -v dockerd >/dev/null || command -v containerd >/dev/null; then fail "a container runtime is installed"; fi
-command -v cargo >/dev/null && fail "cargo is still installed"
+for c in cargo rustc gcc cc; do command -v "$c" >/dev/null && fail "$c is still installed"; done
 sync
 ver=$(dpkg-query -W -f '${Version}' sekimore-gw)
 echo "ok sekimore-gw $ver ($COMMIT) built in $((t_build - t_apt))s with Debian's rustc, apt $((t_apt - t0))s, total $(($(date +%s) - t0))s; $chk" > "$out"

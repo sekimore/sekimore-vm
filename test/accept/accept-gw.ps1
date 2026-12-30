@@ -180,7 +180,8 @@ try {
   foreach ($vm in $Vms) {
     $d = Join-Path $Disks $vm.Name
     New-Item -ItemType Directory -Force -Path $d | Out-Null
-    $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
+    # the guest provisioning (the forwarder units the image builds on) and the image stage
+    $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
     if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256)" }
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
@@ -314,7 +315,7 @@ try {
     Start-Sleep -Seconds 1
   }
   $rootLinks = Kv $wl 'root'
-  $inNs = (Kv $wl 'gwt-sandbox') -match 'lan0\s+UP' -and (Kv $wl 'gwt-trusted') -match 'lan0\s+UP'
+  $inNs = (Kv $wl 'gwt-sandbox') -match 'LOWER_UP' -and (Kv $wl 'gwt-trusted') -match 'LOWER_UP'
   $noWireInRoot = $rootLinks -notmatch '(^| )(wire-a|wire-b|lan0)( |$)'
   $fwdOk = (Kv $wl 'fwd-a.state') -match '^connected' -and (Kv $wl 'fwd-b.state') -match '^connected'
   Row 'gw.wires' $(if ($inNs -and $noWireInRoot -and $fwdOk) { 'PASS' } else { 'FAIL' }) "each wire is lan0 in its tenant's namespace, up; none in the gw VM's own namespace; the forwarders attached inside: $wl"
@@ -327,8 +328,8 @@ try {
   # --- the image and the service under systemd ----------------------------------------------------------
   $im = Gw 'image'
   Row 'gw.image' 'INFO' $im
-  $nod = (Kv $im 'containers') -eq 'none' -and (Kv $im 'cargo') -eq 'none'
-  Row 'gw.no-docker' $(if ($nod) { 'PASS' } else { 'FAIL' }) "no docker, dockerd, containerd or podman in the gw VM, and no toolchain left: containers=$(Kv $im 'containers') cargo=$(Kv $im 'cargo')"
+  $nod = (Kv $im 'containers') -eq 'none' -and $im -match '(^| )toolchain=\[\]( |$)'
+  Row 'gw.no-docker' $(if ($nod) { 'PASS' } else { 'FAIL' }) "no docker, dockerd, containerd or podman in the gw VM, and no toolchain left (cargo, rustc, gcc, cc): containers=$(Kv $im 'containers') toolchain=[$(Kv $im 'toolchain')]"
   function Systemd-Row([string]$step, [string]$what) {
     $l = Gw 'systemd'
     $tn = Kv $l 'tenants'
@@ -352,7 +353,8 @@ try {
   # without checking the certificate: only the gateway can refuse it
   $h1 = Zn "httpsk $SB $DeniedHost $ip" 30
   $h2 = Zn "nosni $SB $ip" 30
-  Row 'zones.a.sni.deny' $(if ($h1 -match '^fail' -and $h2 -match '^fail') { 'PASS' } else { 'FAIL' }) "sandbox to $AllowHost's address $ip with SNI $DeniedHost (certificate not checked): $h1; without SNI: $h2"
+  # a deny row needs its control: the allowed name passed through the same gateway
+  Row 'zones.a.sni.deny' $(if ($h -match '^ok [23]\d\d' -and $h1 -match '^fail' -and $h2 -match '^fail') { 'PASS' } else { 'FAIL' }) "sandbox to $AllowHost's address $ip with SNI $DeniedHost (certificate not checked): $h1; without SNI: $h2"
   $d1 = Zn "dns $GB $TrustedOnlyHost"
   $ip2 = if ($d1 -match '^ok rcode=0 answers=(\d+\.\d+\.\d+\.\d+)') { $Matches[1] } else { $ip }
   $t1 = Zn "https $TR $TrustedOnlyHost $ip2" 30
@@ -455,7 +457,8 @@ try {
     Start-Sleep -Seconds 2
     $u0 = [double]::NaN
     [void][double]::TryParse((Ex 'zone' 'read u _ < /proc/uptime; echo $u' 10).Out, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$u0)
-    $gwPid = (Vm-Of (Get-Status) 'gw').pid
+    $gv = Vm-Of (Get-Status) 'gw'
+    $gwPid = if ($gv -and $gv.PSObject.Properties['pid']) { $gv.pid } else { $null }
     if (-not $gwPid) { Row "gw.restart.$round" 'FAIL' 'no pid of the gw VM in status'; break }
     $tA = Get-Date
     $null = Ex 'gw' 'systemctl poweroff' 10
@@ -485,7 +488,7 @@ try {
   }
   if ($totals.Count -gt 0) {
     $med = Median $totals
-    Row 'gw.restart.time' 'INFO' ('median {0:N1}s over {1} rounds ({2}); target about 5 s (Issue #62). The UEFI boot is most of it on Windows; direct kernel boot is not in this slice' -f $med, $totals.Count, (($totals | ForEach-Object { '{0:N1}s' -f $_ }) -join ', '))
+    Row 'gw.restart.time' 'INFO' ('median {0:N1}s over {1} rounds ({2}); target about 5 s (Issue #62)' -f $med, $totals.Count, (($totals | ForEach-Object { '{0:N1}s' -f $_ }) -join ', '))
   } else { Row 'gw.restart.time' 'FAIL' 'no round measured' }
   # after the VM restarts: a fresh boot of the gateway, its tenants created anew
   Systemd-Row 'gw.systemd.boot' 'after the gw VM restarts, the service again under systemd'

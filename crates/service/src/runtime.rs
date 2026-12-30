@@ -208,17 +208,26 @@ impl<H: Host> Service<H> {
             }
             g.verified = Some(verified);
         }
-        self.wait_ctl()
+        self.wait_ctl(None)
     }
 
-    /// Waits until every starting VM answers on its control channel; an error when one fails or
-    /// the time is up.
-    fn wait_ctl(&self) -> Result<(), String> {
+    /// Waits until every starting VM (`only`: that one) answers on its control channel; an error
+    /// when one of them fails or the time is up. With `only`, another VM failing meanwhile is
+    /// not this wait's business (it shows in the status).
+    fn wait_ctl(&self, only: Option<&'static str>) -> Result<(), String> {
         let end = Instant::now() + self.timing.ctl;
+        // one VM restarting: look more often, the others are not waited for
+        let poll = match only {
+            Some(_) => self.timing.poll.min(Duration::from_millis(250)),
+            None => self.timing.poll,
+        };
         loop {
             let pending: Vec<&'static str> = {
                 let mut g = self.lock();
                 for vm in g.vms.iter_mut() {
+                    if only.is_some_and(|n| n != vm.name) {
+                        continue;
+                    }
                     let name = vm.name;
                     vm.reap(|| self.host.vm_logs(name));
                     if vm.state == VmState::Failed {
@@ -231,7 +240,7 @@ impl<H: Host> Service<H> {
                 }
                 g.vms
                     .iter()
-                    .filter(|v| v.state == VmState::Starting)
+                    .filter(|v| v.state == VmState::Starting && only.is_none_or(|n| n == v.name))
                     .map(|v| v.name)
                     .collect()
             };
@@ -252,7 +261,7 @@ impl<H: Host> Service<H> {
                     self.timing.ctl.as_secs()
                 ));
             }
-            std::thread::sleep(self.timing.poll);
+            std::thread::sleep(poll);
         }
     }
 
@@ -418,7 +427,8 @@ impl<H: Host> Service<H> {
                 .map_err(|e| (true, e))?;
             v.proc = Some(p);
         }
-        self.wait_ctl().map_err(|e| (true, e))
+        let name = self.lock().vms[i].name;
+        self.wait_ctl(Some(name)).map_err(|e| (true, e))
     }
 
     /// Waits until every VMM has exited, or `d`.
