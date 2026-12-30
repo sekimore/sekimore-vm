@@ -23,6 +23,7 @@
 
 pub mod agent;
 mod base;
+pub mod history;
 pub mod host;
 pub mod model;
 pub mod names;

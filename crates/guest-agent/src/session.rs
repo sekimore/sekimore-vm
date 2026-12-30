@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, RECORD_MAX, WINDOW};
+use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, KEEPALIVE, RECORD_MAX, WINDOW};
 
 use crate::{sys, Config};
 
@@ -292,6 +292,16 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
             kid.signal(sys::SIGKILL);
         });
         s.spawn(move || feed(rx, ends.stdin, is_tty, waiting, over, out));
+        let (ended, wait) = mpsc::channel::<()>();
+        let beat = s.spawn(move || {
+            while wait.recv_timeout(KEEPALIVE) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if ToHost::ALIVE.write(&mut *lock(out)).is_err() {
+                    // ends `listen`, which ends the command
+                    let _ = conn.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            }
+        });
         let pumps: Vec<_> = ends
             .out
             .into_iter()
@@ -300,9 +310,12 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
         for p in pumps {
             let _ = p.join();
         }
-        let ended = kid.wait();
+        let code = kid.wait();
         over.store(true, Ordering::SeqCst);
-        let last = match ended {
+        // before the last record: one after it could fail, and cut that one off
+        drop(ended);
+        let _ = beat.join();
+        let last = match code {
             Ok(code) => ToHost::Exit(code),
             Err(e) => ToHost::Failed(format!("incus exec: {e}")),
         };

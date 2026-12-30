@@ -145,7 +145,7 @@ zones_rows() {
 at_finish() { [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; }
 
 assert_host
-row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only); not here yet: rules.* (approve, PR #115)"
+row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only)"
 init_kit
 GW_PIN=$REPO/third_party/sekimore-gw/pin.json
 GW_COMMIT=$(pin_get "$GW_PIN" 'p["commit"]')
@@ -301,6 +301,8 @@ for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] || die "provisioning faile
 [ "$IMAGES_ONLY" = 0 ] || finish 0
 
 # --- up ------------------------------------------------------------------------------------------
+# a run that was stopped inside approve.sh may have left the key readable by others, which `up` refuses
+[ ! -f "$VMHOME/approvals/key" ] || chmod 600 "$VMHOME/approvals/key"
 t0=$(date +%s)
 _r=$(svm up)
 UP_SECS=$(( $(date +%s) - t0 ))
@@ -319,8 +321,12 @@ _e=$(for f in "$HERE/guest/zone.sh" "$HERE/guest/probe.py" "$HERE/guest/vsock-pr
     "$REPO/spike/vz-wiring/guest/wire/wire-attack.py" "$REPO/spike/vz-wiring/guest/onevm/zone-lib.sh"; do
     push_file "$VMHOME/run/zone.sock" "$f" "$GUEST/${f##*/}" 0755
   done
-  for f in "$HERE/guest/gw.sh" "$HERE/guest/records.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
+  for f in "$HERE/guest/gw.sh" "$HERE/guest/probe.py" "$HERE/guest/records.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
 [ -z "$_e" ] || die "could not copy the helpers into the guests: $_e"
+
+# ... and its rules approved, and the gateway waiting for them instead of the image's own
+[ ! -d "$VMHOME/approvals" ] || svm approve --withdraw >/dev/null
+note "the image's own rules: $(gw own-rules 60)"
 
 # --- the containers run; the helpers into them ---------------------------------------------------
 _o=$(zn ready 110)
@@ -508,6 +514,8 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
 enter_rows
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
+# shellcheck source=SCRIPTDIR/approve.sh
+. "$HERE/approve.sh"
 
 deny_rows
 boot_rows
