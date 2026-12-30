@@ -32,6 +32,9 @@ ROWS=$R/rows.txt
 META=$R/meta.txt
 NOTES=$R/notes.md
 : > "$ROWS"; : > "$META"; : > "$NOTES"
+# neither the ssh-agent nor the settings of the person whose Mac this is: the daemon would have both
+unset SSH_AUTH_SOCK SSH_AGENT_PID
+export SEKIMORE_VM_CONFIG=$WORK/no-settings.toml
 # Ctrl-C goes to every process of the terminal, so also to this tee. It must outlive the script:
 # without it the first echo of finish ends the script (SIGPIPE), and the VMs stay up. -i: some tees
 # do not keep an INT that is ignored
