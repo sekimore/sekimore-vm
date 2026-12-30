@@ -88,6 +88,17 @@ $p = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.Assignm
 $probes = Invoke-Expression ('$x = ' + $p.Right.Extent.Text + '; , $x')
 if ($probes.Count -eq 1 -and $probes[0].Count -eq 3) { Write-Host 'ok    the probe list holds one probe of three fields' }
 else { Write-Host "FAIL  the probe list is $($probes.Count) items"; $bad++ }
+# a used zone is refused, and no file changes
+. /k/lib.ps1
+$z = '/tmp/zone'; $null = New-Item -ItemType Directory $z
+foreach ($t in @(@('no disk', @(), 'new', $false), @('an unfinished one', @('disk.raw'), 'new', $false), @('a finished one of another recipe', @('disk.raw', 'provisioned.ok', 'recipe.txt'), 'new', $true), @('the same recipe', @(), 'old', $false))) {
+  foreach ($f in $t[1]) { [IO.File]::WriteAllText("$z/$f", "old`n") }
+  $before = @(Get-ChildItem $z | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks) $($_.Length)" }) -join ','
+  $said = ''; try { Keep-Zone $z $t[2] } catch { $said = "$_" }
+  $after = @(Get-ChildItem $z | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks) $($_.Length)" }) -join ','
+  if (($said -match 'deletes everything in the zone.*disk\.raw.*-Reprovision') -eq $t[3] -and $after -eq $before) { Write-Host "ok    Keep-Zone: $($t[0])" }
+  else { Write-Host "FAIL  Keep-Zone: $($t[0]): '$said', files $before, then $after"; $bad++ }
+}
 exit $bad
 PS
 docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" sekimore-vm-pwsh /opt/pwsh/pwsh -NoProfile -File /check.ps1 || fails=$((fails + $?))
