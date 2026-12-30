@@ -5,11 +5,15 @@ accept-gw.ps1, by Rows-File. ASCII only.
 $hintFile = '/var/lib/sekivm/newest-kernel'
 $timer = (Ex 'gw' 'systemctl is-active sekivm-newest-kernel.timer' 10).Out.Trim()
 $v = Vm-Of (Get-Status) 'gw'
-# it fires by itself 5 to 10 minutes after a boot, and an hour after it did
-$up = [int](Ex 'gw' 'cut -d. -f1 /proc/uptime' 10).Out.Trim()
-$fired = (Ex 'gw' 'systemctl show -P LastTriggerUSec sekivm-newest-kernel.timer' 10).Out.Trim()
+# it fires by itself 5 to 10 minutes after a boot: wait for it, the VM is up for most of that already
+for ($i = 0; $i -lt 150; $i++) {
+  $up = (Ex 'gw' 'cut -d. -f1 /proc/uptime' 10).Out.Trim()
+  $fired = (Ex 'gw' 'systemctl show -P LastTriggerUSec sekivm-newest-kernel.timer' 10).Out.Trim()
+  if ($fired -match ':\d\d:' -or ($up -match '^\d+$' -and [int]$up -ge 720)) { break }
+  Start-Sleep -Seconds 5
+}
 $checked = if ($v.PSObject.Properties['kernel_checked']) { $v.kernel_checked } else { 'never' }
-Row 'gw.kernel.checked' $(if ($timer -eq 'active' -and "$checked" -match '^\d{10}$' -and ($up -lt 720 -or $fired)) { 'PASS' } else { 'FAIL' }) "the gw VM looked for a newer kernel when its image was made (Unix time $checked), and its timer is $timer; it last fired: $(if ($fired) { $fired } else { 'not yet' }) (the VM is up for ${up}s; it fires 5 to 10 minutes after a boot)"
+Row 'gw.kernel.checked' $(if ($timer -eq 'active' -and "$checked" -match '^\d{10}$' -and $fired -match ':\d\d:') { 'PASS' } else { 'FAIL' }) "the gw VM looked for a newer kernel when its image was made (Unix time $checked), and its timer is $timer; it fired by itself: $(if ($fired) { $fired } else { 'never' }) (the VM is up for ${up}s)"
 
 # a newer one, as the guest would tell it; then text that is no kernel's release
 $fakeRel = $v.kernel -replace '^\d+\.\d+\.\d+', '99.0.0'

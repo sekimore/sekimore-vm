@@ -6,11 +6,15 @@
 _f=/var/lib/sekivm/newest-kernel
 _o=$(ex gw 'systemctl is-active sekivm-newest-kernel.timer' 10)
 _k=$(vm_get gw kernel); _t=$(vm_get gw kernel_checked)
-# it fires by itself 5 to 10 minutes after a boot, and an hour after it did
-_l=$(ex gw 'cut -d. -f1 /proc/uptime; systemctl show -P LastTriggerUSec sekivm-newest-kernel.timer' 10 | oneline)
-_up=${_l%%,*}; _l=${_l#*,}; _l=$(echo $_l); [ "$_l" = "$_up" ] && _l=
-[ "$_o" = active ] && [[ $_t =~ ^[0-9]{10}$ && $_up =~ ^[0-9]+$ ]] && { [ "$_up" -lt 720 ] || [ -n "$_l" ]; }
-row gw.kernel.checked "$(verdict_of $?)" "the gw VM looked for a newer kernel when its image was made (Unix time ${_t:-never}), and its timer is $_o; it last fired: ${_l:-not yet} (the VM is up for ${_up}s; it fires 5 to 10 minutes after a boot)"
+# it fires by itself 5 to 10 minutes after a boot: wait for it, the VM is up for most of that already
+for _i in $(seq 150); do
+  _up=$(ex gw 'cut -d. -f1 /proc/uptime' 10); _l=$(ex gw 'systemctl show -P LastTriggerUSec sekivm-newest-kernel.timer' 10)
+  [[ $_l == *:*:* ]] && break
+  [[ $_up =~ ^[0-9]+$ ]] && [ "$_up" -ge 720 ] && break
+  sleep 5
+done
+[ "$_o" = active ] && [[ $_t =~ ^[0-9]{10}$ && $_l == *:*:* ]]
+row gw.kernel.checked "$(verdict_of $?)" "the gw VM looked for a newer kernel when its image was made (Unix time ${_t:-never}), and its timer is $_o; it fired by itself: ${_l:-never} (the VM is up for ${_up}s)"
 
 # a newer one, as the guest would tell it; then text that is no kernel's release
 _new=$(echo "$_k" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+/99.0.0/')
