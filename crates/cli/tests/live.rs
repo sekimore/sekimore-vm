@@ -126,13 +126,52 @@ fn bytes() -> Result<String, String> {
 }
 
 fn arguments() -> Result<String, String> {
-    let o = exec(
-        &[
-            "sandbox", "printf", "%s|", "a b", "$HOME", "", "*", "\"q\"", "--root",
-        ],
-        b"",
-    );
-    check(o.text() == "a b|$HOME||*|\"q\"|--root|", o.all())
+    let args = [
+        "a b",
+        "$HOME",
+        "",
+        "*",
+        "\"q\"",
+        "two\nlines",
+        "-n",
+        "--root",
+        "back\\",
+    ];
+    let o = exec(&[&["sandbox", "printf", "%s|"][..], &args].concat(), b"");
+    // and a command that begins with a dash is a command
+    let dash = exec(&["sandbox", "--", "--help"], b"");
+    check(
+        o.text() == args.join("|") + "|" && dash.code == Some(127),
+        format!("{}; -- --help: {}", o.all(), dash.all()),
+    )
+}
+
+/// 200 kB into the terminal at once: to a program that reads, and to one that does not and whose
+/// window is then closed. The way in works on.
+fn paste(home: &std::path::Path) -> Result<String, String> {
+    let text = "0123456789".repeat(20_000);
+    let sum = exec(&["sandbox", "--", "sha256sum"], text.as_bytes()).text();
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send("stty raw -echo; echo go-$((40+2)); head -c 200000 | sha256sum; stty sane\r");
+    t.see("go-42", 20)?;
+    t.send(&text);
+    t.see(&sum[..64], 60)?;
+    t.send("exit\r");
+    let code = t.exit_code(20);
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send("stty raw -echo; echo go-$((40+2)); sleep 4274\r");
+    t.see("go-42", 20)?;
+    t.send(&text);
+    std::thread::sleep(Duration::from_secs(1));
+    let started = running("sandbox", "sleep 4274") == 1;
+    t.close();
+    let gone = until(20, || running("sandbox", "sleep 4274") == 0);
+    check(
+        code == Some(0) && started && gone,
+        format!("200000 bytes arrived unchanged; unread by sleep, the window closed: it ran {started}, ended {gone}"),
+    )
 }
 
 fn root() -> Result<String, String> {
@@ -187,18 +226,30 @@ fn killed() -> Result<String, String> {
     )
 }
 
+/// What a session shows the sandbox. The same two lists in the VM do show the way in: the control,
+/// which the script brings in SVM_VM_SEES.
 fn way_in() -> Result<String, String> {
     let sh = "ls /proc/$$/fd | tr '\\n' ' '; echo; env | grep -c -e CANARY -e SSH -e SEKIMORE; \
-              ls /run/sekivm-control /run/sekivm /var/lib/incus/unix.socket 2>/dev/null | wc -l; \
-              ps -eo args | grep -c '[i]ncus exec'";
+              grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'; \
+              grep -c /run/ /proc/net/unix; ps -eo args | grep -c '[s]ystemd'";
     let o = exec(&["sandbox", "--root", "--", "sh", "-c", sh], b"");
-    let ok = o.text().trim() == "0 1 2 \n0\n0\n0";
+    let (t, vm) = (o.text(), std::env::var("SVM_VM_SEES").unwrap_or_default());
+    let l: Vec<&str> = t.lines().map(str::trim).collect();
+    let some = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0);
+    let vm: Vec<&str> = vm.split_whitespace().collect();
+    let ok = l.len() == 6
+        && l[..4] == ["0 1 2", "0", "0", "0"]
+        && some(l[4])
+        && some(l[5])
+        && vm.len() == 2
+        && vm.iter().all(|n| some(n));
     check(
         ok,
         format!(
-            "in a session in sandbox: only its three streams, nothing of the host's environment, \
-             no socket and no process of the way in (want 0 1 2, 0, 0, 0): {}",
-            o.all()
+            "in sandbox: descriptors, variables of the host, sockets and processes of the way in \
+             (want 0 1 2, 0, 0, 0), then all sockets and systemd's processes (some): {l:?}; the \
+             way in's in the VM (some): {vm:?} {}",
+            o.err
         ),
     )
 }
@@ -224,6 +275,11 @@ fn shell(home: &std::path::Path) -> Result<String, String> {
     if s.contains("svm-77") || s.contains("svm-88") {
         return Err(format!("the title or the clipboard went through: {s:?}"));
     }
+    // the control: the same bytes uncleaned do show
+    let cmd = "printf 'A\\033]0;svm-%s\\007\\033]52;c;svm-%s\\007B-%s\\n' 77 88 99";
+    let raw = Terminal::start(home, &["exec", "sandbox", "--raw", "--", "sh", "-c", cmd]);
+    raw.see("svm-77", 20)
+        .map_err(|e| format!("no title without cleaning either: {e}"))?;
     t.send("yes\r");
     std::thread::sleep(Duration::from_secs(2));
     let t0 = Instant::now();
@@ -235,7 +291,7 @@ fn shell(home: &std::path::Path) -> Result<String, String> {
     let code = t.exit_code(20);
     check(
         code == Some(9) && t.at_rest(),
-        format!("a login shell of dev with the window's size, 33x77 then 40x100; Ctrl-C ends sleep (130), and a flood of output in {flood:.1} s; title and clipboard dropped; exit 9 comes back as {code:?}"),
+        format!("a login shell of dev with the window's size, 33x77 then 40x100; Ctrl-C ends sleep (130), and a flood of output in {flood:.1} s; title and clipboard dropped, which --raw lets through; exit 9 comes back as {code:?}"),
     )
 }
 
@@ -388,6 +444,7 @@ fn rows() {
     row("way-in", way_in());
     row("shell", shell(&home));
     row("shell.closed", closed(&home));
+    row("shell.paste", paste(&home));
     let made = Command::new(program())
         .args(["ssh-config", "--sandbox"])
         .output()

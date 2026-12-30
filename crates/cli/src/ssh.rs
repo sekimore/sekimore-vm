@@ -37,8 +37,6 @@ flock 9
 printf '%s\n' "$1" > "$d/client.new"
 mv "$d/client.new" "$d/client.pub"
 exec 9>&-
-# just started, the container lets nobody but root in yet
-for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e /run/nologin ] || break; sleep 1; done
 cut -d' ' -f1,2 "$d/host.pub"
 exec /usr/sbin/sshd -i -f /dev/null -o HostKey="$d/host" -o AuthorizedKeysFile="$d/client.pub" \
   -o AllowUsers=dev -o AuthenticationMethods=publickey -o UsePAM=yes -o PrintMotd=no \

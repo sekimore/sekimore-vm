@@ -251,9 +251,9 @@ pub const EXEC_OUTPUT_MAX: usize = 1 << 20;
 
 /// A stream whose reads and writes fail once `end` has passed: a guest that trickles output
 /// cannot hold the daemon past the command's timeout.
-struct Deadline<'a> {
-    s: &'a mut sock::Stream,
-    end: Instant,
+pub(crate) struct Deadline<'a> {
+    pub(crate) s: &'a mut sock::Stream,
+    pub(crate) end: Instant,
 }
 
 impl Deadline<'_> {
@@ -262,7 +262,7 @@ impl Deadline<'_> {
         if left.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "control channel: deadline passed",
+                "no whole answer in time",
             ));
         }
         Ok(left)
@@ -271,7 +271,7 @@ impl Deadline<'_> {
 
 /// macOS refuses setsockopt (EINVAL) on a Unix socket whose peer has closed. The read or write
 /// that follows then returns EOF or an error at once, so the missing timeout does not matter.
-fn tolerate_closed(r: io::Result<()>) -> io::Result<()> {
+pub(crate) fn tolerate_closed(r: io::Result<()>) -> io::Result<()> {
     match r {
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
         r => r,

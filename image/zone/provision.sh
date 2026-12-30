@@ -109,7 +109,8 @@ t_incus=$(date +%s)
 
 # the containers' image: Debian with systemd, docker, git, python3 and busybox-static (the rows'
 # probes and nested container), sshd (never listening: sekimore-vm ssh-proxy starts one per
-# connection, with a host key of its own), built here from Debian's archive for this VM's architecture. With
+# connection, with a host key of its own; no ban on logins while the container starts, so that an
+# editor is back at once), built here from Debian's archive for this VM's architecture. With
 # trixie-security and trixie-updates, for the build and in the container: mmdebstrap adds neither
 # when it is given a mirror
 img=/var/lib/sekivm-image
@@ -122,7 +123,7 @@ mmdebstrap --variant=minbase \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
-  --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; rm -f "$1"/etc/ssh/ssh_host_*' \
+  --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; ln -s /dev/null "$1/etc/tmpfiles.d/systemd-nologin.conf"; rm -f "$1"/etc/ssh/ssh_host_*' \
   --customize-hook='for n in trixie trixie-security trixie-updates; do chroot "$1" apt-cache policy | grep -q ",n=$n," || { echo "no $n among the package sources"; exit 1; }; done' \
   trixie "$img/rootfs.tar" \
   'deb http://deb.debian.org/debian trixie main' \
