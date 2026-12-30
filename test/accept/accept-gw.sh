@@ -562,7 +562,7 @@ systemd_row gw.systemd.boot 'after the gw VM restarts, the service again under s
 _h=$(https $SB)
 ok23 "$_h"; row zones.a.after-restart "$(verdict_of $?)" "sandbox reaches https://$ALLOW/ after the restarts: $_h"
 _m=$(rec mark)
-_re='^manage=[0-9a-f]{16} first=[0-9a-f]{16} source=tenant/sandbox\.[A-Za-z0-9_]+$'
+_re='^manage=[0-9a-f]{16} first=[0-9a-f]{16} dns=[0-9a-f]{16} conn=[0-9a-f]{16} source=tenant/sandbox\.[A-Za-z0-9_]+$'
 [[ $_m =~ $_re ]] && [ "$_m" = "$_mark" ]
 row gw.records.restart "$(verdict_of $?)" "after the gw VM restarted, the first records are the same, sandbox's under the same source: $_mark -> $_m; $(rec state)"
 
