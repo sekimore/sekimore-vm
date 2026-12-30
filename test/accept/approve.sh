@@ -22,7 +22,7 @@ ap_tenants() {
 }
 AP_CLOSED='sandbox stopped 0 none, trusted stopped 0 none'
 # what each zone gets of the allowed host, the host of trusted only and the denied one, by DNS and by
-# https; at the same moment the wires and the gw VM itself work, or "closed" would prove nothing
+# https; the wires and, right after, the gw VM itself work, or "closed" would prove nothing
 ap_net() { _o=$(zn "net $ALLOW $TRUSTED_ONLY $DENIED $IP ${IP2:-$IP}" 60); echo "$_o, $(gw "direct $ALLOW" 30)"; }
 # ap_want <allowed host> <trusted's own: sandbox> <the same: trusted> <denied host>
 ap_want() { echo "sandbox $ALLOW $1, sandbox $TRUSTED_ONLY $2, sandbox $DENIED $4, trusted $ALLOW $1, trusted $TRUSTED_ONLY $3, trusted $DENIED $4, wires ok, gw VM ok"; }
@@ -32,8 +32,6 @@ ap_tty() { "$PY" "$HERE/at-tty.py" "$1" "$2" "$SVM" approve accept --file "$AP_F
 # ap_yml [<line after the allowed host>]
 ap_yml() { printf 'name: accept\nallow_domains:\n  - %s\n%strusted:\n  add: [%s]\n' "$ALLOW" "${1:-}" "$TRUSTED_ONLY" > "$AP_FILE"; }
 
-# a run that was cut short may have left the first copy: that one is the image's
-ex gw 'cd /etc/sekimore-gw && [ -f gateway.yml.accept ] || cp -p gateway.yml gateway.yml.accept' >/dev/null
 AP_YES=$(ap_want yes no yes no)
 AP_NONE=$(ap_want closed closed closed closed)
 ap_yml
@@ -69,8 +67,8 @@ _r2=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c2=$?; _n=$(ap_net)
 [ $_c = 0 ] && [ "$_t" = "$AP_CLOSED" ] && [ $_c2 = 0 ] && ap_force "$_r2" "$SHORT" && [ "$_n" = "$AP_YES" ]
 row rules.approve "$(verdict_of $?)" "withdrawn (exit $_c: $_t), then approved by the id: exit $_c2, $_n"
 
-# --- connections that are open when the rules change: one per zone, trusted's own host, and one from the
-# gw VM itself to the same server, which nobody closes
+# --- connections that are open when the rules change: one per zone, trusted's own host, and from the gw
+# VM itself to the same two hosts, which nobody closes
 zone_now() { ex zone 'date +%s.%N' 10; }
 # ap_cut <what keep printed> <the zone VM's clock before the change>: seconds until it was cut, or why not
 ap_cut() {
@@ -82,21 +80,22 @@ ap_cut() {
 }
 # ap_soon <seconds, or a word> <seconds the command took>: within 2 s of its end
 ap_soon() { case $1 in [0-9]*) awk -v c="$1" -v d="$2" 'BEGIN { exit !(c <= d + 2) }' ;; *) return 1 ;; esac; }
-gw "keep $ALLOW" >/dev/null; zn "keep $SB s $ALLOW $IP" >/dev/null; zn "keep $TR t $ALLOW $IP" >/dev/null; zn "keep $TR own $TRUSTED_ONLY ${IP2:-$IP}" >/dev/null
+gw "keep a $ALLOW" >/dev/null; gw "keep o $TRUSTED_ONLY" >/dev/null; AP_GW=$(gw service); zn "keep $SB s $ALLOW $IP" >/dev/null; zn "keep $TR t $ALLOW $IP" >/dev/null; zn "keep $TR own $TRUSTED_ONLY ${IP2:-$IP}" >/dev/null
 sleep 4
 printf 'name: accept\nallow_domains:\n  - %s\n' "$ALLOW" > "$AP_FILE"
 _i2=$(ap_id "$(svm approve accept --file "$AP_FILE" </dev/null)")
 _t0=$(zone_now); _r=$(svm approve accept --file "$AP_FILE" --id "$_i2"); _c=$?; _t1=$(zone_now)
 _d1=$(awk "BEGIN { printf \"%.1f\", $_t1 - $_t0 }"); sleep 4
-_k1=$(ap_cut "$(zn "kept $TR own")" "$_t0"); _k2=$(ap_cut "$(zn "kept $SB s")" "$_t0"); _k3=$(ap_cut "$(zn "kept $TR t")" "$_t0")
-[ $_c = 0 ] && ap_soon "$_k1" "$_d1" && [ "$_k2" = open ] && [ "$_k3" = open ]
-row rules.open.taken-away "$(verdict_of $?)" "an approval takes $TRUSTED_ONLY away while trusted has a connection to it: cut after ${_k1}s (approve took ${_d1}s, exit $_c); those to $ALLOW, still allowed: sandbox $_k2, trusted $_k3"
+_w=$(zn "kept $TR own"); _k1=$(ap_cut "$_w" "$_t0"); _g=$(ap_cut "$(gw "kept o")" 0); _v=$(gw service)
+ _k2=$(ap_cut "$(zn "kept $SB s")" "$_t0"); _k3=$(ap_cut "$(zn "kept $TR t")" "$_t0")
+[ $_c = 0 ] && ap_soon "$_k1" "$_d1" && [ "$_k2" = open ] && [ "$_k3" = open ] && [ "$_g" = open ] && [ "$_v" = "$AP_GW" ]
+row rules.open.taken-away "$(verdict_of $?)" "an approval takes $TRUSTED_ONLY away while trusted has a connection to it: cut after ${_k1}s (approve took ${_d1}s, exit $_c); those to $ALLOW, still allowed: sandbox $_k2, trusted $_k3; the gw VM's own to $TRUSTED_ONLY: $_g; the gateway ran on: $AP_GW, $_v; the one that was cut: $_w"
 _t0=$(zone_now); _r=$(svm approve accept --withdraw); _c=$?; _t1=$(zone_now)
 _d1=$(awk "BEGIN { printf \"%.1f\", $_t1 - $_t0 }"); sleep 4
-_s1=$(zn "kept $SB s"); _k2=$(ap_cut "$_s1" "$_t0"); _k3=$(ap_cut "$(zn "kept $TR t")" "$_t0"); _g=$(ap_cut "$(gw "kept -")" 0)
-[ $_c = 0 ] && ap_soon "$_k2" "$_d1" && ap_soon "$_k3" "$_d1" && [ "$_g" = open ]
-row rules.open.withdraw "$(verdict_of $?)" "a withdrawal while both zones have a connection to $ALLOW: sandbox cut after ${_k2}s, trusted after ${_k3}s (withdraw took ${_d1}s, exit $_c); the gw VM's own to the same host: $_g; sandbox's: $_s1"
-gw 'unkeep -' >/dev/null; for _x in "$SB s" "$TR t" "$TR own"; do zn "unkeep $_x" >/dev/null; done
+_s1=$(zn "kept $SB s"); _k2=$(ap_cut "$_s1" "$_t0"); _k3=$(ap_cut "$(zn "kept $TR t")" "$_t0"); _g=$(ap_cut "$(gw "kept a")" 0); _v=$(gw service); _t=$(ap_tenants)
+[ $_c = 0 ] && ap_soon "$_k2" "$_d1" && ap_soon "$_k3" "$_d1" && [ "$_g" = open ] && [ "$_v" = "$AP_GW" ] && [ "$_t" = "$AP_CLOSED" ]
+row rules.open.withdraw "$(verdict_of $?)" "a withdrawal while both zones have a connection to $ALLOW: sandbox cut after ${_k2}s, trusted after ${_k3}s (withdraw took ${_d1}s, exit $_c); the gw VM's own to the same host: $_g; the gateway ran on: $AP_GW, $_v, $_t; sandbox's: $_s1"
+gw 'unkeep a' >/dev/null; gw 'unkeep o' >/dev/null; for _x in "$SB s" "$TR t" "$TR own"; do zn "unkeep $_x" >/dev/null; done
 ap_yml; _r=$(svm approve accept --file "$AP_FILE" --id "$ID") || note "approve again: $_r"
 
 _a=$VMHOME/approvals; _m1=$(ap_mode "$_a"); _m2=$(ap_mode "$_a/key"); _me=$(id -un)
@@ -156,7 +155,7 @@ _r=$(svm approve accept --withdraw); _c=$?; _s=$(svm status); _t=$(ap_tenants); 
 [ $_c = 0 ] && ap_has "$_r" 'both zones are closed' && ap_has "$_s" '^rules  nothing approved$' && [ "$_t" = "$AP_CLOSED" ] && [ "$_n" = "$AP_NONE" ]
 row rules.withdraw "$(verdict_of $?)" "withdrawn: $_r; the gateway: $_t; status: $_s; $_n"
 
-ex gw 'mv /etc/sekimore-gw/gateway.yml.accept /etc/sekimore-gw/gateway.yml; systemctl restart sekimore-gw' 60 >/dev/null
+_o=$(gw own-rules 60)
 SEKIMORE_VM_CONFIG=$AP_WAS_CONFIG
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
-ok23 "$_h"; row rules.back "$(verdict_of $?)" "the image's own rules again: sandbox reaches https://$ALLOW/: $_h"
+ok23 "$_h"; row rules.back "$(verdict_of $?)" "the image's own rules again: sandbox reaches https://$ALLOW/: $_h; gateway.yml $_o"

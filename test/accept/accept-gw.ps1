@@ -375,6 +375,11 @@ try {
   $e = @($e | Where-Object { $_ })
   if ($e.Count -gt 0) { Die "could not copy the helpers into the guests: $($e -join '; ')" }
 
+  # a run that was stopped inside approve.ps1 leaves its rules approved, and the gateway waiting for
+  # them instead of the image's own
+  if (Test-Path (Join-Path $VmHome 'approvals')) { $null = Svm @('approve', '--withdraw') }
+  Note "the image's own rules: $(Gw 'own-rules' 60)"
+
   # --- the containers run; the helpers into them --------------------------------------------------------
   $rd = Zn 'ready' 110
   if ($rd -ne 'ok') {
