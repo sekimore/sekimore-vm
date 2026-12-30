@@ -23,8 +23,8 @@ $j = Vm-Of (Get-Status) 'gw'
 $jr = if ($j.PSObject.Properties['newer_kernel']) { $j.newer_kernel } else { '' }
 $null = Ex 'gw' "echo '99.0.0;evil-cloud 1767000000' > $hintFile" 10
 $t2 = (Svm @('status')).Out
-# the look itself, as the timer starts it
-$o = (Ex 'gw' "rm -f $hintFile; systemctl start sekivm-newest-kernel.service; cat $hintFile; date +%s" 120).Out
+# the look itself, as the timer starts it; it tries again for minutes when apt-daily has the lists
+$o = (Ex 'gw' "rm -f $hintFile; systemctl start sekivm-newest-kernel.service; cat $hintFile; date +%s" 420).Out
 $fresh = $o -match '^(\S+) (\d+)\s+(\d+)\s*$' -and [int64]$Matches[3] - [int64]$Matches[2] -lt 120
 $said = @($t -split "`n" | Where-Object { $_ -match 'newer kernel' }) -join ' '
 Row 'gw.kernel.newer' $(if ($jr -eq $fakeRel -and $said.Contains("$fakeRel (this VM: $($v.kernel)): build the gw image again") -and $t2 -notmatch 'newer kernel|evil' -and $fresh) { 'PASS' } else { 'FAIL' }) "with a newer one in the VM's file, status: '$($said.Trim())', JSON: '$jr'; with a malformed one nothing: $($t2 -notmatch 'newer kernel|evil'); a look now: $(Oneline $o)"

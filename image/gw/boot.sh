@@ -50,19 +50,16 @@ apt-mark hold $kernels
 install -d /usr/local/lib/sekivm
 cat > /usr/local/lib/sekivm/newest-kernel.sh <<'E'
 #!/bin/sh
-# newest-kernel.sh [--now]: --now takes apt's lists as they are; without it they are fetched, unless
-# the last look that worked was in the last 12 hours (a time in the future does not count)
+# not again when the last look that worked was in the last 12 hours (a time in the future does not count)
 set -eu
 f=/var/lib/sekivm/newest-kernel
-if [ "${1:-}" != --now ]; then
-  [ -z "$(find "$f" -mmin -720 ! -newermt now 2>/dev/null)" ] || exit 0
-  # apt does not wait for the lock of its lists, and apt-daily may have it
-  i=0
-  until apt-get -q -o APT::Update::Error-Mode=any update >/dev/null; do
-    i=$((i + 1)); [ $i -lt 5 ] || exit 1
-    sleep 30
-  done
-fi
+[ -z "$(find "$f" -mmin -720 ! -newermt now 2>/dev/null)" ] || exit 0
+# apt does not wait for the lock of its lists, and apt-daily may have it
+i=0
+until apt-get -q -o APT::Update::Error-Mode=any update >/dev/null; do
+  i=$((i + 1)); [ $i -lt 5 ] || exit 1
+  sleep 30
+done
 r=$(apt-cache show --no-all-versions "linux-image-cloud-$(dpkg --print-architecture)" |
   sed -n 's/^Depends:.*linux-image-\([^ ,]*\).*/\1/p')
 [ -n "$r" ] || { echo "newest-kernel.sh: no kernel in apt's lists" >&2; exit 1; }
@@ -90,10 +87,11 @@ RandomizedDelaySec=5min
 WantedBy=timers.target
 E
 systemctl enable -q sekivm-newest-kernel.timer
-/usr/local/lib/sekivm/newest-kernel.sh --now
+echo "$rel $(date +%s)" > /var/lib/sekivm/newest-kernel   # the one just installed
 
 # A direct boot from a disk without the kernel's modules would come up without vsock, so without
-# a word to the host. The initrd says so on the console and resets, which ends the VMM.
+# a word to the host. The initrd says so on the console and powers off, which ends the VMM (a reset
+# ends OpenVMM, but vfkit starts the VM again by itself).
 cat > /etc/initramfs-tools/scripts/local-bottom/sekivm-modules <<'E'
 #!/bin/sh
 case ${1:-} in prereqs) exit 0 ;; esac
@@ -102,7 +100,9 @@ r=$(uname -r)
 [ -e "$rootmnt/usr/lib/modules/$r/modules.dep" ] && exit 0
 echo "sekivm: this disk has no modules for $r, the kernel booted directly: build the image again" > /dev/console
 sleep 1
-reboot -f
+poweroff -f
+# never on with the boot, should that fail
+while :; do sleep 60; done
 E
 chmod 0755 /etc/initramfs-tools/scripts/local-bottom/sekivm-modules
 update-initramfs -u -k "$rel"

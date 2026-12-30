@@ -4,6 +4,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use sekimore_vm_vmm::boot::Direct;
+
 #[derive(Default)]
 struct ProcState {
     exited: Option<i32>,
@@ -85,7 +87,7 @@ struct World {
     gw_kernel: Option<String>,
     /// what the gw VM's guest says about Debian's newest kernel
     kernel_hint: String,
-    /// the boot files are not the pinned ones
+    /// the boot files are not the pinned ones, or could not be copied
     boot_error: Option<String>,
     /// starting this VM kills the other one's process (it dies during a restart)
     kills_other_on_start: Option<String>,
@@ -168,7 +170,7 @@ impl Host for Fake {
             console: format!("{vm}.log").into(),
         }
     }
-    fn start_vm(&self, _: &Verified, spec: &VmSpec) -> Result<Proc, String> {
+    fn start_vm(&self, _: &Verified, spec: &VmSpec, _: Option<Direct>) -> Result<Proc, String> {
         self.w().calls.push(format!("start {}", spec.name));
         if self.w().kills_other_on_start.as_deref() == Some(spec.name.as_str()) {
             let other = if spec.name == "gw" { "zone" } else { "gw" };
@@ -176,9 +178,9 @@ impl Host for Fake {
         }
         Ok(self.add_proc(&spec.name))
     }
-    fn check_boot(&self, spec: &VmSpec) -> Result<(), String> {
-        self.w().calls.push(format!("check {}", spec.name));
-        self.w().boot_error.clone().map_or(Ok(()), Err)
+    fn prepare_boot(&self, spec: &VmSpec) -> Result<Option<Direct>, String> {
+        self.w().calls.push(format!("prepare {}", spec.name));
+        self.w().boot_error.clone().map_or(Ok(None), Err)
     }
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
         self.w().calls.push(format!("relay {}", w.name));
@@ -278,7 +280,7 @@ fn up_checks_the_pin_clears_starts_relays_then_vms_and_waits_for_ctl() {
     let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
     assert!(pos("verify") < pos("wait gw") && pos("wait zone") < pos("clean"));
     assert!(pos("clean") < pos("relay a") && pos("relay b") < pos("start gw"));
-    assert!(pos("start gw") < pos("start zone"));
+    assert!(pos("start gw") < pos("start zone") && pos("clean") < pos("prepare gw"));
     assert!(!svc.exit_requested());
 }
 
@@ -502,6 +504,7 @@ fn restart_boots_the_gw_vm_again_and_leaves_the_zone_and_the_relays() {
     assert!(f.proc("relay-a").lock().unwrap().exited.is_none());
     let c = &f.calls()[n..];
     let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
+    assert!(pos("prepare gw") < pos("exec gw systemctl poweroff"));
     assert!(pos("exec gw systemctl poweroff") < pos("clean gw"));
     assert!(pos("clean gw") < pos("start gw"));
     assert!(
@@ -634,7 +637,7 @@ fn a_direct_boot_that_ends_or_never_answers_names_the_kernel() {
 }
 
 #[test]
-fn a_restart_with_changed_boot_files_is_refused_and_leaves_the_vm_running() {
+fn a_restart_whose_boot_cannot_be_prepared_is_refused_and_leaves_the_vm_running() {
     let f = Fake::new(|_| {});
     let svc = Service::new(f.clone(), fast());
     svc.up().unwrap();

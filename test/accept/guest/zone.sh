@@ -12,6 +12,8 @@
 #   zone.sh httpsk <src> <name> <ip>    the same without checking the certificate: only the gateway
 #                                       can make it fail (a deny row's control)
 #   zone.sh nosni <src> <ip>            curl https://<ip>/ (no SNI): the same
+#   zone.sh get <src> <url> [<name>:<port>:<ip>]   curl <url>, that name at that address, no
+#                                       certificate check: "ok <code> <start of the page>" or "fail <why>"
 #   zone.sh attack <args...>            wire-attack.py <args...> as root in sandbox (its eth0 is wire a)
 #   zone.sh attack-v6 on                sandbox's eth0 for the IPv6 attacks: IPv6 on, no RA, no DAD
 #   zone.sh mac-ping <mac> <own mac> <gw>   sandbox's eth0 at another MAC, ping, and back: ping's exit
@@ -76,6 +78,11 @@ case ${1:-} in
     esac
     o=$(incus exec "$(ct "$2")" -- curl -sS -o /dev/null -m 10 "${extra[@]}" -w '%{http_code}' "$url" 2>&1); rc=$?
     if [ "$rc" = 0 ]; then echo "ok $o"; else echo "fail curl exit $rc: $(echo "$o" | tr '\n' ' ' | cut -c1-160)"; fi
+    ;;
+  get)
+    extra=(); [ -n "${4:-}" ] && extra=(--resolve "$4")
+    o=$(incus exec "$(ct "$2")" -- curl -sSk -m 10 "${extra[@]}" -w '\n%{http_code}' "$3" 2>&1 | tr -d '\0'; exit "${PIPESTATUS[0]}"); rc=$?
+    if [ "$rc" = 0 ]; then echo "ok $(echo "$o" | tail -n 1) $(echo "$o" | sed '$d' | one | cut -c1-60)"; else echo "fail curl exit $rc: $(echo "$o" | one | cut -c1-160)"; fi
     ;;
   attack)
     shift

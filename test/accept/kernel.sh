@@ -22,8 +22,8 @@ ex gw "echo '$_new 1767000000' > $_f" 10 >/dev/null
 _s=$(svm status | grep 'newer kernel'); _j=$(vm_get gw newer_kernel)
 ex gw "echo '99.0.0;evil-cloud 1767000000' > $_f" 10 >/dev/null
 _s2=$(svm status | grep -E 'newer kernel|evil')
-# the look itself, as the timer starts it
-_o=$(ex gw "rm -f $_f; systemctl start sekivm-newest-kernel.service; cat $_f; date +%s" 120 | oneline)
+# the look itself, as the timer starts it; it tries again for minutes when apt-daily has the lists
+_o=$(ex gw "rm -f $_f; systemctl start sekivm-newest-kernel.service; cat $_f; date +%s" 420 | oneline)
 _re='^[^ ]+ ([0-9]+), ([0-9]+)$'
 _ok=1
 [ "$_j" = "$_new" ] && [[ $_s == *"$_new (this VM: $_k): build the gw image again"* ]] && [ -z "$_s2" ] \

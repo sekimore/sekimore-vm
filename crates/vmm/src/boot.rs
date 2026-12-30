@@ -15,7 +15,9 @@
 //!   way back to UEFI.
 //! - The files are hashed at every start, and what was hashed is what the VMM loads: on Windows
 //!   they stay open without write or delete sharing while the VM runs, on Unix the VMM gets a
-//!   copy made while hashing, in a folder open to the user only.
+//!   copy made while hashing, in a folder open to the user only, removed when the VM ends.
+//! - A restart does this before the running VM is stopped ([`crate::Vmm::prepare_boot`]): what
+//!   goes wrong here (a changed file, a full disk) leaves that VM running.
 //! - Nothing is read from the disk or from a running guest at a boot. The file names are fixed
 //!   and the command line is built here; `boot.json` gives only the root partition's UUID.
 //! - A kernel installed inside the VM is not what boots: the kernel changes with the image
@@ -24,6 +26,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -69,14 +72,30 @@ pub enum Boot {
     Direct { release: String },
 }
 
-/// The checked files of one direct boot. Hold it while the VM runs.
+/// The checked files of one direct boot. Hold it while the VM runs: dropping it lets go of the
+/// files (Windows) or removes the copies (Unix).
 #[derive(Debug)]
 pub struct Direct {
-    pub kernel: PathBuf,
-    pub initrd: PathBuf,
+    kernel: Checked,
+    initrd: Checked,
     pub release: String,
     root_partuuid: String,
-    _files: [File; 2],
+}
+
+/// One checked file: held open, or a private copy of it that ends with this.
+#[derive(Debug)]
+struct Checked {
+    path: PathBuf,
+    is_copy: bool,
+    _file: File,
+}
+
+impl Drop for Checked {
+    fn drop(&mut self) {
+        if self.is_copy {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn err(msg: String) -> VmmError {
@@ -190,14 +209,28 @@ fn manifest(dir: &Path) -> Result<Option<Manifest>, VmmError> {
     Ok(Some(m))
 }
 
+/// A file that is copied: whether an error was one of reading it, and not of writing the copy.
+struct Source<R> {
+    file: R,
+    failed: bool,
+}
+
+impl<R: Read> Read for Source<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let r = self.file.read(buf);
+        self.failed = r.is_err();
+        r
+    }
+}
+
 /// Opens the file `name` of `dir` and checks it against `want`: held (Windows), or copied to
-/// `copy` while hashing (Unix).
+/// `copy` while hashing (Unix). An error leaves no copy.
 fn open_checked(
     dir: &Path,
     name: &str,
     want: &Pinned,
     copy: Option<&Path>,
-) -> Result<(PathBuf, File), VmmError> {
+) -> Result<Checked, VmmError> {
     let p = dir.join(name);
     let bad = |what: String| {
         err(format!(
@@ -216,52 +249,87 @@ fn open_checked(
         return Err(bad(format!("{size} bytes, want {}", want.size)));
     }
     // no more than the size is read, whatever the file does meanwhile
-    let mut src = (&mut f).take(want.size);
+    let mut src = Source {
+        file: (&mut f).take(want.size),
+        failed: false,
+    };
     let Some(copy) = copy else {
         let got = pin::sha256_hex(&mut src).map_err(io)?;
         if got != want.sha256 {
             return Err(bad(format!("sha256 {got}, want {}", want.sha256)));
         }
-        return Ok((p, f));
+        return Ok(Checked {
+            path: p,
+            is_copy: false,
+            _file: f,
+        });
     };
     let cio = |e| VmmError::Io(copy.to_path_buf(), e);
     match std::fs::remove_file(copy) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(cio(e)),
         _ => {}
     }
-    let mut out = pin::create_private(copy).map_err(cio)?;
-    let got = pin::copy_hashing(&mut src, &mut out).map_err(io)?;
+    let mut out = Checked {
+        _file: pin::create_private(copy).map_err(cio)?,
+        path: copy.to_path_buf(),
+        is_copy: true,
+    };
+    let got = pin::copy_hashing(&mut src, &mut out._file);
+    let got = got.map_err(|e| if src.failed { io(e) } else { cio(e) })?;
     if got != want.sha256 {
-        drop(out);
-        let _ = std::fs::remove_file(copy);
         return Err(bad(format!("sha256 {got}, want {}", want.sha256)));
     }
-    Ok((copy.to_path_buf(), out))
+    Ok(out)
+}
+
+/// The name of a copy: one of its own each time, since a VM that runs still has its copies while
+/// those for its next start are made.
+fn copy_name(vm: &str, file: &str) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!("{vm}-{}-{file}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Whether `name`, in the folder of the copies, is one: a daemon that was killed leaves them, and
+/// earlier versions left `<vm>-vmlinuz` and `<vm>-initrd.img` there.
+pub fn is_copy(name: &str) -> bool {
+    [KERNEL, INITRD].iter().any(|f| {
+        name.strip_suffix(f)
+            .and_then(|n| n.strip_suffix('-'))
+            .is_some_and(|vm| !vm.is_empty())
+    })
 }
 
 /// The checked files in `dir`, or `None` when it has no [`MANIFEST`] (UEFI). `copy`: a folder
-/// open to the user only and a prefix for the copies' names (Unix).
+/// open to the user only and the VM's name, for the copies (Unix).
 pub fn resolve(dir: &Path, copy: Option<(&Path, &str)>) -> Result<Option<Direct>, VmmError> {
     let Some(m) = manifest(dir)? else {
         return Ok(None);
     };
-    let to = |name: &str| copy.map(|(d, prefix)| d.join(format!("{prefix}-{name}")));
-    let (kernel, kf) = open_checked(dir, KERNEL, &m.kernel, to(KERNEL).as_deref())?;
-    let (initrd, rf) = open_checked(dir, INITRD, &m.initrd, to(INITRD).as_deref())?;
+    let to = |name: &str| copy.map(|(d, vm)| d.join(copy_name(vm, name)));
     Ok(Some(Direct {
-        kernel,
-        initrd,
+        kernel: open_checked(dir, KERNEL, &m.kernel, to(KERNEL).as_deref())?,
+        initrd: open_checked(dir, INITRD, &m.initrd, to(INITRD).as_deref())?,
         release: m.release,
         root_partuuid: m.root_partuuid,
-        _files: [kf, rf],
     }))
 }
 
 impl Direct {
+    /// The kernel for the VMM to load.
+    pub fn kernel(&self) -> &Path {
+        &self.kernel.path
+    }
+
+    /// The initrd for the VMM to load.
+    pub fn initrd(&self) -> &Path {
+        &self.initrd.path
+    }
+
     /// The kernel command line, without what the VMM's backend adds (the console).
     ///
     /// `loglevel` and `systemd.log_level` come after OpenVMM's own `debug`, which would make both
-    /// log at debug level. A panic resets the VM, which ends the VMM, so the daemon notices.
+    /// log at debug level. A panic resets the VM. That ends OpenVMM, so the daemon notices;
+    /// vfkit boots the VM again by itself.
     pub fn cmdline(&self) -> String {
         format!(
             "root=PARTUUID={} ro panic=-1 loglevel=7 systemd.log_level=info {MARK}",
@@ -381,8 +449,11 @@ mod tests {
     fn the_pinned_files_boot_with_a_command_line_built_here() {
         let d = dir("ok");
         let b = resolve(&d, None).unwrap().unwrap();
-        assert_eq!(b.kernel, d.join(KERNEL));
-        assert_eq!(b.initrd, d.join(INITRD));
+        assert_eq!(b.kernel(), d.join(KERNEL));
+        assert_eq!(b.initrd(), d.join(INITRD));
+        drop(b);
+        assert!(d.join(KERNEL).exists() && d.join(INITRD).exists());
+        let b = resolve(&d, None).unwrap().unwrap();
         assert_eq!(
             b.cmdline(),
             "root=PARTUUID=fa6159d0-1def-4585-9286-ac4187b0fdcd ro panic=-1 loglevel=7 systemd.log_level=info sekivm.boot=direct"
@@ -410,20 +481,51 @@ mod tests {
         assert!(message(resolve(&d, None)).contains("no such file"));
     }
 
+    fn names(d: &Path) -> Vec<String> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
     #[test]
-    fn the_copy_is_what_was_hashed_and_a_mismatch_leaves_none() {
+    fn the_copies_are_what_was_hashed_and_end_with_their_vm() {
         let d = dir("copy");
-        let priv_dir = d.join("exe");
-        std::fs::create_dir_all(&priv_dir).unwrap();
-        let b = resolve(&d, Some((&priv_dir, "gw"))).unwrap().unwrap();
-        assert_eq!(b.kernel, priv_dir.join("gw-vmlinuz"));
-        assert_eq!(std::fs::read(&b.initrd).unwrap(), b"initrd");
-        drop(b);
-        // again over the copies of the last start, and with a changed file
-        assert!(resolve(&d, Some((&priv_dir, "gw"))).unwrap().is_some());
+        let exe = d.join("exe");
+        std::fs::create_dir_all(&exe).unwrap();
+        let running = resolve(&d, Some((&exe, "gw"))).unwrap().unwrap();
+        assert_eq!(std::fs::read(running.initrd()).unwrap(), b"initrd");
+        assert_eq!(names(&exe).len(), 2);
+        // the next start's, while that VM still runs: its own stay, and go with it
+        let next = resolve(&d, Some((&exe, "gw"))).unwrap().unwrap();
+        assert_eq!(names(&exe).len(), 4);
+        assert!(names(&exe).iter().all(|n| is_copy(n)), "{:?}", names(&exe));
+        drop(running);
+        assert_eq!(std::fs::read(next.initrd()).unwrap(), b"initrd");
+        assert!(next.kernel().exists());
+        assert_eq!(names(&exe).len(), 2);
+        // a changed initrd: the kernel's copy, made first, goes too
         std::fs::write(d.join(INITRD), b"inotrd").unwrap();
-        assert!(resolve(&d, Some((&priv_dir, "gw"))).is_err());
-        assert!(!priv_dir.join("gw-initrd.img").exists());
+        assert!(resolve(&d, Some((&exe, "gw"))).is_err());
+        assert_eq!(names(&exe).len(), 2);
+        drop(next);
+        assert_eq!(names(&exe), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_the_copies_count_as_copies() {
+        for n in ["gw-0-vmlinuz", "gw-12-initrd.img", "gw-vmlinuz"] {
+            assert!(is_copy(n), "{n}");
+        }
+        for n in [
+            "vfkit",
+            "gvproxy",
+            "vmlinuz",
+            "-vmlinuz",
+            "gw-1-vmlinuz.part",
+        ] {
+            assert!(!is_copy(n), "{n}");
+        }
     }
 
     #[test]

@@ -57,7 +57,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   - Without `boot.json` the VM boots with UEFI (the zone VM does). `sekimore-vm status -v` says which.
   - A file that is missing or differs: the VM does not start. `restart` finds it before it stops the running VM.
   - The kernel changes with the image: its packages are held in the VM, and the disk, kernel and initrd are made together. For a newer kernel, build the image again (`-Reprovision`): `boot.sh` installs Debian's current one, security fixes included, whatever the cached base image has, and fails when it cannot get it.
-  - A disk without that kernel's modules: the initrd says so on the console and resets, and `restart` fails with the kernel's name.
+  - A disk without that kernel's modules: the initrd says so on the console and powers off, and `restart` fails with the kernel's name.
 - The zone VM: the guest provisioning of slice 1, then `image\zone\provision.sh`: Incus with two unprivileged containers, sandbox (wire a) and trusted (wire b), each with its own uid range, dockerd, limits and disk space, `/work` shared by both, no AF_VSOCK (AppArmor and seccomp). A container whose init would not be under its own AppArmor profile and a seccomp filter does not start: the hook that makes its wire refuses (the reason: `journalctl -t sekivm-wire`). A second check judges the init that runs, and stops the container. A probe runs in the container (`guest\zone.sh`).
 - The zone VM's image holds Incus's seccomp policy as it was when the image was made (`raw.seccomp` replaces Incus's own). Make the image again (`-Reprovision`) when Incus is upgraded.
 - The wires in the zone VM: eth0 is a TAP that the container's start hook makes inside its network namespace, with address and route; it is never in the VM's own. Its forwarder attaches to it there. What a restart does to it:
@@ -237,7 +237,11 @@ How the runtime differs from Windows:
   starts vfkit, and vfkit inherits the lock: a next `up` waits until a vfkit left from before has
   ended, so two never share a disk.
 - vfkit and gvproxy are copied into `exe/` (mode 700) while their sha256 is checked; the copies
-  run, so a change to `VFKIT` after the check does not change what starts.
+  run, so a change to `VFKIT` after the check does not change what starts. So are the kernel and
+  the initrd of a VM that boots directly: before the running VM is stopped, and until theirs ends.
+- A guest that resets or panics does not end vfkit: the VM boots again under the same pid, and the
+  daemon does not notice. Where rules were approved (`sekimore-vm approve`) the zones are then
+  closed until `up`, and `status` says `approved, not in force: run up`.
 
 | Row | PASS when |
 |---|---|
@@ -264,9 +268,19 @@ Prerequisites, tools and environment variables are slice 1b's (`lib.sh` is what 
 
 The rows are slice 2's, by the same names. What differs:
 
-- `openvmm.pin` is `vfkit.pin`; `host.smart-app-control` is Windows' only (the row `windows.only` lists what is not here).
-- `cleanup.down` is there only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks.
-- Not here yet (Issue #79): `gw.boot.held`, `.mismatch`, `.uefi`, `.no-modules`, `gw.boot.time.*`, and those after a restart of the gw VM: `gw.restart.*`, `zones.wire.gw-restart`, `gw.systemd.boot`, `zones.a.after-restart`, `gw.records.restart`.
+| Row | On macOS |
+|---|---|
+| `openvmm.pin`, `host.smart-app-control` | no counterpart: `vfkit.pin` for the first; Smart App Control is Windows'. The row `windows.only` says so |
+| `rules.*` | not here yet |
+| `gw.boot.held` | INFO: macOS cannot hold a file against writing. vfkit boots from private copies instead: `gw.boot.copies` |
+| `gw.boot.cmdline` | PASS when the guest's `/proc/cmdline` is the whole command line, spaces included, that vfkit was given in its one `--bootloader` option |
+| `gw.boot.copies`, `gw.boot.copies.gone` | the kernel and the initrd in vfkit's command line are copies in `exe/` with the pinned sha256, readable by this user only; there are only those of the running VM, and none after `down` |
+| `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
+| `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
+| `zones.deny.host`, `zones.deny.lan` | not on Windows yet. From sandbox through the gateway, by address and under the allowed name: nothing arrives at a listener on this Mac's LAN address, the LAN's gateway does not answer, and the gateway's records give the address as the reason each time (not the port or the name); the gw VM itself reaches both (the control) |
+| `gw.panic` | only here: a kernel panic in the gw VM. vfkit boots it again by itself, under the same pid; sandbox is cut off meanwhile and gets through again |
+| `by-hand.images-only`, `by-hand.readme` | the commands below, taken from this file and run in a new shell (only `W` is this run's work folder): `--images-only` and each other one exits 0, sandbox reaches github.com, and nothing is left running |
+| `cleanup.down` | only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks |
 
 To start the two VMs by hand from those disks:
 
@@ -274,13 +288,14 @@ To start the two VMs by hand from those disks:
 bash test/accept/accept-gw.sh --images-only
 W=~/.sekimore-vm-accept
 export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
-export SEKIMORE_VM_GVPROXY=$(ls $W/bin/gvproxy-v*)
+SEKIMORE_VM_GVPROXY=$(ls -t $W/bin/gvproxy-v* | head -n 1)
+export SEKIMORE_VM_GVPROXY
 target/release/sekimore-vm up
-python3 test/accept/ctl.py $W/home/run/zone.sock 60 'incus exec sandbox -- curl -sSI https://github.com/'
+python3 test/accept/ctl.py $W/home/run/zone.sock 120 'systemctl is-system-running --wait; incus exec sandbox -- curl -sSI --retry 20 --retry-delay 1 --retry-all-errors https://github.com/'
 target/release/sekimore-vm down
 ```
 
-The gateway lets sandbox reach github.com, and trusted also api.github.com.
+The first command makes the images and starts nothing. `up` returns when both VMs answer; the containers start a little later, which the wait in the next command is for. The gateway lets sandbox reach github.com, and trusted also api.github.com.
 
 ### On the self-hosted runner (`mac-accept` workflow)
 
