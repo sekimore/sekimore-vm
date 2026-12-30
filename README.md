@@ -203,18 +203,28 @@ cargo test
 
 ## Signed commits
 
-Not usable yet: the gw VM's part, in its image and in sekimore-gw, is still to come.
+Not usable yet without work by hand: `up` does not put the gateway's bundle, with the command that signs,
+into the containers. `test/accept/sign.sh` shows how.
 
-A zone can have git sign commits and tags with your SSH key, which stays in your ssh-agent. It is
-off until you name the key when the daemon starts:
+Git in the sandbox can sign commits and tags with your SSH key, which stays in your ssh-agent. It is off
+until both of these are there:
 
-```
-ssh-keygen -lf ~/.ssh/id_ed25519.pub    # the fingerprint, SHA256:...
-SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
-```
+- in the project's `config.yml`, which you approve: `git_signing: true`
+- in your settings file, the key's fingerprint, as `ssh-keygen -lf ~/.ssh/id_ed25519.pub` prints it:
+
+  ```toml
+  [git_signing]
+  key = "SHA256:..."
+  ```
+
+`approve` says what this gives, also while no key is there. Your yes counts for a key you write later,
+too: the next `up` takes it without a question and says that signing with it is now on. A change of the
+key counts at once for the host, and for the gateway from the next `up`; between the two nothing is signed.
 
 - Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
 - Only signatures of git with this one key: no login, no other key, no list of them.
+- Only the gateway keeps the trusted zone out. The host cannot tell which zone a request is from: it
+  signs what the gw VM sends.
 - Nobody sees what is signed, only its hash. Code in the zone can have any commit or tag signed in
   your name. Best use a key for this alone.
 - `sekimore-vm status` says whether it is on and, if no signature can be given now, why.

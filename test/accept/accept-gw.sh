@@ -534,6 +534,8 @@ enter_rows
 . "$HERE/kernel.sh"
 # shellcheck source=SCRIPTDIR/approve.sh
 . "$HERE/approve.sh"
+# shellcheck source=SCRIPTDIR/sign.sh
+. "$HERE/sign.sh"
 
 deny_rows
 boot_rows
