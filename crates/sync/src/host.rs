@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::receive;
 use crate::base::{write_new, Base};
+use crate::history::{weight, By, Keep};
 use crate::model::{adopt_exec, decide, Key, Rec, RecKind, Sha, Verdict};
 use crate::names::{
     collision_kind, collisions, path_problem, printable, split, Exclude, DEFAULT_EXCLUDE,
@@ -44,8 +45,12 @@ pub struct Options {
     pub quiet: Duration,
     /// Between scans, where a side gives no notice of changes.
     pub interval: Duration,
-    /// Between scans, where both sides do.
+    /// Between scans of everything, where both sides do: what notices miss is found by them.
     pub poll: Duration,
+    /// As long as such scans find nothing, each comes later than the one before, up to this.
+    pub poll_max: Duration,
+    /// Bytes of replaced and removed files that are kept on the host.
+    pub history_max: u64,
     /// Nothing is written to the host's disk when less than this would stay free.
     pub reserve: u64,
     /// For a link that stands still.
@@ -66,6 +71,8 @@ impl Default for Options {
             quiet: Duration::from_secs(1),
             interval: Duration::from_secs(1),
             poll: Duration::from_secs(10),
+            poll_max: Duration::from_secs(300),
+            history_max: 5 << 30,
             reserve: 2 << 30,
             timeout: Duration::from_secs(20),
             retry: Duration::from_secs(2),
@@ -102,6 +109,9 @@ pub struct Question {
     pub lately: usize,
     /// One side has lost all its files.
     pub all_gone: bool,
+    /// The history has no room for these versions but by dropping older ones of the host's.
+    #[serde(default)]
+    pub history_full: bool,
     /// The first of the paths.
     pub paths: Vec<String>,
 }
@@ -132,6 +142,9 @@ pub struct Status {
     /// What stays on its side, and why.
     pub skipped: Vec<(String, String)>,
     pub skipped_count: usize,
+    /// Bytes in the host's history.
+    #[serde(default)]
+    pub history: u64,
     /// Seconds since 1970 when both sides were last seen to be the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync: Option<u64>,
@@ -142,6 +155,8 @@ struct Control {
     status: Status,
     answer: Option<(String, Answer)>,
     stop: bool,
+    /// Everything is to be looked at.
+    look: bool,
     remote: Option<Remote>,
 }
 
@@ -182,9 +197,11 @@ impl Handle {
         Ok(())
     }
 
-    /// Looks for changes now.
+    /// Looks at everything now, for changes that gave no notice.
     pub fn wake(&self) {
-        if let Some(r) = &self.lock().remote {
+        let mut c = self.lock();
+        c.look = true;
+        if let Some(r) = &c.remote {
             r.wake();
         }
     }
@@ -277,6 +294,13 @@ pub struct Folder {
     host: BTreeMap<String, Rec>,
     host_odd: Vec<(String, String)>,
     scans: u64,
+    /// The last scan found a change.
+    found: bool,
+    /// What changed since the last comparison. None: everything has to be compared, because names
+    /// came or went, which concerns other names as well.
+    changed: Option<BTreeSet<String>>,
+    /// Conflict copies on the host.
+    copies: Vec<String>,
     dirty: bool,
     since: HashMap<String, Seen>,
     next_due: Option<Instant>,
@@ -348,7 +372,8 @@ impl Folder {
         }
         let mut tree = Tree::open(&folder, &state.join("history"))?;
         tree.exec = opts.exec;
-        tree.prune_history(HISTORY_DAYS);
+        tree.history.max = opts.history_max;
+        tree.history.prune(HISTORY_DAYS);
         let window = std::fs::read(state.join("window"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
@@ -368,6 +393,9 @@ impl Folder {
             host: BTreeMap::new(),
             host_odd: Vec::new(),
             scans: 0,
+            found: false,
+            changed: None,
+            copies: Vec::new(),
             dirty: true,
             since: HashMap::new(),
             next_due: None,
@@ -436,6 +464,7 @@ impl Folder {
             self.unacked.clear();
         }
         self.vm.clear();
+        self.changed = None;
         self.vm_watching = false;
         self.dirty = true;
         self.since.clear();
@@ -445,22 +474,35 @@ impl Folder {
             self.exclude.clone(),
             Arc::new(move || remote.wake()),
         );
+        // notices make scans of everything rare; without them they are all there is
+        let mut nap = Duration::ZERO;
+        let mut scanned = Instant::now();
+        let mut full = true;
+        let mut quiet = false; // since the last one
         loop {
             let began = Instant::now();
-            let worked = self.round(&mut conn, &mut watch)?;
-            // scanning takes at most half of the time, however often a side says it changed
-            let gap = began + (2 * worked).max(MIN_GAP);
-            let quiet = if watch.ok() && self.vm_watching {
-                self.opts.poll
+            let worked = self.round(&mut conn, &mut watch, full)?;
+            let noticed = watch.ok() && self.vm_watching;
+            let (least, most) = if noticed {
+                (self.opts.poll, self.opts.poll_max)
             } else {
-                self.opts.interval.max(4 * worked)
+                // a scan costs the more the larger the folder is
+                let least = self.opts.interval.max(4 * worked);
+                (least, self.opts.poll.max(20 * worked))
             };
-            let until = self
-                .next_due
-                .unwrap_or(began + quiet)
-                .min(began + quiet)
-                .max(gap);
+            if full {
+                scanned = began;
+                nap = if quiet && !self.found { 2 * nap } else { least };
+            }
+            nap = nap.clamp(least, most.max(least));
+            let look = scanned + nap;
+            // looking takes at most half of the time, however often a side says it changed
+            let gap = began + (2 * worked).max(MIN_GAP);
+            let until = self.next_due.map_or(look, |d| d.min(look)).max(gap);
             self.wait(&mut conn, until)?;
+            let asked = std::mem::take(&mut self.handle.lock().look);
+            full = asked || Instant::now() >= look;
+            quiet = full && !asked && self.next_due.is_none();
             if !self
                 .handle
                 .sleep(gap.saturating_duration_since(Instant::now()))
@@ -495,10 +537,12 @@ impl Folder {
     fn listing(
         conn: &mut Conn,
         vm: &mut BTreeMap<String, Rec>,
-        max: usize,
+        changed: &mut Option<BTreeSet<String>>,
+        limits: Limits,
     ) -> Result<Heard, Broken> {
         let mut heard = Heard::default();
-        let mut size: usize = vm.keys().map(|p| p.len() + 100).sum();
+        let max = limits.entries;
+        let mut size = None;
         loop {
             match conn.recv()? {
                 Msg::Listing {
@@ -509,22 +553,31 @@ impl Folder {
                     more,
                 } => {
                     heard.now = now;
+                    // only counted when something came: it takes a walk through all names
+                    let quiet = set.is_empty() && gone.is_empty() && odd.is_empty();
+                    let size: &mut usize = match &mut size {
+                        None if quiet => &mut 0,
+                        s => s.get_or_insert_with(|| vm.keys().map(|p| p.len() + 100).sum()),
+                    };
                     heard.changed |= !set.is_empty() || !gone.is_empty();
+                    if !gone.is_empty() {
+                        *changed = None;
+                    }
                     for p in gone {
                         if vm.remove(&p).is_some() {
-                            size = size.saturating_sub(p.len() + 100);
+                            *size = size.saturating_sub(p.len() + 100);
                         }
                     }
                     for (p, r) in set {
-                        size += p.len() + 100;
-                        vm.insert(p, r);
+                        *size += p.len() + 100;
+                        update(vm, changed, (p, r), limits.file);
                     }
-                    size += odd
+                    *size += odd
                         .iter()
                         .map(|(p, w)| p.len() + w.len() + 100)
                         .sum::<usize>();
                     heard.odd.extend(odd);
-                    if vm.len() + heard.odd.len() > max || size > LISTING_MAX {
+                    if vm.len() + heard.odd.len() > max || *size > LISTING_MAX {
                         heard.failed = Some(format!(
                             "the VM's folder has more than {max} files, or too long names"
                         ));
@@ -546,8 +599,13 @@ impl Folder {
         }
     }
 
-    /// Returns how long the scan of both sides took.
-    fn round(&mut self, conn: &mut Conn, watch: &mut Watch) -> Result<Duration, Broken> {
+    /// Returns how long it took to look and to decide.
+    fn round(
+        &mut self,
+        conn: &mut Conn,
+        watch: &mut Watch,
+        full: bool,
+    ) -> Result<Duration, Broken> {
         let began = Instant::now();
         if !self.tree.is_at(&self.folder) {
             // moved, or its disk went away. It is not looked for: what is there now is another one
@@ -562,6 +620,7 @@ impl Folder {
             exclude: self.opts.exclude.clone(),
             entries: limits.entries,
             file: limits.file,
+            full,
         })?;
         let host_now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -569,30 +628,45 @@ impl Folder {
             .as_nanos() as i64;
         let (tree, vm, exclude, handle) =
             (&mut self.tree, &mut self.vm, &self.exclude, &self.handle);
+        let changed = &mut self.changed;
         let (host, heard) = std::thread::scope(|s| {
             let mine = s.spawn(move || {
-                watch.begin();
-                let r = tree.scan(exclude, limits, watch, &mut || {
+                tree.scan(exclude, limits, watch, full, &mut || {
                     if handle.stopped() {
                         Err(io::Error::other("stopped"))
                     } else {
                         Ok(())
                     }
-                });
-                watch.end();
-                r
+                })
             });
-            let heard = Self::listing(conn, vm, limits.entries);
+            let heard = Self::listing(conn, vm, changed, limits);
             (
                 mine.join()
                     .unwrap_or_else(|_| Err(io::Error::other("the scan failed"))),
                 heard,
             )
         });
+        let host = host.map(|d| {
+            let any = !d.set.is_empty() || !d.gone.is_empty();
+            if !d.gone.is_empty() {
+                self.changed = None;
+            }
+            for p in &d.gone {
+                self.host.remove(p);
+            }
+            for (p, r) in d.set {
+                update(&mut self.host, &mut self.changed, (p, r), limits.file);
+            }
+            any
+        });
+        if matches!(host, Ok(true)) {
+            self.dirty = true; // also when the other side's listing did not get here
+        }
         let heard = heard?;
         let worked = began.elapsed();
-        let host = match (host, &heard.failed) {
-            (Ok(h), None) => h,
+        self.found = heard.changed || self.dirty;
+        match (host, &heard.failed) {
+            (Ok(_), None) => {}
             (Err(e), _) => {
                 self.fail(format!("the folder on the host: {e}"));
                 return Ok(worked);
@@ -605,23 +679,25 @@ impl Folder {
                     Ok(worked)
                 };
             }
-        };
+        }
         self.scans += 1;
         let answered = self.take_answer();
-        let odd = heard.odd != self.vm_odd || host.odd != self.host_odd;
-        let same = !heard.changed && !odd && host.entries == self.host && !self.dirty && !answered;
+        let odd = heard.odd != self.vm_odd || self.tree.odd() != self.host_odd;
+        let same = !heard.changed && !odd && !self.dirty && !answered;
         self.vm_now = heard.now;
         self.vm_odd = heard.odd;
-        self.host = host.entries;
-        self.host_odd = host.odd;
+        self.host_odd = self.tree.odd().to_vec();
         self.trouble = None;
+        if odd || answered || self.asked.is_some() {
+            self.changed = None;
+        }
         if same {
             self.next_due = None;
             self.publish(0);
             return Ok(worked);
         }
-        self.decide_all(conn, host_now)?;
-        Ok(worked)
+        let decided = self.decide_all(conn, host_now)?;
+        Ok(worked + decided)
     }
 
     fn take_answer(&mut self) -> bool {
@@ -666,6 +742,8 @@ impl Folder {
     /// Fills `skipped`. Returns the paths that wait until another spelling of theirs is gone.
     fn look(&mut self) -> HashSet<String> {
         self.skipped.clear();
+        let copy = |p: &&String| split(p).1.contains(CONFLICT);
+        self.copies = self.host.keys().filter(copy).cloned().collect();
         // these are no paths: another form keeps them apart from those that are
         let odd = self
             .vm_odd
@@ -733,20 +811,29 @@ impl Folder {
         false
     }
 
-    fn decide_all(&mut self, conn: &mut Conn, host_now: i64) -> Result<(), Broken> {
-        let later = self.look();
+    fn decide_all(&mut self, conn: &mut Conn, host_now: i64) -> Result<Duration, Broken> {
+        let began = Instant::now();
+        let some = self.changed.take().filter(|_| self.unacked.is_empty());
+        let later = match &some {
+            // what is left out, and why, depends on names and kinds alone
+            Some(_) => HashSet::new(),
+            None => self.look(),
+        };
         for (p, k) in std::mem::take(&mut self.unacked) {
             // the host's own version, and not a change made in the VM
             if self.keys(&p).0 == k && self.base.get(&p) != k {
-                self.base.set(&p, k);
+                self.base.set(&p, k, By::Host);
             }
         }
-        let paths: BTreeSet<&String> = self
-            .vm
-            .keys()
-            .chain(self.host.keys())
-            .chain(self.base.map().keys())
-            .collect();
+        let paths: BTreeSet<&String> = match &some {
+            Some(l) => l.iter().chain(self.since.keys()).collect(),
+            None => self
+                .vm
+                .keys()
+                .chain(self.host.keys())
+                .chain(self.base.map().keys())
+                .collect(),
+        };
         let (mut acts, mut agreed, mut clash, mut changing) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for p in paths {
@@ -787,7 +874,7 @@ impl Folder {
             }
         }
         for (p, k) in agreed {
-            self.base.set(&p, k);
+            self.base.set(&p, k, By::Host);
         }
         if !clash.is_empty() {
             for p in clash {
@@ -818,13 +905,15 @@ impl Folder {
             since.insert(a.path.clone(), s.unwrap_or(new));
         }
         self.since = since;
+        // a change that is still pending is in `since`; one that is being written is not
+        self.changed = later.is_empty().then(|| changing.iter().cloned().collect());
 
         if self.ask(&acts) {
             self.save();
             self.dirty = true;
             self.next_due = None;
             self.publish(acts.len() + changing.len());
-            return Ok(());
+            return Ok(began.elapsed());
         }
         let ready: Vec<Act> = acts
             .iter()
@@ -832,6 +921,7 @@ impl Folder {
             .cloned()
             .collect();
         self.done.clear();
+        let decided = began.elapsed();
         let r = self.apply(conn, &ready);
         self.note_lately(&ready);
         self.save();
@@ -871,7 +961,7 @@ impl Folder {
         self.dirty = pending > 0;
         self.answered(&acts);
         self.publish(pending);
-        r
+        r.map(|()| decided)
     }
 
     // ---- when to act
@@ -950,11 +1040,25 @@ impl Folder {
         };
         let most = count(Side::Host, &self.window.host).max(count(Side::Vm, &self.window.vm));
         let files = |l: &BTreeMap<String, Rec>| l.values().any(|r| r.kind != RecKind::Dir);
-        let had = self.base.map().values().filter(|k| k.is_file()).count();
-        let all_gone = had > 1
-            && (!files(&self.vm) || !files(&self.host))
-            && hits.iter().filter(open).count() > 0;
-        if most <= self.opts.mass && !all_gone {
+        let had = self
+            .base
+            .map()
+            .values()
+            .filter(|k| k.is_file())
+            .take(2)
+            .count()
+            > 1;
+        let all_gone =
+            had && (!files(&self.vm) || !files(&self.host)) && hits.iter().filter(open).count() > 0;
+        let need = hits
+            .iter()
+            .filter(|a| a.side == Side::Host && self.base.by(&a.path) == By::Host)
+            .filter(open)
+            .filter_map(|a| self.host.get(&a.path))
+            .map(|r| weight(r.size))
+            .sum();
+        let history_full = need > 0 && !self.tree.history.fits(need);
+        if most <= self.opts.mass && !all_gone && !history_full {
             if self.asked.as_ref().is_some_and(|a| a.answer.is_none()) {
                 self.asked = None; // whoever did it has undone it
             }
@@ -981,6 +1085,7 @@ impl Folder {
             in_vm: n(Side::Vm),
             lately: self.window.host.len() + self.window.vm.len(),
             all_gone,
+            history_full,
             paths: changes
                 .keys()
                 .take(SHOWN)
@@ -1053,8 +1158,20 @@ impl Folder {
     }
 
     fn did(&mut self, a: &Act) {
-        self.base.set(&a.path, a.new);
+        let by = match a.side {
+            Side::Host => By::Vm,
+            Side::Vm => By::Host,
+        };
+        self.base.set(&a.path, a.new, by);
         self.done.insert(a.path.clone());
+    }
+
+    /// How the version is kept that this act takes from the host's folder.
+    fn keep(&self, a: &Act) -> Keep {
+        Keep {
+            by: self.base.by(&a.path),
+            force: self.answer_for(a.side, &a.path, a.new) == Some(Answer::Apply),
+        }
     }
 
     fn went_wrong(&mut self, a: &Act, why: Option<String>) {
@@ -1116,9 +1233,10 @@ impl Folder {
         let emptied = |a: &Act| !made(a) && is(a.old, true);
 
         for a in on(Side::Host, &made) {
+            let keep = self.keep(&a);
             let r = a
                 .old
-                .map_or(Ok(()), |k| self.tree.delete(&a.path, k))
+                .map_or(Ok(()), |k| self.tree.delete(&a.path, k, keep))
                 .and_then(|()| self.tree.mkdir(&a.path));
             self.host_result(&a, r);
         }
@@ -1127,7 +1245,8 @@ impl Folder {
         self.fetch(conn, on(Side::Host, &file))?;
         self.put(conn, on(Side::Vm, &file))?;
         for a in on(Side::Host, &went) {
-            let r = a.old.map_or(Ok(()), |k| self.tree.delete(&a.path, k));
+            let keep = self.keep(&a);
+            let r = a.old.map_or(Ok(()), |k| self.tree.delete(&a.path, k, keep));
             self.host_result(&a, r);
         }
         self.host_flushed()?;
@@ -1288,7 +1407,8 @@ impl Folder {
                 files: files.iter().map(|f| (f.path.clone(), f.size)).collect(),
             })?;
             for (group, acts) in files.chunks(STAGE_FILES).zip(ready.chunks(STAGE_FILES)) {
-                let r = receive(conn, &mut self.tree, group);
+                let keep: Vec<Keep> = acts.iter().map(|a| self.keep(a)).collect();
+                let r = receive(conn, &mut self.tree, group, &keep);
                 // also of a link that broke: what came before it is in place
                 self.host_flushed()?;
                 for (a, r) in acts.iter().zip(r?) {
@@ -1369,7 +1489,6 @@ impl Folder {
         );
         let skipped_count = skipped.len();
         skipped.truncate(SHOWN);
-        let copies = || self.host.keys().filter(|p| split(p).1.contains(CONFLICT));
         let cut = |s: &str| printable(&s.chars().take(300).collect::<String>());
         if pending == 0 && question.is_none() {
             self.broken = None;
@@ -1392,12 +1511,30 @@ impl Folder {
             synced: self.base.map().len(),
             pending,
             question,
-            conflicts: copies().take(SHOWN).map(|p| cut(p)).collect(),
-            conflict_count: copies().count(),
+            conflicts: self.copies.iter().take(SHOWN).map(|p| cut(p)).collect(),
+            conflict_count: self.copies.len(),
             skipped: skipped.into_iter().map(|(p, w)| (cut(&p), cut(&w))).collect(),
             skipped_count,
+            history: self.tree.history.size(),
             last_sync,
         };
+    }
+}
+
+/// Takes a changed name in, and notes what has to be compared for it.
+fn update(
+    side: &mut BTreeMap<String, Rec>,
+    changed: &mut Option<BTreeSet<String>>,
+    (path, rec): (String, Rec),
+    limit: u64,
+) {
+    let old = side.insert(path.clone(), rec);
+    let file = |r: Rec| r.kind == RecKind::File;
+    // sizes: a file may have become too large, or no longer be
+    let alike = old.is_some_and(|o| file(o) && file(rec) && o.size.max(rec.size) <= limit);
+    match changed {
+        Some(c) if alike => drop(c.insert(path)),
+        _ => *changed = None,
     }
 }
 

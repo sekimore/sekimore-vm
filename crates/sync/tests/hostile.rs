@@ -461,6 +461,7 @@ fn answers_out_of_place() {
                 exclude: vec![],
                 entries: 1,
                 file: 1,
+                full: true,
             })
         }),
         ("wait", |c| {
@@ -532,6 +533,7 @@ mod races {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    use sekimore_vm_sync::history::Keep;
     use sekimore_vm_sync::names::Exclude;
     use sekimore_vm_sync::tree::{Limits, Tree};
     use sekimore_vm_sync::watch::Watch;
@@ -637,15 +639,15 @@ mod races {
                     entries: 1000,
                     file: 1000,
                 };
-                let s = t
-                    .scan(
-                        &Exclude::default(),
-                        l,
-                        &mut Watch::default(),
-                        &mut || Ok(()),
-                    )
-                    .unwrap();
-                assert!(s.entries.values().all(|r| r.sha != Some(canary)));
+                t.scan(
+                    &Exclude::default(),
+                    l,
+                    &mut Watch::default(),
+                    true,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+                assert!(t.entries().values().all(|r| r.sha != Some(canary)));
                 got > OFTEN && refused > OFTEN
             });
         });
@@ -667,7 +669,7 @@ mod races {
                     let mut body = Some(c.clone());
                     let r = t
                         .stage(&p, key, expect, &mut || Ok(body.take()))
-                        .map(|s| t.commit(vec![s]).remove(0));
+                        .map(|s| t.commit(vec![s], &[]).remove(0));
                     if matches!(r, Ok(Ok(()))) {
                         done += 1
                     } else {
@@ -680,15 +682,15 @@ mod races {
                         let old = Key::File(Sha::of(b"inside"), false);
                         let _ = t
                             .stage(&p, old, Some(key), &mut || Ok(body.take()))
-                            .map(|s| t.commit(vec![s]));
+                            .map(|s| t.commit(vec![s], &[]));
                     }
                 }
                 let _ = t.mkdir(&format!("d/m{i}/x"));
                 let _ = t.flush_dirs();
                 let _ = t.rmdir(&format!("d/m{i}/x"));
-                let _ = t.delete(&format!("d/n{i}"), key);
-                let _ = t.delete("d/f", Key::File(Sha::of(b"canary"), false));
-                let _ = t.delete("f", Key::File(Sha::of(b"canary"), false));
+                let _ = t.delete(&format!("d/n{i}"), key, Keep::default());
+                let _ = t.delete("d/f", Key::File(Sha::of(b"canary"), false), Keep::default());
+                let _ = t.delete("f", Key::File(Sha::of(b"canary"), false), Keep::default());
                 let _ = t.set_apart("d/f", Key::File(Sha::of(b"canary"), false));
                 let _ = t.flush_dirs();
                 done > OFTEN && refused > OFTEN
@@ -730,7 +732,7 @@ mod races {
                 );
                 match t
                     .stage("f", key, Some(old), &mut || Ok(body.take()))
-                    .map(|s| t.commit(vec![s]).remove(0))
+                    .map(|s| t.commit(vec![s], &[]).remove(0))
                 {
                     Ok(Ok(())) => ok += 1,
                     _ => no += 1,
@@ -749,6 +751,7 @@ mod races {
             &Exclude::default(),
             l,
             &mut Watch::default(),
+            true,
             &mut || Ok(()),
         )
         .unwrap();

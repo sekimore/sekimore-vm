@@ -82,7 +82,7 @@ fn a_notice_is_faster_than_the_poll() {
         ("vm", "host", "4"),
     ] {
         write_elsewhere(&p.path(from, "d/a"), c);
-        p.until(to, |_| {
+        p.until_noticed(to, |_| {
             fs::read_to_string(p.path(to, "d/a")).is_ok_and(|s| s == c)
         });
     }
@@ -428,6 +428,127 @@ fn an_edit_before_the_first_note_keeps_both() {
     p.same();
     assert_eq!((p.read("host", "a"), s.conflict_count), ("0".into(), 1));
     assert_eq!(p.read("vm", &s.conflicts[0]), "edited");
+}
+
+#[test]
+fn a_flood_in_the_vm_pushes_out_no_version_of_the_persons() {
+    let mut p = Pair::new(Options {
+        history_max: 1 << 20,
+        ..opts()
+    });
+    let mine = |i: usize| format!("mine {i} ").repeat(3000);
+    (0..10).for_each(|i| p.write("host", &format!("m/{i}"), &mine(i)));
+    p.start();
+    p.settle();
+    // the zone writes over all of them, and then more and more
+    (0..10).for_each(|i| p.write("vm", &format!("m/{i}"), "zone"));
+    p.settle();
+    for round in 0..15 {
+        (0..4).for_each(|i| p.write("vm", &format!("f/{i}"), &format!("{round}").repeat(50_000)));
+        assert_eq!(p.settle().question, None);
+    }
+    let kept = p.history("host");
+    assert!((0..10).all(|i| kept.contains(&mine(i))));
+    let zones = kept
+        .iter()
+        .filter(|c| c.starts_with('1') && c.len() > 50_000)
+        .count();
+    assert!((1..30).contains(&zones), "{zones}");
+    assert!(kept.iter().map(String::len).sum::<usize>() < 1 << 20);
+    assert!((500_000..=1 << 20).contains(&p.handle.status().history));
+}
+
+#[test]
+fn a_history_full_of_the_persons_versions_asks() {
+    let mut p = Pair::new(Options {
+        history_max: 100_000,
+        ..opts()
+    });
+    for i in 0..6 {
+        p.write("host", &format!("{i}"), &format!("{i}").repeat(30_000));
+    }
+    p.write("host", "small", "s");
+    p.start();
+    p.settle();
+    (0..2).for_each(|i| p.write("vm", &format!("{i}"), "zone"));
+    assert_eq!(p.settle().question, None);
+    (2..4).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    let full = |s: &sekimore_vm_sync::host::Status| {
+        s.question
+            .as_ref()
+            .is_some_and(|q| q.on_host == 2 || q.history_full)
+    };
+    let q = p.until("a question", full).question.unwrap();
+    assert!(q.history_full && !q.all_gone);
+    assert_eq!(p.read("host", "3").len(), 30_000);
+    p.stop();
+    p.start();
+    let q = p
+        .until("the question again", |s| s.question.is_some())
+        .question
+        .unwrap();
+    p.handle.answer(&q.id, Answer::Restore).unwrap();
+    p.settle();
+    p.same();
+    assert_eq!(p.read("vm", "3").len(), 30_000);
+    assert!(p.history("host").contains(&"0".repeat(30_000)));
+    // the person lets the oldest go
+    (2..4).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    let q = p
+        .until("a question", |s| {
+            s.question.as_ref().is_some_and(|q| q.on_host == 2)
+        })
+        .question
+        .unwrap();
+    p.handle.answer(&q.id, Answer::Apply).unwrap();
+    assert_eq!(p.settle().question, None);
+    p.same();
+    let kept = p.history("host");
+    assert!(kept.contains(&"3".repeat(30_000)));
+    assert!(kept.iter().map(String::len).sum::<usize>() <= 100_000);
+}
+
+/// While only contents change, only the changed files are compared.
+#[test]
+fn edits_between_other_changes() {
+    let p = Pair::synced(
+        opts(),
+        &[("a", "0"), ("b", "0"), ("d/c", "0"), ("d/e", "0")],
+    );
+    p.write("vm", ".git/x", "stays");
+    // elsewhere the two spellings are one file
+    let spellings = cfg!(target_os = "linux");
+    for i in 1..12 {
+        let twice = spellings && i % 4 == 2;
+        let v = i.to_string();
+        p.write("vm", "a", &v);
+        p.write("host", "d/c", &v);
+        match i % 4 {
+            0 => p.write("host", &format!("new{i}"), &v),
+            1 => p.write("vm", &format!("n/new{i}"), &v),
+            _ if !spellings => {}
+            2 => p.write("vm", "d/C", "another spelling"),
+            _ => fs::remove_file(p.path("vm", "d/C")).unwrap(),
+        }
+        if i % 3 == 0 {
+            p.write("host", "b", &format!("host {v}"));
+            p.write("vm", "b", &format!("vm {v}"));
+        }
+        let s = p.settle();
+        assert_eq!(
+            (p.read("host", "a"), p.read("vm", "d/c")),
+            (v.clone(), if twice { (i - 1).to_string() } else { v }),
+            "{i}"
+        );
+        assert_eq!(p.read("host", "b"), p.read("vm", "b"));
+        assert_eq!(s.conflict_count, i / 3, "{:?}", s.conflicts);
+        assert_eq!(
+            s.skipped_count,
+            if twice { 2 } else { 0 },
+            "{:?}",
+            s.skipped
+        );
+    }
 }
 
 #[test]

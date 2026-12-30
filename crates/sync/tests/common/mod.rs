@@ -173,7 +173,21 @@ impl Pair {
             .unwrap_or_else(|e| panic!("{side}/{f}: {e}\n{:#?}", self.handle.status()))
     }
 
+    /// macOS gives no notice of what this very process changes: there the tests ask for a look.
+    fn look(&self) {
+        if cfg!(target_os = "macos") {
+            self.handle.wake();
+        }
+    }
+
     pub fn until(&self, what: &str, f: impl Fn(&Status) -> bool) -> Status {
+        self.until_noticed(what, |s| {
+            self.look();
+            f(s)
+        })
+    }
+
+    pub fn until_noticed(&self, what: &str, f: impl Fn(&Status) -> bool) -> Status {
         let t = Instant::now();
         loop {
             let s = self.handle.status();
@@ -195,7 +209,7 @@ impl Pair {
         let mut since = Instant::now();
         let t = since;
         loop {
-            self.handle.wake();
+            self.look();
             std::thread::sleep(Duration::from_millis(30));
             let s = self.handle.status();
             if s.state != State::Synced {
