@@ -59,7 +59,7 @@ ours $P/etc/apparmor/parser.conf /etc/apparmor/parser.conf
 for d in abi abstractions tunables; do ours $P/etc/apparmor.d/$d /etc/apparmor.d/$d; done
 
 # docker run --init mounts this into the nested container, read-only. From the layer it may not: that mount is
-# nosuid,nodev, and runc asks for one without
+# nosuid,nodev, and docker asks for one without (for the binds of docker run -v it keeps them)
 mkdir -p /var/lib/sekimore && cp $P/libexec/tini-static /var/lib/sekimore/docker-init || say "docker run --init will not work"
 
 $bb sh $P/ca.sh || say "the certificates are not all in place"
@@ -67,7 +67,10 @@ $bb sh $P/ca.sh || say "the certificates are not all in place"
 user=${SEKIVM_USER:-1000}
 case $user in
   *:*) group=${user#*:} ;;
-  *) group=$(awk -F: -v u="$user" '$3 == u { print $4; exit }' /etc/passwd 2>/dev/null); group=${group:-0} ;;   # as docker has it for a uid that the image does not know
+  *) group=$(awk -F: -v u="$user" '$3 == u { print $4; exit }' /etc/passwd 2>/dev/null)
+     # root's group, as docker has it for a uid that the image does not know
+     [ -n "$group" ] || [ "$user" = 0 ] || say "this image has no user with the uid $user: docker is for root only, unless SEKIVM_USER says uid:gid"
+     group=${group:-0} ;;
 esac
 
 # in braces: read as a whole before it runs. A shell reads on in its file, which may be another one by then
