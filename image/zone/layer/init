@@ -1,0 +1,80 @@
+#!/opt/sekimore/libexec/busybox sh
+# PID 1 of a container made from somebody's own Dockerfile (Issue #102): prepares what a container
+# without systemd lacks, then keeps dockerd running until the container is stopped. The image's own
+# ENTRYPOINT, CMD and services do not run. Nothing of the image is needed, not even /bin/sh.
+# From the container's config (Incus environment.*):
+#   SEKIVM_USER   whose docker it is, uid or uid:gid (default 1000): its group gets docker's socket
+# What it has to say is on the console (incus console --show-log) and in /run/sekimore/init.log.
+# No guard relies on this: the container's root can replace all of it.
+P=/opt/sekimore
+bb=$P/libexec/busybox
+RUN=/run/sekimore
+
+if [ "${1:-}" != keep ]; then
+  # tini reaps, and passes the signals on
+  exec $P/libexec/tini-static -- $bb sh $P/init keep
+fi
+
+# busybox's own commands, whatever the image has
+for c in awk cat cp cut date grep id ip kill ln ls mkdir mount mv rm sed sleep stat tail tr wc; do eval "$c() { $bb $c \"\$@\"; }"; done
+say() { echo "sekimore-init: $*"; echo "$(date -u +%FT%TZ) $*" >> $RUN/init.log; }
+
+mkdir -p /proc /sys /run /tmp
+[ -e /proc/mounts ] || mount -t proc proc /proc
+mounted() { awk -v m="$1" '$2 == m { f = 1 } END { exit !f }' /proc/mounts; }
+mounted /sys || mount -t sysfs sysfs /sys
+# new at each start: what a dockerd that was killed left there would stop the next one
+mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run
+mkdir -p /run/lock $RUN
+# docker says /var/run; in an image where that is a folder of its own, its pid file would outlive a stop
+if [ ! /var/run -ef /run ]; then mkdir -p /var/run && mount -o bind /run /var/run; fi
+$bb chmod 1777 /run/lock /tmp
+ip link set lo up
+mounted /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup
+# a cgroup that hands its controllers on may hold no process itself
+if [ -w /sys/fs/cgroup/cgroup.subtree_control ]; then
+  mkdir -p /sys/fs/cgroup/init
+  for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" > /sys/fs/cgroup/init/cgroup.procs; done 2>/dev/null
+  for c in $(cat /sys/fs/cgroup/cgroup.controllers); do echo "+$c" > /sys/fs/cgroup/cgroup.subtree_control || say "no $c for nested containers"; done 2>/dev/null
+fi
+
+# docker and its plug-ins, found without a PATH of ours; the image's own stay
+own() { [ -e "$2" ] || [ -L "$2" ] || { mkdir -p "${2%/*}" && ln -s "$1" "$2"; }; }
+own $P/bin/docker /usr/local/bin/docker
+for p in docker-buildx docker-compose; do own $P/libexec/cli-plugins/$p /usr/local/lib/docker/cli-plugins/$p; done
+# dockerd and containerd look for this name alone, and without it run nested containers with no AppArmor profile
+own $P/libexec/apparmor_parser /sbin/apparmor_parser
+# what docker's profile includes, where it is there. Without its line `ptrace (readby)` docker exec is
+# refused here: in Incus's AppArmor namespace runc does not count as unconfined
+for d in abi abstractions tunables; do own $P/etc/apparmor.d/$d /etc/apparmor.d/$d; done
+
+$bb sh $P/ca.sh || say "the certificates are not all in place"
+
+user=${SEKIVM_USER:-1000}
+case $user in
+  *:*) group=${user#*:} ;;
+  *) group=$(awk -F: -v u="$user" '$3 == u { print $4; exit }' /etc/passwd 2>/dev/null); group=${group:-0} ;;   # as docker has it for a uid that the image does not know
+esac
+
+export PATH="$P/libexec:$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Incus sets container=lxc here (systemd keeps it from its services). dockerd and containerd take it for
+# 'no AppArmor' and would run nested containers unconfined
+unset container
+export XTABLES_LIBDIR=$P/lib/xtables SSL_CERT_FILE=$RUN/ca.crt
+log=$RUN/dockerd.log pid='' stop=''
+# SIGPWR: how Incus asks a container to stop
+trap 'stop=1; [ -z "$pid" ] || kill -TERM "$pid"' TERM INT PWR
+# dockerd's log keeps to its last few MB
+while sleep 60; do [ "$(stat -c %s $log)" -lt 4000000 ] || { cp $log $log.1; : > $log; }; done &
+while [ -z "$stop" ]; do
+  t=$(date +%s)
+  dockerd --config-file $P/etc/daemon.json --group "$group" >> $log 2>&1 &
+  pid=$!
+  # a signal ends wait, not dockerd
+  while kill -0 $pid 2>/dev/null; do wait $pid; done
+  pid=
+  [ -z "$stop" ] || break
+  say "dockerd ended after $(($(date +%s) - t)) s, starting it again: $(tail -n 1 $log | cut -c1-300)"
+  $bb sleep 3 & wait $!
+done
+say "stopped"

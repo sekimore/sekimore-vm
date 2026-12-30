@@ -4,7 +4,9 @@ builds it there), and the rows. Dot-sourced by accept-gw.ps1, which has the help
 #>
 # Agent-Files: each file of the agent's source, and its place next to the image script
 function Agent-Files {
-  $o = @(@{ From = (Join-Path $Repo 'image\zone\agent.sh'); To = 'agent.sh' })
+  $o = @(@{ From = (Join-Path $Repo 'image\zone\agent.sh'); To = 'agent.sh' },
+    @{ From = (Join-Path $Repo 'image\zone\layer.sh'); To = 'layer.sh' })
+  $o += @(Get-ChildItem -File (Join-Path $Repo 'image\zone\layer') | Sort-Object Name | ForEach-Object { @{ From = $_.FullName; To = "layer/$($_.Name)" } })
   foreach ($c in @('proto', 'guest-agent')) {
     $o += @(Get-ChildItem -File (Join-Path $Repo "crates\$c\src\*.rs") | Sort-Object Name | ForEach-Object { @{ From = $_.FullName; To = "agent/$c/$($_.Name)" } })
   }
