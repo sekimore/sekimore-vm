@@ -122,6 +122,28 @@ function Ctr([string]$name) {
   return $v
 }
 function Oneline([string]$s) { return ($s -replace "`r?`n", ', ') }
+# Zones-Rows: guest\zones-check.sh in the zone VM as a unit (it takes minutes), polled; its rows as
+# zones.<step>. $expect: the rows it must print; one that is missing is a FAIL.
+function Zones-Rows([string]$what, [string]$argv, [string[]]$expect, [int]$timeout) {
+  $f = "/run/sekivm-zones-$what.txt"
+  $s = Ex 'zone' "rm -f $f; systemd-run --quiet --collect --unit=sekivm-zones-$what -p StandardOutput=file:$f -p StandardError=file:$f.err bash $Guest/zones-check.sh $what $argv" 20
+  if ($s.Code -ne 0) { Row "zones.$what" 'FAIL' "could not start zones-check.sh: $($s.Out)"; return }
+  $end = (Get-Date).AddSeconds($timeout)
+  do {
+    Start-Sleep -Seconds 5
+    $st = (Ex 'zone' "systemctl is-active sekivm-zones-$what.service" 10).Out
+  } while ($st -match '^(active|activating)' -and (Get-Date) -lt $end)
+  $null = Ex 'zone' "systemctl stop sekivm-zones-$what.service" 30
+  $o = (Ex 'zone' "cat $f" 20).Out
+  $got = @{}
+  foreach ($line in ($o -split "`r?`n")) {
+    if ($line -match '^ROW (\S+) (PASS|FAIL|INFO) (.*)$') { $k = $Matches[1]; $got[$k] = $true; Row "zones.$k" $Matches[2] $Matches[3] }
+  }
+  $err = (Ex 'zone' "tail -n 5 $f.err" 10).Out
+  foreach ($k in $expect) {
+    if (-not $got.ContainsKey($k)) { Row "zones.$k" 'FAIL' "not checked: zones-check.sh $what printed no such row ($(if ($o -match '(^|\n)DONE') { 'it ended' } else { "it did not end within ${timeout}s" })): $(Oneline $err)" }
+  }
+}
 # Verdict: an attack row is FAIL when its frames did not reach the tenant's lan0 (no guard counter
 # moved: "nothing changed" would prove nothing) or when it changed something
 function Verdict([string]$step, [bool]$effect, [int]$delta, [string]$detail) {
@@ -298,6 +320,9 @@ try {
   $e += Push-File $zs (Join-Path $Here 'guest\zone.sh') "$Guest/zone.sh" '0755'
   $e += Push-File $zs (Join-Path $Here 'guest\probe.py') "$Guest/probe.py" '0755'
   $e += Push-File $zs (Join-Path $Repo 'spike\vz-wiring\guest\wire\wire-attack.py') "$Guest/wire-attack.py" '0755'
+  $e += Push-File $zs (Join-Path $Here 'guest\vsock-probe.py') "$Guest/vsock-probe.py" '0755'
+  $e += Push-File $zs (Join-Path $Here 'guest\zones-check.sh') "$Guest/zones-check.sh" '0755'
+  $e += Push-File $zs (Join-Path $Repo 'spike\vz-wiring\guest\onevm\zone-lib.sh') "$Guest/zone-lib.sh" '0755'
   $e += Push-File $gs (Join-Path $Here 'guest\gw.sh') "$Guest/gw.sh" '0755'
   $e += Push-File $gs (Join-Path $Repo 'spike\vz-wiring\guest\wire\wire-attack.py') "$Guest/wire-attack.py" '0755'
   $e = @($e | Where-Object { $_ })
@@ -466,8 +491,20 @@ try {
   $ok = (Kv $l 'active') -eq 'active' -and (Kv $l 'log') -match 'reloaded tenants=2 failed=0' -and $h -match '^ok [23]\d\d'
   Row 'gw.systemd.reload' $(if ($ok) { 'PASS' } else { 'FAIL' }) "systemctl reload: $l; sandbox: $h"
 
+  # --- the two containers: each other, the zone VM, docker, /work, vsock, limits; then their restarts ----------
+  Zones-Rows 'checks' "$AllowHost $TrustedOnlyHost $DeniedHost" @('sandbox.unprivileged', 'trusted.unprivileged', 'idmap', 'escape.uid-to-trusted-rootfs',
+    'vm.no-wire', 'vm.no-bridge', 'sandbox.wire', 'trusted.wire', 'sandbox.to-trusted-wire', 'escape.nic',
+    'sandbox.dind.storage', 'sandbox.dind.run', 'sandbox.dind.dns', 'trusted.dind.storage', 'trusted.dind.run', 'trusted.dind.dns', 'gw.by-wire.nested',
+    'nested.sandbox.inside', 'nested.trusted.inside', 'nested.processes', 'nested.sandbox.pid-host', 'nested.sandbox.root-mount',
+    'sandbox.vsock', 'trusted.vsock', 'sandbox.vsock.dev', 'sandbox.vsock.nested.privileged', 'sandbox.vsock.nested.unconfined', 'sandbox.vsock.nested.hostns',
+    'sandbox.confined', 'sandbox.incus-api', 'trusted.confined', 'trusted.incus-api', 'escape.kernel', 'sandbox.sees-trusted', 'escape.paths',
+    'sandbox.work', 'trusted.work', 'work.owner', 'escape.suid-in-work', 'work.remount', 'escape.mknod', 'escape.work-mount', 'work.git', 'work.nested-root-files',
+    'escape.pids', 'escape.hog', 'escape.disk-full', 'vm.memory') 1200
+  Zones-Rows 'restarts' $AllowHost @('restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.incusd') 900
+
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()
+  $wa0 = Zn "wire $SB"; $wb0 = Zn "wire $TR"
   for ($round = 1; $round -le $RestartRounds; $round++) {
     $w = Zn "watch $SB $AllowHost $ip"
     Start-Sleep -Seconds 2
@@ -506,6 +543,14 @@ try {
     $med = Median $totals
     Row 'gw.restart.time' 'INFO' ('median {0:N1}s over {1} rounds ({2}); target about 5 s (Issue #62)' -f $med, $totals.Count, (($totals | ForEach-Object { '{0:N1}s' -f $_ }) -join ', '))
   } else { Row 'gw.restart.time' 'FAIL' 'no round measured' }
+  # the zone side of those restarts: the forwarders redialled, and nothing in the containers changed
+  $wa1 = Zn "wire $SB"; $wb1 = Zn "wire $TR"
+  $same = $true
+  foreach ($pr in @(@($wa0, $wa1), @($wb0, $wb1))) {
+    if ((Kv $pr[1] 'state') -ne 'connected' -or (Kv $pr[0] 'fwd-pid') -notmatch '^[1-9]' -or (Kv $pr[0] 'fwd-pid') -ne (Kv $pr[1] 'fwd-pid') -or
+      -not (Kv $pr[0] 'eth0') -or (Kv $pr[0] 'eth0') -ne (Kv $pr[1] 'eth0') -or [int](Kv $pr[1] 'connects') -lt [int](Kv $pr[0] 'connects') + $totals.Count) { $same = $false }
+  }
+  Row 'zones.wire.gw-restart' $(if ($same -and $totals.Count -gt 0) { 'PASS' } else { 'FAIL' }) "after $($totals.Count) restarts of the gw VM each forwarder is the same process, connected again, and eth0 the same: sandbox $wa0 -> $wa1; trusted $wb0 -> $wb1"
   # after the VM restarts: a fresh boot of the gateway, its tenants created anew
   Systemd-Row 'gw.systemd.boot' 'after the gw VM restarts, the service again under systemd'
   $h = Zn "https $SB $AllowHost $ip" 30
@@ -515,6 +560,25 @@ try {
   $badFrames = 0
   foreach ($w in $st.wires) { $badFrames += $w.bad[0] + $w.bad[1] }
   Row 'relay.bad-frames' $(if ($badFrames -eq 0) { 'PASS' } else { 'FAIL' }) "malformed frames on both wires: $badFrames"
+
+  # --- the zone VM boots again from its disk: the containers come back on their wires by themselves ------------
+  $r = Svm @('down')
+  $t0 = Get-Date
+  $r2 = Svm @('up')
+  $rd = if ($r2.Code -eq 0) { Zn 'ready' 110 } else { "up: $($r2.Out)" }
+  $h = ''; $h2 = ''
+  for ($i = 0; $i -lt 30; $i++) {
+    $h = Zn "https $SB $AllowHost $ip" 30; $h2 = Zn "https $TR $AllowHost $ip" 30
+    if ($h -match '^ok [23]\d\d' -and $h2 -match '^ok [23]\d\d') { break }
+    Start-Sleep -Seconds 1
+  }
+  $secs = [int]((Get-Date) - $t0).TotalSeconds
+  $wa2 = Zn "wire $SB"; $wb2 = Zn "wire $TR"
+  # MAC, MTU, address and route; the interface's index is a new boot's
+  $e1 = ((Kv $wa1 'eth0') -replace '^\d+ ', '') + '; ' + ((Kv $wb1 'eth0') -replace '^\d+ ', '')
+  $e2 = ((Kv $wa2 'eth0') -replace '^\d+ ', '') + '; ' + ((Kv $wb2 'eth0') -replace '^\d+ ', '')
+  $ok = $r.Code -eq 0 -and $rd -eq 'ok' -and $h -match '^ok [23]\d\d' -and $h2 -match '^ok [23]\d\d' -and $e1 -eq $e2
+  Row 'zones.reboot' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up: containers $rd, sandbox $h, trusted $h2, ${secs}s after up began; eth0 $(if ($e1 -eq $e2) { "the same: $e2" } else { "$e1 -> $e2" })"
 
   # --- down ------------------------------------------------------------------------------------------------
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId })

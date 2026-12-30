@@ -7,7 +7,7 @@
 #   - each with its own uid range (security.idmap.isolated), nesting for its own dockerd (DinD),
 #     no guest API, limits on memory, CPU, processes and its root's size (a btrfs pool's quota)
 #   - /srv/work at /work in both, idmapped (shift), from a nosuid,nodev mount of the VM: the flags
-#     come with the bind mount and are locked in the containers' user namespaces
+#     come with the bind mount
 #   - AF_VSOCK denied: Incus's generated seccomp policy plus two rules (raw.seccomp); nested
 #     containers inherit it. io_uring goes with it: it makes sockets past seccomp
 #   - everything a container needs at start is its config, not set at run time: its wire's TAP as
@@ -98,7 +98,7 @@ rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
-  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,apparmor,python3,busybox-static \
+  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
@@ -277,7 +277,7 @@ EOF
   fi
   case ,$wk, in *,nosuid,*nodev,*|*,nodev,*nosuid,*) ;; *) fail "/work in $name: $wk (want nosuid,nodev)" ;; esac
   case $v in *'Address family not supported'*) ;; *) fail "socket(AF_VSOCK) in $name: '$v' (want EAFNOSUPPORT)" ;; esac
-  [ -n "$ok" ] || fail "dockerd in $name did not answer: $(incus exec "$name" -- journalctl -u docker -n 3 --no-pager 2>&1 | tr '\n' ' ' | cut -c1-200)"
+  [ -n "$ok" ] || fail "dockerd in $name did not answer: $(incus exec "$name" -- docker info 2>&1 | tail -n 1 | cut -c1-120); $(incus exec "$name" -- journalctl -u docker -n 3 --no-pager 2>&1 | tr '\n' ' ' | cut -c1-200)"
   incus stop "$name" --timeout 30 </dev/null >/dev/null 2>&1 || incus stop -f "$name" </dev/null
   # stopped: the TAP is back in the VM, down
   ip -o link show dev "wire-$w" 2>/dev/null | grep -q 'state DOWN' || fail "wire-$w after $name stopped: '$(ip -o link show dev "wire-$w" 2>&1)'"
