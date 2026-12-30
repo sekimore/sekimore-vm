@@ -16,7 +16,8 @@
 #     its wire's eth0 with address and default route (raw.lxc), and /etc/resolv.conf in its root
 #     before its first start, so its dockerd starts with the gateway as DNS
 # Disk: the pools and /work are loop files whose sizes, with a reserve for the VM, fit on the disk
-# (disk-room.sh). So none of them can take the space of another, or the VM's.
+# (disk-room.sh). So none of them can take the space of another, or the VM's. A container that filled
+# its pool may not start again (Incus writes there at each start): pool-spare.sh lends it the rest.
 # eth0 is a persistent TAP made inside the container's network namespace at each start,
 # before its init runs, and it ends with that namespace. It is never in the VM's: nothing the
 # container's root did to it (a name, a qdisc, an address) comes back to the VM or to the next
@@ -41,8 +42,9 @@ t0=$(date +%s)
 # the containers: name, wire, n (10.100.n.0/24); memory, CPUs, processes, root size
 CONTAINERS="sandbox:a:1 trusted:b:2"
 CT_MEM=768MiB CT_CPUS=2 CT_PROCS=2000 CT_DISK=3GiB
-# a pool: the root, the image it starts from and btrfs's own; /work; what stays free for the VM
-POOL_MIB=4096 WORK_MIB=4096 RESERVE_MIB=2048
+# a pool: the root, the image it starts from and btrfs's own; what of it the container does not get
+# (pool-spare.sh); /work; what stays free for the VM
+POOL_MIB=4096 SPARE_MIB=256 WORK_MIB=4096 RESERVE_MIB=2048
 # AF_VSOCK, by which a container could reach the other wire's relay on the host. AppArmor judges
 # where the kernel makes the socket. seccomp alone is not enough: it does not see io_uring's
 # IORING_OP_SOCKET, and LXC drops the rule for x86's 32-bit calls without a word (libseccomp has
@@ -96,6 +98,8 @@ for c in $CONTAINERS; do
   name=${c%%:*}
   incus storage show "$name" >/dev/null 2>&1 || incus storage create "$name" btrfs size="${POOL_MIB}MiB" >/dev/null 2>/tmp/sekivm-pool.err \
     || fail "incus storage create $name btrfs: $(tail -n 1 /tmp/sekivm-pool.err | cut -c1-160)"
+  btrfs filesystem resize "$(((POOL_MIB - SPARE_MIB) * 1048576))" "/var/lib/incus/storage-pools/$name" >/dev/null 2>/tmp/sekivm-pool.err \
+    || fail "keeping $SPARE_MIB MiB of the pool $name back: $(tail -n 1 /tmp/sekivm-pool.err | cut -c1-160)"
 done
 t_incus=$(date +%s)
 
@@ -150,7 +154,7 @@ case ,$(findmnt -no OPTIONS /srv/work), in *,nosuid,*nodev,*|*,nodev,*nosuid,*) 
 rmdir /srv/work/lost+found 2>/dev/null
 chown 1000:1000 /srv/work
 
-echo "RESERVE_MIB=$RESERVE_MIB" > /etc/sekivm/disk.env
+printf 'RESERVE_MIB=%s\nSPARE_MIB=%s\nWORK_MIB=%s\n' "$RESERVE_MIB" "$SPARE_MIB" "$WORK_MIB" > /etc/sekivm/disk.env
 cat > /usr/local/lib/sekivm/disk-room.sh <<'EOF'
 #!/bin/bash
 # disk-room.sh [<MiB>]: what stays free on the VM's disk when each pool and /work is full to its
@@ -169,23 +173,57 @@ EOF
 cat > /usr/local/lib/sekivm/work-grow.sh <<'EOF'
 #!/bin/bash
 # work-grow.sh <MiB>: /work larger by that much, while the containers use it. It does not shrink.
+# Counted from the filesystem, not from its file: a run that was stopped half way leaves the file
+# larger than the filesystem, and this one then takes that part back into what it was asked for.
 set -eu
 case ${1:-} in ''|*[!0-9]*) echo "usage: work-grow.sh <MiB to add>" >&2; exit 2 ;; esac
 f=/var/lib/sekivm/work.img
 exec 9< "$f"; flock 9
-room=$(/usr/local/lib/sekivm/disk-room.sh "$1") || { echo "not enough disk to add $1 MiB:$room" >&2; exit 1; }
 dev=$(findmnt -no SOURCE /srv/work)
-truncate -s "+$1M" "$f"
+fs=$(dumpe2fs -h "$dev" 2>/dev/null | awk '/^Block count:/ { n = $3 } /^Block size:/ { b = $3 } END { printf "%.0f", n * b }')
+[ "$fs" -gt 0 ] || { echo "cannot read the size of the filesystem on $dev" >&2; exit 1; }
+size=$((fs + $1 * 1048576))
+room=$(/usr/local/lib/sekivm/disk-room.sh $(((size - $(stat -c %s "$f")) / 1048576))) || { echo "not enough disk to add $1 MiB:$room" >&2; exit 1; }
+truncate -s "$size" "$f"
 losetup -c "$dev"
 resize2fs "$dev" >/dev/null 2>&1 || { echo "resize2fs $dev failed; /work keeps its size" >&2; exit 1; }
 echo "/work: $(df -BM --output=size /srv/work | tail -n 1 | tr -d ' '); $room"
 EOF
-chmod 0755 /usr/local/lib/sekivm/disk-room.sh /usr/local/lib/sekivm/work-grow.sh
+cat > /usr/local/lib/sekivm/pool-spare.sh <<'EOF'
+#!/bin/bash
+# pool-spare.sh <container> open|close: the part of its pool that the container does not get.
+# open: lends it, so that a container whose pool is full starts again and files can be deleted in it.
+# close: takes it back; fails while the container still needs it.
+set -eu
+c=${1:-} img=/var/lib/incus/disks/${1:-}.img pool=/var/lib/incus/storage-pools/${1:-}
+case $c:${2:-} in *[!a-z:]*|:*) false ;; *:open|*:close) [ -f "$img" ] ;; *) false ;; esac || { echo "usage: pool-spare.sh sandbox|trusted open|close" >&2; exit 2; }
+. /etc/sekivm/disk.env
+exec 9< "$img"; flock 9
+size=$(stat -c %s "$img")
+if [ "$2" = open ]; then
+  o=$(btrfs filesystem resize max "$pool" 2>&1) || { echo "$c's pool not opened: $o" >&2; exit 1; }
+  echo "$c's pool: all of its $((size / 1048576)) MiB; close it when files are deleted"
+  exit
+fi
+# deleted files give their space back a little later
+for _ in 1 2 3 4 5 6; do
+  btrfs filesystem sync "$pool" >/dev/null
+  if o=$(btrfs filesystem resize "$((size - SPARE_MIB * 1048576))" "$pool" 2>&1); then
+    echo "$c's pool: $((size / 1048576 - SPARE_MIB)) MiB, $SPARE_MIB MiB kept back"
+    exit
+  fi
+  sleep 5
+done
+echo "$c still needs the $SPARE_MIB MiB, delete files in it first: $(echo "$o" | grep -m 1 ERROR)" >&2
+exit 1
+EOF
+chmod 0755 /usr/local/lib/sekivm/disk-room.sh /usr/local/lib/sekivm/work-grow.sh /usr/local/lib/sekivm/pool-spare.sh
 
 # start_log <c>: why it did not start, into the log
 start_log() {
   { echo "== incus start $1"; cat /tmp/sekivm-start.err; echo "== incus info --show-log $1"
     incus info --show-log "$1" 2>&1 | tail -n 30
+    echo "== the hook"; journalctl -t sekivm-wire -n 5 --no-pager -o cat
     echo "== /run/incus/$1/lxc.conf"; grep -E '^lxc\.(net|hook|apparmor|seccomp|idmap|mount\.entry)' "/run/incus/$1/lxc.conf" 2>&1
   } >> /var/log/sekivm-zone-image.log
 }
@@ -226,7 +264,8 @@ for c in $CONTAINERS; do incus config set "${c%%:*}" raw.seccomp="$(cat /var/lib
 
 cat > /usr/local/lib/sekivm/confined.sh <<'EOF'
 #!/bin/sh
-# confined.sh <container> [<pid of its init>]: stops the container unless its init runs under Incus's
+# confined.sh <container> [<pid of its init>]: the second check, after the hook's (wire-ct.sh), of
+# what really runs: stops the container unless its init runs under Incus's
 # AppArmor profile, enforced, and a seccomp filter. Without AppArmor Incus only warns, and AppArmor
 # is all that keeps 32-bit calls and io_uring from AF_VSOCK. Waits for LXC to become the init (10 s).
 i=0
@@ -246,15 +285,28 @@ cat > /usr/local/lib/sekivm/wire-ct.sh <<'EOF'
 # wire-ct.sh down <wire>                            its stop hook
 # up: a new TAP as eth0 in the container's network namespace (of LXC_PID), configured, before its
 # init runs; a failure here fails the start. Both let go of the forwarder's old namespace.
+# Why a start is refused is in the journal (-t sekivm-wire): LXC drops what a hook prints.
 set -eu
 w=$2
+refuse() { logger -s -t sekivm-wire "$CT not started: $1"; exit 1; }
 . "/etc/sekivm/wire-$w.env"
 mkdir -p /run/sekivm
 rm -f "/run/sekivm/ct-$w"
 if [ "$1" = up ]; then
-  # no start at all without AppArmor (confined.sh judges the profile once the init runs)
-  grep -q "^incus-${CT}_<.*(enforce)" /sys/kernel/security/apparmor/profiles || { echo "wire-ct: no enforced AppArmor profile for $CT" >&2; exit 1; }
-  [ "$(readlink "/proc/$LXC_PID/ns/net")" != "$(readlink /proc/self/ns/net)" ] || { echo "wire-ct: $CT has no network namespace of its own" >&2; exit 1; }
+  # no start unless its init will be confined. The AppArmor profile: LXC switches to it with the exec
+  # of the init, and what is set for that cannot be read from here, so the last word of the config LXC
+  # was started with (raw.lxc comes after Incus's own line; a file included after it could say
+  # anything), and that profile loaded and enforced. seccomp: LXC has loaded the filter by now
+  aa=$(awk '{ k = $0; sub(/^[ \t]*/, "", k); sub(/[ \t]*=.*/, "", k) }
+    k == "lxc.apparmor.profile" { v = $0; sub(/^[^=]*=[ \t]*/, "", v); sub(/[ \t]*$/, "", v) }
+    k == "lxc.include" && v != "" { v = "from an included file" }
+    END { print v }' "/run/incus/$CT/lxc.conf")
+  sc=$(sed -n 's/^Seccomp:[^0-9]*//p' "/proc/$LXC_PID/status")
+  own=${aa%%//&*}
+  case $own in "incus-${CT}_<"*">") ;; *) refuse "its AppArmor profile is '${aa:-none}', not its own (seccomp mode ${sc:-none})" ;; esac
+  grep -qxF "$own (enforce)" /sys/kernel/security/apparmor/profiles || refuse "its AppArmor profile $own is not loaded and enforced"
+  [ "$sc" = 2 ] || refuse "no seccomp filter (mode ${sc:-none}; AppArmor '$aa')"
+  [ "$(readlink "/proc/$LXC_PID/ns/net")" != "$(readlink /proc/self/ns/net)" ] || refuse "it has no network namespace of its own"
   # shellcheck disable=SC2016 # expanded inside
   nsenter -t "$LXC_PID" -n sh -ec 'ip tuntap add dev eth0 mode tap
     ip link set dev eth0 address "$1" mtu "$2" up
