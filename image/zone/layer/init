@@ -52,6 +52,9 @@ case $user in
 esac
 
 export PATH=$P/libexec:$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Incus sets container=lxc here (systemd keeps it from its services). dockerd and containerd take it for
+# 'no AppArmor' and would run nested containers unconfined
+unset container
 export XTABLES_LIBDIR=$P/lib/xtables SSL_CERT_FILE=$RUN/ca.crt
 log=$RUN/dockerd.log pid='' stop=''
 # SIGPWR: how Incus asks a container to stop
