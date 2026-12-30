@@ -155,6 +155,20 @@ _n=$(ap_net); _s=$(svm status); _o=$(svm up); _c2=$?; _t=$(ap_tenants); _n2=$(ap
   && [ $_c2 = 0 ] && [ "$_t" = "$AP_CLOSED" ] && [ "$_n2" = "$AP_NONE" ]
 row rules.withdraw-failed "$(verdict_of $?)" "a withdrawal that does not reach the gateway: exit $_c, $_r; status: $_s; up closes: exit $_c2, $_t, $_n2"
 
+# a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
+# so, and nothing goes to the forge. No token is anywhere here
+printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}]}]\n' "$ALLOW" > "$AP_FILE"
+_r=$(svm approve accept --file "$AP_FILE" </dev/null); _r2=$(svm approve accept --file "$AP_FILE" --id "$(ap_id "$_r")"); _c=$?; _s=$(svm status)
+for _i in 1 2 3 4 5 6; do
+  _g=$(ex zone 'incus exec sandbox -- timeout 30 git -c http.sslVerify=false ls-remote https://github.com/sekimore/sekimore-vm.git; echo "exit $?"' 60)
+  _l=$(ex gw "journalctl -b --no-pager -o cat -u sekimore-gw | grep 'secret tenant=sandbox name=github' | tail -n 1" 20)
+  ap_has "$_l" 'on the host, run sekimore-vm login github' && break
+  sleep 5
+done
+[ $_c = 0 ] && ap_has "$_s" '^secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' \
+  && ap_has "$_g" 'sekimore-gw: ' && ap_has "$_g" '^exit 128' && ap_has "$_l" 'on the host, run sekimore-vm login github'
+row secrets.not-signed-in "$(verdict_of $?)" "rules with a forge and a secret nobody signed in for: approve exits $_c; status: $_s; git in sandbox: $_g; the gateway's log, attempt $_i: $_l"
+
 # over 200 KB: many commands of the control channel. The last line counts, so all of it got there
 "$PY" -c 'import sys; print("allow_domains:\n  - %s\n%s  - %s" % (sys.argv[1], ("# " + "x" * 97 + "\n") * 2100, sys.argv[2]))' "$ALLOW" "$DENIED" > "$AP_FILE"
 _r=$(svm approve accept --file "$AP_FILE" </dev/null); ID=$(ap_id "$_r"); SHORT=$(printf %.12s "$ID")
