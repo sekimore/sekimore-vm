@@ -3,7 +3,8 @@
 # the container, instead of the one before; without the file, none of ours is. By the image's own
 # command for it; an image without one gets a marked part at the end of the usual file.
 # init runs it at each start; run it again when the file has come or changed, at any time. A dockerd
-# that runs does not take a new one from this: Go reads the authorities once.
+# that runs does not take a new one from this, only after a restart. What it reads at each pull is
+# /etc/docker/certs.d/<registry>/ca.crt: the way for a gateway that ends TLS for registries; today's does not.
 # Also for our own image, which has no layer but its own busybox: sh ca.sh
 P=/opt/sekimore
 bb=$P/libexec/busybox; [ -x $bb ] || bb=busybox
