@@ -514,6 +514,8 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
 enter_rows
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
+# shellcheck source=SCRIPTDIR/kernel.sh
+. "$HERE/kernel.sh"
 # shellcheck source=SCRIPTDIR/approve.sh
 . "$HERE/approve.sh"
 
