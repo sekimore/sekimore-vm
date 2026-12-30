@@ -32,7 +32,9 @@ ROWS=$R/rows.txt
 META=$R/meta.txt
 NOTES=$R/notes.md
 : > "$ROWS"; : > "$META"; : > "$NOTES"
-exec > >(tee -a "$R/run.log") 2>&1
+# Ctrl-C goes to every process of the terminal, so also to this tee. It must outlive the script:
+# without it the first echo of finish ends the script (SIGPIPE), and the VMs stay up
+exec > >(trap '' INT TERM HUP PIPE; exec tee -a "$R/run.log") 2>&1
 
 note() { echo "== $*"; }
 row() { # step result detail
@@ -95,12 +97,16 @@ OTHER_USER=
 
 PROV_PIDS=
 FINISHED=0
+DOWN_FAILED=0
 finish() {
   _rc=$1
   FINISHED=1
+  trap '' INT TERM HUP PIPE   # a second Ctrl-C does not cut this short
   for p in $PROV_PIDS $LISTEN_PID; do kill -9 "$p" 2>/dev/null; done
   # a run that stopped half-way leaves no VM either. Only this script's daemon, not the user's own
-  [ -n "${SVM:-}" ] && [ "${SEKIMORE_VM_HOME:-}" = "$VMHOME" ] && "$SVM" down >/dev/null 2>&1
+  if [ -n "${SVM:-}" ] && [ "${SEKIMORE_VM_HOME:-}" = "$VMHOME" ]; then
+    _o=$(svm down) || { DOWN_FAILED=1; row cleanup.down FAIL "sekimore-vm down failed, so VMs may still run and the disks are kept: $_o"; }
+  fi
   for vm in $VMS; do
     cp "$VMHOME/log/$vm-com1.log" "$R/$vm-com1.log" 2>/dev/null
     cp "$VMHOME/log/$vm-vfkit.err" "$R/$vm-vfkit.err" 2>/dev/null
@@ -125,7 +131,7 @@ finish() {
   grep -q '^[^ ]* FAIL' "$ROWS" && _rc=1
   exit "$_rc"
 }
-trap 'echo "interrupted"; row run FAIL "interrupted"; finish 1' INT TERM
+trap 'echo "interrupted"; row run FAIL "interrupted"; finish 1' INT TERM HUP
 # any other early exit (set -u, a failed command in a subshell that ended the script) still
 # writes summary.md, with the end of the log: the run on the self-hosted Mac shows nothing else
 on_exit() {

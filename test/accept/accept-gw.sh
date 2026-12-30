@@ -129,10 +129,11 @@ zones_rows() {
   done
 }
 
-# the disks go with the run when asked to: also after a failure
-at_finish() { [ "$REMOVE_DISKS" = 0 ] || rm -rf "${DISKS:?}"; }
+# the disks go with the run when asked to: also after a failure, but not from under a VM
+at_finish() { [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; }
 
 assert_host
+row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only); not here yet (Issue #79): gw.boot.held, .mismatch, .uefi, .no-modules, .time.*, gw.restart.*, zones.wire.gw-restart, gw.systemd.boot, zones.a.after-restart, gw.records.restart"
 init_kit
 GW_PIN=$REPO/third_party/sekimore-gw/pin.json
 GW_COMMIT=$(pin_get "$GW_PIN" 'p["commit"]')
