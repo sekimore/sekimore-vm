@@ -126,27 +126,44 @@ fn a_look_at_the_noticed_places_finds_the_same() {
     let mut told = std::collections::BTreeMap::new();
     // another one tries other changes
     let seed = std::env::var("SEKIMORE_SYNC_TEST_SEED").map_or(0, |s| s.parse().unwrap());
-    let (mut some, mut all) = (0, 0);
+    let (mut some, mut all, mut late) = (0, 0, 0);
     let rounds = if cfg!(target_os = "linux") { 400 } else { 60 };
     for round in 0..rounds {
-        let delta = tree.scan(&exclude, LIMITS, &mut watch, round == 0, &mut || {
-            some += u64::from(round > 0);
-            Ok(())
-        });
-        let delta = delta.unwrap();
-        delta
-            .gone
-            .iter()
-            .for_each(|p| assert!(told.remove(p).is_some(), "{round}: {p}"));
-        told.extend(delta.set);
         other
             .scan(&exclude, LIMITS, &mut Watch::default(), true, &mut || {
                 all += u64::from(round > 0);
                 Ok(())
             })
             .unwrap();
-        assert_eq!(tree.entries(), other.entries(), "round {round}");
-        assert_eq!(&told, other.entries(), "round {round}");
+        // A busy machine gives a notice late: then another look by the notices alone finds the
+        // change. One that is missing is not made up for by any number of them.
+        let began = Instant::now();
+        loop {
+            let delta = tree.scan(&exclude, LIMITS, &mut watch, false, &mut || {
+                some += u64::from(round > 0);
+                Ok(())
+            });
+            let delta = delta.unwrap();
+            delta
+                .gone
+                .iter()
+                .for_each(|p| assert!(told.remove(p).is_some(), "{round}: {p}"));
+            told.extend(delta.set);
+            assert_eq!(&told, tree.entries(), "round {round}");
+            if tree.entries() == other.entries() {
+                break;
+            }
+            late += 1;
+            if began.elapsed() > Duration::from_secs(20) {
+                assert_eq!(tree.entries(), other.entries(), "round {round}: no notice");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if round % 20 == 19 {
+            let d = tree.scan(&exclude, LIMITS, &mut watch, true, &mut || Ok(()));
+            let d = d.unwrap();
+            assert!(d.set.is_empty() && d.gone.is_empty(), "{d:?}");
+        }
         if !watch.ok() {
             eprintln!("not run: this file system gives no notices");
             return;
@@ -182,5 +199,6 @@ fn a_look_at_the_noticed_places_finds_the_same() {
             assert!(t.elapsed() < Duration::from_secs(20));
         }
     }
+    println!("looks that came before their notice: {late}");
     assert!(some * 2 < all, "{some} names looked at, {all} are there");
 }

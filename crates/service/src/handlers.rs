@@ -78,6 +78,8 @@ mod tests {
                 ctl: false,
                 boot: None,
                 kernel: None,
+                newer_kernel: None,
+                kernel_checked: None,
                 error: None,
                 disk: String::new(),
                 console: String::new(),
