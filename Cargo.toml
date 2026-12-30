@@ -16,8 +16,11 @@ sekimore-vm-guest-agent = { path = "crates/guest-agent" }
 sekimore-vm-proto = { path = "crates/proto" }
 sekimore-vm-service = { path = "crates/service" }
 sekimore-vm-vmm = { path = "crates/vmm" }
+# the same filter as in the gateway, from the same source: move both together
+sekimore-gw-signing = { git = "https://github.com/sekimore/sekimore-gw", rev = "64c3d5af59bd1cd488b6b366abedab64f14c74e6" }
 httparse = "1.10"
 libc = "0.2"
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

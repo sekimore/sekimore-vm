@@ -48,6 +48,24 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+## Signed commits
+
+Not usable yet: the gw VM's part, in its image and in sekimore-gw, is still to come.
+
+A zone can have git sign commits and tags with your SSH key, which stays in your ssh-agent. It is
+off until you name the key when the daemon starts:
+
+```
+ssh-keygen -lf ~/.ssh/id_ed25519.pub    # the fingerprint, SHA256:...
+SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
+```
+
+- Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
+- Only signatures of git with this one key: no login, no other key, no list of them.
+- Nobody sees what is signed, only its hash. Code in the zone can have any commit or tag signed in
+  your name. Best use a key for this alone; `ssh-add -c` has the agent ask you each time.
+- `log/daemon.log` has a line with the hash for each signature.
+
 ## Spikes
 
 - [spike/wiring](spike/wiring/) — one gateway per wire, emulated with containers on Linux

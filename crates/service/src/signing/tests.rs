@@ -1,0 +1,437 @@
+use std::net::Shutdown;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Mutex;
+
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use sekimore_vm_api::Status;
+use sekimore_vm_proto::enter::ToHost;
+
+use super::*;
+use crate::sock::{Listener, Stream};
+
+const LIST: &[u8] = &[11];
+
+fn pair() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap()
+}
+
+fn key() -> Vec<u8> {
+    [framed(b"ssh-ed25519"), framed(pair().public_key().as_ref())].concat()
+}
+
+/// A request to sign a git object whose hash is `n` over and over.
+fn sign(n: u8) -> Vec<u8> {
+    let data = [
+        b"SSHSIG".to_vec(),
+        framed(b"git"),
+        framed(b""),
+        framed(b"sha512"),
+        framed(&[n; 64]),
+    ]
+    .concat();
+    [vec![13], framed(&key()), framed(&data), vec![0; 4]].concat()
+}
+
+/// What an honest agent answers to it.
+fn signature(request: &[u8]) -> Vec<u8> {
+    let data = &request[1 + 4 + key().len() + 4..request.len() - 4];
+    let s = [framed(b"ssh-ed25519"), framed(pair().sign(data).as_ref())].concat();
+    [vec![14], framed(&s)].concat()
+}
+
+/// A short name: a socket's path has little room.
+fn name() -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("svm-sg-{}-{n}", std::process::id()))
+}
+
+/// The two ends of a connection.
+fn connection() -> (Stream, Stream) {
+    let p = name();
+    let l = Listener::bind(&p).unwrap();
+    let a = Stream::connect(&p).unwrap();
+    let b = l.accept().unwrap().0;
+    let _ = std::fs::remove_file(&p);
+    (a, b)
+}
+
+/// An agent of the person: `answer` gets the number of the request and the request; without an
+/// answer it closes the connection. It serves connections side by side.
+struct Agent {
+    path: PathBuf,
+    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Agent {
+    fn new(answer: impl Fn(usize, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static) -> Agent {
+        let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let (s, answer) = (seen.clone(), Arc::new(answer));
+        let path = listen(move |mut c| {
+            while let Ok(m) = receive(&mut c, MAX_REQUEST) {
+                let n = {
+                    let mut s = s.lock().unwrap();
+                    s.push(m.clone());
+                    s.len()
+                };
+                let Some(a) = answer(n, &m) else { return };
+                let _ = c.write_all(&framed(&a));
+            }
+        });
+        Agent { path, seen }
+    }
+
+    fn honest() -> Agent {
+        Agent::new(|_, m| Some(signature(m)))
+    }
+
+    fn seen(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    fn signer(&self, answer: Duration) -> Signer {
+        Signer::new(Fingerprint::of(&key()), Some(self.path.clone()), answer)
+    }
+}
+
+trait Both: Read + Write {}
+impl<T: Read + Write> Both for T {}
+
+#[cfg(unix)]
+fn listen(serve: impl Fn(&mut dyn Both) + Send + Sync + 'static) -> PathBuf {
+    let path = name();
+    let l = Listener::bind(&path).unwrap();
+    let serve = Arc::new(serve);
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let serve = serve.clone();
+            std::thread::spawn(move || serve(&mut c.unwrap()));
+        }
+    });
+    path
+}
+
+/// A named pipe, as the agent of Windows has it.
+#[cfg(windows)]
+fn listen(serve: impl Fn(&mut dyn Both) + Send + Sync + 'static) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW};
+    let path = PathBuf::from(format!(
+        r"\\.\pipe\{}",
+        name().file_name().unwrap().to_string_lossy()
+    ));
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` ends with a NUL and lives through the call; no security attributes.
+    let create = move || unsafe {
+        let h = CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            0,
+            255,
+            65536,
+            65536,
+            0,
+            std::ptr::null(),
+        );
+        assert_ne!(h, INVALID_HANDLE_VALUE);
+        std::fs::File::from_raw_handle(h)
+    };
+    let serve = Arc::new(serve);
+    let mut next = create();
+    std::thread::spawn(move || loop {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the handle is `next`'s and open. A client that came first is an error here, and
+        // connected all the same.
+        unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) };
+        let mut c = std::mem::replace(&mut next, create());
+        let serve = serve.clone();
+        std::thread::spawn(move || {
+            serve(&mut c);
+            // what the client has not read yet would be lost
+            let _ = c.sync_all();
+        });
+    });
+    path
+}
+
+/// The gateway's end of a stream that `signer` serves. The signer comes back when it ended.
+fn served(mut signer: Signer) -> (Stream, std::thread::JoinHandle<(Signer, io::Error)>) {
+    let (gateway, host) = connection();
+    gateway
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let t = std::thread::spawn(move || {
+        let e = signer.serve(&host);
+        let _ = host.shutdown(Shutdown::Both);
+        (signer, e)
+    });
+    (gateway, t)
+}
+
+fn ask(gateway: &mut Stream, m: &[u8]) -> Vec<u8> {
+    gateway.write_all(&framed(m)).unwrap();
+    receive(gateway, MAX_REPLY).unwrap()
+}
+
+#[test]
+fn a_request_in_single_bytes_is_answered() {
+    let a = Agent::honest();
+    let (mut g, _t) = served(a.signer(ANSWER));
+    for b in framed(&sign(1)) {
+        g.write_all(&[b]).unwrap();
+        g.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(receive(&mut g, MAX_REPLY).unwrap(), signature(&sign(1)));
+}
+
+#[test]
+fn requests_sent_at_once_are_answered_one_by_one_in_their_order() {
+    let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (n, m) = (now.clone(), most.clone());
+    let a = Agent::new(move |_, r| {
+        m.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        n.fetch_sub(1, Ordering::SeqCst);
+        Some(signature(r))
+    });
+    let (mut g, _t) = served(a.signer(ANSWER));
+    // a refused one among them keeps its place
+    let all: Vec<Vec<u8>> = (0..20)
+        .map(|n| if n == 7 { vec![19] } else { sign(n) })
+        .collect();
+    let bytes: Vec<u8> = all.iter().flat_map(|m| framed(m)).collect();
+    g.write_all(&bytes).unwrap();
+    for (n, m) in all.iter().enumerate() {
+        let want = if n == 7 {
+            REFUSAL.to_vec()
+        } else {
+            signature(m)
+        };
+        assert_eq!(receive(&mut g, MAX_REPLY).unwrap(), want, "request {n}");
+    }
+    assert_eq!((most.load(Ordering::SeqCst), a.seen()), (1, 19));
+}
+
+#[test]
+fn what_is_not_permitted_never_reaches_the_agent() {
+    let a = Agent::honest();
+    let (mut g, _t) = served(a.signer(ANSWER));
+    // a login: no SSHSIG in front
+    let login = [vec![13], framed(&key()), framed(&[1; 99]), vec![0; 4]].concat();
+    let mut file = sign(1);
+    let at = file.windows(3).position(|w| w == b"git").unwrap();
+    file[at..at + 3].copy_from_slice(b"fil");
+    let mut other_key = sign(1);
+    other_key[30] ^= 1;
+    for m in [&login[..], &file, &other_key, &[19], &[27, 0, 0, 0, 0]] {
+        assert_eq!(ask(&mut g, m), REFUSAL);
+    }
+    assert_eq!(a.seen(), 0);
+    assert_eq!(ask(&mut g, &sign(1)), signature(&sign(1)), "control");
+}
+
+#[test]
+fn a_length_that_cannot_be_ends_the_stream() {
+    for bad in [vec![0; 4], vec![255; 4], vec![0, 0, 16, 1]] {
+        let a = Agent::honest();
+        let (mut g, t) = served(a.signer(ANSWER));
+        g.write_all(&bad).unwrap();
+        let (_, e) = t.join().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(receive(&mut g, MAX_REPLY).is_err());
+    }
+}
+
+#[test]
+fn the_late_answer_to_a_request_given_up_goes_nowhere() {
+    let go = Arc::new(AtomicBool::new(false));
+    let g2 = go.clone();
+    let a = Agent::new(move |n, m| {
+        while n == 1 && !g2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Some(signature(m))
+    });
+    let (mut g, _t) = served(a.signer(Duration::from_millis(200)));
+    let t = Instant::now();
+    assert_eq!(ask(&mut g, &sign(1)), REFUSAL);
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // no second question while the person may still sit before the first
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(ask(&mut g, &sign(2)), REFUSAL);
+    assert_eq!(ask(&mut g, LIST), REFUSAL);
+    assert_eq!(a.seen(), 1);
+    // the agent answers the first at last
+    go.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(ask(&mut g, &sign(3)), signature(&sign(3)));
+}
+
+#[test]
+fn an_agent_that_answers_something_else_gets_no_signature_out() {
+    for answer in [
+        None,
+        Some(vec![]),
+        Some(vec![14]),
+        Some(signature(&sign(9))),
+        Some(vec![0; MAX_REPLY + 1]),
+    ] {
+        let a = Agent::new(move |_, _| answer.clone());
+        let (mut g, _t) = served(a.signer(ANSWER));
+        assert_eq!(ask(&mut g, &sign(1)), REFUSAL);
+    }
+}
+
+#[test]
+fn a_person_who_says_no_is_not_asked_again_at_once() {
+    let a = Agent::new(|n, m| Some(if n == 1 { vec![5] } else { signature(m) }));
+    let (mut g, _t) = served(a.signer(ANSWER));
+    for _ in 0..50 {
+        assert_eq!(ask(&mut g, &sign(1)), REFUSAL);
+    }
+    assert_eq!(a.seen(), 1, "one question for 50 requests");
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(ask(&mut g, &sign(1)), signature(&sign(1)));
+}
+
+#[test]
+fn the_pause_doubles_up_to_a_minute_and_ends_with_a_signature() {
+    let a = Agent::new(|n, m| Some(if n <= 8 { vec![5] } else { signature(m) }));
+    let mut s = a.signer(ANSWER);
+    let mut pauses = vec![];
+    for _ in 0..8 {
+        s.resume = Instant::now();
+        assert!(s.answer(&sign(1)).is_err());
+        pauses.push(s.pause.as_secs());
+    }
+    assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60]);
+    s.resume = Instant::now();
+    assert!(s.answer(&sign(1)).is_ok());
+    assert_eq!(s.pause, Duration::ZERO);
+}
+
+#[test]
+fn without_an_agent_every_request_is_refused() {
+    let nowhere = if cfg!(windows) {
+        PathBuf::from(r"\\.\pipe\svm-none")
+    } else {
+        name()
+    };
+    for agent in [None, Some(nowhere)] {
+        let (mut g, _t) = served(Signer::new(Fingerprint::of(&key()), agent, ANSWER));
+        assert_eq!(ask(&mut g, LIST), REFUSAL);
+        assert_eq!(ask(&mut g, &sign(1)), REFUSAL);
+    }
+}
+
+#[test]
+fn a_flood_is_slowed_to_the_rate() {
+    let t = Instant::now();
+    let mut p = Pace { full: t };
+    for n in 0..BURST {
+        assert_eq!(p.take(t), Duration::ZERO, "{n}");
+    }
+    assert_eq!(p.take(t), Duration::from_millis(100));
+    assert_eq!(p.take(t), Duration::from_millis(200));
+    // a pause gives back what the time is worth, and never more than the burst
+    let later = t + Duration::from_secs(3600);
+    for _ in 0..BURST {
+        assert_eq!(p.take(later), Duration::ZERO);
+    }
+    assert!(p.take(later) > Duration::ZERO);
+}
+
+#[test]
+fn only_a_pipe_is_an_agent_on_windows() {
+    let var = |s: &str| agent_path(Some(PathBuf::from(s)));
+    if cfg!(windows) {
+        let default = Some(PathBuf::from(r"\\.\pipe\openssh-ssh-agent"));
+        assert_eq!(agent_path(None), default);
+        assert_eq!(var("/tmp/ssh-x/agent.1"), default);
+        assert_eq!(
+            var(r"\\.\pipe\other"),
+            Some(PathBuf::from(r"\\.\pipe\other"))
+        );
+    } else {
+        assert_eq!((agent_path(None), var("")), (None, None));
+        assert_eq!(var("/a"), Some(PathBuf::from("/a")));
+    }
+}
+
+type Guest = dyn Fn(usize, Stream) + Send + Sync;
+
+/// A gw VM that hands each connection to `guest` with its number.
+struct Vm {
+    guest: Arc<Guest>,
+    opened: AtomicUsize,
+}
+
+impl Api for Vm {
+    fn status(&self) -> Status {
+        unimplemented!()
+    }
+    fn up(&self) -> Result<Status, ApiError> {
+        unimplemented!()
+    }
+    fn down(&self) -> Result<Status, ApiError> {
+        unimplemented!()
+    }
+    fn open_gw(&self) -> Result<Stream, ApiError> {
+        let n = self.opened.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            return Err(ApiError::Busy("not yet up".into()));
+        }
+        let (host, vm) = connection();
+        let g = self.guest.clone();
+        std::thread::spawn(move || g(n, vm));
+        Ok(host)
+    }
+}
+
+/// The stream comes with the VM, and again after it broke or the guest refused it.
+#[test]
+fn the_stream_is_opened_again() {
+    let a = Agent::honest();
+    let signer = a.signer(ANSWER);
+    let (tx, rx) = mpsc::channel();
+    let guest = move |n: usize, mut c: Stream| {
+        let mut start = [0; 4 + signing::HEADER];
+        c.read_exact(&mut start).unwrap();
+        assert!(signing::asked(start[4..].try_into().unwrap()));
+        if n == 2 {
+            ToHost::Failed("no gateway\u{1b}[2J".into())
+                .write(&mut c)
+                .unwrap();
+            return;
+        }
+        ToHost::Started.write(&mut c).unwrap();
+        tx.send((n, ask(&mut c, &sign(n as u8)))).unwrap();
+    };
+    let vm = Vm {
+        guest: Arc::new(guest),
+        opened: AtomicUsize::new(0),
+    };
+    std::thread::spawn(move || keep_open(&vm, signer));
+    for n in [3, 4] {
+        let got = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(got, (n, signature(&sign(n as u8))));
+    }
+}
+
+#[test]
+fn a_guests_reason_is_one_clean_line() {
+    let vm = Vm {
+        guest: Arc::new(|_, mut c: Stream| {
+            let _ = c.read_exact(&mut [0; 4 + signing::HEADER]);
+            let _ = ToHost::Failed("no\n\u{1b}[2Jgateway".into()).write(&mut c);
+        }),
+        opened: AtomicUsize::new(1),
+    };
+    let why = open(&vm).err().unwrap().unwrap();
+    assert!(!why.contains(char::is_control), "{why:?}");
+    assert!(why.contains("gateway"), "{why:?}");
+}

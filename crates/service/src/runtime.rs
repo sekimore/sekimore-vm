@@ -50,6 +50,10 @@ pub trait Api: Send + Sync {
     fn open_zone(&self) -> Result<Stream, ApiError> {
         Err(ApiError::Failed("no zone VM".into()))
     }
+    /// The same for the gw VM, for the stream of signatures ([`crate::signing`]).
+    fn open_gw(&self) -> Result<Stream, ApiError> {
+        Err(ApiError::Failed("no gw VM".into()))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -461,6 +465,16 @@ impl<H: Host> Service<H> {
         self.wait_ctl(Some(name)).map_err(|e| (true, e))
     }
 
+    fn open(&self, vm: &str) -> Result<Stream, ApiError> {
+        let up = |v: &Vm| v.name == vm && v.state == VmState::Running;
+        if !self.lock().vms.iter().any(up) {
+            return Err(ApiError::Busy(format!(
+                "the {vm} VM does not run: sekimore-vm up starts it"
+            )));
+        }
+        self.host.open(vm).map_err(ApiError::Failed)
+    }
+
     /// Waits until every VMM has exited, or `d`.
     fn wait_exit(&self, d: Duration) {
         let end = Instant::now() + d;
@@ -615,13 +629,11 @@ impl<H: Host> Api for Service<H> {
     }
 
     fn open_zone(&self) -> Result<Stream, ApiError> {
-        let zone = |v: &Vm| v.name == "zone" && v.state == VmState::Running;
-        if !self.lock().vms.iter().any(zone) {
-            return Err(ApiError::Busy(
-                "the zone VM does not run: sekimore-vm up starts it".into(),
-            ));
-        }
-        self.host.open("zone").map_err(ApiError::Failed)
+        self.open("zone")
+    }
+
+    fn open_gw(&self) -> Result<Stream, ApiError> {
+        self.open("gw")
     }
 
     fn down(&self) -> Result<Status, ApiError> {
