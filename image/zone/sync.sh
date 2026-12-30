@@ -17,8 +17,11 @@ cp Cargo.lock lock.ours
 # Not --locked: cargo takes the other crates' packages out of the list. What is left has to be ours.
 CARGO_HOME=$b/cargo cargo fetch
 bash "$here/lock-subset.sh" lock.ours Cargo.lock
-CARGO_HOME=$b/cargo cargo build --release --locked --offline -p sekimore-vm-sync --bin sekimore-sync-agent
-install -D -m 0755 target/release/sekimore-sync-agent /usr/local/lib/sekivm/sekimore-sync-agent
+# static: its unit shows it no file of the VM but itself. With --target, or it holds for build scripts too
+t=$(rustc -vV | sed -n 's/^host: //p')
+CARGO_HOME=$b/cargo RUSTFLAGS='-C target-feature=+crt-static' \
+  cargo build --release --locked --offline --target "$t" -p sekimore-vm-sync --bin sekimore-sync-agent
+install -D -m 0755 "target/$t/release/sekimore-sync-agent" /usr/local/lib/sekivm/sekimore-sync-agent
 used=$(du -sm "$b" | cut -f1)
 cd /
 rm -r "${b:?}"
