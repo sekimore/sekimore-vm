@@ -335,7 +335,13 @@ try {
     Row 'zone.containers' 'FAIL' $rd
     Die 'the containers do not run'
   }
-  Row 'zone.containers' 'PASS' "sandbox and trusted run and answer incus exec, started at boot by sekivm-zones.service: $((Ex 'zone' 'systemctl is-active sekivm-zones.service' 10).Out)"
+  $zu = ''
+  for ($i = 0; $i -lt 15; $i++) {
+    $zu = (Ex 'zone' 'systemctl is-active sekivm-zones.service' 10).Out
+    if ($zu -ne 'activating') { break }
+    Start-Sleep -Seconds 1
+  }
+  Row 'zone.containers' $(if ($zu -eq 'active') { 'PASS' } else { 'FAIL' }) "sandbox and trusted run and answer incus exec, started at boot by sekivm-zones.service: $zu"
   $pu = Zn 'push' 60
   if ($pu -ne 'ok') { Die "could not copy the helpers into the containers: $pu" }
 
@@ -524,16 +530,17 @@ try {
     # The outage is the one over the gw VM's exit: the first up after the exit, and the down before
     # it, which must come after the poweroff. A single request that failed earlier (github.com slow
     # to answer) is not it. A request under way at the exit takes up to 3 s to fail.
-    $upAt = [double]::NaN; $downAt = [double]::NaN
+    $upAt = [double]::NaN; $downAt = [double]::NaN; $blips = 0
     $end = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $end -and [double]::IsNaN($upAt)) {
       $reach = Zn "reach $SB" 10
+      $blips = 0
       foreach ($line in ($reach -split "`r?`n")) {
         $f = @($line.Trim() -split ' ')
         if ($f.Count -ne 2 -or $f[0] -notin @('up', 'down')) { continue }
         $at = [double]::Parse($f[1], [Globalization.CultureInfo]::InvariantCulture)
         if ($f[0] -eq 'down') { if ([double]::IsNaN($upAt)) { $downAt = $at } }
-        elseif ([double]::IsNaN($upAt) -and $at -gt $u0 + $exitS) { $upAt = $at }
+        elseif ([double]::IsNaN($upAt)) { if ($at -gt $u0 + $exitS) { $upAt = $at } else { $blips++ } }
       }
       if ([double]::IsNaN($upAt)) { Start-Sleep -Milliseconds 500 }
     }
@@ -542,7 +549,7 @@ try {
     if ($gone -and $rr.Code -eq 0 -and $wentDown -and -not [double]::IsNaN($upAt) -and -not [double]::IsNaN($u0)) {
       $total = $upAt - $u0
       $totals += $total
-      Row "gw.restart.$round" 'INFO' ('{0:N1}s from the poweroff until sandbox reached https://{1}/ again: openvmm exited after {2:N1}s, sandbox reached it {3:N1}s after the boot started; sekimore-vm restart gw returned after {4:N1}s (it polls the control channel every 2 s)' -f $total, $AllowHost, $exitS, ($total - $exitS), $bootS)
+      Row "gw.restart.$round" 'INFO' ('{0:N1}s from the poweroff until sandbox reached https://{1}/ again: openvmm exited after {2:N1}s, sandbox reached it {3:N1}s after the boot started; sekimore-vm restart gw returned after {4:N1}s (it polls the control channel every 2 s); requests that failed before the outage: {5}' -f $total, $AllowHost, $exitS, ($total - $exitS), $bootS, $blips)
     } else {
       Row "gw.restart.$round" 'FAIL' "openvmm gone: $gone ($('{0:N1}' -f $exitS)s); restart exit $($rr.Code): $(Oneline $rr.Out); sandbox's watch: '$(Oneline $reach)'; the zone VM's clock at the poweroff $u0"
     }

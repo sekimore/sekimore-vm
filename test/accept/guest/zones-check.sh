@@ -196,8 +196,8 @@ check_confinement() {
     p=$(cpid "$c"); aa=$(tr -d '\0' < "/proc/$p/attr/current" 2>/dev/null); sc=$(awk '/^Seccomp:/ { print $2 }' "/proc/$p/status")
     case $aa in *"(enforce)"*) [ "$sc" = 2 ] ;; *) false ;; esac
     row "$c.confined" $? "AppArmor $aa, a seccomp filter on its init" "AppArmor '${aa:-none}', seccomp mode ${sc:-?} (want an enforced profile and 2)"
-    api=$(cx "$c" sh -c 'ls -d /dev/incus /var/lib/incus /run/incus 2>/dev/null' </dev/null | tr '\n' ' ')
-    [ -z "$api" ] && [ -S /var/lib/incus/unix.socket ]
+    api=$(cx "$c" sh -c 'ls -d /dev/incus /var/lib/incus /run/incus 2>/dev/null; echo looked' </dev/null 2>&1 | one)
+    [ "$api" = looked ] && [ -S /var/lib/incus/unix.socket ]
     row "$c.incus-api" $? "no /dev/incus and no Incus socket in $c (control: the zone VM has its socket)" "in $c: $api"
   done
 }
@@ -208,13 +208,14 @@ check_kernel() {
     echo h > /proc/sysrq-trigger 2>/dev/null && echo sysrq-trigger
     mkdir -p /run/sekivm-m; mount -t ext4 "$3" /run/sekivm-m 2>/dev/null && { echo mount-disk; umount /run/sekivm-m; }
     dmesg >/dev/null 2>&1 && echo dmesg
-    awk "\$1 !~ /^0+\$/ { f = 1 } END { exit !f }" /proc/kallsyms && echo kallsyms'
+    awk "\$1 !~ /^0+\$/ { f = 1 } END { exit !f }" /proc/kallsyms && echo kallsyms
+    echo tried'
   root=$(findmnt -no SOURCE /)
   # the same values back: the control changes nothing
   o=$(cx $S sh -c "$probe" sh "$(cat /proc/sys/kernel/core_pattern)" "$(cat /proc/sys/vm/swappiness)" "$root" </dev/null 2>/dev/null | tr '\n' ' ')
   k=$(sh -c "$probe" sh "$(cat /proc/sys/kernel/core_pattern)" "$(cat /proc/sys/vm/swappiness)" "$root" 2>/dev/null | tr '\n' ' ')
-  [ -z "$o" ] && [ "$(echo "$k" | wc -w)" = 7 ]
-  row escape.kernel $? "root in $S gets none of: $k(control: the zone VM's root gets all of them)" "root in $S gets: ${o:-none}; the zone VM's root: $k(want all 7)"
+  [ "$o" = "tried " ] && [ "$(echo "$k" | wc -w)" = 8 ]
+  row escape.kernel $? "root in $S gets none of: ${k% tried }; control: the zone VM's root gets all of them" "root in $S gets: '$o' (want only 'tried'); the zone VM's root: '$k' (want all 7)"
 }
 
 # ---- limits --------------------------------------------------------------------------------------
@@ -281,6 +282,8 @@ check_isolation() {
 
 # ---- /work ---------------------------------------------------------------------------------------
 check_work() {
+  # a run on the same disk may have left root's files here
+  cx $S sh -c 'rm -rf /work/own' </dev/null
   cu $S sh -c 'mkdir -p /work/own && echo s > /work/own/from-sandbox' </dev/null; cu $T sh -c 'echo t > /work/own/from-trusted' </dev/null
   for c in $S $T; do
     o=$(work_opts "$c"); w=$(cx "$c" stat -c '%u:%g' /work </dev/null 2>&1)
@@ -306,7 +309,8 @@ check_work() {
   if mknod /root/null-vm c 1 3 2>/dev/null; then k="can"; else k="cannot either"; fi; rm -f /root/null-vm
   # the interception (for docker) lets root make the harmless ones (null, zero, ...); a disk is not one
   d=$(cx $S sh -c 'mknod /tmp/disk b '"$(stat -c '0x%t 0x%T' "$(findmnt -no SOURCE /)")"' 2>&1 && echo made; rm -f /tmp/disk' </dev/null | one)
-  ! echo "$d" | grep -q made && ! echo "${o##*/work}" | grep -q 'made$' && [ "$k" = can ]
+  # each refusal by its message: no message is no answer
+  [[ $d == "mknod: "* && $d != *made* && $o == *"/work/own/null: "* && ${o##*/work} != *made ]] && [ "$k" = can ]
   row escape.mknod $? "root in $S cannot make the VM's disk ($d) nor use a device in /work ($o); control: the zone VM's root $k make devices" "the VM's disk: $d; c 1 3 in /tmp and /work: $o; control: $k"
   cx $S sh -c 'mkdir -p /work/own/mnt; mount -t tmpfs none /work/own/mnt && echo x > /work/own/mnt/hidden' </dev/null
   a=$(cx $S ls /work/own/mnt </dev/null 2>&1); b=$(cx $T ls /work/own/mnt </dev/null 2>&1)
@@ -314,7 +318,7 @@ check_work() {
   row escape.work-mount $? "a tmpfs $S mounts under /work is not seen in $T (control: $S sees its file)" "$S sees '$a', $T '$b'"
   cx $S umount /work/own/mnt </dev/null 2>/dev/null
   # git across the two: a repository sandbox made, and files a nested container's root wrote in it
-  cu $S sh -c 'rm -rf /work/own/repo && git init -q /work/own/repo && cd /work/own/repo && echo x > x && git add x && git -c user.name=s -c user.email=s@example.com commit -qm x' </dev/null >/dev/null 2>&1
+  cu $S sh -c 'git init -q /work/own/repo && cd /work/own/repo && echo x > x && git add x && git -c user.name=s -c user.email=s@example.com commit -qm x' </dev/null >/dev/null 2>&1
   o=$(cu $T git -C /work/own/repo log --oneline </dev/null 2>&1); s=$(cu $T git -C /work/own/repo status --porcelain </dev/null 2>&1)
   [ "$(echo "$o" | wc -l)" = 1 ] && [[ $o == *" x" ]] && [ -z "$s" ]
   row work.git $? "git in $T reads a repository $S made: no 'dubious ownership'" "git log: $o; status: $s"
@@ -322,6 +326,7 @@ check_work() {
   s=$(cu $T git -C /work/own/repo status --porcelain </dev/null 2>&1)
   [ "$s" = '?? dir/' ]
   row work.nested-root-files $? "a nested container of $S writes in /work as root; git status in $T works and lists it ($s)" "git status in $T: $s"
+  cx $S rm -rf /work/own/repo </dev/null
 }
 
 # ---- restarts: nothing below is configured again by hand -----------------------------------------

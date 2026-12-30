@@ -62,9 +62,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   | the forwarder | stays, with its address and routes | a new process attaches to it again |
   | the container | leaves for the VM (down), comes back at the start, configured from the config | keeps running, on the same TAP |
   | the zone VM | created again at boot, before the containers start | started after the containers |
-  | the container's root deletes eth0 | gone: only that container is cut off | ends; makes a new TAP, which the container's next restart takes |
+  | the container's root deletes eth0 | gone: only that container is cut off | ends; makes a new TAP about 11 s later, which the container's next restart takes (a restart before that fails: no parent device) |
 
-- The two provisioning boots run together. The zone VM's takes about 5 minutes. Its disk is a 16 GB sparse file, the gw VM's 8 GB.
+- Not bounded yet: `/work` is on the zone VM's root disk, outside the containers' quotas, so a container can fill that disk through it.
+- The two provisioning boots run together. The zone VM's takes 2 to 5 minutes. Its disk is a 16 GB sparse file, the gw VM's 8 GB.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size. The first gw provisioning takes about 10 minutes more than slice 1's (the build).
 - The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
 
