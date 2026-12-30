@@ -155,6 +155,9 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `sizes.again` | `down` and `up` twice more: the same sizes, no note |
 | `sizes.shrink` | a smaller disk in the settings: `up` refuses it and starts nothing |
 | `sizes.grow` | larger sizes in the settings are there after the next start, with the files |
+| `files.approve` | each container uses the files of its own gateway in `/opt/sekimore/gateway`: it trusts that certificate alone (in the one file and by the folder), git reads its settings, `sekimore` runs; its root cannot change them, also not after a remount |
+| `files.restart-gw`, `files.down-up` | the gateway makes new certificates at each start: containers that ran on trust the new ones and not the old ones; the same as soon as `up` returned |
+| `files.withdraw` | after `approve --withdraw` the containers have none of it and trust no gateway |
 | `rules.tty.no`, `.typed-ahead`, `.yes` | macOS: `approve` on a terminal (a pty, `at-tty.py`): `n` and Enter alone approve nothing, a `y` typed before the question does not answer it, `y` after it puts the version in force |
 | `rules.key-mode`, `rules.key-readable` | macOS, instead of `rules.key-acl`: `approvals/` is 700 and the key 600, this user's, without an access list; `up` refuses a key that others can read |
 | `rules.down-up` | after `down` and `up` the approved version is in force again without a question |

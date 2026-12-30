@@ -47,6 +47,10 @@ function Ap-Want([string]$allow, [string]$only, [string]$onlyTrusted, [string]$d
   return "sandbox $AllowHost $allow, sandbox $TrustedOnlyHost $only, sandbox $DeniedHost $denied, trusted $AllowHost $allow, trusted $TrustedOnlyHost $onlyTrusted, trusted $DeniedHost $denied, wires ok, gw VM ok"
 }
 $ApNone = Ap-Want 'closed' 'closed' 'closed' 'closed'
+# what each container has of its gateway (zone.sh files), in one line; both use their own files, and
+# not the same certificate
+function Ap-Files { return ((Zn 'files' 130).Trim() -replace "\r?\n", ', ') }
+function Ap-Fine([string]$f) { return $f -match '^sandbox ([0-9a-f]{8}) \d+ ok, trusted ([0-9a-f]{8}) \d+ ok$' -and $Matches[1] -ne $Matches[2] }
 function Zone-Now { return [double]::Parse((Ex 'zone' 'date +%s.%N' 10).Out.Trim(), [Globalization.CultureInfo]::InvariantCulture) }
 # seconds from $t0 (the zone VM's clock) until the connection was cut, "open" when it was answered since, or why not
 function Ap-Cut([string]$kept, [double]$t0) {
@@ -78,6 +82,8 @@ try {
   $inForce = Ap-Force $short
   $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.approve' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("in force {0:N1}s later: {1}; exit {2}" -f $secs, $dns, $r.Code)
+  $files = Ap-Files
+  Row 'files.approve' $(if (Ap-Fine $files) { 'PASS' } else { 'FAIL' }) "after an approval each container uses the files of its own gateway (certificate, init): $files"
 
   # connections that are open when the rules change: one per zone, trusted's own host, and from
   # the gw VM itself to the same two hosts, which nobody closes
@@ -121,10 +127,16 @@ try {
   $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no') -and $more -eq 'no'
   Row 'rules.restart-gw' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("after restart gw the approved version is in force again, nobody asked: exit {0}, {1:N0}s after it returned: {2}; more than allowed before: {3}{4}" -f $r.Code, ((Get-Date) - $t0).TotalSeconds, $dns, $more, $first)
 
-  $r0 = Svm @('down'); $r = Svm @('up'); $rd = Zn 'ready' 110
+  # the gateway makes new certificates at each start; the containers run on
+  $f = Ap-Files; $a = -split $files; $b = -split $f
+  $ok = (Ap-Fine $f) -and $a[2] -eq $b[2] -and $a[6] -eq $b[6] -and $a[1] -ne $b[1] -and $a[5] -ne $b[5]
+  Row 'files.restart-gw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "after restart gw the containers, which ran on, trust the new certificates and not the old ones: $files; then $f"
+
+  $r0 = Svm @('down'); $r = Svm @('up'); $f = Ap-Files; $rd = Zn 'ready' 110
   for ($i = 0; $i -lt 30; $i++) { $dns = Ap-Net; if ($dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')) { break }; Start-Sleep -Seconds 1 }
   $ok = $r0.Code -eq 0 -and $r.Code -eq 0 -and $rd -eq 'ok' -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.down-up' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the same after down and up: exit $($r0.Code) and $($r.Code), containers $rd, $dns"
+  Row 'files.down-up' $(if (Ap-Fine $f) { 'PASS' } else { 'FAIL' }) "as soon as up returned: $f"
 
   $null = Ex 'gw' 'systemctl kill -s KILL sekimore-gw; sleep 3; systemctl start sekimore-gw' 40
   $s1 = Svm @('status')
@@ -184,6 +196,8 @@ try {
   $dns = Ap-Net
   $ok = $r.Code -eq 0 -and $r.Out -match 'both zones are closed' -and $s1.Out -match 'rules  nothing approved$' -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns -eq $ApNone
   Row 'rules.withdraw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "withdrawn: $($r.Out); the gateway: $t; status: $($s1.Out); $dns"
+  $f = Ap-Files
+  Row 'files.withdraw' $(if ($f -eq 'sandbox none, trusted none') { 'PASS' } else { 'FAIL' }) "after a withdrawal the containers have none and trust no gateway: $f"
 } finally {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'
   $null = Svm @('approve', '--withdraw')

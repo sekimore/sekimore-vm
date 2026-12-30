@@ -78,6 +78,13 @@ trusted:                      # what differs for the trusted zone
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
 
+The containers get the files of their gateway, each only its own, read-only in `/opt/sekimore/gateway`:
+
+- they trust the gateway's certificate, git reads the gateway's settings, and `sekimore` is a command there
+- `approve`, `up` and `restart gw` bring them, also while the containers run; `approve --withdraw` takes them away
+- if a container does not take them, the command says why and ends with 1. The rules are in force all
+  the same; run `up` again
+
 What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
 (`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed
 is gone (or the whole file), `up` closes both zones and asks you to approve again:
