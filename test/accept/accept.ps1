@@ -20,7 +20,10 @@ param(
   [int]$ProvisionTimeout = 1500,
   [int]$ScanTo = 2048,
   [switch]$Reprovision,
-  [switch]$FetchOpenVmm
+  [switch]$FetchOpenVmm,
+  # Issue #67: wire a also measured at MTU 1500, 9000, 16384 and 65520, set at run time on both TAPs
+  [switch]$MtuSweep,
+  [int]$MtuDuration = 10
 )
 
 Set-StrictMode -Version 2
@@ -132,6 +135,38 @@ function Wait-Gone([int[]]$ids, [int]$secs) {
     Start-Sleep -Milliseconds 500
   } while ((Get-Date) -lt $end)
   return $left
+}
+# Cpu-Snap: CPU seconds (user + kernel) of this run's processes by role: openvmm-gw, openvmm-zone
+# (the VM processes from status), openvmm-other (workers), daemon (the relays are its threads)
+function Cpu-Snap {
+  $st = Get-Status
+  $roles = @{}
+  if ($st) {
+    foreach ($v in @($st.vms)) { if ($v.pid) { $roles[[int]$v.pid] = "openvmm-$($v.name)" } }
+    if ($st.PSObject.Properties['daemon'] -and $st.daemon) { $roles[[int]$st.daemon.pid] = 'daemon' }
+  }
+  $snap = @{}
+  foreach ($p in @(Ours)) {
+    $id = [int]$p.ProcessId
+    $role = if ($roles.ContainsKey($id)) { $roles[$id] } else { 'openvmm-other' }
+    $gp = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if (-not $gp) { continue }
+    if (-not $snap.ContainsKey($role)) { $snap[$role] = 0.0 }
+    $snap[$role] += $gp.TotalProcessorTime.TotalSeconds
+  }
+  return $snap
+}
+# Cpu-Diff: "name N%, ...; total N%" (% of one CPU over $secs) and the total alone
+function Cpu-Diff($a, $b, [double]$secs) {
+  $parts = @(); $tot = 0.0
+  foreach ($k in @('openvmm-gw', 'openvmm-zone', 'openvmm-other', 'daemon')) {
+    if (-not $b.ContainsKey($k) -or $secs -le 0) { continue }
+    $before = if ($a.ContainsKey($k)) { $a[$k] } else { 0.0 }
+    $pc = 100.0 * ($b[$k] - $before) / $secs
+    $tot += $pc
+    $parts += ('{0} {1:N1}%' -f $k, $pc)
+  }
+  return @{ Text = "$($parts -join ', '); total $('{0:N1}' -f $tot)%"; Total = $tot }
 }
 # Run-Files: the names in run\ (a missing folder is an error, not an empty list)
 function Run-Files { return @([IO.Directory]::GetFileSystemEntries((Join-Path $VmHome 'run')) | ForEach-Object { [IO.Path]::GetFileName($_) }) }
@@ -506,6 +541,54 @@ try {
       else { Row $t[0] 'FAIL' "exit $($j.Code): $(($j.Out -split "`n")[0])" }
     }
     $null = Ex 'gw' 'kill $(cat /run/sekivm-iperf3.pid) 2>/dev/null' 10
+  }
+
+  # --- the MTU sweep (Issue #67): wire a at each MTU on both TAPs, iperf3 with the host CPU ----------
+  if ($MtuSweep) {
+    $table = @()
+    $null = Ex 'gw' 'pkill -x iperf3; sleep 0.2; iperf3 -s -D -I /run/sekivm-iperf3.pid' 15
+    Start-Sleep -Milliseconds 500
+    foreach ($m in @(1500, 9000, 16384, 65520)) {
+      $g = (Ex 'gw' "ip link set dev wire-a mtu $m; cat /sys/class/net/wire-a/mtu" 10).Out
+      $z = (Ex 'zone' "ip link set dev wire-a mtu $m; cat /sys/class/net/wire-a/mtu" 10).Out
+      if ($g -ne "$m" -or $z -ne "$m") {
+        Row "cable.mtu.$m" 'FAIL' "MTU not set on both ends: gw wire-a '$g', zone wire-a '$z'"
+        $table += "$m`: not set"; continue
+      }
+      $sz = $m - 28
+      $pa = Ex 'zone' "ping -c 3 -i 0.2 -W 2 -M do -s $sz -q $($gw.Ip['a'])" 20
+      $pb = Ex 'gw' "ping -c 3 -i 0.2 -W 2 -M do -s $sz -q $($zn.Ip['a'])" 20
+      $fr = if ($pa.Code -eq 0 -and $pb.Code -eq 0) { 'PASS' } else { 'FAIL' }
+      $rx = { param($o) (($o -split "`n") | Where-Object { $_ -match 'received' }) -join '' }
+      Row "cable.mtu.$m.frame" $fr "ping with DF, $sz bytes of payload (frame $($m + 14)): zone -> gw $(& $rx $pa.Out); gw -> zone $(& $rx $pb.Out)"
+      $res = @{}
+      foreach ($t in @(@('tcp.up', '', 'zone -> gw'), @('tcp.down', '-R', 'gw -> zone'), @('cpu500', '-b 500M', 'zone -> gw at 500M'))) {
+        $c0 = Cpu-Snap; $t0 = Get-Date
+        $j = Ex 'zone' "iperf3 -c $($gw.Ip['a']) -t $MtuDuration -J $($t[1])" ($MtuDuration + 30)
+        $secs = ((Get-Date) - $t0).TotalSeconds; $c1 = Cpu-Snap
+        $mbps = $null; $rt = '?'
+        try {
+          $js = $j.Out | ConvertFrom-Json
+          $mbps = [math]::Round($js.end.sum_received.bits_per_second / 1e6)
+          if ($js.end.sum_sent.PSObject.Properties['retransmits']) { $rt = $js.end.sum_sent.retransmits }
+        } catch { }
+        if ($j.Code -ne 0 -or -not $mbps) {
+          Row "cable.mtu.$m.$($t[0])" 'FAIL' "not measured ($($t[2]), MTU $m): exit $($j.Code): $(($j.Out -split "`n")[0])"
+          continue
+        }
+        $d = Cpu-Diff $c0 $c1 $secs
+        $pg = '{0:N1}' -f ($d.Total / ($mbps / 1000.0))
+        Row "cable.mtu.$m.$($t[0])" 'PASS' "$mbps Mbit/s $($t[2]), MTU $m, ${MtuDuration}s TCP, retransmits $rt; cpu $pg% per Gbit/s; $($d.Text)"
+        $res[$t[0]] = @{ Mbps = $mbps; Rt = $rt; Pg = $pg; Cpu = ('{0:N1}' -f $d.Total) }
+      }
+      $f = { param($k, $what) if ($res.ContainsKey($k)) { $res[$k][$what] } else { '?' } }
+      $table += "$m`: up $(& $f 'tcp.up' 'Mbps') Mbit/s (retr $(& $f 'tcp.up' 'Rt'), cpu $(& $f 'tcp.up' 'Pg')%/Gbit/s), down $(& $f 'tcp.down' 'Mbps') (retr $(& $f 'tcp.down' 'Rt'), cpu $(& $f 'tcp.down' 'Pg')%/Gbit/s), cpu $(& $f 'cpu500' 'Cpu')% at $(& $f 'cpu500' 'Mbps') Mbit/s"
+    }
+    $null = Ex 'gw' 'kill $(cat /run/sekivm-iperf3.pid) 2>/dev/null' 10
+    $g = (Ex 'gw' 'ip link set dev wire-a mtu 1500; cat /sys/class/net/wire-a/mtu' 10).Out
+    $z = (Ex 'zone' 'ip link set dev wire-a mtu 1500; cat /sys/class/net/wire-a/mtu' 10).Out
+    $back = if ($g -eq '1500' -and $z -eq '1500') { 'INFO' } else { 'FAIL' }
+    Row 'cable.mtu.table' $back "wire a (zone -> gw; cpu: openvmm processes and the daemon with the relays, % of one CPU): $($table -join ' / '); back at MTU 1500: gw $g, zone $z"
   }
 
   # --- the zone VM leaves only through the wires ---------------------------------------------------

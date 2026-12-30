@@ -10,6 +10,10 @@ on:
         description: "Redo the two disks (accept.ps1 -Reprovision)"
         type: boolean
         default: false
+      mtu_sweep:
+        description: "Also measure wire a at MTU 1500, 9000, 16384 and 65520 (accept.ps1 -MtuSweep, Issue #67)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +29,7 @@ jobs:
     timeout-minutes: 90
     env:
       REPROVISION: ${{ inputs.reprovision }}
+      MTU_SWEEP: ${{ inputs.mtu_sweep }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,8 +47,9 @@ jobs:
           $results = Join-Path $env:GITHUB_WORKSPACE 'test\accept\results'
           New-Item -ItemType Directory -Force -Path $results | Out-Null
           $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'test\accept\accept.ps1', '-FetchOpenVmm')
-          # the input arrives as an env var only and is compared with a fixed value
+          # the inputs arrive as env vars only and are compared with a fixed value
           if ($env:REPROVISION -eq 'true') { $argv += '-Reprovision' }
+          if ($env:MTU_SWEEP -eq 'true') { $argv += '-MtuSweep' }
           # no -Wait: it would also wait for any daemon or openvmm.exe left behind, until the timeout
           $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -NoNewWindow -PassThru `
             -RedirectStandardOutput (Join-Path $results 'console.log') `
