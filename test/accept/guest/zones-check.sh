@@ -502,6 +502,13 @@ lxc.apparmor.profile = unconfined" </dev/null
   stop_ct $S; incus config set $S raw.lxc="$raw
 lxc.seccomp.profile =" </dev/null
   refused restart.no-seccomp "$S set to run without a seccomp filter" "*no seccomp filter (mode 0;*" back
+  stop_ct $S; incus config set $S raw.lxc="$(grep -v '^lxc.cgroup2.devices' <<<"$raw")" </dev/null
+  refused restart.no-devices "$S set to run without its device limit" "*may open this VM's *: no device limit*" back
+  # a limit that LXC cannot set: no start either, and by LXC itself
+  stop_ct $S; incus config set $S raw.lxc="$raw
+lxc.cgroup2.devices.allow = nonsense" </dev/null; e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?; back; b=$?
+  [ $r != 0 ] && [ $st = 0 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
+  row restart.bad-devices $? "$S with a device limit that cannot be set: incus start fails (exit $r) and it stays stopped; as it was before, it starts (control)" "incus start exit $r (want not 0), stopped: $st (0: yes), back $b; $(echo "$e" | tail -n 1)"
   # the config names the right profile, and it is gone by the time the hook looks: an earlier hook
   # unloads it (LXC has set it for the init by then, so LXC itself has nothing to say)
   mkdir -p /usr/local/lib/sekivm-test
@@ -617,6 +624,12 @@ check_build() {
   row container.build.cancel $? "$build --cancel ends the build and the step that ran ($o4); $S works on and no new one waits" "steps running before: $k1, after: $k2; cancel $r4, $o4; build $r5; left '$left2'; init $p0 -> $(cpid $S)"
   [ $r = 1 ] && [[ $o == *"[3/3] RUN echo this-step-fails"*"exit code: 7"* ]] && [ $seen = 0 ] && [ $r2 = 1 ] && [[ $o2 == *"$DENIED"* ]] && [ $r3 = 2 ] && [ -z "$left" ] && [ "$(cpid $S)" = "$p0" ]
   row container.build.fails $? "a step that fails is named ($o); a download from $DENIED fails, as in $S itself ($o2); $T is not built; $S works on and no new one waits" "step: $r, $o, its output in the log: $seen (0: yes); $DENIED: $r2, $o2; $T: $r3, $o3; left '$left'; init $p0 -> $(cpid $S)"
+  # what a build leaves comes from sandbox's docker, which its root may have changed: a tar with nodes
+  t=$(mktemp -d -p /root); mkdir -p "$t/r/etc"; echo 'root:x:0:0::/:/bin/sh' > "$t/r/etc/passwd"; nodes "$t/r"; nodes "$t/r/etc"; printf 'user.sekivm.user=\0' > "$t/settings"
+  k=$(tar -C "$t/r" -c . | tar -tv | grep -c '^[bc]'); o4=$(tar -C "$t/r" -c . | $lib/ct-make.sh --built "$t/settings" $S 2>&1); r4=$?
+  there=$(find "/var/lib/incus/storage-pools/$S/containers/$S-next/rootfs" '(' -type b -o -type c ')' 2>&1 | one); incus delete -f $S-next </dev/null >/dev/null 2>&1; rm -rf "${t:?}"
+  [ "$k" = 6 ] && [ $r4 = 0 ] && [ -z "$there" ]
+  row container.build.devices $? "a build's output with $k nodes of this VM's disk, memory and console: none is in the new $S" "nodes in the tar: $k (want 6); make $r4: $o4; nodes there: '$there'"
   # one that works, with the layer's init and docker
   file=$(printf 'FROM %s\nARG GREETING\nADD https://%s/ /page\nRUN mkdir -p /etc /home/tester && echo "tester:x:1234:1235::/home/tester:/bin/sh" > /etc/passwd && echo "$GREETING" > /home/tester/greeting\nENV COLOUR="dark blue"\nUSER tester\nCMD ["false"]\n' $NESTED "$ALLOWED"; echo .); file=${file%.}
   o=$(printf %s "$file" | $build $S GREETING=hello 2>&1); r=$?; p1=$(cpid $S)
@@ -631,6 +644,139 @@ check_build() {
   row container.build $? "$S from a Dockerfile: its hash, build argument, ENV, USER ($login) and new home are there, /home/dev too; docker runs a nested container; confined, limited and on its wire as before; $T untouched" "build $r, init $p0 -> $p1; start $r2, docker $dk; '$got'; login '$login'; nested '$n'; confined $cf, $v of 6 settings; eth0 '$(wire_is)' (before '$was'); /work $opts; $T init $tp -> $(cpid $T); $o; $o2"
   # the zone image's own again, for the rows after this
   $lib/ct-make.sh $S sekivm-zone </dev/null >/dev/null 2>&1; stop_ct $S; $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; wait_for 120 cx $S docker info
+}
+# nodes of this VM's disk, memory and console, as an image could bring them
+disk=$(findmnt -no SOURCE /); con=$(sed 's/.* //' /sys/class/tty/console/active 2>/dev/null)
+# shellcheck disable=SC2046 # two numbers
+nodes() { mknod -m 666 "$1/sv-disk" b $(stat -c '0x%t 0x%T' "$disk") && mknod -m 666 "$1/sv-mem" c 1 1 && mknod -m 666 "$1/sv-tty" c $(stat -c '0x%t 0x%T' "/dev/$con"); }
+# opened <folder>...: which of them opens, and the reason of each that does not
+opened='for d; do for n in disk mem tty; do e=$( (exec 3<"$d/sv-$n") 2>&1) && echo "$d/$n=open" || echo "$d/$n=${e##*: }"; done; done'
+unnode() { rm -f "$1/sv-disk" "$1/sv-mem" "$1/sv-tty"; }
+no="Operation not permitted"
+want() { for d; do echo "$d/disk=$no $d/mem=$no $d/tty=$no"; done | one; }
+# the device limit alone: nodes that this VM's root puts where a container's mounts take them for real
+check_devices() {
+  tp=$(cpid $T); bad=; R=/var/lib/incus/storage-pools/$S/containers/$S/rootfs; wait_for 120 cx $S docker info
+  [ "$(nested $S $NESTED id -u)" = 0 ] || nested_image $S >/dev/null
+  # in its root, and in a docker volume by the name docker has for it
+  cx $S docker volume create sv-nodes </dev/null >/dev/null 2>&1; V=$(cx $S docker volume inspect -f '{{.Mountpoint}}' sv-nodes </dev/null 2>/dev/null | one)
+  W=/proc/$(cpid $S)/root$V
+  for a in "$R/root" "$W"; do nodes "$a"; k=$(bash -c "$opened" sh "$a" | one); [ "$k" = "$a/disk=open $a/mem=open $a/tty=open" ] || bad="$bad control: $k;"; done
+  look() {
+    o=$(cx $S bash -c "$opened" sh /root "$V" </dev/null 2>&1 | one); [ "$o" = "$(want /root "$V")" ] || bad="$bad $1: $o;"
+    o=$(nested $S -v /root:/a -v sv-nodes:/b $NESTED sh -c "$opened" sh /a /b | one); [ "$o" = "$(want /a /b)" ] || bad="$bad $1, nested: $o;"
+    o=$(nested $S --privileged -v /root:/a $NESTED sh -c "$opened" sh /a | one); [ "$o" = "$(want /a)" ] || bad="$bad $1, nested and privileged: $o;"
+  }
+  look "$S"
+  # what runs keeps it: a new incusd, other limits; what is started again has it from its first process on
+  systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5; m=$(incus config get $S limits.memory </dev/null)
+  incus config set $S limits.memory=1000MiB </dev/null; look "after a restart of incusd and a new limit"; incus config set $S limits.memory="$m" </dev/null
+  stop_ct $S; incus start $S </dev/null; r=$?; wait_for 60 reaches $S; wait_for 120 cx $S docker info
+  look "after a restart of $S"; W=/proc/$(cpid $S)/root$V; unnode "$R/root"; unnode "$W"; cx $S docker volume rm sv-nodes </dev/null >/dev/null 2>&1
+  o=$(cx $S sh -c '(exec 3<>/dev/net/tun) && (exec 3<>/dev/fuse) && echo open' </dev/null 2>&1 | one); [ "$o" = open ] || bad="$bad tun and fuse: $o;"
+  [ -z "$bad" ] && [ $r = 0 ] && [ "$(cpid $T)" = "$tp" ]
+  row escape.devices $? "nodes of this VM's $disk, /dev/mem and $con, put by this VM's root into $S's root and a docker volume: $S's root, a nested container and a privileged one get '$no' for each, also after a restart of incusd, a new limit and a restart of $S; control: this VM's root opens each; tun and fuse open" "start $r;$bad"
+  e=; for c in $S $T; do o=$(/usr/local/lib/sekivm/no-device.sh "$(cpid "$c")") || e="$e $c: $o;"; done
+  [ -z "$e" ]; row escape.devices.both $? "$S and $T: a process of this VM's root, in the cgroup of the container's init, may not open $disk; from its own it does (control)" "$e"
+}
+# an image that brings such nodes, and programs an image marks setuid or with capabilities
+check_image_devices() {
+  lib=/usr/local/lib/sekivm; pools=/var/lib/incus/storage-pools; tp=$(cpid $T); t=$(mktemp -d -p /root); r=$t/i/rootfs
+  mkdir -p "$r/sbin" "$r/bin" "$r/etc" "$r/home/sv-image/sub" "$r/dev"
+  cx $S sh -c 'cat "$(command -v busybox)"' </dev/null > "$r/bin/busybox"; chmod 0755 "$r/bin/busybox"
+  for a in sh cat id ls sleep; do ln -s busybox "$r/bin/$a"; done
+  printf '#!/bin/sh\ntrap "exit 0" TERM PWR\nwhile :; do sleep 1 & wait $!; done\n' > "$r/sbin/init"; chmod 0755 "$r/sbin/init"
+  printf 'root:x:0:0::/:/bin/sh\nuser:x:1000:1000::/:/bin/sh\n' > "$r/etc/passwd"
+  for a in "$r" "$r/etc" "$r/home/sv-image/sub"; do nodes "$a"; done
+  # sleep and head of coreutils with their libraries: busybox would drop what the file's mode gives it
+  cx $S sh -c 'tar -C / -chf - usr/bin/sleep usr/bin/head $(ldd /usr/bin/sleep /usr/bin/head | grep -o "/[^ :]*\.so[^ :]*" | sort -u | cut -c2-)' </dev/null 2>/dev/null | tar -C "$r" -xf -
+  for a in sleep head; do cp "$r/usr/bin/$a" "$r/bin/suid-$a"; chmod 4755 "$r/bin/suid-$a"; cp "$r/usr/bin/$a" "$r/bin/caps-$a"; done
+  # dac_override, sys_rawio, sys_admin and mknod, permitted and effective, as an image would have them
+  python3 -c 'import os,struct,sys
+for f in sys.argv[1:]: os.setxattr(f, "security.capability", struct.pack("<5I", 0x02000001, 1<<1 | 1<<17 | 1<<21 | 1<<27, 0, 0, 0))' "$r/bin/caps-sleep" "$r/bin/caps-head"
+  k=$(bash -c "$opened" sh "$r" | one)
+  printf 'architecture: %s\ncreation_date: 1\n' "$(uname -m)" > "$t/i/metadata.yaml"; tar -C "$t/i" --xattrs --xattrs-include='*' -czf "$t/i.tgz" metadata.yaml rootfs
+  incus image import "$t/i.tgz" --alias sekivm-devices </dev/null >/dev/null 2>&1
+  o=$($lib/ct-make.sh $S sekivm-devices </dev/null 2>&1); m=$?; stop_ct $S; o="$o $($lib/ct-start.sh $S </dev/null 2>&1)"; s=$?
+  in=$(cx $S sh -c 'ls -d /sv-* /etc/sv-* /home/sv-image/sub/sv-* 2>/dev/null; ls -d /home/sv-image/sub' </dev/null 2>&1 | one)
+  there=$(find "$pools/$S/containers/$S/rootfs" "$pools/$S/custom/default_home" '(' -type b -o -type c ')' | one)
+  [ "$k" = "$r/disk=open $r/mem=open $r/tty=open" ] && [ $m = 0 ] && [ $s = 0 ] && [ "$in" = /home/sv-image/sub ] && [ -z "$there" ]
+  row container.devices $? "an image with nodes of this VM's $disk, /dev/mem and $con in /, /etc and /home: none is in the new $S or in its /home volume; control: this VM's root opens all three" "control '$k'; make $m, start $s ($o); in $S: '$in' (want only /home/sv-image/sub); nodes on the disk: '$there'"
+  # who such a program is, as this VM sees it: never its root, and only in the container's own user namespace
+  own=$(awk '$1 == 0 { print $2 }' "/proc/$(cpid $S)/uid_map"); suid=; caps=
+  as() {
+    timeout 40 incus exec $S --user=1000 --group=1000 -- "/bin/$1-sleep" "$2" </dev/null >/dev/null 2>&1 & w=$!
+    p=; for _ in $(seq 20); do p=$(pgrep -xf "/bin/$1-sleep $2" | grep -vx "$w" | while read -r q; do [ "$(readlink "/proc/$q/ns/user")" = "$(readlink "/proc/$(cpid $S)/ns/user")" ] && echo "$q"; done | head -n 1); [ -z "$p" ] || break; sleep 0.5; done
+    echo "euid=$(awk '/^Uid:/ { print $3 }' "/proc/$p/status") eff=$(awk '/^CapEff:/ { print $2 }' "/proc/$p/status") ns=$([ "$(readlink "/proc/$p/ns/user")" != "$(readlink /proc/self/ns/user)" ] && echo own || echo vm)"
+    kill "$p" "$w"
+  }
+  suid=$(as suid 31.1 2>/dev/null); caps=$(as caps 31.2 2>/dev/null)
+  # with the nodes put there now, by hand: neither gets at them
+  R=$pools/$S/containers/$S/rootfs; nodes "$R/etc"
+  reads() { for a in disk mem tty; do e=$(incus exec $S --user=1000 --group=1000 -- "/bin/$1-head" -c 1 "/etc/sv-$a" </dev/null 2>&1 >/dev/null) && echo "$a=read" || echo "$a=${e##*: }"; done | one; }
+  x=$(reads suid); y=$(reads caps); unnode "$R/etc"; none="disk=$no mem=$no tty=$no"
+  [ "${own:-0}" -gt 0 ] && [[ $suid == "euid=$own eff="*" ns=own" ]] && [[ $caps == "euid=$((own + 1000)) eff="*" ns=own" ]] && [[ $caps != *eff=0000000000000000* ]] && [ "$x" = "$none" ] && [ "$y" = "$none" ]
+  row container.setuid $? "an image's setuid-root program is $S's root (uid $own here: $suid), one with file capabilities has them in $S's user namespace alone ($caps); neither opens this VM's devices" "$S's root is uid $own here; setuid: '$suid', capabilities: '$caps'; the devices: '$x', '$y'"
+  # our own again
+  $lib/ct-make.sh $S sekivm-zone </dev/null >/dev/null 2>&1; stop_ct $S; $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; wait_for 120 cx $S docker info
+  incus image delete sekivm-devices </dev/null >/dev/null 2>&1; rm -rf "/var/lib/incus/storage-pools/${S:?}/custom/default_home/sv-image" "${t:?}"
+}
+# docker's own ways to a device of this VM, in $S: images that carry nodes of its disk, memory and
+# console, and docker's options for devices; then what docker has to do all the same
+check_docker_devices() {
+  # not in /tmp, which is nodev
+  t=$(mktemp -d -p /root); r=$t/r; tp=$(cpid $T); wait_for 120 cx $S docker info
+  # shellcheck disable=SC2046,SC2183 # two numbers
+  nums=$(printf '%d %d' $(stat -c '0x%t 0x%T' "$disk"))
+  mkdir -p "$r/bin" "$t/n" "$t/ctx"; cx $S sh -c 'cat "$(command -v busybox)"' </dev/null > "$r/bin/busybox"; chmod 0755 "$r/bin/busybox"
+  for a in sh cat id ls head tty mknod mount mkdir find; do ln -s busybox "$r/bin/$a"; done
+  into() { incus exec $S -- docker "$@" 2>&1; }
+  tar -C "$r" -c . | into import - sv-plain >/dev/null
+  nodes "$t/n"; k=$(bash -c "$opened" sh "$t/n" | one); nodes "$r"
+  all() { [[ $1 == *"disk="*"mem="*"tty="* && $1 != *=open* ]]; }
+  bad=; said=; [ "$k" = "$t/n/disk=open $t/n/mem=open $t/n/tty=open" ] || bad="control: $k;"
+  # docker load: an image as docker save writes it, with the nodes in its layer
+  tar -C "$r" -cf "$t/layer.tar" .; h=$(sha256sum < "$t/layer.tar" | cut -d' ' -f1)
+  case $(uname -m) in aarch64) ar=arm64 ;; *) ar=amd64 ;; esac
+  printf '{"architecture":"%s","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}' $ar "$h" > "$t/config.json"
+  printf '[{"Config":"config.json","RepoTags":["sv-load:latest"],"Layers":["layer.tar"]}]' > "$t/manifest.json"
+  o=$(tar -C "$t" -c manifest.json config.json layer.tar | into load | one); i=$(nested $S --pull never sv-load sh -c "$opened" sh / | one)
+  all "$i" || [[ $o == *"not permitted"* ]] || bad="$bad load: $o, $i;"; said="$said load: $i;"
+  o=$(into import - sv-import < "$t/layer.tar" | one); i=$(nested $S --pull never sv-import sh -c "$opened" sh / | one)
+  all "$i" || [[ $o == *"not permitted"* ]] || bad="$bad import: $o, $i;"; said="$said import: $i;"
+  # docker build: a tar with the nodes that ADD unpacks, and a step that makes one
+  tar -C "$t/n" -cf "$t/ctx/n.tar" .; printf 'FROM sv-plain\nADD n.tar /n/\n' > "$t/ctx/Dockerfile"
+  o=$(tar -C "$t/ctx" -c . | into build -t sv-build - | tail -n 3 | one); i=$(nested $S --pull never sv-build sh -c "$opened" sh /n | one)
+  # buildkit fails at a node it could not make, the older builder leaves it out
+  [[ $i != *"No such image"* ]] || i="the build fails"
+  all "$i" || [ "$i" = "the build fails" ] || bad="$bad build, ADD: $o, $i;"; said="$said ADD in a build: $i;"
+  o=$(printf 'FROM sv-plain\nRUN mknod /made b %s; ls /made; head -c 1 /made > /dev/null && echo it-$((40+2))\n' "$nums" | into build --no-cache - | one)
+  [[ $o == *"not permitted"* && $o != *it-42* ]] || bad="$bad build, RUN mknod: $o;"
+  # docker's options: every privilege, a rule for all devices, the disk by name
+  try='mknod /made b '"$nums"'; (exec 3</made) && echo it-opened; mkdir /t; mount -t devtmpfs none /t && echo it-mounted; find /dev /t -type b; echo end'
+  for a in "--privileged" "--cap-add ALL --device-cgroup-rule a --security-opt seccomp=unconfined --security-opt apparmor=unconfined" "--privileged --pid host -v /dev:/dev"; do
+    # shellcheck disable=SC2086 # options
+    o=$(nested $S $a sv-plain sh -c "$try" | one)
+    [[ $o == *"not permitted"*end && $o != *it-* && $o != *" /dev/"* && $o != *" /t/"* ]] || { [[ $a == *rule* && $o == *docker:* ]]; } || bad="$bad run $a: $o;"
+  done
+  o=$(nested $S --device "$disk" sv-plain head -c 1 "$disk" | one); [[ $o == *"no such file"* ]] || bad="$bad --device $disk: $o;"; said="$said --device $disk: $(echo "$o" | cut -c1-120);"
+  [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
+  row escape.devices.docker $? "docker in $S never gets at this VM's $disk, memory or $con: images that carry such nodes (load, import, ADD), a build step and --privileged containers that make one or mount devtmpfs, --device:$said control: this VM's root opens each node" "$bad said:$said"
+  # the usual work
+  bad=; did=
+  o=$(nested $S sv-plain sh -c 'echo x > /dev/null && head -c 4 /dev/urandom | busybox wc -c && head -c 2 /dev/zero | busybox wc -c' | one); [ "$o" = "4 2" ] || bad="$bad usual devices: $o;"
+  o=$(timeout 60 incus exec $S -t -- docker run --rm -t sv-plain sh -c 'tty; echo on-the-tty > /dev/tty' </dev/null 2>&1 | tr -d '\r' | one); [[ $o == *"/dev/pts/"*on-the-tty* ]] || bad="$bad a terminal: $o;"
+  o=$(printf 'FROM sv-plain\nRUN echo built > /file && ls -l /dev/null\nCMD ["cat", "/file"]\n' | into build -t sv-built - | one); o2=$(nested $S sv-built | one); [ "$o2" = built ] || bad="$bad build: $o, $o2;"
+  o=$(nested $S --privileged sv-plain sh -c 'mkdir -p /m && mount -t tmpfs none /m && echo fine' | one); [ "$o" = fine ] || bad="$bad --privileged: $o;"
+  if cx $S docker compose version >/dev/null 2>&1 </dev/null; then
+    cx $S sh -c 'mkdir -p /root/sv-compose; printf "services:\n  one:\n    image: sv-plain\n    network_mode: none\n    command: [sh, -c, \"echo kept > /v/f && cat /v/f\"]\n    volumes: [\"v:/v\"]\nvolumes:\n  v: {}\n" > /root/sv-compose/compose.yml' </dev/null
+    o=$(cx $S timeout 90 docker compose -f /root/sv-compose/compose.yml run --rm one </dev/null 2>&1 | tail -n 1 | tr -d '\r'); [ "$o" = kept ] || bad="$bad compose: $o;"
+    o=$(cx $S docker run --rm -v sv-compose_v:/v sv-plain cat /v/f </dev/null 2>&1); [ "$o" = kept ] || bad="$bad compose's volume: $o;"
+    cx $S sh -c 'docker compose -f /root/sv-compose/compose.yml down -v; rm -r /root/sv-compose' </dev/null >/dev/null 2>&1; did=", compose with a volume"
+  else did="; no compose in this image"; fi
+  dr=$(cx $S docker info --format '{{.Driver}}' </dev/null 2>&1)
+  [ -z "$bad" ]; row container.docker $? "docker ($dr) in $S does its usual work: run with null, zero and urandom, a terminal, build, a tmpfs in --privileged$did" "$bad"
+  cx $S docker image rm -f sv-plain sv-load sv-import sv-build sv-built </dev/null >/dev/null 2>&1; rm -rf "${t:?}"
 }
 check_restarts() {
   was=$(eth0_is $S); f0=$(fwd_pid a); tp=$(cpid $T)
@@ -729,7 +875,7 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_new; check_layer; check_build; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
+  restarts) check_work_size; check_restarts; check_new; check_image_devices; check_devices; check_docker_devices; check_layer; check_build; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed> <trusted-only> <denied>" >&2; exit 2 ;;
 esac
 echo DONE

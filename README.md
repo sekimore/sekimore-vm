@@ -71,6 +71,7 @@ trusted:                      # what differs for the trusted zone
   before the question. It puts in force exactly the bytes it read.
 - Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
   sha256; the 12 digits elsewhere are only for reading.
+- `restart gw` returns when both zones can use their network again. One that cannot within 20 seconds: exit 1 and its name.
 - Every start of the gateway begins closed. `up` and `restart gw` put the approved version in force
   again without a question. If the gateway's service alone crashed, `status` says so: run `up`.
 - `approve --withdraw` says "closed" only when the gateway confirms it. If it does not get there, `status`
