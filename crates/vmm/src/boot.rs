@@ -90,6 +90,33 @@ fn valid_release(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".+-_~".contains(&b))
 }
 
+/// The version numbers of a release and what kind of kernel it is:
+/// `6.12.122+deb13-cloud-arm64` is 6, 12, 122, 13 and `cloud-arm64`.
+fn numbers(release: &str) -> Option<(Vec<u64>, &str)> {
+    if !valid_release(release) {
+        return None;
+    }
+    let cut = release
+        .match_indices('-')
+        .find(|(i, _)| release[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic()))?
+        .0;
+    let n = release[..cut]
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    Some((n, &release[cut + 1..]))
+}
+
+/// Whether `claimed` is the release of a newer kernel of the same kind than `running`. The claim
+/// comes from a guest: anything that is not such a release is not.
+pub fn is_newer(claimed: &str, running: &str) -> bool {
+    match (numbers(claimed), numbers(running)) {
+        (Some((c, ck)), Some((r, rk))) => ck == rk && c > r,
+        _ => false,
+    }
+}
+
 fn valid_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
@@ -389,6 +416,34 @@ mod tests {
         std::fs::write(d.join(INITRD), b"inotrd").unwrap();
         assert!(resolve(&d, Some((&priv_dir, "gw"))).is_err());
         assert!(!priv_dir.join("gw-initrd.img").exists());
+    }
+
+    #[test]
+    fn only_a_newer_release_of_the_same_kind_is_newer() {
+        let have = "6.12.99+deb13-cloud-arm64";
+        for r in [
+            "6.12.122+deb13-cloud-arm64",
+            "6.13.1+deb13-cloud-arm64",
+            "6.12.99+deb13+1-cloud-arm64",
+            "7.0.0+deb14-cloud-arm64",
+        ] {
+            assert!(is_newer(r, have), "{r}");
+        }
+        assert!(is_newer("6.1.0-31-cloud-amd64", "6.1.0-30-cloud-amd64"));
+        for r in [
+            have,
+            "6.12.98+deb13-cloud-arm64",
+            "6.12.122+deb13-cloud-amd64",
+            "6.12.122+deb13-rt-arm64",
+            "",
+            "-",
+            "99",
+            "99999999999999999999999.1-cloud-arm64",
+            "7.0.0 -cloud-arm64",
+            "7.0.0\u{1b}[2J-cloud-arm64",
+        ] {
+            assert!(!is_newer(r, have), "{r:?}");
+        }
     }
 
     /// The file cannot be replaced between the check and the VMM's load.

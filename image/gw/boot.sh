@@ -44,6 +44,46 @@ kernels=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' | 
 # shellcheck disable=SC2086 # a list of packages
 apt-mark hold $kernels
 
+# So the VM only tells: twice a day, and some minutes after a boot, it looks which kernel Debian has
+# now, and "sekimore-vm status" reads it from this file ("<release> <Unix time>"). A failed look
+# leaves the file as it was, with its old time.
+install -d /usr/local/lib/sekivm
+cat > /usr/local/lib/sekivm/newest-kernel.sh <<'E'
+#!/bin/sh
+# newest-kernel.sh [--now]: at most one look in 12 hours without --now
+set -eu
+f=/var/lib/sekivm/newest-kernel
+[ "${1:-}" = --now ] || [ -z "$(find "$f" -mmin -720 2>/dev/null)" ] || exit 0
+apt-get -q -o APT::Update::Error-Mode=any -o DPkg::Lock::Timeout=300 update >/dev/null
+r=$(apt-cache show --no-all-versions "linux-image-cloud-$(dpkg --print-architecture)" |
+  sed -n 's/^Depends:.*linux-image-\([^ ,]*\).*/\1/p')
+[ -n "$r" ] || { echo "newest-kernel.sh: no kernel in apt's lists" >&2; exit 1; }
+echo "$r $(date +%s)" > "$f.new"
+mv "$f.new" "$f"
+E
+chmod 0755 /usr/local/lib/sekivm/newest-kernel.sh
+cat > /etc/systemd/system/sekivm-newest-kernel.service <<'E'
+[Unit]
+Description=Which kernel Debian has now
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/sekivm/newest-kernel.sh
+Nice=10
+TimeoutStartSec=15min
+E
+cat > /etc/systemd/system/sekivm-newest-kernel.timer <<'E'
+[Unit]
+Description=Which kernel Debian has now
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=1h
+RandomizedDelaySec=5min
+[Install]
+WantedBy=timers.target
+E
+systemctl enable -q sekivm-newest-kernel.timer
+/usr/local/lib/sekivm/newest-kernel.sh --now
+
 # A direct boot from a disk without the kernel's modules would come up without vsock, so without
 # a word to the host. The initrd says so on the console and resets, which ends the VMM.
 cat > /etc/initramfs-tools/scripts/local-bottom/sekivm-modules <<'E'
