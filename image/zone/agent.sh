@@ -1,8 +1,9 @@
 #!/bin/bash
-# The guest agent of the zone VM (crates/guest-agent), built here from its source with Debian's rustc
-# alone: no cargo, no crates. Run by provision.sh with that source next to it.
-#   agent.sh build      /usr/local/bin/sekivm-agent
-#   agent.sh install    makes it the listener on the control port, from the next boot on
+# The guest agent of both VMs (crates/guest-agent), built here from its source with Debian's rustc
+# alone: no cargo, no crates. Run by the VM's provision.sh with that source next to it.
+#   agent.sh build                /usr/local/bin/sekivm-agent
+#   agent.sh install [<socket>]   makes it the listener on the control port, from the next boot on;
+#                                 <socket>: where sekimore-gw takes the stream of signatures (gw VM)
 # The control channel's own server moves to a Unix socket; the agent passes its requests on.
 set -eu
 src=$(cd "$(dirname "$0")" && pwd)/agent
@@ -20,16 +21,17 @@ case ${1:-} in
     rm -r "${out:?}"
     ;;
   install)
+    signing=${2:+ --signing $2}
     install -d /etc/systemd/system/sekivm-serve.service.d
-    cat > /etc/systemd/system/sekivm-serve.service.d/sekivm-zone.conf <<'UNIT'
-# sekimore-vm zone VM: sekivm-agent.service listens on vsock 1025 and passes requests on to this one
+    cat > /etc/systemd/system/sekivm-serve.service.d/sekivm-agent.conf <<'UNIT'
+# sekimore-vm: sekivm-agent.service listens on vsock 1025 and passes requests on to this one
 [Service]
 RuntimeDirectory=sekivm-control
 RuntimeDirectoryMode=0700
 ExecStart=
 ExecStart=/usr/local/bin/sekivm-cable serve -listen unix:/run/sekivm-control/ctl.sock
 UNIT
-    cat > /etc/systemd/system/sekivm-agent.service <<'UNIT'
+    cat > /etc/systemd/system/sekivm-agent.service <<UNIT
 [Unit]
 Description=sekimore-vm: the guest agent (vsock 1025)
 Wants=sekivm-serve.service
@@ -38,7 +40,7 @@ After=local-fs.target sekivm-serve.service
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/local/bin/sekivm-agent --port 1025 --control /run/sekivm-control/ctl.sock
+ExecStart=/usr/local/bin/sekivm-agent --port 1025 --control /run/sekivm-control/ctl.sock$signing
 Restart=always
 RestartSec=1
 
@@ -48,5 +50,5 @@ UNIT
     systemctl daemon-reload
     systemctl enable -q sekivm-agent.service
     ;;
-  *) echo "usage: agent.sh build|install" >&2; exit 2 ;;
+  *) echo "usage: agent.sh build|install [<socket>]" >&2; exit 2 ;;
 esac
