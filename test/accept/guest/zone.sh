@@ -15,7 +15,7 @@
 #   zone.sh net <allowed> <trusted's own> <denied> <ip of allowed> <ip of trusted's own>
 #                                       what each container gets of these names, asked at the same time:
 #                                       yes (name and https), no (the gateway says no to the name, no
-#                                       https), closed (no answer, no https), else what was seen; last
+#                                       https), closed (DNS timed out, no https), else what was seen; last
 #                                       "wires ok" when both forwarders are connected to the gw VM
 #   zone.sh keep <src> <tag> <name> <ip>    probe.py keep in the container, in the background
 #   zone.sh kept <src> <tag>            what it printed
@@ -90,7 +90,7 @@ case ${1:-} in
       c=$(ct "$1")
       d=$(incus exec "$c" -- python3 "$IN/probe.py" dns "$1" "$2" --timeout 3 </dev/null 2>&1)
       h=$(incus exec "$c" -- curl -sS -o /dev/null --connect-timeout 4 -m 10 ${4:+"$4"} --resolve "$2:443:$3" -w '%{http_code}' "https://$2/" </dev/null 2>&1) && h="ok $h"
-      case $d in 'ok rcode=0 answers='[0-9]*) r=yes ;; 'ok rcode=3'*) r=no ;; 'fail no answer'*) r=closed ;; *) r=odd ;; esac
+      case $d in 'ok rcode=0 answers='[0-9]*) r=yes ;; 'ok rcode=3'*) r=no ;; 'fail no answer: timed out'*) r=closed ;; *) r=odd ;; esac
       case $r/$h in yes/ok*) ;; */ok* | yes/* | odd/*) r="odd (dns: $d; https: $(echo "$h" | one | cut -c1-80))" ;; esac
       echo "$c $2 $r"
     }
