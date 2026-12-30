@@ -369,9 +369,15 @@ try {
   $e += Push-File $zs (Join-Path $Here 'guest\zones-check.sh') "$Guest/zones-check.sh" '0755'
   $e += Push-File $zs (Join-Path $Repo 'spike\vz-wiring\guest\onevm\zone-lib.sh') "$Guest/zone-lib.sh" '0755'
   $e += Push-File $gs (Join-Path $Here 'guest\gw.sh') "$Guest/gw.sh" '0755'
+  $e += Push-File $gs (Join-Path $Here 'guest\probe.py') "$Guest/probe.py" '0755'
   $e += Push-File $gs (Join-Path $Repo 'spike\vz-wiring\guest\wire\wire-attack.py') "$Guest/wire-attack.py" '0755'
   $e = @($e | Where-Object { $_ })
   if ($e.Count -gt 0) { Die "could not copy the helpers into the guests: $($e -join '; ')" }
+
+  # a run that was stopped inside approve.ps1 leaves its rules approved, and the gateway waiting for
+  # them instead of the image's own
+  if (Test-Path (Join-Path $VmHome 'approvals')) { $null = Svm @('approve', '--withdraw') }
+  Note "the image's own rules: $(Gw 'own-rules' 60)"
 
   # --- the containers run; the helpers into them --------------------------------------------------------
   $rd = Zn 'ready' 110
