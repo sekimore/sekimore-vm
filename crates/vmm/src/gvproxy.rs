@@ -89,6 +89,8 @@ pub fn token(random: &[u8; 32]) -> String {
 mod tests {
     use super::*;
 
+    // Unix paths in the expectations; gvproxy runs on macOS only
+    #[cfg(unix)]
     #[test]
     fn the_config_is_the_spikes() {
         let f = files(Path::new("/h/net"), "gw");
