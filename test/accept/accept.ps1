@@ -523,8 +523,8 @@ try {
     if ($ws -and $ws.relay -and $ws.gw -and $ws.zone) { Row "relay.$w.link" 'PASS' "wire $w (vsock $($ws.port)): both VMs connected to its relay" }
     else { Row "relay.$w.link" 'FAIL' "wire $w`: $($ws | ConvertTo-Json -Compress)" }
   }
-  $mg = (Ex 'gw' 'cat /sys/class/net/wire-a/mtu /sys/class/net/wire-b/mtu | tr "\n" " "' 10).Out
-  $mz = (Ex 'zone' 'cat /sys/class/net/wire-a/mtu /sys/class/net/wire-b/mtu | tr "\n" " "' 10).Out
+  $mg = (Ex 'gw' 'echo $(cat /sys/class/net/wire-a/mtu) $(cat /sys/class/net/wire-b/mtu)' 10).Out
+  $mz = (Ex 'zone' 'echo $(cat /sys/class/net/wire-a/mtu) $(cat /sys/class/net/wire-b/mtu)' 10).Out
   $want = "$WireMtu $WireMtu"
   Row 'cable.mtu' $(if ($mg -eq $want -and $mz -eq $want) { 'PASS' } else { 'FAIL' }) "wire-a and wire-b MTU, want $WireMtu (-WireMtu): gw $mg, zone $mz"
   foreach ($vm in $Vms) {
