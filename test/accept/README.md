@@ -174,7 +174,13 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.way-in` | what a session shows sandbox: three streams, nothing of the host's environment, no socket and no process of the way in; the same lists taken in the VM do show them (the control) |
 | `enter.shell` | in a pseudo console: a login shell with the window's size, a new size, Ctrl-C (also in a flood of output), the exit code; the title and the clipboard are dropped, and `exec --raw` shows them (the control) |
 | `enter.shell.paste` | 200 kB at once arrive unchanged; a program that does not read them still ends with its window |
-| `enter.down` | `down` while a command runs in sandbox: the client ends with 125 and says why |
+| `enter.down` | `down` with an operation that Incus keeps from a closed window and a command in sandbox that ignores the signals: both VMs off by themselves in under 60 s; the client ends with 125 and says why |
+| `enter.ssh.sandbox`, `enter.ssh.trusted` | the `ssh` of the host with the configuration of `ssh-config --sandbox`: no question, in the container it names as `dev`, streams and exit code |
+| `enter.ssh.editor` | what VS Code does: a server started over one connection lives on after it and answers over the SOCKS port (`-D`) of the next |
+| `enter.ssh.refused` | a port of the zone to the host (`-R`), and root |
+| `enter.ssh.plain` | the machine's own `ssh` with the `ssh_config` it has for everybody: the check passes and it connects; the version is in the row |
+| `enter.ssh.person` | a person's `Host *` with `RemoteForward` and `SendEnv`: no connection, and both are named; with `Host * !sekimore-vm.*` it connects |
+| `enter.ssh.removed` | `ssh-config --remove` leaves no file |
 | `enter.time` | INFO: `exec sandbox -- true` from start to end |
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
 | `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |
