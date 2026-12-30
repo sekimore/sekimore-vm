@@ -651,15 +651,25 @@ pub fn again(paths: &Paths) -> Result<Option<String>, String> {
         .map_err(|e| not(format!("{}: {e}", store.key_file().display())))?
         .ok_or_else(|| not("the approval key is gone: approve again".into()))?;
     let (gw, zs) = (Rest(paths), zones());
-    let has = || in_force(&gw, &zs, &key.public()).unwrap_or_default();
-    let before = has();
+    let has = || in_force(&gw, &zs, &key.public());
+    let before = has().unwrap_or_default();
     apply(&gw, &zs, &key, &a, &config, &settings.document).map_err(not)?;
-    let after = has();
-    Ok(signing_key(&after)
-        .filter(|k| signing_key(&before) != Some(k))
-        .map(|k| {
-            format!("signing with key {k} is now on: git in the sandbox can have any commit or tag signed with it")
-        }))
+    let after = match has() {
+        Ok(v) => v,
+        // without a key in the settings the gateway was given none
+        Err(e) => {
+            return Ok(settings
+                .signing_key
+                .map(|k| format!("cannot tell whether signing with key {k} is on: {e}")))
+        }
+    };
+    let k = signing_key(&after);
+    // a gateway that started has forgotten the key, a person has not. In doubt it is new to them
+    let new = store.signing_is_new(k).unwrap_or(true);
+    Ok(k.filter(|k| new || signing_key(&before) != Some(k)).map(|k| {
+        let now = if new { "now " } else { "" };
+        format!("signing with key {k} is {now}on: git in the sandbox can have any commit or tag signed with it")
+    }))
 }
 
 /// Nothing is approved: rules that a failed withdrawal left in the gateway go.
