@@ -35,8 +35,9 @@ fn killed_at_any_moment() {
         p.write("host", &format!("h/{i}"), &text(i, 0));
         p.write("vm", &format!("v/{i}"), &text(i, 0));
     }
+    let dir = p.dir.to_path_buf();
     let whole = |side: &str| {
-        for (f, c) in tree(&p.dir.join(side)) {
+        for (f, c) in tree(&dir.join(side)) {
             let Some(i) = f.split_once('/').and_then(|(_, i)| i.parse::<usize>().ok()) else {
                 continue;
             };
@@ -47,41 +48,43 @@ fn killed_at_any_moment() {
             );
         }
     };
-    for round in 1..=25 {
+    let run = |edits: &dyn Fn(), before: u64, after: u64| {
         let mut c = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "child"])
-            .env(CHILD, &*p.dir)
+            .env(CHILD, &dir)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(100 + round as u64 * 17));
-        // a few edits on each side that the next runs carry over, few enough not to ask
-        for i in 0..3 {
-            p.write(
-                "host",
-                &format!("h/{}", (round * 3 + i) % n),
-                &text((round * 3 + i) % n, round),
-            );
-            p.write(
-                "vm",
-                &format!("v/{}", (round * 3 + i) % n),
-                &text((round * 3 + i) % n, round),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(150 + round as u64 * 11));
+        std::thread::sleep(Duration::from_millis(before));
+        edits();
+        std::thread::sleep(Duration::from_millis(after));
         c.kill().unwrap();
         c.wait().unwrap();
         whole("host");
         whole("vm");
+    };
+    // during the first sync, when nothing is known yet to have been the same
+    (1..=10).for_each(|i| run(&|| (), i * 40, 0));
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!((s.conflict_count, s.synced), (0, 2 * n + 2), "{s:#?}");
+    p.stop();
+    // and with a few edits on each side that the next runs carry over, too few to ask
+    for round in 1..=25 {
+        let edits = || {
+            for i in round * 3..round * 3 + 3 {
+                p.write("host", &format!("h/{i}"), &text(i, round));
+                p.write("vm", &format!("v/{i}"), &text(i, round));
+            }
+        };
+        run(&edits, 100 + round as u64 * 17, 150 + round as u64 * 11);
     }
     p.start();
     let s = p.settle();
     p.same();
-    assert_eq!(
-        (s.conflict_count, tree(&p.dir.join("host")).len()),
-        (0, 2 * n + 2)
-    );
-    for round in 23..=25 {
+    assert_eq!((s.conflict_count, s.synced), (0, 2 * n + 2), "{s:#?}");
+    for round in 1..=25 {
         let i = round * 3;
         assert_eq!(p.read("vm", &format!("h/{i}")), text(i, round));
         assert_eq!(p.read("host", &format!("v/{i}")), text(i, round));

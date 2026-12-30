@@ -416,6 +416,20 @@ fn a_lost_record_loses_no_file() {
     );
 }
 
+/// As after a kill between "the file is there" and "it is noted": there is no version both had, so
+/// an edit made then cannot be told from two edits.
+#[test]
+fn an_edit_before_the_first_note_keeps_both() {
+    let mut p = Pair::new(opts());
+    p.write("host", "a", "edited");
+    p.write("vm", "a", "0");
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!((p.read("host", "a"), s.conflict_count), ("0".into(), 1));
+    assert_eq!(p.read("vm", &s.conflicts[0]), "edited");
+}
+
 #[test]
 fn two_processes_and_overlapping_folders_are_refused() {
     let p = Pair::synced(opts(), &[("a", "0")]);
