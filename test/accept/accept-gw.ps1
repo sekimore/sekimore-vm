@@ -509,6 +509,8 @@ try {
     'escape.pids', 'escape.hog', 'vm.memory', 'sandbox.apt-sources', 'trusted.apt-sources',
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'vm.disk') 2400
   Zones-Rows 'restarts' $AllowHost @('restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.unconfined', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd') 1500
+  $dg = (Ex 'zone' 'tail -c 6000 /run/sekivm-diag 2>/dev/null' 10).Out
+  if ($dg) { Notes 'zones.restart.incusd, in the zone VM:'; Notes '```'; Notes $dg; Notes '```' }
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()
@@ -566,7 +568,7 @@ try {
   foreach ($pr in @(@($wa0, $wa1), @($wb0, $wb1))) {
     if ((Kv $pr[1] 'state') -ne 'connected' -or (Kv $pr[0] 'fwd-pid') -notmatch '^[1-9]' -or (Kv $pr[0] 'fwd-pid') -ne (Kv $pr[1] 'fwd-pid') -or
       (Kv $pr[0] 'connects') -notmatch '^[1-9]' -or (Kv $pr[0] 'connects') -ne (Kv $pr[1] 'connects') -or
-      -not (Kv $pr[0] 'eth0') -or (Kv $pr[0] 'eth0') -ne (Kv $pr[1] 'eth0')) { $same = $false }
+      (Kv $pr[0] 'eth0') -notmatch ' 10\.100\.[12]\.2/24 default via ' -or (Kv $pr[0] 'eth0') -ne (Kv $pr[1] 'eth0')) { $same = $false }
   }
   Row 'zones.wire.gw-restart' $(if ($same -and $totals.Count -gt 0 -and $totals.Count -eq $RestartRounds) { 'PASS' } else { 'FAIL' }) "after $($totals.Count) restarts of the gw VM each forwarder of the zone VM is the same process on the same connection (connects), and eth0 the same: sandbox $wa0 -> $wa1; trusted $wb0 -> $wb1"
   # after the VM restarts: a fresh boot of the gateway, its tenants created anew
@@ -595,7 +597,7 @@ try {
   # MAC, MTU, address and route; the interface's index is a new boot's
   $e1 = ((Kv $wa1 'eth0') -replace '^\d+ ', '') + '; ' + ((Kv $wb1 'eth0') -replace '^\d+ ', '')
   $e2 = ((Kv $wa2 'eth0') -replace '^\d+ ', '') + '; ' + ((Kv $wb2 'eth0') -replace '^\d+ ', '')
-  $ok = $r.Code -eq 0 -and $rd -eq 'ok' -and $h -match '^ok [23]\d\d' -and $h2 -match '^ok [23]\d\d' -and $e1 -eq $e2
+  $ok = $r.Code -eq 0 -and $rd -eq 'ok' -and $h -match '^ok [23]\d\d' -and $h2 -match '^ok [23]\d\d' -and $e2 -match '/24 default via .*/24 default via ' -and $e1 -eq $e2
   Row 'zones.reboot' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up: containers $rd, sandbox $h, trusted $h2, ${secs}s after up began; eth0 $(if ($e1 -eq $e2) { "the same: $e2" } else { "$e1 -> $e2" })"
 
   # --- down ------------------------------------------------------------------------------------------------

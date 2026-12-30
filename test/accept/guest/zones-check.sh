@@ -475,10 +475,20 @@ lxc.apparmor.profile = unconfined" </dev/null 2>&1; incus start $S </dev/null 2>
     row "restart.tainted.$1" $? "$1's root set on its eth0: $k, MTU 1400, and powered off: $2 restarts and has its wire ($n2); $1 starts with none of it ($n1)" "set: '$k'; $1 off: $off; $2 restart $r2, https $b2, eth0 '$n2' (before '$w2'); $1 then https $b1, eth0 '$n1' (before '$w1'), left: '${left:-nothing}'; $(echo "$e" | one)"
   done
 
-  a=$(cpid $S) b=$(cpid $T)
-  systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5
-  [ -n "$a" ] && [ -n "$b" ] && [ "$(cpid $S)" = "$a" ] && [ "$(cpid $T)" = "$b" ] && reaches $S && reaches $T
-  row restart.incusd $? "incusd restarted: both containers kept their init ($a, $b) and their wires" "$S init $a -> $(cpid $S), $T $b -> $(cpid $T); https $(https $S "$ALLOWED"), $(https $T "$ALLOWED")"
+  # incusd restarted, several times: "incus exec" into a running container must go on working too
+  a=$(cpid $S) b=$(cpid $T); bad=
+  for i in 1 2 3 4 5 6 7 8; do
+    systemctl reset-failed incus.service; systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5
+    for c in $S $T; do
+      e=$(incus exec "$c" -- true </dev/null 2>&1) && continue
+      bad="$bad restart $i: incus exec $c: $e;"
+      { echo "== $c after restart $i of incusd: $e"; grep -h . "/var/log/incus/$c/forkexec.log" "/var/log/incus/$c/lxc.log" 2>&1 | tail -n 12; grep incus /sys/kernel/security/apparmor/profiles
+        tr -d '\0' < "/proc/$(cpid "$c")/attr/current"; dmesg | grep -i apparmor | tail -n 5; journalctl -u incus -n 12 --no-pager -o cat; } >> /run/sekivm-diag 2>&1
+    done
+    [ -z "$bad" ] || break
+  done
+  [ -n "$a" ] && [ -n "$b" ] && [ -z "$bad" ] && [ "$(cpid $S)" = "$a" ] && [ "$(cpid $T)" = "$b" ] && reaches $S && reaches $T
+  row restart.incusd $? "incusd restarted 8 times: both containers kept their init ($a, $b) and their wires, and answer incus exec" "$bad $S init $a -> $(cpid $S), $T $b -> $(cpid $T); https $(https $S "$ALLOWED"), $(https $T "$ALLOWED")"
 }
 
 case $MODE in
