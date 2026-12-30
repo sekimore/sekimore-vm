@@ -618,9 +618,12 @@ check_image_devices() {
   printf '#!/bin/sh\ntrap "exit 0" TERM PWR\nwhile :; do sleep 1 & wait $!; done\n' > "$r/sbin/init"; chmod 0755 "$r/sbin/init"
   printf 'root:x:0:0::/:/bin/sh\nuser:x:1000:1000::/:/bin/sh\n' > "$r/etc/passwd"
   for a in "$r" "$r/etc" "$r/home/sv-image/sub"; do nodes "$a"; done
-  cp "$r/bin/busybox" "$r/bin/sv-suid"; chmod 4755 "$r/bin/sv-suid"
-  # cap_dac_override, cap_sys_admin and cap_sys_rawio, permitted and effective: revision 2, as an image would have it
-  cp "$r/bin/busybox" "$r/bin/sv-caps"; python3 -c 'import os,struct,sys; os.setxattr(sys.argv[1], "security.capability", struct.pack("<5I", 0x02000001, 1<<1 | 1<<17 | 1<<21, 0, 0, 0))' "$r/bin/sv-caps"
+  # sleep and head of coreutils with their libraries: busybox would drop what the file's mode gives it
+  cx $S sh -c 'tar -C / -chf - usr/bin/sleep usr/bin/head $(ldd /usr/bin/sleep /usr/bin/head | grep -o "/[^ :]*\.so[^ :]*" | sort -u | cut -c2-)' </dev/null 2>/dev/null | tar -C "$r" -xf -
+  for a in sleep head; do cp "$r/usr/bin/$a" "$r/bin/suid-$a"; chmod 4755 "$r/bin/suid-$a"; cp "$r/usr/bin/$a" "$r/bin/caps-$a"; done
+  # dac_override, sys_rawio, sys_admin and mknod, permitted and effective, as an image would have them
+  python3 -c 'import os,struct,sys
+for f in sys.argv[1:]: os.setxattr(f, "security.capability", struct.pack("<5I", 0x02000001, 1<<1 | 1<<17 | 1<<21 | 1<<27, 0, 0, 0))' "$r/bin/caps-sleep" "$r/bin/caps-head"
   k=$(bash -c "$opened" sh "$r" | one)
   printf 'architecture: %s\ncreation_date: 1\n' "$(uname -m)" > "$t/i/metadata.yaml"; tar -C "$t/i" --xattrs --xattrs-include='*' -czf "$t/i.tgz" metadata.yaml rootfs
   incus image import "$t/i.tgz" --alias sekivm-devices </dev/null >/dev/null 2>&1
@@ -632,16 +635,16 @@ check_image_devices() {
   # who such a program is, as this VM sees it: never its root, and only in the container's own user namespace
   own=$(awk '$1 == 0 { print $2 }' "/proc/$(cpid $S)/uid_map"); suid=; caps=
   as() {
-    timeout 40 incus exec $S --user=1000 --group=1000 -- "/bin/$1" sleep "$2" </dev/null >/dev/null 2>&1 & w=$!
-    p=; for _ in $(seq 20); do p=$(pgrep -xf "/bin/$1 sleep $2" | grep -vx "$w" | while read -r q; do [ "$(readlink "/proc/$q/ns/user")" = "$(readlink "/proc/$(cpid $S)/ns/user")" ] && echo "$q"; done | head -n 1); [ -z "$p" ] || break; sleep 0.5; done
+    timeout 40 incus exec $S --user=1000 --group=1000 -- "/bin/$1-sleep" "$2" </dev/null >/dev/null 2>&1 & w=$!
+    p=; for _ in $(seq 20); do p=$(pgrep -xf "/bin/$1-sleep $2" | grep -vx "$w" | while read -r q; do [ "$(readlink "/proc/$q/ns/user")" = "$(readlink "/proc/$(cpid $S)/ns/user")" ] && echo "$q"; done | head -n 1); [ -z "$p" ] || break; sleep 0.5; done
     echo "euid=$(awk '/^Uid:/ { print $3 }' "/proc/$p/status") eff=$(awk '/^CapEff:/ { print $2 }' "/proc/$p/status") ns=$([ "$(readlink "/proc/$p/ns/user")" != "$(readlink /proc/self/ns/user)" ] && echo own || echo vm)"
     kill "$p" "$w"
   }
-  suid=$(as sv-suid 31.1 2>/dev/null); caps=$(as sv-caps 31.2 2>/dev/null)
+  suid=$(as suid 31.1 2>/dev/null); caps=$(as caps 31.2 2>/dev/null)
   # with the nodes put there now, by hand: neither gets at them
   R=$pools/$S/containers/$S/rootfs; nodes "$R/etc"
-  x=$(incus exec $S --user=1000 --group=1000 -- /bin/sv-suid sh -c "$opened" sh /etc </dev/null 2>&1 | one); y=$(incus exec $S --user=1000 --group=1000 -- /bin/sv-caps sh -c "$opened" sh /etc </dev/null 2>&1 | one); unnode "$R/etc"
-  none="/etc/disk=$no /etc/mem=$no /etc/tty=$no"
+  reads() { for a in disk mem tty; do e=$(incus exec $S --user=1000 --group=1000 -- "/bin/$1-head" -c 1 "/etc/sv-$a" </dev/null 2>&1 >/dev/null) && echo "$a=read" || echo "$a=${e##*: }"; done | one; }
+  x=$(reads suid); y=$(reads caps); unnode "$R/etc"; none="disk=$no mem=$no tty=$no"
   [ "${own:-0}" -gt 0 ] && [[ $suid == "euid=$own eff="*" ns=own" ]] && [[ $caps == "euid=$((own + 1000)) eff="*" ns=own" ]] && [[ $caps != *eff=0000000000000000* ]] && [ "$x" = "$none" ] && [ "$y" = "$none" ]
   row container.setuid $? "an image's setuid-root program is $S's root (uid $own here: $suid), one with file capabilities has them in $S's user namespace alone ($caps); neither opens this VM's devices" "$S's root is uid $own here; setuid: '$suid', capabilities: '$caps'; the devices: '$x', '$y'"
   # our own again
