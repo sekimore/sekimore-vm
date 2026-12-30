@@ -11,6 +11,19 @@ use std::time::{Duration, Instant};
 use sekimore_vm_guest_agent::{serve, Config};
 use sekimore_vm_proto::enter::{Size, Start, ToGuest, Tty, Zone};
 
+/// A connection to the host as vfkit carries it: the guest's end closes only when a write to a host
+/// that is gone fails.
+fn through_vfkit() -> (UnixStream, UnixStream) {
+    let ((host, h), (g, guest)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
+    let (h2, g2) = (h.try_clone().unwrap(), g.try_clone().unwrap());
+    std::thread::spawn(move || std::io::copy(&mut &h2, &mut &g2));
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut &g, &mut &h);
+        let _ = g.shutdown(std::net::Shutdown::Both);
+    });
+    (host, guest)
+}
+
 fn open_files() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
@@ -24,7 +37,7 @@ fn unread_input_does_not_keep_a_session() {
     std::fs::write(&incus, sh).unwrap();
     std::fs::set_permissions(&incus, std::fs::Permissions::from_mode(0o755)).unwrap();
     let before = open_files();
-    for (tty, cmd) in [
+    let cases = [
         (true, "stty raw -echo; exec sleep 100"),
         (true, "exec sleep 100"),
         (
@@ -35,8 +48,13 @@ fn unread_input_does_not_keep_a_session() {
         (false, "exec sleep 100 < /dev/null"),
         // ends by itself with the input unread
         (true, "stty raw -echo; sleep 1"),
-    ] {
-        let (mut host, guest) = UnixStream::pair().unwrap();
+    ];
+    let all = [false, true].map(|v| cases.map(|(tty, cmd)| (v, tty, cmd)));
+    for (vfkit, tty, cmd) in all.into_iter().flatten() {
+        let (mut host, guest) = match vfkit {
+            true => through_vfkit(),
+            false => UnixStream::pair().unwrap(),
+        };
         let cfg = Config {
             incus: incus.clone(),
             control: "/nonexistent".into(),
@@ -60,11 +78,19 @@ fn unread_input_does_not_keep_a_session() {
         drop(host);
         let end = Instant::now() + Duration::from_secs(8);
         while !t.is_finished() {
-            assert!(Instant::now() < end, "tty {tty}, {cmd}: still there");
+            assert!(
+                Instant::now() < end,
+                "vfkit {vfkit}, tty {tty}, {cmd}: still there"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         t.join().unwrap();
     }
-    assert_eq!(open_files(), before);
+    // vfkit's own ends go right after the session
+    let end = Instant::now() + Duration::from_secs(5);
+    while open_files() != before {
+        assert!(Instant::now() < end, "{} of {before}", open_files());
+        std::thread::sleep(Duration::from_millis(20));
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }

@@ -163,6 +163,7 @@ fn relay(client: &Stream, guest: &Stream, req: &ExecRequest) -> io::Result<()> {
         match ToHost::read(&mut &*guest) {
             Ok(Some(ToHost::Stdout(b))) => out.send(b, client)?,
             Ok(Some(ToHost::Stderr(b))) => err.send(b, client)?,
+            Ok(Some(ToHost::ALIVE)) => {}
             Ok(Some(m @ ToHost::Taken(_))) => m.write(&mut &*client)?,
             Ok(Some(m @ ToHost::Exit(_))) => break m,
             Ok(Some(ToHost::Failed(m))) => break ToHost::Failed(one_line(&m)),
