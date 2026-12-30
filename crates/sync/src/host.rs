@@ -113,6 +113,9 @@ pub struct Question {
     pub in_vm: usize,
     /// Done without asking in the last minutes; they count as well.
     pub lately: usize,
+    /// How many of both are deletes.
+    #[serde(default)]
+    pub deleted: usize,
     /// How many of those on the host are conflicts.
     #[serde(default)]
     pub conflicts: usize,
@@ -1168,6 +1171,7 @@ impl Folder {
             on_host: n(Side::Host),
             in_vm: n(Side::Vm),
             lately: self.window.host.len() + self.window.vm.len(),
+            deleted: hits.iter().filter(|a| a.new.is_none()).count(),
             conflicts: hits.iter().filter(|a| a.conflict).count(),
             new_in_vm,
             all_gone,

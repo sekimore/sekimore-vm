@@ -2,7 +2,8 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, PATH_DOWN, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_RESTART_GW, PATH_STATUS, PATH_UP,
+    ErrorBody, PATH_DOWN, PATH_FOLDERS, PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS,
+    PATH_RESTART_GW, PATH_STATUS, PATH_UP,
 };
 use serde::Serialize;
 
@@ -41,7 +42,8 @@ fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let want = match path {
         PATH_STATUS => "GET",
-        PATH_UP | PATH_DOWN | PATH_RESTART_GW | PATH_GATEWAY | PATH_GATEWAY_KEYS => "POST",
+        PATH_UP | PATH_DOWN | PATH_FOLDERS | PATH_FOLDER_ANSWER | PATH_RESTART_GW
+        | PATH_GATEWAY | PATH_GATEWAY_KEYS => "POST",
         _ => return error(404, format!("no such path: {path}")),
     };
     if method != want {
@@ -51,6 +53,8 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         PATH_STATUS => answer(Ok(api.status())),
         PATH_UP => answer(api.up()),
         PATH_RESTART_GW => answer(api.restart("gw")),
+        PATH_FOLDERS => answer(api.folders()),
+        PATH_FOLDER_ANSWER => with_body(body, |a| api.answer_folder(&a)),
         PATH_GATEWAY => with_body(body, |c| api.gateway(&c)),
         PATH_GATEWAY_KEYS => with_body(body, |k| api.gateway_keys(&k)),
         _ => answer(api.down()),
@@ -83,6 +87,7 @@ mod tests {
                 console: String::new(),
             }],
             wires: vec![],
+            folders: vec![],
         }
     }
 

@@ -12,9 +12,11 @@ httparse.workspace = true
 sekimore-vm-api.workspace = true
 sekimore-vm-cable.workspace = true
 sekimore-vm-proto.workspace = true
+sekimore-vm-sync.workspace = true
 sekimore-vm-vmm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

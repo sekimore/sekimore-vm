@@ -5,6 +5,7 @@
 pub mod config;
 pub mod daemon;
 pub mod enter;
+pub mod folders;
 pub mod gwconf;
 pub mod handlers;
 pub mod host;

@@ -11,13 +11,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
+    DaemonInfo, FolderAnswer, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::Boot;
 use sekimore_vm_vmm::{Verified, VmSpec};
 
 use crate::config::{VMS, WIRES};
+use crate::folders::Folders;
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
 use crate::sock::Stream;
@@ -53,6 +54,14 @@ pub trait Api: Send + Sync {
     /// A new connection to the zone VM's control port, for a session ([`crate::enter`]).
     fn open_zone(&self) -> Result<Stream, ApiError> {
         Err(ApiError::Failed("no zone VM".into()))
+    }
+    /// Has the synced folders be those of the settings.
+    fn folders(&self) -> Result<Status, ApiError> {
+        Err(ApiError::Failed("folders: not supported".into()))
+    }
+    /// Answers the question of a paused folder.
+    fn answer_folder(&self, _a: &FolderAnswer) -> Result<serde_json::Value, ApiError> {
+        Err(ApiError::Failed("folders: not supported".into()))
     }
     /// Passes one request on to sekimore-gw's API in the running gw VM.
     fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
@@ -162,6 +171,8 @@ pub struct Service<H: Host> {
     inner: Mutex<Inner>,
     exit: AtomicBool,
     info: DaemonInfo,
+    /// Synced while the zone VM runs.
+    folders: Option<Folders>,
 }
 
 impl<H: Host> Service<H> {
@@ -193,6 +204,14 @@ impl<H: Host> Service<H> {
             }),
             exit: AtomicBool::new(false),
             info,
+            folders: None,
+        }
+    }
+
+    pub fn with_folders(self, folders: Folders) -> Self {
+        Service {
+            folders: Some(folders),
+            ..self
         }
     }
 
@@ -203,6 +222,12 @@ impl<H: Host> Service<H> {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_folders(&self) {
+        if let Some(f) = &self.folders {
+            f.start();
+        }
     }
 
     /// Takes the service for `up` or `down`, or says who has it.
@@ -306,6 +331,9 @@ impl<H: Host> Service<H> {
 
     /// Stops everything: guests (poweroff, then quit, then kill), relays, sockets.
     fn tear_down(&self, mark_stopped: bool) {
+        if let Some(f) = &self.folders {
+            f.stop();
+        }
         let running: Vec<&'static str> = {
             let mut g = self.lock();
             for vm in g.vms.iter_mut() {
@@ -566,6 +594,11 @@ impl<H: Host> Api for Service<H> {
             daemon: Some(self.info.clone()),
             vms,
             wires,
+            folders: self
+                .folders
+                .as_ref()
+                .map(Folders::status)
+                .unwrap_or_default(),
         }
     }
 
@@ -583,6 +616,7 @@ impl<H: Host> Api for Service<H> {
             if relays_up && g.vms.iter().all(|v| v.state == VmState::Running) {
                 g.phase = Phase::Idle;
                 drop(g);
+                self.start_folders();
                 return Ok(self.status());
             }
             let leftovers =
@@ -612,6 +646,8 @@ impl<H: Host> Api for Service<H> {
                 }
             }
             self.tear_down(false);
+        } else {
+            self.start_folders();
         }
         drop(_release);
         r.map(|_| self.status()).map_err(ApiError::Failed)
@@ -644,6 +680,29 @@ impl<H: Host> Api for Service<H> {
             ));
         }
         self.host.open("zone").map_err(ApiError::Failed)
+    }
+
+    fn folders(&self) -> Result<Status, ApiError> {
+        // with the VMs down they are read at the next up
+        let up = self
+            .claim()?
+            .vms
+            .iter()
+            .all(|v| v.state == VmState::Running);
+        let release = self.release_on_drop();
+        if up {
+            self.start_folders();
+        }
+        drop(release);
+        Ok(self.status())
+    }
+
+    fn answer_folder(&self, a: &FolderAnswer) -> Result<serde_json::Value, ApiError> {
+        let f = self.folders.as_ref();
+        f.ok_or_else(|| "no folder is synced".to_string())
+            .and_then(|f| f.answer(a))
+            .map_err(ApiError::Failed)?;
+        Ok(serde_json::json!({}))
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {

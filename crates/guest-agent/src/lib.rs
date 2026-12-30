@@ -2,11 +2,15 @@
 //! and runs sessions in the containers ([`sekimore_vm_proto::enter`]) with `incus exec`. Any other
 //! request goes on to the control channel of the guest provisioning, on a Unix socket.
 //!
+//! For the folder sync it starts that program, as the owner of `/work` and with nothing else in its
+//! reach, and hands it the connection.
+//!
 //! It runs as the VM's root, outside the containers. What comes from a container is bytes to pass
 //! on, never looked into.
 #![cfg(target_os = "linux")]
 
 mod session;
+pub mod sync;
 mod sys;
 
 use std::io::{self, Read, Write};
@@ -16,13 +20,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sekimore_vm_proto::enter::{Start, ToHost, MAGIC};
+use sekimore_vm_proto::enter::{Ask, ToHost, MAGIC};
 
 pub struct Config {
     /// The `incus` command.
     pub incus: PathBuf,
     /// Where the control channel's own server listens.
     pub control: PathBuf,
+    /// The command for the guest's half of the folder sync, on stdin and stdout.
+    pub sync: Vec<String>,
 }
 
 /// Serves the vsock port until it cannot any more.
@@ -59,8 +65,12 @@ pub fn serve(mut conn: UnixStream, cfg: &Config) {
             eprintln!("sekivm-agent: {}: {e}", cfg.control.display());
         }
     } else {
-        match Start::read_after_magic(&mut conn) {
-            Ok(start) => {
+        match Ask::read_after_magic(&mut conn) {
+            Ok(Ask::Sync) => {
+                let _ = conn.set_read_timeout(None);
+                sync::run(&conn, &cfg.sync);
+            }
+            Ok(Ask::Exec(start)) => {
                 let _ = conn.set_read_timeout(None);
                 session::run(&conn, &start, cfg);
             }

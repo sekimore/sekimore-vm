@@ -10,6 +10,8 @@
 //! trusted.add = ["status.example"]
 //! trusted.remove = ["pypi.org"]
 //! ```
+//!
+//! What else is in it is passed over here: `[projects.<name>.folders]`.
 
 use std::io;
 use std::path::Path;
@@ -37,6 +39,9 @@ struct Ceiling {
 struct Project {
     #[serde(default)]
     trusted: Trusted,
+    /// The person's, too, and nothing the gateway knows of: the daemon reads and checks them.
+    #[serde(default, rename = "folders", skip_serializing)]
+    _folders: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -118,7 +123,8 @@ mod tests {
     #[test]
     fn the_ceiling_and_the_projects_reach_the_gateway() {
         let s = parse(
-            "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.add = [\"a.example\"]\n",
+            "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.add = [\"a.example\"]\n\
+             [projects.shop.folders.work]\nhost = \"~/shop\"\n",
             true,
         )
         .unwrap();
@@ -127,6 +133,7 @@ mod tests {
         assert_eq!(s.ceiling, ["gist.example"]);
         assert_eq!(v["ceiling"]["deny_domains"][0], "gist.example");
         assert_eq!(v["projects"]["shop"]["trusted"]["add"][0], "a.example");
+        assert!(v["projects"]["shop"].get("folders").is_none(), "{v}");
     }
 
     #[test]

@@ -69,6 +69,10 @@ pub trait Host: Send + Sync {
     fn open(&self, vm: &str) -> Result<sock::Stream, String> {
         Err(format!("{vm}: no connection"))
     }
+    /// The same for the zone VM, for a thread of its own.
+    fn zone_opener(&self) -> crate::folders::Opener {
+        Arc::new(|| Err("zone: no connection".into()))
+    }
     /// Removes the sockets and the boot files' copies a previous run left (also after a crash).
     fn clean(&self) -> io::Result<()>;
     /// Removes one VM's own vsock socket, which its VMM left when it exited; the relays'
@@ -199,6 +203,11 @@ impl Host for RealHost {
 
     fn open(&self, vm: &str) -> Result<sock::Stream, String> {
         open(&self.paths.vsock(vm), self.vmm.hybrid_vsock())
+    }
+
+    fn zone_opener(&self) -> crate::folders::Opener {
+        let (base, hybrid) = (self.paths.vsock("zone"), self.vmm.hybrid_vsock());
+        Arc::new(move || open(&base, hybrid))
     }
 
     fn clean_vm(&self, vm: &str) -> io::Result<()> {

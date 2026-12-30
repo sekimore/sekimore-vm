@@ -11,6 +11,7 @@ use sekimore_vm_api::enter::exec_zone;
 
 use crate::config::Paths;
 use crate::enter;
+use crate::folders::Folders;
 use crate::handlers::route;
 use crate::host::{Host, RealHost};
 use crate::http::{read_request, roundtrip, write_response, HttpError};
@@ -55,7 +56,8 @@ pub fn run(paths: Paths) -> io::Result<()> {
         paths: paths.clone(),
         vmm,
     };
-    let svc = Arc::new(Service::new(host, Timing::default()));
+    let folders = Folders::new(paths.clone(), host.zone_opener());
+    let svc = Arc::new(Service::new(host, Timing::default()).with_folders(folders));
     // `lock` stays held until the process exits
     eprintln!(
         "sekimore-vm daemon: pid {} on {}",
