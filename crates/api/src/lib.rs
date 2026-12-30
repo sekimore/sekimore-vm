@@ -12,6 +12,7 @@
 //! | POST | `/v1/zones/{zone}/exec` | a session in the zone's container, see [`enter`] |
 //! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is |
 //! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
+//! | POST | `/v1/zones/bundles` | a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
 //!
 //! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
 
@@ -27,6 +28,7 @@ pub const PATH_DOWN: &str = "/v1/down";
 pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
 pub const PATH_GATEWAY: &str = "/v1/vms/gw/gateway";
 pub const PATH_GATEWAY_KEYS: &str = "/v1/vms/gw/gateway/keys";
+pub const PATH_BUNDLES: &str = "/v1/zones/bundles";
 
 /// The state of one VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +180,17 @@ pub struct GatewayCall {
 pub struct GatewayAnswer {
     pub code: u16,
     pub body: serde_json::Value,
+}
+
+/// What a zone's container has from the gateway: its certificate, settings and command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneFiles {
+    pub zone: String,
+    /// How many; 0 while the gateway has no rules for the zone.
+    pub files: usize,
+    /// Why they are not there, or not taken in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The public keys whose approvals the gateway takes (`ed25519:<base64>`).

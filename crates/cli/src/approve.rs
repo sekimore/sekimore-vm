@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use sekimore_vm_api::{
-    ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, PATH_GATEWAY,
-    PATH_GATEWAY_KEYS, PATH_STATUS,
+    ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, ZoneFiles, PATH_BUNDLES,
+    PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_STATUS,
 };
 use sekimore_vm_approve::key::Key;
 use sekimore_vm_approve::review::{review, safe};
@@ -289,8 +289,10 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         )
     })?;
     print!("{}", render(&look(paths, None)));
+    // in force, whatever comes of these
+    let files = bring(paths);
     println!("withdraw it: sekimore-vm approve {project} --withdraw");
-    Ok(true)
+    files.map(|()| true)
 }
 
 /// The answer of a person at a terminal, or exactly this version, whole: the digits shown are not
@@ -355,6 +357,8 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
     // a gateway that does not run has forgotten its rules
     if gw_state(paths)? != VmState::Stopped {
         close(&Rest(paths), &zones()).map_err(|e| format!("{done}, but not closed: {e}"))?;
+        println!("{done}: both zones are closed");
+        return bring(paths).map(|()| true);
     }
     println!("{done}: both zones are closed");
     Ok(true)
@@ -612,6 +616,31 @@ pub fn again(paths: &Paths) -> Result<(), String> {
         &settings.document,
     )
     .map_err(not)
+}
+
+/// What the containers get from the gateway by the approved rules: brought there again, as each
+/// start of the gateway and each approval can change it.
+pub fn files(paths: &Paths) -> Result<(), String> {
+    match current(&open_store(paths)?)? {
+        Some(_) => bring(paths),
+        None => Ok(()),
+    }
+}
+
+fn bring(paths: &Paths) -> Result<(), String> {
+    let not = |e: String| format!("the containers do not have the gateway's files: {e}");
+    let all: Vec<ZoneFiles> = Rest(paths)
+        .post(PATH_BUNDLES, &serde_json::json!({}))
+        .map_err(not)?;
+    let bad: Vec<String> = all
+        .iter()
+        .filter_map(|z| Some(format!("{}: {}", z.zone, safe(z.error.as_ref()?))))
+        .collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(not(format!("{}. Run up again", bad.join("; "))))
+    }
 }
 
 /// Nothing is approved: rules that a failed withdrawal left in the gateway go.

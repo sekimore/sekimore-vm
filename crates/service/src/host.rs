@@ -67,6 +67,16 @@ pub trait Host: Send + Sync {
     fn start_relay(&self, wire: &WireDef) -> Result<Box<dyn Relay>, String>;
     /// Runs `cmd` in the guest over its control channel: its output and exit code.
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String>;
+    /// [`Host::exec`] for a command whose output may have `max` bytes and not [`EXEC_OUTPUT_MAX`].
+    fn exec_long(
+        &self,
+        vm: &str,
+        cmd: &str,
+        timeout: Duration,
+        _max: usize,
+    ) -> Result<(String, i32), String> {
+        self.exec(vm, cmd, timeout)
+    }
     /// A new connection to the guest's control port.
     fn open(&self, vm: &str) -> Result<sock::Stream, String> {
         Err(format!("{vm}: no connection"))
@@ -212,7 +222,18 @@ impl Host for RealHost {
     }
 
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String> {
-        exec(&self.paths.vsock(vm), self.vmm.hybrid_vsock(), cmd, timeout)
+        self.exec_long(vm, cmd, timeout, EXEC_OUTPUT_MAX)
+    }
+
+    fn exec_long(
+        &self,
+        vm: &str,
+        cmd: &str,
+        timeout: Duration,
+        max: usize,
+    ) -> Result<(String, i32), String> {
+        let hybrid = self.vmm.hybrid_vsock();
+        exec_up_to(&self.paths.vsock(vm), hybrid, cmd, timeout, max)
     }
 
     fn open(&self, vm: &str) -> Result<sock::Stream, String> {
@@ -299,7 +320,7 @@ fn remove(p: &Path) -> io::Result<()> {
     }
 }
 
-/// The most output one control-channel command may return to the daemon.
+/// The most output one control-channel command may return to the daemon, if nothing else is said.
 pub const EXEC_OUTPUT_MAX: usize = 1 << 20;
 
 /// A stream whose reads and writes fail once `end` has passed: a guest that trickles output
@@ -350,14 +371,15 @@ impl io::Write for Deadline<'_> {
     }
 }
 
-/// Collects output up to [`EXEC_OUTPUT_MAX`], then fails.
-struct Capped(Vec<u8>);
+/// Collects output up to a bound, then fails.
+struct Capped(Vec<u8>, usize);
 
 impl io::Write for Capped {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.0.len() + buf.len() > EXEC_OUTPUT_MAX {
+        if self.0.len() + buf.len() > self.1 {
             return Err(io::Error::other(format!(
-                "control channel: output over {EXEC_OUTPUT_MAX} bytes"
+                "control channel: output over {} bytes",
+                self.1
             )));
         }
         self.0.extend_from_slice(buf);
@@ -377,12 +399,22 @@ pub fn exec(
     cmd: &str,
     timeout: Duration,
 ) -> Result<(String, i32), String> {
+    exec_up_to(base, hybrid, cmd, timeout, EXEC_OUTPUT_MAX)
+}
+
+fn exec_up_to(
+    base: &Path,
+    hybrid: bool,
+    cmd: &str,
+    timeout: Duration,
+    max: usize,
+) -> Result<(String, i32), String> {
     let mut s = sock::Stream::connect(base).map_err(|e| format!("{}: {e}", base.display()))?;
     let mut d = Deadline {
         s: &mut s,
         end: Instant::now() + timeout + Duration::from_secs(5),
     };
-    let mut out = Capped(Vec::new());
+    let mut out = Capped(Vec::new(), max);
     let secs = timeout.as_secs().clamp(1, u32::MAX as u64) as u32;
     let code = if hybrid {
         sekimore_vm_proto::ctl::exec(&mut d, CTL_PORT, cmd, secs, &mut out)

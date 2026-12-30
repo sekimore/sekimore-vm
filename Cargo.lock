@@ -403,6 +403,7 @@ version = "0.1.0"
 name = "sekimore-vm-service"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "httparse",
  "libc",
  "sekimore-vm-api",

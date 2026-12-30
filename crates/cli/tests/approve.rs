@@ -30,6 +30,10 @@ struct World {
     /// What `up` answers of the containers.
     not_ready: Vec<String>,
     applied_at_ready: usize,
+    /// How many rules were in force when the containers got the gateway's files, each time.
+    brought: Vec<usize>,
+    /// Why sandbox did not get them.
+    not_brought: Option<&'static str>,
 }
 
 impl World {
@@ -92,11 +96,15 @@ impl World {
         let vm = |n: &str| json!({"name": n, "state": "running", "ctl": true, "disk": "d", "console": "c"});
         match path {
             "/v1/status" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
-            "/v1/up" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
+            "/v1/up" | "/v1/vms/gw/restart" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
             "/v1/ready" => {
                 // the rules do not wait for a container
                 self.applied_at_ready = self.applied.len();
                 json!({"vms": [vm("gw"), vm("zone")], "wires": [], "not_ready": self.not_ready})
+            }
+            "/v1/zones/bundles" => {
+                self.brought.push(self.applied.len());
+                json!([{"zone": "sandbox", "files": 4, "error": self.not_brought}, {"zone": "trusted", "files": 4}])
             }
             "/v1/vms/gw/gateway" => {
                 let (code, body) = self.gateway(&serde_json::from_slice(body).unwrap());
@@ -139,6 +147,8 @@ impl Host {
             turn: 0,
             not_ready: vec![],
             applied_at_ready: 0,
+            brought: vec![],
+            not_brought: None,
             applied: vec![],
             checks: vec![],
             broken: None,
@@ -293,6 +303,36 @@ fn what_was_shown_is_in_force_until_a_person_approves_another() {
     assert_eq!(code, 1);
     assert!(err.contains("not the one given"), "{err}");
     assert_eq!(h.applied(), 2);
+}
+
+#[test]
+fn the_containers_get_the_gateways_files_after_the_rules() {
+    let h = Host::new("files");
+    // nothing approved, nothing to bring
+    assert_eq!(h.run(&["up"]).0, 0);
+    assert!(h.world.lock().unwrap().brought.is_empty());
+    h.approve();
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(h.run(&["restart", "gw"]).0, 0);
+    // as many as were in force then: both zones' each time
+    assert_eq!(h.world.lock().unwrap().brought, [2, 4, 6]);
+    h.world.lock().unwrap().not_brought = Some("no\u{1b}[2J program");
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(out.contains(" in force\n"), "{out}");
+    assert!(
+        err.contains("the containers do not have the gateway's files: sandbox: no"),
+        "{err}"
+    );
+    assert!(
+        !err.contains('\u{1b}') && !err.contains("trusted:"),
+        "{err:?}"
+    );
+    h.world.lock().unwrap().not_brought = None;
+    // what they had is taken away with the rules
+    assert_eq!(h.run(&["approve", "--withdraw"]).0, 0);
+    assert_eq!(h.world.lock().unwrap().brought.len(), 5);
 }
 
 #[test]

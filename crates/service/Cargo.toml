@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
 httparse.workspace = true
 sekimore-vm-api.workspace = true
 sekimore-vm-cable.workspace = true

@@ -4,6 +4,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use sekimore_vm_proto::enter::{Ask, ToHost};
+use sekimore_vm_proto::files::Set;
 use sekimore_vm_vmm::boot::Direct;
 
 #[derive(Default)]
@@ -99,6 +101,11 @@ struct World {
     /// what ready.sh in the zone VM prints
     ready: Option<Result<(String, i32), String>>,
     space: Option<String>,
+    /// what the gateway answers for a zone's bundle: the code and the body
+    bundles: std::collections::HashMap<&'static str, (u16, String)>,
+    /// what the agent in the zone VM was handed, and what it answers
+    handed: Vec<Set>,
+    refuses: Option<&'static str>,
 }
 
 fn sizes_of(memory: u64) -> ZoneSizes {
@@ -221,6 +228,35 @@ impl Host for Fake {
         drop(p);
         Ok(Box::new(FakeRelay(st)))
     }
+    fn exec_long(
+        &self,
+        vm: &str,
+        cmd: &str,
+        t: Duration,
+        max: usize,
+    ) -> Result<(String, i32), String> {
+        assert_eq!(cmd.contains("/bundle"), max > crate::host::EXEC_OUTPUT_MAX);
+        self.exec(vm, cmd, t)
+    }
+    /// The agent in the zone VM, for one request.
+    fn open(&self, vm: &str) -> Result<crate::sock::Stream, String> {
+        assert_eq!(vm, "zone");
+        let (host, mut guest) = crate::sock::Stream::pair().unwrap();
+        let world = self.0.clone();
+        std::thread::spawn(move || {
+            std::io::Read::read_exact(&mut guest, &mut [0; 4]).unwrap();
+            let Ok(Ask::Files(set)) = Ask::read_after_magic(&mut guest) else {
+                panic!("not a set")
+            };
+            let mut w = world.lock().unwrap();
+            w.handed.push(set);
+            let said = w
+                .refuses
+                .map_or(ToHost::Exit(0), |e| ToHost::Failed(e.into()));
+            said.write(&mut guest).unwrap();
+        });
+        Ok(host)
+    }
     fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
         let mut w = self.0.lock().unwrap();
         if cmd.contains("SEKIVM_READY") {
@@ -231,6 +267,15 @@ impl Host for Fake {
             let head = cmd.lines().nth(1).unwrap().to_string();
             w.calls.push(format!("sizes {vm} {head}"));
             return Ok(w.sizes_out.clone());
+        }
+        if cmd.contains("mktemp -d /run/sekivm-api.") {
+            return Ok(("/run/sekivm-api.x1\n".into(), 0));
+        }
+        if let Some(at) = cmd.find("/v1/tenants/") {
+            assert_eq!(vm, "gw");
+            let zone = cmd[at..].split('/').nth(3).unwrap();
+            let (code, body) = w.bundles[zone].clone();
+            return Ok((format!("{code}\n{body}"), 0));
         }
         w.calls.push(format!("exec {vm} {cmd}"));
         let alive = w
@@ -868,4 +913,74 @@ fn the_status_names_a_newer_kernel_when_the_guest_knows_one() {
             (&None, None)
         );
     }
+}
+
+/// Each zone is handed what the gateway has for it and never the other's; one that cannot get its
+/// files does not keep the other from them.
+#[test]
+fn the_gateways_files_go_to_the_zone_they_are_for() {
+    let bundle = |name: &str, byte: &str| {
+        // larger than any other answer may be
+        let content = byte.repeat(4 << 20);
+        let file =
+            serde_json::json!({"path": "sekimore", "mode": "0555", "content_base64": content});
+        let program = serde_json::json!({"path": "sekimore", "arch": "amd64", "version": "1"});
+        serde_json::json!({"format": 1, "name": name, "folder": "/opt/sekimore/gateway", "files": [file], "env": [], "program": program}).to_string()
+    };
+    let f = Fake::new(|w| {
+        w.bundles.insert("sandbox", (200, bundle("sandbox", "A")));
+        w.bundles.insert("trusted", (200, bundle("trusted", "B")));
+    });
+    let s = Service::new(f.clone(), fast());
+    let of = |v: &[ZoneFiles]| -> Vec<(String, usize, Option<String>)> {
+        v.iter()
+            .map(|z| (z.zone.clone(), z.files, z.error.clone()))
+            .collect()
+    };
+    // nothing runs
+    let got = of(&Api::bundles(&s).unwrap());
+    assert!(
+        got.iter().all(|z| z.2.as_ref().unwrap().contains("run up")),
+        "{got:?}"
+    );
+    s.up().unwrap();
+    let ok = |z: &str, n| (z.to_string(), n, None);
+    assert_eq!(
+        of(&Api::bundles(&s).unwrap()),
+        [ok("sandbox", 1), ok("trusted", 1)]
+    );
+    {
+        let w = f.w();
+        let first: Vec<_> = w
+            .handed
+            .iter()
+            .map(|h| (h.zone.as_str(), h.files[0].bytes[0]))
+            .collect();
+        assert_eq!(first, [("sandbox", 0), ("trusted", 0x04)]);
+    }
+    // the other's bundle, and a zone without rules
+    f.w().handed.clear();
+    f.w()
+        .bundles
+        .insert("sandbox", (200, bundle("trusted", "B")));
+    f.w().bundles.insert("trusted", (404, "{}".into()));
+    let got = of(&Api::bundles(&s).unwrap());
+    assert!(
+        got[0].2.as_ref().unwrap().contains("another zone"),
+        "{got:?}"
+    );
+    assert_eq!(got[1], ok("trusted", 0));
+    assert_eq!(f.w().handed.len(), 1);
+    assert!(f.w().handed[0].files.is_empty());
+    // what it says ends up in a terminal
+    f.w()
+        .bundles
+        .insert("sandbox", (500, "a\u{1b}[2J\nb".into()));
+    f.w().refuses = Some("no\u{1b}[2J room");
+    let got = of(&Api::bundles(&s).unwrap());
+    assert_eq!(
+        got[0].2.as_deref(),
+        Some("the gateway answered 500: a[2J b")
+    );
+    assert_eq!(got[1].2.as_deref(), Some("no[2J room"));
 }

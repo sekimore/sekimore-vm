@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use sekimore_vm_api::enter::exec_zone;
 use sekimore_vm_api::Status;
-use sekimore_vm_proto::enter::{Ask, Start, ToGuest, ToHost, MAGIC};
+use sekimore_vm_proto::enter::{Ask, ToGuest, ToHost, MAGIC};
 use sekimore_vm_service::enter;
 use sekimore_vm_service::http::read_request;
 use sekimore_vm_service::runtime::{Api, ApiError};
