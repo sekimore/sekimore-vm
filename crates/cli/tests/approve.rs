@@ -468,6 +468,14 @@ fn a_withdrawal_closes_the_zones_whatever_the_daemon_says_of_secrets() {
         err.contains("and closed, but the daemon was not told"),
         "{err}"
     );
+    // both that failed are said
+    h.world.lock().unwrap().broken = Some("/v1/status");
+    let (code, _, err) = h.run(&["approve", "--withdraw"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("but not closed: ") && err.contains(". And the daemon was not told"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -728,7 +736,21 @@ fn a_ceiling_that_went_away_opens_nothing_silently() {
     let (code, _, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(err.contains("may not be"), "{err}");
+    assert!(!err.contains("was not told"), "{err}");
+    // nor is what the daemon knows of secrets, whether the zones were closed or not
+    h.world.lock().unwrap().old_daemon = true;
+    let (_, _, err) = h.run(&["up"]);
+    assert!(
+        err.contains("may not be") && err.contains(". And the daemon was not told"),
+        "{err}"
+    );
     h.world.lock().unwrap().broken = None;
+    let (_, _, err) = h.run(&["up"]);
+    assert!(
+        err.contains("up: closed both zones: ") && err.contains(". And the daemon was not told"),
+        "{err}"
+    );
+    h.world.lock().unwrap().old_daemon = false;
 
     std::fs::remove_file(&f).unwrap();
     let (code, out, err) = h.run(&["up"]);

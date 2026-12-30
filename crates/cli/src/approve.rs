@@ -367,12 +367,19 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
             _ => close(&Rest(paths), &zones()),
         }
     });
-    closed.map_err(|e| format!("{done}, but not closed: {e}"))?;
-    named.map_err(|e| {
-        format!("{done} and closed, but the daemon was not told that it may give no secrets ({e}): sekimore-vm down ends it")
-    })?;
-    println!("{done}: both zones are closed");
-    Ok(true)
+    match (closed, named.map_err(not_told)) {
+        (Ok(()), Ok(())) => {
+            println!("{done}: both zones are closed");
+            Ok(true)
+        }
+        (Ok(()), Err(n)) => Err(format!("{done} and closed, but {n}")),
+        (Err(e), Ok(())) => Err(format!("{done}, but not closed: {e}")),
+        (Err(e), Err(n)) => Err(format!("{done}, but not closed: {e}. And {n}")),
+    }
+}
+
+fn not_told(e: String) -> String {
+    format!("the daemon was not told that it may give no secrets ({e}): sekimore-vm down ends it")
 }
 
 /// Tells the daemon which secrets the approved rules have: only those does it give the gateway.
@@ -665,9 +672,13 @@ pub fn again(paths: &Paths) -> Result<(), String> {
             a.project
         );
         let (named, closed) = no_secrets_and(paths, || close(&Rest(paths), &zones()));
-        return Err(match closed.and(named) {
+        let zones = match closed {
             Ok(()) => format!("closed both zones: {why}"),
             Err(e) => format!("the zones are to be closed, and may not be ({e}): {why}"),
+        };
+        return Err(match named.map_err(not_told) {
+            Ok(()) => zones,
+            Err(n) => format!("{zones}. And {n}"),
         });
     }
     let key = Key::load(&store.key_file())
