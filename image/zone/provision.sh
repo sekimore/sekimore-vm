@@ -116,6 +116,21 @@ t_incus=$(date +%s)
 img=/var/lib/sekivm-image
 rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
+# the gateway's variables for the container's services: systemd asks this at its start and at each
+# daemon-reload. NAME=value on each line, never run; systemd takes quotes and $ apart, so each value
+# is quoted. No file, as after each boot of the VM until the host hands it over: no variables
+cat > "$img/gateway-env" <<'EOF'
+#!/bin/sh
+f=/opt/sekimore/gateway/env
+[ -r "$f" ] || exit 0
+exec awk '{
+  i = index($0, "="); name = substr($0, 1, i - 1); value = substr($0, i + 1)
+  if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || value ~ /[[:cntrl:]]/) next
+  if (name ~ /^(BASHOPTS|BASH_ENV|ENV|HOME|IFS|LANG|LOGNAME|PATH|PWD|SHELL|SHELLOPTS|TERM|USER|LD_.*)$/) next
+  gsub(/[\\"`$]/, "\\\\&", value)
+  print name "=\"" value "\""
+}' "$f"
+EOF
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
   --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static,openssh-server \
@@ -123,6 +138,7 @@ mmdebstrap --variant=minbase \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
+  --customize-hook="install -D -m 0755 '$img/gateway-env' \"\$1/etc/systemd/system-environment-generators/50-sekimore-gateway\"" \
   --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; mkdir -p "$1/etc/systemd/system-generators"; ln -s /dev/null "$1/etc/systemd/system-generators/systemd-ssh-generator"; ln -s /dev/null "$1/etc/tmpfiles.d/systemd-nologin.conf"; rm -f "$1"/etc/ssh/ssh_host_*' \
   --customize-hook='for n in trixie trixie-security trixie-updates; do chroot "$1" apt-cache policy | grep -q ",n=$n," || { echo "no $n among the package sources"; exit 1; }; done' \
   trixie "$img/rootfs.tar" \

@@ -524,6 +524,19 @@ fn the_gateways_variables_reach_the_command_and_nothing_of_them_is_run() {
                GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=i.j GIT_CONFIG_VALUE_0=k git config i.j";
     let o = h.run(&["exec", "sandbox", "--", "sh", "-c", git], b"");
     assert_eq!(text(&o.stdout), "c d\n/g h\nk\n");
+    // byte for byte, also in a shell: git stops when a quote or the space between is lost
+    let whole = "'a.b=c d' 'e.f=/g h'";
+    let o = h.run(
+        &["exec", "sandbox", "--", "printenv", "GIT_CONFIG_PARAMETERS"],
+        b"",
+    );
+    assert_eq!(text(&o.stdout), format!("{whole}\n"));
+    let mut t = Terminal::start(&h.0, &["shell", "sandbox"]);
+    t.see("$ ", 20).unwrap();
+    t.send("printenv GIT_CONFIG_PARAMETERS; echo $(git config a.b)-$(git config e.f)-$?\r");
+    t.see(whole, 20).unwrap();
+    t.see("c d-/g h-0", 20).unwrap();
+    t.send("exit\r");
     // a file that is no good: the command runs without, and it is said
     std::fs::write(&file, "A=1\nPATH=/secret\n").unwrap();
     let o = h.run(&show, b"");
