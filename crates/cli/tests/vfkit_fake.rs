@@ -92,6 +92,7 @@ fn vfkit_under_the_guard_with_gvproxy() {
         d.join("exe"),
         Some(vf_sha.clone()),
     )
+    .with_vfkit_pin_for_tests(None)
     .with_gvproxy_pin_for_tests(&gv_sha);
     let v = vmm.verify().unwrap();
     // what starts is the checked copy: replacing the file named afterwards changes nothing

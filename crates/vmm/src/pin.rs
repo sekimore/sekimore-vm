@@ -27,8 +27,8 @@ pub struct Pin {
     pub commit: String,
     #[serde(default)]
     pub tag: String,
-    /// The binaries per target. None yet: nothing built is pinned (vfkit until its signed
-    /// release build is).
+    /// The binaries per target. Empty while nothing built is pinned (vfkit before its first signed
+    /// release).
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
 }
@@ -58,6 +58,12 @@ pub enum PinError {
         got: String,
         want: String,
     },
+    /// No file at the path; the message says what belongs there.
+    Missing {
+        pinned: String,
+        path: PathBuf,
+        want: String,
+    },
     Io(PathBuf, io::Error),
 }
 
@@ -79,6 +85,11 @@ impl fmt::Display for PinError {
             } => write!(
                 f,
                 "{} is not the pinned {pinned}: sha256 {got}, want {want}",
+                path.display(),
+            ),
+            PinError::Missing { pinned, path, want } => write!(
+                f,
+                "{}: no such file, want the pinned {pinned}: sha256 {want}",
                 path.display(),
             ),
             PinError::Io(p, e) => write!(f, "{}: {e}", p.display()),
@@ -149,7 +160,7 @@ impl Pin {
     /// As [`Pin::verify`] against `want` instead of the pin's own hash for the target.
     pub fn verify_sha256(&self, want: &str, path: &Path) -> Result<Verified, PinError> {
         absolute(path)?;
-        let mut f = open_exclusive(path).map_err(|e| PinError::Io(path.to_path_buf(), e))?;
+        let mut f = open_exclusive(path).map_err(|e| self.open_error(want, path, e))?;
         let got = sha256_hex(&mut f).map_err(|e| PinError::Io(path.to_path_buf(), e))?;
         self.check(want, path, got)?;
         Ok(Verified {
@@ -164,13 +175,29 @@ impl Pin {
     fn check(&self, want: &str, path: &Path, got: String) -> Result<(), PinError> {
         if got != want {
             return Err(PinError::Mismatch {
-                pinned: format!("{} build ({})", self.what, self.version()),
+                pinned: self.build(),
                 path: path.to_path_buf(),
                 got,
                 want: want.to_string(),
             });
         }
         Ok(())
+    }
+
+    fn open_error(&self, want: &str, path: &Path, e: io::Error) -> PinError {
+        if e.kind() != io::ErrorKind::NotFound {
+            return PinError::Io(path.to_path_buf(), e);
+        }
+        PinError::Missing {
+            pinned: self.build(),
+            path: path.to_path_buf(),
+            want: want.to_string(),
+        }
+    }
+
+    /// `vfkit build (v0.6.4 f02465693)`, for the messages.
+    fn build(&self) -> String {
+        format!("{} build ({})", self.what, self.version())
     }
 
     /// As [`Pin::verify_sha256`], for Unix, where a file cannot be held against replacement:
@@ -189,7 +216,7 @@ impl Pin {
             let p = p.to_path_buf();
             move |e| PinError::Io(p, e)
         };
-        let mut src = File::open(path).map_err(io(path))?;
+        let mut src = File::open(path).map_err(|e| self.open_error(want, path, e))?;
         let dst = dir.join(&self.what);
         let part = dir.join(format!("{}.part-{}", self.what, std::process::id()));
         let _ = std::fs::remove_file(&part);
@@ -281,7 +308,7 @@ pub fn openvmm() -> Pin {
         .expect("third_party/openvmm/pin.json is checked by the tests")
 }
 
-/// The pin of vfkit (macOS). Its source is pinned; no binary is yet (see [`crate::vfkit`]).
+/// The pin of vfkit (macOS): its source and, once one is released, our signed build.
 pub fn vfkit() -> Pin {
     Pin::parse("vfkit", VFKIT_PIN).expect("third_party/vfkit/pin.json is checked by the tests")
 }
@@ -411,10 +438,19 @@ mod tests {
             pin_for(&"a".repeat(64)).verify("other", &p),
             Err(PinError::NoPin { .. })
         ));
-        assert!(matches!(
-            pin_for(&"a".repeat(64)).verify("t", Path::new("/nonexistent/openvmm.exe")),
-            Err(PinError::Io(..))
-        ));
+        let gone = if cfg!(windows) {
+            Path::new(r"C:\nonexistent\openvmm.exe")
+        } else {
+            Path::new("/nonexistent/openvmm.exe")
+        };
+        let want = "a".repeat(64);
+        match pin_for(&want).verify("t", gone) {
+            Err(e @ PinError::Missing { .. }) => {
+                let s = e.to_string();
+                assert!(s.contains("no such file") && s.contains(&want), "{s}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -470,15 +506,14 @@ mod tests {
     }
 
     #[test]
-    fn the_vfkit_pin_names_its_source_and_no_binary_yet() {
+    fn the_vfkit_pin_names_its_source_and_only_a_mac_build() {
         let p = vfkit();
         assert_eq!(p.what, "vfkit");
         assert!(p.repository.ends_with("crc-org/vfkit"), "{}", p.repository);
         assert_eq!(p.commit.len(), 40);
-        assert!(matches!(
-            p.artifact("aarch64-macos"),
-            Err(PinError::NoPin { .. })
-        ));
+        // none before the first signed release, then that one (Apple silicon only)
+        assert!(p.artifacts.len() <= 1);
+        assert!(p.artifacts.iter().all(|a| a.target == "aarch64-macos"));
     }
 
     #[test]

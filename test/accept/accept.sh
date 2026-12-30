@@ -11,9 +11,9 @@
 # Writes test/accept/results/<timestamp>/summary.md. See README.md.
 #
 # Environment:
-#   VFKIT=<path>        the vfkit to start. Until third_party/vfkit/pin.json pins a built vfkit,
-#                       it is required; the daemon gets its sha256 as SEKIMORE_VM_VFKIT_SHA256 and
-#                       vfkit.pin is INFO
+#   VFKIT=<path>        the vfkit to start; default: the build pinned in third_party/vfkit/pin.json,
+#                       downloaded. While none is pinned it is required; the daemon gets its sha256
+#                       as SEKIMORE_VM_VFKIT_SHA256 and vfkit.pin is INFO
 #   GVPROXY=<path>      a gvproxy matching third_party/gvproxy/pin.json; default: downloaded
 #   SEKIMORE_VM=<path>  a built sekimore-vm instead of cargo build
 #   GO=<path>           a go; default: go on PATH, else downloaded into the work folder
@@ -199,6 +199,10 @@ meta "host: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysct
 VF_PIN=$REPO/third_party/vfkit/pin.json
 VF_WANT=$(pin_get "$VF_PIN" '[a["sha256"] for a in p.get("artifacts", []) if a["target"] == "aarch64-macos"][0]')
 VF_SRC="$(pin_get "$VF_PIN" 'p.get("tag", "")') $(pin_get "$VF_PIN" 'p["commit"][:9]')"
+if [ -n "$VF_WANT" ] && [ -z "${VFKIT:-}" ]; then
+  VFKIT=$WORK/bin/vfkit-pinned
+  _o=$("$REPO/third_party/vfkit/fetch.sh" "$VFKIT" 2>&1) || die "the pinned vfkit: $_o"
+fi
 [ -n "${VFKIT:-}" ] || die "no VFKIT: no pinned vfkit build to fetch yet (third_party/vfkit/pin.json); give VFKIT=<path>"
 [ -x "$VFKIT" ] || die "VFKIT=$VFKIT is not an executable"
 VF_SHA=$(sha256 "$VFKIT")
@@ -378,7 +382,10 @@ MOD_SHA=$(sha256 "$MOD")
 [ "$MOD_SHA" != "$VF_SHA" ] || die "the modified copy of vfkit has the same sha256"
 "$SVM" down >/dev/null 2>&1
 SEKIMORE_VM_VFKIT=$MOD
+# once a build is pinned, naming the modified one's sha256 must not let it in
+[ -z "$VF_WANT" ] || export SEKIMORE_VM_VFKIT_SHA256=$MOD_SHA
 _r=$(svm up); _c=$?
+[ -z "$VF_WANT" ] || unset SEKIMORE_VM_VFKIT_SHA256
 _left=$(pgrep -f -- "$MOD" | tr '\n' ' ')
 if [ "$_c" != 0 ] && echo "$_r" | grep -q 'not the pinned' && [ -z "$_left" ]; then
   row vfkit.pin.mismatch PASS "up refused a modified vfkit: $_r"

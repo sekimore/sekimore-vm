@@ -14,5 +14,23 @@
   upstream's `vf.entitlements`.
 - Entitlements: `vfkit.entitlements`, `com.apple.security.virtualization` only. Upstream's
   `network.client` and `network.server` are App Sandbox entitlements; vfkit is not sandboxed.
-- To move the pin: change `tag`, `commit`, `source_url` and `source_sha256` together, and check
-  that the patches still apply.
+- Licences: the build writes `vfkit-NOTICES.txt` (vfkit's, its Go modules' and Go's), which ships
+  in the same zip.
+
+## The pinned build
+
+`artifacts` names our signed and notarized build: a release of this repository, tagged
+`vfkit-<upstream tag>-<n>`. A signature embeds a timestamp, so a build's sha256 exists only once it
+is signed. vfkit is therefore released first, on its own, and pinned afterwards; a `sekimore-vm`
+release ships those bytes and never signs vfkit again.
+
+- `sekimore-vm` has `pin.json` compiled in and starts vfkit only if its sha256 matches.
+- While `artifacts` is missing, the daemon takes the sha256 from `SEKIMORE_VM_VFKIT_SHA256`. Once
+  a build is pinned that variable has no effect.
+- To get the pinned build: `third_party/vfkit/fetch.sh DEST` (`~/.sekimore-vm/bin/vfkit` is where
+  the daemon looks). `test/accept/accept.sh` uses it too.
+
+To pin a build, see [docs/release.md](../../docs/release.md#vfkit). To move to another source or
+patch: remove `artifacts`; change `tag`, `commit`, `source_url` and `source_sha256` together, or
+`patches`; check that the patches still apply; then release and pin the new build. `fetch.sh`
+refuses a pinned build that was made from another source or other patches (`version.sh`).
