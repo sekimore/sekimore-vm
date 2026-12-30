@@ -1,0 +1,20 @@
+[package]
+name = "sekimore-vm-approve"
+description = "The person's approval of a project's rules: the key, the approved copies, the review. For the CLI until an orchestrator does it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

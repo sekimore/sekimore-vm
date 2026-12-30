@@ -9,6 +9,8 @@
 //! | POST | `/v1/up` | [`Status`] once both VMs answer on their control channel |
 //! | POST | `/v1/down` | [`Status`]; the daemon exits after answering |
 //! | POST | `/v1/vms/gw/restart` | [`Status`] once the gw VM answers again; the zone VM and the relays keep running |
+//! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is |
+//! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
 //!
 //! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
 
@@ -18,6 +20,8 @@ pub const PATH_STATUS: &str = "/v1/status";
 pub const PATH_UP: &str = "/v1/up";
 pub const PATH_DOWN: &str = "/v1/down";
 pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
+pub const PATH_GATEWAY: &str = "/v1/vms/gw/gateway";
+pub const PATH_GATEWAY_KEYS: &str = "/v1/vms/gw/gateway/keys";
 
 /// The state of one VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +124,28 @@ pub struct Status {
     pub daemon: Option<DaemonInfo>,
     pub vms: Vec<VmStatus>,
     pub wires: Vec<WireStatus>,
+}
+
+/// A request to sekimore-gw in the gw VM. The runtime does not read it: what rules are, and who
+/// approved them, is between the caller and the gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayCall {
+    pub method: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayAnswer {
+    pub code: u16,
+    pub body: serde_json::Value,
+}
+
+/// The public keys whose approvals the gateway takes (`ed25519:<base64>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayKeys {
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

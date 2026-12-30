@@ -1,7 +1,9 @@
 //! The REST routes: a pure function from a request to a status code and a JSON body, so the
 //! tests need no socket.
 
-use sekimore_vm_api::{ErrorBody, PATH_DOWN, PATH_RESTART_GW, PATH_STATUS, PATH_UP};
+use sekimore_vm_api::{
+    ErrorBody, PATH_DOWN, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_RESTART_GW, PATH_STATUS, PATH_UP,
+};
 use serde::Serialize;
 
 use crate::runtime::{Api, ApiError};
@@ -17,25 +19,41 @@ fn error(code: u16, msg: impl Into<String>) -> (u16, Vec<u8>) {
     json(code, &ErrorBody { error: msg.into() })
 }
 
-pub fn route(api: &dyn Api, method: &str, path: &str) -> (u16, Vec<u8>) {
+fn answer<T: Serialize>(r: Result<T, ApiError>) -> (u16, Vec<u8>) {
+    match r {
+        Ok(v) => json(200, &v),
+        Err(ApiError::Busy(m)) => error(409, m),
+        Err(ApiError::Failed(m)) => error(500, m),
+    }
+}
+
+/// A request with a JSON body.
+fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
+    body: &[u8],
+    f: impl FnOnce(A) -> Result<T, ApiError>,
+) -> (u16, Vec<u8>) {
+    match serde_json::from_slice(body) {
+        Ok(a) => answer(f(a)),
+        Err(e) => error(400, format!("body: {e}")),
+    }
+}
+
+pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let want = match path {
         PATH_STATUS => "GET",
-        PATH_UP | PATH_DOWN | PATH_RESTART_GW => "POST",
+        PATH_UP | PATH_DOWN | PATH_RESTART_GW | PATH_GATEWAY | PATH_GATEWAY_KEYS => "POST",
         _ => return error(404, format!("no such path: {path}")),
     };
     if method != want {
         return error(405, format!("{path} takes {want}"));
     }
-    let r = match path {
-        PATH_STATUS => Ok(api.status()),
-        PATH_UP => api.up(),
-        PATH_RESTART_GW => api.restart("gw"),
-        _ => api.down(),
-    };
-    match r {
-        Ok(st) => json(200, &st),
-        Err(ApiError::Busy(m)) => error(409, m),
-        Err(ApiError::Failed(m)) => error(500, m),
+    match path {
+        PATH_STATUS => answer(Ok(api.status())),
+        PATH_UP => answer(api.up()),
+        PATH_RESTART_GW => answer(api.restart("gw")),
+        PATH_GATEWAY => with_body(body, |c| api.gateway(&c)),
+        PATH_GATEWAY_KEYS => with_body(body, |k| api.gateway_keys(&k)),
+        _ => answer(api.down()),
     }
 }
 
@@ -88,6 +106,15 @@ mod tests {
             self.calls.lock().unwrap().push("restart");
             Ok(st(VmState::Running))
         }
+        fn gateway(
+            &self,
+            c: &sekimore_vm_api::GatewayCall,
+        ) -> Result<sekimore_vm_api::GatewayAnswer, ApiError> {
+            Ok(sekimore_vm_api::GatewayAnswer {
+                code: 404,
+                body: serde_json::json!({"path": c.path}),
+            })
+        }
     }
 
     fn api(up: Result<(), ApiError>) -> FakeApi {
@@ -100,17 +127,30 @@ mod tests {
     #[test]
     fn routes_answer_status_json() {
         let a = api(Ok(()));
-        let (code, body) = route(&a, "POST", "/v1/up");
+        let (code, body) = route(&a, "POST", "/v1/up", b"");
         assert_eq!(code, 200);
         let s: Status = serde_json::from_slice(&body).unwrap();
         assert_eq!(s.vms[0].state, VmState::Running);
-        assert_eq!(route(&a, "GET", "/v1/status").0, 200);
-        assert_eq!(route(&a, "POST", "/v1/down").0, 200);
-        assert_eq!(route(&a, "POST", "/v1/vms/gw/restart").0, 200);
+        assert_eq!(route(&a, "GET", "/v1/status", b"").0, 200);
+        assert_eq!(route(&a, "POST", "/v1/down", b"").0, 200);
+        assert_eq!(route(&a, "POST", "/v1/vms/gw/restart", b"").0, 200);
         assert_eq!(
             *a.calls.lock().unwrap(),
             ["up", "status", "down", "restart"]
         );
+    }
+
+    #[test]
+    fn a_gateway_request_takes_a_body_and_gives_the_gateways_own_code() {
+        let a = api(Ok(()));
+        let call = br#"{"method":"GET","path":"/v1/tenants"}"#;
+        let (code, body) = route(&a, "POST", "/v1/vms/gw/gateway", call);
+        assert_eq!(code, 200);
+        let r: sekimore_vm_api::GatewayAnswer = serde_json::from_slice(&body).unwrap();
+        assert_eq!((r.code, &r.body["path"]), (404, &"/v1/tenants".into()));
+        assert_eq!(route(&a, "POST", "/v1/vms/gw/gateway", b"").0, 400);
+        assert_eq!(route(&a, "GET", "/v1/vms/gw/gateway", call).0, 405);
+        assert_eq!(route(&a, "POST", "/v1/vms/gw/gateway/keys", b"{}").0, 400);
     }
 
     #[test]
@@ -119,7 +159,7 @@ mod tests {
             (ApiError::Busy("busy".into()), 409),
             (ApiError::Failed("pin".into()), 500),
         ] {
-            let (c, body) = route(&api(Err(e.clone())), "POST", "/v1/up");
+            let (c, body) = route(&api(Err(e.clone())), "POST", "/v1/up", b"");
             assert_eq!(c, code);
             let b: ErrorBody = serde_json::from_slice(&body).unwrap();
             assert_eq!(b.error, e.to_string());
@@ -129,13 +169,13 @@ mod tests {
     #[test]
     fn wrong_methods_and_paths_touch_nothing() {
         let a = api(Ok(()));
-        assert_eq!(route(&a, "GET", "/v1/up").0, 405);
-        assert_eq!(route(&a, "POST", "/v1/status").0, 405);
-        assert_eq!(route(&a, "DELETE", "/v1/down").0, 405);
-        assert_eq!(route(&a, "GET", "/v1/vms/gw/restart").0, 405);
-        assert_eq!(route(&a, "POST", "/v1/vms/zone/restart").0, 404);
-        assert_eq!(route(&a, "GET", "/").0, 404);
-        assert_eq!(route(&a, "GET", "/v1/status/../up").0, 404);
+        assert_eq!(route(&a, "GET", "/v1/up", b"").0, 405);
+        assert_eq!(route(&a, "POST", "/v1/status", b"").0, 405);
+        assert_eq!(route(&a, "DELETE", "/v1/down", b"").0, 405);
+        assert_eq!(route(&a, "GET", "/v1/vms/gw/restart", b"").0, 405);
+        assert_eq!(route(&a, "POST", "/v1/vms/zone/restart", b"").0, 404);
+        assert_eq!(route(&a, "GET", "/", b"").0, 404);
+        assert_eq!(route(&a, "GET", "/v1/status/../up", b"").0, 404);
         assert!(a.calls.lock().unwrap().is_empty());
     }
 }
