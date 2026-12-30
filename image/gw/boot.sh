@@ -44,17 +44,25 @@ kernels=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' | 
 # shellcheck disable=SC2086 # a list of packages
 apt-mark hold $kernels
 
-# So the VM only tells: twice a day, and some minutes after a boot, it looks which kernel Debian has
-# now, and "sekimore-vm status" reads it from this file ("<release> <Unix time>"). A failed look
+# So the VM only tells: some minutes after a boot and then every hour, unless it did so in the last
+# 12 hours, it looks which kernel Debian has now, and "sekimore-vm status" reads it from this file ("<release> <Unix time>"). A failed look
 # leaves the file as it was, with its old time.
 install -d /usr/local/lib/sekivm
 cat > /usr/local/lib/sekivm/newest-kernel.sh <<'E'
 #!/bin/sh
-# newest-kernel.sh [--now]: at most one look in 12 hours without --now
+# newest-kernel.sh [--now]: --now takes apt's lists as they are; without it they are fetched, unless
+# the last look that worked was in the last 12 hours (a time in the future does not count)
 set -eu
 f=/var/lib/sekivm/newest-kernel
-[ "${1:-}" = --now ] || [ -z "$(find "$f" -mmin -720 2>/dev/null)" ] || exit 0
-apt-get -q -o APT::Update::Error-Mode=any -o DPkg::Lock::Timeout=300 update >/dev/null
+if [ "${1:-}" != --now ]; then
+  [ -z "$(find "$f" -mmin -720 ! -newermt now 2>/dev/null)" ] || exit 0
+  # apt does not wait for the lock of its lists, and apt-daily may have it
+  i=0
+  until apt-get -q -o APT::Update::Error-Mode=any update >/dev/null; do
+    i=$((i + 1)); [ $i -lt 5 ] || exit 1
+    sleep 30
+  done
+fi
 r=$(apt-cache show --no-all-versions "linux-image-cloud-$(dpkg --print-architecture)" |
   sed -n 's/^Depends:.*linux-image-\([^ ,]*\).*/\1/p')
 [ -n "$r" ] || { echo "newest-kernel.sh: no kernel in apt's lists" >&2; exit 1; }

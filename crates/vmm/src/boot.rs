@@ -110,21 +110,29 @@ fn valid_release(s: &str) -> bool {
 }
 
 /// The version numbers of a release and what kind of kernel it is:
-/// `6.12.122+deb13-cloud-arm64` is 6, 12, 122, 13 and `cloud-arm64`.
-fn numbers(release: &str) -> Option<(Vec<u64>, &str)> {
+/// `6.12.122+deb13-cloud-arm64` is 6, 12, 122, 13 and `cloud-arm64`. Before the kind only numbers
+/// may stand, joined by `.`, `-`, `+` or `+deb`: no text of a guest's own gets through.
+fn numbers(release: &str) -> Option<(Vec<u32>, &str)> {
     if !valid_release(release) {
         return None;
     }
-    let cut = release
-        .match_indices('-')
-        .find(|(i, _)| release[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic()))?
-        .0;
-    let n = release[..cut]
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse().ok())
-        .collect::<Option<Vec<u64>>>()?;
-    Some((n, &release[cut + 1..]))
+    let mut n = Vec::new();
+    let mut rest = release;
+    loop {
+        let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        n.push(rest[..len].parse().ok()?);
+        rest = &rest[len..];
+        let after = ["+deb", "+", ".", "-"]
+            .iter()
+            .find_map(|j| rest.strip_prefix(j))?;
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            rest = after;
+        } else if rest.starts_with('-') {
+            return Some((n, after));
+        } else {
+            return None;
+        }
+    }
 }
 
 /// Whether `claimed` is the release of a newer kernel of the same kind than `running`. The claim
@@ -527,6 +535,7 @@ mod tests {
             "6.12.122+deb13-cloud-arm64",
             "6.13.1+deb13-cloud-arm64",
             "6.12.99+deb13+1-cloud-arm64",
+            "6.12.99+deb13.1-cloud-arm64",
             "7.0.0+deb14-cloud-arm64",
         ] {
             assert!(is_newer(r, have), "{r}");
@@ -542,6 +551,11 @@ mod tests {
             "99",
             "99999999999999999999999.1-cloud-arm64",
             "7.0.0 -cloud-arm64",
+            "99+visit_evil.example.com_now-cloud-arm64",
+            "99.now-cloud-arm64",
+            "99+debian-cloud-arm64",
+            "99-now-cloud-arm64",
+            "7.0~rc7-cloud-arm64",
             "7.0.0\u{1b}[2J-cloud-arm64",
         ] {
             assert!(!is_newer(r, have), "{r:?}");
