@@ -81,6 +81,7 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 . (Join-Path $PSScriptRoot 'lib.ps1')
 . (Join-Path $PSScriptRoot 'boot.ps1')
 . (Join-Path $PSScriptRoot 'records.ps1')
+$script:Masks = @()   # addresses of this machine's network, once a row uses them
 
 # a file's bytes, with CRLF turned into LF (a Windows checkout may have CRLF)
 function Lf-Bytes([string]$path) {
@@ -571,6 +572,7 @@ try {
   Boot-Rows
 
   # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
+  Rows-File 'deny.ps1'
   Rows-File 'kernel.ps1'
   Rows-File 'approve.ps1'
 
@@ -689,7 +691,7 @@ try {
   Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome 'log\daemon.log') (Join-Path $ResDir 'daemon.log')
   Stop-Transcript | Out-Null
   if (Test-Path $Tool) {
-    $m = @('-mask', "$env:USERPROFILE=<profile>", '-mask', "$env:COMPUTERNAME=<computer>")
+    $m = @('-mask', "$env:USERPROFILE=<profile>", '-mask', "$env:COMPUTERNAME=<computer>") + $script:Masks
     $s = Native $Tool (@('summary', '-out', (Join-Path $ResDir 'summary.md'), '-title', 'sekimore-vm slice 2: the gw VM image with sekimore-gw on Windows x64 (Issues #62, #78)',
         '-meta', $MetaFile, '-rows', $Rows, '-notes', $NotesFile) + $m)
     Write-Host $s.Out
