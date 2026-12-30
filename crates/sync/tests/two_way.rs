@@ -367,6 +367,28 @@ fn a_new_disk_in_the_vm_deletes_nothing() {
     assert_eq!(p.tree("vm").len(), 3);
 }
 
+/// A program that starts just then has a copy of every open file until it runs, the lock's too.
+#[cfg(unix)]
+#[test]
+fn stopped_and_started_while_programs_start() {
+    let d = sekimore_vm_sync::testdir::TestDir::new();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let _ = std::process::Command::new("true").status();
+                }
+            });
+        }
+        let refused = (0..3000)
+            .filter(|_| Folder::open(&d.join("host"), &d.join("state"), opts()).is_err())
+            .count();
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(refused, 0, "of 3000");
+    });
+}
+
 /// The person made the zone's disk anew and put another version of the project on it.
 #[test]
 fn a_new_disk_with_other_contents_asks() {

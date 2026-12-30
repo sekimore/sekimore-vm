@@ -39,6 +39,7 @@ impl Vm {
             control: "/nonexistent".into(),
             files: self.dir.join("gateway"),
             hook: self.dir.join("hook"),
+            signing: None,
         };
         std::thread::scope(|s| {
             s.spawn(|| serve(guest, &cfg));

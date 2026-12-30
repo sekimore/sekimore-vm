@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 base64.workspace = true
 httparse.workspace = true
+sekimore-gw-signing.workspace = true
 sekimore-vm-api.workspace = true
 sekimore-vm-cable.workspace = true
 sekimore-vm-proto.workspace = true
@@ -17,6 +18,12 @@ sekimore-vm-vmm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+ring.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_IO", "Win32_System_Pipes"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

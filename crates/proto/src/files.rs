@@ -16,8 +16,8 @@ use std::io::Read;
 
 use crate::enter::{EnterError, Zone, MAGIC, PROTOCOL};
 
-/// The kind of stream, beside [`crate::enter::KIND_EXEC`].
-pub const KIND_FILES: u8 = 2;
+/// The kind of stream, beside [`crate::enter::KIND_EXEC`] and [`crate::signing::KIND_SIGNING`].
+pub const KIND_FILES: u8 = 4;
 /// The variables too are a file in the folder, for what the container starts itself.
 pub const ENV_FILE: &str = "env";
 /// Most files, and most bytes of all of them.

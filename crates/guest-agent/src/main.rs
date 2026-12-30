@@ -1,16 +1,19 @@
-//! `sekivm-agent --port <vsock port> --control <socket>`: see the library.
+//! `sekivm-agent --port <vsock port> --control <socket> [--signing <socket>]`: see the library.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use sekimore_vm_guest_agent::{listen, Config};
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (port, control) = match args[..] {
-        ["--port", p, "--control", c] => (p.parse().ok(), c),
-        _ => (None, ""),
+    let (port, control, signing) = match args[..] {
+        ["--port", p, "--control", c] => (p.parse().ok(), c, None),
+        ["--port", p, "--control", c, "--signing", s] => (p.parse().ok(), c, Some(s.into())),
+        _ => (None, "", None),
     };
     let Some(port) = port else {
-        eprintln!("usage: sekivm-agent --port <vsock port> --control <socket>");
+        eprintln!(
+            "usage: sekivm-agent --port <vsock port> --control <socket> [--signing <socket>]"
+        );
         return std::process::ExitCode::from(2);
     };
     let e = listen(
@@ -20,6 +23,7 @@ fn main() -> std::process::ExitCode {
             control: control.into(),
             files: "/run/sekivm/gateway".into(),
             hook: "/usr/local/lib/sekivm/gateway-in.sh".into(),
+            signing,
         },
     );
     eprintln!("sekivm-agent: vsock port {port}: {e}");

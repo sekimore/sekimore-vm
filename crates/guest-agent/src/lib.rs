@@ -3,6 +3,9 @@
 //! gateway's files where a container finds them ([`sekimore_vm_proto::files`]). Any other
 //! request goes on to the control channel of the guest provisioning, on a Unix socket.
 //!
+//! The gw VM can run it too, for the stream of signatures ([`sekimore_vm_proto::signing`]): there
+//! the host's connection goes on to the socket where sekimore-gw waits for it.
+//!
 //! It runs as the VM's root, outside the containers. What comes from a container is bytes to pass
 //! on, never looked into.
 #![cfg(target_os = "linux")]
@@ -19,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sekimore_vm_proto::enter::{Ask, ToHost, MAGIC};
+use sekimore_vm_proto::signing;
 
 pub struct Config {
     /// The `incus` command.
@@ -29,6 +33,8 @@ pub struct Config {
     pub files: PathBuf,
     /// Has a container take them in: `<hook> <zone>`.
     pub hook: PathBuf,
+    /// Where sekimore-gw takes the stream of signatures; none in the zone VM.
+    pub signing: Option<PathBuf>,
 }
 
 /// Serves the vsock port until it cannot any more.
@@ -65,7 +71,17 @@ pub fn serve(mut conn: UnixStream, cfg: &Config) {
             eprintln!("sekivm-agent: {}: {e}", cfg.control.display());
         }
     } else {
-        match Ask::read_after_magic(&mut conn) {
+        let mut header = [0u8; signing::HEADER];
+        if conn.read_exact(&mut header).is_err() {
+            return;
+        }
+        if signing::asked(&header) {
+            let _ = conn.set_read_timeout(None);
+            sign(&conn, cfg);
+            let _ = conn.shutdown(Shutdown::Both);
+            return;
+        }
+        match Ask::read_after_magic(&mut header.chain(&conn)) {
             Ok(Ask::Session(start)) => {
                 let _ = conn.set_read_timeout(None);
                 session::run(&conn, &start, cfg);
@@ -104,17 +120,39 @@ fn copy(mut from: &UnixStream, mut to: &UnixStream) {
     }
 }
 
+/// Joins the host's connection and the gateway's socket, once the gateway has taken it.
+fn sign(mut conn: &UnixStream, cfg: &Config) {
+    let gateway = match &cfg.signing {
+        Some(p) => UnixStream::connect(p).map_err(|e| format!("{}: {e}", p.display())),
+        None => Err("this VM takes no signatures".into()),
+    };
+    match gateway {
+        Ok(g) => {
+            if ToHost::Started.write(&mut conn).is_ok() {
+                join(conn, &g);
+            }
+        }
+        Err(e) => {
+            let _ = ToHost::Failed(e).write(&mut conn);
+        }
+    }
+}
+
 fn pass_on(conn: &UnixStream, first: &[u8], cfg: &Config) -> io::Result<()> {
     let mut control = UnixStream::connect(&cfg.control)?;
     control.write_all(first)?;
+    join(conn, &control);
+    Ok(())
+}
+
+fn join(conn: &UnixStream, inner: &UnixStream) {
     std::thread::scope(|s| {
         s.spawn(|| {
-            copy(conn, &control);
-            let _ = control.shutdown(Shutdown::Write);
+            copy(conn, inner);
+            let _ = inner.shutdown(Shutdown::Write);
         });
-        copy(&control, conn);
+        copy(inner, conn);
         // the answer is complete: the other direction ends too
         let _ = conn.shutdown(Shutdown::Both);
     });
-    Ok(())
 }
