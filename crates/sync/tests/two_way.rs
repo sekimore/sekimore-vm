@@ -1153,3 +1153,32 @@ fn the_agent_ends_after_a_host_that_left_without_a_word() {
         }
     }
 }
+
+/// What arrived and is deleted at once was in no listing of its side: that it is gone is no change
+/// there. It is one all the same.
+#[test]
+fn what_is_deleted_as_soon_as_it_arrives_is_gone() {
+    let keep: Vec<String> = (0..40).map(|i| format!("keep/{i}")).collect(); // no question
+    let keep: Vec<(&str, &str)> = keep.iter().map(|k| (k.as_str(), "0")).collect();
+    let mut p = Pair::synced(opts(), &keep);
+    for round in 0..20 {
+        let (from, to) = match round % 2 {
+            0 => ("host", "vm"),
+            _ => ("vm", "host"),
+        };
+        let d = format!("new{round}");
+        p.write(from, &format!("{d}/f"), "1");
+        p.until("it arrives", |_| p.path(to, &format!("{d}/f")).exists());
+        // at once, or once the folder says that it is done
+        if round % 4 > 1 {
+            p.until("synced", |s| s.state == State::Synced);
+        }
+        while fs::remove_dir_all(p.path(to, &d)).is_err() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        p.until("it goes", |_| !p.path(from, &d).exists());
+        p.settle();
+        p.same();
+    }
+    p.stop();
+}

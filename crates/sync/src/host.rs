@@ -988,10 +988,28 @@ impl Folder {
             self.publish(acts.len() + changing.len());
             return Ok(began.elapsed());
         }
+        let mut ready: Vec<bool> = acts
+            .iter()
+            .map(|a| self.stable(&a.path, now, host_now))
+            .collect();
+        // a file takes its directories along: made without a note, they would come back when
+        // somebody deletes them
+        let mut above: HashSet<(Side, &str)> = HashSet::new();
+        for (a, _) in acts.iter().zip(&ready).filter(|(_, r)| **r) {
+            let mut p = split(&a.path).0;
+            while a.new.is_some() && !p.is_empty() && above.insert((a.side, p)) {
+                p = split(p).0;
+            }
+        }
+        for (a, r) in acts.iter().zip(&mut ready) {
+            let made = a.new == Some(Key::Dir) && a.old.is_none();
+            *r |= made && above.contains(&(a.side, a.path.as_str()));
+        }
         let ready: Vec<Act> = acts
             .iter()
-            .filter(|a| self.stable(&a.path, now, host_now))
-            .cloned()
+            .zip(ready)
+            .filter(|(_, r)| *r)
+            .map(|(a, _)| a.clone())
             .collect();
         self.done.clear();
         let decided = began.elapsed();
@@ -1034,7 +1052,15 @@ impl Folder {
             self.next_due = Some(self.next_due.map_or(t, |d| d.min(t)));
         }
         let pending = left.len() + changing.len();
-        self.dirty = pending > 0;
+        // What was written has been in no listing yet. Whoever deletes it before the next one
+        // changes nothing in the listings, so it is compared once more.
+        if let Some(c) = &mut self.changed {
+            c.extend(self.done.iter().cloned());
+        }
+        if !self.done.is_empty() {
+            self.next_due = Some(now);
+        }
+        self.dirty = pending > 0 || !self.done.is_empty();
         self.answered(&acts);
         self.publish(pending);
         r.map(|()| decided)
