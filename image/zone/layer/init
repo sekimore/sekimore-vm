@@ -26,6 +26,8 @@ mounted /sys || mount -t sysfs sysfs /sys
 # new at each start: what a dockerd that was killed left there would stop the next one
 mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run
 mkdir -p /run/lock $RUN
+# docker says /var/run; in an image where that is a folder of its own, its pid file would outlive a stop
+if [ ! /var/run -ef /run ]; then mkdir -p /var/run && mount -o bind /run /var/run; fi
 $bb chmod 1777 /run/lock /tmp
 ip link set lo up
 mounted /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup

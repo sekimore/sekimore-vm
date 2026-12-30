@@ -3,7 +3,7 @@
 # somebody's own Dockerfile, whatever Linux that is. An init of ours and docker with all it needs, from
 # Debian's packages of this VM's architecture. Run once as root by provision.sh:
 #   layer.sh <what is next to this in layer/> [<tree to make, /opt/sekimore>]
-# Every program has this layer's own loader and libraries written into it (patchelf), so it takes
+# Every program has this layer's own loader and libraries written into it, so it takes
 # nothing from the image, not even a libc: an image with another one (Alpine) or none works. Not
 # wrappers that call the loader: dockerd and runc start themselves again by /proc/self/exe.
 # The programs name /opt/sekimore, so there the tree has to be, in the containers.
@@ -68,11 +68,31 @@ while :; do
   [ -n "$n" ] || break
 done
 [ -e "$new/lib/$ld" ] || take "$libdir/$ld" "lib/$ld"
-# rpath and not runpath: LD_LIBRARY_PATH in an image's ENV does not come before it
+ln -s "$ld" "$new/lib/ld.so"
+# the library path by patchelf. rpath and not runpath: LD_LIBRARY_PATH in an image's ENV does not come
+# before it. The loader in place, by a name that is no longer than Debian's: patchelf writing both made
+# segments of amd64's containerd overlap, and it crashed. So no file leaves here with such
+cat > "$work/loader.pl" <<'PL'
+my ($f, $loader) = @ARGV;
+open(my $h, '+<:raw', $f) or die "$f: $!\n";
+sub at { my ($o, $n) = @_; seek($h, $o, 0); read($h, my $b, $n) == $n or die "$f: too short\n"; $b }
+my ($off, $size, $n) = (unpack('Q<', at(0x20, 8)), unpack('S<2', at(0x36, 4)));
+my @load;
+for my $i (0 .. $n - 1) {
+  my ($type, undef, $o, $v, undef, $len, $mem) = unpack('L<2Q<5', at($off + $i * $size, 48));
+  push @load, [$v, $v + $mem] if $type == 1 && $mem;
+  next unless $type == 3;
+  length($loader) < $len or die "$f: no room for $loader\n";
+  seek($h, $o, 0); print $h $loader . "\0" x ($len - length($loader));
+}
+close($h) or die "$f: $!\n";
+@load = sort { $a->[0] <=> $b->[0] } @load;
+for (1 .. $#load) { ($load[$_ - 1][1] + 0xfff) >> 12 <= $load[$_][0] >> 12 or die "$f: segments overlap\n" }
+PL
 while read -r f; do
   dynamic "$f" && [ "${f##*/}" != "$ld" ] || continue
-  if patchelf --print-interpreter "$f" >/dev/null 2>&1; then patchelf --set-interpreter "$P/lib/$ld" "$f"; fi
   patchelf --force-rpath --set-rpath "$P/lib" "$f"
+  perl "$work/loader.pl" "$f" "$P/lib/ld.so" || fail "${f#"$new"/} is not usable"
 done < <(find "$new" -type f)
 
 # the authorities of Debian's ca-certificates, for a dockerd in an image that has none
@@ -88,4 +108,13 @@ chown -R 0:0 "$new"; chmod -R u=rwX,go=rX "$new"
 
 mkdir -p "${dest%/*}"; [ ! -e "$dest" ] || mv "$dest" "$work/old"
 mv "$new" "$dest"
+if [ "$dest" = "$P" ]; then
+  # each once, with its own loader and libraries
+  for f in "bin/docker --version" "libexec/dockerd --version" "libexec/containerd --version" "libexec/containerd-shim-runc-v2 -v" "libexec/runc --version" \
+    "libexec/docker-proxy --help" "libexec/xz --version" "libexec/ps --version" "libexec/apparmor_parser --version" "libexec/iptables --version" \
+    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/docker-init --version"; do
+    # shellcheck disable=SC2086 # a program and its argument
+    "$P"/$f >/dev/null 2>"$work/err" </dev/null || fail "$f: exit $? $(head -n 1 "$work/err")"
+  done
+fi
 echo "$dest: $(du -sm "$dest" | cut -f1) MB from $(wc -l < "$dest/VERSIONS") packages; docker $(awk '$1 == "docker.io" { print $2 }' "$dest/VERSIONS")"
