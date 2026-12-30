@@ -230,7 +230,7 @@ check_limits() {
   else
     before=$(awk '$1 == "max" { print $2 }' "$pcg/pids.events")
     cx $S timeout 60 python3 -c 'import threading, time
-threading.stack_size(65536)
+threading.stack_size(131072)  # the least arm64 takes
 n = 0
 try:
     while n < 6000:

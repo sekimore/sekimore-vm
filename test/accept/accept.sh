@@ -21,13 +21,12 @@
 # macOS bash 3.2 and BSD tools. Needs python3 (status JSON, the control channel: ctl.py).
 # Guest commands are single-quoted on purpose (they expand in the guest); lists of pids and words
 # are split on purpose.
-# shellcheck disable=SC2016,SC2086,SC2012,SC2015,SC2010,SC2116,SC2329
+# shellcheck disable=SC2016,SC2086,SC2012,SC2015,SC2010,SC2116,SC2329,SC2034
 set -u
 
 REPROVISION=0
 WORK=${WORK:-$HOME/.sekimore-vm-accept}
 HERE=$(cd "$(dirname "$0")" && pwd)
-REPO=$(cd "$HERE/../.." && pwd)
 RESULTS=$HERE/results
 while [ $# -gt 0 ]; do
   case $1 in
@@ -39,22 +38,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-SPIKE=$REPO/spike/win-cable
-GO_VERSION=1.25.14
-IMAGE_URL=https://cloud.debian.org/images/cloud/trixie/latest
-IMAGE_TAR=debian-13-genericcloud-arm64.tar.xz
-WIRE_MTU=65520
+SELF=accept.sh
+TITLE="sekimore-vm slice 1b: up / status / down on macOS (Issue #59)"
 DISK_GB=8
 PROVISION_TIMEOUT=${PROVISION_TIMEOUT:-1500}
 SCAN_TO=${SCAN_TO:-2048}
-PY=${PYTHON:-python3}
-CTL=$HERE/ctl.py
-
 VMS="gw zone"
 WIRES="a b"
-# the disks as the runtime expects them (crates/service/src/config.rs): wire a on vsock 1024,
-# wire b on 1026, the control channel on 1025; the gw VM keeps its provisioning NIC as its WAN
-nic_mac() { case $1 in gw) echo 02:5e:c0:00:00:01 ;; zone) echo 02:5e:c0:00:00:03 ;; esac; }
+DISKS=$WORK/vm
 vm_wires() {
   case $1 in
     gw) echo a:1024:02:5e:c0:00:01:01:10.100.1.1/24,b:1026:02:5e:c0:00:02:01:10.100.2.1/24 ;;
@@ -65,241 +56,11 @@ vm_ip() { # vm wire
   case $1.$2 in gw.a) echo 10.100.1.1 ;; gw.b) echo 10.100.2.1 ;; zone.a) echo 10.100.1.2 ;; zone.b) echo 10.100.2.2 ;; esac
 }
 
-VMHOME=$WORK/home
-DISKS=$WORK/vm
-PROV=$WORK/prov
-TOOL=$WORK/bin/sekivm-cable
-GUEST_BIN=$WORK/bin/sekivm-cable-linux-arm64
+# shellcheck source=SCRIPTDIR/lib.sh
+. "$HERE/lib.sh"
 
-TS=$(date +%Y%m%d-%H%M%S)
-R=$RESULTS/$TS
-mkdir -p "$R" || exit 1
-ROWS=$R/rows.txt
-META=$R/meta.txt
-NOTES=$R/notes.md
-: > "$ROWS"; : > "$META"; : > "$NOTES"
-exec > >(tee -a "$R/run.log") 2>&1
-
-note() { echo "== $*"; }
-row() { # step result detail
-  _d=$(printf '%s' "$3" | tr '\n\r\t' '   ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//')
-  echo "$1 $2 $_d" >> "$ROWS"
-  printf '%-5s %-28s %s\n' "$2" "$1" "$_d"
-}
-meta() { echo "$*" >> "$META"; }
-notes() { echo "$*" >> "$NOTES"; }
-die() { echo "accept.sh: $*" >&2; row run FAIL "$*"; finish 1; }
-tail_of() { [ -f "$1" ] && tail -n "${2:-3}" "$1" 2>/dev/null | tr -d '\r' | tr '\n' '|' | sed 's/|$//; s/|/ | /g'; }
-sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
-pin_get() { # file python-expression-on-p
-  "$PY" -c 'import json, sys; p = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2" 2>/dev/null
-}
-# json_get <expression on s>: reads status JSON on stdin
-json_get() { "$PY" -c 'import json, sys
-try:
-    s = json.load(sys.stdin)
-except Exception:
-    sys.exit(1)
-v = eval(sys.argv[1])
-print("" if v is None else v)' "$1" 2>/dev/null; }
-
-svm() { "$SVM" "$@" 2>&1; }
-status_json() { "$SVM" status --json 2>/dev/null; }
-# ex <vm> <cmd> [timeout]: runs cmd in the guest over the control channel (through the daemon's run dir)
-ex() { "$PY" "$CTL" "$VMHOME/run/$1.sock" "${3:-20}" "$2" 2>&1; }
-prov_ex() { "$PY" "$CTL" "$PROV/$1.sock" "${3:-20}" "$2" 2>&1; }
-# ours: pids of this run's processes: the daemon, the guards, vfkit and gvproxy. Each but the
-# daemon has the home folder in its arguments; the daemon is "<sekimore-vm> daemon".
-ours() {
-  { pgrep -f -- "$VMHOME/" 2>/dev/null; pgrep -fx -- "$SVM daemon" 2>/dev/null; } | sort -un | grep -vx "$$" | tr '\n' ' '
-}
-wait_gone() { # seconds pid... -> prints those left
-  _end=$(( $(date +%s) + $1 )); shift
-  while :; do
-    _left=
-    for p in "$@"; do kill -0 "$p" 2>/dev/null && _left="$_left $p"; done
-    [ -z "$_left" ] && return 0
-    [ "$(date +%s)" -ge "$_end" ] && { echo "$_left"; return 1; }
-    sleep 0.5
-  done
-}
-run_files() { ls -A "$VMHOME/run" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
-# tcp_from <vm> <addr> <port>: "tcp-ok" when the guest opens a TCP connection to addr:port
-tcp_from() { ex "$1" "timeout 4 bash -c 'exec 3<>/dev/tcp/$2/$3' 2>/dev/null && echo tcp-ok || echo tcp-no" 15; }
-# listen <addr> <port>: a throwaway HTTP server on this Mac (an empty folder), pid in LISTEN_PID
-listen() {
-  mkdir -p "$WORK/empty"
-  "$PY" -m http.server --bind "$1" --directory "$WORK/empty" "$2" >/dev/null 2>&1 &
-  LISTEN_PID="$LISTEN_PID $!"
-  for _i in $(seq 20); do curl -s -o /dev/null -m 2 "http://$1:$2/" && return 0; sleep 0.25; done
-  return 1
-}
-LISTEN_PID=
-ME=$(id -un)
-# processes found running as another user: admin.none fails if any
-OTHER_USER=
-
-PROV_PIDS=
-FINISHED=0
-finish() {
-  _rc=$1
-  FINISHED=1
-  for p in $PROV_PIDS $LISTEN_PID; do kill -9 "$p" 2>/dev/null; done
-  for vm in $VMS; do
-    cp "$VMHOME/log/$vm-com1.log" "$R/$vm-com1.log" 2>/dev/null
-    cp "$VMHOME/log/$vm-vfkit.err" "$R/$vm-vfkit.err" 2>/dev/null
-  done
-  cp "$VMHOME/log/daemon.log" "$R/daemon.log" 2>/dev/null
-  cp "$VMHOME/log/gw-gvproxy.log" "$R/gw-gvproxy.log" 2>/dev/null
-  if [ -x "$TOOL" ]; then
-    _lan=; [ -n "${HOST_IP:-}" ] && _lan="-mask $HOST_IP=<host-lan>"
-    [ -n "${LAN_GW:-}" ] && _lan="$_lan -mask $LAN_GW=<lan-gateway>"
-    # shellcheck disable=SC2086 # the masks, split on purpose
-    "$TOOL" summary -out "$R/summary.md" -title "sekimore-vm slice 1b: up / status / down on macOS (Issue #59)" \
-      -meta "$META" -rows "$ROWS" -notes "$NOTES" -mask "$HOME=<home>" -mask "$(hostname -s)=<computer>" \
-      -mask "$(id -un)=<user>" $_lan
-  else
-    # no helper: a plain table, masked the same way
-    { echo "# sekimore-vm slice 1b: up / status / down on macOS (Issue #59)"; echo
-      echo "| step | result | detail |"; echo "|---|---|---|"
-      while read -r s r d; do echo "| $s | $r | $(printf '%s' "$d" | sed 's/|/\\|/g') |"; done < "$ROWS"
-    } | sed -e "s|$HOME|<home>|g" -e "s|$(hostname -s)|<computer>|g" > "$R/summary.md"
-  fi
-  grep -q '^[^ ]* FAIL' "$ROWS" && _rc=1
-  exit "$_rc"
-}
-trap 'echo "interrupted"; row run FAIL "interrupted"; [ -n "${SVM:-}" ] && "$SVM" down >/dev/null 2>&1; finish 1' INT TERM
-# any other early exit (set -u, a failed command in a subshell that ended the script) still
-# writes summary.md, with the end of the log: the run on the self-hosted Mac shows nothing else
-on_exit() {
-  _x=$?
-  [ "$FINISHED" = 1 ] && return
-  row run FAIL "accept.sh ended early (exit $_x): $(tail_of "$R/run.log" 4)"
-  [ -n "${SVM:-}" ] && "$SVM" down >/dev/null 2>&1
-  finish 1
-}
-trap on_exit EXIT
-
-mkdir -p "$WORK/bin" "$WORK/dl" "$WORK/image" "$DISKS" "$PROV" || die "cannot create $WORK"
-case $WORK in *,*|*' '*) die "the work folder must not contain a comma or a space (vfkit splits its options on commas): $WORK" ;; esac
-
-# --- preflight ----------------------------------------------------------------------------------
-[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "this slice is macOS on Apple silicon only"
-if [ "$(id -u)" = 0 ]; then
-  row admin.elevated FAIL "running as root; run as a normal user"
-  die "root: the run must show that no admin rights are needed"
-fi
-_adm=no; id -Gn | tr ' ' '\n' | grep -qx admin && _adm=yes
-row admin.elevated PASS "not root (uid $(id -u); in the admin group: $_adm, never used: no sudo); every process below is started from this shell"
-command -v "$PY" >/dev/null || die "no python3 (status JSON and the control channel need it)"
-meta "run: $TS"
-meta "host: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) CPUs, $(( $(sysctl -n hw.memsize) / 1073741824 )) GiB"
-
-# --- vfkit: the pinned build, or an explicit one while none is pinned ----------------------------
-VF_PIN=$REPO/third_party/vfkit/pin.json
-VF_WANT=$(pin_get "$VF_PIN" '[a["sha256"] for a in p.get("artifacts", []) if a["target"] == "aarch64-macos"][0]')
-VF_SRC="$(pin_get "$VF_PIN" 'p.get("tag", "")') $(pin_get "$VF_PIN" 'p["commit"][:9]')"
-if [ -n "$VF_WANT" ] && [ -z "${VFKIT:-}" ]; then
-  VFKIT=$WORK/bin/vfkit-pinned
-  _o=$("$REPO/third_party/vfkit/fetch.sh" "$VFKIT" 2>&1) || die "the pinned vfkit: $_o"
-fi
-[ -n "${VFKIT:-}" ] || die "no VFKIT: no pinned vfkit build to fetch yet (third_party/vfkit/pin.json); give VFKIT=<path>"
-[ -x "$VFKIT" ] || die "VFKIT=$VFKIT is not an executable"
-VF_SHA=$(sha256 "$VFKIT")
-VF_VER=$("$VFKIT" --version 2>&1 | head -n 1)
-meta "vfkit: $VF_VER, sha256 $VF_SHA"
-if [ -n "$VF_WANT" ]; then
-  [ "$VF_SHA" = "$VF_WANT" ] || { row vfkit.pin FAIL "sha256 $VF_SHA is not the pinned $VF_WANT ($VFKIT)"; die "vfkit is not the pinned build"; }
-  row vfkit.pin PASS "vfkit matches third_party/vfkit/pin.json ($VF_SRC)"
-  unset SEKIMORE_VM_VFKIT_SHA256
-else
-  row vfkit.pin INFO "no pinned vfkit build yet (third_party/vfkit/pin.json pins the source, $VF_SRC): the explicit VFKIT ($VF_VER, sha256 $VF_SHA), given to the daemon as SEKIMORE_VM_VFKIT_SHA256"
-  export SEKIMORE_VM_VFKIT_SHA256=$VF_SHA
-fi
-
-# --- gvproxy: the pinned release binary ----------------------------------------------------------
-GV_PIN=$REPO/third_party/gvproxy/pin.json
-GV_WANT=$(pin_get "$GV_PIN" '[a["sha256"] for a in p["artifacts"] if a["target"] == "aarch64-macos"][0]')
-GV_URL=$(pin_get "$GV_PIN" '[a["url"] for a in p["artifacts"] if a["target"] == "aarch64-macos"][0]')
-GV_TAG=$(pin_get "$GV_PIN" 'p["tag"]')
-[ -n "$GV_WANT" ] && [ -n "$GV_URL" ] || die "third_party/gvproxy/pin.json has no aarch64-macos build"
-if [ -z "${GVPROXY:-}" ]; then
-  GVPROXY=$WORK/bin/gvproxy-$GV_TAG
-  if [ ! -x "$GVPROXY" ] || [ "$(sha256 "$GVPROXY")" != "$GV_WANT" ]; then
-    note "downloading gvproxy $GV_TAG"
-    rm -f "$GVPROXY.part"
-    curl -fsSL --proto '=https' --retry 3 -o "$GVPROXY.part" "$GV_URL" || die "gvproxy download failed: $GV_URL"
-    [ "$(sha256 "$GVPROXY.part")" = "$GV_WANT" ] || { rm -f "$GVPROXY.part"; die "gvproxy sha256 is not the pinned $GV_WANT"; }
-    chmod 755 "$GVPROXY.part" && mv "$GVPROXY.part" "$GVPROXY"
-  fi
-fi
-[ "$(sha256 "$GVPROXY")" = "$GV_WANT" ] || die "GVPROXY=$GVPROXY is not the pinned gvproxy $GV_TAG"
-meta "gvproxy: $GV_TAG (third_party/gvproxy/pin.json), sha256 $GV_WANT"
-
-# --- the tools: sekimore-vm (cargo, with the relays) and the spike's sekivm-cable (Go) -----------
-if [ -z "${SEKIMORE_VM:-}" ]; then
-  CARGO=$(command -v cargo 2>/dev/null)
-  [ -z "$CARGO" ] && [ -x "$HOME/.cargo/bin/cargo" ] && CARGO=$HOME/.cargo/bin/cargo
-  if [ -z "$CARGO" ]; then
-    # Rust for this user only, in the work folder
-    export RUSTUP_HOME=$WORK/rust/rustup CARGO_HOME=$WORK/rust/cargo
-    CARGO=$CARGO_HOME/bin/cargo
-    if [ ! -x "$CARGO" ]; then
-      note "installing Rust (rustup, minimal profile) into $WORK/rust"
-      _ri=$WORK/dl/rustup-init
-      _u=https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init
-      curl -fsSL --proto '=https' --retry 3 -o "$_ri" "$_u" || die "rustup-init download failed"
-      _want=$(curl -fsSL --proto '=https' --retry 3 "$_u.sha256" | cut -d' ' -f1)
-      [ -n "$_want" ] && [ "$(sha256 "$_ri")" = "$_want" ] || { rm -f "$_ri"; die "rustup-init sha256 mismatch"; }
-      chmod 755 "$_ri" && "$_ri" -y --profile minimal --no-modify-path >/dev/null || die "rustup-init failed"
-    fi
-  fi
-  note "building sekimore-vm (cargo build --release)"
-  (cd "$REPO" && "$CARGO" build --release --locked -p sekimore-vm) > "$R/cargo.log" 2>&1 || die "cargo build failed: $(tail_of "$R/cargo.log" 5)"
-  SVM=$REPO/target/release/sekimore-vm
-else
-  SVM=$SEKIMORE_VM
-fi
-[ -x "$SVM" ] || die "no sekimore-vm at $SVM"
-GO=${GO:-$(command -v go 2>/dev/null)}
-if [ -z "$GO" ]; then
-  GO=$WORK/go$GO_VERSION/go/bin/go
-  if [ ! -x "$GO" ]; then
-    _tgz=go$GO_VERSION.darwin-arm64.tar.gz
-    note "downloading $_tgz"
-    curl -fsSL --proto '=https' --retry 3 -o "$WORK/dl/$_tgz" "https://go.dev/dl/$_tgz" || die "go download failed"
-    _want=$(curl -fsSL --proto '=https' 'https://go.dev/dl/?mode=json&include=all' | "$PY" -c 'import json, sys
-n = sys.argv[1]
-print(next((f["sha256"] for r in json.load(sys.stdin) for f in r["files"] if f["filename"] == n), ""))' "$_tgz")
-    [ -n "$_want" ] && [ "$(sha256 "$WORK/dl/$_tgz")" = "$_want" ] || { rm -f "$WORK/dl/$_tgz"; die "go sha256 does not match go.dev's"; }
-    mkdir -p "$WORK/go$GO_VERSION" && tar -xzf "$WORK/dl/$_tgz" -C "$WORK/go$GO_VERSION" || die "could not unpack $_tgz"
-  fi
-fi
-for _t in darwin:"$TOOL" linux:"$GUEST_BIN"; do
-  (cd "$SPIKE" && GOPATH="$WORK/gopath" GOMODCACHE="$WORK/gopath/mod" GOCACHE="$WORK/gopath/cache" GOFLAGS=-modcacherw \
-    GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=${_t%%:*} GOARCH=arm64 "$GO" build -trimpath -ldflags=-s -o "${_t#*:}" .) \
-    > "$R/go.log" 2>&1 || die "go build (${_t%%:*}/arm64) failed: $(tail_of "$R/go.log" 3)"
-done
-row tool.build INFO "$(svm --version) (relays in-process, crates/cable); sekivm-cable (spike/win-cable) for linux/arm64 (guest forwarder and control agent) and darwin/arm64 (kit helper) with $("$GO" version | awk '{ print $3 }')"
-
-# --- the Debian image, as the spike gets it ------------------------------------------------------
-BASE=$WORK/image/base.raw
-if [ ! -f "$BASE" ]; then
-  note "downloading $IMAGE_TAR"
-  curl -fsSL --proto '=https' --retry 3 -o "$WORK/dl/SHA512SUMS" "$IMAGE_URL/SHA512SUMS" || die "SHA512SUMS download failed"
-  curl -fsSL --proto '=https' --retry 3 -o "$WORK/dl/$IMAGE_TAR" "$IMAGE_URL/$IMAGE_TAR" || die "image download failed"
-  _want=$(awk -v f="$IMAGE_TAR" '$2 == f { print $1 }' "$WORK/dl/SHA512SUMS")
-  [ -n "$_want" ] && [ "$(shasum -a 512 "$WORK/dl/$IMAGE_TAR" | cut -d' ' -f1)" = "$_want" ] || { rm -f "$WORK/dl/$IMAGE_TAR"; die "sha512 mismatch: $IMAGE_TAR"; }
-  rm -rf "$WORK/image/x" && mkdir -p "$WORK/image/x"
-  tar -xf "$WORK/dl/$IMAGE_TAR" -C "$WORK/image/x" || die "extracting $IMAGE_TAR failed"
-  mv "$WORK/image/x/disk.raw" "$BASE" || die "no disk.raw in $IMAGE_TAR"
-  rm -rf "$WORK/image/x" "$WORK/dl/$IMAGE_TAR"
-fi
-meta "VM image: Debian 13 genericcloud arm64 ($IMAGE_URL)"
-
-# --- the runtime's environment ------------------------------------------------------------------
-export SEKIMORE_VM_HOME=$VMHOME SEKIMORE_VM_DISKS=$DISKS SEKIMORE_VM_VFKIT=$VFKIT SEKIMORE_VM_GVPROXY=$GVPROXY
-"$SVM" down >/dev/null 2>&1   # a daemon left by an earlier run of this script
+assert_host
+init_kit
 
 # --- disks: the spike's seed method (copy, cloud-init seed, one provisioning boot) ---------------
 TODO=
@@ -310,23 +71,12 @@ for vm in $VMS; do
   if [ "$REPROVISION" = 1 ] || [ "$_was" != "$WIRE_MTU" ] || [ ! -f "$d/provisioned.ok" ] || [ ! -f "$d/disk.raw" ]; then
     rm -f "$d/provisioned.ok" "$d/disk.raw" "$d/efi-vars" "$d/seed.iso"
     echo "$WIRE_MTU" > "$d/wire-mtu.txt"
-    cp -c "$BASE" "$d/disk.raw" 2>/dev/null || cp "$BASE" "$d/disk.raw" || die "disk copy for $vm failed"
-    "$PY" -c 'import os, sys; os.truncate(sys.argv[1], int(sys.argv[2]) << 30)' "$d/disk.raw" "$DISK_GB" || die "disk grow for $vm failed"
-    _o=$("$TOOL" seed -out "$d/seed.iso" -vm "$vm" -mtu "$WIRE_MTU" -bin "$GUEST_BIN" -wires "$(vm_wires "$vm")" 2>&1) || die "seed for $vm: $_o"
+    new_disk "$vm" "$DISK_GB" "$(vm_wires "$vm")"
     TODO="$TODO $vm"
   else
     row "$vm.provision" INFO "reused the provisioned disk; --reprovision to redo"
   fi
 done
-# vfkit's command line for the provisioning boot: the runtime's, plus the seed and a vz NAT NIC
-prov_args() {
-  _d=$DISKS/$1
-  echo --cpus 2 --memory 2048 --bootloader "efi,variable-store=$_d/efi-vars,create" \
-    --device "virtio-blk,path=$_d/disk.raw" --device "virtio-blk,path=$_d/seed.iso,readonly" \
-    --device "virtio-net,nat,mac=$(nic_mac "$1")" --device virtio-rng \
-    --device "virtio-serial,logFilePath=$_d/com1-provision.log" \
-    --device "virtio-vsock,port=1025,socketURL=$PROV/$1.sock,connect"
-}
 if [ -n "$TODO" ]; then
   note "provisioning boot:$TODO (up to ${PROVISION_TIMEOUT}s)"
   for vm in $TODO; do
