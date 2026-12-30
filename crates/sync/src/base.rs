@@ -38,6 +38,9 @@ enum Note {
     Vm,
     /// Both sides have it; the VM's side wrote it over one that the host's side had.
     VmOver,
+    /// The VM's side made it, before its folder was another one than now; whether it is still
+    /// there is not known.
+    Made,
     /// It is about to be written there.
     ToHost,
     ToVm,
@@ -70,6 +73,9 @@ pub struct Base {
     vm: HashSet<String>,
     /// Those of them that the host's side had before.
     over: HashSet<String>,
+    /// What only the VM's side had when all else was forgotten: its files do not become the
+    /// person's by that. Until both sides were the same again.
+    made: HashSet<String>,
     coming: BTreeMap<String, Coming>,
     pending: Vec<Line>,
     file: Option<File>,
@@ -105,6 +111,7 @@ impl Base {
             map: BTreeMap::new(),
             vm: HashSet::new(),
             over: HashSet::new(),
+            made: HashSet::new(),
             coming: BTreeMap::new(),
             pending: Vec::new(),
             file: None,
@@ -124,6 +131,7 @@ impl Base {
                 b.map.clear();
                 b.vm.clear();
                 b.over.clear();
+                b.made.clear();
                 b.coming.clear();
                 (b.fresh, b.lost) = (true, true);
                 b.tree.clear();
@@ -154,11 +162,15 @@ impl Base {
     }
 
     fn apply(&mut self, p: String, k: Option<Key>, note: Note) {
+        if note == Note::Made {
+            self.made.insert(p);
+            return;
+        }
         let (by, staged) = match &note {
             Note::ToHost => (Some(By::Vm), None),
             Note::Staged(tmp) => (Some(By::Vm), Some(tmp.clone())),
             Note::ToVm => (Some(By::Host), None),
-            Note::Host | Note::Vm | Note::VmOver | Note::Not => (None, None),
+            Note::Host | Note::Vm | Note::VmOver | Note::Made | Note::Not => (None, None),
         };
         if let Some(by) = by {
             self.coming.insert(p, Coming { key: k, by, staged });
@@ -168,6 +180,7 @@ impl Base {
         if note == Note::Not {
             return;
         }
+        self.made.remove(&p);
         let over = note == Note::VmOver || self.map.contains_key(&p) && self.persons(&p);
         self.vm.remove(&p);
         self.over.remove(&p);
@@ -203,6 +216,12 @@ impl Base {
     /// Whether the host's side ever had it, whoever wrote the version of now.
     pub fn persons(&self, p: &str) -> bool {
         !self.vm.contains(p) || self.over.contains(p)
+    }
+
+    /// Both sides have the same, without a word of who wrote it.
+    pub fn agree(&mut self, p: &str, k: Option<Key>) {
+        let vms = self.made.contains(p);
+        self.set(p, k, if vms { By::Vm } else { By::Host });
     }
 
     pub fn set(&mut self, p: &str, k: Option<Key>, by: By) {
@@ -251,6 +270,8 @@ impl Base {
         if !self.map.is_empty() || !self.coming.is_empty() {
             (self.fresh, self.lost) = (true, false);
         }
+        let made = self.vm.difference(&self.over).cloned();
+        self.made.extend(made);
         self.map.clear();
         self.coming.clear();
         self.vm.clear();
@@ -263,6 +284,7 @@ impl Base {
     pub fn settled(&mut self) {
         if self.fresh {
             (self.fresh, self.lost) = (false, false);
+            self.made.clear();
             self.file = None;
         }
     }
@@ -316,6 +338,10 @@ impl Base {
             serde_json::to_writer(&mut b, &(p, Some(k), note))?;
             b.push(b'\n');
         }
+        for p in &self.made {
+            serde_json::to_writer(&mut b, &(p, None::<Key>, Note::Made))?;
+            b.push(b'\n');
+        }
         for (p, c) in &self.coming {
             let note = match (c.by, &c.staged) {
                 (By::Host, _) => Note::ToVm,
@@ -327,7 +353,7 @@ impl Base {
         }
         write_new(&self.path, &b)?;
         self.file = Some(OpenOptions::new().append(true).open(&self.path)?);
-        self.lines = self.map.len() + self.coming.len();
+        self.lines = self.map.len() + self.made.len() + self.coming.len();
         self.pending.clear();
         Ok(())
     }
@@ -446,6 +472,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The zone can say at any time that its folder is another one.
+    #[test]
+    fn the_vms_files_stay_the_vms_in_another_folder() {
+        let d = TestDir::new();
+        let f = d.join("base");
+        let (mut b, _) = Base::open(&f).unwrap();
+        b.restart("t").unwrap();
+        b.set("mine", k("1"), By::Host);
+        b.set("over", k("1"), By::Host);
+        b.set("over", k("2"), By::Vm);
+        b.set("junk", k("1"), By::Vm);
+        b.set("edited", k("1"), By::Vm);
+        b.restart("u").unwrap();
+        b.restart("v").unwrap();
+        // over a restart of the process as well
+        let (mut b, _) = Base::open(&f).unwrap();
+        b.set("edited", k("2"), By::Host);
+        for p in ["mine", "over", "junk", "new"] {
+            b.agree(p, k("2"));
+        }
+        let persons = |b: &Base| ["mine", "over", "edited", "new", "junk"].map(|p| b.persons(p));
+        assert_eq!(persons(&b), [true, true, true, true, false]);
+        b.settled();
+        b.save().unwrap();
+        assert_eq!(persons(&Base::open(&f).unwrap().0), persons(&b));
     }
 
     #[test]

@@ -549,8 +549,8 @@ impl Conn {
         }
     }
 
-    /// The next message until `until`, then or when woken None. Only for the agent's wait.
-    pub(crate) fn recv_until(&mut self, until: Instant) -> io::Result<Option<Msg>> {
+    /// The next message until `until`, then or when woken None. For the wait of the guest's side.
+    pub fn recv_until(&mut self, until: Instant) -> io::Result<Option<Msg>> {
         self.flush()?;
         {
             let mut g = self.shared.lock();
