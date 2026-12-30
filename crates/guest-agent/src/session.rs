@@ -6,12 +6,13 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, KEEPALIVE, RECORD_MAX, WINDOW};
+use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, GIT_VAR, KEEPALIVE, RECORD_MAX, WINDOW};
 
 use crate::env::{self, Vars};
 use crate::login::{self, Login};
@@ -21,26 +22,58 @@ use crate::{sys, Config};
 const GRACE: Duration = Duration::from_secs(2);
 /// How long the host has to close the connection after the command's end.
 const LINGER: Duration = Duration::from_secs(10);
+/// How long Incus has to answer a question before a session starts; the host waits 15 s for that.
+const ANSWER: Duration = Duration::from_secs(3);
 
-/// The gateway's variables for the zone of `s`, and why there are none when their file is no good.
+/// The gateway's variables for the zone of `s`, and why there are none when they cannot be had.
 fn vars(s: &Start, cfg: &Config) -> (Vars, Option<String>) {
     let zone = s.zone.as_str();
-    let mut vars = match env::read(&cfg.env.join(format!("{zone}.env"))) {
-        Ok(v) => v,
-        Err(e) => return (Vars::new(), Some(e)),
-    };
-    if vars.iter().any(|(n, _)| n == env::GIT) {
-        // the image's or the container's own, which --env would replace
-        let have = Command::new(&cfg.incus)
-            .args(["config", "get", "--expanded", zone])
-            .arg(format!("environment.{}", env::GIT))
-            .stdin(Stdio::null())
-            .output();
-        if let Ok(o) = have {
-            env::join(&mut vars, String::from_utf8_lossy(&o.stdout).trim());
+    let with_own = |mut vars: Vars| {
+        if vars.iter().any(|(n, _)| n == GIT_VAR) {
+            // the image's or the container's own, which --env would replace
+            let key = format!("environment.{GIT_VAR}");
+            let have = ask(&cfg.incus, &["config", "get", "--expanded", zone, &key])?;
+            env::join(&mut vars, have.trim());
         }
+        Ok(vars)
+    };
+    match env::read(&cfg.env.join(format!("{zone}.env"))).and_then(with_own) {
+        Ok(v) => (v, None),
+        Err(e) => (Vars::new(), Some(e)),
     }
-    (vars, None)
+}
+
+/// What a short question to Incus prints. Nobody waits longer than [`ANSWER`] for a session because
+/// of it.
+pub fn ask(incus: &Path, args: &[&str]) -> Result<String, String> {
+    let mut c = Command::new(incus)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("incus: {e}"))?;
+    let end = Instant::now() + ANSWER;
+    let code = loop {
+        match c.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return Err(format!("incus does not answer in {} s", ANSWER.as_secs()));
+            }
+        }
+    };
+    if !code.success() {
+        return Err(format!("incus {}: {code}", args[0]));
+    }
+    // it has ended, but a child of it could hold the pipe: only what is there
+    let mut b = vec![0; 8 * 1024];
+    let mut out = c.stdout.take().expect("piped");
+    let _ = sys::nonblocking(&out);
+    let n = out.read(&mut b).unwrap_or(0);
+    Ok(String::from_utf8_lossy(&b[..n]).into_owned())
 }
 
 /// The arguments of `incus` for a session. The command itself is behind `--` as it came: nothing

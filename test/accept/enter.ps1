@@ -36,8 +36,9 @@ function Enter-Rows {
     $env:SEKIMORE_VM_EXE = $SekimoreVm
     # the control of enter.way-in: the VM's own sockets and processes of it
     $env:SVM_VM_SEES = (Ex 'zone' "grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'").Out
-    # enter.variables: the gateway's file for sandbox; without one, one of ours with quotes to lose
-    $env:SVM_GIT_SUM = "$((Ex 'zone' 'd=/run/sekivm/gateway; f=$d/sandbox.env; [ -e $f ] || { mkdir -p $d; echo R0lUX0NPTkZJR19QQVJBTUVURVJTPSd1c2VyLnN2bW9uZT1hIGInICd1c2VyLnN2bXR3bz0kKGlkKSAieCIgXCBgeWAgIycK | base64 -d > $f; touch /run/svm-env-of-test; }; sed -n "s/^GIT_CONFIG_PARAMETERS=//p" $f | tr -d "\n" | sha256sum | cut -c1-16').Out)".Trim()
+    # enter.variables: the gateway's file for sandbox; without one, one of ours with quotes to lose.
+    # No " in the command: Windows PowerShell 5.1 drops it from a program's arguments
+    $env:SVM_GIT_SUM = "$((Ex 'zone' 'd=/run/sekivm/gateway; f=$d/sandbox.env; [ -e $f ] || { mkdir -p $d; echo R0lUX0NPTkZJR19QQVJBTUVURVJTPSd1c2VyLnN2bW9uZT1hIGInICd1c2VyLnN2bXR3bz0kKGlkKSAieCIgXCBgeWAgIycK | base64 -d > $f; touch /run/svm-env-of-test; }; sed -n s/^GIT_CONFIG_PARAMETERS=//p $f | tr -d ''\012'' | sha256sum | cut -c1-16').Out)".Trim()
     Push-Location $Repo
     try { $r = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture', 'rows') } finally { Pop-Location; $env:SEKIMORE_VM_EXE = $null }
     $null = Ex 'zone' '[ ! -e /run/svm-env-of-test ] || rm -f /run/sekivm/gateway/sandbox.env /run/svm-env-of-test'

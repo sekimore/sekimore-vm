@@ -3,8 +3,8 @@
 //! there it is `dev`.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+
+use crate::session::ask;
 
 const KEY: &str = "user.sekivm.login";
 
@@ -45,34 +45,8 @@ fn parse(s: &str) -> Option<Login> {
     })
 }
 
-/// Longer than this and Incus does not answer: said, instead of a session that never begins.
-const ANSWER: Duration = Duration::from_secs(20);
-
 fn get(incus: &Path, zone: &str, key: &str) -> Result<String, String> {
-    let bad = |e: String| format!("incus config: {e}");
-    let mut c = Command::new(incus)
-        .args(["config", "get", zone, key])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| bad(e.to_string()))?;
-    let end = Instant::now() + ANSWER;
-    while c.try_wait().map_err(|e| bad(e.to_string()))?.is_none() {
-        if Instant::now() > end {
-            let _ = c.kill();
-            let _ = c.wait();
-            return Err(bad(format!("no answer in {} s", ANSWER.as_secs())));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let o = c.wait_with_output().map_err(|e| bad(e.to_string()))?;
-    if !o.status.success() {
-        let e = String::from_utf8_lossy(&o.stderr);
-        let e = e.lines().next().unwrap_or_default();
-        return Err(bad(e.chars().take(200).collect()));
-    }
-    let s = String::from_utf8(o.stdout).map_err(|_| format!("{key} is not text"))?;
+    let s = ask(incus, &["config", "get", zone, key])?;
     Ok(s.strip_suffix('\n').unwrap_or(&s).to_owned())
 }
 
