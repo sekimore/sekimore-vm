@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Client probes for the gw rows (accept-gw.ps1), run in the zone VM. Standard library only.
+"""Client probes for the gw rows (accept-gw.ps1), run in the zone VM's containers. Standard library only.
 
 Taken from sekimore/sekimore-gw test/netns/probe.py (Apache-2.0), unchanged apart from this
 text. Each prints one line: "ok <detail>" or "fail <detail>", and exits 0 either way (the

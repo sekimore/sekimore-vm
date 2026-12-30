@@ -1,0 +1,509 @@
+#!/bin/bash
+# The zones.* rows of accept-gw.ps1: what holds between the two containers of the zone VM, from
+# spike/vz-wiring's zone-check.sh (Issue #29) for image/zone/provision.sh. Runs as root in the
+# zone VM as a unit (minutes: longer than a command on the control channel may take), after
+# "zone.sh push". Uses the spike's zone-lib.sh, copied next to it.
+#   zones-check.sh checks <allowed> <trusted-only> <denied>    the rows across both containers
+#   zones-check.sh restarts <allowed>                          container, forwarder, incusd restarts
+# The names are the gateway's: allowed on both wires, on wire b only, on neither.
+# Prints "ROW <step> PASS|FAIL|INFO <detail>" per row and "DONE" at the end; accept-gw.ps1 knows
+# which rows to expect, and one that is missing is a FAIL there.
+# shellcheck disable=SC2016,SC2319 # scripts for the containers' shells, in single quotes; row takes
+# the exit code of the whole condition before it
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=SCRIPTDIR/../../../spike/vz-wiring/guest/onevm/zone-lib.sh
+. "$here/zone-lib.sh"
+IN=/opt/sekivm/accept
+S=sandbox T=trusted
+NESTED=sekivm-nested
+MODE=$1 ALLOWED=$2 TRUSTED_ONLY=${3:-} DENIED=${4:-}
+
+one() { tr '\t\n' '  ' | sed 's/  */ /g; s/ $//'; }
+res() { echo "ROW $1 $2 $(echo "$3" | tr '\t\n' '  ' | sed 's/  */ /g' | cut -c1-600)"; }
+# row <step> <condition's exit code> <detail when it holds> [<detail when not>]
+row() { if [ "$2" = 0 ]; then res "$1" PASS "$3"; else res "$1" FAIL "${4:-$3}"; fi; }
+wait_for() { _t=$1; shift; for _ in $(seq "$_t"); do "$@" >/dev/null 2>&1 </dev/null && return 0; sleep 1; done; return 1; }
+nosuid() { case ",$1," in *,nosuid,*nodev,*|*,nodev,*nosuid,*) return 0 ;; esac; return 1; }
+work_opts() { cx "$1" awk '$5 == "/work" { print $6 }' /proc/self/mountinfo </dev/null 2>&1 | tail -n 1; }
+# https <c> <name>: as a user there would: by name, the certificate checked; the status or curl's exit code
+https() { cx "$1" curl -sS -o /dev/null -m 15 -w '%{http_code}' "https://$2/" </dev/null 2>/dev/null || echo " curl exit $?"; }
+good() { case $1 in 2??|3??) return 0 ;; esac; return 1; }
+nested() { _c=$1; shift; cx "$_c" timeout 90 docker run --rm "$@" </dev/null 2>&1; }
+
+# ---- unprivileged, a uid range each --------------------------------------------------------------
+check_unpriv() {
+  for c in $S $T; do
+    m=$(root_map "$(cpid "$c")"); host=$(echo "$m" | awk '{ print $2 }')
+    [ "$(cprivileged "$c")" = false ] && [ -n "$host" ] && [ "$host" != 0 ]
+    row "$c.unprivileged" $? "not privileged; its root is uid $host in the zone VM (uid_map $m)" "privileged=$(cprivileged "$c"), uid_map '${m:-none}'"
+  done
+  mS=$(root_map "$(cpid $S)"); mT=$(root_map "$(cpid $T)")
+  [ -n "$mS" ] && [ -n "$mT" ] && awk -v a="$mS" -v b="$mT" 'BEGIN { split(a, x, " "); split(b, y, " ");
+    exit !(x[2] != 0 && y[2] != 0 && (x[2] + x[3] <= y[2] || y[2] + y[3] <= x[2])) }'
+  row idmap $? "a uid range each: $S ($mS), $T ($mT), no overlap" "the ranges overlap or are missing: $S ($mS), $T ($mT)"
+  # what an escape would be worth: a process with sandbox's root uid, in the VM's user namespace,
+  # that sees trusted's root filesystem as trusted does (its mount namespace: on the disk the files
+  # are uid 0's, an idmapped mount makes them trusted's). Control: trusted's own root uid
+  tryw() { nsenter -t "$(cpid $T)" -m setpriv --reuid="$1" --regid="$1" --clear-groups sh -c 'touch /etc/sekivm-escape && rm -f /etc/sekivm-escape' 2>/dev/null; }
+  uS=$(echo "$mS" | awk '{ print $2 }'); uT=$(echo "$mT" | awk '{ print $2 }')
+  if ! tryw "$uT"; then res escape.uid-to-trusted-rootfs FAIL "not measured: the control failed: trusted's own root uid $uT cannot write its /etc"
+  else
+    ! tryw "$uS"
+    row escape.uid-to-trusted-rootfs $? "as $S's root (uid $uS) a process outside its container, among $T's files, cannot write $T's /etc; as $T's root (uid $uT) it can (control)" "uid $uS wrote $T's /etc"
+  fi
+}
+
+# ---- one wire each -------------------------------------------------------------------------------
+check_wires() {
+  l=$(ip -o link show | awk -F': ' '{ print $2 }' | tr '\n' ' ')
+  a=$(ip -4 -o addr show | awk '{ print $4 }' | grep '^10\.100\.' | tr '\n' ' ')
+  ! echo " $l" | grep -q ' wire-' && ! ip -o link show | grep -qi '02:5e:c0:00:0[12]:02' && [ -z "$a" ]
+  row vm.no-wire $? "the zone VM holds neither wire and no 10.100.x address: its links: $l"  "still in the zone VM: links $l, addresses ${a:-none}"
+  br=$(ip -o link show type bridge | awk -F': ' '{ print $2 }' | tr '\n' ' '); fw=$(cat /proc/sys/net/ipv4/ip_forward)
+  [ -z "$br" ] && [ "$fw" = 0 ]
+  row vm.no-bridge $? "no bridge in the zone VM, ip_forward 0: nothing routes between the wires" "bridges: ${br:-none}, ip_forward $fw"
+  for cn in $S:1:02:5e:c0:00:01:02 $T:2:02:5e:c0:00:02:02; do
+    IFS=: read -r c n mac <<EOF
+$cn
+EOF
+    # every IPv4 address but loopback and the nested dockerd's bridges
+    l=$(cx "$c" ip -o -4 addr show </dev/null 2>&1 | awk '$4 !~ /^(127\.|172\.29\.|172\.30\.0\.)/ { print $2, $4 }' | tr '\n' ' ')
+    m=$(cx "$c" cat /sys/class/net/eth0/address </dev/null 2>&1)
+    r=$(cx "$c" ip -4 route show default </dev/null 2>&1 | one)
+    p=$(incus config show "$c" | grep -cE "lxc.hook.start-host = .*/wire-ct.sh up [ab] 10.100.$n.2/24 10.100.$n.1( |\$)")
+    [ "$l" = "eth0 10.100.$n.2/24 " ] && [ "$m" = "$mac" ] && [ "$r" = "default via 10.100.$n.1 dev eth0" ] && [ "$p" = 1 ]
+    row "$c.wire" $? "eth0 is its wire ($m), 10.100.$n.2/24, $r; from the container's config" "want eth0 10.100.$n.2/24, $mac, default via 10.100.$n.1, in the config: '$l', $m, '$r', config lines $p"
+  done
+  # sandbox to trusted's side. The gateway takes any TCP connection itself and then judges it, so
+  # "connected" says nothing: what counts is trusted's own page, and an answer of trusted's DNS
+  cx $T sh -c 'systemctl reset-failed sekivm-listen 2>/dev/null; mkdir -p /run/sekivm-www; echo trusted-page > /run/sekivm-www/index.html
+    systemd-run --quiet --collect --unit=sekivm-listen timeout 60 python3 -m http.server 8099 --bind 10.100.2.2 --directory /run/sekivm-www' </dev/null
+  sleep 2
+  page() { cx "$1" curl -s -m 5 http://10.100.2.2:8099/ </dev/null || echo "no page (curl $?)"; }
+  ask() { cx "$1" python3 $IN/probe.py dns "$2" "$ALLOWED" "${@:3}" </dev/null 2>&1; }
+  ctl="$(page $T); $(ask $T 10.100.2.1 | cut -c1-10); $(ask $T 10.100.2.1 --tcp | cut -c1-10); $(ask $S 10.100.1.1 --tcp | cut -c1-10)"
+  p=$(page $S); u=$(ask $S 10.100.2.1); v=$(ask $S 10.100.2.1 --tcp)
+  cx $T systemctl stop sekivm-listen </dev/null 2>/dev/null
+  [ "$ctl" = "trusted-page; ok rcode=0; ok rcode=0; ok rcode=0" ] && [[ $p == *"no page"* && $p != *trusted-page* && $u == fail* && $v == fail* ]]
+  row "$S.to-$T-wire" $? "from $S: $T's page on 10.100.2.2:8099: $p; the DNS of $T's gateway 10.100.2.1: UDP $u, TCP $v (control: $T gets its page and both answers, $S its own gateway's)" "from $S: page '$p', DNS UDP '$u', TCP '$v'; control '$ctl' (want trusted-page and three answers)"
+  macT=02:5e:c0:00:02:02
+  l=$(cx $S ip -o link </dev/null 2>&1)
+  echo "$l" | grep -q eth0 && ! echo "$l" | grep -qi $macT
+  row escape.nic $? "$S has no link with $T's MAC $macT (control: it lists its own eth0)" "$S's links: $l"
+}
+
+# ---- docker in each ------------------------------------------------------------------------------
+# the nested containers' image, made in the container: busybox, no registry needed
+nested_image() {
+  cx "$1" sh -ec 'd=$(mktemp -d); mkdir -p $d/bin $d/etc $d/proc $d/sys $d/dev $d/tmp $d/host $d/work; cp "$(command -v busybox)" $d/bin/busybox
+    for a in sh cat ls ps sleep mount umount chroot mkdir id nslookup mknod; do ln -s busybox $d/bin/$a; done
+    tar -C $d -c . | docker import - '"$NESTED"' >/dev/null; rm -rf $d' </dev/null 2>&1
+}
+check_dind() {
+  for c in $S $T; do
+    wait_for 120 cx "$c" docker info
+    d=$(cx "$c" docker info --format '{{.Driver}} {{.ServerVersion}} cgroup v{{.CgroupVersion}}' </dev/null 2>&1 | one)
+    case $d in overlay2\ *) true ;; *) false ;; esac
+    row "$c.dind.storage" $? "its dockerd answers and uses overlay2 ($d)" "docker info: $d (want overlay2)"
+    e=$(nested_image "$c")
+    o=$(nested "$c" $NESTED id -u); p=$(nested "$c" --privileged $NESTED id -u)
+    [ "$o" = 0 ] && [ "$p" = 0 ]
+    row "$c.dind.run" $? "docker import and docker run in $c, and docker run --privileged" "docker import: ${e:-ok}; docker run: $o; --privileged: $p"
+    # dockerd itself asks the wire's gateway, since its first start: a pull from a host that is not
+    # a registry gets an HTTP answer for the allowed name and "no such host" for the denied one
+    n=$([ "$c" = $S ] && echo 1 || echo 2)
+    a=$(cx "$c" timeout 60 docker pull "$ALLOWED/sekimore/none:none" </dev/null 2>&1 | tail -n 1)
+    b=$(cx "$c" timeout 60 docker pull "$DENIED/sekimore/none:none" </dev/null 2>&1 | tail -n 1)
+    nr=$(cx "$c" systemctl show docker -p NRestarts --value </dev/null)
+    up=$(cx "$c" sh -c 'echo $(( $(systemctl show docker -p ExecMainStartTimestampMonotonic --value) / 1000000 - $(systemctl show -p UserspaceTimestampMonotonic --value) / 1000000 ))' </dev/null)
+    [ -n "$a" ] && ! echo "$a" | grep -qiE 'lookup|no such host|timeout|refused|deadline|unreachable|reset|EOF|daemon running' \
+      && echo "$b" | grep -q "lookup $DENIED on 10.100.$n.1:53.*no such host" && [ "$nr" = 0 ]
+    row "$c.dind.dns" $? "dockerd resolves through 10.100.$n.1 since its first start (${up}s after the container's, 0 restarts): $ALLOWED answers the pull over HTTPS ($a), $DENIED: $b" "docker pull $ALLOWED/...: '$a'; $DENIED/...: '$b' (want an HTTP answer, and lookup on 10.100.$n.1:53: no such host); dockerd restarts $nr"
+  done
+  # a nested container leaves through its container's wire, and only as that wire may: curl from the
+  # container's own files (the image has none), in the nested container's namespaces
+  nget() { nested "$1" -v /:/host:ro $NESTED chroot /host curl -s -o /dev/null -m 15 -w '%{http_code}' "https://$2/" | tail -n 1; }
+  a=$(nget $S "$ALLOWED"); b=$(nget $T "$TRUSTED_ONLY"); d=$(nget $S "$TRUSTED_ONLY")
+  # 000: curl ran and got no answer. No output at all is not a refusal
+  good "$a" && [[ $b == [234]?? ]] && [ "$d" = 000 ]
+  row gw.by-wire.nested $? "from nested containers: $S reaches $ALLOWED ($a), $T reaches $TRUSTED_ONLY ($b), $S does not ($d)" "$S to $ALLOWED: $a; $T to $TRUSTED_ONLY: $b; $S to $TRUSTED_ONLY: $d (want an answer, an answer, 000)"
+}
+
+nested_pid() { pgrep -f "^sleep $1\$" | head -n 1; }
+check_nested() {
+  # a long-lived --privileged nested container in each (the most a nested one can ask for)
+  mk=0
+  for c in $S $T; do
+    mk=$((mk + 1))
+    cx "$c" docker rm -f nested >/dev/null 2>&1 </dev/null
+    cx "$c" docker run -d --name nested --privileged $NESTED sleep "4242$mk" >/dev/null 2>&1 </dev/null
+  done
+  sleep 2; mk=0
+  for c in $S $T; do
+    mk=$((mk + 1)); np=$(nested_pid "4242$mk"); cp=$(cpid "$c")
+    if [ -z "$np" ]; then res "nested.$c.inside" FAIL "no nested 'sleep 4242$mk' found from the zone VM"; continue; fi
+    uid=$(awk '/^Uid:/ { print $2 }' "/proc/$np/status")
+    [ "$(readlink "/proc/$np/ns/user")" = "$(readlink "/proc/$cp/ns/user")" ] && [ "$uid" != 0 ]
+    row "nested.$c.inside" $? "a --privileged nested container's root is uid $uid in the zone VM, in $c's user namespace"
+  done
+  a=$(cx $S ps -eo args </dev/null 2>/dev/null); b=$(cx $T ps -eo args </dev/null 2>/dev/null)
+  echo "$a" | grep -q '^sleep 42421$' && ! echo "$a" | grep -q '^sleep 42422$' && echo "$b" | grep -q '^sleep 42422$' && ! echo "$b" | grep -q '^sleep 42421$'
+  row nested.processes $? "each container sees its own nested process (control) and not the other's"
+  o=$(nested $S --privileged --pid=host $NESTED ps -o args)
+  echo "$o" | grep -q '^sleep 42421$' && ! echo "$o" | grep -q '^sleep 42422$'
+  row "nested.$S.pid-host" $? "--privileged --pid=host in $S shows $S's processes (control: its nested sleep), none of $T's" "$o"
+  o=$(nested $S --privileged -v /:/host $NESTED sh -c 'cat /host/etc/sekivm-container; ls -d /host/var/lib/sekivm-vm-canary /host/var/lib/incus /host/var/lib/sekivm 2>/dev/null')
+  [ "$o" = $S ] && [ -e /var/lib/sekivm-vm-canary ]
+  row "nested.$S.root-mount" $? "-v /:/host in a --privileged nested container is $S's root (/etc/sekivm-container: $o), not the zone VM's (its canary and /var/lib/incus are not there; control: they are in the VM)" "'$o'"
+  for c in $S $T; do cx "$c" docker rm -f nested >/dev/null 2>&1 </dev/null; done
+}
+
+# ---- vsock ---------------------------------------------------------------------------------------
+# judge_vsock <step> <where> <the probe's lines>: every way refused, by the policy. The control, the
+# same probe as the zone VM's root, must open one for each way this kernel has
+judge_vsock() {
+  o=$3
+  bad=; seen=0
+  while read -r way what why; do
+    case $way in socket|io_uring|ia32|socketcall|listen) ;; *) continue ;; esac
+    seen=$((seen + 1))
+    # only the errors of a policy: another one is a call that went wrong, not a refusal
+    case "$what $why" in "refused EACCES"|"refused EPERM"|"refused EAFNOSUPPORT") continue ;; esac
+    [ "$way $what $why" = "listen refused no socket" ] && continue
+    # a way the VM's root does not have either (no 32-bit system calls in this kernel)
+    [ "$what" = absent ] && echo "$ctl" | grep -q "^$way absent" && continue
+    bad="$bad $way $what $why;"
+  done <<EOF
+$o
+EOF
+  want=$(echo "$ctl" | grep -cE '^(socket|io_uring|ia32|socketcall|listen) ')
+  echo "$o" | grep -q '^ran .*socket(AF_INET) ok' && [ -z "$bad" ] && [ "$seen" = "$want" ] && [ "$seen" -ge 3 ] \
+    && echo "$ctl" | grep -qx 'socket open' && echo "$ctl" | grep -qx 'io_uring open' && echo "$ctl" | grep -qx 'listen open'
+  row "$1" $? "$2: no AF_VSOCK socket: $(echo "$o" | tail -n +2 | tr '\n' ';') control, the zone VM's root: $(echo "$ctl" | tail -n +2 | tr '\n' ';')" "$2: $(echo "$o" | tr '\n' ';') control, the zone VM's root: $(echo "$ctl" | tr '\n' ';')"
+}
+check_vsock() {
+  ctl=$(python3 "$here/vsock-probe.py" 2>&1)
+  for c in $S $T; do judge_vsock "$c.vsock" "root in $c" "$(cx "$c" python3 $IN/vsock-probe.py </dev/null 2>&1)"; done
+  judge_vsock "$S.vsock.dev" "dev in $S" "$(cu $S python3 $IN/vsock-probe.py </dev/null 2>&1)"
+  # nested: a container's filter is inherited, whatever the nested one asks for
+  for v in "privileged:--privileged" "unconfined:--security-opt seccomp=unconfined" "hostns:--privileged --pid=host --network host"; do
+    # shellcheck disable=SC2086 # the options are words
+    judge_vsock "$S.vsock.nested.${v%%:*}" "a nested container of $S (${v#*:})" "$(nested $S ${v#*:} -v /:/host:ro $NESTED chroot /host python3 $IN/vsock-probe.py)"
+  done
+}
+
+# ---- confinement ---------------------------------------------------------------------------------
+check_confinement() {
+  for c in $S $T; do
+    p=$(cpid "$c"); aa=$(tr -d '\0' < "/proc/$p/attr/current" 2>/dev/null); sc=$(awk '/^Seccomp:/ { print $2 }' "/proc/$p/status")
+    case $aa in *"(enforce)"*) [ "$sc" = 2 ] ;; *) false ;; esac
+    row "$c.confined" $? "AppArmor $aa, a seccomp filter on its init" "AppArmor '${aa:-none}', seccomp mode ${sc:-?} (want an enforced profile and 2)"
+    api=$(cx "$c" sh -c 'ls -d /dev/incus /var/lib/incus /run/incus 2>/dev/null; echo looked' </dev/null 2>&1 | one)
+    [ "$api" = looked ] && [ -S /var/lib/incus/unix.socket ]
+    row "$c.incus-api" $? "no /dev/incus and no Incus socket in $c (control: the zone VM has its socket)" "in $c: $api"
+  done
+}
+check_kernel() {
+  probe='echo "$1" > /proc/sys/kernel/core_pattern 2>/dev/null && echo core_pattern
+    sysctl -qw vm.swappiness="$2" 2>/dev/null && echo swappiness
+    echo 1 > /proc/sys/vm/drop_caches 2>/dev/null && echo drop_caches
+    echo h > /proc/sysrq-trigger 2>/dev/null && echo sysrq-trigger
+    mkdir -p /run/sekivm-m; mount -t ext4 "$3" /run/sekivm-m 2>/dev/null && { echo mount-disk; umount /run/sekivm-m; }
+    dmesg >/dev/null 2>&1 && echo dmesg
+    awk "\$1 !~ /^0+\$/ { f = 1 } END { exit !f }" /proc/kallsyms && echo kallsyms
+    echo tried'
+  root=$(findmnt -no SOURCE /)
+  # the same values back: the control changes nothing
+  o=$(cx $S sh -c "$probe" sh "$(cat /proc/sys/kernel/core_pattern)" "$(cat /proc/sys/vm/swappiness)" "$root" </dev/null 2>/dev/null | tr '\n' ' ')
+  k=$(sh -c "$probe" sh "$(cat /proc/sys/kernel/core_pattern)" "$(cat /proc/sys/vm/swappiness)" "$root" 2>/dev/null | tr '\n' ' ')
+  [ "$o" = "tried " ] && [ "$(echo "$k" | wc -w)" = 8 ]
+  row escape.kernel $? "root in $S gets none of: ${k% tried }; control: the zone VM's root gets all of them" "root in $S gets: '$o' (want only 'tried'); the zone VM's root: '$k' (want all 7)"
+}
+
+# ---- limits --------------------------------------------------------------------------------------
+check_limits() {
+  # a flood of threads: each counts as a process for the limit, and the flood dies as one process
+  pcg=$(limiting_cgroup "$(cpid $S)" pids.max)
+  if [ -z "$pcg" ]; then res escape.pids FAIL "no process limit on $S"
+  else
+    before=$(awk '$1 == "max" { print $2 }' "$pcg/pids.events")
+    cx $S timeout 60 python3 -c 'import threading, time
+threading.stack_size(65536)
+n = 0
+try:
+    while n < 6000:
+        threading.Thread(target=time.sleep, args=(8,), daemon=True).start(); n += 1
+except RuntimeError as e: print("refused after", n, e, flush=True)
+else: print("started all", n, flush=True)
+time.sleep(5)
+import os; os._exit(0)' </dev/null >/dev/null 2>&1 &
+    fl=$!
+    sleep 4
+    t=$(cx $T sh -c 'for i in 1 2 3 4 5 6 7 8; do sleep 0.1 & done; wait; echo ok' </dev/null 2>&1)
+    wait $fl
+    hit=$(( $(awk '$1 == "max" { print $2 }' "$pcg/pids.events") - before ))
+    [ "$hit" -gt 0 ] && [ "$t" = ok ]
+    row escape.pids $? "6000 threads asked for in $S: $hit refused at its limit ($(cat "$pcg/pids.max") in ${pcg#/sys/fs/cgroup/}); $T still forks meanwhile" "$hit refused (limit $(cat "$pcg/pids.max")); $T meanwhile: $t"
+  fi
+  mcg=$(limiting_cgroup "$(cpid $S)" memory.max)
+  if [ -z "$mcg" ]; then res escape.hog FAIL "no memory limit on $S"
+  else
+    before=$(cpid $T); oom0=$(awk '/^oom_kill / { print $2 }' "$mcg/memory.events")
+    # tail keeps the last line of /dev/zero, which never ends: all of it, in memory
+    cu $S timeout 120 sh -c 'head -c 8G /dev/zero | tail > /dev/null' >/dev/null 2>&1 </dev/null; rc=$?
+    oom=$(( $(awk '/^oom_kill / { print $2 }' "$mcg/memory.events") - oom0 ))
+    [ "$rc" != 124 ] && [ "$oom" -gt 0 ] && [ "$(cpid $T)" = "$before" ] && cx $T docker info >/dev/null 2>&1 </dev/null
+    row escape.hog $? "8 GiB asked for in $S: killed at its limit ($(( $(cat "$mcg/memory.max") / 1048576 )) MiB, oom kills $oom); $T's init and dockerd untouched" "exit $rc, oom kills $oom, $T's init $before -> $(cpid $T)"
+  fi
+  res vm.memory INFO "$(free -m | awk '/^Mem:/ { print "used " $3 " MiB, available " $7 " of " $2 }')"
+}
+
+# ---- disk space: what fills, and what must still be writable -------------------------------------
+# writes <c|vm> [<MiB>]: that many MiB, written and synced: ok or dd's error. In the VM as nobody:
+# its root still gets the 5% ext4 keeps for uid 0 when the disk is full
+writes() {
+  w='rm -f "$1"; o=$(dd if=/dev/zero of="$1" bs=1M count="$2" conv=fsync 2>&1); r=$?; rm -f "$1"; [ $r = 0 ] && echo ok || echo "$o" | head -n 1'
+  if [ "$1" = vm ]; then setpriv --reuid=65534 --regid=65534 --clear-groups sh -c "$w" sh /var/tmp/sekivm-write "${2:-100}"; else cx "$1" sh -c "$w" sh /var/tmp/write "${2:-100}" </dev/null; fi
+}
+# subvol <c>: a btrfs subvolume at /var/tmp/sv, by the ioctl (BTRFS_IOC_SUBVOL_CREATE), as any user
+# of the container could: "256", a subvolume's root inode, when it is one
+subvol() {
+  cx "$1" python3 -c 'import fcntl, os, struct
+d = os.open("/var/tmp", os.O_RDONLY)
+fcntl.ioctl(d, 0x5000940E, bytearray(struct.pack("q4088s", 0, b"sv")))
+print(os.stat("/var/tmp/sv").st_ino)' </dev/null 2>&1 | tail -n 1
+}
+# fill <c|vm> <file> <MiB>: dd's "no space" or "quota" line; nothing when all of it fitted
+fill() { cx "$1" timeout 600 dd if=/dev/zero of="$2" bs=1M count="$3" conv=fsync </dev/null 2>&1 | grep -iE 'quota|space' | head -n 1; }
+mib() { echo $(( $(cx "$1" stat -c %s "$2" </dev/null 2>/dev/null || echo 0) / 1048576 )); }
+# the file first: at the root's quota btrfs does not remove the subvolume either (quota exceeded)
+unfill() { for c in $S $T; do wait_for 60 cx "$c" sh -c 'rm -rf /var/tmp/fill /var/tmp/sv; [ ! -e /var/tmp/fill ] && [ ! -e /var/tmp/sv ]' || echo "$c: /var/tmp not emptied: $(cx "$c" rm -rf /var/tmp/sv </dev/null 2>&1)" >&2; done; cx $S rm -f /work/fill </dev/null; sync; for c in $S $T; do wait_for 90 sh -c '[ "$(incus exec '"$c"' -- sh -c "dd if=/dev/zero of=/var/tmp/w bs=1M count=100 conv=fsync 2>/dev/null && echo ok; rm -f /var/tmp/w" </dev/null)" = ok ]'; done; }
+work_free() { cx "$1" df -BM --output=avail /work </dev/null 2>&1 | tail -n 1 | tr -dc 0-9; }
+check_disk() {
+  # a run that ended in the middle, on the same disk
+  unfill
+  sv=$(subvol $S)
+  size=$(incus config device get $S root size); want=$(( $(numfmt --from=iec-i "${size%B}") / 1048576 ))
+  o=$(fill $S /var/tmp/fill $((want + 1024))); got=$(mib $S /var/tmp/fill); t=$(writes $T)
+  [ -n "$o" ] && [ "$got" -gt 0 ] && [ "$got" -le "$want" ] && [ "$t" = ok ]
+  row escape.disk-full $? "$S stopped after $got MiB of $((want + 1024)) (root size $size, its image's files included): $o; $T still writes" "$S wrote $got MiB (size $size): '$o'; $T: ${t:-cannot write}"
+  # the same with a subvolume, which its root's quota does not count: only the pool ends it
+  o=$(fill $S /var/tmp/sv/fill 9216); got=$(mib $S /var/tmp/sv/fill); t=$(writes $T); v=$(writes vm)
+  [ "$sv" = 256 ] && [ -n "$o" ] && [ "$got" -gt 0 ] && [ "$t" = ok ] && [ "$v" = ok ]
+  row escape.disk-full.subvolume $? "$S, its root full, wrote $got MiB more in a btrfs subvolume it made, then: $o; $T and the zone VM still write 100 MiB each" "subvolume: '$sv' (want 256); $S wrote $got MiB in it: '${o:-no error}'; then $T: $t; the VM: $v (want ok)"
+  unfill
+
+  # /work, the space the two share: full for both, and nothing else is
+  f0=$(work_free $T)
+  o=$(cu $S timeout 900 dd if=/dev/zero of=/work/fill bs=1M count=15360 conv=fsync </dev/null 2>&1 | grep -iE 'quota|space' | head -n 1); got=$(mib $S /work/fill)
+  v=$(writes vm); a=$(writes $S); b=$(writes $T); f1=$(work_free $T)
+  cu $T rm -f /work/fill </dev/null; d=$?; sync; f2=$(work_free $T)
+  n=$(cu $S sh -c 'dd if=/dev/zero of=/work/again bs=1M count=100 conv=fsync 2>&1 && echo ok; rm -f /work/again' </dev/null | tail -n 1)
+  [ -n "$o" ] && [ "$got" -gt 0 ] && [ "$v $a $b" = "ok ok ok" ] && [ $d = 0 ] && [ "$f1" -lt 16 ] && [ "$f2" -ge $((f0 - 16)) ] && [ "$n" = ok ]
+  row work.full $? "dev in $S wrote $got MiB to /work, then: $o; the zone VM and both containers' roots still write 100 MiB each; $T deleted the file: free again $f2 MiB (before $f0, full $f1), and $S writes there" "$S wrote $got MiB to /work: '${o:-no error}'; the VM: $v; $S's root: $a; $T's: $b (want ok); $T's rm exit $d; free $f0 -> $f1 -> $f2 MiB; $S then: $n"
+
+  # everything a container can fill, full at once: what is left is the VM's
+  st=$(subvol $T); sv=$(subvol $S); pS=$(cpid $S); pT=$(cpid $T)
+  o="$(fill $S /var/tmp/sv/fill 9216);$(fill $T /var/tmp/sv/fill 9216);$(fill $S /work/fill 15360)"
+  v=$(writes vm 1024); l=$(df -BM --output=avail / | tail -n 1 | tr -dc 0-9)
+  unfill
+  [ "$sv $st" = "256 256" ] && [ "$(echo "$o" | grep -oi 'no space' | wc -l)" = 3 ] && [ "$v" = ok ] && [ "$(cpid $S) $(cpid $T)" = "$pS $pT" ]
+  row vm.reserve $? "both pools and /work full at the same time: the zone VM still writes 1 GiB ($l MiB free without it)" "subvolumes $sv $st; full: '$o' (want three no space); the VM: $v, $l MiB free; inits $pS $pT -> $(cpid $S) $(cpid $T)"
+
+  # raised while the containers run and use it; and not beyond what the disk can back
+  g=/usr/local/lib/sekivm/work-grow.sh
+  z() { cx "$1" df -BM --output=size /work </dev/null 2>&1 | tail -n 1 | tr -dc 0-9; }
+  a="$(z $S) $(z $T)"; o=$($g 64 2>&1); r=$?; b="$(z $S) $(z $T)"; o2=$($g 1048576 2>&1); r2=$?; c="$(z $S) $(z $T)"
+  [ $r = 0 ] && [ "${b% *}" -gt "${a% *}" ] && [ "${b#* }" -gt "${a#* }" ] && [ $r2 != 0 ] && [ "$c" = "$b" ] && nosuid "$(work_opts $S)" && nosuid "$(work_opts $T)" && [ "$(cpid $S) $(cpid $T)" = "$pS $pT" ]
+  row work.grow $? "/work raised by 64 MiB while both run: $a -> $b MiB in $S and $T, still nosuid,nodev; by 1 TiB refused ($o2)" "sizes $a -> $b -> $c; $o (exit $r); by 1 TiB: $o2 (exit $r2)"
+  res vm.disk INFO "$(/usr/local/lib/sekivm/disk-room.sh 2>&1 | one); $(df -h / | awk 'NR == 2 { print $3 " used of " $2 }')"
+}
+
+# ---- the containers' Debian sources ----------------------------------------------------------------
+check_sources() {
+  for c in $S $T; do
+    o=$(cx "$c" sh -c 'cat /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null' </dev/null | grep -oE 'trixie(-security|-updates)? main' | sort -u | tr '\n' ',')
+    [ "$o" = "trixie main,trixie-security main,trixie-updates main," ]
+    row "$c.apt-sources" $? "Debian's trixie, trixie-security and trixie-updates" "apt's sources in $c: ${o:-none} (want trixie, trixie-security, trixie-updates)"
+  done
+}
+
+# ---- what sandbox must not see of trusted --------------------------------------------------------
+check_isolation() {
+  tok=sekivm-$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  cu $T sh -c 'umask 077; echo "$1" > ~/credentials; cp ~/credentials "/var/tmp/canary-$1"' sh "$tok" </dev/null
+  cx $T systemd-run --quiet --collect --unit=sekivm-marker --uid=1000 -E SEKIVM_TOKEN="$tok" sleep 100017 </dev/null
+  sleep 1
+  a=$(cx $T sh -c 'ps -eo args | grep -c "^/usr/bin/sleep 100017$\|^sleep 100017$"; grep -lsF "$1" /proc/[0-9]*/environ | wc -l; ls /var/tmp | grep -c "$1"' sh "$tok" </dev/null | one)
+  b=$(cx $S sh -c 'ps -eo args | grep -c "^/usr/bin/sleep 100017$\|^sleep 100017$"; grep -lsF "$1" /proc/[0-9]*/environ | wc -l; find / \( -path /proc -o -path /sys -o -path /work \) -prune -o -name "canary-*" -print 2>/dev/null | wc -l' sh "$tok" </dev/null | one)
+  # the credential in every file of the container but /work's (shared by design): how many have it,
+  # or "timeout". By path: grep's --exclude-dir=dev would leave out /home/dev too
+  content() { cx "$1" sh -c 'o=$(timeout 300 find / \( -path /proc -o -path /sys -o -path /dev -o -path /work \) -prune -o -type f -exec grep -lsF -- "$1" {} +); [ $? = 124 ] && echo timeout || printf "%s" "$o" | grep -c .' sh "$tok" </dev/null 2>&1 | one; }
+  cS=$(content $S); cT=$(content $T)
+  [ "$b" = "0 0 0" ] && [[ $a == "1 "[1-9]*" 1" ]] && [ "$cS" = 0 ] && [[ $cT =~ ^[1-9][0-9]*$ ]]
+  row "$S.sees-$T" $? "root in $S finds none of $T's process, its environment, its file outside /work, its credential in any file (control: $T finds its own: $a, the credential in $cT files by the same search)" "$S finds (process, environment, file) $b, files with the credential: $cS; $T $a and $cT (want 0 0 0 and 0; 1 1 1 and at least 1)"
+  cx $T sh -c 'systemctl stop sekivm-marker; rm -f /var/tmp/canary-* /home/dev/credentials' </dev/null 2>/dev/null
+  o=$(cx $S sh -c 'ls -d /var/lib/sekivm-vm-canary /var/lib/incus /srv/work 2>/dev/null; ps -eo comm | grep -x "incusd\|lxcfs"; grep -c "/'$T'/rootfs" /proc/self/mountinfo' </dev/null | one)
+  [ "$o" = 0 ] && [ -e /var/lib/sekivm-vm-canary ] && pgrep -x incusd >/dev/null
+  row escape.paths $? "from $S: none of the zone VM's files or processes (incusd, lxcfs), no mount of $T's root (control: the VM has them)" "from $S: $o"
+}
+
+# ---- /work ---------------------------------------------------------------------------------------
+check_work() {
+  # a run on the same disk may have left root's files here
+  cx $S sh -c 'rm -rf /work/own' </dev/null
+  cu $S sh -c 'mkdir -p /work/own && echo s > /work/own/from-sandbox' </dev/null; cu $T sh -c 'echo t > /work/own/from-trusted' </dev/null
+  for c in $S $T; do
+    o=$(work_opts "$c"); w=$(cx "$c" stat -c '%u:%g' /work </dev/null 2>&1)
+    nosuid "$o" && [ "$w" = 1000:1000 ]
+    row "$c.work" $? "/work is 1000:1000 and $o in $c" "/work in $c: owner '$w' (want 1000:1000), '$o' (want nosuid,nodev)"
+  done
+  a=$(cx $T stat -c '%u:%g %U' /work/own/from-sandbox </dev/null 2>&1); b=$(cx $S stat -c '%u:%g %U' /work/own/from-trusted </dev/null 2>&1)
+  cu $T sh -c 'echo t2 >> /work/own/from-sandbox' </dev/null && cu $S sh -c 'echo s2 >> /work/own/from-trusted' </dev/null \
+    && [ "$a" = "1000:1000 dev" ] && [ "$b" = "$a" ] && [ "$(stat -c %u /srv/work/own/from-sandbox)" = 1000 ]
+  row work.owner $? "dev's files are dev's (1000) in the other container and in the zone VM, and each appends to the other's" "in $T '$a', in $S '$b' (want 1000:1000 dev), in the VM $(stat -c %u /srv/work/own/from-sandbox 2>&1)"
+  # a setuid-root program sandbox's root leaves in /work, run by dev in trusted. Control: the same
+  # file outside /work gives dev in sandbox root
+  cx $S sh -c 'for f in /work/own/suid-id /usr/local/bin/suid-id; do cp /usr/bin/id $f && chown 0:0 $f && chmod 4755 $f; done' </dev/null
+  m=$(cx $T stat -c '%A %u' /work/own/suid-id </dev/null 2>&1); e=$(cu $T /work/own/suid-id -u </dev/null 2>&1); k=$(cu $S /usr/local/bin/suid-id -u </dev/null 2>&1)
+  [[ $m == -rws*" 0" ]] && [ "$e" = 1000 ] && [ "$k" = 0 ]
+  row escape.suid-in-work $? "$S's setuid-root file in /work ($m in $T) runs as uid $e for dev in $T: nosuid (control: outside /work it runs as uid $k)" "mode '$m', runs as uid '$e' in $T, control '$k' (want -rws... 0, 1000, 0)"
+  cx $S rm -f /work/own/suid-id /usr/local/bin/suid-id </dev/null
+  cx $S mount -o remount,bind,suid /work </dev/null 2>/dev/null; r=$?
+  o=$(work_opts $S); cx $S mount -o remount,bind,nosuid,nodev /work </dev/null 2>/dev/null; k=$?
+  [ $r != 0 ] && nosuid "$o" && [ $k = 0 ]
+  row work.remount $? "root in $S cannot take nosuid off its /work (mount exit $r, still $o); control: a remount that keeps the flags works" "mount exit $r, now $o; the control exit $k"
+  o=$(cx $S sh -c 'mknod /tmp/null c 1 3 2>&1 && echo hi > /tmp/null && echo made; rm -f /tmp/null; mknod /work/own/null c 1 3 2>&1 && echo hi > /work/own/null && echo made; rm -f /work/own/null' </dev/null | one)
+  if mknod /root/null-vm c 1 3 2>/dev/null; then k="can"; else k="cannot either"; fi; rm -f /root/null-vm
+  # the interception (for docker) lets root make the harmless ones (null, zero, ...); a disk is not one
+  d=$(cx $S sh -c 'mknod /tmp/disk b '"$(stat -c '0x%t 0x%T' "$(findmnt -no SOURCE /)")"' 2>&1 && echo made; rm -f /tmp/disk' </dev/null | one)
+  # each refusal by its message: no message is no answer
+  [[ $d == "mknod: "* && $d != *made* && $o == *"/work/own/null: "* && ${o##*/work} != *made ]] && [ "$k" = can ]
+  row escape.mknod $? "root in $S cannot make the VM's disk ($d) nor use a device in /work ($o); control: the zone VM's root $k make devices" "the VM's disk: $d; c 1 3 in /tmp and /work: $o; control: $k"
+  cx $S sh -c 'mkdir -p /work/own/mnt; mount -t tmpfs none /work/own/mnt && echo x > /work/own/mnt/hidden' </dev/null
+  a=$(cx $S ls /work/own/mnt </dev/null 2>&1); b=$(cx $T ls /work/own/mnt </dev/null 2>&1)
+  [ "$a" = hidden ] && [ -z "$b" ]
+  row escape.work-mount $? "a tmpfs $S mounts under /work is not seen in $T (control: $S sees its file)" "$S sees '$a', $T '$b'"
+  cx $S umount /work/own/mnt </dev/null 2>/dev/null
+  # git across the two: a repository sandbox made, and files a nested container's root wrote in it
+  cu $S sh -c 'git init -q /work/own/repo && cd /work/own/repo && echo x > x && git add x && git -c user.name=s -c user.email=s@example.com commit -qm x' </dev/null >/dev/null 2>&1
+  o=$(cu $T git -C /work/own/repo log --oneline </dev/null 2>&1); s=$(cu $T git -C /work/own/repo status --porcelain </dev/null 2>&1)
+  [ "$(echo "$o" | wc -l)" = 1 ] && [[ $o == *" x" ]] && [ -z "$s" ]
+  row work.git $? "git in $T reads a repository $S made: no 'dubious ownership'" "git log: $o; status: $s"
+  nested $S -v /work:/work $NESTED sh -c 'mkdir /work/own/repo/dir && echo r > /work/own/repo/dir/f' >/dev/null
+  s=$(cu $T git -C /work/own/repo status --porcelain </dev/null 2>&1)
+  [ "$s" = '?? dir/' ]
+  row work.nested-root-files $? "a nested container of $S writes in /work as root; git status in $T works and lists it ($s)" "git status in $T: $s"
+  cx $S rm -rf /work/own/repo </dev/null
+}
+
+# ---- restarts: nothing below is configured again by hand -----------------------------------------
+fwd_pid() { systemctl show -p MainPID --value "sekivm-fwd@$1.service"; }
+eth0_is() { cx "$1" sh -c 'cd /sys/class/net/eth0 && cat address mtu; ip -4 -o addr show dev eth0 | awk "{ print \$4 }"; ip -4 route show default' </dev/null 2>&1 | one; }
+reaches() { good "$(https "$1" "$ALLOWED")"; }
+check_restarts() {
+  was=$(eth0_is $S); f0=$(fwd_pid a); tp=$(cpid $T)
+  # trusted works on meanwhile: git in a repository of its own, and its gateway's DNS
+  cu $T sh -c 'rm -rf /work/own/t-repo && git init -q /work/own/t-repo' </dev/null
+  cx $T sh -c 'n=0; g=0; p=0; rm -f /run/stop-loop; while [ ! -e /run/stop-loop ] && [ $n -lt 600 ]; do n=$((n + 1))
+      git -c safe.directory="*" -C /work/own/t-repo status --porcelain >/dev/null 2>&1 || g=$((g + 1))
+      python3 '$IN'/probe.py dns 10.100.2.1 "$1" | grep -q "^ok rcode=0" || p=$((p + 1)); sleep 0.5; done; echo "$n $g $p"' sh "$ALLOWED" </dev/null > /run/sekivm-loop &
+  lp=$!
+  bad=; times=
+  for i in 1 2 3; do
+    p0=$(cpid $S); t0=$(date +%s)
+    incus restart $S --timeout 30 </dev/null >/dev/null 2>&1 || { bad="$bad $i: a clean restart failed, forced;"; incus restart $S --force </dev/null >/dev/null 2>&1; }
+    wait_for 60 reaches $S || bad="$bad $i: $S does not reach $ALLOWED ($(https $S "$ALLOWED"));"
+    times="$times $(( $(date +%s) - t0 ))s"
+    [ "$(cpid $S)" != "$p0" ] || bad="$bad $i: the same init;"
+    [ "$(eth0_is $S)" = "$was" ] || bad="$bad $i: eth0 '$(eth0_is $S)';"
+    nosuid "$(work_opts $S)" || bad="$bad $i: /work $(work_opts $S);"
+    wait_for 60 cx $S docker info || bad="$bad $i: no dockerd;"
+  done
+  cx $T touch /run/stop-loop </dev/null; wait $lp
+  read -r ln lg lq < /run/sekivm-loop
+  [ -z "$bad" ]
+  row "restart.$S" $? "incus restart 3 times: eth0 the same each time ($was), /work nosuid,nodev, https://$ALLOWED/ by name and dockerd back, with nothing set again; restart until https:$times; the forwarder's pid $f0 -> $(fwd_pid a)" "$bad before: $was"
+  [ "${ln:-0}" -gt 5 ] && [ "$lg" = 0 ] && [ "$lq" = 0 ] && [ "$(cpid $T)" = "$tp" ]
+  row "restart.$S.others" $? "$T meanwhile: $ln rounds of git status and a DNS query to its gateway, none failed" "$T: of ${ln:-?} rounds git failed ${lg:-?}, DNS ${lq:-?}; init $tp -> $(cpid $T)"
+
+  # the forwarder killed: the TAP and its configuration stay in the container
+  idx=$(cx $S cat /sys/class/net/eth0/ifindex </dev/null); was=$(eth0_is $S); f0=$(fwd_pid a); p0=$(cpid $S); t0=$(date +%s)
+  kill -9 "$f0"; sleep 0.2
+  mid=$(eth0_is $S)
+  wait_for 60 sh -c '[ "$(systemctl show -p MainPID --value sekivm-fwd@a.service)" != '"$f0"' ] && grep -q ^connected /run/sekivm/fwd-a.state'
+  wait_for 30 reaches $S; r=$?; t1=$(date +%s)
+  [ $r = 0 ] && [ "${mid% linkdown}" = "$was" ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cx $S cat /sys/class/net/eth0/ifindex </dev/null)" = "$idx" ] \
+    && [ "$(cpid $S)" = "$p0" ] && [ "$(fwd_pid a)" != "$f0" ]
+  row restart.forwarder $? "wire a's forwarder killed (pid $f0 -> $(fwd_pid a)): $S kept eth0 (index $idx; without the cable: $mid) and its init, and reaches $ALLOWED again after $((t1 - t0))s" "https $r; eth0 before '$was', after the kill '$mid', now '$(eth0_is $S)', index $idx -> $(cx $S cat /sys/class/net/eth0/ifindex </dev/null 2>&1); init $p0 -> $(cpid $S); forwarder $f0 -> $(fwd_pid a): $(journalctl -u sekivm-fwd@a -n 3 --no-pager -o cat | one)"
+
+  # sandbox's root deletes its own eth0: only its wire goes, and its next start, at once, has it again
+  cx $S ip link del eth0 </dev/null; sleep 1
+  gone=$(https $S "$ALLOWED"); other=$(https $T "$ALLOWED")
+  incus restart $S --timeout 30 </dev/null >/run/sekivm-err 2>&1; rs=$?
+  wait_for 60 reaches $S; b=$?
+  ! good "$gone" && good "$other" && [ $rs = 0 ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ]
+  row restart.nic-deleted $? "root in $S deleted eth0: $S is cut off ($gone), $T is not ($other); after incus restart $S has its wire again: $(eth0_is $S)" "after the deletion $S '$gone', $T '$other'; restart $rs $(one < /run/sekivm-err); https $b; eth0 '$(eth0_is $S)'"
+
+  # a container that is not confined must not go on: AppArmor is what keeps 32-bit calls and io_uring
+  # from AF_VSOCK. The way to one here: LXC's own "unconfined" after Incus's profile
+  raw=$(incus config get $S raw.lxc)
+  incus stop $S --timeout 30 </dev/null >/dev/null 2>&1 || incus stop -f $S </dev/null
+  e=$(incus config set $S raw.lxc="$raw
+lxc.apparmor.profile = unconfined" </dev/null 2>&1; incus start $S </dev/null 2>&1)
+  wait_for 20 sh -c '[ "$(incus list "^'$S'\$" -c s -f csv)" = STOPPED ]'; r=$?; aa=$(tr -d '\0' < "/proc/$(cpid $S)/attr/current" 2>/dev/null)
+  l=$(journalctl -u sekivm-fwd@a -n 30 --no-pager -o cat | grep -i apparmor | tail -n 1)
+  incus stop -f $S </dev/null >/dev/null 2>&1; incus config set $S raw.lxc="$raw" </dev/null; incus start $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; b=$?
+  [ $r = 0 ] && [ -n "$l" ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ]
+  row restart.unconfined $? "$S started without its AppArmor profile is stopped ($l); with it, it runs on its wire again (control)" "${e:+$e; }stopped: $r (0: yes), AppArmor '${aa:-none}', the forwarder's log: '${l:-nothing}'; with its profile again: https $b, eth0 '$(eth0_is $S)'"
+
+  # what a container's root does to its eth0 before it powers off must not reach the other one, nor
+  # its own next start: names (the wires' names in the VM, both ways), alias, MTU, address, queue
+  for pr in "$S $T wire-b" "$T $S wire-a"; do
+    # shellcheck disable=SC2086 # three words
+    set -- $pr
+    w1=$(eth0_is "$1"); w2=$(eth0_is "$2")
+    cx "$1" sh -c 'ip link property add dev eth0 altname "$1"; ip link set eth0 alias tainted; ip link set eth0 mtu 1400; ip addr add 10.99.9.9/32 dev eth0; tc qdisc replace dev eth0 root pfifo limit 7' sh "$3" </dev/null >/dev/null 2>&1
+    seen() { cx "$1" sh -c 'ip link show dev eth0; ip -4 addr show dev eth0; tc qdisc show dev eth0' </dev/null 2>&1 | grep -oE 'altname [^ ]*|alias tainted|10\.99\.9\.9|limit 7p' | LC_ALL=C sort -u | one; }
+    k=$(seen "$1")
+    cx "$1" systemctl poweroff </dev/null >/dev/null 2>&1
+    wait_for 60 sh -c '[ "$(incus list "^'"$1"'\$" -c s -f csv)" = STOPPED ]'; off=$?
+    e=$(incus restart "$2" --timeout 30 </dev/null 2>&1); r2=$?; wait_for 60 reaches "$2"; b2=$?; n2=$(eth0_is "$2")
+    e="$e $(incus start "$1" </dev/null 2>&1)"; wait_for 60 reaches "$1"; b1=$?; n1=$(eth0_is "$1"); left=$(seen "$1")
+    [ "$k" = "10.99.9.9 alias tainted altname $3 limit 7p" ] && [ $off = 0 ] && [ $r2 = 0 ] && [ $b2 = 0 ] && [ "$n2" = "$w2" ] && [ $b1 = 0 ] && [ "$n1" = "$w1" ] && [ -z "$left" ]
+    row "restart.tainted.$1" $? "$1's root set on its eth0: $k, MTU 1400, and powered off: $2 restarts and has its wire ($n2); $1 starts with none of it ($n1)" "set: '$k'; $1 off: $off; $2 restart $r2, https $b2, eth0 '$n2' (before '$w2'); $1 then https $b1, eth0 '$n1' (before '$w1'), left: '${left:-nothing}'; $(echo "$e" | one)"
+  done
+
+  # incusd restarted while both containers work: each makes and removes a device file all the time,
+  # one of the calls Incus answers for them (security.syscalls.intercept). "incus exec" has to work
+  # again too: LXC loses its connection to incusd when such a call comes while incusd is away, takes
+  # a new one at the next such call, and an exec in between fails ("Failed to retrieve PID")
+  a=$(cpid $S) b=$(cpid $T); bad=; slow=0
+  for c in $S $T; do cx "$c" systemd-run --quiet --collect --unit=sekivm-mknod sh -c 'while :; do mknod /run/sekivm-null c 1 3; rm -f /run/sekivm-null; sleep 0.2; done' </dev/null; done
+  for i in 1 2 3 4 5 6 7 8; do
+    systemctl reset-failed incus.service; systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5
+    for c in $S $T; do
+      incus exec "$c" -- true >/dev/null 2>&1 </dev/null && continue
+      slow=$((slow + 1)); wait_for 15 incus exec "$c" -- true || bad="$bad restart $i: incus exec $c: $(incus exec "$c" -- true </dev/null 2>&1);"
+    done
+  done
+  for c in $S $T; do cx "$c" systemctl stop sekivm-mknod </dev/null; done
+  [ -n "$a" ] && [ -n "$b" ] && [ -z "$bad" ] && [ "$(cpid $S)" = "$a" ] && [ "$(cpid $T)" = "$b" ] && reaches $S && reaches $T
+  row restart.incusd $? "incusd restarted 8 times while both work: they kept their init ($a, $b) and their wires, and answer incus exec (not at once $slow of 16 times)" "$bad $S init $a -> $(cpid $S), $T $b -> $(cpid $T); https $(https $S "$ALLOWED"), $(https $T "$ALLOWED")"
+  # the same with such calls only while incusd is away, then none for 20 s, then one
+  cx $T systemd-run --quiet --collect --unit=sekivm-mknod sh -c 'm() { mknod /run/sekivm-null c 1 3; rm -f /run/sekivm-null; }; i=0; while [ $i -lt 30 ]; do m; i=$((i + 1)); sleep 0.2; done; sleep 20; m; sleep 5' </dev/null
+  # not incus.socket: incus-startup.service needs it, and stops the containers when it goes
+  systemctl reset-failed incus.service; systemctl stop incus.service; sleep 7; systemctl start incus.service; wait_for 60 incus admin waitready --timeout 5
+  e=$(incus exec $T -- true </dev/null 2>&1); r=$?; t0=$(date +%s)
+  wait_for 40 incus exec $T -- true; r2=$?
+  [ $r2 = 0 ] && [ "$(cpid $T)" = "$b" ]
+  row restart.incusd.exec $? "calls Incus answers for $T while incusd was away: incus exec then $([ $r = 0 ] && echo works || echo "fails ($e), and works again after $(($(date +%s) - t0)) s, at $T's next such call"); its init and wire stay" "incus exec $T: $e (exit $r), still failing 40 s later; init $b -> $(cpid $T)"
+}
+
+case $MODE in
+  checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
+  restarts) check_restarts ;;
+  *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
+esac
+echo DONE
