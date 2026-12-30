@@ -57,6 +57,10 @@ pub trait Api: Send + Sync {
     fn up(&self) -> Result<Status, ApiError>;
     /// Waits until the containers can be used; one that cannot in time is in `not_ready`.
     fn ready(&self) -> Status;
+    /// Waits until every wire is connected at both ends; one that is not in time is in `not_ready`.
+    fn wires(&self) -> Status {
+        self.status()
+    }
     fn down(&self) -> Result<Status, ApiError>;
     /// Powers `vm` off when it runs and boots it again. The other VM and the relays keep
     /// running, so it needs them up.
@@ -96,6 +100,8 @@ pub struct Timing {
     pub poll: Duration,
     /// One control-channel probe in `status`.
     pub probe: Duration,
+    /// For both ends of the wires to connect, once the VMs answer.
+    pub wires: Duration,
 }
 
 impl Default for Timing {
@@ -106,6 +112,8 @@ impl Default for Timing {
             quit: Duration::from_secs(10),
             poll: Duration::from_secs(2),
             probe: Duration::from_secs(3),
+            // the gw VM waits up to 10 s for the gateway to take a wire, then tries again
+            wires: Duration::from_secs(20),
         }
     }
 }
@@ -342,10 +350,65 @@ impl<H: Host> Service<H> {
         Ok(())
     }
 
+    /// Waits until every wire is connected at both ends, or `timing.wires`: what a zone sends before
+    /// is lost, and a DNS query is not sent again for seconds. The wires that are not, each with why.
+    /// Without a VM or a relay there is nothing to wait for.
+    fn wait_wires(&self) -> Vec<String> {
+        let end = Instant::now() + self.timing.wires;
+        loop {
+            let (open, vain): (Vec<String>, bool) = {
+                let mut g = self.lock();
+                if g.phase == Phase::Idle {
+                    for vm in g.vms.iter_mut() {
+                        let name = vm.name;
+                        vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
+                    }
+                }
+                let gone: Vec<String> = g
+                    .vms
+                    .iter()
+                    .filter(|v| v.state != VmState::Running)
+                    .map(|v| format!("the {} VM does not run", v.name))
+                    .collect();
+                if !gone.is_empty() {
+                    return gone;
+                }
+                let vain = g
+                    .relays
+                    .iter()
+                    .any(|r| !r.as_ref().is_some_and(|r| r.running()));
+                let open = WIRES
+                    .iter()
+                    .zip(&g.relays)
+                    .filter_map(|(w, r)| {
+                        let st = r.as_ref().filter(|r| r.running()).map(|r| r.stats());
+                        let s = relay::wire_status(w.name, w.port, st.is_some(), st.as_ref());
+                        let why = match (s.relay, s.gw, s.zone) {
+                            (true, true, true) => return None,
+                            (false, ..) => "its relay does not run",
+                            (_, false, _) => "the gw VM is not connected to it",
+                            _ => "the zone VM is not connected to it",
+                        };
+                        Some(format!(
+                            "{} has no network: wire {}, {why}",
+                            w.tenant, w.name
+                        ))
+                    })
+                    .collect();
+                (open, vain)
+            };
+            if open.is_empty() || vain || Instant::now() >= end {
+                return open;
+            }
+            std::thread::sleep(self.timing.poll.min(Duration::from_millis(20)));
+        }
+    }
+
     /// The status once the containers can be used. One that cannot in time is said, not an
     /// error: the VMs keep running, so a person can look into it.
     fn when_ready(&self) -> Status {
-        let not_ready =
+        let mut not_ready = self.wait_wires();
+        not_ready.extend(
             match self
                 .host
                 .exec("zone", &sizes::ready_script(READY_LIMIT), READY_TIMEOUT)
@@ -353,7 +416,8 @@ impl<H: Host> Service<H> {
                 Ok((out, 0)) => sizes::not_ready(&out),
                 Ok((_, code)) => vec![format!("the containers were not asked: exit {code}")],
                 Err(e) => vec![format!("the containers were not asked: {e}")],
-            };
+            },
+        );
         Status {
             not_ready,
             ..self.status()
@@ -798,6 +862,13 @@ impl<H: Host> Api for Service<H> {
 
     fn ready(&self) -> Status {
         self.when_ready()
+    }
+
+    fn wires(&self) -> Status {
+        Status {
+            not_ready: self.wait_wires(),
+            ..self.status()
+        }
     }
 
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {

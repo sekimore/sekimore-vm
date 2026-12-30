@@ -3,7 +3,7 @@
 
 use sekimore_vm_api::{
     ErrorBody, PATH_BUNDLES, PATH_DOWN, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_READY,
-    PATH_RESTART_GW, PATH_STATUS, PATH_UP,
+    PATH_RESTART_GW, PATH_STATUS, PATH_UP, PATH_WIRES,
 };
 use serde::Serialize;
 
@@ -42,8 +42,8 @@ fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let want = match path {
         PATH_STATUS => "GET",
-        PATH_UP | PATH_READY | PATH_DOWN | PATH_RESTART_GW | PATH_GATEWAY | PATH_GATEWAY_KEYS
-        | PATH_BUNDLES => "POST",
+        PATH_UP | PATH_READY | PATH_WIRES | PATH_DOWN | PATH_RESTART_GW | PATH_GATEWAY
+        | PATH_GATEWAY_KEYS | PATH_BUNDLES => "POST",
         _ => return error(404, format!("no such path: {path}")),
     };
     if method != want {
@@ -53,6 +53,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         PATH_STATUS => answer(Ok(api.status())),
         PATH_UP => answer(api.up()),
         PATH_READY => answer(Ok(api.ready())),
+        PATH_WIRES => answer(Ok(api.wires())),
         PATH_RESTART_GW => answer(api.restart("gw")),
         PATH_BUNDLES => with_body(body, |b| api.bundles(&b)),
         PATH_GATEWAY => with_body(body, |c| api.gateway(&c)),
