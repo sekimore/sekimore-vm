@@ -209,7 +209,8 @@ How the runtime differs from Windows:
   starts vfkit, and vfkit inherits the lock: a next `up` waits until a vfkit left from before has
   ended, so two never share a disk.
 - vfkit and gvproxy are copied into `exe/` (mode 700) while their sha256 is checked; the copies
-  run, so a change to `VFKIT` after the check does not change what starts.
+  run, so a change to `VFKIT` after the check does not change what starts. So are the kernel and
+  the initrd of a VM that boots directly: before the running VM is stopped, and until theirs ends.
 
 | Row | PASS when |
 |---|---|
@@ -226,21 +227,42 @@ How the runtime differs from Windows:
 | `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
 | `disk.lock` | SIGKILL to the daemon and `up` at once, while the old vfkit still runs: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |
 
+## Slice 2 on macOS (Issue #79)
+
+```
+bash test/accept/accept-gw.sh                  # --reprovision, --remove-disks
+```
+
+Prerequisites, tools and environment variables are slice 1b's (`lib.sh` is what the two scripts share). The images are made by the scripts of slice 2, unchanged, in Debian's arm64 image; the disks (`vm-gw/` in the work folder) are made again when a recipe changes, and `--remove-disks` removes them at the end of the run.
+
+The rows are slice 2's, by the same names. What differs:
+
+| Row | On macOS |
+|---|---|
+| `openvmm.pin`, `host.smart-app-control` | no counterpart: `vfkit.pin` for the first; Smart App Control is Windows' |
+| `gw.boot.held` | INFO: macOS cannot hold a file against writing. vfkit boots from private copies instead: `gw.boot.copies` |
+| `gw.boot.cmdline` | PASS when the guest's `/proc/cmdline` is the whole command line, spaces included, that vfkit was given in its one `--bootloader` option |
+| `gw.boot.copies`, `gw.boot.copies.gone` | the kernel and the initrd in vfkit's command line are copies in `exe/` with the pinned sha256, readable by this user only; there are only those of the running VM, and none after `down` |
+| `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
+| `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
+
 ### On the self-hosted runner (`mac-accept` workflow)
 
-`.github/workflows/mac-accept.yml` runs this script on a maintainer's Mac (labels `self-hosted,
+`.github/workflows/mac-accept.yml` runs these scripts on a maintainer's Mac (labels `self-hosted,
 macOS, ARM64, vm-mac-arm64`, the runner of `mac-spike`; the two share the concurrency group
 `mac-vm`). It is started by hand only:
 
 ```
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
 ```
 
 It uses the runner's Homebrew vfkit (`VFKIT=/opt/homebrew/bin/vfkit`) until a build is pinned.
 Only `summary.md` is printed in the job log and uploaded; the console (unmasked addresses and
 paths) stays in `test/accept/results/console.log` of the workspace until the next checkout
-cleans it. The disks stay in `~/.sekimore-vm-accept` between runs.
+cleans it. The disks stay in `~/.sekimore-vm-accept` between runs; those of `gw_image`
+(`accept-gw.sh`) are made anew and removed each time.
 
 ## Linux check of the scripts
 
