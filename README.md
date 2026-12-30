@@ -44,16 +44,22 @@ trusted:                      # what differs for the trusted zone
 
 - The file is a request. What runs in the sandbox may write it, so nothing in it counts until a
   person approves it on the host. A later edit waits for the next `approve`; `status` says so.
-- `approve` shows what opens and what closes, and the file's line. It puts in force exactly the bytes it read.
-- Without a terminal it only shows. `--id <version>` approves the version shown.
+- `approve` shows what opens and what closes, and the file's line, and how many entries open directly
+  before the question. It puts in force exactly the bytes it read.
+- Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
+  sha256; the 12 digits elsewhere are only for reading.
 - Every start of the gateway begins closed. `up` and `restart gw` put the approved version in force
   again without a question. If the gateway's service alone crashed, `status` says so: run `up`.
+- `approve --withdraw` says "closed" only when the gateway confirms it. If it does not get there, `status`
+  shows what is still in force, and `up` or another `--withdraw` closes it. While nothing was ever
+  approved, the image's own rules are in force; `status` says that, too.
 - One project at a time: approving another one replaces it.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
 
 What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
-(`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force:
+(`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed
+is gone (or the whole file), `up` opens nothing and asks you to approve again:
 
 ```toml
 [ceiling]
@@ -65,7 +71,7 @@ trusted.add = ["status.example"]
 
 The approval key, the approved copies and their history are in `approvals/` of sekimore-vm's state folder
 (`SEKIMORE_VM_APPROVALS` for another one). No VM reaches it; any program of the same user does.
-Do not put it in a folder a zone can write to.
+Do not put it in a folder a zone can write to. On macOS and Linux a key that others can read is refused.
 
 Checks on Linux:
 

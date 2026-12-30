@@ -108,6 +108,11 @@ fn zones(key: &str) -> &'static str {
     }
 }
 
+/// `.example` is every name under it, and it.
+fn is_wildcard(entry: &str) -> bool {
+    entry.starts_with(['.', '*'])
+}
+
 fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool) {
     let at = match (added, lines.find(&c.key, &c.entry)) {
         (true, Some(n)) => format!("line {n}"),
@@ -116,10 +121,15 @@ fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool) {
     };
     let _ = writeln!(
         out,
-        "  {:<10}  {:<14} {}  ({at})",
+        "  {:<10}  {:<14} {}{}  ({at})",
         zones(&c.key),
         safe(&c.key),
-        safe(&c.entry)
+        safe(&c.entry),
+        if is_wildcard(&c.entry) {
+            " and everything under it"
+        } else {
+            ""
+        }
     );
 }
 
@@ -132,9 +142,18 @@ fn cut(out: &mut String, c: &Cut) {
     let _ = writeln!(out, "  {} {}: {how}, by {by}", safe(&c.key), safe(&c.entry));
 }
 
+/// What a person is shown.
+#[derive(Debug)]
+pub struct Review {
+    pub text: String,
+    /// What opens in numbers, to stand directly before the question: the text may be longer than
+    /// the screen, and one line in it may be the one that matters.
+    pub count: String,
+}
+
 /// The review: every line that opens or closes something, what is cut off, and the keys that do
 /// nothing. `Err` when the gateway refuses the file: why, line by line.
-pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<String, String> {
+pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<Review, String> {
     let text = String::from_utf8_lossy(config);
     if !c.ok {
         let mut e: Vec<String> = c.errors.iter().map(|e| error_line(&text, e)).collect();
@@ -169,8 +188,20 @@ pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<String, S
             .iter()
             .for_each(|c| change(&mut out, &lines, c, false));
     }
-    if ch.opens && !out.contains("opens:\n") {
-        out.push_str("opens: something, and the gateway did not say by which line\n");
+    let opening = |v: &[Change]| v.iter().filter(|c| c.effect == "opens").count();
+    let (new, gone) = (opening(&ch.added), opening(&ch.removed));
+    let wild = ch
+        .added
+        .iter()
+        .chain(&ch.removed)
+        .filter(|c| c.effect == "opens" && is_wildcard(&c.entry))
+        .count();
+    let mut count = format!("opens {} (wildcards {wild})", new + gone);
+    if gone > 0 {
+        let _ = write!(count, ": {new} by new lines, {gone} by lines taken out");
+    }
+    if ch.opens && new + gone == 0 {
+        count = "opens something, and the gateway did not say by which line".into();
     }
     let rest: Vec<&Change> = ch
         .added
@@ -202,7 +233,7 @@ pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<String, S
         }
     }
     if ch.added.is_empty() && ch.removed.is_empty() {
-        out.push_str("no rule changes\n");
+        out.push_str("no rule changes against what was approved\n");
     }
     if !others.is_empty() {
         out.push_str("not supported yet, has no effect:\n");
@@ -216,7 +247,7 @@ pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<String, S
             );
         }
     }
-    Ok(out)
+    Ok(Review { text: out, count })
 }
 
 #[cfg(test)]
@@ -246,6 +277,48 @@ mod tests {
         ] {
             assert_eq!(l.find(k, e), n, "{k} {e}");
         }
+    }
+
+    #[test]
+    fn what_opens_is_counted_and_a_wildcard_says_what_it_is() {
+        let c = |key: &str, entry: &str, effect: &str| Change {
+            key: key.into(),
+            entry: entry.into(),
+            effect: effect.into(),
+        };
+        let r = review(
+            FILE.as_bytes(),
+            &Checked {
+                ok: true,
+                errors: vec![],
+                others_keys: None,
+                changes: Some(crate::Changes {
+                    opens: true,
+                    added: vec![
+                        c("allow_domains", ".git.example", "opens"),
+                        c("allow_domains", "pypi.org", "opens"),
+                        c("trusted.add", ".x.example", "none"),
+                    ],
+                    removed: vec![c("trusted.remove", "a.example", "opens")],
+                }),
+                over_ceiling: None,
+                held_back: None,
+                approved_error: None,
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            r.count,
+            "opens 3 (wildcards 1): 2 by new lines, 1 by lines taken out"
+        );
+        assert!(
+            r.text
+                .contains(" .git.example and everything under it  (line 5)\n"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains("pypi.org  (line 4)\n"), "{}", r.text);
     }
 
     #[test]

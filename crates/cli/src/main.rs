@@ -143,7 +143,7 @@ fn with_rules(cmd: &str, paths: &Paths, st: &Status, o: &Opts) -> ExitCode {
     print(st, Some(&approve::look(paths, Some(st))), o);
     match r {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(cmd, format!("the approved rules are not in force: {e}")),
+        Err(e) => fail(cmd, e),
     }
 }
 

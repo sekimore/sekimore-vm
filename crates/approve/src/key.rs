@@ -4,7 +4,7 @@
 //! from another program of the same user, who can approve as well. The system's key store (the
 //! macOS Keychain) would not change that before the program has a stable signature.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
 
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -21,13 +21,22 @@ impl Key {
         Key(SigningKey::from_bytes(seed))
     }
 
-    /// `None` when there is none yet. One that cannot be read is an error, not replaced.
+    /// `None` when there is none yet. One that cannot be read, or that others can read or change,
+    /// is an error, not replaced: whoever could write it may know it.
     pub fn load(file: &Path) -> io::Result<Option<Key>> {
-        let f = match std::fs::File::open(file) {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let f = match o.open(file) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
+        only_ours(&f)?;
         let mut b = Vec::new();
         f.take(33).read_to_end(&mut b)?;
         let seed: [u8; 32] = b
@@ -44,19 +53,7 @@ impl Key {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).map_err(|e| io::Error::other(e.to_string()))?;
         // whole or not at all: a half-written key would be refused for ever
-        let tmp = file.with_extension("new");
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(&seed)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, file)?;
+        crate::store::write(file, &seed)?;
         Ok(Key::from_seed(&seed))
     }
 
@@ -71,6 +68,27 @@ impl Key {
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.0.sign(message).to_bytes()
     }
+}
+
+/// On Windows the folder's access list is what the file has (`private_dir`).
+#[cfg(not(unix))]
+fn only_ours(_: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn only_ours(f: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata()?;
+    // SAFETY: takes nothing and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if !m.is_file() || m.uid() != me || m.mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "not a file of this user alone (mode {:o}): others may know the key. Remove it and approve again",
+            m.mode() & 0o777
+        )));
+    }
+    Ok(())
 }
 
 /// What one signature says: these rules, for this zone on this wire, once.
@@ -115,5 +133,37 @@ impl Statement<'_> {
             out.extend_from_slice(f);
         }
         out
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_key_others_can_read_is_refused_and_no_link_is_followed() {
+        let d = std::env::temp_dir().join(format!("sva-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (key, bait) = (d.join("key"), d.join("bait"));
+        std::fs::write(&bait, "as it was").unwrap();
+        std::os::unix::fs::symlink(&bait, d.join("key.new")).unwrap();
+        let k = Key::load_or_create(&key).unwrap();
+        assert_eq!(std::fs::read(&bait).unwrap(), b"as it was");
+        let m = std::fs::symlink_metadata(&key).unwrap();
+        assert!(m.is_file() && m.permissions().mode() & 0o777 == 0o600);
+        assert_eq!(Key::load(&key).unwrap().unwrap().public(), k.public());
+        for mode in [0o666, 0o640, 0o604] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(Key::load(&key).is_err(), "{mode:o}");
+            assert!(Key::load_or_create(&key).is_err(), "{mode:o}");
+        }
+        std::fs::remove_file(&key).unwrap();
+        std::fs::set_permissions(&bait, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&bait, [1; 32]).unwrap();
+        std::os::unix::fs::symlink(&bait, &key).unwrap();
+        assert!(Key::load(&key).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

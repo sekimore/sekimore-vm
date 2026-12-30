@@ -137,13 +137,14 @@ fn answer<T: serde::de::DeserializeOwned>(what: &str, v: Value) -> Result<T, Str
     serde_json::from_value(v).map_err(|e| format!("{what}: not an answer this program knows: {e}"))
 }
 
-/// Has sekimore-gw read the request and say what it would change against `approved`. The second
-/// value is the keys that are named to it as not its own.
+/// Has sekimore-gw read the request and say what it would change against `approved`: the approved
+/// copy with the keys that were named for it, or that copy would not read any more. The second
+/// value is the keys of the request that are named as not the gateway's.
 pub fn check(
     gw: &dyn Gateway,
     req: &Request,
     project: &str,
-    approved: Option<&[u8]>,
+    approved: Option<(&[u8], &[String])>,
     settings: &[u8],
 ) -> Result<(Checked, Vec<String>), String> {
     let ask = |keys: &[String]| -> Result<Checked, String> {
@@ -153,7 +154,7 @@ pub fn check(
             "project": project,
             "caller_keys": keys,
         });
-        if let Some(a) = approved {
+        if let Some((a, _)) = approved {
             body["approved_base64"] = b64(a).into();
         }
         match gw.call("POST", "/v1/requests:check", Some(&body))? {
@@ -162,7 +163,8 @@ pub fn check(
             (code, v) => Err(refused("check", code, &v)),
         }
     };
-    let first = ask(&[])?;
+    let mut named = approved.map_or(Vec::new(), |(_, k)| k.to_vec());
+    let first = ask(&named)?;
     let keys: Vec<String> = first
         .others_keys
         .iter()
@@ -170,10 +172,16 @@ pub fn check(
         .filter(|k| NOT_YET.iter().any(|(n, _)| *n == k.key))
         .map(|k| k.key.clone())
         .collect();
-    if keys.is_empty() {
+    let more: Vec<String> = keys
+        .iter()
+        .filter(|k| !named.contains(k))
+        .cloned()
+        .collect();
+    if more.is_empty() {
         return Ok((first, keys));
     }
-    Ok((ask(&keys)?, keys))
+    named.extend(more);
+    Ok((ask(&named)?, keys))
 }
 
 const OLD_GATEWAY: &str = "the gw VM's sekimore-gw takes no signed rules: build the gw image again";
@@ -245,7 +253,7 @@ fn apply_one(
             zone: z,
             instance,
             token,
-            approval_id: &a.approval_id,
+            approval_id: &a.sha256,
             project: &a.project,
             caller_keys: &a.caller_keys,
             config,
@@ -259,7 +267,7 @@ fn apply_one(
             "project": a.project,
             "trusted": z.trusted,
             "caller_keys": a.caller_keys,
-            "approval_id": a.approval_id,
+            "approval_id": a.sha256,
             "signature_base64": b64(&key.sign(&s.message())),
         });
         match gw.call("PUT", &format!("{path}/rules"), Some(&body))? {
@@ -271,33 +279,64 @@ fn apply_one(
     Err(last)
 }
 
-/// Closes every zone: drops its rules and its connections.
+/// Closes every zone: drops its rules and its connections. `Ok` only when the gateway says
+/// afterwards that nothing passes in any of them.
 pub fn close(gw: &dyn Gateway, zones: &[Zone]) -> Result<(), String> {
-    let (_, v) = gw.call("GET", "/v1/status", None)?;
-    if v["mode"] != "managed" {
+    let (code, v) = gw.call("GET", "/v1/status", None)?;
+    if code != 200 {
+        return Err(refused("the gateway's status", code, &v));
+    }
+    match v["mode"].as_str() {
+        Some("managed") => {
+            for z in zones {
+                stop(gw, z)?;
+            }
+        }
+        // its rules are its file's, and not from here
+        Some("standalone") => {}
+        _ => return Err("the gateway's status: no mode this program knows".into()),
+    }
+    let open: Vec<String> = in_force(gw, zones, "")?
+        .iter()
+        .zip(zones)
+        .filter_map(|(f, z)| match f {
+            InForce::Closed => None,
+            InForce::OwnFile { entries } => Some(format!(
+                "{} by {entries} entries of the image's own rules, which stay until something is approved",
+                z.name
+            )),
+            InForce::Approved { version, .. } => {
+                Some(format!("{} by version {}", z.name, store::short(version)))
+            }
+        })
+        .collect();
+    if open.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("still open: {}", open.join(", ")))
+    }
+}
+
+fn stop(gw: &dyn Gateway, z: &Zone) -> Result<(), String> {
+    let rows = tenants(gw)?;
+    let Some(row) = rows.iter().find(|r| r["name"] == z.name.as_str()) else {
+        return Ok(());
+    };
+    if row["state"] == "stopped" {
         return Ok(());
     }
-    for z in zones {
-        let rows = tenants(gw)?;
-        let Some(row) = rows.iter().find(|r| r["name"] == z.name.as_str()) else {
-            continue;
-        };
-        if row["state"] == "stopped" {
-            continue;
-        }
-        let body = json!({"instance": row["instance"]});
-        match gw.call("POST", &format!("/v1/tenants/{}/stop", z.name), Some(&body))? {
-            (200, _) => {}
-            (code, v) => return Err(refused(&z.name, code, &v)),
-        }
+    let body = json!({"instance": row["instance"]});
+    match gw.call("POST", &format!("/v1/tenants/{}/stop", z.name), Some(&body))? {
+        (200, _) => Ok(()),
+        (code, v) => Err(refused(&z.name, code, &v)),
     }
-    Ok(())
 }
 
 fn tenants(gw: &dyn Gateway) -> Result<Vec<Value>, String> {
-    match gw.call("GET", "/v1/tenants", None)? {
-        (200, v) => Ok(v["tenants"].as_array().cloned().unwrap_or_default()),
-        (code, v) => Err(refused("the gateway's tenants", code, &v)),
+    let (code, v) = gw.call("GET", "/v1/tenants", None)?;
+    match v["tenants"].as_array() {
+        Some(t) if code == 200 => Ok(t.clone()),
+        _ => Err(refused("the gateway's tenants", code, &v)),
     }
 }
 
@@ -306,11 +345,12 @@ fn tenants(gw: &dyn Gateway) -> Result<Vec<Value>, String> {
 pub enum InForce {
     /// Nothing passes.
     Closed,
-    /// Rules nobody approved here: the gateway's own file.
+    /// Rules nobody approved here: the gateway's own file, which the image has.
     OwnFile { entries: u64 },
     Approved {
         project: String,
-        approval_id: String,
+        /// The whole hash, as the approval has it.
+        version: String,
         /// Signed by the key given.
         ours: bool,
         entries: u64,
@@ -334,11 +374,11 @@ pub fn in_force(gw: &dyn Gateway, zones: &[Zone], key: &str) -> Result<Vec<InFor
             if let (Some(p), Some(id)) = (a["project"].as_str(), a["approval_id"].as_str()) {
                 InForce::Approved {
                     project: review::safe(p),
-                    approval_id: review::safe(id),
+                    version: review::safe(id),
                     ours: a["key"] == key && a["trusted"] == z.trusted,
                     entries,
                 }
-            } else if r["state"] == "up" && entries > 0 {
+            } else if r["state"] != "stopped" && r["state"] != "failed" && entries > 0 {
                 InForce::OwnFile { entries }
             } else {
                 InForce::Closed

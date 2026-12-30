@@ -345,6 +345,7 @@ dependencies = [
 name = "sekimore-vm"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sekimore-vm-api",
  "sekimore-vm-approve",
  "sekimore-vm-service",
@@ -393,6 +394,7 @@ name = "sekimore-vm-service"
 version = "0.1.0"
 dependencies = [
  "httparse",
+ "libc",
  "sekimore-vm-api",
  "sekimore-vm-cable",
  "sekimore-vm-proto",
