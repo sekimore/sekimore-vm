@@ -210,6 +210,8 @@ try {
   # --- the runtime's environment -----------------------------------------------------------------
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
+  # the images' sizes, not those this computer would give
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Here 'small.toml'
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run
@@ -229,7 +231,7 @@ try {
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
-      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\disk.raw", "$d\recipe.txt"
+      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\sizes.json", "$d\disk.raw", "$d\recipe.txt"
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$d\boot"
       $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
@@ -371,6 +373,7 @@ try {
   $e += Push-File $zs (Join-Path $Here 'guest\zones-check.sh') "$Guest/zones-check.sh" '0755'
   $e += Push-File $zs (Join-Path $Repo 'spike\vz-wiring\guest\onevm\zone-lib.sh') "$Guest/zone-lib.sh" '0755'
   $e += Push-File $gs (Join-Path $Here 'guest\gw.sh') "$Guest/gw.sh" '0755'
+  $e += Push-File $gs (Join-Path $Here 'guest\probe.py') "$Guest/probe.py" '0755'
   $e += Push-File $gs (Join-Path $Repo 'spike\vz-wiring\guest\wire\wire-attack.py') "$Guest/wire-attack.py" '0755'
   $e = @($e | Where-Object { $_ })
   if ($e.Count -gt 0) { Die "could not copy the helpers into the guests: $($e -join '; ')" }
@@ -665,6 +668,9 @@ try {
   $left = @(Wait-Gone $before 30)
   Enter-Closed
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
+
+  # with the VMs down: starts them again from a copy of the disks
+  Rows-File 'sizes.ps1'
 } catch {
   $exitCode = 1
   Write-Host "ERROR: $($_.Exception.Message)"

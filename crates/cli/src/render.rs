@@ -2,7 +2,8 @@
 
 use std::fmt::Write;
 
-use sekimore_vm_api::{Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_api::{ContainerSizes, Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_service::sizes::{gib, summary};
 
 fn vm_line(v: &VmStatus) -> String {
     let mut s = format!("{:<5} {:<8}", v.name, v.state.as_str());
@@ -54,6 +55,10 @@ pub fn render(st: &Status, verbose: bool) -> String {
     }
     for v in &st.vms {
         out.push_str(&vm_line(v));
+        let sizes = st.sizes.as_ref().filter(|_| v.name == "zone");
+        if let Some(s) = sizes {
+            let _ = write!(out, "  {}", summary(s));
+        }
         out.push('\n');
         if verbose {
             let _ = writeln!(out, "  disk {}", v.disk);
@@ -67,6 +72,12 @@ pub fn render(st: &Status, verbose: bool) -> String {
                 (None, _) => {}
             }
             let _ = writeln!(out, "  console {}", v.console);
+            if let Some(s) = sizes {
+                for (n, c) in [("sandbox", &s.sandbox), ("trusted", &s.trusted)] {
+                    let _ = writeln!(out, "  {n} up to {}", container(c));
+                }
+                let _ = writeln!(out, "  /work up to {}", gib(s.work_mib));
+            }
         }
     }
     if let Some(s) = st.daemon.as_ref().map(|d| &d.signing) {
@@ -90,7 +101,20 @@ pub fn render(st: &Status, verbose: bool) -> String {
             );
         }
     }
+    for n in &st.notes {
+        let _ = writeln!(out, "note  {n}");
+    }
     out
+}
+
+fn container(c: &ContainerSizes) -> String {
+    format!(
+        "{}, {} CPUs, {} processes, disk {}",
+        gib(c.memory_mib),
+        c.cpus,
+        c.processes,
+        gib(c.disk_mib)
+    )
 }
 
 #[cfg(test)]
@@ -108,6 +132,9 @@ mod tests {
             daemon: None,
             vms: vec![v, z, vm("off", VmState::Stopped, None, false, None)],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         let out = render(&st, true);
         assert!(out.contains("  boot direct  kernel 6.12.1\n"), "{out}");
@@ -161,6 +188,9 @@ mod tests {
                 wire("a", 1024, true, true, true, [0, 0]),
                 wire("b", 1026, true, false, true, [0, 2]),
             ],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(
             render(&st, false),
@@ -186,6 +216,9 @@ mod tests {
                 ),
             ],
             wires: vec![wire("a", 1024, false, true, true, [0, 0])],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(
             render(&st, false),
@@ -205,6 +238,9 @@ mod tests {
             }),
             vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         let out = render(&st, true);
         assert_eq!(
@@ -227,6 +263,9 @@ mod tests {
             }),
             vms: vec![],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         for (on, why, line) in [
             (false, None, ""),

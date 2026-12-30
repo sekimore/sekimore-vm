@@ -37,6 +37,90 @@ pub fn drop_typed() -> io::Result<()> {
     }
 }
 
+/// `p`, or the nearest folder above it that is there.
+fn existing(p: &Path) -> &Path {
+    p.ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.exists())
+        .unwrap_or(Path::new("."))
+}
+
+/// This computer's memory, CPUs and the disk `on` is on.
+pub fn computer(on: &Path) -> io::Result<crate::sizes::Computer> {
+    Ok(crate::sizes::Computer {
+        // what is installed: the system's own figure lacks what the firmware took
+        memory: memory()?.div_ceil(1 << 30) * 1024,
+        cpus: std::thread::available_parallelism()?.get() as u32,
+        disk: space(existing(on))?.0 >> 20,
+    })
+}
+
+/// What this user can still write on the disk `on` is on, in MiB.
+pub fn free_mib(on: &Path) -> io::Result<u64> {
+    Ok(space(existing(on))?.1 >> 20)
+}
+
+/// What a sparse file takes on the disk, in MiB.
+pub fn allocated_mib(file: &Path) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(std::fs::metadata(file)?.blocks() / 2048)
+    }
+    #[cfg(windows)]
+    win::allocated(file).map(|b| b >> 20)
+}
+
+/// Holes in `f` take no space. Unix file systems do that by themselves.
+pub fn make_sparse(f: &std::fs::File) -> io::Result<()> {
+    #[cfg(windows)]
+    win::make_sparse(f)?;
+    let _ = f;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn memory() -> io::Result<u64> {
+    // SAFETY: two calls with constants.
+    let (n, size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    if n <= 0 || size <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as u64 * size as u64)
+}
+
+#[cfg(windows)]
+fn memory() -> io::Result<u64> {
+    win::memory()
+}
+
+/// The size of the file system and what is free for this user, in bytes.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // the fields' types differ between Linux and macOS
+fn space(dir: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a C string and room for the answer, which is read only when the call succeeded.
+    let s = unsafe {
+        if libc::statvfs(p.as_ptr(), s.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        s.assume_init()
+    };
+    let unit = s.f_frsize as u64;
+    Ok((s.f_blocks as u64 * unit, s.f_bavail as u64 * unit))
+}
+
+#[cfg(windows)]
+fn space(dir: &Path) -> io::Result<(u64, u64)> {
+    win::space(dir)
+}
+
 #[cfg(unix)]
 fn restrict(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -97,6 +181,78 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
 
 #[cfg(windows)]
 mod win {
+    /// The size of the file system and what is free for this user, in bytes.
+    pub fn space(dir: &Path) -> io::Result<(u64, u64)> {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let (mut free, mut total) = (0u64, 0u64);
+        // SAFETY: a wide C string and two out-parameters of ours.
+        if unsafe {
+            GetDiskFreeSpaceExW(
+                wide(dir.as_os_str()).as_ptr(),
+                &mut free,
+                &mut total,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((total, free))
+    }
+
+    pub fn memory() -> io::Result<u64> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: a plain structure of numbers, its length set as the call wants it.
+        unsafe {
+            let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut m) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(m.ullTotalPhys)
+        }
+    }
+
+    pub fn allocated(file: &Path) -> io::Result<u64> {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError, NO_ERROR};
+        use windows_sys::Win32::Storage::FileSystem::{GetCompressedFileSizeW, INVALID_FILE_SIZE};
+        let mut high = 0u32;
+        // SAFETY: a wide C string and an out-parameter of ours. The low half may be the error's
+        // value, so the last error decides.
+        unsafe {
+            SetLastError(NO_ERROR);
+            let low = GetCompressedFileSizeW(wide(file.as_os_str()).as_ptr(), &mut high);
+            if low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(u64::from(high) << 32 | u64::from(low))
+        }
+    }
+
+    pub fn make_sparse(f: &std::fs::File) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        let mut n = 0u32;
+        // SAFETY: an open handle, no input (which means: set), no output.
+        let r = unsafe {
+            DeviceIoControl(
+                f.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                null(),
+                0,
+                null_mut(),
+                0,
+                &mut n,
+                null_mut(),
+            )
+        };
+        if r == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     use std::ffi::c_void;
     use std::io;
     use std::os::windows::ffi::OsStrExt;

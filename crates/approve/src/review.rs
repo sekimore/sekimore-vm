@@ -100,9 +100,14 @@ fn error_line(text: &str, e: &str) -> String {
     }
 }
 
+/// Not a rule about names: git in the sandbox can sign.
+const SIGNING: &str = "git_signing";
+
 fn zones(key: &str) -> &'static str {
     if key.starts_with("trusted.") {
         "trusted"
+    } else if key == SIGNING {
+        "sandbox"
     } else {
         "both zones"
     }
@@ -127,6 +132,8 @@ fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool) {
         safe(&c.entry),
         if is_wildcard(&c.entry) {
             " and everything under it"
+        } else if c.key == SIGNING {
+            ": it can sign any commit or tag with your key, unseen"
         } else {
             ""
         }
@@ -223,7 +230,7 @@ pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<Review, S
     for (title, v) in [
         ("cut off by your ceiling:", &c.over_ceiling),
         (
-            "held back in trusted by your settings (opens when you drop that):",
+            "held back by your settings (opens when you change them):",
             &c.held_back,
         ),
     ] {
@@ -336,5 +343,42 @@ mod tests {
             review(FILE.as_bytes(), &c, &[]).unwrap_err(),
             "line 4: config: allow_domains: \"pypi.org\": why\\u{1b}"
         );
+    }
+
+    #[test]
+    fn signing_says_what_it_gives_or_what_is_missing() {
+        let checked = |effect: &str, held: Vec<Cut>| Checked {
+            ok: true,
+            errors: vec![],
+            others_keys: None,
+            changes: Some(crate::Changes {
+                opens: effect == "opens",
+                added: vec![Change {
+                    key: "git_signing".into(),
+                    entry: "true".into(),
+                    effect: effect.into(),
+                }],
+                removed: vec![],
+            }),
+            over_ceiling: None,
+            held_back: Some(held),
+            approved_error: None,
+        };
+        let file = b"allow_domains: [pypi.org]\ngit_signing: true\n";
+        let r = review(file, &checked("opens", vec![]), &[]).unwrap();
+        let line = r.text.lines().find(|l| l.contains("git_signing")).unwrap();
+        assert!(line.trim_start().starts_with("sandbox "), "{line}");
+        assert!(line.contains("any commit or tag with your key"), "{line}");
+        assert!(line.ends_with("(line 2)"), "{line}");
+        let held = Cut {
+            key: "git_signing".into(),
+            entry: "true".into(),
+            whole: true,
+            by: vec!["no git_signing.key in the settings".into()],
+            by_count: 1,
+        };
+        let r = review(file, &checked("none", vec![held]), &[]).unwrap();
+        assert!(r.text.contains("no git_signing.key in the settings"));
+        assert!(r.text.contains("held back by your settings"));
     }
 }

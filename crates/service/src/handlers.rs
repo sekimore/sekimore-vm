@@ -83,6 +83,9 @@ mod tests {
                 console: String::new(),
             }],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         }
     }
 

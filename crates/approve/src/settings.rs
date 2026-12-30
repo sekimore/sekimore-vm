@@ -9,11 +9,15 @@
 //! [projects.shop]
 //! trusted.add = ["status.example"]
 //! trusted.remove = ["pypi.org"]
+//!
+//! [git_signing]
+//! key = "SHA256:..."                     # git in the sandbox can sign with this key of your agent
 //! ```
 
 use std::io;
 use std::path::Path;
 
+use sekimore_gw_signing::Fingerprint;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize, Default)]
@@ -21,8 +25,35 @@ use serde::{Deserialize, Serialize};
 struct File {
     #[serde(default)]
     ceiling: Ceiling,
+    /// The VMs' sizes: the runtime's, not for the gateway.
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    vm: serde::de::IgnoredAny,
     #[serde(default)]
     projects: std::collections::BTreeMap<String, Project>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_signing: Option<GitSigning>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GitSigning {
+    key: Key,
+}
+
+/// Read here, so that a mistake is reported with its line.
+#[derive(Deserialize, Serialize)]
+#[serde(try_from = "String")]
+struct Key(String);
+
+impl TryFrom<String> for Key {
+    type Error = String;
+    fn try_from(s: String) -> Result<Key, String> {
+        match Fingerprint::parse(&s) {
+            Ok(_) => Ok(Key(s)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -150,5 +181,21 @@ mod tests {
         );
         let v: serde_json::Value = serde_json::from_slice(&s.document).unwrap();
         assert_eq!(v["ceiling"]["deny_domains"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn the_signing_key_reaches_the_gateway_only_if_there_is_one() {
+        const KEY: &str = "SHA256:eomEJOdcUphRs8qyRec1VM8LWI4HNJSgtt4BzZOoi1k";
+        let of = |t: &str| -> serde_json::Value {
+            serde_json::from_slice(&parse(t, true).unwrap().document).unwrap()
+        };
+        let v = of(&format!("[git_signing]\nkey = \"{KEY}\"\n"));
+        assert_eq!(v["git_signing"], serde_json::json!({ "key": KEY }));
+        // a gateway that does not know it would refuse the document
+        assert!(of("[ceiling]\n").get("git_signing").is_none());
+        for bad in ["key = \"SHA256:x\"", "key = 1", "keys = \"x\""] {
+            let e = parse(&format!("\n[git_signing]\n{bad}\n"), true).unwrap_err();
+            assert!(e.contains("line 3"), "{bad}: {e}");
+        }
     }
 }

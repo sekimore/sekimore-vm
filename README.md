@@ -89,6 +89,43 @@ The approval key, the approved copies and their history are in `approvals/` of s
 (`SEKIMORE_VM_APPROVALS` for another one). No VM reaches it; any program of the same user does.
 Do not put it in a folder a zone can write to. On macOS and Linux a key that others can read is refused.
 
+### Sizes
+
+The zone VM gets half of the computer's memory (32 GiB at most), all CPUs but two, and a disk that may
+grow to 160 GiB (two fifths of a smaller computer's disk). Most of it is the sandbox's. `status` shows it,
+`status -v` with the containers' parts.
+
+| Memory of the computer | zone VM | sandbox | trusted |
+|---|---|---|---|
+| 16 GiB | 8 GiB | 6.3 GiB | 1.1 GiB |
+| 32 GiB | 16 GiB | 13.3 GiB | 1.6 GiB |
+| 64 GiB | 32 GiB | 28.3 GiB | 2.6 GiB |
+
+The gw VM has 2 GiB more. Of 160 GiB of disk, sandbox may use 84, `/work` 52, trusted 16.
+Other sizes go into the settings file; what you leave out is worked out from the rest:
+
+```toml
+[vm]
+memory = "12G"
+cpus = 8
+disk = "300G"
+work = "100G"         # /work, which both containers have
+
+[vm.sandbox]          # also [vm.trusted]
+memory = "10G"
+cpus = 6
+disk = "150G"         # its root, home and nested containers
+```
+
+- `up` returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
+  VMs keep running.
+- They count from the zone VM's next start (`down`, then `up`). An existing disk grows, nothing in it is lost.
+- A disk does not shrink: `up` refuses a smaller one and starts nothing.
+- The disk is a sparse file and takes space only as it fills. When the computer itself has little left,
+  `up` and `status` say so.
+- The containers' parts always fit in the VM together with what it needs itself: a container that uses all
+  of its own cannot take the other's.
+
 Checks on Linux:
 
 ```
@@ -101,13 +138,18 @@ cargo test
 
 Not usable yet: the gw VM's part, in its image and in sekimore-gw, is still to come.
 
-A zone can have git sign commits and tags with your SSH key, which stays in your ssh-agent. It is
-off until you name the key when the daemon starts:
+Git in the sandbox can sign commits and tags with your SSH key, which stays in your ssh-agent. It is off
+until both of these are there:
 
-```
-ssh-keygen -lf ~/.ssh/id_ed25519.pub    # the fingerprint, SHA256:...
-SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
-```
+- in the project's `config.yml`, which you approve: `git_signing: true`
+- in your settings file, the key's fingerprint, as `ssh-keygen -lf ~/.ssh/id_ed25519.pub` prints it:
+
+  ```toml
+  [git_signing]
+  key = "SHA256:..."
+  ```
+
+A change of the key counts at once for the host, and for the gateway from the next `up`.
 
 - Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
 - Only signatures of git with this one key: no login, no other key, no list of them.
