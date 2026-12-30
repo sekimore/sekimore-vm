@@ -1,5 +1,5 @@
 #!/bin/bash
-# The gw VM image's boot and shutdown (Issue #80), run by provision.sh as root at the end of the
+# The gw VM image's boot (Issue #80), run by provision.sh as root at the end of the
 # provisioning boot. Its last step leaves what the host boots directly (crates/vmm/src/boot.rs)
 # in /var/lib/sekivm/boot: vmlinuz, initrd.img, and "info" with RELEASE, ROOT (the root partition's
 # UUID) and both sha256. The host takes them once, now, and never reads them from this disk again.
@@ -14,19 +14,6 @@ cat > /etc/systemd/system.conf.d/sekivm-boot.conf <<'E'
 [Manager]
 ManagerEnvironment=SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=1000
 E
-
-# unattended-upgrades.service keeps a shutdown from cutting an upgrade short: it holds a logind
-# delay lock and waits for a running unattended-upgrade. With none running it still takes 0.5 to
-# 3 s to let go. Upgrades run only in apt-daily-upgrade.service, so it runs for as long as that
-# does, instead of always.
-systemctl disable unattended-upgrades.service
-install -d /etc/systemd/system/apt-daily-upgrade.service.d
-cat > /etc/systemd/system/apt-daily-upgrade.service.d/sekivm-shutdown.conf <<'E'
-[Service]
-ExecStartPre=/usr/bin/systemctl start unattended-upgrades.service
-ExecStopPost=-/usr/bin/systemctl stop --no-block unattended-upgrades.service
-E
-systemctl daemon-reload
 
 # The kernel comes with the image: a newer one installed here would not be what boots.
 kernels=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' | sed -n 's/^ii *//p')
