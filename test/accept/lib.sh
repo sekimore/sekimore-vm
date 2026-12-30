@@ -269,6 +269,8 @@ init_kit() {
 
   # --- the runtime's environment ------------------------------------------------------------------
   export SEKIMORE_VM_HOME=$VMHOME SEKIMORE_VM_DISKS=$DISKS SEKIMORE_VM_VFKIT=$VFKIT SEKIMORE_VM_GVPROXY=$GVPROXY
+  # the images' sizes, not those this Mac would give
+  export SEKIMORE_VM_CONFIG=$HERE/small.toml
   "$SVM" down >/dev/null 2>&1   # a daemon left by an earlier run of this script
 }
 

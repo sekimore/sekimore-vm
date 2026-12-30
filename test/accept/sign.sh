@@ -14,7 +14,7 @@ SIGN_PID=$(ssh-agent -s -a "$SI_SOCK" 2>/dev/null | sed -n 's/.*SSH_AGENT_PID=\(
 ssh-keygen -q -t ed25519 -N '' -C accept -f "$SI_KEY" && ssh-add -q "$SI_KEY" 2>/dev/null
 rm -f "$SI_KEY"   # the agent has it
 SI_FP=$(ssh-keygen -lf "$SI_KEY.pub" | cut -d' ' -f2); SI_PUB=$(cut -d' ' -f1,2 "$SI_KEY.pub")
-printf '[git_signing]\nkey = "%s"\n' "$SI_FP" > "$SEKIMORE_VM_CONFIG"
+cp "$HERE/small.toml" "$SEKIMORE_VM_CONFIG"; printf '\n[git_signing]\nkey = "%s"\n' "$SI_FP" >> "$SEKIMORE_VM_CONFIG"
 
 # the lines of the host's log for signatures
 si_log() { grep -c "signed sha[0-9]*:.* at [0-9]" "$VMHOME/log/daemon.log"; }

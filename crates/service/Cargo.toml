@@ -16,7 +16,6 @@ sekimore-vm-proto.workspace = true
 sekimore-vm-vmm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# the settings file
 toml.workspace = true
 
 [dev-dependencies]
@@ -36,6 +35,9 @@ windows-sys = { workspace = true, features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }

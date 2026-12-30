@@ -584,9 +584,7 @@ pub fn again(paths: &Paths) -> Result<(), String> {
     let config = store
         .approved(&a)
         .map_err(|e| not(format!("{e}: approve again")))?;
-    let key = Key::load(&store.key_file())
-        .map_err(|e| not(format!("{}: {e}", store.key_file().display())))?
-        .ok_or_else(|| not("the approval key is gone: approve again".into()))?;
+    // the settings first: closing the zones needs no key
     let settings = settings::load(&paths.settings).map_err(not)?;
     let gone = limits_gone(&a, &settings);
     if !gone.is_empty() {
@@ -602,6 +600,9 @@ pub fn again(paths: &Paths) -> Result<(), String> {
             Err(e) => format!("the zones are to be closed, and may not be ({e}): {why}"),
         });
     }
+    let key = Key::load(&store.key_file())
+        .map_err(|e| not(format!("{}: {e}", store.key_file().display())))?
+        .ok_or_else(|| not("the approval key is gone: approve again".into()))?;
     apply(
         &Rest(paths),
         &zones(),

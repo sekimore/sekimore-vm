@@ -79,7 +79,8 @@ class Interrupted(unittest.TestCase):
             p.stdout.close()
         calls = (d / "calls").read_text().split()[before:]
         # no call has the agent or the settings of the person whose Mac it is
-        self.assertEqual(set((d / "persons").read_text().splitlines()), {f"none {work}/no-settings.toml"})
+        ours = {f"none {work}/no-settings.toml", f"none {HERE}/small.toml"}
+        self.assertLessEqual(set((d / "persons").read_text().splitlines()), ours)
         found = list((d / "results").glob("*/summary.md"))
         return rc, calls, found[0].read_text() if found else "", disks.exists()
 
