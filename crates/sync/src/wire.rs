@@ -75,6 +75,9 @@ pub enum Msg {
         set: Vec<(String, Rec)>,
         gone: Vec<String>,
         odd: Vec<(String, String)>,
+        /// Some of it had given no notice.
+        #[serde(default)]
+        missed: bool,
         more: bool,
     },
     Waited {

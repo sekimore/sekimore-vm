@@ -52,7 +52,7 @@ pub struct Options {
     pub interval: Duration,
     /// Between scans of everything, where both sides do: what notices miss is found by them.
     pub poll: Duration,
-    /// As long as such scans find nothing, each comes later than the one before, up to this.
+    /// As long as such scans find nothing that notices missed, each comes later than the one before, up to this.
     pub poll_max: Duration,
     /// Bytes of replaced and removed files that are kept on the host.
     pub history_max: u64,
@@ -311,8 +311,8 @@ pub struct Folder {
     host: BTreeMap<String, Rec>,
     host_odd: Vec<(String, String)>,
     scans: u64,
-    /// The last scan found a change.
-    found: bool,
+    /// The last scan found a change that had given no notice.
+    missed: bool,
     /// What changed since the last comparison. None: everything has to be compared, because names
     /// came or went, which concerns other names as well.
     changed: Option<BTreeSet<String>>,
@@ -408,7 +408,7 @@ impl Folder {
             host: BTreeMap::new(),
             host_odd: Vec::new(),
             scans: 0,
-            found: false,
+            missed: false,
             changed: None,
             copies: Vec::new(),
             dirty: true,
@@ -492,7 +492,7 @@ impl Folder {
         let mut nap = Duration::ZERO;
         let mut scanned = Instant::now();
         let mut full = true;
-        let mut quiet = false; // since the last one
+        let mut quiet = false; // it is one by the clock
         loop {
             let began = Instant::now();
             let worked = self.round(&mut conn, &mut watch, full)?;
@@ -506,7 +506,11 @@ impl Folder {
             };
             if full {
                 scanned = began;
-                nap = if quiet && !self.found { 2 * nap } else { least };
+                nap = if quiet && !self.missed {
+                    2 * nap
+                } else {
+                    least
+                };
             }
             nap = nap.clamp(least, most.max(least));
             let look = scanned + nap;
@@ -516,7 +520,7 @@ impl Folder {
             self.wait(&mut conn, until)?;
             let asked = std::mem::take(&mut self.handle.lock().look);
             full = asked || Instant::now() >= look;
-            quiet = full && !asked && self.next_due.is_none();
+            quiet = full && !asked;
             if !self
                 .handle
                 .sleep(gap.saturating_duration_since(Instant::now()))
@@ -564,8 +568,10 @@ impl Folder {
                     set,
                     gone,
                     odd,
+                    missed,
                     more,
                 } => {
+                    heard.missed |= missed;
                     heard.now = now;
                     // only counted when something came: it takes a walk through all names
                     let quiet = set.is_empty() && gone.is_empty() && odd.is_empty();
@@ -678,7 +684,7 @@ impl Folder {
         }
         let heard = heard?;
         let worked = began.elapsed();
-        self.found = heard.changed || self.dirty;
+        self.missed = heard.missed || self.tree.missed;
         match (host, &heard.failed) {
             (Ok(_), None) => {}
             (Err(e), _) => {
@@ -1682,6 +1688,7 @@ fn update(
 struct Heard {
     now: i64,
     changed: bool,
+    missed: bool,
     odd: Vec<(String, String)>,
     failed: Option<String>,
     /// The rest of the listing is still on its way.

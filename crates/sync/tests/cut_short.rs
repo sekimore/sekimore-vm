@@ -107,7 +107,7 @@ fn edits_on_one_side_never_conflict() {
     let dir = p.dir.to_path_buf();
     let kills = 60;
     // where the kills hit: files that arrived on the other side
-    let mut arrived = 0;
+    let (mut arrived, mut slow) = (0, 0);
     for round in 1..=kills {
         let edit = || {
             for i in 0..edited {
@@ -129,7 +129,10 @@ fn edits_on_one_side_never_conflict() {
             std::thread::sleep(Duration::from_millis(100));
             edit();
         }
-        std::thread::sleep(Duration::from_millis(150 + round * 5));
+        // a slow machine: later, until the kills hit something
+        let more = if arrived < edited { round * 40 } else { slow };
+        slow = more;
+        std::thread::sleep(Duration::from_millis(150 + round * 5 + more));
         c.kill().unwrap();
         c.wait().unwrap();
         arrived += (0..edited)

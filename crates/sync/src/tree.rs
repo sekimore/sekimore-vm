@@ -111,6 +111,8 @@ pub struct Tree {
     pub leftovers: By,
     /// After this a file's times are believed: [`MAPPED`].
     pub mapped: Duration,
+    /// The last scan found a change that no notice had named. Where there are no notices: any.
+    pub missed: bool,
     /// The scan under way is one of everything.
     full: bool,
     pruned: Instant,
@@ -162,6 +164,7 @@ impl Tree {
             history: History::open(history)?,
             leftovers: By::Host,
             mapped: MAPPED,
+            missed: false,
             full: false,
             pruned: Instant::now(),
             entries: BTreeMap::new(),
@@ -258,9 +261,20 @@ impl Tree {
         // taken before anything is looked at: what changes from here on is noted for the next one
         let dirty = watch.take();
         self.full = full;
+        self.missed = false;
         let r = if full || self.stale || dirty.all || !watch.ok() {
+            let named = (!self.stale && !dirty.all && watch.ok()).then(|| {
+                let mut places = self.again.clone();
+                places.extend(dirty.dirs);
+                (places, dirty.deep)
+            });
+            let first = self.stale;
             self.stale = true;
-            self.scan_all(exclude, limits, watch, tick)
+            let r = self.scan_all(exclude, limits, watch, tick);
+            if let Ok(d) = &r {
+                self.missed = !first && missed(d, named.as_ref());
+            }
+            r
         } else {
             self.stale = true;
             self.scan_some(exclude, limits, watch, dirty, tick)
@@ -983,6 +997,24 @@ pub(crate) fn stamp(t: SystemTime) -> String {
         s / 60 % 60,
         s % 60
     )
+}
+
+/// Whether something changed in none of the named places.
+fn missed(d: &Delta, named: Option<&(BTreeSet<String>, BTreeSet<String>)>) -> bool {
+    let all: HashSet<&str> = d
+        .gone
+        .iter()
+        .chain(d.set.iter().map(|(p, _)| p))
+        .map(String::as_str)
+        .collect();
+    let Some((places, deep)) = named else {
+        return !all.is_empty();
+    };
+    all.iter().any(|p| {
+        let at = split(p).0;
+        // what is in a directory that came or went has no notice of its own
+        !(places.contains(at) || deep.contains(*p) || deep.contains(at) || all.contains(at))
+    })
 }
 
 fn join(at: &str, name: &str) -> String {
