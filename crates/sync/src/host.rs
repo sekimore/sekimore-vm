@@ -438,10 +438,11 @@ impl Folder {
     /// Syncs until [`Handle::stop`], over one link after the other.
     pub fn run(&mut self, connect: &mut dyn FnMut() -> io::Result<Link>) {
         while !self.handle.stopped() {
-            let r = match connect() {
-                Ok(l) => self.session(l),
-                Err(e) => Err(Broken(e.to_string())),
+            let r = match self.look_what_was_placed() {
+                Ok(()) => connect().map_err(Broken::from),
+                Err(e) => Err(e),
             };
+            let r = r.and_then(|l| self.session(l));
             self.handle.lock().remote = None;
             if let Err(Broken(why)) = r {
                 self.broken = Some(why.clone());
@@ -461,6 +462,9 @@ impl Folder {
     /// Before a scan clears up.
     fn look_what_was_placed(&mut self) -> Result<(), Broken> {
         self.placed.clear();
+        if !self.base.all_coming().values().any(|c| c.staged.is_some()) {
+            return Ok(());
+        }
         for (p, c) in self.base.all_coming().clone() {
             if let (Some(tmp), Some(key)) = (&c.staged, c.key) {
                 if self.tree.placed(&p, tmp, key) {
@@ -470,6 +474,7 @@ impl Folder {
                 }
             }
         }
+        self.host_flushed()?;
         // the next time nothing would be left to tell it by
         self.base
             .save()
@@ -477,9 +482,6 @@ impl Folder {
     }
 
     fn session(&mut self, link: Link) -> Result<(), Broken> {
-        if self.base.all_coming().values().any(|c| c.staged.is_some()) {
-            self.look_what_was_placed()?;
-        }
         let mut conn = Conn::new(link, self.opts.timeout)?;
         {
             let mut c = self.handle.lock();
@@ -991,10 +993,28 @@ impl Folder {
             self.publish(acts.len() + changing.len());
             return Ok(began.elapsed());
         }
+        let mut ready: Vec<bool> = acts
+            .iter()
+            .map(|a| self.stable(&a.path, now, host_now))
+            .collect();
+        // a file takes its directories along: made without a note, they would come back when
+        // somebody deletes them
+        let mut above: HashSet<(Side, &str)> = HashSet::new();
+        for (a, _) in acts.iter().zip(&ready).filter(|(_, r)| **r) {
+            let mut p = split(&a.path).0;
+            while a.new.is_some() && !p.is_empty() && above.insert((a.side, p)) {
+                p = split(p).0;
+            }
+        }
+        for (a, r) in acts.iter().zip(&mut ready) {
+            let made = a.new == Some(Key::Dir) && a.old.is_none();
+            *r |= made && above.contains(&(a.side, a.path.as_str()));
+        }
         let ready: Vec<Act> = acts
             .iter()
-            .filter(|a| self.stable(&a.path, now, host_now))
-            .cloned()
+            .zip(ready)
+            .filter(|(_, r)| *r)
+            .map(|(a, _)| a.clone())
             .collect();
         self.done.clear();
         let decided = began.elapsed();
@@ -1037,6 +1057,16 @@ impl Folder {
             self.next_due = Some(self.next_due.map_or(t, |d| d.min(t)));
         }
         let pending = left.len() + changing.len();
+        // What was written has been in no listing yet. Whoever deletes it before the next one
+        // changes nothing in the listings, so it is compared once more.
+        if let Some(c) = &mut self.changed {
+            c.extend(self.done.iter().cloned());
+        }
+        if !self.done.is_empty() {
+            self.next_due = Some(now);
+        }
+        // nor is it said to be the same before that
+        let pending = pending + self.done.len();
         self.dirty = pending > 0;
         self.answered(&acts);
         self.publish(pending);
