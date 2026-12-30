@@ -869,6 +869,18 @@ fn wires_and_ready_wait_for_both_ends_of_both_wires() {
     *late.lock().unwrap() = usize::MAX;
     says(&svc.wires(), "the gw VM is not connected to it");
     says(&svc.ready(), "the gw VM is not connected to it");
+    // and `up` starts and stops nothing for it: the work in the containers goes on
+    let n = f.calls().len();
+    assert!(all(&svc.up().unwrap(), VmState::Running));
+    let c = f.calls()[n..].to_vec();
+    assert!(
+        !c.iter()
+            .any(|c| c.starts_with("start") || c.contains("poweroff")),
+        "{c:?}"
+    );
+    for p in ["gw", "zone", "relay-a", "relay-b"] {
+        assert!(f.proc(p).lock().unwrap().exited.is_none(), "{p}");
+    }
     *late.lock().unwrap() = 0;
     *zone_off.lock().unwrap() = true;
     says(&svc.wires(), "the zone VM is not connected to it");

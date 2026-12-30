@@ -168,6 +168,9 @@ fn rules_then_wait(
     (code, st)
 }
 
+/// What `up` does unless [`all_run`]; then it only waits.
+const STARTS_BOTH: &str = "it starts both VMs again, what runs in the containers ends";
+
 /// Both VMs and both relays: what is missing may still come.
 fn all_run(st: &Status) -> bool {
     st.vms.iter().all(|v| v.state == VmState::Running) && st.wires.iter().all(|w| w.relay)
@@ -239,9 +242,14 @@ fn call(
             .map(Some)
             .map_err(|e| format!("bad answer from the daemon: {e}"));
     }
-    Err(serde_json::from_slice::<ErrorBody>(&body)
+    let e = serde_json::from_slice::<ErrorBody>(&body)
         .map(|b| b.error)
-        .unwrap_or_else(|_| format!("the daemon answered {code}")))
+        .unwrap_or_else(|_| format!("the daemon answered {code}"));
+    Err(match code {
+        // it was started by an older sekimore-vm
+        404 => format!("{e}. The daemon is an older one: down, then up, brings the new daemon"),
+        _ => e,
+    })
 }
 
 fn start_daemon(paths: &Paths) -> Result<(), String> {
@@ -296,7 +304,7 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
                 if all_run(&st) {
                     format!("the VMs run, but not all in them does: {but}. Run up again to wait longer, or down and up")
                 } else {
-                    format!("{but}. Run up again")
+                    format!("{but}. Run up again: {STARTS_BOTH}")
                 },
             )
         }
@@ -330,7 +338,7 @@ fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {
                 if all_run(&st) {
                     format!("{but}. Run sekimore-vm up to wait once more")
                 } else {
-                    format!("{but}. Run sekimore-vm up")
+                    format!("{but}. Run sekimore-vm up: {STARTS_BOTH}")
                 },
             )
         }
