@@ -15,6 +15,7 @@ Work in progress.
 | `crates/approve` | the person's approval of a project's rules: key, approved copies, review. The CLI links it, the daemon does not; an orchestrator takes it over |
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
 | `crates/proto` | wire formats: the cable's frames, the control channel |
+| `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream; not joined to the daemon yet |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
@@ -75,17 +76,22 @@ Do not put it in a folder a zone can write to. On macOS and Linux a key that oth
 
 ### Sizes
 
-The zone VM gets half of the computer's memory (32 GiB at most), all CPUs but two, and a disk that may
-grow to 160 GiB (two fifths of a smaller computer's disk). Most of it is the sandbox's. `status` shows it,
+The zone VM gets half of the computer's memory (32 GiB at most; three eighths of less than 24 GiB), all
+CPUs but two, and a disk that may grow to 160 GiB (less on a small disk: two fifths of it, and half of what
+is free when the VM first starts, at most). Most of it is the sandbox's. `status` shows it,
 `status -v` with the containers' parts.
 
 | Memory of the computer | zone VM | sandbox | trusted |
 |---|---|---|---|
-| 16 GiB | 8 GiB | 6.3 GiB | 1.1 GiB |
-| 32 GiB | 16 GiB | 13.3 GiB | 1.6 GiB |
-| 64 GiB | 32 GiB | 28.3 GiB | 2.6 GiB |
+| 16 GiB | 6 GiB | 4.0 GiB | 0.9 GiB |
+| 32 GiB | 16 GiB | 13.2 GiB | 1.5 GiB |
+| 64 GiB | 32 GiB | 27.9 GiB | 2.5 GiB |
 
-The gw VM has 2 GiB more. Of 160 GiB of disk, sandbox may use 84, `/work` 52, trusted 16.
+The gw VM has 2 GiB more. Of 160 GiB of disk, sandbox may use 83, `/work` 51, trusted 16.
+
+**The computer gets the memory back only at `down`.** What the VM has used once stays with it, also when
+the work in it is over. If you need more of it for other programs, give the VM less: `memory` below.
+
 Other sizes go into the settings file; what you leave out is worked out from the rest:
 
 ```toml
@@ -101,12 +107,14 @@ cpus = 6
 disk = "150G"         # its root, home and nested containers
 ```
 
-- `up` returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
+- `up` puts the approved rules in force first and returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
   VMs keep running.
 - They count from the zone VM's next start (`down`, then `up`). An existing disk grows, nothing in it is lost.
 - A disk does not shrink: `up` refuses a smaller one and starts nothing.
 - The disk is a sparse file and takes space only as it fills. When the computer itself has little left,
   `up` and `status` say so.
+- A backup or copy program that does not know sparse files writes the disk's full size, up to 160 GiB: leave
+  the VMs' disks out of the backup.
 - The containers' parts always fit in the VM together with what it needs itself: a container that uses all
   of its own cannot take the other's.
 

@@ -20,7 +20,8 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_RESTART_GW, PATH_STATUS, PATH_UP,
+    ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_READY, PATH_RESTART_GW, PATH_STATUS,
+    PATH_UP,
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
@@ -254,11 +255,26 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
             return fail("up", e);
         }
     }
-    // the boot waits up to 300s for the control channels, 240s for the sizes, 180s for the
-    // containers; a failed one adds the shutdown
-    match call(paths, "POST", PATH_UP, Duration::from_secs(840)) {
+    // the boot waits up to 300s for the control channels, 240s for the sizes; a failed one adds the
+    // shutdown
+    match call(paths, "POST", PATH_UP, Duration::from_secs(660)) {
         Ok(Some(st)) => {
-            let code = with_rules("up", paths, &st, o);
+            // the rules first: nobody in a container can delay them, and an interrupted wait
+            // leaves them in force
+            let rules = approve::again(paths);
+            let (st, late) = match call(paths, "POST", PATH_READY, Duration::from_secs(200)) {
+                Ok(Some(st)) => (st, None),
+                Ok(None) => (st, Some("the daemon went away".to_string())),
+                Err(e) => (st, Some(e)),
+            };
+            print(&st, Some(&approve::look(paths, Some(&st))), o);
+            let code = match rules {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail("up", e),
+            };
+            if let Some(e) = late {
+                return fail("up", format!("the containers were not asked: {e}"));
+            }
             if st.not_ready.is_empty() {
                 return code;
             }

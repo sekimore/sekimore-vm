@@ -2,21 +2,24 @@
 # daemon sends it over the control channel at the end of each `up`, with LIMIT=<seconds> before it.
 # Ready: systemd in the container has finished its start (one failed unit does not count) and eth0
 # has its default route. Prints "waits <container> <why>" for one that is not after LIMIT.
+# The container's root decides what the programs in it print and when they end: little of it is read,
+# and each has 10 s. Each container is asked by itself, so that one cannot use up the other's time.
 [ -f /etc/sekivm/disk.env ] || exit 0
 end=$(($(date +%s) + LIMIT))
-one() { tr '\n' ' ' | cut -c1-160; }
+some() { timeout -k 1 10 "$@" 2>&1 </dev/null | head -c 200 | tr -c '[:print:]' ' '; }
 why() {
-  s=$(timeout 10 incus exec "$1" -- systemctl is-system-running 2>&1 </dev/null)
+  s=$(some incus exec "$1" -- systemctl is-system-running)
   case $s in
-  running | degraded) ;;
-  *) echo "is not up: $(echo "$s" | one)($(timeout 10 incus list "^$1\$" -c s -f csv 2>&1 </dev/null | one))"; return ;;
+  'running ' | 'degraded ') ;;
+  *) echo "is not up: $s($(some incus list "^$1\$" -c s -f csv))"; return ;;
   esac
-  [ -n "$(timeout 10 incus exec "$1" -- ip -4 route show default 2>/dev/null </dev/null)" ] || echo "has no network"
+  case $(some incus exec "$1" -- ip -4 route show default) in default*) ;; *) echo "has no network" ;; esac
 }
 for c in sandbox trusted; do
   while w=$(why "$c"); [ -n "$w" ]; do
     if [ "$(date +%s)" -ge "$end" ]; then echo "waits $c $w"; break; fi
     sleep 0.5
-  done
+  done &
 done
+wait
 exit 0

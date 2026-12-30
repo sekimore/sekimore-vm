@@ -156,6 +156,7 @@ _r=$(svm approve accept --withdraw); _c=$?; _s=$(svm status); _t=$(ap_tenants); 
 row rules.withdraw "$(verdict_of $?)" "withdrawn: $_r; the gateway: $_t; status: $_s; $_n"
 
 _o=$(gw own-rules 60)
+rm -f "$AP_DIR/settings.toml" # an older build in a later run cannot read [vm]
 SEKIMORE_VM_CONFIG=$AP_WAS_CONFIG
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
 ok23 "$_h"; row rules.back "$(verdict_of $?)" "the image's own rules again: sandbox reaches https://$ALLOW/: $_h; gateway.yml $_o"

@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 
 pub const PATH_STATUS: &str = "/v1/status";
 pub const PATH_UP: &str = "/v1/up";
+/// Waits until the containers can be used, or its time limit is over.
+pub const PATH_READY: &str = "/v1/ready";
 pub const PATH_DOWN: &str = "/v1/down";
 pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
 pub const PATH_GATEWAY: &str = "/v1/vms/gw/gateway";
@@ -124,7 +126,7 @@ pub struct Status {
     /// reached). Some are from inside the zone VM.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// In the answer to `up` only: the containers that could not be used within its time limit,
+    /// In the answer to [`PATH_READY`] only: the containers that could not be used within its time limit,
     /// each with why. The VMs run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_ready: Vec<String>,

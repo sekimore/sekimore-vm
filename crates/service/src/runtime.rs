@@ -26,7 +26,7 @@ use crate::state::{next, Event};
 /// Incus's start, the containers' start, then pools that grow while their files move.
 const SIZES_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// For both containers together, after the zone VM answers.
+/// For each container, from the request on.
 const READY_LIMIT: Duration = Duration::from_secs(120);
 /// The script's last look at each container comes on top.
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
@@ -52,6 +52,8 @@ mod gateway;
 pub trait Api: Send + Sync {
     fn status(&self) -> Status;
     fn up(&self) -> Result<Status, ApiError>;
+    /// Waits until the containers can be used; one that cannot in time is in `not_ready`.
+    fn ready(&self) -> Status;
     fn down(&self) -> Result<Status, ApiError>;
     /// Powers `vm` off when it runs and boots it again. The other VM and the relays keep
     /// running, so it needs them up.
@@ -258,7 +260,9 @@ impl<H: Host> Service<H> {
         {
             let mut g = self.lock();
             for i in 0..g.vms.len() {
-                let p = self.host.start_vm(&verified, &g.vms[i].spec)?;
+                let spec = &g.vms[i].spec;
+                let direct = self.host.prepare_boot(spec)?;
+                let p = self.host.start_vm(&verified, spec, direct)?;
                 g.vms[i].proc = Some(p);
             }
             g.verified = Some(verified);
@@ -542,8 +546,8 @@ impl<H: Host> Service<H> {
             i
         };
         let spec = self.lock().vms[i].spec.clone();
-        // a VM that could not boot again is left running
-        self.host.check_boot(&spec).map_err(|e| (false, e))?;
+        // a VM whose next boot cannot be prepared is left running
+        let direct = self.host.prepare_boot(&spec).map_err(|e| (false, e))?;
         self.stop_one(i);
         // the VMM that just exited may still hold the VM (vfkit's disk lock)
         self.host.wait_free(&spec).map_err(|e| (true, e))?;
@@ -565,7 +569,7 @@ impl<H: Host> Service<H> {
             };
             let p = self
                 .host
-                .start_vm(verified, &v.spec)
+                .start_vm(verified, &v.spec, direct)
                 .map_err(|e| (true, e))?;
             v.proc = Some(p);
         }
@@ -677,7 +681,7 @@ impl<H: Host> Api for Service<H> {
             if relays_up && g.vms.iter().all(|v| v.state == VmState::Running) {
                 g.phase = Phase::Idle;
                 drop(g);
-                return Ok(self.when_ready());
+                return Ok(self.status());
             }
             let leftovers =
                 g.vms.iter().any(|v| v.proc.is_some()) || g.relays.iter().any(|r| r.is_some());
@@ -708,7 +712,11 @@ impl<H: Host> Api for Service<H> {
             self.tear_down(false);
         }
         drop(_release);
-        r.map(|_| self.when_ready()).map_err(ApiError::Failed)
+        r.map(|_| self.status()).map_err(ApiError::Failed)
+    }
+
+    fn ready(&self) -> Status {
+        self.when_ready()
     }
 
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {

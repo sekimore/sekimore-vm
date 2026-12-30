@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # sekimore-vm acceptance, slice 2 on macOS (Issue #79): the gw VM image with sekimore-gw and the
 # zone VM image with Incus, on Apple silicon. The rows are accept-gw.ps1's (Windows), named alike;
-# README.md says which of those are not here yet.
+# a row that has no counterpart here is INFO and says why.
 #
 #   bash test/accept/accept-gw.sh [--reprovision] [--images-only] [--remove-disks] [--work DIR] [--results DIR]
 #
@@ -9,7 +9,7 @@
 # image/zone/provision.sh), in Debian's arm64 image, by the pinned vfkit. Its own disks (vm-gw/ in
 # the work folder), so slice 1b's stay as they are; --remove-disks removes them at the end. --images-only
 # stops when they are made.
-# The environment variables are accept.sh's.
+# The environment variables are accept.sh's, and RESTART_ROUNDS (3). See README.md.
 #
 # macOS bash 3.2 and BSD tools. Needs python3.
 # Guest commands are single-quoted on purpose (they expand in the guest); lists of words are split
@@ -38,6 +38,7 @@ done
 SELF=accept-gw.sh
 TITLE="sekimore-vm slice 2: the gw and zone VM images on macOS (Issue #79)"
 PROVISION_TIMEOUT=${PROVISION_TIMEOUT:-2400}
+RESTART_ROUNDS=${RESTART_ROUNDS:-3}
 VMS="gw zone"
 DISKS=$WORK/vm-gw
 # allowed on both wires; the trusted-only name on wire b only; the denied name on neither
@@ -64,7 +65,16 @@ WA="python3 $GUEST/wire-attack.py"   # in the gw VM; the zone's side is zone.sh 
 . "$HERE/lib.sh"
 # shellcheck source=SCRIPTDIR/boot.sh
 . "$HERE/boot.sh"
+# shellcheck source=SCRIPTDIR/deny.sh
+. "$HERE/deny.sh"
+# shellcheck source=SCRIPTDIR/by-hand.sh
+. "$HERE/by-hand.sh"
 
+now() { "$PY" -c 'import time; print("%.3f" % time.time())'; }
+calc() { awk "BEGIN { printf \"%.${2:-1}f\", $1 }"; }
+holds() { awk "BEGIN { exit !($1) }"; }
+num() { case $1 in ''|*[!0-9.]*|*.*.*) return 1 ;; esac; }
+median() { printf '%s\n' "$@" | sort -n | awk '{ v[NR] = $1 } END { if (NR == 0) print 0; else if (NR % 2) print v[(NR + 1) / 2]; else print (v[NR / 2] + v[NR / 2 + 1]) / 2 }'; }
 oneline() { tr -d '\r' | tr '\n' ',' | sed 's/,$//; s/,/, /g'; }
 verdict_of() { if [ "$1" = 0 ]; then echo PASS; else echo FAIL; fi; }
 
@@ -133,7 +143,7 @@ zones_rows() {
 at_finish() { [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"; }
 
 assert_host
-row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only); not here yet (Issue #79): gw.boot.held, .mismatch, .uefi, .no-modules, .time.*, gw.restart.*, zones.wire.gw-restart, gw.systemd.boot, zones.a.after-restart, gw.records.restart"
+row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only)"
 init_kit
 GW_PIN=$REPO/third_party/sekimore-gw/pin.json
 GW_COMMIT=$(pin_get "$GW_PIN" 'p["commit"]')
@@ -366,9 +376,6 @@ systemd_row() { # step what
 }
 systemd_row gw.systemd 'sekimore-gw.service under systemd with its SystemCallFilter (seccomp mode 2), NoNewPrivileges, both tenants up at boot, no restart, no EPERM in its log'
 
-_h=$(boot_how)
-is_boot direct "$_h"; row gw.boot "$(verdict_of $?)" "the gw VM booted the image's kernel directly, by the status and by the guest's own command line and uname, with that kernel's modules on its disk: $_h"
-
 # --- DNS and egress per wire ----------------------------------------------------------------------
 row zone.routes INFO "$(zn setup)"
 _d=$(zn "dns $GA $ALLOW"); IP=$(first_ip "$_d")
@@ -403,6 +410,8 @@ rec() { ex gw "bash $GUEST/records.sh $1" 20; }
 _v=$(rec api)
 [[ $_v == *'"approval_schema"'* && $_v == *'"rules_schema"'* ]]
 row gw.api.version "$(verdict_of $?)" "GET /v1/version on the unix socket in the gw VM: $_v"
+_v=$(rec change); _re='^\{"error":.* 409$'
+[[ $_v =~ $_re ]]; row gw.api.standalone "$(verdict_of $?)" "gateway.yml is standalone: a change over the API is refused: $_v"
 _s=$(rec "seen sandbox $ALLOW $DENIED"); _st=$(rec state)
 [ "$(kv "$_s" allowed-dns)" = 1 ] && [ "$(kv "$_s" allowed-tls)" = 1 ] && [ "$(kv "$_s" refused)" -ge 1 ] && [[ $_st == *'"state": "ok"'* ]]
 row gw.records "$(verdict_of $?)" "sandbox's records have $ALLOW as allowed (asked for and connected to) and $DENIED as refused: $_s; $_st"
@@ -410,6 +419,7 @@ _r=$(rec room)
 _ok=1; [[ $_r =~ ^limit=([0-9]+)\ used=([0-9]+)\ free=([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ] \
   && [ "${BASH_REMATCH[3]}" -ge $((512 + BASH_REMATCH[1] - BASH_REMATCH[2])) ] && _ok=0
 row gw.records.room "$(verdict_of $_ok)" "the records at their bound leave the gw VM's disk 512 MiB or more (MiB): $_r"
+_mark=$(rec mark)
 
 # --- the wire guard: attacks from the zone side of wire a, judged at the sandbox tenant -------------
 _s=$(gw 'sysctls sandbox' | sed 's/ *$//')
@@ -503,11 +513,84 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
 # shellcheck source=SCRIPTDIR/approve.sh
 . "$HERE/approve.sh"
 
+deny_rows
+boot_rows
+
+# --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ---------
+TOTALS='' NT=0
+WA0=$(zn "wire $SB"); WB0=$(zn "wire $TR")
+for round in $(seq "$RESTART_ROUNDS"); do
+  zn "watch $SB $ALLOW $IP" >/dev/null
+  sleep 2
+  u0=$(ex zone 'date +%s.%N' 10)
+  num "$u0" || { row "gw.restart.$round" FAIL "no time from the zone VM: $u0"; break; }
+  _p=$(vm_get gw pid)
+  [ -n "$_p" ] || { row "gw.restart.$round" FAIL 'no pid of the gw VM in status'; break; }
+  tA=$(now)
+  ex gw 'systemctl poweroff' 10 >/dev/null
+  _gone=no
+  for _i in $(seq 600); do kill -0 "$_p" 2>/dev/null || { _gone=yes; break; }; sleep 0.1; done
+  tB=$(now)
+  _r=$(svm restart gw); _c=$?
+  tC=$(now)
+  exitS=$(calc "$tB - $tA" 3)
+  # The outage is the one over the gw VM's exit: the first up after the exit, and the down before it,
+  # which must come after the poweroff. A single request that failed earlier (the host slow to
+  # answer) is not it. A request under way at the exit takes up to 3 s to fail.
+  _res=; _end=$(( $(date +%s) + 120 ))
+  while [ "$(date +%s)" -lt "$_end" ]; do
+    _reach=$(zn "reach $SB" 10)
+    _res=$(echo "$_reach" | awk -v e="$(calc "$u0 + $exitS" 3)" '$1 == "down" { d = $2 } $1 == "up" { if ($2 > e) { printf "%.3f %.3f %d", d, $2, b; exit } b++ }')
+    [ -n "$_res" ] && break
+    sleep 0.5
+  done
+  zn "unwatch $SB" >/dev/null
+  read -r _down _up _blips <<X
+$_res
+X
+  if [ $_gone = yes ] && [ $_c = 0 ] && [ -n "$_res" ] && holds "$_down >= $u0 - 0.5"; then
+    _t=$(calc "$_up - $u0" 2); TOTALS="$TOTALS $_t"; NT=$((NT + 1))
+    row "gw.restart.$round" INFO "$(calc "$_t")s from the poweroff until sandbox reached https://$ALLOW/ again: vfkit exited after $(calc "$exitS")s (looked for every 0.1 s), sandbox reached it $(calc "$_t - $exitS")s after the boot started; sekimore-vm restart gw returned after $(calc "$tC - $tB")s; requests that failed before the outage: $_blips"
+  else
+    row "gw.restart.$round" FAIL "vfkit gone: $_gone (${exitS}s); restart exit $_c: $(echo "$_r" | oneline); sandbox's watch: '$(echo "$_reach" | oneline)'; the zone VM's clock at the poweroff $u0"
+  fi
+done
+if [ $NT -gt 0 ]; then row gw.restart.time INFO "median $(calc "$(median $TOTALS)")s over $NT rounds ($(for t in $TOTALS; do calc "$t"; echo s; done | oneline)); target about 5 s (Issue #62)"
+else row gw.restart.time FAIL 'no round measured'; fi
+# the zone side of those restarts: the relays kept its connections, nothing in the containers changed
+WA1=$(zn "wire $SB"); WB1=$(zn "wire $TR")
+same_wire() {
+  [ "$(kv "$2" state)" = connected ] && [[ $(kv "$1" fwd-pid) == [1-9]* && $(kv "$1" connects) == [1-9]* ]] \
+    && [ "$(kv "$1" fwd-pid) $(kv "$1" connects) $(kv "$1" eth0)" = "$(kv "$2" fwd-pid) $(kv "$2" connects) $(kv "$2" eth0)" ] \
+    && [[ $(kv "$1" eth0) == *' 10.100.'[12]'.2/24 default via '* ]]
+}
+same_wire "$WA0" "$WA1" && same_wire "$WB0" "$WB1" && [ $NT = "$RESTART_ROUNDS" ]
+row zones.wire.gw-restart "$(verdict_of $?)" "after $NT restarts of the gw VM each forwarder of the zone VM is the same process on the same connection (connects), and eth0 the same: sandbox $WA0 -> $WA1; trusted $WB0 -> $WB1"
+# after the VM restarts: a fresh boot of the gateway, its tenants created anew
+systemd_row gw.systemd.boot 'after the gw VM restarts, the service again under systemd'
+_h=$(https $SB)
+ok23 "$_h"; row zones.a.after-restart "$(verdict_of $?)" "sandbox reaches https://$ALLOW/ after the restarts: $_h"
+_m=$(rec mark)
+_re='^manage=[0-9a-f]{16} first=[0-9a-f]{16} dns=[0-9a-f]{16} conn=[0-9a-f]{16} source=tenant/sandbox\.[A-Za-z0-9_]+$'
+[[ $_m =~ $_re ]] && [ "$_m" = "$_mark" ]
+row gw.records.restart "$(verdict_of $?)" "after the gw VM restarted, the first records are the same, sandbox's under the same source: $_mark -> $_m; $(rec state)"
+
+# --- a panic of the gw VM's kernel: OpenVMM ends then, vfkit boots the VM again under the same pid ----
+_p=$(vm_get gw pid); _i0=$(ex gw 'cat /proc/sys/kernel/random/boot_id')
+zn "watch $SB $ALLOW $IP" >/dev/null; sleep 2
+_t=$(now)
+ex gw 'sync; echo c > /proc/sysrq-trigger' 5 >/dev/null
+_i1=; for _i in $(seq 60); do _i1=$(ex gw 'cat /proc/sys/kernel/random/boot_id' 5) && [ "$_i1" != "$_i0" ] && break; sleep 0.5; done
+_reach=; for _i in $(seq 60); do _reach=$(zn "reach $SB" 10 | awk '{ print $1 }' | oneline); [[ $_reach == *'down, up' ]] && break; sleep 0.5; done
+_secs=$(calc "$(now) - $_t"); zn "unwatch $SB" >/dev/null
+_p1=$(vm_get gw pid); _h=$(boot_how)
+[ "$_p1" = "$_p" ] && [ "${#_i1}" = 36 ] && [ "$_i1" != "$_i0" ] && [[ $_reach == *'down, up' ]] && is_boot direct "$_h"
+row gw.panic "$(verdict_of $?)" "a kernel panic in the gw VM: vfkit boots it again in place (pid $_p, then $_p1; boot $_i0, then $_i1; $_h); sandbox's https meanwhile: ${_reach:-never down}, ${_secs}s in all, by the image's own rules"
+
 _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])")
 [ "$_b" = 0 ]; row relay.bad-frames "$(verdict_of $?)" "malformed frames on both wires: ${_b:-?}"
 
 # --- the zone VM boots again from its disk: the containers come back on their wires by themselves ----
-WA1=$(zn "wire $SB"); WB1=$(zn "wire $TR")
 _r=$(svm down); _c=$?
 t0=$(date +%s)
 if _r2=$(svm up); then _rd=$(zn ready 110); else _rd="up: $_r2"; fi
@@ -528,6 +611,9 @@ _l=$(wait_gone 30 $_b)
 # the daemon, two vfkit, gvproxy and their guards at least: fewer means the process match is broken
 [ $_c = 0 ] && [ -z "$_l" ] && [ "$_n" -ge 7 ]
 row down "$(verdict_of $?)" "down exit $_c; $_n processes before (daemon, guards, vfkit, gvproxy), left: ${_l:-none}"
+_l=$(boot_copies)
+[ -z "$_l" ]; row gw.boot.copies.gone "$(verdict_of $?)" "after down no copy of a kernel or initrd is left in exe/: ${_l:-none}"
+by_hand_rows
 
 # with the VMs down: starts them again from a copy of the disks
 # shellcheck source=SCRIPTDIR/sizes.sh

@@ -1,6 +1,6 @@
 # The acceptance's sizes: those of the images, so that the rows fill disks and memory quickly.
 [vm]
-memory = "2G"
+memory = "2560M"
 cpus = 2
 disk = "20G"
 work = "4G"

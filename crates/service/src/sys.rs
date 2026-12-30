@@ -51,6 +51,7 @@ pub fn computer(on: &Path) -> io::Result<crate::sizes::Computer> {
         memory: memory()?.div_ceil(1 << 30) * 1024,
         cpus: std::thread::available_parallelism()?.get() as u32,
         disk: space(existing(on))?.0 >> 20,
+        free: free_mib(on)?,
     })
 }
 

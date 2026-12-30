@@ -23,6 +23,11 @@
 #   zone.sh load <MiB>                  in sandbox, like a large build: a process that fills that much
 #                                       memory and holds it for 10 s, then a file of the same size (6 GiB
 #                                       at most) written and read, and removed
+#   zone.sh full                        both containers at their memory limits at the same time for 15 s,
+#                                       then over them: "ok <figures>" when each was stopped by its own
+#                                       limit and the VM as a whole never ran out, or "fail <figures>"
+#   zone.sh get <src> <url> [<name>:<port>:<ip>]   curl <url>, that name at that address, no
+#                                       certificate check: "ok <code> <start of the page>" or "fail <why>"
 #   zone.sh attack <args...>            wire-attack.py <args...> as root in sandbox (its eth0 is wire a)
 #   zone.sh attack-v6 on                sandbox's eth0 for the IPv6 attacks: IPv6 on, no RA, no DAD
 #   zone.sh mac-ping <mac> <own mac> <gw>   sandbox's eth0 at another MAC, ping, and back: ping's exit
@@ -121,6 +126,37 @@ b = [bytes([i % 251 + 1]) * (64 << 20) for i in range(int(sys.argv[1]) // 64)]
 time.sleep(10)' "$2" </dev/null 2>&1 | tail -n 1
     incus exec sandbox -- sh -c 'dd if=/dev/urandom of=/root/load bs=1M count="$1" 2>/dev/null; cat /root/load > /dev/null; rm /root/load' sh "$f" </dev/null 2>&1 | tail -n 1
     echo loaded
+    ;;
+  full)
+    ooms() { journalctl -k -b -q -o cat --no-pager | grep -c 'constraint=CONSTRAINT_NONE'; }
+    n0=$(ooms); rm -f /run/sekivm-full-*
+    for c in sandbox trusted; do
+      incus exec "$c" -- python3 -c 'import time
+g = "/sys/fs/cgroup/memory."
+b = []
+def left(): return int(open(g + "max").read()) - int(open(g + "current").read())
+end = time.time() + 120
+while left() > 96 << 20 and time.time() < end: b.append(b"x" * (16 << 20))
+print("full", flush=True)
+time.sleep(15)
+while True: b.append(b"x" * (16 << 20))' </dev/null > "/run/sekivm-full-$c" 2>&1 &
+      if [ "$c" = sandbox ]; then ps=$!; else pt=$!; fi
+    done
+    low=999999
+    while kill -0 "$ps" 2>/dev/null || kill -0 "$pt" 2>/dev/null; do
+      a=$(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo); [ "$a" -ge "$low" ] || low=$a
+      [ "$SECONDS" -lt 280 ] || break
+      sleep 0.2
+    done
+    wait "$ps"; a=$?; wait "$pt"; b=$?
+    n=$(($(ooms) - n0)) f=$(cat /run/sekivm-full-sandbox /run/sekivm-full-trusted | grep -c '^full')
+    d="both were full: $f of 2, ended with $a and $b (137: killed), least available to the VM $low MiB, out of memory in the VM as a whole: $n"
+    if [ "$f/$a/$b/$n" = 2/137/137/0 ]; then echo "ok $d"; else echo "fail $d"; fi
+    ;;
+  get)
+    extra=(); [ -n "${4:-}" ] && extra=(--resolve "$4")
+    o=$(incus exec "$(ct "$2")" -- curl -sSk -m 10 "${extra[@]}" -w '\n%{http_code}' "$3" 2>&1 | tr -d '\0'; exit "${PIPESTATUS[0]}"); rc=$?
+    if [ "$rc" = 0 ]; then echo "ok $(echo "$o" | tail -n 1) $(echo "$o" | sed '$d' | one | cut -c1-60)"; else echo "fail curl exit $rc: $(echo "$o" | one | cut -c1-160)"; fi
     ;;
   attack)
     shift

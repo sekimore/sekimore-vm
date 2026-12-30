@@ -4,6 +4,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use sekimore_vm_vmm::boot::Direct;
+
 #[derive(Default)]
 struct ProcState {
     exited: Option<i32>,
@@ -83,7 +85,7 @@ struct World {
     never_ctl: bool,
     /// the gw VM boots this kernel directly
     gw_kernel: Option<String>,
-    /// the boot files are not the pinned ones
+    /// the boot files are not the pinned ones, or could not be copied
     boot_error: Option<String>,
     /// starting this VM kills the other one's process (it dies during a restart)
     kills_other_on_start: Option<String>,
@@ -191,7 +193,7 @@ impl Host for Fake {
             console: format!("{vm}.log").into(),
         }
     }
-    fn start_vm(&self, _: &Verified, spec: &VmSpec) -> Result<Proc, String> {
+    fn start_vm(&self, _: &Verified, spec: &VmSpec, _: Option<Direct>) -> Result<Proc, String> {
         self.w().calls.push(format!("start {}", spec.name));
         if spec.mem != "2G" {
             let l = format!("with {} {}", spec.mem, spec.cpus);
@@ -203,9 +205,9 @@ impl Host for Fake {
         }
         Ok(self.add_proc(&spec.name))
     }
-    fn check_boot(&self, spec: &VmSpec) -> Result<(), String> {
-        self.w().calls.push(format!("check {}", spec.name));
-        self.w().boot_error.clone().map_or(Ok(()), Err)
+    fn prepare_boot(&self, spec: &VmSpec) -> Result<Option<Direct>, String> {
+        self.w().calls.push(format!("prepare {}", spec.name));
+        self.w().boot_error.clone().map_or(Ok(None), Err)
     }
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
         self.w().calls.push(format!("relay {}", w.name));
@@ -320,7 +322,7 @@ fn up_checks_the_pin_clears_starts_relays_then_vms_and_waits_for_ctl() {
     let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
     assert!(pos("verify") < pos("wait gw") && pos("wait zone") < pos("clean"));
     assert!(pos("clean") < pos("relay a") && pos("relay b") < pos("start gw"));
-    assert!(pos("start gw") < pos("start zone"));
+    assert!(pos("start gw") < pos("start zone") && pos("clean") < pos("prepare gw"));
     assert!(!svc.exit_requested());
 }
 
@@ -544,6 +546,7 @@ fn restart_boots_the_gw_vm_again_and_leaves_the_zone_and_the_relays() {
     assert!(f.proc("relay-a").lock().unwrap().exited.is_none());
     let c = &f.calls()[n..];
     let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
+    assert!(pos("prepare gw") < pos("exec gw systemctl poweroff"));
     assert!(pos("exec gw systemctl poweroff") < pos("clean gw"));
     assert!(pos("clean gw") < pos("start gw"));
     assert!(
@@ -676,7 +679,7 @@ fn a_direct_boot_that_ends_or_never_answers_names_the_kernel() {
 }
 
 #[test]
-fn a_restart_with_changed_boot_files_is_refused_and_leaves_the_vm_running() {
+fn a_restart_whose_boot_cannot_be_prepared_is_refused_and_leaves_the_vm_running() {
     let f = Fake::new(|_| {});
     let svc = Service::new(f.clone(), fast());
     svc.up().unwrap();
@@ -765,7 +768,7 @@ fn containers_without_their_limits_do_not_run() {
 }
 
 #[test]
-fn up_waits_for_the_containers_each_time_and_keeps_the_vms_when_one_is_late() {
+fn ready_waits_for_the_containers_and_keeps_the_vms_when_one_is_late() {
     let f = Fake::new(|w| {
         w.sizes = Some(Ok(sizes_of(8192)));
         w.ready = Some(Ok((
@@ -774,22 +777,25 @@ fn up_waits_for_the_containers_each_time_and_keeps_the_vms_when_one_is_late() {
         )));
     });
     let svc = Service::new(f.clone(), fast());
-    let st = svc.up().unwrap();
+    // up itself does not wait: the rules come first
+    assert!(svc.up().unwrap().not_ready.is_empty());
+    assert!(!f.calls().iter().any(|c| c == "ready zone"));
+    let st = svc.ready();
     assert!(all(&st, VmState::Running));
     assert_eq!(st.not_ready, ["trusted is not up: starting (RUNNING)"]);
     let calls = f.calls();
     let sizes = calls.iter().position(|c| c.starts_with("sizes ")).unwrap();
     let ready = calls.iter().position(|c| c == "ready zone").unwrap();
     assert!(sizes < ready, "{calls:?}");
-    // a second up starts nothing, and asks again
+    // asked again, it looks again
     f.w().ready = None;
-    assert!(svc.up().unwrap().not_ready.is_empty());
+    assert!(svc.ready().not_ready.is_empty());
     let calls = f.calls();
     assert_eq!(calls.iter().filter(|c| *c == "ready zone").count(), 2);
     assert_eq!(calls.iter().filter(|c| *c == "start zone").count(), 1);
     // no answer is not "ready"
     f.w().ready = Some(Err("timed out".into()));
-    let st = svc.up().unwrap();
+    let st = svc.ready();
     assert_eq!(st.not_ready, ["the containers were not asked: timed out"]);
     assert!(all(&svc.status(), VmState::Running));
 }

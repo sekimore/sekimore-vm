@@ -29,6 +29,7 @@ struct World {
     broken: Option<&'static str>,
     /// What `up` answers of the containers.
     not_ready: Vec<String>,
+    applied_at_ready: usize,
 }
 
 impl World {
@@ -91,7 +92,10 @@ impl World {
         let vm = |n: &str| json!({"name": n, "state": "running", "ctl": true, "disk": "d", "console": "c"});
         match path {
             "/v1/status" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
-            "/v1/up" => {
+            "/v1/up" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
+            "/v1/ready" => {
+                // the rules do not wait for a container
+                self.applied_at_ready = self.applied.len();
                 json!({"vms": [vm("gw"), vm("zone")], "wires": [], "not_ready": self.not_ready})
             }
             "/v1/vms/gw/gateway" => {
@@ -134,6 +138,7 @@ impl Host {
                 "held_back": [], "approved_error": null}),
             turn: 0,
             not_ready: vec![],
+            applied_at_ready: 0,
             applied: vec![],
             checks: vec![],
             broken: None,
@@ -635,6 +640,9 @@ fn up_says_which_container_is_late_after_it_put_the_rules_in_force() {
         out.contains("zone  running") && out.contains("in force\n"),
         "{out}"
     );
+    let applied = h.applied();
+    assert!(applied > 0);
+    assert_eq!(h.world.lock().unwrap().applied_at_ready, applied);
     h.world.lock().unwrap().not_ready.clear();
     assert_eq!(h.run(&["up"]).0, 0);
 }

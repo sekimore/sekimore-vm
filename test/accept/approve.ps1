@@ -176,6 +176,8 @@ try {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'
   $null = Svm @('approve', '--withdraw')
   $own = Gw 'own-rules' 60
+  # an older build in a later run cannot read [vm]
+  Remove-Item -Force -ErrorAction SilentlyContinue $env:SEKIMORE_VM_CONFIG
   $env:SEKIMORE_VM_CONFIG = $ApOldConfig
 }
 $h = ''
