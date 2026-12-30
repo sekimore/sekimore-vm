@@ -1094,7 +1094,7 @@ mod tests {
         .unwrap();
         let e = wanted(&paths).unwrap_err();
         assert!(e.contains("c.toml is not there"), "{e}");
-        std::fs::write(&f, "[vm]\ncpus = 1\n").unwrap();
+        std::fs::write(&f, "[vm]\ncpus = 1\nmemory = \"3G\"\n").unwrap();
         assert_eq!(wanted(&paths).unwrap().cpus, 1);
         std::fs::remove_dir_all(&d).unwrap();
     }
