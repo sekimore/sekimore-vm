@@ -2,6 +2,10 @@
 schema: 1
 allow_domains:
   - .debian.org
+  - api.anthropic.com
+  - platform.claude.com
+  - claude.ai
+  - downloads.claude.ai
   - pypi.org
   - .pythonhosted.org
   - index.crates.io

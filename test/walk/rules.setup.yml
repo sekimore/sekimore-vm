@@ -9,3 +9,5 @@ allow_domains:
   - static.rust-lang.org
   - claude.ai
   - downloads.claude.ai
+  - index.crates.io
+  - static.crates.io

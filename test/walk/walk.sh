@@ -74,19 +74,25 @@ yes_step approve.setup "rules sandbox +demo .* in force" 'sekimore-vm approve de
 # 4. the tools
 step tools '^all there$' 'sekimore-vm exec sandbox --root -- bash -s < $KIT/setup.sh'
 
-# 5. the rules for work: github.com closes
+# 5. the code, and what its build takes from github.com, which closes after this
+step code.in '' "cd \$VM && git branch -f zone-base HEAD && git bundle create - zone-base | sekimore-vm exec sandbox -- sh -c 'cat > /work/ws.bundle && git clone -b zone-base /work/ws.bundle /work/workspace'"
+step fetch '' 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && cargo fetch --locked"'
+
+# 6. the rules for work: github.com closes
 yes_step approve.work "closes:" 'sekimore-vm approve demo --file $KIT/rules.yml'
 step open "200" "sekimore-vm exec sandbox -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://pypi.org/"
 step closed "Could not resolve host" 'sekimore-vm exec sandbox -- curl -sS -m 10 https://github.com/' 6
 step trusted "200" "sekimore-vm exec trusted -- curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://github.com/"
 
-# 6. code in, build, docker
-step code.in '' "cd \$VM && git branch -f zone-base HEAD && git bundle create - zone-base | sekimore-vm exec sandbox -- sh -c 'cat > /work/ws.bundle && git clone -b zone-base /work/ws.bundle /work/workspace'"
-step build "test result: ok" 'sekimore-vm exec sandbox -- bash -lc "set -o pipefail; cd /work/workspace && cargo test -p sekimore-vm-api -p sekimore-vm-approve 2>&1 | tail -n 30"'
+# 7. build, docker
+step build "test result: ok" 'sekimore-vm exec sandbox -- bash -lc "set -o pipefail; cd /work/workspace && cargo test --locked -p sekimore-vm-api -p sekimore-vm-approve 2>&1 | tail -n 30"'
 step python "ok" 'sekimore-vm exec sandbox -- bash -lc "uv run --no-project --with pyyaml python3 -c \"import yaml; print(\\\"ok\\\", yaml.__version__)\""'
 step docker "Hello from Docker" 'sekimore-vm exec sandbox -- docker run --rm hello-world'
 
-# 7. Claude Code is there; the sign-in is a person's
+# 8. Claude Code is there, and what it needs answers; the sign-in is a person's
+for _h in api.anthropic.com claude.ai platform.claude.com downloads.claude.ai; do
+  step "claude.host.$_h" '^[1-5][0-9][0-9]$' "sekimore-vm exec sandbox -- curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://$_h/"
+done
 step login.shell "^/work/workspace$" 'echo "cd /work/workspace; id -un; pwd" | sekimore-vm exec sandbox -- zsh -l'
 step claude.there "[0-9]+\.[0-9]+" 'sekimore-vm exec sandbox -- bash -lc "claude --version"'
 
@@ -94,10 +100,10 @@ step shell.claude "^[0-9.]+ \(Claude Code\)" "$PY \$KIT/in-shell.py 'claude --ve
 
 # 9. ssh, as an editor uses it; a file of the run stands in for ~/.ssh/config, which is not touched
 step ssh.config "Include" ': > $W/ssh-of-walk && sekimore-vm ssh-config --sandbox --file $W/ssh-of-walk | tee $W/ssh-said && grep "^  Include " $W/ssh-said > $W/ssh-of-walk'
-step ssh.check "sekimore-vm.sandbox: ok" 'sekimore-vm ssh-config --check'
+step ssh.check "sekimore-vm.sandbox: ok" 'sekimore-vm ssh-config --check --file $W/ssh-of-walk'
 step ssh "^[0-9.]+ \(Claude Code\)" 'ssh -F $W/ssh-of-walk sekimore-vm.sandbox "id -un; cd /work/workspace && claude --version"'
 
-# 8. a commit out
+# 10. a commit out
 step commit '' 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && git switch -q -c try && echo walk > walk.txt && git add walk.txt && git -c user.name=walk -c user.email=walk@example.com commit -q -m walk"'
 step code.out "walk.txt" 'cd $VM && sekimore-vm exec sandbox -- git -C /work/workspace bundle create - zone-base..try > /tmp/try.bundle && git fetch /tmp/try.bundle try:zone/try && git log -p zone-base..zone/try'
 
