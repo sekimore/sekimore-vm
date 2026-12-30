@@ -49,7 +49,7 @@ jobs:
           mkdir -p "$results"
           # the inputs arrive as env vars only and are compared with fixed values
           file=accept.sh args=()
-          # slice 2 makes its disks anew each time and leaves none on the machine
+          # the walk makes its disks anew and leaves none on the machine
           if [ "$GW_IMAGE" = true ]; then file=../walk/walk.sh; fi
           if [ "$REPROVISION" = true ]; then args+=(--reprovision); fi
           # accept.sh fetches the pinned vfkit. While third_party/vfkit/pin.json has no build: the

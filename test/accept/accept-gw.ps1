@@ -21,6 +21,8 @@ param(
   [string]$Firmware = '',
   [int]$ProvisionTimeout = 2400,
   [switch]$Reprovision,
+  # for a runner, where nobody works in the zones: a finished zone disk whose recipe has changed is redone
+  [switch]$RedoChanged,
   [switch]$FetchOpenVmm,
   [int]$WireMtu = 65520,
   [int]$RestartRounds = 3,
@@ -221,7 +223,8 @@ try {
   # A disk is redone when its recipe changed: the image script, the seed's wires and MTU, and for
   # the gw VM gateway.yml and the sekimore-gw pin.
   $todo = @()
-  foreach ($vm in $Vms) {
+  # the zone first: a refusal changes no disk
+  foreach ($vm in @($Vms | Sort-Object { $_.Name -ne 'zone' })) {
     $d = Join-Path $Disks $vm.Name
     New-Item -ItemType Directory -Force -Path $d | Out-Null
     # the guest provisioning (the forwarder units the image builds on) and the image stage
@@ -230,6 +233,7 @@ try {
     if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk) $(Agent-Hash)" }
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
+    if ($vm.Name -eq 'zone' -and -not $Reprovision -and -not $RedoChanged) { Keep-Zone $d $recipe }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
       Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\sizes.json", "$d\disk.raw", "$d\recipe.txt"
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$d\boot"
