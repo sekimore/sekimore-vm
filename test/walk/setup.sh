@@ -18,6 +18,9 @@ curl -fsSL -o "$t/rustup-init" "https://static.rust-lang.org/rustup/dist/$a-unkn
 chmod 755 "$t/rustup-init"
 RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo "$t/rustup-init" -q -y --no-modify-path --profile minimal > "$t/rust" 2>&1 || { cat "$t/rust" >&2; exit 1; }
 printf 'export RUSTUP_HOME=/opt/rustup CARGO_HOME=/work/.cache/cargo PATH=/opt/cargo/bin:$HOME/.local/bin:$PATH\n' > /etc/profile.d/walk.sh
+# zsh reads no /etc/profile
+echo '. /etc/profile.d/walk.sh' >> /etc/zsh/zshenv
+usermod -s /bin/zsh dev; runuser -u dev -- touch /home/dev/.zshrc
 echo "== Claude Code"
 curl -fsSL -o /tmp/claude-install.sh https://claude.ai/install.sh
 runuser -u dev -- env HOME=/home/dev bash /tmp/claude-install.sh stable

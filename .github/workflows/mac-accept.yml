@@ -34,6 +34,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # the walk puts this repository into a zone, and a shallow clone makes no whole bundle
+          fetch-depth: 0
           clean: true
 
       # The console carries the Mac's addresses and home path; only summary.md is masked. So the

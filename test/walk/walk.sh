@@ -26,9 +26,18 @@ step() {
   _s=$(( $(date +%s) - _t0 ))
   _ok=1; echo "$_c" | grep -qxE "${4:-0}" || _ok=0
   [ -z "$2" ] || grep -qE -- "$2" "$R/step-$N.log" || _ok=0
-  [ $_ok = 1 ]; row "walk.$(printf %02d $N).$1" "$(verdict_of $?)" "${_s}s, exit $_c: $ $3 => $(tail -n 14 "$R/step-$N.log" | tr -d '\r' | cut -c1-200)"
+  # not $? in the arguments: it would be that of the printf before it
+  _v=$(verdict_of $((1 - _ok)))
+  row "walk.$(printf %02d $N).$1" "$_v" "${_s}s, exit $_c: $ $3 => $(tail -n 14 "$R/step-$N.log" | tr -d '\r' | cut -c1-200)"
   [ $_ok = 1 ]
 }
+# a step that must fail does: a wrong exit code, a missing text, both; and two that are right
+_rows=$ROWS ROWS=$R/control; : > "$ROWS"
+step code '' 'exit 128'; step text there 'echo here'; step both there 'exit 1'
+step right there 'echo there'; step expected there 'echo there; exit 6' '6|28'
+_got=$(cut -d' ' -f2 "$ROWS" | tr '\n' ' '); ROWS=$_rows N=0
+[ "$_got" = "FAIL FAIL FAIL PASS PASS " ] || die "the steps do not notice a failure: $_got"
+row walk.control PASS "a step with a wrong exit code or without its text is a FAIL"
 # the same on a terminal, with y typed at the question
 yes_step() { step "$1" "$2" "$PY $HERE/at-tty.py '' 'y\\n' $3"; }
 
@@ -72,13 +81,15 @@ step trusted "200" "sekimore-vm exec trusted -- curl -sS -m 20 -o /dev/null -w '
 
 # 6. code in, build, docker
 step code.in '' "cd \$VM && git branch -f zone-base HEAD && git bundle create - zone-base | sekimore-vm exec sandbox -- sh -c 'cat > /work/ws.bundle && git clone -b zone-base /work/ws.bundle /work/workspace'"
-step build "test result: ok" 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && cargo test -p sekimore-vm-api -p sekimore-vm-approve 2>&1 | tail -n 30"'
+step build "test result: ok" 'sekimore-vm exec sandbox -- bash -lc "set -o pipefail; cd /work/workspace && cargo test -p sekimore-vm-api -p sekimore-vm-approve 2>&1 | tail -n 30"'
 step python "ok" 'sekimore-vm exec sandbox -- bash -lc "uv run --no-project --with pyyaml python3 -c \"import yaml; print(\\\"ok\\\", yaml.__version__)\""'
 step docker "Hello from Docker" 'sekimore-vm exec sandbox -- docker run --rm hello-world'
 
 # 7. Claude Code is there; the sign-in is a person's
-step login.shell "dev" 'echo "cd /work/workspace; id -un; pwd" | sekimore-vm exec sandbox -- zsh -l'
+step login.shell "^/work/workspace$" 'echo "cd /work/workspace; id -un; pwd" | sekimore-vm exec sandbox -- zsh -l'
 step claude.there "[0-9]+\.[0-9]+" 'sekimore-vm exec sandbox -- bash -lc "claude --version"'
+
+step shell.claude "^[0-9.]+ \(Claude Code\)" "$PY \$KIT/in-shell.py 'claude --version' 'exit' -- sekimore-vm shell sandbox"
 
 # 8. a commit out
 step commit '' 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && git switch -q -c try && echo walk > walk.txt && git add walk.txt && git -c user.name=walk -c user.email=walk@example.com commit -q -m walk"'
