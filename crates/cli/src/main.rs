@@ -5,6 +5,9 @@
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
 //! sekimore-vm restart gw [-v]      boot the gw VM again; the zone VM and the wires stay up
+//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+//!                                  what the project's rules would change; put in force after a yes
+//! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
 //!                                  print the gw VM's gateway.yml: one tenant per wire
 //! sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid>
@@ -24,10 +27,13 @@ use sekimore_vm_service::gwconf::{self, Allow};
 use sekimore_vm_service::{daemon, relay, sys};
 use sekimore_vm_vmm::boot::{self, Taken};
 
+mod approve;
 mod render;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+       sekimore-vm approve [<project>] --withdraw
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
        sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid> --kernel-sha256 <hex> --initrd-sha256 <hex>";
 
@@ -58,6 +64,12 @@ fn main() -> ExitCode {
     }
     if cmd == "boot-files" {
         return boot_files(&args[1..]);
+    }
+    if cmd == "approve" {
+        return match Paths::from_env() {
+            Some(p) => approve::main(&p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
     }
     let mut rest = &args[1..];
     if cmd == "restart" {
@@ -109,11 +121,29 @@ fn main() -> ExitCode {
     }
 }
 
-fn print(st: &Status, o: &Opts) {
+fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
     if o.json {
-        println!("{}", serde_json::to_string_pretty(st).unwrap_or_default());
+        let mut v = serde_json::to_value(st).unwrap_or_default();
+        if let Some(r) = rules {
+            v["rules"] = serde_json::to_value(r).unwrap_or_default();
+        }
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
     } else {
         print!("{}", render::render(st, o.verbose));
+        if let Some(r) = rules {
+            print!("{}", approve::render(r));
+        }
+    }
+}
+
+/// The gateway has just started or was running: the approved rules again, then the status. The
+/// VMs run also when the rules do not get there; the exit code says so.
+fn with_rules(cmd: &str, paths: &Paths, st: &Status, o: &Opts) -> ExitCode {
+    let r = approve::again(paths);
+    print(st, Some(&approve::look(paths, Some(st))), o);
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(cmd, e),
     }
 }
 
@@ -149,7 +179,7 @@ fn call(
     path: &str,
     timeout: Duration,
 ) -> Result<Option<Status>, String> {
-    let (code, body) = match daemon::request(paths, method, path, timeout) {
+    let (code, body) = match daemon::request(paths, method, path, b"", timeout) {
         Ok(r) => r,
         Err(e)
             if matches!(
@@ -211,10 +241,7 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
     }
     // the boot waits up to 300s for the control channels, a failed one adds the shutdown
     match call(paths, "POST", PATH_UP, Duration::from_secs(480)) {
-        Ok(Some(st)) => {
-            print(&st, o);
-            ExitCode::SUCCESS
-        }
+        Ok(Some(st)) => with_rules("up", paths, &st, o),
         Ok(None) => fail("up", "the daemon went away"),
         Err(e) => fail("up", e),
     }
@@ -223,7 +250,8 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
 fn status(paths: &Paths, o: &Opts) -> ExitCode {
     match call(paths, "GET", PATH_STATUS, Duration::from_secs(30)) {
         Ok(st) => {
-            print(&st.unwrap_or_else(|| stopped(paths)), o);
+            let st = st.unwrap_or_else(|| stopped(paths));
+            print(&st, Some(&approve::look(paths, Some(&st))), o);
             ExitCode::SUCCESS
         }
         Err(e) => fail("status", e),
@@ -233,10 +261,7 @@ fn status(paths: &Paths, o: &Opts) -> ExitCode {
 fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {
     // a poweroff (up to 60s), then a boot (up to 300s for the control channel)
     match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(420)) {
-        Ok(Some(st)) => {
-            print(&st, o);
-            ExitCode::SUCCESS
-        }
+        Ok(Some(st)) => with_rules("restart", paths, &st, o),
         Ok(None) => fail("restart", "no daemon runs: run up"),
         Err(e) => fail("restart", e),
     }
@@ -328,7 +353,7 @@ fn boot_files(args: &[String]) -> ExitCode {
 fn down(paths: &Paths, o: &Opts) -> ExitCode {
     match call(paths, "POST", PATH_DOWN, Duration::from_secs(180)) {
         Ok(st) => {
-            print(&st.unwrap_or_else(|| stopped(paths)), o);
+            print(&st.unwrap_or_else(|| stopped(paths)), None, o);
             ExitCode::SUCCESS
         }
         Err(e) => fail("down", e),
