@@ -120,7 +120,7 @@ rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
-  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static \
+  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,docker-buildx,apparmor,python3,busybox-static \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
@@ -346,6 +346,8 @@ cat > /usr/local/lib/sekivm/ct-make.sh <<'EOF'
 # <container>-next. The one in use runs on: ct-start.sh takes the new one at the container's next start.
 # ct-make.sh --layer <container> <image>: for an image that is not ours: with the app layer
 # (/opt/sekimore, layer.sh), whose init runs instead of the image's.
+# ct-make.sh --built <settings> <container>: the same from a root tree, a tar on stdin, as a build leaves
+# it (ct-build.sh), with the settings in that file: "<Incus key>=<value>" each, ended by a NUL.
 # ct-make.sh --policy <container> <image>: prints the seccomp policy Incus makes for such a container.
 # What confines a container is its config, set here and never taken from the image: whatever the
 # image holds, the restrictions are the same.
@@ -353,9 +355,10 @@ cat > /usr/local/lib/sekivm/ct-make.sh <<'EOF'
 # in the next container; what was put elsewhere in its root is not. On disk they hold the ids as the
 # container sees them (security.shifted), as /work does: each container has its own uid range.
 set -eu
-policy= layer=
-case $1 in --policy) policy=1; shift ;; --layer) layer=1; shift ;; esac
-c=$1 img=$2 new=$1-next
+policy='' layer='' built=''
+case $1 in --policy) policy=1; shift ;; --layer) layer=1; shift ;; --built) layer=1 built=$2; shift 2 ;; esac
+c=$1 img=${2:-} new=$1-next
+if [ -n "$built" ]; then img=--empty; fi
 . "/etc/sekivm/ct-$c.env"
 fail() { echo "ERROR: $*" >&2; exit 1; }
 quiet() { local o; o=$("$@" </dev/null 2>&1) || fail "$(echo "$o" | grep -m 1 . | cut -c1-300)"; }
@@ -379,6 +382,17 @@ if [ -n "$policy" ]; then
 fi
 [ -s /var/lib/sekivm/zone-seccomp ] || fail "no /var/lib/sekivm/zone-seccomp"
 quiet incus config device set "$new" root size="$DISK"
+if [ -n "$built" ]; then
+  # the tar comes from the container, so what unpacks it can write nowhere but in the new root, and
+  # has no network and no device: a link in the tar leads nowhere else
+  root=/var/lib/incus/storage-pools/$c/containers/$new/rootfs
+  [ -d "$root" ] && [ ! -L "$root" ] || fail "no root for $new"
+  systemd-run --quiet --collect --pipe --wait -p ProtectSystem=strict -p "ReadWritePaths=$root" -p ProtectHome=tmpfs -p PrivateTmp=yes \
+    -p PrivateNetwork=yes -p DevicePolicy=closed -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p NoNewPrivileges=yes \
+    tar -C "$root" --numeric-owner --xattrs --xattrs-include='*' --exclude='dev/*' -xpf - 2>"/run/sekivm/ct-$c.tar" \
+    || fail "unpacking the built root (at most $DISK): $(tail -n 5 "/run/sekivm/ct-$c.tar" | grep -m 1 . | cut -c1-200)"
+  while IFS= read -r -d '' kv; do quiet incus config set "$new" "$kv"; done < "$built"
+fi
 quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
 init=
 if [ -n "$layer" ]; then
@@ -406,7 +420,7 @@ quiet incus config set "$new" raw.lxc="$(printf 'lxc.hook.start-host = /usr/loca
 # last: one that was only half made is never taken
 quiet incus config set "$new" user.sekivm.made=true
 trap 'rm -r "${t:?}"' EXIT
-echo "$new is made from $img; $c uses it from its next start on (ct-start.sh $c, or a boot of the VM)"
+echo "$new is made from $([ -n "$built" ] && echo "a build" || echo "$img"); $c uses it from its next start on (ct-start.sh $c, or a boot of the VM)"
 EOF
 cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
 #!/bin/bash
@@ -468,7 +482,103 @@ up || fail "the new $c does not start ($why), nor does the one before: $say"
 echo "ERROR: the new $c does not start, the one before runs again: $why" >&2
 exit 3
 EOF
-chmod 0755 /usr/local/lib/sekivm/ct-make.sh /usr/local/lib/sekivm/ct-start.sh
+cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
+#!/bin/bash
+# ct-build.sh <container> [<name>=<value> ...] < Dockerfile     (the pairs: its build arguments)
+# ct-build.sh --cancel <container>                              stops the build that runs
+# Builds from exactly the bytes on stdin, in the container's own dockerd: so what the Dockerfile runs
+# has this container's wire, rules, limits and confinement, and nothing of it runs in the VM. There is
+# no build context: COPY and ADD of local files fail. The result becomes <container>-next (ct-make.sh),
+# used from the next start on. Until then, and when a build fails, the container in use stays as it is.
+# In /var/lib/sekivm/build/<container>: Dockerfile, state (one line: "building", "ok" or "FAIL", with the
+# sha256 of the file), log and log.old (the last LOG_KIB to twice that, readable while it runs).
+# All that comes back from the container is what its root wants it to be: checked here before it is used.
+set -eu
+LOG_KIB=2048 FILE_KIB=1024 SECS=${BUILD_SECS:-3600} FREE_MIB=1024
+lib=/usr/local/lib/sekivm tag=sekivm-build:latest
+cancel=; [ "${1:-}" != --cancel ] || { cancel=1; shift; }
+c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] && [ "$c" != trusted ] || { echo "usage: ct-build.sh [--cancel] sandbox [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
+shift
+d=/var/lib/sekivm/build/$c; mkdir -p "$d" /run/sekivm
+exec 8> "/run/sekivm/build-$c.lock"
+if [ -n "$cancel" ]; then
+  if flock -n 8; then echo "no build of $c runs"; exit 1; fi
+  touch "$d/cancel"; kill -TERM "$(cat "$d/pid")" 2>/dev/null || :
+  flock -w 60 8 || { echo "ERROR: the build of $c does not end" >&2; exit 1; }
+  cat "$d/state"; exit 0
+fi
+flock -n 8 || { echo "ERROR: a build of $c runs already" >&2; exit 1; }
+rm -f "$d/cancel" "$d/pid" "$d/log.old"; : > "$d/log"
+id='' t0=$(date +%s)
+state() { echo "$*" > "$d/state.new"; mv "$d/state.new" "$d/state"; }
+fail() { state "FAIL $id $*"; echo "ERROR: $*" >&2; trap - EXIT; exit 1; }
+trap 'state "FAIL $id ended early"' EXIT
+inside() { incus exec "$c" -T --cwd / -- "$@"; }
+one() { tr -d '\000-\037\177' | cut -c1-300; }
+# text for a person's screen, a line at a time, its end kept when it is long
+keep() {
+  stdbuf -oL tr -d '\000-\010\013-\037\177' | while :; do
+    stdbuf -o0 head -c $((LOG_KIB * 1024)) >> "$d/log"
+    [ "$(stat -c %s "$d/log")" -ge $((LOG_KIB * 1024)) ] || break
+    mv "$d/log" "$d/log.old"; : > "$d/log"
+  done
+}
+
+head -c $((FILE_KIB * 1024 + 1)) > "$d/Dockerfile"
+size=$(stat -c %s "$d/Dockerfile")
+[ "$size" -gt 0 ] || fail "the Dockerfile is empty"
+[ "$size" -le $((FILE_KIB * 1024)) ] || fail "the Dockerfile is larger than $FILE_KIB KiB"
+id=sha256:$(sha256sum < "$d/Dockerfile" | cut -d' ' -f1)
+args=()
+for a in "$@"; do
+  [[ $a =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:cntrl:]]*$ ]] || fail "not a build argument: $(echo "$a" | one)"
+  args+=(--build-arg "$a")
+done
+[ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ] || fail "$c does not run, and the build runs in it"
+free=$(($(btrfs filesystem usage -b "/var/lib/incus/storage-pools/$c" | awk '/Free \(estimated\):/ { print $3 }') / 1048576))
+[ "$free" -ge $FREE_MIB ] || fail "$free MiB free in $c's pool, a build needs $FREE_MIB at least"
+state "building $id"
+echo "building $id in $c, $free MiB free in its pool"
+
+old=$(inside docker image inspect -f '{{.Id}}' "$tag" </dev/null 2>/dev/null | one) || old=
+set +e
+# its own process group ends with it: incus exec passes the signal on, docker then stops the build
+{ timeout -k 30 "$SECS" incus exec "$c" -T --cwd / --env DOCKER_BUILDKIT=1 -- docker buildx build --builder default --progress plain --tag "$tag" "${args[@]}" - < "$d/Dockerfile" 2>&1 & echo $! > "$d/pid"; wait $!; echo $? > "$d/rc"; } | keep
+rc=$(cat "$d/rc"); rm -f "$d/pid"
+set -e
+if [ -e "$d/cancel" ]; then fail "cancelled after $(($(date +%s) - t0)) s"; fi
+[ "$rc" != 124 ] && [ "$rc" != 137 ] || fail "stopped after $SECS s, the time a build has"
+if [ "$rc" != 0 ]; then
+  step=$(cat "$d/log.old" "$d/log" 2>/dev/null | sed -n 's/^ > \(\[.*\)/\1/p' | tail -n 1 | sed 's/:$//' | one)
+  why=$(cat "$d/log.old" "$d/log" 2>/dev/null | grep -E '^(ERROR|Error|error)' | tail -n 1 | sed 's/^ERROR: //' | one)
+  fail "${step:+step $step: }${why:-exit $rc, see the log}"
+fi
+
+# what the image says of itself. A value with a control character could write further lines into the
+# container's config: refused, not repaired
+s=$(mktemp -d); trap 'rm -rf "${s:?}"; state "FAIL $id ended early"' EXIT
+inside docker image inspect "$tag" </dev/null 2>/dev/null | head -c 1048576 > "$s/image" || :
+jq -e 'length == 1 and (.[0].Config | type == "object")' "$s/image" >/dev/null 2>&1 || fail "docker does not describe what it built"
+jq -e '[.[0].Config | (.Env // [])[], (.User // ""), (.WorkingDir // "") | select(type != "string" or test("[\\x00-\\x1f\\x7f]"))] | length == 0' "$s/image" >/dev/null 2>&1 \
+  || fail "a control character in the image's ENV, USER or WORKDIR"
+jq -e '(.[0].Config.Env // []) | length <= 100 and all(length <= 8192 and test("^[A-Za-z_][A-Za-z0-9_]*="))' "$s/image" >/dev/null 2>&1 \
+  || fail "the image's ENV: at most 100, of 8 KiB, with names of letters, digits and _"
+{ jq -j '(.[0].Config.Env // [])[] | "environment." + . + "\u0000"' "$s/image"
+  jq -j '.[0] | "user.sekivm.user=" + (.Config.User // ""), "\u0000", "user.sekivm.workdir=" + (.Config.WorkingDir // ""), "\u0000", "user.sekivm.image=" + (.Id // ""), "\u0000"' "$s/image"
+  printf 'user.sekivm.dockerfile=%s\0' "$id"; } > "$s/settings"
+runs=$(jq -r '.[0].Config | [(select((.Entrypoint // []) != []) | "ENTRYPOINT"), (select((.Cmd // []) != []) | "CMD")] | join(" and ")' "$s/image")
+
+ct=$(inside docker create "$tag" x </dev/null 2>"$s/err" | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
+o=$(inside docker export "$ct" </dev/null 2>"$s/err" | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
+inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :
+# the image before this one has no name any more
+[ -z "$old" ] || [ "$old" = "$(jq -r '.[0].Id' "$s/image")" ] || inside docker image rm "$old" </dev/null >/dev/null 2>&1 || :
+trap - EXIT; rm -rf "${s:?}"
+state "ok $id $(($(date +%s) - t0))s"
+echo "$o"
+[ -z "$runs" ] || echo "note: the image's $runs is not run: a container here has its own init"
+EOF
+chmod 0755 /usr/local/lib/sekivm/ct-make.sh /usr/local/lib/sekivm/ct-start.sh /usr/local/lib/sekivm/ct-build.sh
 
 for c in $CONTAINERS; do
   IFS=: read -r name w n <<EOF
