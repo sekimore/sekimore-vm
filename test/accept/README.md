@@ -44,6 +44,35 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 | `down.clean` | after `down` there are no openvmm or daemon processes (the relays run in the daemon), no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | killing the daemon takes openvmm and its workers with it (and the relays, its threads); the next `up` boots from the disks |
 
+## Slice 2: the gw VM image with sekimore-gw (Issue #62)
+
+```
+powershell -ExecutionPolicy Bypass -File test\accept\accept-gw.ps1
+```
+
+Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so slice 1's stay.
+
+- The gw VM: Debian 13 genericcloud, the guest provisioning of slice 1, then `image\gw\provision.sh` in the same boot. It builds the sekimore-gw `.deb` from `third_party\sekimore-gw\pin.json` with Debian's cargo, installs it and `gateway.yml` (`sekimore-vm gw-config`: one tenant per wire, found by MAC), and removes the toolchain. At boot each wire's TAP is created down; the gateway moves it into its tenant's namespace, and the wire's forwarder attaches to it there. No Docker.
+- The zone VM: as in slice 1, plus curl (`image\zone\provision.sh`). It stands in for the containers: wire a (sandbox) and wire b (trusted) are both in its namespace, and a probe picks its wire by its source address. The Incus containers come later in Issue #62.
+- A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, and for the gw VM `gateway.yml` and the pin. The first gw provisioning takes about 10 minutes more than slice 1's (the build).
+- The rows' helpers (`guest\zone.sh`, `guest\gw.sh`, `guest\probe.py`, spike/vz-wiring's `wire-attack.py`) are copied into the guests at each run.
+
+| Row | PASS when |
+|---|---|
+| `gw.config` | `gw-config` writes one tenant per wire with every wire MAC of the seeds |
+| `*.provision`, `*.image` | both disks provisioned; the image stage done (the gw VM's build time in the detail) |
+| `gw.wires`, `relay.*.link`, `zone.cable.*` | each wire is `lan0` in its tenant's namespace and up, none in the gw VM's own namespace; the forwarders connected |
+| `gw.no-docker` | no docker, dockerd, containerd or podman, and no toolchain left in the gw VM |
+| `gw.systemd`, `gw.systemd.boot` | the service is active under systemd with its `SystemCallFilter` (seccomp mode 2) and `NoNewPrivileges`, both tenants up at boot, no restart, no EPERM in its log; again after the gw VM restarts |
+| `gw.systemd.restart`, `gw.systemd.reload` | `systemctl restart` adopts both tenants, `systemctl reload` reloads them; sandbox still reaches the allowed host |
+| `zones.a.dns.allow`, `zones.a.dns.deny` | the sandbox's gateway answers the allowed name and refuses (NXDOMAIN) another |
+| `zones.a.https.allow`, `zones.a.sni.deny` | https to the allowed host passes through the gateway (certificate checked); the same address with another SNI, or none, is refused (certificate not checked, so only the gateway can refuse) |
+| `zones.gw.by-wire` | a name allowed on wire b only: trusted gets it, sandbox gets neither the DNS answer nor the connection |
+| `gw.api.not-on-wire` | from the sandbox only DNS answers on the gateway's address; the service listens on IP only in the tenants' namespaces; the API is the unix socket, not in a tenant's namespace |
+| `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
+| `gw.restart.<n>`, `gw.restart.time` | INFO: from the gw VM's poweroff until sandbox reaches the allowed host again, with the parts (openvmm exit, boot until the control channel, the rest); the median over `-RestartRounds` (3). Target about 5 s |
+| `relay.bad-frames`, `down` | no malformed frame; after `down` nothing is left |
+
 ## On the self-hosted runner (`win-accept` workflow)
 
 `.github/workflows/win-accept.yml` runs this script on a maintainer's Windows x64 machine. It is started by hand only:
@@ -51,9 +80,10 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 ```
 gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
+gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
 ```
 
-It runs `accept.ps1 -FetchOpenVmm` and prints `summary.md` in the job log; only `summary.md` is uploaded. The console (unmasked addresses and paths) stays on the machine, in `test\accept\results\console.log` of the workspace, until the next run's checkout cleans it.
+It runs `accept.ps1 -FetchOpenVmm` (`accept-gw.ps1` with `gw_image`) and prints `summary.md` in the job log; only `summary.md` is uploaded. The console (unmasked addresses and paths) stays on the machine, in `test\accept\results\console.log` of the workspace, until the next run's checkout cleans it.
 
 Setting up the machine (once):
 
@@ -74,9 +104,9 @@ What the job writes, all under the `sekimore-runner` profile:
 
 To check on the machine before the first run: that the service session is not elevated (medium integrity), and that Windows Hypervisor Platform works from it.
 
-## Linux check of the script
+## Linux check of the scripts
 
-Parse, 5.1 syntax, ASCII, variable spellings:
+`accept.ps1`, `accept-gw.ps1` and `lib.ps1` (their shared helpers): parse, 5.1 syntax, ASCII, variable spellings:
 
 ```
 bash test/accept/ps-check-in-docker.sh
