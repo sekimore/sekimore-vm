@@ -283,9 +283,11 @@ for c in $CONTAINERS; do incus config set "${c%%:*}" raw.seccomp="$(cat /var/lib
 
 # what any process in a container, nested ones too, may open. LXC sets it on the container's cgroup, above
 # what the container can write, before its first process; the hook (wire-ct.sh) refuses the start when it
-# does not hold. A node on a mount without nodev is a real one otherwise. null zero full random urandom, tty console ptmx pts, net/tun, fuse
+# does not hold. A node on a mount without nodev is a real one otherwise. null zero full random urandom; what is the opener's own whatever node names it: tty
+# (its terminal), ptmx and pts (its devpts), net/tun (its network), fuse. Not 5:1: that is this VM's
+# console, and a container's root can make the node (a container's /dev/console is a pts)
 { echo 'lxc.cgroup2.devices.deny = a'
-  for d in 1:3 1:5 1:7 1:8 1:9 5:0 5:1 5:2 '136:*' 10:200 10:229; do echo "lxc.cgroup2.devices.allow = c $d rwm"; done; } > /etc/sekivm/devices.lxc
+  for d in 1:3 1:5 1:7 1:8 1:9 5:0 5:2 '136:*' 10:200 10:229; do echo "lxc.cgroup2.devices.allow = c $d rwm"; done; } > /etc/sekivm/devices.lxc
 cat > /usr/local/lib/sekivm/no-device.sh <<'EOF'
 #!/bin/sh
 # no-device.sh <pid>: succeeds when a process in <pid>'s cgroup may not open this VM's disk, although it

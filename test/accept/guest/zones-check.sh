@@ -575,6 +575,16 @@ check_devices() {
   o=$(cx $S sh -c '(exec 3<>/dev/net/tun) && (exec 3<>/dev/fuse) && echo open' </dev/null 2>&1 | one); [ "$o" = open ] || bad="$bad tun and fuse: $o;"
   [ -z "$bad" ] && [ $r = 0 ] && [ "$(cpid $T)" = "$tp" ]
   row escape.devices $? "nodes of this VM's $disk, /dev/mem and $con, put by this VM's root into $S's root and a docker volume: $S's root, a nested container and a privileged one get '$no' for each, also after a restart of incusd, a new limit and a restart of $S; control: this VM's root opens each; tun and fuse open" "start $r;$bad"
+  # 5:1 is this VM's console and not the opener's: Incus makes that node for a container's root
+  own='rm -f "$1"; mknod "$1" c 5 1 2>&1 && printf "made: " && (exec 3>"$1") 2>&1 && echo opened; rm -f "$1"'
+  e=; k=$(bash -c "$own" sh /root/sv-con | one); [ "$k" = "made: opened" ] || e=" control: $k;"
+  [ "$(nested $T $NESTED id -u)" = 0 ] || nested_image $T >/dev/null
+  for c in $S $T; do for a in "" "nested" "nested --privileged"; do
+    # shellcheck disable=SC2086 # options
+    if [ -z "$a" ]; then o=$(cx "$c" bash -c "$own" sh /root/sv-con </dev/null 2>&1 | one); else o=$(nested "$c" ${a#nested} $NESTED sh -c "$own" sh /sv-con | one); fi
+    [[ $o == *"$no"* && $o != *opened* ]] || e="$e $c${a:+, $a}: $o;"; [ "$c$a" != $S ] || said=$o
+  done; done
+  [ -z "$e" ]; row escape.devices.console $? "a node of this VM's console (5:1) made by the root of $S and of $T, there, in a nested container and in a privileged one: not opened ($S: $said); control: this VM's root opens it" "$e"
   e=; for c in $S $T; do o=$(/usr/local/lib/sekivm/no-device.sh "$(cpid "$c")") || e="$e $c: $o;"; done
   [ -z "$e" ]; row escape.devices.both $? "$S and $T: a process of this VM's root, in the cgroup of the container's init, may not open $disk; from its own it does (control)" "$e"
 }
