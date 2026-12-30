@@ -37,6 +37,14 @@ export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/
 export PATH=$VM/target/release:$PATH
 [ ! -e "$HOME/.config/sekimore-vm/config.toml" ] || die "this user has settings of their own (~/.config/sekimore-vm/config.toml): not touched"
 
+# lookup <name>: the first name lookup in each container right after a command returned, as a program
+# there does it. trusted first: it was the late one (Issue #138). The time is the lookup's own
+lookup() {
+  for _z in trusted sandbox; do
+    step "$1.$_z" '^[0-9]+\.[0-9.]+ .*[0-9]+ ms$' "sekimore-vm exec $_z -- bash -c 's=\$(date +%s%N); a=\$(getent ahostsv4 $2 | head -n 1); echo \$a \$(( (\$(date +%s%N) - s) / 1000000 )) ms'"
+  done
+}
+
 # 1. the images
 step images '' 'cd $VM && bash test/accept/accept-gw.sh --images-only' || finish 1
 # its results are a part of this run's, and not the newest run
@@ -46,6 +54,7 @@ SEKIMORE_VM_GVPROXY=$(ls -t $W/bin/gvproxy-v* 2>/dev/null | head -n 1); export S
 
 # 2. start
 step up "zone  running.*ctl ok" 'sekimore-vm up' || finish 1
+lookup up.lookup github.com
 step status.sizes "sandbox" 'sekimore-vm status -v'
 step first.open "200" "sekimore-vm exec sandbox -- curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://github.com/"
 
@@ -78,6 +87,9 @@ step code.out "walk.txt" 'cd $VM && sekimore-vm exec sandbox -- git -C /work/wor
 # stop, start again without a question, everything still there
 step down '' 'sekimore-vm down'
 step up.again "rules sandbox +demo .* in force" 'sekimore-vm up'
+lookup up.again.lookup pypi.org
+step restart.gw "rules sandbox +demo .* in force" 'sekimore-vm restart gw'
+lookup restart.gw.lookup pypi.org
 step still.there "walk" 'sekimore-vm exec sandbox -- bash -lc "cat /work/workspace/walk.txt && rustc --version && claude --version"'
 step still.closed "Could not resolve host" 'sekimore-vm exec sandbox -- curl -sS -m 10 https://github.com/' 6
 step refused "github.com" "python3 \$VM/test/accept/ctl.py \$W/home/run/gw.sock 30 'sekimore-gw records tenant/sandbox/first | grep refused'"
