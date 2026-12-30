@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/api", "crates/cable", "crates/cli", "crates/proto", "crates/service", "crates/vmm"]
+members = ["crates/api", "crates/cable", "crates/cli", "crates/proto", "crates/service", "crates/sync", "crates/vmm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,12 +14,15 @@ sekimore-vm-api = { path = "crates/api" }
 sekimore-vm-cable = { path = "crates/cable" }
 sekimore-vm-proto = { path = "crates/proto" }
 sekimore-vm-service = { path = "crates/service" }
+sekimore-vm-sync = { path = "crates/sync" }
 sekimore-vm-vmm = { path = "crates/vmm" }
 httparse = "1.10"
 libc = "0.2"
+rustix = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+unicode-normalization = "0.1"
 uds_windows = "1.2"
 windows-sys = "0.61"
 

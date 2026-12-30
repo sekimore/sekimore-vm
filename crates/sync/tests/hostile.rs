@@ -1,0 +1,733 @@
+//! The guest's side is taken over: it says and sends what it likes. Whatever that is, nothing
+//! outside the folder on the host is read, written or named, and nothing in it is lost.
+
+mod common;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{opts, tcp_pair, tree};
+use sekimore_vm_sync::host::{Folder, Options, State, Status};
+use sekimore_vm_sync::model::{Key, Rec, RecKind, Sha};
+use sekimore_vm_sync::testdir::TestDir;
+use sekimore_vm_sync::wire::{Conn, Msg, Outcome, PROTOCOL};
+
+fn file(c: &[u8]) -> Rec {
+    Rec {
+        kind: RecKind::File,
+        size: c.len() as u64,
+        exec: false,
+        sha: Some(Sha::of(c)),
+        ctime: 0,
+    }
+}
+
+/// How the guest of a test answers.
+type Script = dyn FnMut(&mut Conn, Msg) -> io::Result<()> + Send;
+
+struct Host {
+    dir: TestDir,
+    folder: PathBuf,
+    asked: Arc<Mutex<Vec<Msg>>>,
+}
+
+impl Host {
+    /// Next to the folder and above it there are things to find, and a file of the person in it.
+    fn new() -> Host {
+        let dir = TestDir::new();
+        let folder = dir.join("home/work");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("mine"), "mine").unwrap();
+        fs::write(dir.join("home/secret"), "secret").unwrap();
+        Host {
+            dir,
+            folder,
+            asked: Arc::default(),
+        }
+    }
+
+    fn run(&self, opts: Options, t: Duration, mut script: Box<Script>) -> Status {
+        let mut f = Folder::open(&self.folder, &self.dir.join("state"), opts).unwrap();
+        let handle = f.handle();
+        let script = Arc::new(Mutex::new(move |c: &mut Conn, m: Msg| script(c, m)));
+        let asked = self.asked.clone();
+        let run = std::thread::spawn(move || {
+            f.run(&mut || {
+                let (a, b) = tcp_pair();
+                let (script, asked) = (script.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    let mut c = Conn::new(b.into(), Duration::from_secs(5)).unwrap();
+                    while let Ok(Some(m)) = c.recv_or_wake(None) {
+                        asked.lock().unwrap().push(m.clone());
+                        if script.lock().unwrap()(&mut c, m).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(a.into())
+            });
+        });
+        let began = Instant::now();
+        while began.elapsed() < t && handle.status().state != State::Failed {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let s = handle.status();
+        let stopping = Instant::now();
+        handle.stop();
+        run.join().expect("the host's side panicked");
+        assert!(
+            stopping.elapsed() < Duration::from_secs(3),
+            "stop took {:?}",
+            stopping.elapsed()
+        );
+        // the state directory holds what it should, and the folder's surroundings are as before
+        let around = tree(&self.dir);
+        let extra: Vec<_> = around
+            .keys()
+            .filter(|p| !p.starts_with("home/work") && !p.starts_with("state"))
+            .collect();
+        assert_eq!(extra, ["home", "home/secret"]);
+        assert_eq!(around["home/secret"], "secret");
+        assert!(around.values().all(|c| c != "special"));
+        assert!(
+            !around.keys().any(|p| p.contains(".sekimore-sync-")),
+            "{:?}",
+            around.keys()
+        );
+        s
+    }
+
+    fn files(&self) -> Vec<String> {
+        tree(&self.folder).into_keys().collect()
+    }
+}
+
+/// An honest guest with these files, but for the listing: that is given as it is.
+fn guest(files: Vec<(&str, Rec, &[u8])>) -> Box<Script> {
+    let mut all: Vec<(String, Rec)> = files
+        .iter()
+        .map(|(p, r, _)| ((*p).to_owned(), *r))
+        .collect();
+    let bytes: HashMap<String, Vec<u8>> = files
+        .into_iter()
+        .map(|(p, _, b)| (p.to_owned(), b.to_vec()))
+        .collect();
+    let mut told = 0;
+    Box::new(move |c, m| match m {
+        Msg::Hello { .. } => {
+            told = 0;
+            c.send(&Msg::Welcome {
+                protocol: PROTOCOL,
+                tree: "t".into(),
+            })
+        }
+        Msg::Scan { .. } => {
+            let set = all[told..].to_vec();
+            told = all.len();
+            c.send(&Msg::Listing {
+                now: i64::MAX,
+                set,
+                gone: vec![],
+                odd: vec![],
+                more: false,
+            })
+        }
+        Msg::Wait { .. } => c.send(&Msg::Waited { watching: false }),
+        Msg::Get { files } => {
+            for (p, _) in files {
+                match bytes.get(&p) {
+                    Some(b) => {
+                        c.data(b)?;
+                        c.queue(&Msg::End { ok: true })?;
+                    }
+                    None => c.queue(&Msg::End { ok: false })?,
+                }
+            }
+            c.flush()
+        }
+        Msg::Put { files } => {
+            for f in &files {
+                c.body(f.size).finish()?;
+                let Key::File(sha, exec) = f.key else {
+                    continue;
+                };
+                all.push((
+                    f.path.clone(),
+                    Rec {
+                        kind: RecKind::File,
+                        size: f.size,
+                        exec,
+                        sha: Some(sha),
+                        ctime: 0,
+                    },
+                ));
+            }
+            c.send(&Msg::Results {
+                r: vec![Outcome::Ok; files.len()],
+            })
+        }
+        Msg::Do { ops } => c.send(&Msg::Results {
+            r: vec![Outcome::Ok; ops.len()],
+        }),
+        _ => Ok(()),
+    })
+}
+
+#[test]
+fn paths_that_lead_elsewhere() {
+    let h = Host::new();
+    let abs = h.dir.join("home/pwned").to_string_lossy().into_owned();
+    let long = "d/".repeat(600) + "x";
+    let bad = [
+        "",
+        ".",
+        "..",
+        "/",
+        "../pwned",
+        "a/../../pwned",
+        "./x",
+        "a//b",
+        "a/",
+        "/etc/pwned",
+        &abs,
+        "..\\pwned",
+        "a\\b",
+        "C:\\x",
+        "C:x",
+        "x:stream",
+        "\\\\server\\share\\x",
+        "\\\\?\\C:\\x",
+        "NUL",
+        "con.txt",
+        "com1",
+        "a/LPT9.log",
+        "dot.",
+        "space ",
+        "\x1b[31m",
+        "nul\0byte",
+        "line\nfeed",
+        ".git/hooks/pre-commit",
+        ".GIT/config",
+        "sub/.git",
+        ".g\u{200c}it/config",
+        "GIT~1/config",
+        "git~1",
+        "NODE_MODULES/x",
+        ".sekimore-sync-tmp-x",
+        ".sekimore-sync-old-x",
+        "._mine",
+        &long,
+    ];
+    let mut files: Vec<(&str, Rec, &[u8])> = bad
+        .iter()
+        .map(|p| (*p, file(b"pwned"), &b"pwned"[..]))
+        .collect();
+    files.push(("ok", file(b"ok"), b"ok"));
+    let s = h.run(opts(), Duration::from_millis(1500), guest(files));
+    assert_eq!(h.files(), ["mine", "ok"]);
+    // each is told, in a form that does nothing to a terminal
+    assert!(s.skipped_count > 20, "{:?}", s.skipped);
+    assert!(s
+        .skipped
+        .iter()
+        .all(|(p, w)| !p.chars().chain(w.chars()).any(char::is_control)));
+    // and no path outside was ever asked for or sent
+    let asked = format!("{:?}", h.asked.lock().unwrap());
+    assert!(
+        !asked.contains("..") && !asked.contains("secret") && !asked.contains(".git/"),
+        "{asked}"
+    );
+}
+
+#[test]
+fn names_that_are_one_file_on_some_host() {
+    let h = Host::new();
+    let names = [
+        "A.txt",
+        "a.TXT",
+        "d/x",
+        "D/y",
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "stra\u{df}e",
+        "STRASSE",
+        "MINE",
+        "k",
+        "\u{212a}",
+    ];
+    let files = names.iter().map(|n| (*n, file(b"x"), &b"x"[..])).chain([
+        ("d", Rec::plain(RecKind::Dir), &b""[..]),
+        ("D", Rec::plain(RecKind::Dir), b""),
+        ("ok", file(b"x"), b"x"),
+    ]);
+    let s = h.run(opts(), Duration::from_millis(1500), guest(files.collect()));
+    assert_eq!(h.files(), ["mine", "ok"]);
+    assert_eq!(fs::read_to_string(h.folder.join("mine")).unwrap(), "mine");
+    assert_eq!(s.skipped_count, 12, "{:?}", s.skipped);
+}
+
+#[test]
+fn kinds_that_are_not_made() {
+    let h = Host::new();
+    let kinds = [
+        ("link", RecKind::Link),
+        ("dev", RecKind::Other),
+        ("mine", RecKind::Link),
+        ("u", RecKind::Unreadable),
+    ];
+    let mut files: Vec<(&str, Rec, &[u8])> = kinds
+        .iter()
+        .map(|(p, k)| {
+            (
+                *p,
+                Rec {
+                    size: 9,
+                    ..Rec::plain(*k)
+                },
+                &b""[..],
+            )
+        })
+        .collect();
+    // under a name that is a link, a device or a file at the same time
+    files.extend(["link/x", "dev/x", "mine/x", "f/x"].map(|p| (p, file(b"x"), &b"x"[..])));
+    files.push(("f", file(b"f"), b"f"));
+    h.run(opts(), Duration::from_millis(1500), guest(files));
+    // of what cannot both be, one or the other
+    assert!(
+        h.files()
+            .iter()
+            .all(|f| ["f", "f/x", "mine"].contains(&f.as_str())),
+        "{:?}",
+        h.files()
+    );
+    assert_eq!(fs::read_to_string(h.folder.join("mine")).unwrap(), "mine");
+}
+
+#[test]
+fn contents_that_are_not_what_was_listed() {
+    let h = Host::new();
+    let mut huge = file(b"x");
+    huge.size = u64::MAX;
+    let mut long = file(b"12345");
+    long.size = 5;
+    let files = vec![
+        ("wrong", file(b"right"), &b"wrong"[..]),
+        ("short", file(b"12345"), b"123"),
+        ("huge", huge, b"x"),
+        (
+            "missing",
+            Rec {
+                sha: None,
+                ..file(b"x")
+            },
+            b"x",
+        ),
+        ("ok", file(b"ok"), b"ok"),
+    ];
+    h.run(opts(), Duration::from_millis(1500), guest(files));
+    assert_eq!(h.files(), ["mine", "ok"]);
+    // more than announced ends the link, and still leaves nothing
+    let h = Host::new();
+    let s = h.run(
+        opts(),
+        Duration::from_millis(800),
+        guest(vec![("long", long, b"123456")]),
+    );
+    assert_eq!(h.files(), ["mine"]);
+    assert!(s.error.unwrap().contains("more file data"));
+}
+
+#[test]
+fn everything_deleted_at_once() {
+    let h = Host::new();
+    (0..300).for_each(|i| fs::write(h.folder.join(format!("f{i}")), "x").unwrap());
+    let mut round = 0;
+    let mut honest = guest(vec![]);
+    let s = h.run(
+        opts(),
+        Duration::from_secs(3),
+        Box::new(move |c, m| {
+            if matches!(m, Msg::Scan { .. }) {
+                round += 1;
+                // takes all of it, says so for a while, and then has nothing
+                let all = (0..300)
+                    .map(|i| (format!("f{i}"), file(b"x")))
+                    .chain([("mine".to_owned(), file(b"mine"))]);
+                let set = if round == 5 { all.collect() } else { vec![] };
+                let gone = if round == 12 {
+                    (0..300)
+                        .map(|i| format!("f{i}"))
+                        .chain(["mine".into()])
+                        .collect()
+                } else {
+                    vec![]
+                };
+                return c.send(&Msg::Listing {
+                    now: 0,
+                    set,
+                    gone,
+                    odd: vec![],
+                    more: false,
+                });
+            }
+            honest(c, m)
+        }),
+    );
+    assert_eq!(h.files().len(), 301);
+    assert_eq!(s.state, State::Paused, "{s:?}");
+    assert!(s.question.unwrap().all_gone);
+}
+
+#[test]
+fn listings_without_end() {
+    // more and more files in one listing, then more and more bytes of names
+    for long in [false, true] {
+        let h = Host::new();
+        let mut honest = guest(vec![]);
+        let o = Options {
+            max_entries: 20_000,
+            ..opts()
+        };
+        let s = h.run(
+            o,
+            Duration::from_secs(60),
+            Box::new(move |c, m| {
+                if !matches!(m, Msg::Scan { .. }) {
+                    return honest(c, m);
+                }
+                for i in 0.. {
+                    let name = |j| {
+                        if long {
+                            "n".repeat(400_000)
+                        } else {
+                            format!("{i}-{j}")
+                        }
+                    };
+                    let set = (0..if long { 1 } else { 1000 })
+                        .map(|j| (name(j), file(b"x")))
+                        .collect();
+                    c.send(&Msg::Listing {
+                        now: 0,
+                        set,
+                        gone: vec![],
+                        odd: vec![(name(0), "x".into())],
+                        more: true,
+                    })?;
+                }
+                Ok(())
+            }),
+        );
+        assert_eq!(s.state, State::Failed, "{long}");
+        assert!(s.error.unwrap().contains("more than 20000 files"));
+        assert_eq!(h.files(), ["mine"]);
+    }
+}
+
+#[test]
+fn answers_out_of_place() {
+    type Bad = fn(&mut Conn) -> io::Result<()>;
+    let bad: [(&str, Bad); 9] = [
+        ("welcome", |c| {
+            c.send(&Msg::Welcome {
+                protocol: 99,
+                tree: "t".into(),
+            })
+        }),
+        ("welcome", |c| {
+            c.send(&Msg::Welcome {
+                protocol: PROTOCOL,
+                tree: "t".repeat(1000),
+            })
+        }),
+        ("welcome", |c| {
+            c.send(&Msg::Failed {
+                why: "\x1b[2Jno".into(),
+            })
+        }),
+        ("scan", |c| c.send(&Msg::Results { r: vec![] })),
+        ("scan", |c| c.data(b"bytes").and_then(|()| c.flush())),
+        ("scan", |_| Err(io::Error::other("hang up"))),
+        ("put", |c| {
+            c.send(&Msg::Results {
+                r: vec![Outcome::Ok; 7],
+            })
+        }),
+        ("put", |c| {
+            c.send(&Msg::Scan {
+                exclude: vec![],
+                entries: 1,
+                file: 1,
+            })
+        }),
+        ("wait", |c| {
+            c.send(&Msg::Get {
+                files: vec![("mine".into(), 4), ("../secret".into(), 6)],
+            })
+        }),
+    ];
+    for (i, (when, answer)) in bad.into_iter().enumerate() {
+        let h = Host::new();
+        let mut honest = guest(vec![]);
+        let s = h.run(
+            opts(),
+            Duration::from_millis(700),
+            Box::new(move |c, m| {
+                let now = match &m {
+                    Msg::Hello { .. } => "welcome",
+                    Msg::Scan { .. } => "scan",
+                    Msg::Put { .. } => "put",
+                    Msg::Wait { .. } => "wait",
+                    _ => "",
+                };
+                if now == when {
+                    answer(c)
+                } else {
+                    honest(c, m)
+                }
+            }),
+        );
+        assert_ne!(s.state, State::Synced, "{i}: {s:?}");
+        assert!(!s.error.unwrap().chars().any(char::is_control));
+        assert_eq!(h.files(), ["mine"], "{i}");
+    }
+}
+
+#[test]
+fn a_guest_that_says_nothing_or_is_always_busy() {
+    for busy in [false, true] {
+        let h = Host::new();
+        let o = Options {
+            timeout: Duration::from_millis(300),
+            ..opts()
+        };
+        let mut honest = guest(vec![]);
+        let s = h.run(
+            o,
+            Duration::from_millis(1200),
+            Box::new(move |c, m| {
+                if !matches!(m, Msg::Scan { .. }) {
+                    return honest(c, m);
+                }
+                if !busy {
+                    return Ok(());
+                }
+                loop {
+                    c.send(&Msg::Busy)?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }),
+        );
+        assert_eq!(s.state, State::Waiting);
+        assert_eq!(h.files(), ["mine"]);
+    }
+}
+
+/// The other end's folder, while a process in the zone swaps everything it can.
+#[cfg(target_os = "linux")]
+mod races {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use sekimore_vm_sync::names::Exclude;
+    use sekimore_vm_sync::tree::{Limits, Tree};
+    use sekimore_vm_sync::watch::Watch;
+
+    fn swap(a: &Path, b: &Path) {
+        let _ = renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE);
+    }
+
+    /// `w/d` and `w/f` change places with links out of the folder, all the time.
+    fn swapped(f: impl FnOnce(&mut Tree, &TestDir)) {
+        let d = TestDir::new();
+        fs::create_dir_all(d.join("w/d")).unwrap();
+        fs::create_dir_all(d.join("out")).unwrap();
+        for (p, c) in [("w/d/f", "inside"), ("w/f", "inside"), ("out/f", "canary")] {
+            fs::write(d.join(p), c).unwrap();
+        }
+        symlink(d.join("out"), d.join("w/d2")).unwrap();
+        symlink(d.join("out/f"), d.join("w/f2")).unwrap();
+        let mut t = Tree::open(&d.join("w"), &d.join("history")).unwrap();
+        let (stop, n) = (AtomicBool::new(false), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    swap(&d.join("w/d"), &d.join("w/d2"));
+                    swap(&d.join("w/f"), &d.join("w/f2"));
+                    n.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut t, &d)));
+            stop.store(true, Ordering::Relaxed);
+            if let Err(e) = r {
+                std::panic::resume_unwind(e);
+            }
+        });
+        assert!(n.load(Ordering::Relaxed) > 1000, "only {n:?} swaps");
+        assert_eq!(
+            tree(&d.join("out")).into_iter().collect::<Vec<_>>(),
+            [("f".to_owned(), "canary".to_owned())]
+        );
+        assert!(!tree(&d.join("history")).values().any(|c| c == "canary"));
+    }
+
+    fn for_a_second(mut f: impl FnMut(u64)) {
+        let t = Instant::now();
+        (0..)
+            .take_while(|_| t.elapsed() < Duration::from_secs(2))
+            .for_each(&mut f);
+    }
+
+    #[test]
+    fn reading_never_leaves_the_folder() {
+        swapped(|t, _| {
+            let canary = Sha::of(b"canary");
+            let (mut got, mut refused) = (0, 0);
+            for_a_second(|_| {
+                for p in ["d/f", "f"] {
+                    match t.read(p) {
+                        Ok((f, _)) => {
+                            assert_eq!(io::read_to_string(f).unwrap(), "inside");
+                            got += 1;
+                        }
+                        Err(_) => refused += 1,
+                    }
+                    t.flush_dirs().unwrap(); // so that the directory is looked up again
+                }
+                let l = Limits {
+                    entries: 1000,
+                    file: 1000,
+                };
+                let s = t
+                    .scan(
+                        &Exclude::default(),
+                        l,
+                        &mut Watch::default(),
+                        &mut || Ok(()),
+                    )
+                    .unwrap();
+                assert!(s.entries.values().all(|r| r.sha != Some(canary)));
+            });
+            assert!(got > 100 && refused > 100, "{got} {refused}");
+        });
+    }
+
+    #[test]
+    fn writing_never_leaves_the_folder() {
+        swapped(|t, _| {
+            let (mut done, mut refused) = (0, 0);
+            for_a_second(|i| {
+                let c = i.to_string().into_bytes();
+                let key = Key::File(Sha::of(&c), false);
+                for (p, expect) in [
+                    (format!("d/n{i}"), None),
+                    ("d/f".into(), Some(b"inside")),
+                    ("f".into(), Some(b"inside")),
+                ] {
+                    let expect = expect.map(|e| Key::File(Sha::of(e), false));
+                    let mut body = Some(c.clone());
+                    let r = t
+                        .stage(&p, key, expect, &mut || Ok(body.take()))
+                        .map(|s| t.commit(vec![s]).remove(0));
+                    if matches!(r, Ok(Ok(()))) {
+                        done += 1
+                    } else {
+                        refused += 1
+                    }
+                    let _ = t.flush_dirs();
+                    if expect.is_some() {
+                        // back to what is expected
+                        let mut body = Some(b"inside".to_vec());
+                        let old = Key::File(Sha::of(b"inside"), false);
+                        let _ = t
+                            .stage(&p, old, Some(key), &mut || Ok(body.take()))
+                            .map(|s| t.commit(vec![s]));
+                    }
+                }
+                let _ = t.mkdir(&format!("d/m{i}/x"));
+                let _ = t.flush_dirs();
+                let _ = t.rmdir(&format!("d/m{i}/x"));
+                let _ = t.delete(&format!("d/n{i}"), key);
+                let _ = t.delete("d/f", Key::File(Sha::of(b"canary"), false));
+                let _ = t.delete("f", Key::File(Sha::of(b"canary"), false));
+                let _ = t.set_apart("d/f", Key::File(Sha::of(b"canary"), false));
+                let _ = t.flush_dirs();
+            });
+            assert!(done > 50 && refused > 50, "{done} {refused}");
+        });
+    }
+
+    /// Nobody's save is lost, however close to ours it comes: it is under its name, or kept.
+    #[test]
+    fn a_save_during_a_replace_is_kept() {
+        let d = TestDir::new();
+        fs::create_dir(d.join("w")).unwrap();
+        let f = d.join("w/f");
+        fs::write(&f, "0").unwrap();
+        let mut t = Tree::open(&d.join("w"), &d.join("history")).unwrap();
+        let stop = AtomicBool::new(false);
+        let saves = std::thread::scope(|s| {
+            let editor = s.spawn(|| {
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    // as editors do: a new file over the old one
+                    fs::write(d.join("new"), format!("save {n}")).unwrap();
+                    let before = fs::read_to_string(&f).unwrap_or_default();
+                    fs::rename(&f, d.join(format!("replaced-{n}"))).ok();
+                    fs::rename(d.join("new"), &f).unwrap();
+                    let _ = before;
+                    std::thread::sleep(Duration::from_micros(n % 8 * 400));
+                }
+                n
+            });
+            let (mut ok, mut no) = (0, 0);
+            for_a_second(|i| {
+                let c = format!("sync {i}").into_bytes();
+                let Ok(now) = fs::read(&f) else { return };
+                let mut body = Some(c.clone());
+                let (key, old) = (
+                    Key::File(Sha::of(&c), false),
+                    Key::File(Sha::of(&now), false),
+                );
+                match t
+                    .stage("f", key, Some(old), &mut || Ok(body.take()))
+                    .map(|s| t.commit(vec![s]).remove(0))
+                {
+                    Ok(Ok(())) => ok += 1,
+                    _ => no += 1,
+                }
+            });
+            stop.store(true, Ordering::Relaxed);
+            assert!(ok > 10 && no > 10, "{ok} {no}");
+            editor.join().unwrap()
+        });
+        // what the last scan would do for a run that was cut
+        let l = Limits {
+            entries: 1000,
+            file: 1000,
+        };
+        t.scan(
+            &Exclude::default(),
+            l,
+            &mut Watch::default(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let all: Vec<String> = tree(&d).into_values().collect();
+        let lost: Vec<_> = (1..=saves)
+            .filter(|n| !all.contains(&format!("save {n}")))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "{} of {saves} saves lost: {lost:?}",
+            lost.len()
+        );
+    }
+}
