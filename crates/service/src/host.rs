@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use sekimore_vm_cable::{Config as CableConfig, Stats, Wire};
 use sekimore_vm_proto::ctl;
-use sekimore_vm_vmm::boot::Boot;
+use sekimore_vm_vmm::boot::{self, Boot, Direct};
 use sekimore_vm_vmm::{Verified, VmProcess, VmSpec, Vmm};
 
 use crate::config::{Paths, WireDef, CTL_PORT, VMS, WIRES};
@@ -51,11 +51,16 @@ pub trait Host: Send + Sync {
     }
     fn verify(&self) -> Result<Verified, String>;
     fn spec(&self, vm: &str) -> VmSpec;
-    fn start_vm(&self, verified: &Verified, spec: &VmSpec) -> Result<Proc, String>;
-    /// Whether the VM's boot files are as pinned (see [`Vmm::check_boot`]).
-    fn check_boot(&self, _spec: &VmSpec) -> Result<(), String> {
-        Ok(())
+    /// The VM's checked boot files, for `start_vm` (see [`Vmm::prepare_boot`]).
+    fn prepare_boot(&self, _spec: &VmSpec) -> Result<Option<Direct>, String> {
+        Ok(None)
     }
+    fn start_vm(
+        &self,
+        verified: &Verified,
+        spec: &VmSpec,
+        direct: Option<Direct>,
+    ) -> Result<Proc, String>;
     /// Listens on both VMs' sockets of the wire; an error when either cannot be bound.
     fn start_relay(&self, wire: &WireDef) -> Result<Box<dyn Relay>, String>;
     /// Runs `cmd` in the guest over its control channel: its output and exit code.
@@ -64,7 +69,7 @@ pub trait Host: Send + Sync {
     fn open(&self, vm: &str) -> Result<sock::Stream, String> {
         Err(format!("{vm}: no connection"))
     }
-    /// Removes the sockets a previous run left (also after a crash).
+    /// Removes the sockets and the boot files' copies a previous run left (also after a crash).
     fn clean(&self) -> io::Result<()>;
     /// Removes one VM's own vsock socket, which its VMM left when it exited; the relays'
     /// sockets of that VM stay (they keep listening).
@@ -145,10 +150,19 @@ impl Host for RealHost {
         }
     }
 
-    fn start_vm(&self, verified: &Verified, spec: &VmSpec) -> Result<Proc, String> {
+    fn prepare_boot(&self, spec: &VmSpec) -> Result<Option<Direct>, String> {
+        self.vmm.prepare_boot(spec).map_err(|e| e.to_string())
+    }
+
+    fn start_vm(
+        &self,
+        verified: &Verified,
+        spec: &VmSpec,
+        direct: Option<Direct>,
+    ) -> Result<Proc, String> {
         let p = self
             .vmm
-            .start(verified, spec, &self.paths.vmm_log(&spec.name))
+            .start(verified, spec, direct, &self.paths.vmm_log(&spec.name))
             .map_err(|e| e.to_string())?;
         let how = match p.boot() {
             Boot::Direct { release } => {
@@ -159,10 +173,6 @@ impl Host for RealHost {
         // not eprintln!, which panics when stderr is gone
         let _ = writeln!(io::stderr(), "{}: boot {how}", spec.name);
         Ok(p)
-    }
-
-    fn check_boot(&self, spec: &VmSpec) -> Result<(), String> {
-        self.vmm.check_boot(spec).map_err(|e| e.to_string())
     }
 
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
@@ -223,6 +233,15 @@ impl Host for RealHost {
                 }
             }
         }
+        if let Ok(rd) = std::fs::read_dir(self.paths.exec_dir()) {
+            for e in rd.flatten() {
+                // a folder is none of ours, whatever its name
+                let file = e.file_type().is_ok_and(|t| !t.is_dir());
+                if file && e.file_name().to_str().is_some_and(boot::is_copy) {
+                    remove(&e.path())?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -251,9 +270,9 @@ pub const EXEC_OUTPUT_MAX: usize = 1 << 20;
 
 /// A stream whose reads and writes fail once `end` has passed: a guest that trickles output
 /// cannot hold the daemon past the command's timeout.
-struct Deadline<'a> {
-    s: &'a mut sock::Stream,
-    end: Instant,
+pub(crate) struct Deadline<'a> {
+    pub(crate) s: &'a mut sock::Stream,
+    pub(crate) end: Instant,
 }
 
 impl Deadline<'_> {
@@ -262,7 +281,7 @@ impl Deadline<'_> {
         if left.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "control channel: deadline passed",
+                "no whole answer in time",
             ));
         }
         Ok(left)
@@ -271,7 +290,7 @@ impl Deadline<'_> {
 
 /// macOS refuses setsockopt (EINVAL) on a Unix socket whose peer has closed. The read or write
 /// that follows then returns EOF or an error at once, so the missing timeout does not matter.
-fn tolerate_closed(r: io::Result<()>) -> io::Result<()> {
+pub(crate) fn tolerate_closed(r: io::Result<()>) -> io::Result<()> {
     match r {
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
         r => r,
@@ -456,13 +475,13 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// clean() removes the VMs' sockets and the NAT's, nothing else.
+    /// clean() removes the VMs' sockets, the NAT's and the boot files' copies, nothing else.
     #[test]
-    fn clean_removes_only_our_sockets() {
+    fn clean_removes_only_what_a_run_left() {
         let d = std::env::temp_dir().join(format!("svm-clean-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let paths = Paths::from_lookup(|k| (k == "SEKIMORE_VM_HOME").then(|| d.clone())).unwrap();
-        for dir in paths.private_dirs() {
+        for dir in paths.private_dirs().into_iter().chain([paths.exec_dir()]) {
             std::fs::create_dir_all(dir).unwrap();
         }
         let ours = [
@@ -471,11 +490,15 @@ mod tests {
             paths.vmm_api("zone"),
             paths.nat_dir().join("gw-wan.sock"),
             paths.nat_dir().join("vfkit-1a2b-3c4d.sock"),
+            paths.exec_dir().join("gw-0-vmlinuz"),
+            paths.exec_dir().join("gw-0-initrd.img"),
         ];
         let theirs = [
             paths.run_dir().join("other.sock"),
             paths.nat_dir().join("gw-gvproxy.json"),
+            paths.exec_dir().join("vfkit"),
         ];
+        std::fs::create_dir(paths.exec_dir().join("x-vmlinuz")).unwrap();
         for p in ours.iter().chain(theirs.iter()) {
             std::fs::write(p, b"").unwrap();
         }

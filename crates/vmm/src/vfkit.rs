@@ -85,8 +85,8 @@ pub fn args(
             // the command line has no comma (boot.rs builds it)
             Some(d) => format!(
                 "linux,kernel={},initrd={},cmdline=console=hvc0 {}",
-                arg_path(&d.kernel, "kernel")?,
-                arg_path(&d.initrd, "initrd")?,
+                arg_path(d.kernel(), "kernel")?,
+                arg_path(d.initrd(), "initrd")?,
                 d.cmdline()
             ),
             None => format!(
@@ -452,10 +452,16 @@ mod run {
             Ok(())
         }
 
+        /// Copies, in the folder vfkit itself runs from.
+        fn prepare_boot(&self, spec: &VmSpec) -> Result<Option<Direct>, VmmError> {
+            boot::resolve(&spec.boot, Some((&self.exec_dir, &spec.name)))
+        }
+
         fn start(
             &self,
             verified: &Verified,
             spec: &VmSpec,
+            direct: Option<Direct>,
             log: &Path,
         ) -> Result<Box<dyn VmProcess>, VmmError> {
             for d in &spec.disks {
@@ -473,7 +479,6 @@ mod run {
                 .nic_mac
                 .as_ref()
                 .map(|_| gvproxy::files(&spec.nat_dir, &spec.name).socket);
-            let direct = boot::resolve(&spec.boot, Some((&self.exec_dir, &spec.name)))?;
             let argv = args(spec, nat_sock.as_deref(), create_vars, direct.as_ref())?;
             // a vfkit that was killed leaves the sockets it bound, and binding again would fail
             remove_stale(&spec.vsock)?;
@@ -512,6 +517,7 @@ mod run {
         /// gvproxy, for a VM with a NIC; ended with the VM.
         nat: Option<Guarded>,
         api: std::path::PathBuf,
+        /// The kernel and initrd it booted: their copies go with it.
         direct: Option<Direct>,
     }
 
@@ -594,6 +600,7 @@ impl crate::Vmm for Vfkit {
         &self,
         _: &Verified,
         _: &VmSpec,
+        _: Option<Direct>,
         _: &Path,
     ) -> Result<Box<dyn crate::VmProcess>, VmmError> {
         Err(VmmError::Unsupported("vfkit runs on macOS".into()))
@@ -660,8 +667,8 @@ mod tests {
         let mut want = args(&spec(), nat, false, None).unwrap();
         want[5] = format!(
             "linux,kernel={},initrd={},cmdline=console=hvc0 {}",
-            b.kernel.display(),
-            b.initrd.display(),
+            b.kernel().display(),
+            b.initrd().display(),
             b.cmdline()
         );
         assert_eq!(got, want);
@@ -906,7 +913,7 @@ mod tests {
             std::fs::File::open("/dev/null").unwrap(),
         );
         let e = vf
-            .start(&v, &s, Path::new("/nonexistent/log"))
+            .start(&v, &s, None, Path::new("/nonexistent/log"))
             .err()
             .unwrap();
         assert!(e.to_string().contains("no disk at"), "{e}");

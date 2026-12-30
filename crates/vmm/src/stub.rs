@@ -27,7 +27,13 @@ impl Vmm for Stub {
         Err(unsupported())
     }
 
-    fn start(&self, _: &Verified, _: &VmSpec, _: &Path) -> Result<Box<dyn VmProcess>, VmmError> {
+    fn start(
+        &self,
+        _: &Verified,
+        _: &VmSpec,
+        _: Option<crate::boot::Direct>,
+        _: &Path,
+    ) -> Result<Box<dyn VmProcess>, VmmError> {
         Err(unsupported())
     }
 }

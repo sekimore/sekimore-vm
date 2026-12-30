@@ -2,7 +2,9 @@
 
 use std::io::{self, IsTerminal, Write};
 
-pub use sys::{size, Input, RawMode};
+use sekimore_vm_service::term::{AT_REST, KEYS_AT_REST, TABS_AT_REST};
+
+pub use sys::{size, Colours, Input, RawMode};
 
 pub fn stdout_is_terminal() -> bool {
     io::stdout().is_terminal()
@@ -50,13 +52,22 @@ pub fn write(to: &mut (impl Write + IsTerminal), b: &[u8]) -> io::Result<()> {
     to.flush()
 }
 
-/// What puts a terminal back that a program was cut off from: the modes a full-screen program sets.
-const RESET: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?1l\x1b[?7h\x1b[?25h\x1b[!p\x1b(B\x0f\x1b[0m\r\n";
+/// The modes a full-screen program sets, off. For a session cut off from the daemon, which would
+/// have put back what was left on.
+const MODES_OFF: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[?1l\x1b[?7h\x1b[?25h";
 
 fn left(cut_off: bool) {
     if cut_off {
+        let all = [
+            MODES_OFF,
+            KEYS_AT_REST,
+            TABS_AT_REST,
+            AT_REST,
+            "\x1b[0m\r\n",
+        ]
+        .concat();
         let mut o = io::stdout();
-        let _ = o.write_all(RESET.as_bytes()).and_then(|_| o.flush());
+        let _ = o.write_all(all.as_bytes()).and_then(|_| o.flush());
     }
 }
 
@@ -108,6 +119,15 @@ mod sys {
         }
     }
 
+    /// Every terminal here has them.
+    pub struct Colours;
+
+    impl Colours {
+        pub fn on() -> Colours {
+            Colours
+        }
+    }
+
     pub struct Input(io::Stdin);
 
     impl Input {
@@ -130,7 +150,7 @@ mod sys {
         FlushConsoleInputBuffer, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle,
         ReadConsoleW, SetConsoleMode, CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN,
         ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-        ENABLE_WRAP_AT_EOL_OUTPUT, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        ENABLE_WRAP_AT_EOL_OUTPUT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
 
     fn handle(which: u32) -> HANDLE {
@@ -203,6 +223,36 @@ mod sys {
             }
             let _ = set_mode(i, self.input);
             let _ = set_mode(handle(STD_OUTPUT_HANDLE), self.output);
+        }
+    }
+
+    /// Colours on stdout and stderr, which a console takes for text until it is told; as it was
+    /// when this is dropped.
+    pub struct Colours(Vec<(u32, u32)>);
+
+    impl Colours {
+        pub fn on() -> Colours {
+            let mut was = Vec::new();
+            for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let h = handle(which);
+                // not a console: no mode, nothing to do
+                if let Ok(m) = mode(h) {
+                    let on = m | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+                    if set_mode(h, on).is_ok() {
+                        was.push((which, m));
+                    }
+                }
+            }
+            Colours(was)
+        }
+    }
+
+    impl Drop for Colours {
+        fn drop(&mut self) {
+            // the first mode last: both handles may be one console
+            for &(which, m) in self.0.iter().rev() {
+                let _ = set_mode(handle(which), m);
+            }
         }
     }
 

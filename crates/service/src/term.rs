@@ -28,6 +28,14 @@ const MODES: [u16; 33] = [
 /// The modes that are on in a terminal at rest.
 const ON_AT_REST: [u16; 5] = [7, 8, 25, 1035, 1036];
 
+/// Soft reset (margins, insert mode, origin, colours), newline mode, keypad, ASCII letters in both
+/// character sets, the usual cursor.
+pub const AT_REST: &str = "\x1b[!p\x1b[4l\x1b[20l\x1b>\x1b)B\x1b(B\x0f\x1b[0 q";
+/// How keys are reported: kitty's stack and flags, xterm's modifyCursorKeys, -FunctionKeys, -OtherKeys.
+pub const KEYS_AT_REST: &str = "\x1b[<99u\x1b[=0u\x1b[>1m\x1b[>2m\x1b[>4m";
+/// A tab stop every 8 columns.
+pub const TABS_AT_REST: &str = "\x1b[?5W";
+
 enum State {
     Ground,
     Esc,
@@ -48,6 +56,7 @@ pub struct Cleaner {
     /// Modes the output left in another state than at rest.
     modes: BTreeSet<u16>,
     keyboard: bool,
+    tabs: bool,
     colour: bool,
 }
 
@@ -79,6 +88,7 @@ impl Cleaner {
             utf8: Vec::new(),
             modes: BTreeSet::new(),
             keyboard: false,
+            tabs: false,
             colour: false,
         }
     }
@@ -104,10 +114,12 @@ impl Cleaner {
                 out.push_str(&format!("\x1b[?{m}{on}"));
             }
             if std::mem::take(&mut self.keyboard) {
-                out.push_str("\x1b[<99u\x1b[>4;0m");
+                out.push_str(KEYS_AT_REST);
             }
-            // soft reset (margins, insert mode, origin, colours), ASCII letters, the usual cursor
-            out.push_str("\x1b[!p\x1b(B\x0f\x1b[0 q");
+            if std::mem::take(&mut self.tabs) {
+                out.push_str(TABS_AT_REST);
+            }
+            out.push_str(AT_REST);
             self.colour = true;
         }
         if std::mem::take(&mut self.colour) {
@@ -209,6 +221,7 @@ impl Cleaner {
             b'7' | b'8' | b'=' | b'>' | b'D' | b'E' | b'H' | b'M' | b'c'
                 if self.kind == Clean::Screen =>
             {
+                self.tabs |= matches!(b, b'H' | b'c');
                 out.extend_from_slice(&[0x1b, b])
             }
             0x20..=0x2f => self.state = State::EscInter(b),
@@ -251,7 +264,11 @@ impl Cleaner {
         match (prefix, inter, end) {
             (None, b"", b'h' | b'l') if matches!(params, b"4" | b"20") => pass(out),
             (None, b"", b'@'..=b'M' | b'P' | b'S' | b'T' | b'X' | b'Z') => pass(out),
-            (None, b"", b'`' | b'a' | b'b' | b'c' | b'd' | b'e' | b'f' | b'g') => pass(out),
+            (None, b"", b'g') => {
+                self.tabs = true;
+                pass(out)
+            }
+            (None, b"", b'`' | b'a' | b'b' | b'c' | b'd' | b'e' | b'f') => pass(out),
             (None, b"", b'n' | b'r' | b's' | b'u') => pass(out),
             (Some(b'?'), b"", b'h' | b'l') => self.set_modes(params, end, out),
             (Some(b'?'), b"", b'J' | b'K' | b'n' | b'm' | b'u') => pass(out),
@@ -462,6 +479,19 @@ mod tests {
             assert!(end.contains(s), "{s:?} in {end:?}");
         }
         assert!(!end.contains("2004"));
+        // newline mode, keypad, a line-drawing G1, tab stops, how keys are reported
+        let mut c = Cleaner::new(Clean::Screen);
+        c.clean(b"\x1b[20h\x1b=\x1b)0\x1b[3g\x1b[>2;1m\x1b[=1u");
+        let end = String::from_utf8(c.finish()).unwrap();
+        for s in [
+            "\x1b[20l", "\x1b>", "\x1b)B", "\x1b[?5W", "\x1b[>2m", "\x1b[=0u",
+        ] {
+            assert!(end.contains(s), "{s:?} in {end:?}");
+        }
+        // the person's own tab stops stay when the zone set none
+        let mut c = Cleaner::new(Clean::Screen);
+        c.clean(b"a\tb");
+        assert!(!String::from_utf8(c.finish()).unwrap().contains("?5W"));
         // text that had no colour gets nothing appended
         let mut c = Cleaner::new(Clean::Text);
         c.clean(b"plain\n");

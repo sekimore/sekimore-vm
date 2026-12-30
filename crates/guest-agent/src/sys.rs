@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::time::Duration;
 
 use sekimore_vm_proto::enter::Size;
 
@@ -18,6 +19,11 @@ const TIOCSCTTY: c_ulong = 0x540e;
 const TIOCSWINSZ: c_ulong = 0x5414;
 const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+const O_NONBLOCK: c_int = 0o4000;
+const POLLIN: i16 = 1;
+const POLLOUT: i16 = 4;
 pub const SIGHUP: c_int = 1;
 pub const SIGKILL: c_int = 9;
 
@@ -35,6 +41,13 @@ struct Winsize {
     rows: u16,
     cols: u16,
     pixels: [u16; 2],
+}
+
+#[repr(C)]
+struct Pollfd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
 }
 
 /// Larger than any libc's `struct termios`, which only libc's own functions read here.
@@ -60,6 +73,7 @@ extern "C" {
     fn ioctl(fd: c_int, what: c_ulong, ...) -> c_int;
     fn fcntl(fd: c_int, what: c_int, ...) -> c_int;
     fn setsid() -> c_int;
+    fn poll(fds: *mut Pollfd, n: c_ulong, ms: c_int) -> c_int;
     #[link_name = "kill"]
     fn kill_(pid: c_int, signal: c_int) -> c_int;
 }
@@ -142,6 +156,44 @@ pub fn pty(size: Size) -> io::Result<(OwnedFd, OwnedFd)> {
     }
 }
 
+/// Reads and writes on `fd`, and on its duplicates, return at once from now on.
+pub fn nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
+    // SAFETY: no memory involved
+    unsafe {
+        let f = check(fcntl(fd.as_raw_fd(), F_GETFL))?;
+        check(fcntl(fd.as_raw_fd(), F_SETFL, f | O_NONBLOCK))?;
+    }
+    Ok(())
+}
+
+/// Waits until a read on `fd` does not block: bytes, the end or an error.
+pub fn wait_readable(fd: &impl AsRawFd) {
+    let mut p = Pollfd {
+        fd: fd.as_raw_fd(),
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one entry. A failure (a signal) only means one more look at the descriptor
+    unsafe {
+        poll(&mut p, 1, -1);
+    }
+}
+
+/// Waits until `fd` takes bytes, for `d` at most.
+pub fn wait_writable(fd: &impl AsRawFd, d: Duration) {
+    let mut p = Pollfd {
+        fd: fd.as_raw_fd(),
+        events: POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one entry
+    let n = unsafe { poll(&mut p, 1, d.as_millis() as i32) };
+    // a terminal whose other end is closed is reported at once each time, full or not
+    if n != 0 && p.revents & POLLOUT == 0 {
+        std::thread::sleep(d);
+    }
+}
+
 /// Sets the size; the kernel tells the program with SIGWINCH.
 pub fn resize(master: &OwnedFd, size: Size) {
     // SAFETY: reads one Winsize
@@ -164,10 +216,10 @@ pub fn own_session(cmd: &mut Command, tty: bool) {
     }
 }
 
-/// Signals a child that has not been waited for.
+/// Signals a child that has not been waited for, started with [`own_session`], and what it started.
 pub fn kill(pid: u32, signal: c_int) {
     // SAFETY: no memory involved
     unsafe {
-        kill_(pid as c_int, signal);
+        kill_(-(pid as c_int), signal);
     }
 }
