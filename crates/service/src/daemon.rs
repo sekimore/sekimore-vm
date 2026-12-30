@@ -7,7 +7,10 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sekimore_vm_api::enter::exec_zone;
+
 use crate::config::Paths;
+use crate::enter;
 use crate::handlers::route;
 use crate::host::{Host, RealHost};
 use crate::http::{read_request, roundtrip, write_response, HttpError};
@@ -111,6 +114,11 @@ fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) -> bool {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
     let mut down = false;
     let (code, body) = match read_request(&mut conn) {
+        Ok(req) if exec_zone(&req.path).is_some() => {
+            let zone = exec_zone(&req.path).unwrap_or_default();
+            enter::serve(svc, conn, &req.method, zone, &req.body);
+            return false;
+        }
         Ok(req) => {
             let r = route(svc, &req.method, &req.path, &req.body);
             down = req.path == sekimore_vm_api::PATH_DOWN && r.0 == 200;

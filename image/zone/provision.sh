@@ -15,6 +15,8 @@
 #   - everything a container needs at start is its config, not set at run time: the hooks that make
 #     its wire's eth0 with address and default route (raw.lxc), and /etc/resolv.conf in its root
 #     before its first start, so its dockerd starts with the gateway as DNS
+# And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
+# port and runs what the host asks for in the containers.
 # Disk: the pools and /work are loop files whose sizes, with a reserve for the VM, fit on the disk
 # (disk-room.sh). So none of them can take the space of another, or the VM's. A container that filled
 # its pool may not start again (Incus writes there at each start): pool-spare.sh lends it the rest.
@@ -64,7 +66,7 @@ for c in $CONTAINERS; do
   echo "CT=${c%%:*}" >> "/etc/sekivm/wire-$w.env"
 done
 
-pkgs="incus-base mmdebstrap btrfs-progs apparmor jq curl ca-certificates"
+pkgs="incus-base mmdebstrap btrfs-progs apparmor jq curl ca-certificates rustc"
 ok=
 for i in 1 2 3 4 5; do
   # shellcheck disable=SC2086 # a list of packages
@@ -283,7 +285,7 @@ EOF
   # unpacking need
   incus init "$IMG" "$name" -s "$name" -c security.nesting=true \
     -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
-    -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false \
+    -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false -c boot.host_shutdown_timeout=25 \
     -c raw.apparmor="$VSOCK_AA" -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
     >/tmp/sekivm-init.err 2>&1 || fail "incus init $name: $(tail -n 1 /tmp/sekivm-init.err | cut -c1-160)"
   incus config device set "$name" root size="$CT_DISK" >/dev/null 2>/tmp/sekivm-quota.err \
@@ -439,6 +441,12 @@ EOF
   [ -z "$(ip -o link show type tun)" ] || fail "a TAP in the VM after $name stopped: $(ip -o link show type tun | head -n 1)"
   checks="$checks $name: eth0 $a$m, /work nosuid,nodev, vsock refused, dockerd up;"
 done
+
+# the guest agent, from the next boot on; the compiler was for it alone
+agent=$(dirname "$0")/agent.sh
+bash "$agent" build || fail "building the guest agent"
+DEBIAN_FRONTEND=noninteractive apt-get -q purge -y --autoremove rustc >/dev/null || fail "purging rustc"
+bash "$agent" install || fail "installing the guest agent"
 
 room=$(/usr/local/lib/sekivm/disk-room.sh) || fail "the disk is too small:$room"
 

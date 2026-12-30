@@ -348,10 +348,13 @@ dependencies = [
  "libc",
  "sekimore-vm-api",
  "sekimore-vm-approve",
+ "sekimore-vm-guest-agent",
+ "sekimore-vm-proto",
  "sekimore-vm-service",
  "sekimore-vm-vmm",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -386,6 +389,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sekimore-vm-guest-agent"
+version = "0.1.0"
+dependencies = [
+ "sekimore-vm-proto",
+]
+
+[[package]]
 name = "sekimore-vm-proto"
 version = "0.1.0"
 
@@ -401,6 +411,7 @@ dependencies = [
  "sekimore-vm-vmm",
  "serde",
  "serde_json",
+ "toml",
  "uds_windows",
  "windows-sys 0.61.2",
 ]

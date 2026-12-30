@@ -14,7 +14,8 @@ Work in progress.
 | `crates/api` | REST types (serde), shared with other clients |
 | `crates/approve` | the person's approval of a project's rules: key, approved copies, review. The CLI links it, the daemon does not; an orchestrator takes it over |
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
-| `crates/proto` | wire formats: the cable's frames, the control channel |
+| `crates/proto` | wire formats: the cable's frames, the control channel, sessions in the containers |
+| `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; built there with Debian's `rustc` |
 | `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream; not joined to the daemon yet |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
@@ -30,7 +31,23 @@ sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
+sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
+sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
 ```
+
+Both run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
+environment goes in except the terminal's kind.
+
+- What a container writes on your terminal is cleaned: no clipboard, no window title, no links.
+  `exec` on a terminal keeps text and colours only.
+- `exec --raw`, a pipe and a file get the exact bytes. So does what comes after the pipe:
+  `exec ... | less -R`, and `exec` over an `ssh` without a terminal, put them on your terminal
+  uncleaned.
+- A container can make its prompt look like your own. `shell` says on a line of its own which zone it
+  enters, and when it ended.
+- `exec` exits with the command's code; 125 is sekimore-vm's own failure.
+- A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
+  `docker run`) goes on until `down`.
 
 ## Rules
 
@@ -73,6 +90,50 @@ trusted.add = ["status.example"]
 The approval key, the approved copies and their history are in `approvals/` of sekimore-vm's state folder
 (`SEKIMORE_VM_APPROVALS` for another one). No VM reaches it; any program of the same user does.
 Do not put it in a folder a zone can write to. On macOS and Linux a key that others can read is refused.
+
+### Sizes
+
+The zone VM gets half of the computer's memory (32 GiB at most; three eighths of less than 24 GiB), all
+CPUs but two, and a disk that may grow to 160 GiB (less on a small disk: two fifths of it, and half of what
+is free when the VM first starts, at most). Most of it is the sandbox's. `status` shows it,
+`status -v` with the containers' parts.
+
+| Memory of the computer | zone VM | sandbox | trusted |
+|---|---|---|---|
+| 16 GiB | 6 GiB | 4.0 GiB | 0.9 GiB |
+| 32 GiB | 16 GiB | 13.2 GiB | 1.5 GiB |
+| 64 GiB | 32 GiB | 27.9 GiB | 2.5 GiB |
+
+The gw VM has 2 GiB more. Of 160 GiB of disk, sandbox may use 83, `/work` 51, trusted 16.
+
+**The computer gets the memory back only at `down`.** What the VM has used once stays with it, also when
+the work in it is over. If you need more of it for other programs, give the VM less: `memory` below.
+
+Other sizes go into the settings file; what you leave out is worked out from the rest:
+
+```toml
+[vm]
+memory = "12G"
+cpus = 8
+disk = "300G"
+work = "100G"         # /work, which both containers have
+
+[vm.sandbox]          # also [vm.trusted]
+memory = "10G"
+cpus = 6
+disk = "150G"         # its root, home and nested containers
+```
+
+- `up` puts the approved rules in force first and returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
+  VMs keep running.
+- They count from the zone VM's next start (`down`, then `up`). An existing disk grows, nothing in it is lost.
+- A disk does not shrink: `up` refuses a smaller one and starts nothing.
+- The disk is a sparse file and takes space only as it fills. When the computer itself has little left,
+  `up` and `status` say so.
+- A backup or copy program that does not know sparse files writes the disk's full size, up to 160 GiB: leave
+  the VMs' disks out of the backup.
+- The containers' parts always fit in the VM together with what it needs itself: a container that uses all
+  of its own cannot take the other's.
 
 Checks on Linux:
 

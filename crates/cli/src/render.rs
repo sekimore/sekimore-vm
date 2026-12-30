@@ -2,7 +2,8 @@
 
 use std::fmt::Write;
 
-use sekimore_vm_api::{Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_api::{ContainerSizes, Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_service::sizes::{gib, summary};
 
 fn vm_line(v: &VmStatus) -> String {
     let mut s = format!("{:<5} {:<8}", v.name, v.state.as_str());
@@ -12,7 +13,7 @@ fn vm_line(v: &VmStatus) -> String {
     if matches!(v.state, VmState::Running | VmState::Starting) {
         s.push_str(if v.ctl { "  ctl ok" } else { "  ctl -" });
     }
-    if let (VmState::Failed, Some(e)) = (v.state, &v.error) {
+    if let (VmState::Failed | VmState::Stopped, Some(e)) = (v.state, &v.error) {
         let _ = write!(s, "  {e}");
     }
     s.trim_end().to_string()
@@ -68,6 +69,10 @@ pub fn render(st: &Status, verbose: bool) -> String {
     }
     for v in &st.vms {
         out.push_str(&vm_line(v));
+        let sizes = st.sizes.as_ref().filter(|_| v.name == "zone");
+        if let Some(s) = sizes {
+            let _ = write!(out, "  {}", summary(s));
+        }
         out.push('\n');
         if let (Some(new), Some(k)) = (&v.newer_kernel, &v.kernel) {
             let _ = writeln!(
@@ -92,6 +97,12 @@ pub fn render(st: &Status, verbose: bool) -> String {
                 (None, _) => {}
             }
             let _ = writeln!(out, "  console {}", v.console);
+            if let Some(s) = sizes {
+                for (n, c) in [("sandbox", &s.sandbox), ("trusted", &s.trusted)] {
+                    let _ = writeln!(out, "  {n} up to {}", container(c));
+                }
+                let _ = writeln!(out, "  /work up to {}", gib(s.work_mib));
+            }
         }
     }
     for w in &st.wires {
@@ -105,12 +116,34 @@ pub fn render(st: &Status, verbose: bool) -> String {
             );
         }
     }
+    for n in &st.notes {
+        let _ = writeln!(out, "note  {n}");
+    }
     out
+}
+
+fn container(c: &ContainerSizes) -> String {
+    format!(
+        "{}, {} CPUs, {} processes, disk {}",
+        gib(c.memory_mib),
+        c.cpus,
+        c.processes,
+        gib(c.disk_mib)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vm_stopped_by_force_says_so() {
+        let why = "did not power off within 60 s: stopped by force";
+        let v = vm("zone", VmState::Stopped, None, false, Some(why));
+        assert_eq!(vm_line(&v), format!("zone  stopped   {why}"));
+        let v = vm("zone", VmState::Stopped, None, false, None);
+        assert_eq!(vm_line(&v), "zone  stopped");
+    }
 
     #[test]
     fn how_a_vm_was_booted_shows_with_v_only() {
@@ -123,6 +156,9 @@ mod tests {
             daemon: None,
             vms: vec![v, z, vm("off", VmState::Stopped, None, false, None)],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         let out = render(&st, true);
         assert!(
@@ -143,6 +179,9 @@ mod tests {
             daemon: None,
             vms: vec![v],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(render(&st, false).lines().count(), 1);
         st.vms[0].newer_kernel = Some("6.12.9-cloud-arm64".into());
@@ -209,6 +248,9 @@ mod tests {
                 wire("a", 1024, true, true, true, [0, 0]),
                 wire("b", 1026, true, false, true, [0, 2]),
             ],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(
             render(&st, false),
@@ -234,6 +276,9 @@ mod tests {
                 ),
             ],
             wires: vec![wire("a", 1024, false, true, true, [0, 0])],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(
             render(&st, false),
@@ -252,6 +297,9 @@ mod tests {
             }),
             vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         let out = render(&st, true);
         assert_eq!(

@@ -91,6 +91,31 @@ struct World {
     boot_error: Option<String>,
     /// starting this VM kills the other one's process (it dies during a restart)
     kills_other_on_start: Option<String>,
+    /// the zone VM's sizes, as the settings have them
+    sizes: Option<Result<ZoneSizes, String>>,
+    /// what sizes.sh in the zone VM prints, and its exit code
+    sizes_out: (String, i32),
+    remembered: Option<ZoneSizes>,
+    /// what ready.sh in the zone VM prints
+    ready: Option<Result<(String, i32), String>>,
+    space: Option<String>,
+}
+
+fn sizes_of(memory: u64) -> ZoneSizes {
+    let c = |m| sekimore_vm_api::ContainerSizes {
+        memory_mib: m,
+        cpus: 4,
+        processes: 2000,
+        disk_mib: 30 << 10,
+    };
+    ZoneSizes {
+        memory_mib: memory,
+        cpus: 4,
+        disk_mib: 100 << 10,
+        work_mib: 20 << 10,
+        sandbox: c(memory - 2048),
+        trusted: c(1024),
+    }
 }
 
 #[derive(Clone)]
@@ -172,6 +197,10 @@ impl Host for Fake {
     }
     fn start_vm(&self, _: &Verified, spec: &VmSpec, _: Option<Direct>) -> Result<Proc, String> {
         self.w().calls.push(format!("start {}", spec.name));
+        if spec.mem != "2G" {
+            let l = format!("with {} {}", spec.mem, spec.cpus);
+            self.w().calls.push(l);
+        }
         if self.w().kills_other_on_start.as_deref() == Some(spec.name.as_str()) {
             let other = if spec.name == "gw" { "zone" } else { "gw" };
             self.proc(other).lock().unwrap().exited = Some(1);
@@ -194,6 +223,15 @@ impl Host for Fake {
     }
     fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
         let mut w = self.0.lock().unwrap();
+        if cmd.contains("SEKIVM_READY") {
+            w.calls.push(format!("ready {vm}"));
+            return w.ready.clone().unwrap_or(Ok((String::new(), 0)));
+        }
+        if cmd.contains("SEKIVM_SIZES") {
+            let head = cmd.lines().nth(1).unwrap().to_string();
+            w.calls.push(format!("sizes {vm} {head}"));
+            return Ok(w.sizes_out.clone());
+        }
         w.calls.push(format!("exec {vm} {cmd}"));
         let alive = w
             .procs
@@ -245,6 +283,20 @@ impl Host for Fake {
     }
     fn vm_logs(&self, vm: &str) -> String {
         format!("{vm}.err")
+    }
+    fn sizes(&self) -> Result<Option<ZoneSizes>, String> {
+        self.w().sizes.clone().transpose()
+    }
+    fn fit_disk(&self, s: &ZoneSizes) -> Result<(), String> {
+        self.w().calls.push(format!("disk {}", s.disk_mib));
+        Ok(())
+    }
+    fn remember(&self, s: &ZoneSizes) -> Result<(), String> {
+        self.w().remembered = Some(s.clone());
+        Ok(())
+    }
+    fn space_note(&self, _: u64) -> Option<String> {
+        self.w().space.clone()
     }
 }
 
@@ -375,6 +427,7 @@ fn down_powers_off_the_guests_stops_relays_and_cleans() {
     let st = svc.down().unwrap();
     assert!(all(&st, VmState::Stopped), "{:?}", states(&st));
     assert!(st.daemon.is_none());
+    assert!(st.vms.iter().all(|v| v.error.is_none()));
     for vm in ["gw", "zone"] {
         let p = f.proc(vm);
         let p = p.lock().unwrap();
@@ -394,7 +447,12 @@ fn down_quits_the_repl_then_kills_when_the_guest_does_not_power_off() {
     let f = Fake::new(|w| w.poweroff_works = false);
     let svc = Service::new(f.clone(), fast());
     svc.up().unwrap();
-    svc.down().unwrap();
+    let st = svc.down().unwrap();
+    assert!(all(&st, VmState::Stopped));
+    for v in &st.vms {
+        let e = v.error.as_deref().unwrap_or_default();
+        assert!(e.starts_with("did not power off within"), "{e}");
+    }
     let p = f.proc("gw");
     let p = p.lock().unwrap();
     assert!(p.quit && !p.killed);
@@ -648,6 +706,133 @@ fn a_restart_whose_boot_cannot_be_prepared_is_refused_and_leaves_the_vm_running(
     assert!(gw.lock().unwrap().exited.is_none());
     assert!(all(&svc.status(), VmState::Running));
     assert!(!f.calls().iter().any(|c| c.contains("poweroff")));
+}
+
+#[test]
+fn the_zone_vm_starts_with_its_sizes_and_its_containers_get_their_parts() {
+    let f = Fake::new(|w| {
+        w.sizes = Some(Ok(sizes_of(8192)));
+        w.sizes_out = (
+            "size sandbox 30720\nsize work 4096\nnote no room\n".into(),
+            0,
+        );
+    });
+    let svc = Service::new(f.clone(), fast());
+    let st = svc.up().unwrap();
+    let calls = f.calls();
+    let at = |s: &str| {
+        calls
+            .iter()
+            .position(|c| c == s)
+            .unwrap_or_else(|| panic!("{s}: {calls:?}"))
+    };
+    // the disk only while no VMM has it
+    assert!(at("wait zone") < at("disk 102400") && at("disk 102400") < at("start zone"));
+    assert_eq!(at("with 8192M 4"), at("start zone") + 1);
+    assert!(
+        at("sizes zone SANDBOX='6144 4 2000 30720' TRUSTED='1024 4 2000 30720' WORK=20480")
+            > at("start zone")
+    );
+    assert_eq!(calls.iter().filter(|c| c.starts_with("with ")).count(), 1);
+    // what the disk really has is shown and kept
+    let s = st.sizes.unwrap();
+    assert_eq!((s.memory_mib, s.work_mib), (8192, 4096));
+    assert_eq!(st.notes, ["no room"]);
+    assert_eq!(f.w().remembered.clone().unwrap().work_mib, 4096);
+
+    // other settings: said now, used at the next start
+    f.w().sizes = Some(Ok(sizes_of(16384)));
+    f.w().space = Some("low".into());
+    let st = svc.up().unwrap();
+    assert_eq!(st.sizes.unwrap().memory_mib, 8192);
+    assert!(
+        st.notes[1].contains("ask for 16 GiB, 4 CPUs, disk 100 GiB at the zone VM's next start"),
+        "{:?}",
+        st.notes
+    );
+    assert_eq!(st.notes[2], "low");
+    f.w().sizes = Some(Err("vm.memory: no".into()));
+    let st = svc.status();
+    assert!(st.notes[1].contains("next up will refuse the settings: vm.memory: no"));
+}
+
+/// A restart that fails stops nothing but gw; the next up starts both, so the zone VM too takes the
+/// settings of that moment.
+#[test]
+fn an_up_after_a_failed_restart_takes_the_settings_of_then() {
+    let f = Fake::new(|w| w.sizes = Some(Ok(sizes_of(4096))));
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.w().crash_on_boot = Some("gw".into());
+    svc.restart("gw").unwrap_err();
+    f.w().crash_on_boot = None;
+    let mut other = sizes_of(8192);
+    other.disk_mib = 160 << 10;
+    f.w().sizes = Some(Ok(other));
+    svc.up().unwrap();
+    let calls = f.calls();
+    assert_eq!(calls.iter().filter(|c| *c == "start zone").count(), 2);
+    assert!(calls.iter().any(|c| c == "disk 163840"), "{calls:?}");
+}
+
+#[test]
+fn settings_that_do_not_fit_start_nothing() {
+    let f = Fake::new(|w| w.sizes = Some(Err("vm.disk is 160 GiB already".into())));
+    let svc = Service::new(f.clone(), fast());
+    let e = svc.up().unwrap_err().to_string();
+    assert!(e.contains("160 GiB already"), "{e}");
+    assert!(!f.calls().iter().any(|c| c.starts_with("start ")));
+    // corrected, it starts
+    f.w().sizes = Some(Ok(sizes_of(4096)));
+    svc.up().unwrap();
+}
+
+#[test]
+fn containers_without_their_limits_do_not_run() {
+    let f = Fake::new(|w| {
+        w.sizes = Some(Ok(sizes_of(8192)));
+        w.sizes_out = ("sandbox's limits: Error: busy\n".into(), 1);
+    });
+    let svc = Service::new(f.clone(), fast());
+    let e = svc.up().unwrap_err().to_string();
+    assert!(
+        e.contains("limits are not in force: sandbox's limits: Error: busy"),
+        "{e}"
+    );
+    assert!(all(&svc.status(), VmState::Failed));
+}
+
+#[test]
+fn ready_waits_for_the_containers_and_keeps_the_vms_when_one_is_late() {
+    let f = Fake::new(|w| {
+        w.sizes = Some(Ok(sizes_of(8192)));
+        w.ready = Some(Ok((
+            "waits trusted is not up: starting (RUNNING)\n".into(),
+            0,
+        )));
+    });
+    let svc = Service::new(f.clone(), fast());
+    // up itself does not wait: the rules come first
+    assert!(svc.up().unwrap().not_ready.is_empty());
+    assert!(!f.calls().iter().any(|c| c == "ready zone"));
+    let st = svc.ready();
+    assert!(all(&st, VmState::Running));
+    assert_eq!(st.not_ready, ["trusted is not up: starting (RUNNING)"]);
+    let calls = f.calls();
+    let sizes = calls.iter().position(|c| c.starts_with("sizes ")).unwrap();
+    let ready = calls.iter().position(|c| c == "ready zone").unwrap();
+    assert!(sizes < ready, "{calls:?}");
+    // asked again, it looks again
+    f.w().ready = None;
+    assert!(svc.ready().not_ready.is_empty());
+    let calls = f.calls();
+    assert_eq!(calls.iter().filter(|c| *c == "ready zone").count(), 2);
+    assert_eq!(calls.iter().filter(|c| *c == "start zone").count(), 1);
+    // no answer is not "ready"
+    f.w().ready = Some(Err("timed out".into()));
+    let st = svc.ready();
+    assert_eq!(st.not_ready, ["the containers were not asked: timed out"]);
+    assert!(all(&svc.status(), VmState::Running));
 }
 
 #[test]
