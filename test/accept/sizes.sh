@@ -79,8 +79,29 @@ SZ0=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ0" "$_is"); _f=$(sz_files); [ 
 [ $_c = 0 ] && [ -z "$_b" ] && [ $SZ_WRITTEN = yes ]; row sizes.given "$(verdict_of $?)" "the sizes of small.toml: $_is${_b:+; not as wanted: $_b}; two files to keep written: $SZ_WRITTEN$([ $SZ_WRITTEN = yes ] || echo " ($_f)"); exit $_c$([ $_c = 0 ] || echo ": $_r")"
 svm down >/dev/null
 
-# no settings: this Mac's defaults
+# settings without sizes: the disk stays as it is, memory follows. Then a file that is not there
+: > "$SZ_CONFIG"; SEKIMORE_VM_CONFIG=$SZ_CONFIG
+_r=$(svm up); _c=$?; _s1=$(status_json); _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); _k=$(sz_kept)
+_p=$(printf '%s' "$_s1" | json_get '"%s %s %s %s" % (s["sizes"]["disk_mib"], s["sizes"]["work_mib"], s["sizes"]["sandbox"]["disk_mib"], s["sizes"]["trusted"]["disk_mib"])')
+read -r _dm _dk < <(sz_defaults)
+[ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ "$_p" = '20480 4096 4096 4096' ] && [ "$(sz_get "$_s1" '["memory_mib"]')" = "$_dm" ]
+row sizes.keep "$(verdict_of $?)" "the sizes gone from the settings: the disk (all, /work, sandbox, trusted) keeps 20480 4096 4096 4096, is $_p; memory by default $_dm, is $(sz_get "$_s1" '["memory_mib"]'); inside: $_is${_b:+; not as wanted: $_b}; files: $_k; exit $_c$([ $_c = 0 ] || echo ": $_r")"
+svm down >/dev/null
+# its record gone, too: the same, and `up` says what to write
+rm -f "$WORK/vm-sizes/zone/sizes.json"
+_r=$(svm up); _c=$?; _s1=$(status_json); _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); _k=$(sz_kept)
+_p=$(printf '%s' "$_s1" | json_get '"%s %s %s %s" % (s["sizes"]["disk_mib"], s["sizes"]["work_mib"], s["sizes"]["sandbox"]["disk_mib"], s["sizes"]["trusted"]["disk_mib"])')
+[ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ "$_p" = '20480 4096 4096 4096' ] && [[ $_r == *'nothing is recorded of the zone VM'*'disk = "60G"'* ]]
+row sizes.no-record "$(verdict_of $?)" "no sizes in the settings and no record: the disk keeps 20480 4096 4096 4096, is $_p; inside: $_is${_b:+; not as wanted: $_b}; files: $_k; exit $_c, $(printf '%s\n' "$_r" | grep '^note')"
+svm down >/dev/null
 SEKIMORE_VM_CONFIG=$WORK/no-such.toml
+_r=$(svm up); _c=$?; _p=$(SEKIMORE_VM_CONFIG=$SZ_CONFIG svm status --json | json_get "len([v for v in s['vms'] if v.get('pid')])")
+[ $_c = 1 ] && [[ $_r == *'no-such.toml is not there'* ]] && [ "$_p" = 0 ]
+row sizes.no-file "$(verdict_of $?)" "SEKIMORE_VM_CONFIG names a file that is not there: up exits $_c, VMs running: $_p; $_r"
+
+# this Mac's defaults, on a disk marked as new, as the image build leaves it
+SEKIMORE_VM_CONFIG=$SZ_CONFIG
+echo '{"new": true, "disk_mib": 20480}' > "$WORK/vm-sizes/zone/sizes.json"
 _t0=$(date +%s); _r=$(svm up); _c=$?; _s=$(( $(date +%s) - _t0 ))
 SZ1=$(status_json); SZ_D=$(sz_get "$SZ1" '["disk_mib"]'); SZ_M=$(sz_get "$SZ1" '["memory_mib"]')
 read -r _dm _dk < <(sz_defaults); _w=$(sz_want "$SZ_D" "$_dm"); _p=$(sz_parts "$SZ1")
@@ -88,7 +109,7 @@ read -r _dm _dk < <(sz_defaults); _w=$(sz_want "$SZ_D" "$_dm"); _p=$(sz_parts "$
 _dok=no; [ "$SZ_M" = "$_dm" ] && [ $(( SZ_D - _dk )) -le 2048 ] && [ $(( _dk - SZ_D )) -le 2048 ] && _dok=yes
 _is=$(sz_is); _b=$(sz_bad "$SZ1" "$_is"); _k=$(sz_kept)
 [ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ $_dok = yes ] && [ "$_p" = "$_w" ] && [ -z "$(sz_notes "$SZ1")" ]
-row sizes.default "$(verdict_of $?)" "the same disk with this Mac's sizes ($(( $(sz_get "$SZ1" '["memory_mib"]') / 1024 )) GiB memory for the zone VM, disk $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 )) GiB), up in ${_s}s: $_is; files from before: $_k${_b:+; not as wanted: $_b}; wanted: memory $_dm, disk $_dk or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) $_w, got $_p; exit $_c; notes: $(printf '%s' "$SZ1" | json_get "' | '.join(s.get('notes', []))"); the disk takes $(du -m "$WORK/vm-sizes/zone/disk.raw" | cut -f1) MiB on the Mac"
+row sizes.default "$(verdict_of $?)" "the disk as new, with this Mac's sizes ($(( $(sz_get "$SZ1" '["memory_mib"]') / 1024 )) GiB memory for the zone VM, disk $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 )) GiB), up in ${_s}s: $_is; files from before: $_k${_b:+; not as wanted: $_b}; wanted: memory $_dm, disk $_dk or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) $_w, got $_p; exit $_c; notes: $(printf '%s' "$SZ1" | json_get "' | '.join(s.get('notes', []))"); the disk takes $(du -m "$WORK/vm-sizes/zone/disk.raw" | cut -f1) MiB on the Mac"
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
 ok23 "$_h"; row sizes.default.net "$(verdict_of $?)" "sandbox reaches https://$ALLOW/ with those sizes: $_h"
 # --- what the zone VM takes of the Mac: idle, during work like a large build, and after it. The memory
