@@ -119,9 +119,19 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.a.dns.allow`, `zones.a.dns.deny` | the sandbox's gateway answers the allowed name and refuses (NXDOMAIN) another |
 | `zones.a.https.allow`, `zones.a.sni.deny` | https to the allowed host passes through the gateway (certificate checked); the same address with another SNI, or none, is refused (certificate not checked, so only the gateway can refuse) |
 | `zones.gw.by-wire` | a name allowed on wire b only: trusted gets it, sandbox gets neither the DNS answer nor the connection |
-| `gw.api.not-on-wire` | from the sandbox only DNS answers on the gateway's address; the service listens on IP only in the tenants' namespaces; the API is the unix socket, not in a tenant's namespace |
-| `gw.api.version` | the API answers on the unix socket in the gw VM and takes signed approvals |
+| `gw.api.not-on-wire` | from the sandbox only DNS answers on the gateway's address; the service listens on IP only in the tenants' namespaces; the API is the unix socket, for root and one group, not in a tenant's namespace |
+| `gw.api.version`, `gw.api.standalone` | the API answers on the unix socket in the gw VM and names the approval format it knows; with the image's standalone `gateway.yml` it refuses a change (that it takes signed rules, and only those: `rules.*`) |
 | `gw.records`, `gw.records.room`, `gw.records.restart` | the records name the allowed host (asked for, connected to) and the refused one; at their bound (512 MiB for both tenants) they leave the disk 512 MiB or more; after a restart of the gw VM they are still there, under the same source |
+| `rules.look` | `approve` without a terminal: shows what the project's file would open, with its lines and their number, says that the image's own rules are in force, and changes nothing |
+| `rules.whole-version` | the 12 digits that are shown approve nothing: `--id` takes the whole sha256 |
+| `rules.approve` | the version shown, given by its id, is in force in the running gw VM: sandbox gets the common host only, trusted also its own |
+| `rules.request` | a later edit of the file opens nothing; `status` says that it waits |
+| `rules.restart-gw`, `rules.gateway-crash` | after `restart gw` the approved version is in force again without a question; after a crash of the service the zones are closed, `status` says so, `up` brings it back |
+| `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
+| `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
+| `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
+| `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
+| `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
 | `zones.<c>.unprivileged`, `zones.idmap`, `zones.escape.uid-to-trusted-rootfs` | neither container's root is the VM's; their uid ranges do not overlap; sandbox's root uid outside its container cannot write trusted's root (trusted's can: the control) |
 | `zones.<c>.wire`, `zones.vm.no-wire`, `zones.vm.no-bridge`, `zones.sandbox.to-trusted-wire`, `zones.escape.nic` | each container has its wire as eth0, address and route from its config; the VM has neither wire nor a bridge; sandbox gets neither a page from trusted nor an answer from trusted's gateway (trusted gets each: the control). A TCP connection alone says nothing: the gateway takes it itself, then judges it |

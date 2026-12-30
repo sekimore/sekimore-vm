@@ -13,6 +13,30 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
     restrict(dir)
 }
 
+/// Drops what was typed on the terminal and not read yet: a question is answered by what is typed
+/// after it. An error when stdin is not a terminal.
+pub fn drop_typed() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // SAFETY: a call on our own stdin with a constant.
+        if unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{
+            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+        };
+        // SAFETY: the handle is this process's own stdin; a bad one is an error of the call.
+        if unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 fn restrict(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
