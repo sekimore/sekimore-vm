@@ -1,5 +1,5 @@
 #!/bin/bash
-# The gw VM image's boot (Issue #80), run by provision.sh as root at the end of the
+# The gw VM image's boot and shutdown (Issue #80), run by provision.sh as root at the end of the
 # provisioning boot. Its last step leaves what the host boots directly (crates/vmm/src/boot.rs)
 # in /var/lib/sekivm/boot: vmlinuz, initrd.img, and "info" with RELEASE, ROOT (the root partition's
 # UUID) and both sha256. The host takes them once, now, and never reads them from this disk again.
@@ -14,6 +14,13 @@ cat > /etc/systemd/system.conf.d/sekivm-boot.conf <<'E'
 [Manager]
 ManagerEnvironment=SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=1000
 E
+
+# unattended-upgrades holds a shutdown while an upgrade runs. Without python3-gi it cannot listen
+# for the shutdown: it asks every 3 s, so each shutdown waits up to 3 s for nothing, and one during
+# an upgrade was held for 0.1 s in a test; with it, for logind's whole limit (30 s).
+DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends python3-gi
+apt-get -q clean
+python3 -c 'import dbus.mainloop.glib, gi.repository.GLib'
 
 # The kernel comes with the image: a newer one installed here would not be what boots.
 kernels=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' | sed -n 's/^ii *//p')
