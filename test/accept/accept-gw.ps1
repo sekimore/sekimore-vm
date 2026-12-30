@@ -305,11 +305,19 @@ try {
       }
       if (-not $failed -and $pending.Count -eq 0) { Row 'provision.time' 'INFO' "$([int]((Get-Date) - $t).TotalSeconds)s until both VMs were off, side by side (base + image): $(($todo | ForEach-Object { $parts[$_.Name] }) -join ', ')" }
     } finally {
+      $left = @()
       foreach ($vm in $todo) {
-        if ($procs.ContainsKey($vm.Name)) { Stop-Prov $vm $procs[$vm.Name] }
+        $n = $vm.Name
+        if ($procs.ContainsKey($n)) {
+          Stop-Prov $vm $procs[$n]
+          $pidf = Join-Path $Disks "$n\openvmm-provision.pid"
+          $q = if (Test-Path $pidf) { Get-Process -ErrorAction SilentlyContinue -Id ([int]([IO.File]::ReadAllText($pidf).Trim())) } else { $null }
+          if (-not $procs[$n].HasExited -or ($q -and $q.ProcessName -match 'openvmm')) { $left += $n }
+        }
         Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $Disks "$($vm.Name)\com1-provision.log") (Join-Path $ResDir "$($vm.Name)-com1-provision.log")
       }
       Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ProvRun '*')
+      if ($failed) { Row 'provision.stopped' $(if ($left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "after the $failed VM failed, provisioning VMs still running: $(if ($left.Count) { $left -join ' ' } else { 'none' })" }
     }
   }
   if (@($Vms | Where-Object { Test-Path (Join-Path $Disks "$($_.Name)\provisioned.ok") }).Count -lt 2) { Die 'provisioning failed; see the rows above' }

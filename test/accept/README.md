@@ -81,14 +81,17 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   incus start sandbox                                 # then delete files in it
   /usr/local/lib/sekivm/pool-spare.sh sandbox close   # takes them back; fails while they are needed
   ```
-- The two provisioning boots run together. The zone VM's takes 2 to 5 minutes. The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
-- A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size. The first gw provisioning takes about 10 minutes more than slice 1's (the build).
+- The two provisioning boots run together, each with half the host's CPUs (8 at most), and take about a minute, more when Debian's mirrors are slow. When one fails, the other is stopped at once and reported as stopped, not finished; a disk already finished is kept. Nothing is kept between builds: the packages come from Debian and sekimore-gw is built from source each time (Issue #86 has the numbers).
+- The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
+- A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
 - The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
 
 | Row | PASS when |
 |---|---|
 | `gw.config` | `gw-config` writes one tenant per wire with every wire MAC of the seeds |
 | `*.provision`, `*.image` | both disks provisioned; the image stage done (the gw VM's build time in the detail) |
+| `provision.time` | INFO: the time until both disks were done, and each VM's parts |
+| `provision.stopped` | only when a VM failed: neither provisioning VM runs any more |
 | `zone.containers` | both containers run after `up`, started at boot |
 | `gw.wires`, `relay.*.link`, `zone.cable.*` | each wire is `lan0` in its tenant's namespace and up, none in the gw VM's own namespace; the forwarders connected |
 | `gw.no-docker` | no docker, dockerd, containerd or podman, and no toolchain left in the gw VM |
