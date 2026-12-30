@@ -521,8 +521,9 @@ try {
     $tC = Get-Date
     $reach = ''
     $exitS = ($tB - $tA).TotalSeconds; $bootS = ($tC - $tB).TotalSeconds
-    # The outage is the one over the gw VM's exit: down after the poweroff, up after the exit. A
-    # single request that failed at another time (github.com slow to answer) is not it.
+    # The outage is the one over the gw VM's exit: the first up after the exit, and the down before
+    # it, which must come after the poweroff. A single request that failed earlier (github.com slow
+    # to answer) is not it. A request under way at the exit takes up to 3 s to fail.
     $upAt = [double]::NaN; $downAt = [double]::NaN
     $end = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $end -and [double]::IsNaN($upAt)) {
@@ -537,7 +538,7 @@ try {
       if ([double]::IsNaN($upAt)) { Start-Sleep -Milliseconds 500 }
     }
     $null = Zn "unwatch $SB"
-    $wentDown = -not [double]::IsNaN($downAt) -and -not [double]::IsNaN($u0) -and $downAt -ge $u0 - 0.5 -and $downAt -le $u0 + $exitS + 1
+    $wentDown = -not [double]::IsNaN($downAt) -and -not [double]::IsNaN($u0) -and $downAt -ge $u0 - 0.5
     if ($gone -and $rr.Code -eq 0 -and $wentDown -and -not [double]::IsNaN($upAt) -and -not [double]::IsNaN($u0)) {
       $total = $upAt - $u0
       $totals += $total
