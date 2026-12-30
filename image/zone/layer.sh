@@ -105,6 +105,7 @@ cat "$root"/usr/share/ca-certificates/mozilla/*.crt > "$new/etc/ca-certificates.
 mkdir "$new/etc/apparmor.d"; cp -r "$root"/etc/apparmor.d/{abi,abstractions,tunables} "$new/etc/apparmor.d/"
 install -m 0755 "$src/init" "$src/ca.sh" "$new/"
 install -m 0644 "$src/daemon.json" "$new/etc/"
+install -m 0644 "$src/profile.sh" "$new/"
 for p in $(tr ' ' '\n' <<<"$used" | sort -u); do
   mkdir "$new/doc/$p"; cp -L "$root/usr/share/doc/$p/copyright" "$new/doc/$p/" || fail "no copyright file of $p"
   grep "^$p " "$work/versions"

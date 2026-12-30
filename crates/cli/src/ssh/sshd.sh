@@ -22,6 +22,8 @@ if [ -x $P/libexec/sshd ]; then
 $l
 E
   name=${name:-$u} g=${g:-${pg:-0}} home=${home:-/}
+  case $pg$g in *[!0-9]*) say "the entry of uid $u in /etc/passwd is odd: its group is no number"; exit 1 ;; esac
+  [ ${#l} -lt 2000 ] || { say "the entry of uid $u in /etc/passwd is too long"; exit 1; }
   # exec needs none of this; sshd starts everything by a shell
   case $shell in ''|*/nologin|*/false) shell=/bin/sh ;; esac
   [ -x "$shell" ] || shell=/bin/sh
@@ -39,8 +41,10 @@ fi
 mkdir -p "$d"
 # where sshd as root puts the part that talks before the login
 [ "$u" != 0 ] || mkdir -p /run/sshd
+# nobody but root can open it, and so hold it
+(umask 077; : >> "$d/lock"); chmod 0600 "$d/lock"
 exec 9> "$d/lock"
-$bin/flock 9
+$bin/flock -w 10 9 || { say "another connection holds $d/lock in the container"; exit 1; }
 [ -s "$d/host.pub" ] || { rm -f "$d/host"; $bin/ssh-keygen -q -t ed25519 -N '' -C '' -f "$d/host" < /dev/null >&2; }
 printf '%s\n' "$1" > "$d/client.new"
 mv "$d/client.new" "$d/client.pub"

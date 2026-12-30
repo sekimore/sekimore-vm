@@ -45,7 +45,8 @@ impl Drop for Home {
 }
 
 impl Home {
-    /// A home whose zone sends `says` and ends with 0; it checks what it was asked to run.
+    /// A home whose zone sends `says` and ends with 0, or has no such program
+    /// when that is nothing; it checks what it was asked to run.
     fn new(name: &str, says: Vec<Vec<u8>>) -> Home {
         let d = std::env::temp_dir().join(format!("svm-ssh-{name}-{}", std::process::id()));
         std::fs::create_dir_all(d.join("api")).unwrap();
@@ -64,7 +65,8 @@ impl Home {
                 for b in &says {
                     let _ = ToHost::Stdout(b.clone()).write(&mut c);
                 }
-                let _ = ToHost::Exit(0).write(&mut c);
+                let code = if says.is_empty() { 127 } else { 0 };
+                let _ = ToHost::Exit(code).write(&mut c);
             }
         });
         let l = Listener::bind(d.join("api").join("api.sock")).unwrap();
@@ -244,6 +246,16 @@ fn a_container_cannot_write_anything_else_into_known_hosts() {
         assert!(e.contains("no host key"), "{e}");
         assert!(o.stdout.is_empty() && !h.ssh("known_hosts.sandbox").exists());
     }
+    // a container without our busybox: an image of before
+    let h = Home::new("before", vec![]);
+    h.included("", "");
+    let o = h.proxy("sandbox");
+    assert_eq!(o.status.code(), Some(125));
+    assert!(
+        text(&o.stderr).contains("build the zone VM's image again"),
+        "{}",
+        text(&o.stderr)
+    );
     // the wrong uses
     let h = Home::new("uses", vec![]);
     for a in [

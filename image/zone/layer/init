@@ -48,6 +48,9 @@ own $P/libexec/apparmor_parser /sbin/apparmor_parser
 # refused here: in Incus's AppArmor namespace runc does not count as unconfined
 for d in abi abstractions tunables; do own $P/etc/apparmor.d/$d /etc/apparmor.d/$d; done
 
+# login shells keep the PATH of the image's ENV
+[ ! -e /etc/profile ] || own $P/profile.sh /etc/profile.d/zz-sekimore.sh
+
 $bb sh $P/ca.sh || say "the certificates are not all in place"
 
 user=${SEKIVM_USER:-1000}
