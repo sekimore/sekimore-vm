@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/sekimore/sekimore-gw",
-  "commit": "749575c7c94349c27b43da3efd69d5c7fd838e5c",
-  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/749575c7c94349c27b43da3efd69d5c7fd838e5c.tar.gz",
-  "tarball_sha256": "f14f13ca912b8aaf9a9b7a6d63fc87783cebb1a3506eeb7da8c33ccda884e57d",
-  "note": "sekimore-gw main after PR #31: tenants and signed rules over the API, the check of requests, records (builds with Debian 13's rustc 1.85)"
+  "commit": "535ea4514f08cc5e788a7be452c2981e696443a4",
+  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/535ea4514f08cc5e788a7be452c2981e696443a4.tar.gz",
+  "tarball_sha256": "864dc34b71f20f917b7942dbfb72c2215825a7e5a10f2962ce77d95ee7468877",
+  "note": "sekimore-gw main after PR #55: signatures of git for a zone, the bundle with the zone's command (builds with Debian 13's rustc 1.85). Cargo.toml has the filter of signatures from the same commit"
 }
