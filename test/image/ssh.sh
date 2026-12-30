@@ -57,6 +57,8 @@ try() {
     -o IdentityFile="$t/key" -o IdentitiesOnly=yes -o IdentityAgent=none dev@zone >/dev/null 2>&1
   ck "bytes in, and out by sftp" "$(cmp "$t/data" "$t/back" 2>&1 && echo same)" same
   ck "-R is refused" "$(s -o ExitOnForwardFailure=yes -R 45871:127.0.0.1:1 dev@zone 'echo in' 2>/dev/null)" ''
+  # held by three settings (AllowTcpForwarding, AllowStreamLocalForwarding, PermitListen): no single one
+  # that is loosened shows here
   ck "-R of a socket is refused" "$(s -o ExitOnForwardFailure=yes -R /tmp/back.sock:127.0.0.1:1 dev@zone 'echo in' 2>/dev/null)" ''
   # shellcheck disable=SC2016
   ck "no X11" "$(first=(-o ForwardX11=yes -o ForwardX11Trusted=yes); DISPLAY=127.0.0.1:9 s dev@zone 'echo "${DISPLAY-none}"' 2>/dev/null)" none
