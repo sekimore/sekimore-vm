@@ -237,15 +237,13 @@ fn copy_name(vm: &str, file: &str) -> String {
     format!("{vm}-{}-{file}", N.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Whether `name`, in the folder of the copies, is one: a daemon that was killed leaves them.
+/// Whether `name`, in the folder of the copies, is one: a daemon that was killed leaves them, and
+/// earlier versions left `<vm>-vmlinuz` and `<vm>-initrd.img` there.
 pub fn is_copy(name: &str) -> bool {
     [KERNEL, INITRD].iter().any(|f| {
         name.strip_suffix(f)
             .and_then(|n| n.strip_suffix('-'))
-            .and_then(|n| n.rsplit_once('-'))
-            .is_some_and(|(vm, n)| {
-                !vm.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-            })
+            .is_some_and(|vm| !vm.is_empty())
     })
 }
 
@@ -464,16 +462,14 @@ mod tests {
 
     #[test]
     fn only_the_copies_count_as_copies() {
-        for n in ["gw-0-vmlinuz", "gw-12-initrd.img", "my-vm-3-vmlinuz"] {
+        for n in ["gw-0-vmlinuz", "gw-12-initrd.img", "gw-vmlinuz"] {
             assert!(is_copy(n), "{n}");
         }
         for n in [
             "vfkit",
             "gvproxy",
             "vmlinuz",
-            "gw-vmlinuz",
-            "-1-vmlinuz",
-            "gw-x-initrd.img",
+            "-vmlinuz",
             "gw-1-vmlinuz.part",
         ] {
             assert!(!is_copy(n), "{n}");
