@@ -145,6 +145,11 @@ function Zones-Rows([string]$what, [string]$argv, [string[]]$expect, [int]$timeo
     if (-not $got.ContainsKey($k)) { Row "zones.$k" 'FAIL' "not checked: zones-check.sh $what printed no such row ($(if ($o -match '(^|\n)DONE') { 'it ended' } else { "it did not end within ${timeout}s" })): $(Oneline $err)" }
   }
 }
+# Rows-File: runs the rows of a file next to this one, with all that this script and lib.ps1 define.
+# One that is missing or throws is a FAIL, and the run goes on.
+function Rows-File([string]$file) {
+  try { . (Join-Path $PSScriptRoot $file) } catch { Row "$($file -replace '\.ps1$', '').rows" 'FAIL' "$file ended early: $($_.Exception.Message)" }
+}
 # Verdict: an attack row is FAIL when its frames did not reach the tenant's lan0 (no guard counter
 # moved: "nothing changed" would prove nothing) or when it changed something
 function Verdict([string]$step, [bool]$effect, [int]$delta, [string]$detail) {
@@ -551,6 +556,8 @@ try {
     'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.root-full', 'restart.root-full.close-in-use') 2700
 
   Boot-Rows
+
+  # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()

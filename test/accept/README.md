@@ -259,7 +259,7 @@ cleans it. The disks stay in `~/.sekimore-vm-accept` between runs.
 
 ## Linux check of the scripts
 
-`accept.ps1`, `accept-gw.ps1`, `lib.ps1` (their shared helpers) and `boot.ps1` (the direct boot's rows): parse, 5.1 syntax, ASCII, variable spellings:
+`accept.ps1`, `accept-gw.ps1`, `lib.ps1` (their shared helpers), `boot.ps1` (the direct boot's rows) and every other `.ps1` here: parse, 5.1 syntax, ASCII, variable spellings:
 
 ```
 bash test/accept/ps-check-in-docker.sh
