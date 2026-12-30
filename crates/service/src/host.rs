@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sekimore_vm_cable::{Config as CableConfig, Stats, Wire};
+use sekimore_vm_vmm::boot::Boot;
 use sekimore_vm_vmm::{Verified, VmProcess, VmSpec, Vmm};
 
 use crate::config::{Paths, WireDef, CTL_PORT, VMS, WIRES};
@@ -50,6 +51,10 @@ pub trait Host: Send + Sync {
     fn verify(&self) -> Result<Verified, String>;
     fn spec(&self, vm: &str) -> VmSpec;
     fn start_vm(&self, verified: &Verified, spec: &VmSpec) -> Result<Proc, String>;
+    /// Whether the VM's boot files are as pinned (see [`Vmm::check_boot`]).
+    fn check_boot(&self, _spec: &VmSpec) -> Result<(), String> {
+        Ok(())
+    }
     /// Listens on both VMs' sockets of the wire; an error when either cannot be bound.
     fn start_relay(&self, wire: &WireDef) -> Result<Box<dyn Relay>, String>;
     /// Runs `cmd` in the guest over its control channel: its output and exit code.
@@ -118,6 +123,7 @@ impl Host for RealHost {
             } else {
                 p.efi_vars(vm)
             },
+            boot: p.boot(vm),
             disks: vec![p.disk(vm)],
             mem: def.mem.into(),
             cpus: def.cpus,
@@ -135,12 +141,23 @@ impl Host for RealHost {
     }
 
     fn start_vm(&self, verified: &Verified, spec: &VmSpec) -> Result<Proc, String> {
-        if self.vmm.hybrid_vsock() && !self.paths.firmware.is_file() {
-            return Err(format!("no firmware at {}", self.paths.firmware.display()));
-        }
-        self.vmm
+        let p = self
+            .vmm
             .start(verified, spec, &self.paths.vmm_log(&spec.name))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let how = match p.boot() {
+            Boot::Direct { release } => {
+                format!("direct, kernel {release} from {}", spec.boot.display())
+            }
+            Boot::Uefi => "UEFI, from its disk".into(),
+        };
+        // not eprintln!, which panics when stderr is gone
+        let _ = writeln!(io::stderr(), "{}: boot {how}", spec.name);
+        Ok(p)
+    }
+
+    fn check_boot(&self, spec: &VmSpec) -> Result<(), String> {
+        self.vmm.check_boot(spec).map_err(|e| e.to_string())
     }
 
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {

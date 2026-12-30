@@ -7,6 +7,10 @@
 //! sekimore-vm restart gw [-v]      boot the gw VM again; the zone VM and the wires stay up
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
 //!                                  print the gw VM's gateway.yml: one tenant per wire
+//! sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid>
+//!                        --kernel-sha256 <hex> --initrd-sha256 <hex>
+//!                                  when an image is built: pin the vmlinuz and initrd.img in
+//!                                  <folder>, so the VM boots them directly (sekimore_vm_vmm::boot)
 //! ```
 
 use std::process::{ExitCode, Stdio};
@@ -18,12 +22,14 @@ use sekimore_vm_api::{
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
 use sekimore_vm_service::{daemon, relay, sys};
+use sekimore_vm_vmm::boot::{self, Taken};
 
 mod render;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]";
+       sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
+       sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid> --kernel-sha256 <hex> --initrd-sha256 <hex>";
 
 struct Opts {
     verbose: bool,
@@ -49,6 +55,9 @@ fn main() -> ExitCode {
     }
     if cmd == "gw-config" {
         return gw_config(&args[1..]);
+    }
+    if cmd == "boot-files" {
+        return boot_files(&args[1..]);
     }
     let mut rest = &args[1..];
     if cmd == "restart" {
@@ -119,6 +128,8 @@ fn stopped(paths: &Paths) -> Status {
                 state: VmState::Stopped,
                 pid: None,
                 ctl: false,
+                boot: None,
+                kernel: None,
                 error: None,
                 disk: paths.disk(d.name).display().to_string(),
                 console: paths.console(d.name).display().to_string(),
@@ -279,6 +290,39 @@ fn gw_config(args: &[String]) -> ExitCode {
             .unwrap_or_default())
     );
     ExitCode::SUCCESS
+}
+
+/// Writes `boot.json` for the kernel and initrd an image's build took from the VM. The hashes are
+/// the VM's own of the same files: a transfer cut short is refused.
+fn boot_files(args: &[String]) -> ExitCode {
+    let get = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+    };
+    let (Some(dir), Some(release), Some(root), Some(kernel), Some(initrd), 9) = (
+        args.first().filter(|d| !d.starts_with('-')),
+        get("--release"),
+        get("--root"),
+        get("--kernel-sha256"),
+        get("--initrd-sha256"),
+        args.len(),
+    ) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let taken = Taken {
+        release,
+        root_partuuid: root,
+        kernel_sha256: kernel,
+        initrd_sha256: initrd,
+    };
+    // the guest has the host's architecture
+    match boot::pin_files(std::path::Path::new(dir), &taken, std::env::consts::ARCH) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail("boot-files", e),
+    }
 }
 
 fn down(paths: &Paths, o: &Opts) -> ExitCode {
