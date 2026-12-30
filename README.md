@@ -15,12 +15,13 @@ Work in progress.
 | `crates/approve` | the person's approval of a project's rules: key, approved copies, review. The CLI links it, the daemon does not; an orchestrator takes it over |
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
 | `crates/proto` | wire formats: the cable's frames, the control channel, sessions in the containers |
-| `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; built there with Debian's `rustc` |
+| `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; in the gw VM: takes the stream of signatures. Built there with Debian's `rustc` |
 | `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream; not joined to the daemon yet |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
 | `test/accept` | acceptance on a real machine ([README](test/accept/README.md)) |
+| `test/walk` | a person's first day with the zones, command by command (macOS) |
 | `spike/` | frozen evidence; its Go code is the specification the crates port |
 
 ```
@@ -176,10 +177,17 @@ disk = "150G"         # its root, home and nested containers
 
 - `up` puts the approved rules in force first and returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
   VMs keep running.
-- They count from the zone VM's next start (`down`, then `up`). An existing disk grows, nothing in it is lost.
-- A disk does not shrink: `up` refuses a smaller one and starts nothing.
+- They count from the zone VM's next start (`down`, then `up`).
+- **A disk grows for good.** It does not shrink: `up` refuses a smaller one and starts nothing. So it grows only
+  when you write a larger number; nothing in it is lost. A part's number (`work`, or `disk` of sandbox or
+  trusted) makes the whole disk larger too when it does not fit: 60 GiB more for sandbox may take the disk from
+  160 GiB to 222. Without a number it keeps what it was made with. Memory, CPUs and processes follow the
+  settings each time, both ways.
+- What the disk's parts have is in `sizes.json` next to `disk.raw`. Put both back together from a copy. Without the
+  record a disk stays as it is, and numbers for it are refused until one `up` without them has asked the VM.
+- If `SEKIMORE_VM_CONFIG` names a file that is not there, `up` and `approve` refuse.
 - The disk is a sparse file and takes space only as it fills. When the computer itself has little left,
-  `up` and `status` say so.
+  `up` and `status` say so. With less than 5 GiB left, `up` starts nothing.
 - A backup or copy program that does not know sparse files writes the disk's full size, up to 160 GiB: leave
   the VMs' disks out of the backup.
 - The containers' parts always fit in the VM together with what it needs itself: a container that uses all
@@ -195,18 +203,28 @@ cargo test
 
 ## Signed commits
 
-Not usable yet: the gw VM's part, in its image and in sekimore-gw, is still to come.
+Not usable yet without work by hand: `up` does not put the gateway's bundle, with the command that signs,
+into the containers. `test/accept/sign.sh` shows how.
 
-A zone can have git sign commits and tags with your SSH key, which stays in your ssh-agent. It is
-off until you name the key when the daemon starts:
+Git in the sandbox can sign commits and tags with your SSH key, which stays in your ssh-agent. It is off
+until both of these are there:
 
-```
-ssh-keygen -lf ~/.ssh/id_ed25519.pub    # the fingerprint, SHA256:...
-SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
-```
+- in the project's `config.yml`, which you approve: `git_signing: true`
+- in your settings file, the key's fingerprint, as `ssh-keygen -lf ~/.ssh/id_ed25519.pub` prints it:
+
+  ```toml
+  [git_signing]
+  key = "SHA256:..."
+  ```
+
+`approve` says what this gives, also while no key is there. Your yes counts for a key you write later,
+too: the next `up` takes it without a question and says that signing with it is now on. A change of the
+key counts at once for the host, and for the gateway from the next `up`; between the two nothing is signed.
 
 - Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
 - Only signatures of git with this one key: no login, no other key, no list of them.
+- Only the gateway keeps the trusted zone out. The host cannot tell which zone a request is from: it
+  signs what the gw VM sends.
 - Nobody sees what is signed, only its hash. Code in the zone can have any commit or tag signed in
   your name. Best use a key for this alone.
 - `sekimore-vm status` says whether it is on and, if no signature can be given now, why.

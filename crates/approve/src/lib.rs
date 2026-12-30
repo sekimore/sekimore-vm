@@ -354,7 +354,18 @@ pub enum InForce {
         /// Signed by the key given.
         ours: bool,
         entries: u64,
+        /// The fingerprint of the key that git there can sign with.
+        signing: Option<String>,
     },
+}
+
+impl InForce {
+    pub fn signing(&self) -> Option<&str> {
+        match self {
+            InForce::Approved { signing, .. } => signing.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// What is in force, zone by zone, in the order of `zones`.
@@ -377,6 +388,7 @@ pub fn in_force(gw: &dyn Gateway, zones: &[Zone], key: &str) -> Result<Vec<InFor
                     version: review::safe(id),
                     ours: a["key"] == key && a["trusted"] == z.trusted,
                     entries,
+                    signing: r["git_signing"].as_str().map(review::safe),
                 }
             } else if r["state"] != "stopped" && r["state"] != "failed" && entries > 0 {
                 InForce::OwnFile { entries }
