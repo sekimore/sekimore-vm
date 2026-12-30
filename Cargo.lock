@@ -181,10 +181,14 @@ dependencies = [
 name = "sekimore-vm"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sekimore-vm-api",
+ "sekimore-vm-guest-agent",
+ "sekimore-vm-proto",
  "sekimore-vm-service",
  "sekimore-vm-vmm",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -202,6 +206,13 @@ dependencies = [
  "sekimore-vm-proto",
  "uds_windows",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sekimore-vm-guest-agent"
+version = "0.1.0"
+dependencies = [
+ "sekimore-vm-proto",
 ]
 
 [[package]]

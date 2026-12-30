@@ -5,6 +5,10 @@
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
 //! sekimore-vm restart gw [-v]      boot the gw VM again; the zone VM and the wires stay up
+//! sekimore-vm shell sandbox|trusted [--root]
+//!                                  a terminal in the zone's container
+//! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
+//!                                  a command in it: stdin, stdout, stderr and the exit code
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
 //!                                  print the gw VM's gateway.yml: one tenant per wire
 //! sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid>
@@ -24,7 +28,9 @@ use sekimore_vm_service::gwconf::{self, Allow};
 use sekimore_vm_service::{daemon, relay, sys};
 use sekimore_vm_vmm::boot::{self, Taken};
 
+mod enter;
 mod render;
+mod tty;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
@@ -59,6 +65,9 @@ fn main() -> ExitCode {
     if cmd == "boot-files" {
         return boot_files(&args[1..]);
     }
+    if matches!(cmd, "shell" | "exec") {
+        return enter::main(cmd, &args[1..]);
+    }
     let mut rest = &args[1..];
     if cmd == "restart" {
         // only the gw VM restarts on its own: the zone VM's wires end at the gateway
@@ -87,7 +96,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("{USAGE}");
+        println!("{USAGE}\n{}", enter::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {

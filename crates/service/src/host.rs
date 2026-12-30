@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sekimore_vm_cable::{Config as CableConfig, Stats, Wire};
+use sekimore_vm_proto::ctl;
 use sekimore_vm_vmm::boot::Boot;
 use sekimore_vm_vmm::{Verified, VmProcess, VmSpec, Vmm};
 
@@ -59,6 +60,10 @@ pub trait Host: Send + Sync {
     fn start_relay(&self, wire: &WireDef) -> Result<Box<dyn Relay>, String>;
     /// Runs `cmd` in the guest over its control channel: its output and exit code.
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String>;
+    /// A new connection to the guest's control port.
+    fn open(&self, vm: &str) -> Result<sock::Stream, String> {
+        Err(format!("{vm}: no connection"))
+    }
     /// Removes the sockets a previous run left (also after a crash).
     fn clean(&self) -> io::Result<()>;
     /// Removes one VM's own vsock socket, which its VMM left when it exited; the relays'
@@ -180,6 +185,10 @@ impl Host for RealHost {
 
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String> {
         exec(&self.paths.vsock(vm), self.vmm.hybrid_vsock(), cmd, timeout)
+    }
+
+    fn open(&self, vm: &str) -> Result<sock::Stream, String> {
+        open(&self.paths.vsock(vm), self.vmm.hybrid_vsock())
     }
 
     fn clean_vm(&self, vm: &str) -> io::Result<()> {
@@ -329,6 +338,19 @@ pub fn exec(
     }
     .map_err(|e| e.to_string())?;
     Ok((String::from_utf8_lossy(&out.0).into_owned(), code))
+}
+
+/// Connects to the guest's control port behind `base` (see [`exec`]).
+fn open(base: &Path, hybrid: bool) -> Result<sock::Stream, String> {
+    let ctx = |e: String| format!("{}: {e}", base.display());
+    let mut s = sock::Stream::connect(base).map_err(|e| ctx(e.to_string()))?;
+    if hybrid {
+        tolerate_closed(s.set_read_timeout(Some(Duration::from_secs(10))))
+            .and_then(|_| s.write_all(ctl::connect_line(CTL_PORT).as_bytes()))
+            .map_err(|e| ctx(e.to_string()))?;
+        ctl::read_handshake(&mut s).map_err(|e| ctx(e.to_string()))?;
+    }
+    Ok(s)
 }
 
 #[cfg(all(test, unix))]
