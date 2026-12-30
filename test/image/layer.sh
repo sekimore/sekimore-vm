@@ -13,10 +13,10 @@ trap 'docker rm -fv "$id" "$id-make" >/dev/null 2>&1; docker volume rm "$id" >/d
 
 # bash as sh: apt gives mmdebstrap's shell a descriptor above 9 in an emulated container, which dash
 # does not take
-docker run --rm --privileged --name "$id-make" "${plat[@]}" -v "$here/image/zone:/src:ro" -v "$id:/opt/sekimore" debian:trixie sh -ec '
+docker run --rm --privileged --name "$id-make" "${plat[@]}" -v "$here/image/zone:/src:ro" -v "$id:/out" debian:trixie sh -ec '
   apt-get -q update >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends mmdebstrap patchelf >/dev/null 2>&1
   ln -sf bash /bin/sh
-  bash /src/layer.sh /src/layer /opt/layer/sekimore; cp -a /opt/layer/sekimore/. /opt/sekimore/; cat /opt/sekimore/VERSIONS' || exit 1
+  bash /src/layer.sh /src/layer /opt/sekimore; cp -a /opt/sekimore/. /out/; cat /out/VERSIONS' || exit 1
 
 ck() { if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: '$2' (want '$3')"; bad=1; fi; }
 for a in "$@"; do
