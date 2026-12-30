@@ -20,6 +20,8 @@
 #   zone.sh keep <src> <tag> <name> <ip>    probe.py keep in the container, in the background
 #   zone.sh kept <src> <tag>            what it printed
 #   zone.sh unkeep <src> <tag>          ends it
+#   zone.sh get <src> <url> [<name>:<port>:<ip>]   curl <url>, that name at that address, no
+#                                       certificate check: "ok <code> <start of the page>" or "fail <why>"
 #   zone.sh attack <args...>            wire-attack.py <args...> as root in sandbox (its eth0 is wire a)
 #   zone.sh attack-v6 on                sandbox's eth0 for the IPv6 attacks: IPv6 on, no RA, no DAD
 #   zone.sh mac-ping <mac> <own mac> <gw>   sandbox's eth0 at another MAC, ping, and back: ping's exit
@@ -110,6 +112,11 @@ case ${1:-} in
     ;;
   unkeep)
     incus exec "$(ct "$2")" -- systemctl stop "sekivm-keep-$3" >/dev/null 2>&1; echo ok
+    ;;
+  get)
+    extra=(); [ -n "${4:-}" ] && extra=(--resolve "$4")
+    o=$(incus exec "$(ct "$2")" -- curl -sSk -m 10 "${extra[@]}" -w '\n%{http_code}' "$3" 2>&1 | tr -d '\0'; exit "${PIPESTATUS[0]}"); rc=$?
+    if [ "$rc" = 0 ]; then echo "ok $(echo "$o" | tail -n 1) $(echo "$o" | sed '$d' | one | cut -c1-60)"; else echo "fail curl exit $rc: $(echo "$o" | one | cut -c1-160)"; fi
     ;;
   attack)
     shift
