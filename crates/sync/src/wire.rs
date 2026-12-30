@@ -614,7 +614,7 @@ mod tests {
                     .to_be_bytes()
                     .to_vec()
                     .into_iter()
-                    .chain([b'j'])
+                    .chain(*b"j")
                     .collect(),
             ),
             ("length", vec![0, 0, 0, 0, b'j']),

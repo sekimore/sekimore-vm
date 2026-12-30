@@ -14,7 +14,6 @@ sekimore-vm-api = { path = "crates/api" }
 sekimore-vm-cable = { path = "crates/cable" }
 sekimore-vm-proto = { path = "crates/proto" }
 sekimore-vm-service = { path = "crates/service" }
-sekimore-vm-sync = { path = "crates/sync" }
 sekimore-vm-vmm = { path = "crates/vmm" }
 httparse = "1.10"
 libc = "0.2"
