@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::receive;
-use crate::base::{write_new, Base};
-use crate::history::{weight, By, Keep};
+use crate::base::{write_new, Base, Coming};
+use crate::history::{cost, By, Keep};
 use crate::model::{adopt_exec, decide, Key, Rec, RecKind, Sha, Verdict};
 use crate::names::{
     collision_kind, collisions, path_problem, printable, split, Exclude, DEFAULT_EXCLUDE,
@@ -123,6 +123,9 @@ pub struct Question {
     /// is not known.
     #[serde(default)]
     pub new_in_vm: bool,
+    /// The record of what both sides had could not be read.
+    #[serde(default)]
+    pub record_lost: bool,
     /// One side has lost all its files.
     pub all_gone: bool,
     /// The history has no room for these versions but by dropping older ones of the host's.
@@ -327,6 +330,9 @@ pub struct Folder {
     done: HashSet<String>,
     trouble: Option<String>,
     base_lost: Option<String>,
+    /// What got its name on the host before the last link or process ended, though it was not
+    /// recorded: another version there is an edit of it.
+    placed: HashSet<String>,
     /// Why the last link ended, until everything is synced again.
     broken: Option<String>,
 }
@@ -420,6 +426,7 @@ impl Folder {
             done: HashSet::new(),
             trouble: None,
             base_lost,
+            placed: HashSet::new(),
             broken: None,
         })
     }
@@ -451,7 +458,28 @@ impl Folder {
         self.handle.lock().status.state = State::Stopped;
     }
 
+    /// Before a scan clears up.
+    fn look_what_was_placed(&mut self) -> Result<(), Broken> {
+        self.placed.clear();
+        for (p, c) in self.base.all_coming().clone() {
+            if let (Some(tmp), Some(key)) = (&c.staged, c.key) {
+                if self.tree.placed(&p, tmp, key) {
+                    self.placed.insert(p);
+                } else {
+                    self.base.not_coming(&p);
+                }
+            }
+        }
+        // the next time nothing would be left to tell it by
+        self.base
+            .save()
+            .map_err(|e| Broken(format!("what is synced cannot be noted: {e}")))
+    }
+
     fn session(&mut self, link: Link) -> Result<(), Broken> {
+        if self.base.all_coming().values().any(|c| c.staged.is_some()) {
+            self.look_what_was_placed()?;
+        }
         let mut conn = Conn::new(link, self.opts.timeout)?;
         {
             let mut c = self.handle.lock();
@@ -834,7 +862,7 @@ impl Folder {
     /// What was on its way when the last link or process ended. Where it arrived, it is what both
     /// sides had: an edit of the other side since then is one edit, not two.
     fn what_came(&mut self) {
-        for (p, (key, by)) in self.base.all_coming().clone() {
+        for (p, Coming { key, by, .. }) in self.base.all_coming().clone() {
             let side = match by {
                 By::Host => &self.vm,
                 By::Vm => &self.host,
@@ -847,12 +875,17 @@ impl Folder {
             if by == By::Vm && !self.opts.exec {
                 now = adopt_exec(now, key, None);
             }
-            // a link or what cannot be read is there, and has no key
-            if now == key && there.is_some() == key.is_some() {
+            let old = self.base.get(&p);
+            // a link or what cannot be read is there, and has no key. What both had before is no
+            // edit of what came: somebody put it back
+            let edited =
+                self.placed.contains(&p) && (now.is_some() || there.is_none()) && now != old;
+            if edited || now == key && there.is_some() == key.is_some() {
                 self.base.set(&p, key, by);
             } else {
                 self.base.not_coming(&p);
             }
+            self.placed.remove(&p);
         }
     }
 
@@ -1142,16 +1175,16 @@ impl Folder {
             self.most_of_it(*side, &lost)
         });
         // whoever forgets what both had turns every change into a conflict
-        let new_in_vm = self.base.fresh && hits.iter().filter(open).count() > 0;
+        let unknown = self.base.fresh && hits.iter().filter(open).count() > 0;
         let need = hits
             .iter()
             .filter(|a| a.side == Side::Host && !a.conflict && self.base.by(&a.path) == By::Host)
             .filter(open)
-            .filter_map(|a| self.host.get(&a.path))
-            .map(|r| weight(r.size))
+            .filter_map(|a| self.host.get_key_value(&a.path))
+            .map(|(p, r)| cost(p, r.size))
             .sum();
         let history_full = need > 0 && !self.tree.history.fits(need);
-        if most <= self.opts.mass && !share && !all_gone && !history_full && !new_in_vm {
+        if most <= self.opts.mass && !share && !all_gone && !history_full && !unknown {
             if self.asked.as_ref().is_some_and(|a| a.answer.is_none()) {
                 self.asked = None; // whoever did it has undone it
             }
@@ -1179,7 +1212,8 @@ impl Folder {
             lately: self.window.host.len() + self.window.vm.len(),
             deleted: hits.iter().filter(|a| a.new.is_none()).count(),
             conflicts: hits.iter().filter(|a| a.conflict).count(),
-            new_in_vm,
+            new_in_vm: unknown && !self.base.lost,
+            record_lost: unknown && self.base.lost,
             all_gone,
             history_full,
             paths: changes.keys().take(SHOWN).map(|(_, p)| shown(p)).collect(),
@@ -1308,6 +1342,7 @@ impl Folder {
         Keep {
             by: self.base.by(&a.path),
             force: self.answer_for(a.side, &a.path, a.new) == Some(Answer::Apply),
+            apart: a.conflict && a.side == Side::Host,
         }
     }
 
@@ -1530,21 +1565,12 @@ impl Folder {
             let mut files = Vec::with_capacity(batch.len());
             let mut ready = Vec::with_capacity(batch.len());
             for (a, size) in batch {
-                let (Some(key), mut expect) = (a.new, a.old) else {
-                    continue;
-                };
-                if let (true, Some(old)) = (a.conflict, expect) {
-                    if let Err(e) = self.tree.set_apart(&a.path, old) {
-                        self.host_result(&a, Err(e));
-                        continue;
-                    }
-                    expect = None;
-                }
+                let Some(key) = a.new else { continue };
                 files.push(PutFile {
                     path: a.path.clone(),
                     size,
                     key,
-                    expect,
+                    expect: a.old,
                 });
                 ready.push(a);
             }
@@ -1556,11 +1582,19 @@ impl Folder {
             })?;
             for (group, acts) in files.chunks(STAGE_FILES).zip(ready.chunks(STAGE_FILES)) {
                 let keep: Vec<Keep> = acts.iter().map(|a| self.keep(a)).collect();
-                let r = receive(conn, &mut self.tree, group, &keep);
+                let base = &mut self.base;
+                let r = receive(conn, &mut self.tree, group, &keep, &mut |names| {
+                    names.iter().for_each(|(p, tmp)| base.staged(p, tmp));
+                    base.save()
+                });
                 // also of a link that broke: what came before it is in place
                 self.host_flushed()?;
                 for (a, r) in acts.iter().zip(r?) {
                     self.host_result(a, r);
+                }
+                if self.tree.has_failed() {
+                    self.save(); // only then: without them it would look as if they had arrived
+                    self.tree.clear_failed();
                 }
             }
             self.save();

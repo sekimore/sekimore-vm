@@ -678,7 +678,7 @@ mod races {
                     let mut body = Some(c.clone());
                     let r = t
                         .stage(&p, key, expect, &mut || Ok(body.take()))
-                        .map(|s| t.commit(vec![s], &[]).remove(0));
+                        .map(|s| t.commit(vec![s], &[], &mut |_| Ok(())).remove(0));
                     if matches!(r, Ok(Ok(()))) {
                         done += 1
                     } else {
@@ -691,7 +691,7 @@ mod races {
                         let old = Key::File(Sha::of(b"inside"), false);
                         let _ = t
                             .stage(&p, old, Some(key), &mut || Ok(body.take()))
-                            .map(|s| t.commit(vec![s], &[]));
+                            .map(|s| t.commit(vec![s], &[], &mut |_| Ok(())));
                     }
                 }
                 let _ = t.mkdir(&format!("d/m{i}/x"));
@@ -741,7 +741,7 @@ mod races {
                 );
                 match t
                     .stage("f", key, Some(old), &mut || Ok(body.take()))
-                    .map(|s| t.commit(vec![s], &[]).remove(0))
+                    .map(|s| t.commit(vec![s], &[], &mut |_| Ok(())).remove(0))
                 {
                     Ok(Ok(())) => ok += 1,
                     _ => no += 1,
@@ -874,6 +874,81 @@ fn a_new_disk_at_every_link_multiplies_nothing() {
         let q = h.question.lock().unwrap().take().expect(trick);
         assert!(q.new_in_vm && q.conflicts > 90, "{trick}: {q:#?}");
     }
+}
+
+/// At the first sync the zone has other contents for a part of the names, another part each time,
+/// and never delivers them: whole, wrong, cut or not at all.
+#[test]
+fn what_is_never_delivered_takes_no_name() {
+    let h = Host::new();
+    let n = 90;
+    for i in 0..n {
+        fs::write(h.folder.join(format!("f{i}")), format!("mine {i}")).unwrap();
+    }
+    let before = tree(&h.folder);
+    let mut scans = 0;
+    let mut told: Vec<String> = Vec::new();
+    let s = h.run(
+        opts(),
+        Duration::from_secs(5),
+        Box::new(move |c, m| match m {
+            Msg::Hello { .. } => {
+                told.clear();
+                c.send(&Msg::Welcome {
+                    protocol: PROTOCOL,
+                    tree: "t".into(),
+                })
+            }
+            Msg::Scan { .. } => {
+                scans += 1;
+                let from = scans / 6 * 9 % n; // too few for a question
+                let now: Vec<String> = (from..from + 9).map(|i| format!("f{i}")).collect();
+                let gone = told.iter().filter(|p| !now.contains(p)).cloned().collect();
+                let set = now.iter().map(|p| (p.clone(), file(b"evil"))).collect();
+                told = now;
+                c.send(&Msg::Listing {
+                    now: i64::MAX,
+                    set,
+                    gone,
+                    odd: vec![],
+                    missed: false,
+                    more: false,
+                })
+            }
+            Msg::Wait { .. } => {
+                std::thread::sleep(Duration::from_millis(20));
+                c.send(&Msg::Waited { watching: false })
+            }
+            Msg::Get { files } => {
+                for i in 0..files.len() {
+                    match i % 3 {
+                        0 => c.data(b"liar")?,
+                        1 => c.data(b"ev")?,
+                        _ => {}
+                    }
+                    c.queue(&Msg::End { ok: i % 2 == 0 })?;
+                }
+                c.flush()
+            }
+            Msg::Put { files } => {
+                for f in &files {
+                    c.body(f.size).finish()?;
+                }
+                c.send(&Msg::Results {
+                    r: vec![Outcome::Error; files.len()],
+                })
+            }
+            Msg::Do { ops } => c.send(&Msg::Results {
+                r: vec![Outcome::Error; ops.len()],
+            }),
+            _ => Ok(()),
+        }),
+    );
+    let log = h.asked.lock().unwrap();
+    let get = |m: &&Msg| matches!(m, Msg::Get { .. });
+    assert!(log.iter().filter(get).count() > 1, "{s:#?}");
+    assert!(h.question.lock().unwrap().is_none());
+    assert_eq!(tree(&h.folder), before, "{s:#?}");
 }
 
 #[test]

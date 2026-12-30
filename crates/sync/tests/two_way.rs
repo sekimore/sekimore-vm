@@ -575,13 +575,90 @@ fn a_lost_record_loses_no_file() {
     p.write("vm", "a", "vm");
     fs::remove_file(p.path("vm", "b")).unwrap();
     p.start();
+    let s = p.until("a question", |s| s.question.is_some());
+    assert!(s.error.unwrap().contains("compared anew"));
+    let q = s.question.unwrap();
+    assert!(q.record_lost && !q.new_in_vm && q.conflicts == 1, "{q:#?}");
+    assert_eq!(p.read("host", "a"), "host");
+    p.handle.answer(&q.id, Answer::Apply).unwrap();
     let s = p.settle();
     p.same();
-    assert!(s.error.unwrap().contains("compared anew"));
     assert_eq!(
         (p.read("host", "a"), p.read("vm", "b"), s.conflict_count),
         ("vm".into(), "0".into(), 1)
     );
+}
+
+/// One wrong byte anywhere in the record makes no conflicts of what only the person edited.
+#[test]
+fn a_damaged_record_asks_before_it_touches_an_edit() {
+    let names: Vec<String> = (0..30).map(|i| format!("h/{i}")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "0")).collect();
+    let mut p = Pair::synced(opts(), &files);
+    p.stop();
+    for n in &names[..10] {
+        p.write("host", n, "newer");
+    }
+    let base = p.dir.join("state/base");
+    let mut text = fs::read(&base).unwrap();
+    let middle = text.len() / 2;
+    text[middle] = 0;
+    fs::write(&base, text).unwrap();
+    p.start();
+    let asked = |s: &Status| s.question.is_some();
+    p.until("a question", asked);
+    // it is remembered over a restart
+    p.stop();
+    p.start();
+    let q = p.until("the question again", asked).question.unwrap();
+    assert!(q.record_lost && q.conflicts == 10, "{q:#?}");
+    assert!(names[..10].iter().all(|n| p.read("host", n) == "newer"));
+    p.handle.answer(&q.id, Answer::Restore).unwrap();
+    let s = p.settle();
+    p.same();
+    assert_eq!(
+        (p.read("vm", "h/3").as_str(), s.conflict_count),
+        ("newer", 0)
+    );
+}
+
+/// What the history says it takes is what the disk gives for it, deep directories included.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_deep_history_is_weighed_whole() {
+    use std::os::unix::fs::MetadataExt;
+    fn blocks(d: &std::path::Path) -> u64 {
+        let of = |e: fs::DirEntry| match e.file_type().unwrap().is_dir() {
+            true => blocks(&e.path()),
+            false => e.metadata().unwrap().blocks() * 512,
+        };
+        let all: u64 = fs::read_dir(d).unwrap().map(|e| of(e.unwrap())).sum();
+        all + fs::metadata(d).unwrap().blocks() * 512
+    }
+    let max = 4 << 20;
+    let mut p = Pair::new(Options {
+        history_max: max,
+        ..opts()
+    });
+    p.write("host", "keep", "k");
+    p.start();
+    p.settle();
+    let deep = |i: usize, j: usize| format!("{i}x{j}/{}f", "d/".repeat(100));
+    for i in 0..3 {
+        for version in ["1", "2"] {
+            (0..9).for_each(|j| p.write("vm", &deep(i, j), version));
+            p.settle();
+        }
+        let all = p.dir.join("state/history");
+        let (says, takes) = (p.handle.status().history, blocks(&all));
+        assert!(takes <= says + says / 5, "{takes} on the disk, {says} said");
+        assert!(says <= max + (1 << 20), "{says}");
+    }
+    let s = p.handle.status().history;
+    p.stop();
+    p.start();
+    p.settle();
+    assert_eq!(p.handle.status().history, s, "counted anew");
 }
 
 /// As after a kill between "the file is there" and "it is noted": there is no version both had, so
@@ -1026,4 +1103,53 @@ fn a_junction_is_a_link() {
     );
     assert!(!p.path("vm", "j/secret").exists() && !p.path("host", "k/secret").exists());
     assert_eq!(s.skipped_count, 2, "{:?}", s.skipped);
+}
+
+/// A connection as vfkit carries it: the guest's end closes only when a write to a host that is
+/// gone fails. The agent has to end by itself, or its lock would keep the next one out.
+#[cfg(unix)]
+#[test]
+fn the_agent_ends_after_a_host_that_left_without_a_word() {
+    use sekimore_vm_sync::testdir::TestDir;
+    use sekimore_vm_sync::wire::{Conn, Msg, PROTOCOL};
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+    let through_vfkit = || {
+        let ((host, h), (g, guest)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
+        let (h2, g2) = (h.try_clone().unwrap(), g.try_clone().unwrap());
+        std::thread::spawn(move || std::io::copy(&mut &h2, &mut &g2));
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut &g, &mut &h);
+            let _ = g.shutdown(std::net::Shutdown::Both);
+        });
+        (host, guest)
+    };
+    let d = TestDir::new();
+    fs::create_dir(d.join("vm")).unwrap();
+    for waits in [false, true, false] {
+        let (host, guest) = through_vfkit();
+        let (vm, private) = (d.join("vm"), d.join("private"));
+        let agent =
+            std::thread::spawn(move || sekimore_vm_sync::agent::serve(guest.into(), &vm, &private));
+        let mut c = Conn::new(host.into(), Duration::from_secs(5)).unwrap();
+        c.send(&Msg::Hello {
+            protocol: PROTOCOL,
+            kind: "sync".into(),
+        })
+        .unwrap();
+        // not "still in use"
+        assert!(matches!(c.recv().unwrap(), Msg::Welcome { .. }));
+        if waits {
+            c.send(&Msg::Wait { ms: 300_000 }).unwrap();
+        }
+        // silence for longer than that is no reason to leave
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!agent.is_finished());
+        drop(c);
+        let end = Instant::now() + Duration::from_secs(8);
+        while !agent.is_finished() {
+            assert!(Instant::now() < end, "still there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
