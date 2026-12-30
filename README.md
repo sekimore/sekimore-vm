@@ -142,7 +142,8 @@ ssh sekimore-vm.sandbox               # VS Code: Remote-SSH: Connect to Host...,
   image's `USER`, with its home, shell and `ENV`. VS Code also needs glibc in the image, as Debian, Ubuntu and
   Fedora have it, and a home that the user can write to. **On Alpine `ssh` works and VS Code does not.**
   `ssh`, `shell` and `exec` have the `PATH` of the image's `ENV`, login shells too (`bash -lc`, which VS Code
-  asks for the environment): the container gets a link in `/etc/profile.d` for that. `LD_PRELOAD` in the
+  asks for the environment): the container gets a link in `/etc/profile.d` for that. That `PATH` comes before
+  what files in `/etc/profile.d` add; `~/.profile` can still put something in front. `LD_PRELOAD` in the
   image's `ENV` is not set over SSH.
 - After the container or the VM started again, connect again (VS Code: *Reload Window*). After a
   `down`, `sekimore-vm up` first: a connection starts no VM.

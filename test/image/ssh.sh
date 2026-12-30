@@ -17,10 +17,10 @@ cat > "$t/proxy" <<E
 docker exec -i -u 0 $id /opt/sekimore/libexec/busybox sh -c "\$(cat $t/sshd.sh)" sh "\$(cat $t/key.pub)" 2>>$t/err | { IFS= read -r k; echo "zone \$k" > $t/known; exec cat; }
 E
 chmod +x "$t/proxy"
-# the first value of an option counts
+# the first value of an option counts. ${first[@]+...}: bash 3.2 of macOS calls an empty array unbound
 first=()
 s() {
-  timeout 60 ssh -F none "${first[@]}" -o ProxyCommand="$t/proxy" -o UserKnownHostsFile="$t/known" -o GlobalKnownHostsFile=none -o StrictHostKeyChecking=yes \
+  timeout 60 ssh -F none ${first[@]+"${first[@]}"} -o ProxyCommand="$t/proxy" -o UserKnownHostsFile="$t/known" -o GlobalKnownHostsFile=none -o StrictHostKeyChecking=yes \
     -o IdentityFile="$t/key" -o IdentitiesOnly=yes -o IdentityAgent=none -o LogLevel=ERROR "$@"
 }
 ck() { if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: '$2' (want '$3')"; bad=1; fi; }
