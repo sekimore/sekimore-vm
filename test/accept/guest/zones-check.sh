@@ -4,7 +4,8 @@
 # zone VM as a unit (minutes: longer than a command on the control channel may take), after
 # "zone.sh push". Uses the spike's zone-lib.sh, copied next to it.
 #   zones-check.sh checks <allowed> <trusted-only> <denied>    the rows across both containers
-#   zones-check.sh restarts <allowed>                          container, forwarder, incusd restarts
+#   zones-check.sh restarts <allowed>                          /work back to its size; starts that are
+#                                                              refused, a full pool, restarts and reboot
 # The names are the gateway's: allowed on both wires, on wire b only, on neither.
 # Prints "ROW <step> PASS|FAIL|INFO <detail>" per row and "DONE" at the end; accept-gw.ps1 knows
 # which rows to expect, and one that is missing is a FAIL there.
@@ -317,6 +318,13 @@ check_disk() {
   a="$(z $S) $(z $T)"; o=$($g 64 2>&1); r=$?; b="$(z $S) $(z $T)"; o2=$($g 1048576 2>&1); r2=$?; c="$(z $S) $(z $T)"
   [ $r = 0 ] && [ "${b% *}" -gt "${a% *}" ] && [ "${b#* }" -gt "${a#* }" ] && [ $r2 != 0 ] && [ "$c" = "$b" ] && nosuid "$(work_opts $S)" && nosuid "$(work_opts $T)" && [ "$(cpid $S) $(cpid $T)" = "$pS $pT" ]
   row work.grow $? "/work raised by 64 MiB while both run: $a -> $b MiB in $S and $T, still nosuid,nodev; by 1 TiB refused ($o2)" "sizes $a -> $b -> $c; $o (exit $r); by 1 TiB: $o2 (exit $r2)"
+  # work-grow.sh stopped between its two halves, the file already larger: by a resize2fs that kills it
+  w=/var/lib/sekivm/work.img; wm() { echo $(($(stat -c %s $w) / 1048576)); }
+  mkdir -p /run/sekivm-half; printf '#!/bin/sh\nkill -9 $PPID\n' > /run/sekivm-half/resize2fs; chmod +x /run/sekivm-half/resize2fs
+  f0=$(wm); a=$(z $S); PATH=/run/sekivm-half:$PATH $g 128 >/dev/null 2>&1; r=$?; f1=$(wm); b=$(z $S); o=$($g 64 2>&1); r2=$?; f2=$(wm); c=$(z $S)
+  rm -rf /run/sekivm-half
+  [ $r = 137 ] && [ "$f1" = $((f0 + 128)) ] && [ "$b" = "$a" ] && [ $r2 = 0 ] && [ "$f2" = $((f0 + 64)) ] && [ "$c" -gt "$b" ] && [ "$c" -le $((b + 64)) ]
+  row work.grow.interrupted $? "a run for 128 MiB killed half way (file $f0 -> $f1 MiB, /work still $b); the next, for 64, adds 64: file $f2 MiB, /work $c" "killed: exit $r (want 137), file $f0 -> $f1, /work $a -> $b; then 64 MiB more: exit $r2, file $f2 (want $((f0 + 64))), /work $c: $o"
   res vm.disk INFO "$(/usr/local/lib/sekivm/disk-room.sh 2>&1 | one); $(df -h / | awk 'NR == 2 { print $3 " used of " $2 }')"
 }
 
@@ -402,6 +410,103 @@ check_work() {
 fwd_pid() { systemctl show -p MainPID --value "sekivm-fwd@$1.service"; }
 eth0_is() { cx "$1" sh -c 'cd /sys/class/net/eth0 && cat address mtu; ip -4 -o addr show dev eth0 | awk "{ print \$4 }"; ip -4 route show default' </dev/null 2>&1 | one; }
 reaches() { good "$(https "$1" "$ALLOWED")"; }
+is_stopped() { [ "$(incus list "^$1\$" -c s -f csv </dev/null)" = STOPPED ]; }
+new_init() { p=$(cpid "$1"); [ "${p:-0}" -gt 0 ] && [ "$p" != "$2" ]; }
+stop_ct() { incus stop "$1" --timeout 30 </dev/null >/dev/null 2>&1 || incus stop -f "$1" </dev/null >/dev/null 2>&1; is_stopped "$1"; }
+# hook_said <since>: what the start hook of wire a gave as its reason (LXC drops what a hook prints)
+hook_said() { journalctl -t sekivm-wire --since "@$1" -o cat --no-pager 2>/dev/null | grep "^$S not started: " | tail -n 1; }
+
+# /work back at the size the image gave it: the rows grow it on a disk that the next run may use
+# again, and it does not shrink while it is mounted
+check_work_size() {
+  w=/var/lib/sekivm/work.img; want=$(sed -n 's/^WORK_MIB=//p' /etc/sekivm/disk.env); was=$(($(stat -c %s $w) / 1048576))
+  tok=$(date +%s.%N); echo "$tok" > /srv/work/sekivm-kept
+  e=; stop_ct $S || e="$S does not stop;"; stop_ct $T || e="$e $T does not stop;"
+  e="$e$(systemctl stop srv-work.mount 2>&1)"
+  if ! findmnt /srv/work >/dev/null; then
+    e2fsck -fp $w >/dev/null 2>&1; [ $? -le 1 ] && o=$(resize2fs $w "${want}M" 2>&1) && truncate -s "${want}M" $w || e="$e not shrunk: $(echo "${o:-e2fsck failed}" | tail -n 1);"
+  else e="$e /srv/work is still mounted;"; fi
+  systemctl start srv-work.mount; systemctl restart sekivm-zones.service; r=$?
+  now=$(($(stat -c %s $w) / 1048576)); k=$(cx $T cat /work/sekivm-kept </dev/null 2>&1); d=$(cx $S df -BM --output=size /work </dev/null 2>&1 | tail -n 1 | tr -dc 0-9)
+  rm -f /srv/work/sekivm-kept
+  [ -z "$e" ] && [ $r = 0 ] && [ "$now" = "$want" ] && [ "$k" = "$tok" ] && [ "${d:-0}" -gt 0 ] && [ "$d" -le "$want" ] && nosuid "$(work_opts $S)" && nosuid "$(work_opts $T)"
+  row work.size $? "/work from $was MiB back to the $want MiB of the image, its files kept: this run leaves the disk no larger" "$was -> $now MiB (want $want), ${d:-?} in $S; the containers' start $r; a file in it: '$k' (want $tok); $e"
+}
+
+# a pool filled by its own container, in a subvolume (its root's quota does not count that), with
+# data and then with small files (btrfs keeps those with its metadata)
+check_pool_full() {
+  ps=/usr/local/lib/sekivm/pool-spare.sh; unfill
+  was=$(eth0_is $S); tp=$(cpid $T); $ps $S close >/dev/null 2>&1; echo kept | cx $S sh -c 'cat > /root/kept'
+  sv=$(subvol $S); o=$(fill $S /var/tmp/sv/fill 9216)
+  n=$(cx $S timeout 300 python3 -c 'import os
+n = 0
+try:
+    while True:
+        f = os.open("/var/tmp/sv/s%d" % n, os.O_CREAT | os.O_WRONLY); os.write(f, b"x" * 1500); os.close(f); n += 1
+except OSError as e: print(n, "small files, then:", e.strerror)' </dev/null 2>&1 | tail -n 1)
+  stop_ct $S; s0=$?
+  e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?
+  if [ $r = 0 ]; then how="$S starts all the same"; else how="$S does not start ($(echo "$e" | head -n 1 | cut -c1-200))"; fi
+  po=$($ps $S open 2>&1); r2=$?
+  [ $r = 0 ] || { e=$(incus start $S </dev/null 2>&1); r=$?; }
+  wait_for 60 reaches $S; b=$?
+  cx $S rm -rf /var/tmp/sv </dev/null; d=$?; pc=$($ps $S close 2>&1); r3=$?; v=$(writes $S); k=$(cx $S cat /root/kept </dev/null 2>&1)
+  incus restart $S --timeout 30 </dev/null >/dev/null 2>&1; r4=$?; wait_for 60 reaches $S; b2=$?
+  [ "$sv" = 256 ] && [[ $o == *[Ss]pace* && $n == *"No space"* ]] && [ $s0 = 0 ] && [ $r2$r$b$d$r3$r4$b2 = 0000000 ] && [ "$v" = ok ] && [ "$k" = kept ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
+  row restart.pool-full $? "$S filled its own pool ($o; $n) and stopped: $how. From the VM: $po. Then it runs on its wire, deletes the files, and: $pc; it writes and restarts as before, its files kept; $T untouched" "subvolume '$sv'; full: '$o'; '$n'; stop $s0; $how (stopped: $st); open: $po ($r2); start $r $(echo "$e" | tail -n 1 | cut -c1-200), https $b; rm $d; close: $pc ($r3); writes: $v; kept: '$k'; restart $r4, https $b2; eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
+  unfill
+}
+
+# a container that would not be confined must not start: AppArmor is what keeps 32-bit calls and
+# io_uring from AF_VSOCK. Each case takes a mistake by the VM's root, made here on purpose
+check_unconfined() {
+  raw=$(incus config get $S raw.lxc); was=$(eth0_is $S); tp=$(cpid $T)
+  # back: with the configuration as it was the same container starts: the control
+  back() { incus config set $S raw.lxc="$raw" </dev/null; is_stopped $S || stop_ct $S; incus start $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S && [ "$(eth0_is $S)" = "$was" ]; }
+  # refused <step> <what> <pattern of the reason> <back>: the start must fail, for that reason, at once
+  refused() {
+    t0=$(date +%s); sleep 1
+    e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?; l=$(hook_said "$t0")
+    # shellcheck disable=SC2053 # a pattern
+    j=0; [ $r != 0 ] && [ $st = 0 ] && [[ $l == $3 ]] && j=1
+    $4; b=$?
+    [ $j = 1 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
+    row "$1" $? "$2: incus start fails (exit $r) and $S stays stopped: $l; as it was before, it starts and is on its wire (control)" "$2: incus start exit $r (want not 0), stopped: $st (0: yes), the hook: '${l:-nothing}' (want $3); $(echo "$e" | tail -n 1 | cut -c1-160); as before: $b (0: runs on its wire), eth0 '$(eth0_is $S)'; $T init $tp -> $(cpid $T)"
+  }
+  # LXC's own "unconfined", after Incus's profile
+  stop_ct $S; incus config set $S raw.lxc="$raw
+lxc.apparmor.profile = unconfined" </dev/null
+  refused restart.unconfined "$S set to run without its AppArmor profile" "*AppArmor profile is 'unconfined'*" back
+  stop_ct $S; incus config set $S raw.lxc="$raw
+lxc.seccomp.profile =" </dev/null
+  refused restart.no-seccomp "$S set to run without a seccomp filter" "*no seccomp filter (mode 0;*" back
+  # an incusd that finds no AppArmor (its own switch for that): it loads no profile and only warns
+  stop_ct $S; mkdir -p /run/systemd/system/incus.service.d
+  printf '[Service]\nEnvironment=INCUS_SECURITY_APPARMOR=false\n' > /run/systemd/system/incus.service.d/sekivm-test.conf
+  inc() { systemctl daemon-reload; systemctl reset-failed incus.service; systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5; }
+  inc
+  back_aa() { rm -f /run/systemd/system/incus.service.d/sekivm-test.conf; inc; incus start $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S && [ "$(eth0_is $S)" = "$was" ]; }
+  n=$(grep -c "^incus-${S}_<" /sys/kernel/security/apparmor/profiles)
+  refused restart.no-profile "incusd without AppArmor, $n profiles of $S loaded" "*AppArmor profile is 'unconfined'*" back_aa
+
+  # the second check, for a start that got past the hook: here one without the hook. By the wire's
+  # forwarder (it finds the container by what the hook leaves), and by the unit that starts both at boot
+  for by in forwarder boot; do
+    stop_ct $S; incus config set $S raw.lxc="lxc.apparmor.profile = unconfined" </dev/null
+    incus start $S </dev/null >/dev/null 2>&1; r=$?; p=$(cpid $S); sleep 1; aa=$(tr -d '\0' < "/proc/$p/attr/current" 2>/dev/null); t0=$(date +%s)
+    if [ $by = forwarder ]; then
+      u=sekivm-fwd@a; echo "$p $(sed 's/.*) //' "/proc/$p/stat" | cut -d' ' -f20)" > /run/sekivm/ct-a; systemctl restart $u.service; x=0
+    else
+      u=sekivm-zones; x=0; systemctl restart $u.service 2>/dev/null && x=1
+    fi
+    wait_for 30 is_stopped $S; st=$?; l=$(journalctl -u $u --since "@$t0" --no-pager -o cat | grep "$S is not confined" | tail -n 1)
+    j=0; [ $r = 0 ] && [ "$aa" = unconfined ] && [ $x = 0 ] && [ $st = 0 ] && [ -n "$l" ] && j=1
+    back; b=$?; [ $by = forwarder ] || { systemctl restart sekivm-zones.service; b=$b$?; }
+    [ $j = 1 ] && [ "$((b))" = 0 ] && [ "$(cpid $T)" = "$tp" ]
+    row "restart.unconfined.$by" $? "$S started without the hook and without its profile ('$aa') is stopped by $u.service: $l; as it was before, it runs on its wire (control)" "start $r, AppArmor '$aa' (want 0, unconfined), $u.service: $x (0: as wanted), stopped: $st (0: yes), its log: '${l:-nothing}'; as before: $b (0: runs on its wire), eth0 '$(eth0_is $S)'; $T init $tp -> $(cpid $T)"
+  done
+}
 check_restarts() {
   was=$(eth0_is $S); f0=$(fwd_pid a); tp=$(cpid $T)
   # trusted works on meanwhile: git in a repository of its own, and its gateway's DNS
@@ -446,17 +551,13 @@ check_restarts() {
   ! good "$gone" && good "$other" && [ $rs = 0 ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ]
   row restart.nic-deleted $? "root in $S deleted eth0: $S is cut off ($gone), $T is not ($other); after incus restart $S has its wire again: $(eth0_is $S)" "after the deletion $S '$gone', $T '$other'; restart $rs $(one < /run/sekivm-err); https $b; eth0 '$(eth0_is $S)'"
 
-  # a container that is not confined must not go on: AppArmor is what keeps 32-bit calls and io_uring
-  # from AF_VSOCK. The way to one here: LXC's own "unconfined" after Incus's profile
-  raw=$(incus config get $S raw.lxc)
-  incus stop $S --timeout 30 </dev/null >/dev/null 2>&1 || incus stop -f $S </dev/null
-  e=$(incus config set $S raw.lxc="$raw
-lxc.apparmor.profile = unconfined" </dev/null 2>&1; incus start $S </dev/null 2>&1)
-  wait_for 20 sh -c '[ "$(incus list "^'$S'\$" -c s -f csv)" = STOPPED ]'; r=$?; aa=$(tr -d '\0' < "/proc/$(cpid $S)/attr/current" 2>/dev/null)
-  l=$(journalctl -u sekivm-fwd@a -n 30 --no-pager -o cat | grep -i apparmor | tail -n 1)
-  incus stop -f $S </dev/null >/dev/null 2>&1; incus config set $S raw.lxc="$raw" </dev/null; incus start $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; b=$?
-  [ $r = 0 ] && [ -n "$l" ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ]
-  row restart.unconfined $? "$S started without its AppArmor profile is stopped ($l); with it, it runs on its wire again (control)" "${e:+$e; }stopped: $r (0: yes), AppArmor '${aa:-none}', the forwarder's log: '${l:-nothing}'; with its profile again: https $b, eth0 '$(eth0_is $S)'"
+  # reboot from inside: LXC ends it and Incus starts it again, with the hooks
+  p0=$(cpid $S); t0=$(date +%s)
+  cx $S systemctl reboot </dev/null >/dev/null 2>&1
+  wait_for 90 new_init $S "$p0"; r=$?; wait_for 60 reaches $S; b=$?; t1=$(date +%s); wait_for 60 cx $S docker info; k=$?
+  /usr/local/lib/sekivm/confined.sh $S 2>/run/sekivm-err; cf=$?
+  [ $r = 0 ] && [ $b = 0 ] && [ $k = 0 ] && [ $cf = 0 ] && [ "$(eth0_is $S)" = "$was" ] && nosuid "$(work_opts $S)" && [ "$(cpid $T)" = "$tp" ]
+  row restart.reboot $? "reboot by root in $S: a new init ($p0 -> $(cpid $S)), confined, on its wire ($(eth0_is $S)) after $((t1 - t0))s, /work nosuid,nodev, dockerd back; $T untouched" "new init: $r (0: yes; $p0 -> $(cpid $S)), https $b, dockerd $k, confined $cf $(one < /run/sekivm-err), eth0 '$(eth0_is $S)' (before '$was'), /work $(work_opts $S); $T init $tp -> $(cpid $T)"
 
   # what a container's root does to its eth0 before it powers off must not reach the other one, nor
   # its own next start: names (the wires' names in the VM, both ways), alias, MTU, address, queue
@@ -503,7 +604,7 @@ lxc.apparmor.profile = unconfined" </dev/null 2>&1; incus start $S </dev/null 2>
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_restarts ;;
+  restarts) check_work_size; check_restarts; check_unconfined; check_pool_full ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
 esac
 echo DONE
