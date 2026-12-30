@@ -14,7 +14,8 @@ Work in progress.
 | `crates/api` | REST types (serde), shared with other clients |
 | `crates/approve` | the person's approval of a project's rules: key, approved copies, review. The CLI links it, the daemon does not; an orchestrator takes it over |
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
-| `crates/proto` | wire formats: the cable's frames, the control channel |
+| `crates/proto` | wire formats: the cable's frames, the control channel, sessions in the containers |
+| `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; built there with Debian's `rustc` |
 | `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream; not joined to the daemon yet |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
@@ -30,7 +31,23 @@ sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
+sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
+sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
 ```
+
+Both run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
+environment goes in except the terminal's kind.
+
+- What a container writes on your terminal is cleaned: no clipboard, no window title, no links.
+  `exec` on a terminal keeps text and colours only.
+- `exec --raw`, a pipe and a file get the exact bytes. So does what comes after the pipe:
+  `exec ... | less -R`, and `exec` over an `ssh` without a terminal, put them on your terminal
+  uncleaned.
+- A container can make its prompt look like your own. `shell` says on a line of its own which zone it
+  enters, and when it ended.
+- `exec` exits with the command's code; 125 is sekimore-vm's own failure.
+- A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
+  `docker run`) goes on until `down`.
 
 ## Rules
 

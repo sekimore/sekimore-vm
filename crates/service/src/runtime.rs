@@ -21,6 +21,7 @@ use crate::config::{VMS, WIRES};
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
 use crate::sizes;
+use crate::sock::Stream;
 use crate::state::{next, Event};
 
 /// Incus's start, the containers' start, then pools that grow while their files move.
@@ -59,6 +60,10 @@ pub trait Api: Send + Sync {
     /// running, so it needs them up.
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
         Err(ApiError::Failed(format!("restart {vm}: not supported")))
+    }
+    /// A new connection to the zone VM's control port, for a session ([`crate::enter`]).
+    fn open_zone(&self) -> Result<Stream, ApiError> {
+        Err(ApiError::Failed("no zone VM".into()))
     }
     /// Passes one request on to sekimore-gw's API in the running gw VM.
     fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
@@ -447,12 +452,14 @@ impl<H: Host> Service<H> {
                 .host
                 .exec(name, "systemctl poweroff", Duration::from_secs(10));
         }
+        let mut forced = Vec::new();
         if !running.is_empty() {
             self.wait_exit(self.timing.poweroff);
             {
                 let mut g = self.lock();
                 for vm in g.vms.iter_mut() {
                     if let Some(p) = vm.proc.as_mut() {
+                        forced.push(vm.name);
                         let _ = p.quit();
                     }
                 }
@@ -473,6 +480,12 @@ impl<H: Host> Service<H> {
             } else {
                 VmState::Stopped
             };
+            if mark_stopped && forced.contains(&vm.name) {
+                vm.error = Some(format!(
+                    "did not power off within {} s: stopped by force",
+                    self.timing.poweroff.as_secs()
+                ));
+            }
         }
         for r in g.relays.iter_mut() {
             if let Some(mut r) = r.take() {
@@ -765,6 +778,16 @@ impl<H: Host> Api for Service<H> {
         drop(release);
         r.map(|_| self.status())
             .map_err(|(_, e)| ApiError::Failed(e))
+    }
+
+    fn open_zone(&self) -> Result<Stream, ApiError> {
+        let zone = |v: &Vm| v.name == "zone" && v.state == VmState::Running;
+        if !self.lock().vms.iter().any(zone) {
+            return Err(ApiError::Busy(
+                "the zone VM does not run: sekimore-vm up starts it".into(),
+            ));
+        }
+        self.host.open("zone").map_err(ApiError::Failed)
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
