@@ -222,7 +222,9 @@ impl<H: Host> Service<H> {
         {
             let mut g = self.lock();
             for i in 0..g.vms.len() {
-                let p = self.host.start_vm(&verified, &g.vms[i].spec)?;
+                let spec = &g.vms[i].spec;
+                let direct = self.host.prepare_boot(spec)?;
+                let p = self.host.start_vm(&verified, spec, direct)?;
                 g.vms[i].proc = Some(p);
             }
             g.verified = Some(verified);
@@ -425,8 +427,8 @@ impl<H: Host> Service<H> {
             i
         };
         let spec = self.lock().vms[i].spec.clone();
-        // a VM that could not boot again is left running
-        self.host.check_boot(&spec).map_err(|e| (false, e))?;
+        // a VM whose next boot cannot be prepared is left running
+        let direct = self.host.prepare_boot(&spec).map_err(|e| (false, e))?;
         self.stop_one(i);
         // the VMM that just exited may still hold the VM (vfkit's disk lock)
         self.host.wait_free(&spec).map_err(|e| (true, e))?;
@@ -448,7 +450,7 @@ impl<H: Host> Service<H> {
             };
             let p = self
                 .host
-                .start_vm(verified, &v.spec)
+                .start_vm(verified, &v.spec, direct)
                 .map_err(|e| (true, e))?;
             v.proc = Some(p);
         }

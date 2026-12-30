@@ -142,17 +142,19 @@ pub trait Vmm: Send + Sync {
     fn wait_free(&self, _spec: &VmSpec) -> Result<(), VmmError> {
         Ok(())
     }
-    /// Whether `spec` could start now, as far as its boot files go: asked before a running VM is
-    /// stopped to boot again. [`Vmm::start`] checks again.
-    fn check_boot(&self, spec: &VmSpec) -> Result<(), VmmError> {
-        boot::resolve(&spec.boot, None).map(|_| ())
+    /// The checked boot files for a start of `spec` ([`boot::resolve`]; `None`: UEFI). Before a
+    /// running VM is stopped to boot again, so that an error leaves it running.
+    fn prepare_boot(&self, spec: &VmSpec) -> Result<Option<boot::Direct>, VmmError> {
+        boot::resolve(&spec.boot, None)
     }
-    /// Starts a VM from `spec` with the binary `verified` returned. The VMM's stdout and stderr
-    /// go to `log` (`.out` and `.err` are appended to it).
+    /// Starts a VM from `spec` with the binary `verified` returned and the boot files
+    /// [`Vmm::prepare_boot`] did. The VMM's stdout and stderr go to `log` (`.out` and `.err` are
+    /// appended to it).
     fn start(
         &self,
         verified: &Verified,
         spec: &VmSpec,
+        direct: Option<boot::Direct>,
         log: &Path,
     ) -> Result<Box<dyn VmProcess>, VmmError>;
 }

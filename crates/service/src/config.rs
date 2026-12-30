@@ -10,7 +10,9 @@
 //!                        <vm>.sock_<port> (a wire's relay, which vfkit dials) and
 //!                        <vm>-vfkit.sock (vfkit's REST endpoint)
 //!   net/                 macOS: the gw VM's NAT (gvproxy's socket, config, token and lock)
-//!   exe/                 macOS: the copies of vfkit and gvproxy made while checking them; these run
+//!   exe/                 macOS: the copies of vfkit and gvproxy made while checking them; these run.
+//!                        And of the kernel and initrd of each VM booted directly
+//!                        (<vm>-<n>-vmlinuz, <vm>-<n>-initrd.img), until that VM ends
 //!   log/                 the VMM's stdout and stderr, the serial consoles, the daemon's log
 //!                        (with the relays' lines; the relays run in the daemon)
 //!   vm/<vm>/disk.raw     the disks (SEKIMORE_VM_DISKS for another folder); on macOS also

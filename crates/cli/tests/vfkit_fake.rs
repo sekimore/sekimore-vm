@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use sekimore_vm_vmm::guard;
 use sekimore_vm_vmm::vfkit::{lock_path, Vfkit};
-use sekimore_vm_vmm::{pin, VmSpec, Vmm};
+use sekimore_vm_vmm::{boot, pin, Verified, VmSpec, Vmm};
 
 fn have_python() -> bool {
     Command::new("python3")
@@ -68,6 +68,85 @@ fn spec(d: &Path, vm: &str, nic: bool) -> VmSpec {
     }
 }
 
+fn copies(exe: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(exe)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| boot::is_copy(n))
+        .collect();
+    v.sort();
+    v
+}
+
+/// A VM booted directly, restarted, and a restart whose copies cannot be made.
+fn direct_boot(vmm: &Vfkit, v: &Verified, gw: &VmSpec, d: &Path) {
+    let (dir, exe, log) = (&gw.boot, d.join("exe"), d.join("log/gw-direct.log"));
+    std::fs::create_dir_all(dir).unwrap();
+    // the marks of an x86 bzImage and of an arm64 Image: a kernel on any host
+    let mut k = vec![0u8; 1024];
+    k[0x202..0x206].copy_from_slice(b"HdrS");
+    k[0x38..0x3c].copy_from_slice(b"ARM\x64");
+    std::fs::write(dir.join(boot::KERNEL), &k).unwrap();
+    std::fs::write(dir.join(boot::INITRD), b"initrd").unwrap();
+    let sha = |b: &[u8]| pin::sha256_hex(&mut &b[..]).unwrap();
+    let taken = boot::Taken {
+        release: "6.12.1",
+        root_partuuid: "fa6159d0-1def-4585-9286-ac4187b0fdcd",
+        kernel_sha256: &sha(&k),
+        initrd_sha256: &sha(b"initrd"),
+    };
+    boot::pin_files(dir, &taken, std::env::consts::ARCH).unwrap();
+
+    let first = vmm.prepare_boot(gw).unwrap();
+    let mut p = vmm.start(v, gw, first, &log).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || gw.vsock.exists()));
+    let running = copies(&exe);
+    assert_eq!(running.len(), 2, "{running:?}");
+    let args = std::fs::read_to_string(log.with_extension("out")).unwrap();
+    for n in &running {
+        assert!(args.contains(&exe.join(n).display().to_string()), "{args}");
+    }
+    assert!(
+        args.contains("cmdline=console=hvc0 root=PARTUUID=fa6159d0"),
+        "{args}"
+    );
+    // the next start's files are there before this VM ends, and stay when it does
+    let next = vmm.prepare_boot(gw).unwrap();
+    assert_eq!(copies(&exe).len(), 4);
+    p.kill().unwrap();
+    drop(p);
+    let left = copies(&exe);
+    assert!(
+        left.len() == 2 && left.iter().all(|n| !running.contains(n)),
+        "{running:?} {left:?}"
+    );
+    let mut p = vmm.start(v, gw, next, &log).unwrap();
+    assert_eq!(copies(&exe), left);
+    assert!(wait_until(Duration::from_secs(10), || gw.vsock.exists()));
+    // copies that cannot be made: an error, and the running VM is not touched
+    let mode = |m| std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let probe = std::fs::write(exe.join("probe"), b"");
+    let e = vmm.prepare_boot(gw);
+    mode(0o700);
+    if probe.is_err() {
+        assert!(e.unwrap_err().to_string().contains("-vmlinuz"));
+    } else {
+        // root writes there all the same
+        std::fs::remove_file(exe.join("probe")).unwrap();
+    }
+    assert!(alive(p.pid()));
+    assert_eq!(copies(&exe), left);
+    p.quit().unwrap();
+    assert!(wait_until(Duration::from_secs(10), || matches!(
+        p.try_wait(),
+        Ok(Some(_))
+    )));
+    drop(p);
+    assert_eq!(copies(&exe), Vec::<String>::new());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn vfkit_under_the_guard_with_gvproxy() {
     if !have_python() {
@@ -109,7 +188,7 @@ fn vfkit_under_the_guard_with_gvproxy() {
     // the gw VM: a NIC on gvproxy; the control channel through vfkit's socket; quit by REST
     let gw = spec(&d, "gw", true);
     let log = d.join("log/gw-vfkit.log");
-    let mut p = vmm.start(&v, &gw, &log).unwrap();
+    let mut p = vmm.start(&v, &gw, None, &log).unwrap();
     let pid = p.pid();
     assert!(alive(pid));
     assert!(
@@ -160,7 +239,9 @@ fn vfkit_under_the_guard_with_gvproxy() {
 
     // the zone VM: guest poweroff ends vfkit
     let zone = spec(&d, "zone", false);
-    let mut p = vmm.start(&v, &zone, &d.join("log/zone-vfkit.log")).unwrap();
+    let mut p = vmm
+        .start(&v, &zone, None, &d.join("log/zone-vfkit.log"))
+        .unwrap();
     assert!(wait_until(Duration::from_secs(10), || zone.vsock.exists()));
     let _ = sekimore_vm_service::host::exec(
         &zone.vsock,
@@ -175,7 +256,9 @@ fn vfkit_under_the_guard_with_gvproxy() {
     drop(p);
 
     // kill: at once; a stale control socket from it does not stop the next start
-    let mut p = vmm.start(&v, &zone, &d.join("log/zone-vfkit.log")).unwrap();
+    let mut p = vmm
+        .start(&v, &zone, None, &d.join("log/zone-vfkit.log"))
+        .unwrap();
     let pid = p.pid();
     assert!(wait_until(Duration::from_secs(10), || zone.vsock.exists()));
     // while it runs its disk is locked, and the lock names it
@@ -191,9 +274,12 @@ fn vfkit_under_the_guard_with_gvproxy() {
     );
     drop(p);
 
+    // a direct boot: vfkit gets private copies, and they go when the VM ends
+    direct_boot(&vmm, &v, &gw, &d);
+
     // the owner lets go (a daemon that dies closes the lifeline the same way): the guard ends
     // vfkit and gvproxy
-    let p = vmm.start(&v, &gw, &log).unwrap();
+    let p = vmm.start(&v, &gw, None, &log).unwrap();
     let pid = p.pid();
     assert!(wait_until(Duration::from_secs(10), || gw.vsock.exists()));
     drop(p);
@@ -203,7 +289,9 @@ fn vfkit_under_the_guard_with_gvproxy() {
     );
     // the guard killed outright: the vfkit it leaves keeps the disk locked, so a next start
     // cannot put a second vfkit on the disk; once that vfkit ends, the disk is free
-    let p = vmm.start(&v, &zone, &d.join("log/zone-vfkit.log")).unwrap();
+    let p = vmm
+        .start(&v, &zone, None, &d.join("log/zone-vfkit.log"))
+        .unwrap();
     let pid = p.pid();
     let ppid = Command::new("ps")
         .args(["-o", "ppid=", "-p", &pid.to_string()])
