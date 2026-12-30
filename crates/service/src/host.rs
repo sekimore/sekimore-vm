@@ -472,6 +472,7 @@ mod tests {
         let theirs = [
             paths.run_dir().join("other.sock"),
             paths.nat_dir().join("gw-gvproxy.json"),
+            paths.exec_dir().join("vfkit"),
         ];
         for p in ours.iter().chain(theirs.iter()) {
             std::fs::write(p, b"").unwrap();
