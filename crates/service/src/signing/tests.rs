@@ -666,6 +666,8 @@ fn a_stream_that_breaks_at_once_is_tried_less_and_less() {
             let _ = tx.send(Instant::now());
             let _ = c.read_exact(&mut [0; 4 + signing::HEADER]);
             let _ = ToHost::Started.write(&mut c);
+            // on macOS no option can be set on a socket whose other end is closed already
+            std::thread::sleep(Duration::from_millis(200));
         }),
         opened: AtomicUsize::new(1),
     };
