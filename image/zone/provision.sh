@@ -221,7 +221,7 @@ pool_use() {
   btrfs filesystem usage -b "$pool" | tr ',' ' ' | awk '/Device size:/ { s = $3 } /Device unallocated:/ { u = $3 } /Free \(estimated\):/ { f = $3 }
     /Global reserve:/ { g = $3 } /^Metadata/ { sub("Size:", "", $3); sub("Used:", "", $4); m += $3 - $4 } END { printf "%d %d %d %d\n", s, f, m - g, u }'
 }
-short_data() { echo "ERROR: delete $(((room - $1 + 1048575) / 1048576)) MiB more: its pool would have $(($1 > 0 ? $1 / 1048576 : 0)) MiB free, and needs $((room / 1048576))"; }
+short_data() { echo "ERROR: delete $(((room - $1 + 1048575) / 1048576)) MiB more of larger files: its pool would have $(($1 > 0 ? $1 / 1048576 : 0)) MiB free, and needs $((room / 1048576))"; }
 short_meta() { echo "ERROR: delete more small files: its pool would have $((meta / 1048576)) MiB free for them, and needs $((mroom / 1048576))"; }
 # deleted files give their space back a little later
 for _ in 1 2 3 4 5 6; do
@@ -254,6 +254,8 @@ for _ in 1 2 3 4 5 6; do
     btrfs qgroup limit "$limit" "$root"
     echo "$c's pool: $((size / 1048576 - SPARE_MIB)) MiB, $SPARE_MIB MiB kept back; its root up to $((limit / 1048576)) MiB"
     exit
+  else
+    o="ERROR: btrfs finds no room to make the pool smaller, and does not say how much is missing; delete more files, large and small: $(echo "$o" | grep -m 1 ERROR | sed 's/^ERROR: //')"
   fi
   sleep 5
 done

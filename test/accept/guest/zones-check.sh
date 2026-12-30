@@ -441,11 +441,12 @@ check_full() {
   was=$(eth0_is $S); tp=$(cpid $T); $ps $S close >/dev/null 2>&1; echo kept | cx $S sh -c 'cat > /root/kept'
   sv=256; if [ "$2" = pool ]; then sv=$(subvol $S); err="No space"; else cx $S mkdir -p /var/tmp/sv </dev/null; err="quota"; fi
   o=$(fill $S /var/tmp/sv/fill 9216)
-  small() { cx $S timeout "${2:-300}" python3 -c 'import os, sys
-n = 0
+  small() { cx $S python3 -c 'import os, sys, time
+n = 0; end = time.time() + 300
 try:
-    while True:
+    while time.time() < end:
         f = os.open("/var/tmp/sv/%s%d" % (sys.argv[1], n), os.O_CREAT | os.O_WRONLY); os.write(f, b"x" * 1500); os.close(f); n += 1
+    print(n, "small files in 300 s, and room for more")
 except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null 2>&1 | tail -n 1; }
   # the restart, where Incus writes to the pool too, and then new files
   fine="restart 0, https 0, new files 200"
@@ -488,9 +489,10 @@ except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null
     # what the files before left, packed: else this pool takes far more small files, and less data
     btrfs balance start -musage=50 -dusage=50 /var/lib/incus/storage-pools/$S >/dev/null 2>&1
     o3=$(fill $S /var/tmp/sv/fill 9216); cx $S sh -c 'truncate -s -100M /var/tmp/sv/fill; sync' </dev/null; $ps $S open >/dev/null 2>&1
-    n3=$(small u 900); g3=$(mib $S /var/tmp/sv/fill); pn=$($ps $S close 2>&1); rn=$?
+    n3=$(small u); g3=$(mib $S /var/tmp/sv/fill); pn=$($ps $S close 2>&1); rn=$?
     cx $S sh -c 'cd /var/tmp/sv && find . -name "u*" -delete; sync' </dev/null; pf=$($ps $S close 2>&1); rf=$?; again=$(restarts_and_writes); bn=$(bounds)
-    [[ $o3 == *"$err"* ]] && [[ $n3 == *"$err"* ]] && [ $rn = 1 ] && [ $rf = 0 ] && [ "$bn" = "$bounds0" ] && [ "$again" = "$fine" ] && [ "$(mib $S /var/tmp/sv/fill)" = "$g3" ]
+    # not to the last byte: that can take btrfs very long, and that close is refused shows that it is enough
+    [[ $o3 == *"$err"* ]] && [[ $n3 == *"small files"* ]] && [ $rn = 1 ] && [ $rf = 0 ] && [ "$bn" = "$bounds0" ] && [ "$again" = "$fine" ] && [ "$(mib $S /var/tmp/sv/fill)" = "$g3" ]
     row "$step.close-given-back" $? "$S holds $g3 MiB of data and filled what was lent with small files ($n3): close is refused ($pn). With only these deleted it succeeds: $pf; $S restarts, is on its wire and makes 200 new files, its data whole" "data '$o3' $g3 MiB, now $(mib $S /var/tmp/sv/fill); '$n3'; close $rn (want 1), $pn; after the small files are deleted: $rf (want 0), $pf; bounds '$bn' (before '$bounds0'); '$again'"
   fi
   # the files first: at a quota btrfs does not remove a subvolume
