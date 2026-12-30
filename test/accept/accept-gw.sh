@@ -313,7 +313,8 @@ _e=$(for f in "$HERE/guest/zone.sh" "$HERE/guest/probe.py" "$HERE/guest/vsock-pr
 
 # ... and its rules approved, and the gateway waiting for them instead of the image's own
 [ ! -d "$VMHOME/approvals" ] || svm approve --withdraw >/dev/null
-note "the image's own rules: $(gw own-rules 60)"
+_o=$(gw own-rules 60)
+case $_o in ok*) note "the image's own rules: $_o" ;; *) die "the gw VM did not get the image's own rules back: $_o" ;; esac
 
 # --- the containers run; the helpers into them ---------------------------------------------------
 _o=$(zn ready 110)

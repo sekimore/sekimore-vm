@@ -378,7 +378,9 @@ try {
   # a run that was stopped inside approve.ps1 leaves its rules approved, and the gateway waiting for
   # them instead of the image's own
   if (Test-Path (Join-Path $VmHome 'approvals')) { $null = Svm @('approve', '--withdraw') }
-  Note "the image's own rules: $(Gw 'own-rules' 60)"
+  $own = Gw 'own-rules' 60
+  if ($own -notmatch '^ok') { Die "the gw VM did not get the image's own rules back: $own" }
+  Note "the image's own rules: $own"
 
   # --- the containers run; the helpers into them --------------------------------------------------------
   $rd = Zn 'ready' 110

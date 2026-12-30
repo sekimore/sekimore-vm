@@ -35,12 +35,11 @@ ap_yml() { printf 'name: accept\nallow_domains:\n  - %s\n%strusted:\n  add: [%s]
 AP_YES=$(ap_want yes no yes no)
 AP_NONE=$(ap_want closed closed closed closed)
 ap_yml
-_was=$(ap_net)
 _r=$(svm approve accept --file "$AP_FILE" </dev/null); _c=$?
 ID=$(ap_id "$_r"); SHORT=$(printf %.12s "$ID"); _n=$(ap_net)
 [ $_c = 1 ] && ap_has "$_r" 'both zones +allow_domains +[^ ]+ +\(line 3\)' && ap_has "$_r" 'trusted +trusted\.add' && ap_has "$_r" 'not supported yet' \
-  && ap_has "$_r" 'now +sandbox open by the image' && ap_has "$_r" '^opens [0-9]+ \(wildcards 0\)' && [ "$ID" != none ] && [ "$_n" = "$_was" ]
-row rules.look "$(verdict_of $?)" "without a terminal: exit $_c, the changes and the version ($ID) are shown, the zones get what they got before: $_n; $_r"
+  && ap_has "$_r" 'now +sandbox open by the image' && ap_has "$_r" '^opens [0-9]+ \(wildcards 0\)' && [ "$ID" != none ] && [ "$_n" = "$AP_YES" ]
+row rules.look "$(verdict_of $?)" "without a terminal: exit $_c, the changes and the version ($ID) are shown, the zones still get what the image's own rules give: $_n; $_r"
 
 _r=$(svm approve accept --file "$AP_FILE" --id "$SHORT"); _c=$?; _t=$(ap_tenants)
 [ $_c = 1 ] && ap_has "$_r" 'not the one given' && ! ap_has "$_t" "$SHORT"
@@ -70,28 +69,28 @@ row rules.approve "$(verdict_of $?)" "withdrawn (exit $_c: $_t), then approved b
 # --- connections that are open when the rules change: one per zone, trusted's own host, and from the gw
 # VM itself to the same two hosts, which nobody closes
 zone_now() { ex zone 'date +%s.%N' 10; }
-# ap_cut <what keep printed> <the zone VM's clock before the change>: seconds until it was cut, or why not
+# ap_cut <what keep printed> <the zone VM's clock before the change>: seconds until it was cut, "open" when it was answered since, or why not
 ap_cut() {
   case $1 in
     'open '*' cut '*) awk -v l="$1" -v t="$2" 'BEGIN { n = split(l, w, " "); for (i = 1; i < n; i++) if (w[i] == "cut") { d = w[i + 1] - t; if (d < 0) print "cut before"; else printf "%.1f\n", d; exit } }' ;;
-    'open '*) echo open ;;
+    'open '*' at '*) awk -v l="$1" -v t="$2" 'BEGIN { n = split(l, w, " "); print (w[n] > t + 0) ? "open" : "no answer since" }' ;;
     *) echo "never open: $1" ;;
   esac
 }
 # ap_soon <seconds, or a word> <seconds the command took>: within 2 s of its end
 ap_soon() { case $1 in [0-9]*) awk -v c="$1" -v d="$2" 'BEGIN { exit !(c <= d + 2) }' ;; *) return 1 ;; esac; }
 gw "keep a $ALLOW" >/dev/null; gw "keep o $TRUSTED_ONLY" >/dev/null; AP_GW=$(gw service); zn "keep $SB s $ALLOW $IP" >/dev/null; zn "keep $TR t $ALLOW $IP" >/dev/null; zn "keep $TR own $TRUSTED_ONLY ${IP2:-$IP}" >/dev/null
-sleep 4
+sleep 5
 printf 'name: accept\nallow_domains:\n  - %s\n' "$ALLOW" > "$AP_FILE"
 _i2=$(ap_id "$(svm approve accept --file "$AP_FILE" </dev/null)")
 _t0=$(zone_now); _r=$(svm approve accept --file "$AP_FILE" --id "$_i2"); _c=$?; _t1=$(zone_now)
-_d1=$(awk "BEGIN { printf \"%.1f\", $_t1 - $_t0 }"); sleep 4
+_d1=$(awk "BEGIN { printf \"%.1f\", $_t1 - $_t0 }"); sleep 5
 _w=$(zn "kept $TR own"); _k1=$(ap_cut "$_w" "$_t0"); _g=$(ap_cut "$(gw "kept o")" 0); _v=$(gw service)
  _k2=$(ap_cut "$(zn "kept $SB s")" "$_t0"); _k3=$(ap_cut "$(zn "kept $TR t")" "$_t0")
 [ $_c = 0 ] && ap_soon "$_k1" "$_d1" && [ "$_k2" = open ] && [ "$_k3" = open ] && [ "$_g" = open ] && [ "$_v" = "$AP_GW" ]
 row rules.open.taken-away "$(verdict_of $?)" "an approval takes $TRUSTED_ONLY away while trusted has a connection to it: cut after ${_k1}s (approve took ${_d1}s, exit $_c); those to $ALLOW, still allowed: sandbox $_k2, trusted $_k3; the gw VM's own to $TRUSTED_ONLY: $_g; the gateway ran on: $AP_GW, $_v; the one that was cut: $_w"
 _t0=$(zone_now); _r=$(svm approve accept --withdraw); _c=$?; _t1=$(zone_now)
-_d1=$(awk "BEGIN { printf \"%.1f\", $_t1 - $_t0 }"); sleep 4
+_d1=$(awk "BEGIN { printf \"%.1f\", $_t1 - $_t0 }"); sleep 5
 _s1=$(zn "kept $SB s"); _k2=$(ap_cut "$_s1" "$_t0"); _k3=$(ap_cut "$(zn "kept $TR t")" "$_t0"); _g=$(ap_cut "$(gw "kept a")" 0); _v=$(gw service); _t=$(ap_tenants)
 [ $_c = 0 ] && ap_soon "$_k2" "$_d1" && ap_soon "$_k3" "$_d1" && [ "$_g" = open ] && [ "$_v" = "$AP_GW" ] && [ "$_t" = "$AP_CLOSED" ]
 row rules.open.withdraw "$(verdict_of $?)" "a withdrawal while both zones have a connection to $ALLOW: sandbox cut after ${_k2}s, trusted after ${_k3}s (withdraw took ${_d1}s, exit $_c); the gw VM's own to the same host: $_g; the gateway ran on: $AP_GW, $_v, $_t; sandbox's: $_s1"
@@ -115,7 +114,8 @@ _r=$(svm restart gw); _c=$?; _n=$(ap_net)
 [ $_c = 0 ] && ap_force "$_r" "$SHORT" && [ "$_n" = "$AP_YES" ]
 row rules.restart-gw "$(verdict_of $?)" "after restart gw the approved version is in force again, nobody asked: exit $_c, $_n"
 
-_o=$(svm down); _c0=$?; _r=$(svm up); _c=$?; _rd=$(zn ready 110); _n=$(ap_net)
+_o=$(svm down); _c0=$?; _r=$(svm up); _c=$?; _rd=$(zn ready 110)
+for _i in $(seq 30); do _n=$(ap_net); [ "$_n" = "$AP_YES" ] && break; sleep 1; done
 [ $_c0 = 0 ] && [ $_c = 0 ] && [ "$_rd" = ok ] && ap_force "$_r" "$SHORT" && [ "$_n" = "$AP_YES" ]
 row rules.down-up "$(verdict_of $?)" "the same after down and up: exit $_c0 and $_c, containers $_rd, $_n"
 

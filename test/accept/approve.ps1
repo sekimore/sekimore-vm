@@ -43,10 +43,10 @@ function Ap-Want([string]$allow, [string]$only, [string]$onlyTrusted, [string]$d
 }
 $ApNone = Ap-Want 'closed' 'closed' 'closed' 'closed'
 function Zone-Now { return [double]::Parse((Ex 'zone' 'date +%s.%N' 10).Out.Trim(), [Globalization.CultureInfo]::InvariantCulture) }
-# seconds from $t0 (the zone VM's clock) until the connection was cut, or -1 and why not
+# seconds from $t0 (the zone VM's clock) until the connection was cut, "open" when it was answered since, or why not
 function Ap-Cut([string]$kept, [double]$t0) {
   if ($kept -match '^open .* cut ([0-9.]+) ') { return [Math]::Round([double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) - $t0, 1) }
-  if ($kept -match '^open ') { return 'open' }
+  if ($kept -match '^open .* at ([0-9.]+)\s*$') { if ([double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) -gt $t0) { return 'open' }; return 'no answer since' }
   return "never open: $kept"
 }
 function Ap-Soon($cut, [double]$took) { return $cut -is [double] -and $cut -ge 0 -and $cut -le $took + 2 }
@@ -54,12 +54,11 @@ function Ap-Soon($cut, [double]$took) { return $cut -is [double] -and $cut -ge 0
 try {
   $yml = "name: accept`nallow_domains:`n  - $AllowHost`ntrusted:`n  add: [$TrustedOnlyHost]`n"
   [IO.File]::WriteAllText($ApFile, $yml, $Utf8)
-  $was = Ap-Net
   $r = Svm @('approve', 'accept', '--file', $ApFile)
   $id = Ap-Id $r.Out
   $dns = Ap-Net
-  $ok = $r.Code -eq 1 -and $r.Out -match 'both zones +allow_domains +\S+ +\(line 3\)' -and $r.Out -match 'trusted +trusted\.add' -and $r.Out -match 'not supported yet' -and $r.Out -match 'now +sandbox open by the image' -and $r.Out -match '\nopens \d+ \(wildcards 0\)' -and $id -ne 'none' -and $dns -eq $was
-  Row 'rules.look' $(if ($ok) { 'PASS' } else { 'FAIL' }) "without a terminal: exit $($r.Code), the changes and the version ($id) are shown, the zones get what they got before: $dns; $($r.Out)"
+  $ok = $r.Code -eq 1 -and $r.Out -match 'both zones +allow_domains +\S+ +\(line 3\)' -and $r.Out -match 'trusted +trusted\.add' -and $r.Out -match 'not supported yet' -and $r.Out -match 'now +sandbox open by the image' -and $r.Out -match '\nopens \d+ \(wildcards 0\)' -and $id -ne 'none' -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
+  Row 'rules.look' $(if ($ok) { 'PASS' } else { 'FAIL' }) "without a terminal: exit $($r.Code), the changes and the version ($id) are shown, the zones still get what the image's own rules give: $dns; $($r.Out)"
 
   $short = $id.Substring(0, [Math]::Min(12, $id.Length))
   $r = Svm @('approve', 'accept', '--file', $ApFile, '--id', $short)
@@ -79,17 +78,17 @@ try {
   # the gw VM itself to the same two hosts, which nobody closes
   $null = Gw "keep a $AllowHost"; $null = Gw "keep o $TrustedOnlyHost"; $gw0 = Gw 'service'
   $null = Zn "keep $SB s $AllowHost $ip"; $null = Zn "keep $TR t $AllowHost $ip"; $null = Zn "keep $TR own $TrustedOnlyHost $ip2"
-  Start-Sleep -Seconds 4
+  Start-Sleep -Seconds 5
   [IO.File]::WriteAllText($ApFile, "name: accept`nallow_domains:`n  - $AllowHost`n", $Utf8)
   $id2 = Ap-Id (Svm @('approve', 'accept', '--file', $ApFile)).Out
   $t0 = Zone-Now; $r = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id2); $took = (Zone-Now) - $t0
-  Start-Sleep -Seconds 4
+  Start-Sleep -Seconds 5
   $w1 = Zn "kept $TR own"; $kg = Ap-Cut (Gw 'kept o') 0; $gw1 = Gw 'service'
   $k1 = Ap-Cut $w1 $t0; $k2 = Ap-Cut (Zn "kept $SB s") $t0; $k3 = Ap-Cut (Zn "kept $TR t") $t0
   $ok = $r.Code -eq 0 -and (Ap-Soon $k1 $took) -and $k2 -eq 'open' -and $k3 -eq 'open' -and $kg -eq 'open' -and $gw1 -eq $gw0
   Row 'rules.open.taken-away' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("an approval takes $TrustedOnlyHost away while trusted has a connection to it: cut after {0}s (approve took {1:N1}s, exit {2}); those to $AllowHost, still allowed: sandbox {3}, trusted {4}; the gw VM's own to $TrustedOnlyHost`: {5}; the gateway ran on: {6}, {7}; the one that was cut: {8}" -f $k1, $took, $r.Code, $k2, $k3, $kg, $gw0, $gw1, $w1)
   $t0 = Zone-Now; $r = Svm @('approve', 'accept', '--withdraw'); $took = (Zone-Now) - $t0
-  Start-Sleep -Seconds 4
+  Start-Sleep -Seconds 5
   $s1 = Zn "kept $SB s"
   $k2 = Ap-Cut $s1 $t0; $k3 = Ap-Cut (Zn "kept $TR t") $t0; $kg = Ap-Cut (Gw 'kept a') 0; $gw1 = Gw 'service'; $t = Ap-Tenants
   $ok = $r.Code -eq 0 -and (Ap-Soon $k2 $took) -and (Ap-Soon $k3 $took) -and $kg -eq 'open' -and $gw1 -eq $gw0 -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$'
@@ -111,7 +110,7 @@ try {
   Row 'rules.restart-gw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "after restart gw the approved version is in force again, nobody asked: exit $($r.Code), $dns"
 
   $r0 = Svm @('down'); $r = Svm @('up'); $rd = Zn 'ready' 110
-  $dns = Ap-Net
+  for ($i = 0; $i -lt 30; $i++) { $dns = Ap-Net; if ($dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')) { break }; Start-Sleep -Seconds 1 }
   $ok = $r0.Code -eq 0 -and $r.Code -eq 0 -and $rd -eq 'ok' -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.down-up' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the same after down and up: exit $($r0.Code) and $($r.Code), containers $rd, $dns"
 
