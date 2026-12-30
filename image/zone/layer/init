@@ -58,6 +58,10 @@ ours $P/etc/apparmor/parser.conf /etc/apparmor/parser.conf
 # refused here: in Incus's AppArmor namespace runc does not count as unconfined
 for d in abi abstractions tunables; do ours $P/etc/apparmor.d/$d /etc/apparmor.d/$d; done
 
+# docker run --init mounts this into the nested container, read-only. From the layer it may not: that mount is
+# nosuid,nodev, and runc asks for one without
+mkdir -p /var/lib/sekimore && cp $P/libexec/tini-static /var/lib/sekimore/docker-init || say "docker run --init will not work"
+
 $bb sh $P/ca.sh || say "the certificates are not all in place"
 
 user=${SEKIVM_USER:-1000}

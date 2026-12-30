@@ -52,7 +52,6 @@ for f in sbin/dockerd sbin/docker-proxy sbin/runc bin/containerd bin/containerd-
 done
 take usr/bin/docker bin/docker
 for f in docker-buildx docker-compose; do take usr/libexec/docker/cli-plugins/$f libexec/cli-plugins/$f; done
-ln -s tini-static "$new/libexec/docker-init"
 ln -s xz "$new/libexec/unxz"
 for f in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore; do ln -s xtables-nft-multi "$new/libexec/$f"; done
 for f in "$root"/usr/lib/*/xtables/*.so; do take "${f#"$root"/}" "lib/xtables/${f##*/}"; done
@@ -118,7 +117,7 @@ if [ "$dest" = "$P" ]; then
   # each once, with its own loader and libraries
   for f in "bin/docker --version" "libexec/dockerd --version" "libexec/containerd --version" "libexec/containerd-shim-runc-v2 -v" "libexec/runc --version" \
     "libexec/docker-proxy --help" "libexec/xz --version" "libexec/ps --version" "libexec/apparmor_parser --version" "libexec/iptables --version" \
-    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/docker-init --version" "libexec/ssh-keygen -q -t ed25519 -N x -f $work/key"; do
+    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/tini-static --version" "libexec/ssh-keygen -q -t ed25519 -N x -f $work/key"; do
     # shellcheck disable=SC2086 # a program and its argument
     "$P"/$f >/dev/null 2>"$work/err" </dev/null || fail "$f: exit $? $(head -n 1 "$work/err")"
   done
