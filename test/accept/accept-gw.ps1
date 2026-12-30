@@ -19,7 +19,7 @@ param(
   [string]$SekimoreVm = '',
   [string]$Go = '',
   [string]$Firmware = '',
-  [int]$ProvisionTimeout = 2400,
+  [int]$ProvisionTimeout = 25,
   [switch]$Reprovision,
   [switch]$FetchOpenVmm,
   [int]$WireMtu = 65520,

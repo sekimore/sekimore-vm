@@ -2,6 +2,6 @@
   "repository": "https://github.com/sekimore/sekimore-gw",
   "commit": "f56f675b594a7a9c4505488a523b02e9b5dd96ba",
   "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/f56f675b594a7a9c4505488a523b02e9b5dd96ba.tar.gz",
-  "tarball_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "tarball_sha256": "1b6581b190ce7c1f26232389aaad9d675a27ce0245cdf8606c0a2fe519b36beb",
   "note": "sekimore-gw main after PR #2 (builds with Debian 13's rustc 1.85)"
 }
