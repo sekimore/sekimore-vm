@@ -45,7 +45,7 @@ pub const ANSWER: Duration = Duration::from_secs(30);
 /// keys first.
 pub const BURST: u32 = 400;
 pub const RATE: u32 = 10;
-/// Signatures in [`DAY`], which begins with the first. Far more than a person's work needs; their
+/// Signatures in [`DAY`], which begins with the first after the one before it ended. Far more than a person's work needs; their
 /// lines take 1.7 MB.
 pub const DAY_MAX: u32 = 10_000;
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -67,6 +67,31 @@ fn to_stderr() -> Log {
 fn line(w: &mut impl Write, m: &str) -> io::Result<()> {
     w.write_all(format!("signing: {m}\n").as_bytes())?;
     w.flush()
+}
+
+/// Whether what is written there is lost: closed (on unix the standard library then opens /dev/null
+/// in its place), or /dev/null itself.
+#[cfg(unix)]
+fn nowhere(e: &impl std::os::fd::AsFd) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let to = e.as_fd().try_clone_to_owned();
+    let to = to.and_then(|f| std::fs::File::from(f).metadata());
+    let null = std::fs::metadata("/dev/null").map(|m| m.rdev());
+    to.map_or(true, |m| null.is_ok_and(|n| n == m.rdev()))
+}
+
+/// Whether what is written there is lost: no handle, or NUL, the one character device that is no
+/// console.
+#[cfg(windows)]
+fn nowhere(e: &(impl std::os::windows::io::AsHandle + io::IsTerminal)) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_CHAR, FILE_TYPE_UNKNOWN};
+    // SAFETY: only asks about the handle, which may also be none.
+    match unsafe { GetFileType(e.as_handle().as_raw_handle()) } {
+        FILE_TYPE_UNKNOWN => true,
+        FILE_TYPE_CHAR => !e.is_terminal(),
+        _ => false,
+    }
 }
 
 /// The agent's socket; on Windows the pipe of its OpenSSH, unless SSH_AUTH_SOCK names another pipe
@@ -112,6 +137,10 @@ impl Signing {
             return Signing::default();
         };
         match Fingerprint::parse(&key.to_string_lossy()) {
+            Ok(_) if nowhere(&io::stderr()) => Signing {
+                off: Some("the daemon has no log: its stderr is closed or goes nowhere".into()),
+                ..Signing::default()
+            },
             Ok(k) => {
                 let agent = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
                 Signing::new(k, agent_path(agent))
@@ -317,8 +346,9 @@ struct Signer {
     pause: Duration,
     /// No signature is asked for before this.
     resume: Instant,
-    /// Signatures since then.
-    day: (Instant, u32),
+    /// Signatures since then. By the clock on the wall: the other one stands still while a laptop
+    /// sleeps. No VM can set it.
+    day: (SystemTime, u32),
     refused: u64,
     next_line: Instant,
 }
@@ -335,7 +365,7 @@ impl Signer {
             pace: Pace { full: now },
             pause: Duration::ZERO,
             resume: now,
-            day: (now, 0),
+            day: (SystemTime::now(), 0),
             refused: 0,
             next_line: now,
         }
@@ -378,9 +408,8 @@ impl Signer {
             }
             return Ok(r.message);
         };
-        let now = Instant::now();
-        self.day(now)?;
-        if now < self.resume {
+        self.day(SystemTime::now())?;
+        if Instant::now() < self.resume {
             return Err("a pause after no signature came of a request".into());
         }
         let r = self
@@ -399,7 +428,7 @@ impl Signer {
             Ok(m) => {
                 self.pause = Duration::ZERO;
                 if self.day.1 == 0 {
-                    self.day.0 = now;
+                    self.day.0 = SystemTime::now();
                 }
                 self.day.1 += 1;
                 Ok(m)
@@ -413,14 +442,20 @@ impl Signer {
     }
 
     /// Whether the day has a signature left.
-    fn day(&mut self, now: Instant) -> Result<(), String> {
-        if self.day.1 < DAY_MAX {
-            return Ok(());
-        }
-        let left = DAY.saturating_sub(now - self.day.0);
+    fn day(&mut self, now: SystemTime) -> Result<(), String> {
+        // a clock that was set back: the day begins now, so it does end
+        let gone = now.duration_since(self.day.0).unwrap_or_else(|_| {
+            self.day.0 = now;
+            Duration::ZERO
+        });
+        let left = DAY.saturating_sub(gone);
         if left.is_zero() {
+            if self.day.1 >= DAY_MAX {
+                lock(&self.now).stopped = None;
+            }
             self.day.1 = 0;
-            lock(&self.now).stopped = None;
+        }
+        if self.day.1 < DAY_MAX {
             return Ok(());
         }
         let why = format!("stopped after {DAY_MAX} signatures in a day");

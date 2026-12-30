@@ -385,12 +385,41 @@ fn a_day_has_a_bound_and_says_how_to_lift_it() {
     // the next day
     drop(g);
     let (mut signer, _) = t.join().unwrap();
-    let Some(yesterday) = Instant::now().checked_sub(DAY) else {
-        return; // a computer that has not run for a day
-    };
-    signer.day.0 = yesterday;
+    signer.day.0 = SystemTime::now() - DAY;
     assert!(signer.answer(&sign(3)).is_ok());
     assert_eq!((signer.day.1, lock(&now).stopped.clone()), (1, None));
+}
+
+#[test]
+fn a_day_ends_also_when_its_number_was_not_reached() {
+    let a = Agent::honest();
+    let mut signer = a.signer(ANSWER);
+    signer.day = (SystemTime::now() - DAY, DAY_MAX - 1);
+    assert!(signer.answer(&sign(1)).is_ok());
+    assert_eq!(signer.day.1, 1);
+    // but not before
+    signer.day = (SystemTime::now() - DAY / 2, DAY_MAX - 1);
+    assert!(signer.answer(&sign(2)).is_ok());
+    assert!(signer.answer(&sign(3)).is_err());
+}
+
+#[test]
+fn a_clock_set_back_does_not_make_the_day_longer() {
+    let a = Agent::honest();
+    let mut signer = a.signer(ANSWER);
+    signer.day = (SystemTime::now() + 30 * DAY, DAY_MAX);
+    assert!(signer.answer(&sign(1)).is_err());
+    assert!(signer.day.0 <= SystemTime::now());
+}
+
+#[test]
+fn a_log_that_goes_nowhere_is_seen() {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let open = |p: &Path| std::fs::File::options().append(true).create(true).open(p);
+    assert!(nowhere(&open(Path::new(null)).unwrap()));
+    let p = std::env::temp_dir().join(format!("signing-log-{}", std::process::id()));
+    assert!(!nowhere(&open(&p).unwrap()));
+    std::fs::remove_file(p).unwrap();
 }
 
 #[test]

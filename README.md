@@ -67,8 +67,11 @@ SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
 - `sekimore-vm status` says whether it is on and, if no signature can be given now, why.
 - `log/daemon.log` has a line with the hash for each signature. If it cannot be written, there is
   no signature.
-- After 10,000 signatures in a day it stops: no person makes as many. Look at the log, then
-  `sekimore-vm down` and `up` lifts it, or the day's end.
+- After 10,000 signatures in the 24 hours from the first one it stops, for all zones: no person makes
+  as many. `sekimore-vm status` says so. Look at the log, which has every hash and the time. If those
+  are not yours, something in a zone or in the gw VM asked for them: take the key out of the agent
+  (`ssh-add -d`) and make the VMs anew before you go on. `sekimore-vm down` and `up` lifts the stop, or
+  the end of the 24 hours.
 - With `ssh-add -c` the agent asks you each time. It cannot tell which zone asks or for what, and
   after a yes the next question can come at once. While a question is open, your own programs wait
   for the agent too.
