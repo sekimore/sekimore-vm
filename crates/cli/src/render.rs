@@ -13,7 +13,7 @@ fn vm_line(v: &VmStatus) -> String {
     if matches!(v.state, VmState::Running | VmState::Starting) {
         s.push_str(if v.ctl { "  ctl ok" } else { "  ctl -" });
     }
-    if let (VmState::Failed | VmState::Stopped, Some(e)) = (v.state, &v.error) {
+    if let Some(e) = &v.error {
         let _ = write!(s, "  {e}");
     }
     s.trim_end().to_string()
