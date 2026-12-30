@@ -436,5 +436,5 @@ v=$(systemd-analyze verify sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep
 
 apt-get -q clean
 sync
-echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s ($fetched), incus $((t_incus - t_apt))s, image $((t_image - t_incus))s ($(head -n 1 /tmp/sekivm-debs) MB of packages, installed after $(($(tail -n 1 /tmp/sekivm-debs) - t_incus))s), total $(($(date +%s) - t0))s;$checks" > "$out"
+echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s ($fetched, $(grep -c '^Ign:' /var/log/sekivm-zone-image.log) tried again), incus $((t_incus - t_apt))s, image $((t_image - t_incus))s ($(head -n 1 /tmp/sekivm-debs) MB of packages, installed after $(($(tail -n 1 /tmp/sekivm-debs) - t_incus))s), total $(($(date +%s) - t0))s;$checks" > "$out"
 log "$(cat "$out")"
