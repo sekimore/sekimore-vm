@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::time::Duration;
 
 use sekimore_vm_proto::enter::Size;
 
@@ -22,6 +23,7 @@ const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 0o4000;
 const POLLIN: i16 = 1;
+const POLLOUT: i16 = 4;
 pub const SIGHUP: c_int = 1;
 pub const SIGKILL: c_int = 9;
 
@@ -174,6 +176,21 @@ pub fn wait_readable(fd: &impl AsRawFd) {
     // SAFETY: one entry. A failure (a signal) only means one more look at the descriptor
     unsafe {
         poll(&mut p, 1, -1);
+    }
+}
+
+/// Waits until `fd` takes bytes, for `d` at most.
+pub fn wait_writable(fd: &impl AsRawFd, d: Duration) {
+    let mut p = Pollfd {
+        fd: fd.as_raw_fd(),
+        events: POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one entry
+    let n = unsafe { poll(&mut p, 1, d.as_millis() as i32) };
+    // a terminal whose other end is closed is reported at once each time, full or not
+    if n != 0 && p.revents & POLLOUT == 0 {
+        std::thread::sleep(d);
     }
 }
 

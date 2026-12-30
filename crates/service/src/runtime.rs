@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use sekimore_vm_api::{DaemonInfo, Status, VmState, VmStatus};
+use sekimore_vm_api::{
+    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
+};
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::Boot;
 use sekimore_vm_vmm::{Verified, VmSpec};
@@ -36,6 +38,8 @@ impl std::fmt::Display for ApiError {
     }
 }
 
+mod gateway;
+
 /// What the REST handlers call.
 pub trait Api: Send + Sync {
     fn status(&self) -> Status;
@@ -49,6 +53,14 @@ pub trait Api: Send + Sync {
     /// A new connection to the zone VM's control port, for a session ([`crate::enter`]).
     fn open_zone(&self) -> Result<Stream, ApiError> {
         Err(ApiError::Failed("no zone VM".into()))
+    }
+    /// Passes one request on to sekimore-gw's API in the running gw VM.
+    fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        Err(ApiError::Failed("gateway: not supported".into()))
+    }
+    /// Has sekimore-gw take its rules over its API, signed by one of these keys.
+    fn gateway_keys(&self, _keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
+        Err(ApiError::Failed("gateway: not supported".into()))
     }
 }
 
@@ -313,12 +325,14 @@ impl<H: Host> Service<H> {
                 .host
                 .exec(name, "systemctl poweroff", Duration::from_secs(10));
         }
+        let mut forced = Vec::new();
         if !running.is_empty() {
             self.wait_exit(self.timing.poweroff);
             {
                 let mut g = self.lock();
                 for vm in g.vms.iter_mut() {
                     if let Some(p) = vm.proc.as_mut() {
+                        forced.push(vm.name);
                         let _ = p.quit();
                     }
                 }
@@ -339,6 +353,12 @@ impl<H: Host> Service<H> {
             } else {
                 VmState::Stopped
             };
+            if mark_stopped && forced.contains(&vm.name) {
+                vm.error = Some(format!(
+                    "did not power off within {} s: stopped by force",
+                    self.timing.poweroff.as_secs()
+                ));
+            }
         }
         for r in g.relays.iter_mut() {
             if let Some(mut r) = r.take() {
@@ -622,6 +642,15 @@ impl<H: Host> Api for Service<H> {
             ));
         }
         self.host.open("zone").map_err(ApiError::Failed)
+    }
+
+    fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        self.pass_on(call).map_err(ApiError::Failed)
+    }
+
+    fn gateway_keys(&self, keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
+        self.set_keys(keys).map_err(ApiError::Failed)?;
+        Ok(serde_json::json!({}))
     }
 
     fn down(&self) -> Result<Status, ApiError> {

@@ -6,8 +6,8 @@ use std::io::{self, Read, Write};
 
 /// The longest request or response head.
 pub const HEAD_MAX: usize = 8 * 1024;
-/// The longest request body: a command as long as a session takes (`enter::START_MAX`), with each
-/// byte escaped in JSON.
+/// The longest request body: two documents of 256 KiB for the gateway, as base64, and their frame; or
+/// a command as long as a session takes (`enter::START_MAX`), each byte escaped in JSON.
 pub const BODY_MAX: usize = 1 << 20;
 /// The longest response body the client takes.
 pub const RESPONSE_MAX: usize = 1 << 20;

@@ -120,7 +120,7 @@ fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) -> bool {
             return false;
         }
         Ok(req) => {
-            let r = route(svc, &req.method, &req.path);
+            let r = route(svc, &req.method, &req.path, &req.body);
             down = req.path == sekimore_vm_api::PATH_DOWN && r.0 == 200;
             r
         }
@@ -143,12 +143,13 @@ pub fn request(
     paths: &Paths,
     method: &str,
     path: &str,
+    body: &[u8],
     timeout: Duration,
 ) -> io::Result<(u16, Vec<u8>)> {
     let mut s = Stream::connect(paths.api_socket())?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(Duration::from_secs(10)))?;
-    roundtrip(&mut s, method, path, b"").map_err(|e| match e {
+    roundtrip(&mut s, method, path, body).map_err(|e| match e {
         HttpError::Io(e) => e,
         e => io::Error::other(e.to_string()),
     })
