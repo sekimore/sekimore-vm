@@ -50,14 +50,14 @@ WantedBy=multi-user.target
 UNIT
     # Power-off within the 60 s that 'down' gives it. Incus waits 5 minutes for its running
     # operations, and an exec whose client is gone with input unread stays one for good; its units
-    # may take 10 minutes. --force: not for operations. The containers have 10 s of their own
-    # (boot.host_shutdown_timeout, provision.sh), then Incus kills them
+    # may take 10 minutes. --force: not for operations. The containers have 25 s of their own
+    # (boot.host_shutdown_timeout, provision.sh; Docker gives what runs in it 15 s), then Incus kills them
     install -d /etc/systemd/system/incus-startup.service.d /etc/systemd/system/incus.service.d
     cat > /etc/systemd/system/incus-startup.service.d/sekivm-zone.conf <<'UNIT'
 [Service]
 ExecStop=
-ExecStop=-/bin/sh -c 'systemctl -q is-active incus.service || exit 0; exec /usr/libexec/incus/incusd shutdown --force --timeout 20'
-TimeoutStopSec=25
+ExecStop=-/bin/sh -c 'systemctl -q is-active incus.service || exit 0; exec /usr/libexec/incus/incusd shutdown --force --timeout 30'
+TimeoutStopSec=35
 UNIT
     cat > /etc/systemd/system/incus.service.d/sekivm-zone.conf <<'UNIT'
 [Service]
