@@ -777,7 +777,11 @@ impl Tree {
         let names: Vec<(&str, &str)> = staged.iter().map(|s| (&*s.path, &*s.tmp)).collect();
         if let Err(e) = ahead(&names) {
             let r = all(e.to_string());
-            self.failed.extend(staged); // it may have been noted all the same
+            // it may have been noted all the same
+            self.failed.extend(staged.into_iter().map(|mut s| {
+                s.file = None;
+                s
+            }));
             return r;
         }
         staged
