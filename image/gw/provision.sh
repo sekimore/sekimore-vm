@@ -9,7 +9,7 @@
 #      the gateway moves it into the tenant's namespace (lan0) behind its guard and brings it up;
 #      the wire's forwarder then attaches to it inside that namespace
 #   4. removes the toolchain and the build. No Docker in this VM.
-# Inputs in /opt/sekivm/image/: pin.env (COMMIT, TARBALL_URL, TARBALL_SHA256), gateway.yml, apt-cache.sh.
+# Inputs in /opt/sekivm/image/: pin.env (COMMIT, TARBALL_URL, TARBALL_SHA256), gateway.yml.
 # The wires: /etc/sekivm/wire-<name>.env (PORT, MAC, MTU) from the guest provisioning.
 # Writes "ok <detail>" or "FAIL <why>" to /var/lib/sekivm/gw-image; the log is
 # /var/log/sekivm-gw-image.log.
@@ -31,21 +31,18 @@ case $COMMIT in *[!0-9a-f]*|'') fail "bad COMMIT in pin.env" ;; esac
 case $TARBALL_SHA256 in *[!0-9a-f]*|'') fail "bad TARBALL_SHA256 in pin.env" ;; esac
 case $TARBALL_URL in https://github.com/sekimore/sekimore-gw/archive/"$COMMIT".tar.gz) ;; *) fail "TARBALL_URL is not the archive of $COMMIT" ;; esac
 
-# shellcheck source=SCRIPTDIR/../apt-cache.sh
-. "$here/apt-cache.sh" || fail "no $here/apt-cache.sh"
-apt_cache_on
 build_pkgs="cargo rustc gcc libc6-dev binutils"
 ok=
 for i in 1 2 3 4 5; do
   # shellcheck disable=SC2086 # a list of packages
-  if apt-get -q -o APT::Update::Error-Mode=any update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $build_pkgs curl ca-certificates; then
+  if apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $build_pkgs curl ca-certificates; then
     ok=1; break
   fi
-  log "apt attempt $i failed"; apt_cache_off; sleep 5
+  log "apt attempt $i failed"; sleep 5
 done
 [ -n "$ok" ] || fail "apt-get install $build_pkgs"
 t_apt=$(date +%s)
-# what of that was the download, as apt says it
+# what of that was the downloads: "<lists>, <packages>", as apt says it
 fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
 
 b=/var/tmp/sekimore-gw-build
@@ -62,7 +59,6 @@ deb=$(cd "$src" && BIN=target/release/sekimore-gw bash packaging/deb/build.sh | 
 [ -f "$src/$deb" ] || fail "no package from build.sh ($deb)"
 # apt installs the package's dependencies (iproute2, nftables) as well
 DEBIAN_FRONTEND=noninteractive apt-get -q install -y "$src/$deb" || fail "apt-get install $(basename "$deb")"
-apt_cache_off
 # the package starts the service with its default configuration (no tenants): stop it until
 # the wires exist at the next boot
 systemctl stop sekimore-gw.service

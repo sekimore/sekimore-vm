@@ -18,7 +18,7 @@ func main() {
 		"relay": cmdRelay, "fwd": cmdFwd, "serve": cmdServe, "exec": cmdExec, "connect": cmdConnect,
 		"xfer": cmdXfer, "vsockscan": cmdVsockScan, "seed": cmdSeed, "measure": cmdMeasure,
 		"summary": cmdSummary, "launch": cmdLaunch, "pull": cmdPull, "onevm": cmdOnevm, "folders": cmdFolders,
-		"sparsecopy": cmdSparseCopy, "filesize": cmdFileSize, "mkvhdx": cmdMkVhdx, "aptcache": cmdAptCache,
+		"sparsecopy": cmdSparseCopy, "filesize": cmdFileSize, "mkvhdx": cmdMkVhdx,
 	}
 	f, ok := cmds[os.Args[1]]
 	if !ok {
@@ -31,6 +31,6 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: sekivm-cable relay|fwd|serve|exec|connect|pull|xfer|vsockscan|seed|measure|summary|launch|onevm|folders|sparsecopy|filesize|mkvhdx|aptcache [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sekivm-cable relay|fwd|serve|exec|connect|pull|xfer|vsockscan|seed|measure|summary|launch|onevm|folders|sparsecopy|filesize|mkvhdx [flags]")
 	os.Exit(2)
 }
