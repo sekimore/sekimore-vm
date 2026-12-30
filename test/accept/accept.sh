@@ -21,7 +21,7 @@
 # macOS bash 3.2 and BSD tools. Needs python3 (status JSON, the control channel: ctl.py).
 # Guest commands are single-quoted on purpose (they expand in the guest); lists of pids and words
 # are split on purpose.
-# shellcheck disable=SC2016,SC2086,SC2012,SC2015,SC2010,SC2116
+# shellcheck disable=SC2016,SC2086,SC2012,SC2015,SC2010,SC2116,SC2329
 set -u
 
 REPROVISION=0
@@ -126,8 +126,10 @@ wait_gone() { # seconds pid... -> prints those left
 run_files() { ls -A "$VMHOME/run" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
 
 PROV_PIDS=
+FINISHED=0
 finish() {
   _rc=$1
+  FINISHED=1
   for p in $PROV_PIDS; do kill -9 "$p" 2>/dev/null; done
   for vm in $VMS; do
     cp "$VMHOME/log/$vm-com1.log" "$R/$vm-com1.log" 2>/dev/null
@@ -153,6 +155,16 @@ finish() {
   exit "$_rc"
 }
 trap 'echo "interrupted"; row run FAIL "interrupted"; [ -n "${SVM:-}" ] && "$SVM" down >/dev/null 2>&1; finish 1' INT TERM
+# any other early exit (set -u, a failed command in a subshell that ended the script) still
+# writes summary.md, with the end of the log: the run on the self-hosted Mac shows nothing else
+on_exit() {
+  _x=$?
+  [ "$FINISHED" = 1 ] && return
+  row run FAIL "accept.sh ended early (exit $_x): $(tail_of "$R/run.log" 4)"
+  [ -n "${SVM:-}" ] && "$SVM" down >/dev/null 2>&1
+  finish 1
+}
+trap on_exit EXIT
 
 mkdir -p "$WORK/bin" "$WORK/dl" "$WORK/image" "$DISKS" "$PROV" || die "cannot create $WORK"
 case $WORK in *,*|*' '*) die "the work folder must not contain a comma or a space (vfkit splits its options on commas): $WORK" ;; esac
