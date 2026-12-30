@@ -62,7 +62,7 @@ $GA = '10.100.1.1'; $SB = '10.100.1.2'; $GB = '10.100.2.1'; $TR = '10.100.2.2'
 $GaMac = '02:5e:c0:00:01:01'; $SbMac = '02:5e:c0:00:01:02'; $TrMac = '02:5e:c0:00:02:02'
 
 $VmHome = Join-Path $Work 'home'
-$Disks = Join-Path $Work 'vm-gw'
+$Disks = Join-Path $Work 'vm-gw80'   # measurement only: a copy of vm-gw
 $ProvRun = Join-Path $Work 'prov'
 $Tool = Join-Path $Work 'bin\sekivm-cable.exe'
 # where the rows' helpers go in the guests
@@ -247,11 +247,7 @@ function Measure-Round([string]$tag, [bool]$full) {
     }
     Notes '```'
     Notes '```'
-    Notes (Ex 'gw' 'systemd-analyze critical-chain sekivm-fwd@a.service sekimore-gw.service sekivm-serve.service --no-pager; systemd-analyze blame --no-pager | head -n 40' 30).Out
-    Notes '--- journal of the boot'
-    Notes (Ex 'gw' "journalctl -b -o short-monotonic --no-pager | grep -v -i 'dhcp\|resolved\|DNS\|address' | awk '{ t=substr(`$2,1,length(`$2)-1); if (t-l > 0.03 || /sekimore|sekivm/) print; l=t }' | cut -c1-170 | head -n 150" 30).Out
-    Notes '--- journal of the shutdown before it'
-    Notes (Ex 'gw' "journalctl -b -1 -o short-monotonic --no-pager | grep -v -i 'dhcp\|resolved\|DNS\|address' | tail -n 110 | cut -c1-170" 30).Out
+    Notes (Ex 'gw' "python3 $Guest/boot80.py units" 30).Out
     Notes '```'
   }
   return $true
@@ -296,6 +292,15 @@ try {
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run
 
+  foreach ($n in 'gw', 'zone') {
+    $src = Join-Path $Work "vm-gw\$n"; $dst = Join-Path $Disks $n
+    if (-not (Test-Path "$dst\provisioned.ok")) {
+      New-Item -ItemType Directory -Force $dst | Out-Null
+      $c = Native $Tool @('sparsecopy', '-size', $(if ($n -eq 'gw') { '8G' } else { '20G' }), "$src\disk.raw", "$dst\disk.raw")
+      if ($c.Code -ne 0) { Die "copy: $($c.Out)" }
+      Copy-Item "$src\recipe.txt", "$src\provisioned.ok" $dst
+    }
+  }
   # --- disks: the seed method, then each image's second stage in the same provisioning boot -------
   # A disk is redone when its recipe changed: the image script, the seed's wires and MTU, and for
   # the gw VM gateway.yml and the sekimore-gw pin.
@@ -422,6 +427,7 @@ try {
   $e += Push-File $zs (Join-Path $Repo 'spike\vz-wiring\guest\onevm\zone-lib.sh') "$Guest/zone-lib.sh" '0755'
   $e += Push-File $gs (Join-Path $Here 'guest\gw.sh') "$Guest/gw.sh" '0755'
   $e += Push-File $gs (Join-Path $Repo 'spike\vz-wiring\guest\wire\wire-attack.py') "$Guest/wire-attack.py" '0755'
+  $e += Push-File $gs (Join-Path $Here 'guest\boot80.py') "$Guest/boot80.py" '0755'
   $e = @($e | Where-Object { $_ })
   if ($e.Count -gt 0) { Die "could not copy the helpers into the guests: $($e -join '; ')" }
 
@@ -508,27 +514,24 @@ try {
   Row 'zones.gw.by-wire' $(if ($byWire) { 'PASS' } else { 'FAIL' }) "$TrustedOnlyHost (trusted only): trusted DNS $d1, https $t1; sandbox DNS $d2, https $t2"
 
 
-  Notes '```'
-  Notes (Ex 'gw' "cat /etc/default/grub /etc/default/grub.d/*.cfg | grep -v '^#'; grep -n timeout /boot/grub/grub.cfg; ls -l /boot; cat /etc/initramfs-tools/initramfs.conf | grep -v '^#' | grep .; systemctl list-unit-files --state=enabled --no-pager | head -n 60; dpkg -l | grep -E 'unattended|linux-image|initramfs|dracut'; lsblk; cat /etc/fstab; blkid" 30).Out
-  Notes '```'
-  foreach ($i in 1..4) { $null = Measure-Round "uefi$i" ($i -le 1) }
+  Notes '```'; Notes (Ex 'gw' "python3 $Guest/boot80.py shutdowns 30" 60).Out; Notes '```'
   $bd = Join-Path $Disks 'gw\proto'; New-Item -ItemType Directory -Force $bd | Out-Null
   $h1 = Pull 'cat /boot/vmlinuz-$(uname -r)' "$bd\vmlinuz"; $h2 = Pull 'cat /boot/initrd.img-$(uname -r)' "$bd\initrd"
   $g = (Ex 'gw' 'sha256sum /boot/vmlinuz-$(uname -r) /boot/initrd.img-$(uname -r)' 20).Out
   Row 'm.pull' $(if ($g -match $h1 -and $g -match $h2) { 'PASS' } else { 'FAIL' }) "$h1 $((Get-Item "$bd\vmlinuz").Length) $h2 $((Get-Item "$bd\initrd").Length)"
   $rootarg = ((Ex 'gw' 'cat /proc/cmdline' 10).Out -split ' ' | Where-Object { $_ -like 'root=*' }) -join ' '
   $flag = Join-Path $Disks 'gw\proto-direct.txt'
-  $variants = [ordered]@{
-    plain = @('-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro")
-    hv = @('--hv', '-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro")
-    hvquiet = @('--hv', '-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro quiet loglevel=4 systemd.log_level=info")
-    quiet = @('-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro quiet loglevel=4 systemd.log_level=info")
+  $dir = @('--hv', '-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro quiet loglevel=4 systemd.log_level=info")
+  $env_on = "mkdir -p /etc/systemd/system.conf.d; printf '[Manager]\nManagerEnvironment=SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=1000\n' > /etc/systemd/system.conf.d/80.conf; sync"
+  foreach ($k in 'base', 'mounts', 'mounts-nouu', 'uefi-mounts-nouu') {
+    if ($k -eq 'base') { $null = Ex 'gw' 'rm -f /etc/systemd/system.conf.d/80.conf; systemctl unmask unattended-upgrades; systemctl enable unattended-upgrades; sync' 30 }
+    if ($k -eq 'mounts') { Notes (Ex 'gw' $env_on 10).Out }
+    if ($k -eq 'mounts-nouu') { Notes (Ex 'gw' 'systemctl disable unattended-upgrades 2>&1; sync' 20).Out }
+    if ($k -like 'uefi*') { Remove-Item -Force $flag } else { [IO.File]::WriteAllText($flag, ($dir -join "`n"), $Utf8) }
+    foreach ($i in 0..5) { if (-not (Measure-Round "$k$i" ($i -eq 1))) { Notes '```'; Notes (Tail (Join-Path $VmHome 'log\gw-com1.log') 40); Notes (Tail (Join-Path $VmHome 'log\gw-openvmm.err') 20); Notes '```'; break } }
+    Notes "#### shutdowns $k"; Notes '```'; Notes (Ex 'gw' "python3 $Guest/boot80.py shutdowns 5" 60).Out; Notes '```'
   }
-  foreach ($k in $variants.Keys) {
-    [IO.File]::WriteAllText($flag, ($variants[$k] -join "`n"), $Utf8)
-    foreach ($i in 1..3) { if (-not (Measure-Round "$k$i" ($i -le 1))) { Notes '```'; Notes (Tail (Join-Path $VmHome 'log\gw-com1.log') 40); Notes (Tail (Join-Path $VmHome 'log\gw-openvmm.err') 20); Notes '```'; break } }
-  }
-  Remove-Item -Force $flag; Remove-Item -Recurse -Force $bd
+  Remove-Item -Force -ErrorAction SilentlyContinue $flag; Remove-Item -Recurse -Force $bd
   # --- down ------------------------------------------------------------------------------------------------
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
   $r = Svm @('down')

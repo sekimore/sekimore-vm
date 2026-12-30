@@ -106,7 +106,7 @@ case ${1:-} in
   watch-loop)
     # in the container
     name=$2 ip=$3
-    ok() { curl -s -o /dev/null --connect-timeout 0.3 -m 3 --resolve "$name:443:$ip" "https://$name/"; }
+    ok() { curl -s -I -o /dev/null --connect-timeout 0.3 -m 3 --resolve "$name:443:$ip" "https://$name/"; }
     end=$(( $(date +%s) + 300 )) is=up
     while [ "$(date +%s)" -lt "$end" ]; do
       if ok; then now=up; else now=down; fi
