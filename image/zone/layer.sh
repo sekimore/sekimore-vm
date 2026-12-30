@@ -9,8 +9,8 @@
 # The programs name /opt/sekimore, so there the tree has to be, in the containers.
 #   init          the container's PID 1                 bin/      what its user calls
 #   libexec/      dockerd and its helpers              lib/      the loader and the libraries
-#   etc/ca/       certificates for the container to trust (*.crt), put there from the VM at any time
-#   gateway/      empty: where the files of the gateway's bundle are mounted, as this tree is read-only
+#   gateway/      empty: where the files of the zone's gateway are mounted, as this tree is read-only;
+#                 its ca.crt becomes trusted in the container (ca.sh)
 #   VERSIONS      the packages it came from             doc/      their licences
 set -euo pipefail
 src=${1:?usage: layer.sh <layer/> [<tree>]} dest=${2:-/opt/sekimore}
@@ -19,7 +19,7 @@ fail() { echo "layer.sh: $*" >&2; exit 1; }
 work=$(mktemp -d /var/tmp/sekivm-layer.XXXXXX); trap 'rm -rf "${work:?}"' EXIT
 root=$work/root new=$work/new
 
-pkgs=docker.io,docker-cli,docker-buildx,docker-compose,iptables,tini,busybox-static,xz-utils,apparmor,ca-certificates,procps,base-files
+pkgs=docker.io,docker-cli,docker-buildx,docker-compose,iptables,tini,busybox-static,xz-utils,apparmor,ca-certificates,openssh-client,procps,base-files
 # extract: the packages and what they depend on, unpacked and not set up; the .debs stay, to ask them
 mmdebstrap --mode=root --variant=extract --skip=cleanup/apt --include=$pkgs trixie "$root" \
   'deb http://deb.debian.org/debian trixie main' \
@@ -35,7 +35,7 @@ for d in "$root"/var/cache/apt/archives/*.deb; do
   dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}\n' "$d" >> "$work/versions"
 done
 
-mkdir -p "$new"/{bin,libexec/cli-plugins,lib/xtables,etc/ca,gateway,doc}
+mkdir -p "$new"/{bin,libexec/cli-plugins,lib/xtables,etc,gateway,doc}
 used=
 # take <file in the packages> <file in the layer>
 take() {
@@ -47,7 +47,7 @@ take() {
   [ -n "$p" ] || fail "$f is in no package"
   used="$used $p"
 }
-for f in sbin/dockerd sbin/docker-proxy sbin/runc bin/containerd bin/containerd-shim-runc-v2 bin/tini-static bin/busybox bin/xz bin/ps sbin/apparmor_parser sbin/xtables-nft-multi; do
+for f in sbin/dockerd sbin/docker-proxy sbin/runc bin/containerd bin/containerd-shim-runc-v2 bin/tini-static bin/busybox bin/xz bin/ps bin/ssh-keygen bin/ssh-add sbin/apparmor_parser sbin/xtables-nft-multi; do
   take "usr/$f" "libexec/${f#*/}"
 done
 take usr/bin/docker bin/docker
@@ -114,9 +114,12 @@ if [ "$dest" = "$P" ]; then
   # each once, with its own loader and libraries
   for f in "bin/docker --version" "libexec/dockerd --version" "libexec/containerd --version" "libexec/containerd-shim-runc-v2 -v" "libexec/runc --version" \
     "libexec/docker-proxy --help" "libexec/xz --version" "libexec/ps --version" "libexec/apparmor_parser --version" "libexec/iptables --version" \
-    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/docker-init --version"; do
+    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/docker-init --version" "libexec/ssh-keygen -q -t ed25519 -N x -f $work/key"; do
     # shellcheck disable=SC2086 # a program and its argument
     "$P"/$f >/dev/null 2>"$work/err" </dev/null || fail "$f: exit $? $(head -n 1 "$work/err")"
   done
+  # 2: it runs, and there is no agent
+  r=0; env -u SSH_AUTH_SOCK "$P/libexec/ssh-add" -L >/dev/null 2>&1 || r=$?
+  [ $r = 2 ] || fail "ssh-add: exit $r"
 fi
 echo "$dest: $(du -sm "$dest" | cut -f1) MB from $(wc -l < "$dest/VERSIONS") packages; docker $(awk '$1 == "docker.io" { print $2 }' "$dest/VERSIONS")"

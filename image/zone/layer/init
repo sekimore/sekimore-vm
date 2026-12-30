@@ -42,6 +42,8 @@ fi
 own() { [ -e "$2" ] || [ -L "$2" ] || { mkdir -p "${2%/*}" && ln -s "$1" "$2"; }; }
 own $P/bin/docker /usr/local/bin/docker
 for p in docker-buildx docker-compose; do own $P/libexec/cli-plugins/$p /usr/local/lib/docker/cli-plugins/$p; done
+# dockerd and containerd look for this name alone, and without it run nested containers with no AppArmor profile
+own $P/libexec/apparmor_parser /sbin/apparmor_parser
 
 $bb sh $P/ca.sh || say "the certificates are not all in place"
 
