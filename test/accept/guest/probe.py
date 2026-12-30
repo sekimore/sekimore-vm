@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Client probes for the gw rows (accept-gw.ps1), run in the zone VM's containers. Standard library only.
 
-Taken from sekimore/sekimore-gw test/netns/probe.py (Apache-2.0), unchanged apart from this
-text. Each prints one line: "ok <detail>" or "fail <detail>", and exits 0 either way (the
+Taken from sekimore/sekimore-gw test/netns/probe.py (Apache-2.0); `keep` is added here. Each prints one line: "ok <detail>" or "fail <detail>", and exits 0 either way (the
 caller judges).
 
   probe.py dns SERVER NAME [--type A|AAAA] [--tcp]   rcode=<n> answers=<ip,...>
@@ -15,6 +14,9 @@ caller judges).
   probe.py talk HOST PORT                            sends an HTTP request; how many bytes came back
   probe.py ports HOST PORT...                        "PORT open|closed|filtered" per port
   probe.py hold HOST PORT --sni NAME --wait FILE     handshake, wait until FILE exists, then echo
+  probe.py keep HOST PORT --sni NAME                 one connection: a request, its answer, a second
+                                                     of waiting, over and over. "open <epoch>" after
+                                                     the first answer, "cut <epoch> <why>" at its end
 """
 
 import argparse
@@ -244,6 +246,35 @@ def cmd_hold(a):
     return out(line == "echo ping", line or "no echo")
 
 
+def cmd_keep(a):
+    n = 0
+    try:
+        s = tls_connect(a.host, a.port, a.sni)
+        s.settimeout(10)
+        while True:
+            s.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: probe\r\n\r\n" % a.sni).encode())
+            b = b""
+            while b"\r\n\r\n" not in b:
+                c = s.recv(4096)
+                if not c:
+                    raise OSError("closed")
+                b += c
+            n += 1
+            if n == 1:
+                print("open %.2f" % time.time(), flush=True)
+            # nothing is to come now: what does come is the end
+            s.settimeout(1)
+            try:
+                if not s.recv(1):
+                    raise OSError("closed while idle")
+            except socket.timeout:
+                pass
+            s.settimeout(10)
+    except (OSError, ssl.SSLError) as e:
+        print("cut %.2f after %d answers: %s" % (time.time(), n, str(e) or type(e).__name__), flush=True)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -253,7 +284,7 @@ def main():
     d.add_argument("--type", default="A")
     d.add_argument("--tcp", action="store_true")
     d.add_argument("--timeout", type=float, default=TIMEOUT)
-    for n in ("tls", "http", "tcp", "talk", "hold", "pipeline", "raw"):
+    for n in ("tls", "http", "tcp", "talk", "hold", "keep", "pipeline", "raw"):
         p = sub.add_parser(n)
         p.add_argument("host")
         p.add_argument("port", type=int)
