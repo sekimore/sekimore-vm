@@ -27,7 +27,7 @@ release ships those bytes and never signs vfkit again.
 - `sekimore-vm` has `pin.json` compiled in and starts vfkit only if its sha256 matches.
 - While `artifacts` is missing, the daemon takes the sha256 from `SEKIMORE_VM_VFKIT_SHA256`. Once
   a build is pinned that variable has no effect.
-- To get the pinned build: `third_party/vfkit/fetch.sh DEST` (`~/.sekimore-vm/bin/vfkit` is where
+- To get the pinned build: `third_party/vfkit/fetch.sh DEST` (`~/.local/state/sekimore-vm/bin/vfkit` is where
   the daemon looks). `test/accept/accept.sh` uses it too.
 
 To pin a build, see [docs/release.md](../../docs/release.md#vfkit). To move to another source or
