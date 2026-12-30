@@ -9,17 +9,20 @@
 //!                        listen here. macOS: <vm>.sock (vfkit's socket for the control port),
 //!                        <vm>.sock_<port> (a wire's relay, which vfkit dials) and
 //!                        <vm>-vfkit.sock (vfkit's REST endpoint)
-//!   net/                 macOS: the gw VM's NAT (gvproxy's socket, config and token)
+//!   net/                 macOS: the gw VM's NAT (gvproxy's socket, config, token and lock)
+//!   exe/                 macOS: the copies of vfkit and gvproxy made while checking them; these run
 //!   log/                 the VMM's stdout and stderr, the serial consoles, the daemon's log
 //!                        (with the relays' lines; the relays run in the daemon)
 //!   vm/<vm>/disk.raw     the disks (SEKIMORE_VM_DISKS for another folder); on macOS also
-//!                        vm/<vm>/efi-vars, the VM's EFI variable store
+//!                        vm/<vm>/efi-vars, the VM's EFI variable store, and
+//!                        vm/<vm>/disk.raw.lock, held by the vfkit using the disk
 //!   bin/                 Windows: openvmm.exe and MSVM.fd unless named by SEKIMORE_VM_OPENVMM
 //!                        and SEKIMORE_VM_FIRMWARE. macOS: vfkit and gvproxy unless named by
 //!                        SEKIMORE_VM_VFKIT and SEKIMORE_VM_GVPROXY
 //! ```
 //!
-//! The directories `api`, `run`, `net` and `log` are open to the user only.
+//! The directories `api`, `run`, `net`, `log` and `exe` are open to the user only; on Unix also
+//! the home and the disks' folder.
 
 use std::path::{Path, PathBuf};
 

@@ -124,7 +124,7 @@ How the runtime differs from Windows:
 | Row | PASS when |
 |---|---|
 | `admin.elevated`, `admin.none` | not root; `admin.none` from `admin.elevated` and the users of the processes checked (`host.users`) |
-| `vfkit.pin`, `vfkit.pin.mismatch`, `vfkit.exec` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing; the copies in `exe/` run |
+| `vfkit.pin`, `vfkit.pin.mismatch`, `vfkit.exec`, `vmm.locks` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing; the copies in `exe/` run; each vfkit holds its disk's lock and gvproxy its NAT's |
 | `gw.start`, `zone.start`, `*.ctl` | both VMs run (vfkit as this user, its parent the guard, the guard's the daemon) and answer on the control channel; `up.time` says how long `up` took |
 | `*.cable.a`, `*.cable.b`, `relay.a.link`, `relay.b.link` | both wires connected at both ends |
 | `cable.ping.*`, `cable.tcp.*`, `cable.mtu` | ping and TCP (iperf3) cross each wire both ways; the wires' MTU is 65520 |
@@ -134,7 +134,7 @@ How the runtime differs from Windows:
 | `relay.bad-frames`, `relay.counters` | no malformed frame on either wire; the counters (INFO) |
 | `down.clean` | after `down` there are no daemon, guard, vfkit or gvproxy processes, no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
-| `disk.lock` | SIGKILL to the daemon and `up` at once: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |
+| `disk.lock` | SIGKILL to the daemon and `up` at once, while the old vfkit still runs: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |
 
 ### On the self-hosted runner (`mac-accept` workflow)
 

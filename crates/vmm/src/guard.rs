@@ -84,7 +84,7 @@ mod unix {
             if Instant::now() >= end {
                 let holder = std::fs::read_to_string(path).unwrap_or_default();
                 return Err(format!(
-                    "the disk is in use: {path} stays locked after {}s, by pid {} (a VMM left from an earlier run?)",
+                    "in use: {path} stays locked after {}s, by pid {} (a VMM left from an earlier run?)",
                     wait.as_secs(),
                     holder.trim()
                 ));

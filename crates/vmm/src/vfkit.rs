@@ -382,7 +382,11 @@ mod run {
             if spec.nic_mac.is_some() {
                 locks.push(gvproxy_lock(spec));
             }
-            for l in &locks {
+            // no folder, no disk: nothing ran there, and start says what is missing
+            for l in locks
+                .iter()
+                .filter(|l| l.parent().is_some_and(Path::is_dir))
+            {
                 guard::lock(&l.display().to_string(), guard::LOCK_WAIT, false)
                     .map_err(|e| VmmError::Spec(format!("{}: {e}", spec.name)))?;
             }
@@ -750,5 +754,31 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("not the pinned gvproxy build"), "{e}");
+    }
+
+    /// Without the disks' folder there is no lock to wait for: the start's own message says
+    /// what is missing, not the lock file's.
+    #[cfg(unix)]
+    #[test]
+    fn without_a_disk_folder_wait_free_waits_for_nothing_and_start_names_the_disk() {
+        use crate::Vmm;
+        let vf = Vfkit::new(
+            PathBuf::from("/nonexistent/vfkit"),
+            PathBuf::from("/nonexistent/gvproxy"),
+            PathBuf::from("guard"),
+            PathBuf::from("/nonexistent/exe"),
+            None,
+        );
+        let s = spec();
+        assert!(vf.wait_free(&s).is_ok());
+        let v = crate::Verified::unchecked_for_tests(
+            PathBuf::from("/nonexistent/vfkit"),
+            std::fs::File::open("/dev/null").unwrap(),
+        );
+        let e = vf
+            .start(&v, &s, Path::new("/nonexistent/log"))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("no disk at"), "{e}");
     }
 }

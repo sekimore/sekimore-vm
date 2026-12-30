@@ -444,6 +444,19 @@ fi
 _ow=
 for p in $(ours); do _u=$(ps -o user= -p "$p" 2>/dev/null | tr -d ' '); [ -n "$_u" ] && [ "$_u" != "$ME" ] && _ow="$_ow $p:$_u"; done
 OTHER_USER="$OTHER_USER$_ow"
+# the locks are held by vfkit and gvproxy themselves (inherited from the guard), not only by the
+# guards: a guard that is killed leaves them held
+_lk=; _lok=yes
+for vm in $VMS; do
+  _p=$(pgrep -f "^$VMHOME/exe/vfkit .*$DISKS/$vm/disk.raw" | head -n 1)
+  _h=$(lsof -nP -p "${_p:-0}" 2>/dev/null | grep -c "$DISKS/$vm/disk.raw.lock")
+  _lk="$_lk $vm vfkit ${_p:-none}: $_h;"; [ "${_h:-0}" -ge 1 ] || _lok=no
+done
+_p=$(pgrep -f "^$VMHOME/exe/gvproxy " | head -n 1)
+_h=$(lsof -nP -p "${_p:-0}" 2>/dev/null | grep -c "$VMHOME/net/gw-gvproxy.lock")
+_lk="$_lk gvproxy ${_p:-none}: $_h"; [ "${_h:-0}" -ge 1 ] || _lok=no
+if [ $_lok = yes ]; then row vmm.locks PASS "each vfkit holds its disk's lock, gvproxy its NAT's (lsof, open lock files):$_lk"
+else row vmm.locks FAIL "a lock not held by the process itself (lsof, open lock files):$_lk"; fi
 row host.users INFO "daemon, guards, vfkit, gvproxy: $(ours | wc -w | tr -d ' ') processes, as another user than $ME: ${_ow:-none}"
 row status.cli INFO "$(svm status | tr '\n' ';')"
 row up.time INFO "up took ${UP_SECS}s (disks provisioned before; both control channels answered)"
@@ -492,7 +505,6 @@ row gw.wan INFO "$(ex gw "ip -4 -o addr show | awk '{ print \$2, \$4 }' | tr '\n
 _o=$(ex gw "timeout 5 bash -c 'exec 3<>/dev/tcp/192.168.127.1/80 && printf \"GET /services/forwarder/all HTTP/1.0\\r\\nHost: 192.168.127.1\\r\\n\\r\\n\" >&3 && head -n 1 <&3' 2>&1 || echo no-connect" 15 | tr -d '\r')
 case $_o in
   *" 401"*|*" 403"*) row gvproxy.api PASS "gw -> http://192.168.127.1/services/forwarder/all: $_o" ;;
-  *no-connect*) row gvproxy.api PASS "gw -> 192.168.127.1:80: not served ($_o)" ;;
   *) row gvproxy.api FAIL "gw -> http://192.168.127.1/services/forwarder/all: ${_o:-no answer}" ;;
 esac
 # the host's loopback is not behind gvproxy's host address: a listener on this Mac's 127.0.0.1
@@ -664,6 +676,8 @@ if [ -n "$DPID" ]; then
   _sampler=$!
   sleep 0.5
   kill -9 "$DPID"
+  # the race is there only while the old vfkit still runs
+  _alive=$(pgrep -f "^$VMHOME/exe/vfkit " | wc -l | tr -d ' ')
   t0=$(date +%s)
   _r4=$(svm up); _c4=$?
   _t4=$(( $(date +%s) - t0 ))
@@ -678,9 +692,9 @@ if [ -n "$DPID" ]; then
     _fs="$_fs $vm: $(ex "$vm" "findmnt -no OPTIONS / | cut -d, -f1; dmesg | grep -ciE 'EXT4-fs (error|warning)|I/O error'; touch /var/tmp/sekivm-lock && sync && echo write-ok" 20 | tr '\n' ' ')"
   done
   _ok=yes
-  [ "$_max" -le 1 ] && [ "$_n" -ge 4 ] && [ "$_c4" = 0 ] && [ "$_back" = True ] && [ -z "$_left" ] || _ok=no
+  [ "$_alive" -ge 1 ] && [ "$_max" -le 1 ] && [ "$_n" -ge 4 ] && [ "$_c4" = 0 ] && [ "$_back" = True ] && [ -z "$_left" ] || _ok=no
   for vm in $VMS; do case $_fs in *"$vm: rw 0 write-ok"*) ;; *) _ok=no ;; esac; done
-  _d="SIGKILL to the daemon (pid $DPID), up at once: exit $_c4 in ${_t4}s; most vfkit on one disk at any of $_n samples: $_max; old processes left: ${_left:-none}; both running: $_back; root fs, disk errors in dmesg, a write:$_fs"
+  _d="SIGKILL to the daemon (pid $DPID), up at once (old vfkit still running then: $_alive): exit $_c4 in ${_t4}s; most vfkit on one disk at any of $_n samples: $_max; old processes left: ${_left:-none}; both running: $_back; root fs, disk errors in dmesg, a write:$_fs"
   if [ $_ok = yes ]; then row disk.lock PASS "$_d"; else row disk.lock FAIL "$_d; up: $_r4"; fi
 else
   row disk.lock FAIL "no daemon in status"
