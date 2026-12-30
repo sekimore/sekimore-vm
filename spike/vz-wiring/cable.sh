@@ -22,8 +22,9 @@ CABLE_RESTART_MAX=${CABLE_RESTART_MAX:-10}
 # relay.restart.reconnect: each forwarder on the new relay within this many seconds of its start
 # (it saw the dead stream within ~1 s by its keepalive, then backs off at most 1 s)
 CABLE_RECONNECT_MAX=${CABLE_RECONNECT_MAX:-3}
-# the wires' MTU at boot (kit.py puts it in cable.env; each forwarder sets it on its TAP)
-CABLE_MTU=${CABLE_MTU:-1500}
+# the wires' MTU at boot (kit.py puts it in cable.env; each forwarder sets it on its TAP); 65520 by
+# Issue #67: the least CPU per Gbit/s and at a fixed rate, and the gateway handles it
+CABLE_MTU=${CABLE_MTU:-65520}
 export CABLE_MTU
 # CABLE=vsock (Issue #67): wire a measured at each of these MTUs, set on both ends at run time
 # ("1500 9000 16384 65520"); empty: no sweep

@@ -39,7 +39,7 @@ on:
       wire_mtu:
         description: "wire mode, cable=vsock only: the wires' MTU at boot"
         type: choice
-        default: "1500"
+        default: "65520"
         options:
           - "1500"
           - "9000"

@@ -558,7 +558,7 @@ def cable_files(vm, args):
             # the zone VM's bootstrap wire (zone-setup.sh's first container), as netplan set it
             addr, boot = "10.100.%d.2/24" % WIRES[w], "10.100.%d.1" % WIRES[w]
         items.append("wire-%s,%d,%s,%s" % (w, cable_port(w), mac, addr))
-    env = [("CABLE_WIRES", " ".join(items)), ("CABLE_MTU", os.environ.get("CABLE_MTU", "1500")), ("CABLE_BOOT", boot)]
+    env = [("CABLE_WIRES", " ".join(items)), ("CABLE_MTU", os.environ.get("CABLE_MTU", "65520")), ("CABLE_BOOT", boot)]
     return [file_entry(CABLE_UP, read(os.path.join(GUEST, "cable", "cable-up.sh")), "0755"),
             file_entry("/etc/spike/cable.env", shell_env(env).encode(), "0644")]
 

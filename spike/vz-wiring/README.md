@@ -1592,7 +1592,7 @@ The cable rows (cable.sh) run in both modes, first in step 6, before the attacks
 | Wire a at each MTU of `CABLE_MTUS` (Issue #67; set at run time on sandbox's `eth0` and gw-a's `lan0`, back at `CABLE_MTU` after): a ping with DF of a full frame each way; iperf3 up and down, and up at `CABLE_RATE` (500M), each with the host processes' CPU, total and per Gbit/s; HTTPS through gw-a and the MSS / PMTU sandbox's kernel has for it; large UDP through gw-a (WAN 1500): a DNS answer over 1500 bytes from its resolver, 8000-byte datagrams to the allowed domain's UDP 443 with and without DF (gw-a's "fragmentation needed" and fragment counters, the path MTU sandbox learns), a QUIC GET if curl has HTTP/3; gw-a's MSS and proxy rules (CABLE=vsock) | `cable.mtu.gw-rules`, `cable.mtu.<n>.frame`, `cable.mtu.<n>.tcp.up`, `cable.mtu.<n>.tcp.down`, `cable.mtu.<n>.cpu500`, `cable.mtu.<n>.gw`, `cable.mtu.<n>.udp`, `cable.mtu.table` |
 
 Knobs: `CABLE_IDLE` (60 s), `CABLE_DUR` (10 s per iperf3 run), `CABLE_PINGS` (200),
-`CABLE_RESTART_MAX` (10 s), `CABLE_RECONNECT_MAX` (3 s), `CABLE_MTU` (1500, the wires' MTU at boot,
+`CABLE_RESTART_MAX` (10 s), `CABLE_RECONNECT_MAX` (3 s), `CABLE_MTU` (65520, the wires' MTU at boot,
 1280 to 65521), `CABLE_MTUS` (empty: no sweep; e.g. `1500 9000 16384 65520`), `CABLE_RATE` (500M).
 The workflow's `wire_mtu` and `mtu_sweep` inputs set `CABLE_MTU` and `CABLE_MTUS`.
 

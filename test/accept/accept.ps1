@@ -23,6 +23,8 @@ param(
   [switch]$FetchOpenVmm,
   # Issue #67: wire a also measured at MTU 1500, 9000, 16384 and 65520, set at run time on both TAPs
   [switch]$MtuSweep,
+  # the wires' MTU, written into the seed (Issue #67); a disk provisioned with another one is redone
+  [int]$WireMtu = 65520,
   [int]$MtuDuration = 10
 )
 
@@ -266,6 +268,8 @@ function Prov-Args($vm) {
 
 $exitCode = 0
 try {
+  # 65521: the largest frame (65535) less the 14-byte Ethernet header
+  if ($WireMtu -lt 1280 -or $WireMtu -gt 65521) { Die "-WireMtu takes 1280 to 65521: $WireMtu" }
   New-Item -ItemType Directory -Force -Path $Work, (Join-Path $Work 'bin'), (Join-Path $Work 'dl'), $Disks, $ProvRun | Out-Null
 
   # --- preflight -----------------------------------------------------------------------------
@@ -401,11 +405,14 @@ try {
   foreach ($vm in $Vms) {
     $d = Join-Path $Disks $vm.Name
     New-Item -ItemType Directory -Force -Path $d | Out-Null
-    if ($Reprovision -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
+    $mtuFile = "$d\wire-mtu.txt"
+    $mtuWas = if (Test-Path $mtuFile) { ([IO.File]::ReadAllText($mtuFile)).Trim() } else { '1500' }
+    if ($Reprovision -or $mtuWas -ne "$WireMtu" -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
       Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\disk.raw"
+      [IO.File]::WriteAllText($mtuFile, "$WireMtu", $Utf8)
       $c = Native $Tool @('sparsecopy', '-size', $DiskSize, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
-      $c = Native $Tool @('seed', '-out', "$d\seed.iso", '-vm', $vm.Name, '-mtu', '1500', '-bin', $GuestBin, '-wires', $vm.Wires)
+      $c = Native $Tool @('seed', '-out', "$d\seed.iso", '-vm', $vm.Name, '-mtu', "$WireMtu", '-bin', $GuestBin, '-wires', $vm.Wires)
       if ($c.Code -ne 0) { Die "seed for $($vm.Name): $($c.Out)" }
       $todo += $vm
     } else { Row "$($vm.Name).provision" 'INFO' "reused the provisioned disk; -Reprovision to redo" }
@@ -516,6 +523,10 @@ try {
     if ($ws -and $ws.relay -and $ws.gw -and $ws.zone) { Row "relay.$w.link" 'PASS' "wire $w (vsock $($ws.port)): both VMs connected to its relay" }
     else { Row "relay.$w.link" 'FAIL' "wire $w`: $($ws | ConvertTo-Json -Compress)" }
   }
+  $mg = (Ex 'gw' 'cat /sys/class/net/wire-a/mtu /sys/class/net/wire-b/mtu | tr "\n" " "' 10).Out
+  $mz = (Ex 'zone' 'cat /sys/class/net/wire-a/mtu /sys/class/net/wire-b/mtu | tr "\n" " "' 10).Out
+  $want = "$WireMtu $WireMtu"
+  Row 'cable.mtu' $(if ($mg -eq $want -and $mz -eq $want) { 'PASS' } else { 'FAIL' }) "wire-a and wire-b MTU, want $WireMtu (-WireMtu): gw $mg, zone $mz"
   foreach ($vm in $Vms) {
     $l = (Ex $vm.Name 'cd /sys/class/net && for d in *; do if [ -e $d/device ]; then echo nic:$d; else echo $d; fi; done' 10).Out -split '\s+'
     $nics = @($l | Where-Object { $_ -like 'nic:*' })
@@ -587,10 +598,10 @@ try {
       $table += "$m`: up $(& $f 'tcp.up' 'Mbps') Mbit/s (retr $(& $f 'tcp.up' 'Rt'), cpu $(& $f 'tcp.up' 'Pg')%/Gbit/s), down $(& $f 'tcp.down' 'Mbps') (retr $(& $f 'tcp.down' 'Rt'), cpu $(& $f 'tcp.down' 'Pg')%/Gbit/s), cpu $(& $f 'cpu500' 'Cpu')% at $(& $f 'cpu500' 'Mbps') Mbit/s"
     }
     $null = Ex 'gw' 'kill $(cat /run/sekivm-iperf3.pid) 2>/dev/null' 10
-    $g = (Ex 'gw' 'ip link set dev wire-a mtu 1500; cat /sys/class/net/wire-a/mtu' 10).Out
-    $z = (Ex 'zone' 'ip link set dev wire-a mtu 1500; cat /sys/class/net/wire-a/mtu' 10).Out
-    $back = if ($g -eq '1500' -and $z -eq '1500') { 'INFO' } else { 'FAIL' }
-    Row 'cable.mtu.table' $back "wire a (zone -> gw; cpu: openvmm processes and the daemon with the relays, % of one CPU): $($table -join ' / '); back at MTU 1500: gw $g, zone $z"
+    $g = (Ex 'gw' "ip link set dev wire-a mtu $WireMtu; cat /sys/class/net/wire-a/mtu" 10).Out
+    $z = (Ex 'zone' "ip link set dev wire-a mtu $WireMtu; cat /sys/class/net/wire-a/mtu" 10).Out
+    $back = if ($g -eq "$WireMtu" -and $z -eq "$WireMtu") { 'INFO' } else { 'FAIL' }
+    Row 'cable.mtu.table' $back "wire a (zone -> gw; cpu: openvmm processes and the daemon with the relays, % of one CPU): $($table -join ' / '); back at MTU $WireMtu`: gw $g, zone $z"
   }
 
   # --- the zone VM leaves only through the wires ---------------------------------------------------

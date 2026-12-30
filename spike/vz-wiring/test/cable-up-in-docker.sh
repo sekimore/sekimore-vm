@@ -101,7 +101,7 @@ printf '%s\n' "$rows"
 check "cable-up.sh exits 0" '[ $rc = 0 ]'
 check "rows: both wires up and connected" 'echo "$rows" | grep -q "^SPIKE RESULT zone.cable.a PASS TAP wire-a (02:5e:c0:00:01:02) <-> vsock 2:1024, connected" && echo "$rows" | grep -q "^SPIKE RESULT zone.cable.b PASS TAP wire-b (02:5e:c0:00:02:02) <-> vsock 2:1026, connected"'
 check "sekivm-cable installed from the seed" 'docker exec $P cmp /seed/sekivm-cable /usr/local/bin/sekivm-cable'
-check "one unit per wire, with its port and MAC; the bootstrap address on wire a only" 'grep -qx "wire-a port 1024 mac 02:5e:c0:00:01:02 addr 10.100.1.2/24 mtu 1500" "$tmp/s/units.log" && grep -qx "wire-b port 1026 mac 02:5e:c0:00:02:02 addr none mtu 1500" "$tmp/s/units.log"'
+check "one unit per wire, with its port and MAC; the bootstrap address on wire a only" 'grep -qx "wire-a port 1024 mac 02:5e:c0:00:01:02 addr 10.100.1.2/24 mtu 65520" "$tmp/s/units.log" && grep -qx "wire-b port 1026 mac 02:5e:c0:00:02:02 addr none mtu 65520" "$tmp/s/units.log"'
 check "the TAPs have the wires' MACs (if_by_mac finds them)" 'docker exec $P sh -c ". /opt/spike/common.sh; [ \"\$(if_by_mac 02:5e:c0:00:01:02)\" = wire-a ] && [ \"\$(if_by_mac 02:5e:c0:00:02:02)\" = wire-b ]"'
 check "the bootstrap: 10.100.1.2/24 on wire-a, default route via 10.100.1.1, resolver 10.100.1.1" 'docker exec $P sh -c "ip -4 -o addr show dev wire-a | grep -q 10.100.1.2/24 && ip route show default | grep -q \"via 10.100.1.1 dev wire-a\" && grep -qx \"nameserver 10.100.1.1\" /etc/resolv.conf"'
 check "the relays see the zone's ends" 'sleep 1.2; grep -q "\"b_connected\":true" "$tmp/s/relay-a.json" && grep -q "\"b_connected\":true" "$tmp/s/relay-b.json"'
