@@ -1,0 +1,8 @@
+name: t
+on:
+  pull_request:
+jobs:
+  j:
+    runs-on: windows-build
+    steps:
+      - run: echo hi

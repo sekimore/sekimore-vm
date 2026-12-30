@@ -52,3 +52,17 @@ jobs:
           persist-credentials: false
       - name: PowerShell static check
         run: bash test/accept/ps-check-in-docker.sh
+
+  workflow-guard:
+    name: workflow guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # PyYAML is preinstalled on ubuntu-latest.
+      - name: Self-test the guard
+        run: python3 .github/scripts/tests/test_workflow_guard.py
+      - name: Check workflows
+        run: python3 .github/scripts/workflow_guard.py
