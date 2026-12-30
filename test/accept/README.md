@@ -167,6 +167,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.ssh.sandbox`, `enter.ssh.trusted` | the `ssh` of the host with the configuration of `ssh-config --sandbox`: no question, in the container it names as `dev`, streams and exit code |
 | `enter.ssh.editor` | what VS Code does: a server started over one connection lives on after it and answers over the SOCKS port (`-D`) of the next |
 | `enter.ssh.refused` | a port of the zone to the host (`-R`), and root |
+| `enter.ssh.plain` | the machine's own `ssh` with the `ssh_config` it has for everybody: the check passes and it connects; the version is in the row |
 | `enter.ssh.person` | a person's `Host *` with `RemoteForward` and `SendEnv`: no connection, and both are named; with `Host * !sekimore-vm.*` it connects |
 | `enter.ssh.removed` | `ssh-config --remove` leaves no file |
 | `enter.time` | INFO: `exec sandbox -- true` from start to end |

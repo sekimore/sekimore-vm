@@ -12,6 +12,7 @@ name = "sekimore-vm"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 sekimore-vm-api.workspace = true
 sekimore-vm-approve.workspace = true
 sekimore-vm-service.workspace = true

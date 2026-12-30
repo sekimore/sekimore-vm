@@ -370,3 +370,26 @@ fn a_match_on_the_command_is_refused_where_ssh_has_it() {
         }
     }
 }
+
+/// ssh cuts the line that says which criteria it read.
+#[test]
+fn a_match_too_long_for_the_log_is_refused() {
+    let h = Home::new("long", vec![]);
+    h.included("", "");
+    let line = read(Path::new(&h.own()));
+    let hosts: Vec<String> = (0..60)
+        .map(|n| format!("host-number-{n}.example.com"))
+        .collect();
+    let hosts = hosts.join(",");
+    for (m, fine) in [
+        (format!("host {hosts},* user nobody"), false),
+        (format!("host {hosts} user nobody"), true),
+    ] {
+        h.write_own(&format!(
+            "{line}Match {m}\n  RemoteForward 18272 127.0.0.1:80\n"
+        ));
+        let o = h.set_up(&["--check"]);
+        assert_eq!(o.status.success(), fine, "{m}: {}", text(&o.stderr));
+        assert!(fine || text(&o.stderr).contains("Match host host-number-0."));
+    }
+}

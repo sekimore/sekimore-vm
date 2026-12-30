@@ -8,6 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use base64::Engine;
+
 /// Options that open nothing to the zone, whatever their value is.
 const HARMLESS: &[&str] = &[
     "addressfamily",
@@ -63,7 +65,8 @@ fn everywhere(line: &str) -> bool {
 /// `ssh -G` asks for a shell, an editor starts a command.
 const VARYING: &[&str] = &["command", "exec", "sessiontype", "tagged", "user"];
 
-/// In our own file, and never true (each ssh knows both words): ssh has to tell of it, or it would not tell of the others.
+/// In our own file, and never true (each ssh knows both words): ssh has to tell of it, or it would
+/// not tell of the others.
 pub const CANARY: &str = "host sekimore-vm.none user canary";
 
 /// The option and its value; of a variable its name only.
@@ -75,21 +78,52 @@ fn shown(line: &str) -> &str {
 }
 
 /// A key of the person is not offered: ssh passes over kinds that `PubkeyAcceptedKeyTypes` does not
-/// name, and ours is of a rare one. A key of that kind would be.
+/// name, and ours is of a rare one. `false` for a key of that kind, and when the kind is not known.
 fn other_kind_of_key(line: &str) -> bool {
     let Some(f) = line.strip_prefix("identityfile ") else {
         return false;
     };
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let f = match (f.strip_prefix("~/"), home) {
+    let f = match (f.strip_prefix("~/").or(f.strip_prefix("%d/")), home) {
         (Some(rest), Some(h)) => Path::new(&h).join(rest),
         _ => f.into(),
     };
+    // what only ssh replaces: another %, ~name, ${NAME}
+    if !f.is_absolute() || f.to_string_lossy().contains(['%', '$']) {
+        return false;
+    }
     let mut public = f.clone().into_os_string();
     public.push(".pub");
-    ![Path::new(&public), &f]
+    [Path::new(&public), &f]
         .iter()
-        .any(|f| std::fs::read(f).is_ok_and(|b| b.starts_with(super::KEY_TYPE.as_bytes())))
+        .all(|f| match std::fs::read(f) {
+            Ok(b) => is_other_kind(&b),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        })
+}
+
+/// Of a public key or a private one; one of OpenSSH's has its kind in the clear, with a passphrase
+/// too.
+fn is_other_kind(file: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(file);
+    let mut lines = text.trim_start().lines();
+    let first = lines.next().unwrap_or_default().trim_end();
+    let inside = match first {
+        "-----BEGIN RSA PRIVATE KEY-----" | "-----BEGIN DSA PRIVATE KEY-----" => return true,
+        "-----BEGIN OPENSSH PRIVATE KEY-----" => {
+            let b: String = lines
+                .take_while(|l| !l.starts_with('-'))
+                .map(str::trim)
+                .collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(b)
+                .unwrap_or_default()
+        }
+        _ => first.as_bytes().to_vec(),
+    };
+    let has = |kind: &str| inside.windows(kind.len()).any(|w| w == kind.as_bytes());
+    let others = ["ssh-", "sk-", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384"];
+    !has(super::KEY_TYPE) && others.iter().any(|k| has(k))
 }
 
 /// What `all` has that `ours` has not. `None` when our host is not in `all` at all.
@@ -112,7 +146,9 @@ fn differences(ours: &str, all: &str) -> Option<Vec<String>> {
 /// The `Match` lines that may come out otherwise when ssh connects, from what `ssh -G -vvv` says of
 /// each: `checking match for '<criteria>'`, then `<file> line <n>: [not ]matched '<one of them>'`.
 /// One that another criterion keeps from our host is none.
-fn varying(log: &str) -> Result<Vec<String>, String> {
+fn varying(log: &str, host: &str) -> Result<Vec<String>, String> {
+    // ssh cuts what it says at 1,024 bytes: without this end there may be more criteria
+    let end = format!("' host {host} originally {host}");
     let mut found: Vec<String> = Vec::new();
     let mut canary = false;
     let mut lines = log.lines().map(str::trim_end).peekable();
@@ -120,9 +156,14 @@ fn varying(log: &str) -> Result<Vec<String>, String> {
         let Some((_, l)) = l.split_once("checking match for '") else {
             continue;
         };
-        let criteria = l.rsplit_once("' host ").map_or(l, |(c, _)| c);
-        let (mut place, mut kept) = (None, false);
+        let (criteria, cut) = match l.strip_suffix(&end) {
+            Some(c) => (c, false),
+            None => (l, true),
+        };
+        let (mut place, mut kept, mut ran) = (None, false, false);
         while let Some(l) = lines.next_if(|l| !l.contains("checking match for '")) {
+            // from here on a command of the person's may write into what we read
+            ran |= l.contains("Executing command");
             let Some((at, what)) = l.split_once("matched '") else {
                 continue;
             };
@@ -137,11 +178,22 @@ fn varying(log: &str) -> Result<Vec<String>, String> {
             kept |= not && !VARYING.contains(&name.to_lowercase().as_str());
         }
         canary |= criteria == CANARY && kept;
-        let varies = criteria
-            .split(|c: char| c.is_whitespace() || "=\"!".contains(c))
-            .any(|w| VARYING.contains(&w.to_lowercase().as_str()));
-        if varies && !kept {
-            let s = format!("Match {criteria}   ({})", place.unwrap_or("place unknown"));
+        // as ssh takes a word apart, and as it puts comm"and" together
+        let names_one = |c: &str| {
+            c.split(|c: char| c.is_whitespace() || "=\"'!".contains(c))
+                .any(|w| VARYING.contains(&w.to_lowercase().as_str()))
+        };
+        let varies =
+            cut || names_one(criteria) || names_one(&criteria.replace(['"', '\'', '\\'], ""));
+        if ran || (varies && !kept) {
+            let what: String = criteria.chars().take(200).collect();
+            let more = if what.len() < criteria.len() {
+                "..."
+            } else {
+                ""
+            };
+            let place = place.unwrap_or("place unknown");
+            let s = format!("Match {what}{more}   ({place})");
             if !found.contains(&s) {
                 found.push(s);
             }
@@ -191,7 +243,7 @@ fn problems(ours: &Path, file: Option<&Path>, host: &str) -> Result<Option<Vec<S
     let Some(mut d) = differences(&a, &b) else {
         return Ok(None);
     };
-    d.extend(varying(&log)?);
+    d.extend(varying(&log, host)?);
     Ok(Some(d))
 }
 
@@ -358,6 +410,25 @@ mod tests {
         assert_eq!(of("not-there"), Some(vec![]));
         assert_eq!(of("b"), Some(vec![line("b")]));
         assert_eq!(of("b.pub"), Some(vec![line("b.pub")]));
+        // without a .pub file
+        let private = |kind: &str| {
+            let b = [b"openssh-key-v1\0\0\0\0\x04none\0\0\0", kind.as_bytes()].concat();
+            let b = base64::engine::general_purpose::STANDARD.encode(b);
+            let (x, y) = b.split_at(30);
+            format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{x}\n{y}\n-----END OPENSSH PRIVATE KEY-----\n")
+        };
+        std::fs::write(d.join("c"), private("ssh-ed25519")).unwrap();
+        std::fs::write(d.join("d"), private("ecdsa-sha2-nistp521")).unwrap();
+        std::fs::write(d.join("e"), "-----BEGIN EC PRIVATE KEY-----\n").unwrap();
+        std::fs::write(d.join("f"), "-----BEGIN RSA PRIVATE KEY-----\n").unwrap();
+        assert_eq!(of("c"), Some(vec![]));
+        assert_eq!(of("f"), Some(vec![]));
+        for unknown in ["d", "e", "%u", "${USER}"] {
+            assert_eq!(of(unknown), Some(vec![line(unknown)]));
+        }
+        for unknown in ["~root/.ssh/id", "id", "%h/id"] {
+            assert!(!other_kind_of_key(&format!("identityfile {unknown}")));
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -373,7 +444,7 @@ mod tests {
 
     #[test]
     fn a_match_that_may_come_out_otherwise_is_found_with_its_place() {
-        let v = |c: &str, each: &str| varying(&log(c, each)).unwrap();
+        let v = |c: &str, each: &str| varying(&log(c, each), "h").unwrap();
         assert_eq!(
             v(
                 "sessiontype exec",
@@ -397,6 +468,17 @@ mod tests {
         ] {
             assert_eq!(v(c, each).len(), 1, "{c}");
         }
+        // put together from pieces; cut by ssh; and a command that says it is kept from our host
+        assert_eq!(v("comm\"and\" *", "").len(), 1);
+        let long = format!("debug2: checking match for 'host {}\n", "a,".repeat(500));
+        let found = varying(&(log("all", "") + &long), "h").unwrap();
+        assert!(found.len() == 1 && found[0].len() < 300, "{found:?}");
+        let kept = "debug3: /c line 3: not matched 'host \"h\"' \n";
+        assert!(varying(&(log("all", "") + &long + kept), "h")
+            .unwrap()
+            .is_empty());
+        let ran = format!("debug1: Executing command: 'x'\n{kept}");
+        assert_eq!(v("exec \"x\"", &ran).len(), 1);
         // kept from our host, or the same each time
         for (c, each) in [
             ("host !sekimore-vm.*,* exec \"x\"", "debug3: /c line 3: not matched 'host \"h\"' \r\ndebug3: /c line 3: skipped exec \"x\"\r\n"),
@@ -409,7 +491,7 @@ mod tests {
 
     #[test]
     fn an_ssh_that_does_not_tell_is_refused() {
-        assert!(varying("").is_err());
-        assert!(varying("debug1: Reading configuration data /c\n").is_err());
+        assert!(varying("", "h").is_err());
+        assert!(varying("debug1: Reading configuration data /c\n", "h").is_err());
     }
 }

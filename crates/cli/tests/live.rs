@@ -336,6 +336,30 @@ fn ssh_set_up(home: &std::path::Path, more: &str) -> Result<(), String> {
     std::fs::write(&own, format!("{line}\n{more}\n")).map_err(|e| e.to_string())
 }
 
+/// The configuration that this system has for everybody passes the check of its own ssh.
+fn ssh_plain(home: &std::path::Path) -> Result<String, String> {
+    let system = match std::env::var("ProgramData") {
+        Ok(d) if cfg!(windows) => format!("{}/ssh/ssh_config", d.replace('\\', "/")),
+        _ => "/etc/ssh/ssh_config".into(),
+    };
+    let there = std::path::Path::new(&system).exists();
+    ssh_set_up(home, &format!("Include \"{system}\""))?;
+    let v = Command::new("ssh").arg("-V").output();
+    let v = v.map_or_else(
+        |e| e.to_string(),
+        |o| String::from_utf8_lossy(&o.stderr).trim().into(),
+    );
+    let o = ssh(home, &[], "sekimore-vm.sandbox", "echo in");
+    ssh_set_up(home, "")?;
+    // the log is public and the file is of a person's computer: only which options it was
+    let words = o.err.lines().filter_map(|l| l.split_whitespace().next());
+    let words: Vec<&str> = words.collect();
+    check(
+        o.text() == "in\n" && o.code == Some(0),
+        format!("{v}, {system} there: {there}, exit {:?} {words:?}", o.code),
+    )
+}
+
 /// A person's `Host *` that would open a way back: no connection, and the reason.
 fn ssh_person(home: &std::path::Path) -> Result<String, String> {
     let h = "sekimore-vm.sandbox";
@@ -519,6 +543,7 @@ fn rows() {
     row("ssh.trusted", ssh_session(&home, "trusted"));
     row("ssh.editor", ssh_editor(&home));
     row("ssh.refused", ssh_refused(&home));
+    row("ssh.plain", ssh_plain(&home));
     row("ssh.person", ssh_person(&home));
     let gone = Command::new(program())
         .args(["ssh-config", "--remove"])

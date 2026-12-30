@@ -26,7 +26,7 @@ function Push-Agent([string]$sock) {
 # Enter-Rows: crates\cli\tests\live.rs runs the CLI under test against the running VMs, shell in a
 # pseudo console, and prints the rows
 function Enter-Rows {
-  $want = @('exec.sandbox', 'exec.trusted', 'exec.bytes', 'exec.arguments', 'exec.codes', 'exec.root', 'exec.killed', 'way-in', 'shell', 'shell.closed', 'shell.paste', 'ssh.sandbox', 'ssh.trusted', 'ssh.editor', 'ssh.refused', 'ssh.person', 'ssh.removed', 'time')
+  $want = @('exec.sandbox', 'exec.trusted', 'exec.bytes', 'exec.arguments', 'exec.codes', 'exec.root', 'exec.killed', 'way-in', 'shell', 'shell.closed', 'shell.paste', 'ssh.sandbox', 'ssh.trusted', 'ssh.editor', 'ssh.refused', 'ssh.plain', 'ssh.person', 'ssh.removed', 'time')
   $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
   $o = 'no cargo.exe to build the test with'
   if ($cargo) {

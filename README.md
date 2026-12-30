@@ -117,7 +117,8 @@ ssh sekimore-vm.sandbox               # VS Code: Remote-SSH: Connect to Host...,
   `Host * !sekimore-vm.*` for `Host *`, and `Match host !sekimore-vm.*,* ...` for a `Match` on `command`,
   `exec`, `sessiontype`, `user` or `tagged`: how those come out is only known when ssh connects.
 - Further `IdentityFile` lines may stay: ssh offers the zone no key but ours, which is ECDSA P-521. A key of
-  yours of that kind is refused.
+  yours of that kind is refused, and one whose kind cannot be looked up: named with `%u` or `${HOME}`, or in an
+  old file format without its `.pub`.
 - The check cannot see: options on ssh's command line (`-R`, `-o`, `-F`); a connection that is open
   already (`-S`); another `ssh` than the one in the `PATH`; an alias of yours with
   `HostName sekimore-vm.sandbox`. `SendEnv` of `LANG`, `LC_*`, `COLORTERM` and `NO_COLOR` is let through, as
