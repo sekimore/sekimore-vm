@@ -235,7 +235,7 @@ try {
     # Both VMs at the same time. The first failure ends the other VM too: the run cannot go on with
     # one, and a VM left behind would hold its disk against the next run.
     $procs = @{}; $stage = @{}; $parts = @{}
-    $failed = ''
+    $failed = ''; $well = $false
     $t = Get-Date
     try {
       foreach ($vm in $todo) {
@@ -303,14 +303,21 @@ try {
         $why = if ($failed) { "stopped after $([int]((Get-Date) - $t).TotalSeconds)s, not finished, because the $failed VM failed" } else { "not done in ${ProvisionTimeout}s" }
         Row "$n.$($stage[$n])" 'FAIL' "$why; $($l.Out) $(Tail (Join-Path $Disks "$n\com1-provision.log"))"
       }
-      # a finished disk is good once its VM has shut down by itself
+      # a finished disk is good once its VM has shut down by itself: the launcher ends with openvmm's
+      # exit code, which is not 0 when it crashed or was killed on the way
+      $down = 0
       foreach ($vm in @($todo | Where-Object { $_.ContainsKey('Ok') })) {
         $d = Join-Path $Disks $vm.Name
-        if (-not $procs[$vm.Name].WaitForExit(90000)) { Row "$($vm.Name).image" 'FAIL' 'the VM did not shut down in 90 s: its disk is not used'; continue }
+        $p = $procs[$vm.Name]
+        if (-not $p.WaitForExit(90000)) { Row "$($vm.Name).shutdown" 'FAIL' 'the VM did not shut down in 90 s: its disk is not used'; continue }
+        if ($p.ExitCode -ne 0) { Row "$($vm.Name).shutdown" 'FAIL' "openvmm exited with $($p.ExitCode) during the shutdown: its disk is not used; $(Tail "$d\openvmm-provision.err")"; continue }
+        Row "$($vm.Name).shutdown" 'PASS' 'the VM shut down by itself, openvmm exited with 0'
+        $down++
         [IO.File]::WriteAllText("$d\provisioned.ok", $vm.Ok, $Utf8)
         [IO.File]::WriteAllText("$d\recipe.txt", $vm.Recipe, $Utf8)
       }
-      if (-not $failed -and $pending.Count -eq 0) { Row 'provision.time' 'INFO' "$([int]((Get-Date) - $t).TotalSeconds)s until both VMs were off, side by side (base + image): $(($todo | ForEach-Object { $parts[$_.Name] }) -join ', ')" }
+      $well = $down -eq $todo.Count
+      if ($well) { Row 'provision.time' 'INFO' "$([int]((Get-Date) - $t).TotalSeconds)s until both VMs were off, side by side (base + image): $(($todo | ForEach-Object { $parts[$_.Name] }) -join ', ')" }
     } finally {
       $left = @()
       foreach ($vm in $todo) {
@@ -324,7 +331,7 @@ try {
         Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $Disks "$($vm.Name)\com1-provision.log") (Join-Path $ResDir "$($vm.Name)-com1-provision.log")
       }
       Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ProvRun '*')
-      if ($failed) { Row 'provision.stopped' $(if ($left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "after the $failed VM failed, provisioning VMs still running: $(if ($left.Count) { $left -join ' ' } else { 'none' })" }
+      if (-not $well) { Row 'provision.stopped' $(if ($left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "after $(if ($failed) { "the $failed VM failed" } else { 'provisioning did not end well' }), provisioning VMs still running: $(if ($left.Count) { $left -join ' ' } else { 'none' })" }
     }
   }
   if (@($Vms | Where-Object { Test-Path (Join-Path $Disks "$($_.Name)\provisioned.ok") }).Count -lt 2) { Die 'provisioning failed; see the rows above' }
@@ -540,7 +547,8 @@ try {
     'escape.pids', 'escape.hog', 'vm.memory', 'sandbox.apt-sources', 'trusted.apt-sources',
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'work.grow.interrupted', 'vm.disk') 2400
   Zones-Rows 'restarts' $AllowHost @('work.size', 'restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.reboot', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec',
-    'restart.unconfined', 'restart.no-seccomp', 'restart.no-profile', 'restart.unconfined.forwarder', 'restart.unconfined.boot', 'restart.pool-full') 2100
+    'restart.unconfined', 'restart.no-seccomp', 'restart.no-profile', 'restart.unconfined.forwarder', 'restart.unconfined.boot', 'restart.profile-gone',
+    'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.root-full', 'restart.root-full.close-in-use') 2700
 
   Boot-Rows
 
