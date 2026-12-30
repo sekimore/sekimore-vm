@@ -234,12 +234,12 @@ for _ in 1 2 3 4 5 6; do
   elif [ "$free" -lt $room ]; then
     o="ERROR: delete $(((room - free + 1048575) / 1048576)) MiB more: its pool would have $((free / 1048576)) MiB free, and needs $((room / 1048576))"
   elif [ "$meta" -lt $mroom ]; then
-    # not even tried: btrfs moves data to shrink, and without room for that it may turn the pool read-only
+    # not even tried: btrfs would shrink it and leave no room for a new file, nor for what Incus writes at a start
     o="ERROR: delete more small files: its pool would have $((meta / 1048576)) MiB free for them, and needs $((mroom / 1048576))"
   elif o=$(btrfs filesystem resize "$((size - SPARE_MIB * 1048576))" "$pool" 2>&1); then
     read -r _ _ meta rest <<<"$(pool_use)"; meta=$((meta + rest / 2))
     if [ "$meta" -lt $mroom ]; then
-      btrfs filesystem resize "$now" "$pool" >/dev/null 2>&1
+      btrfs filesystem resize "$now" "$pool" >/dev/null 2>&1 || true
       o="ERROR: delete more small files: its pool would have $((meta / 1048576)) MiB free for them, and needs $((mroom / 1048576))"
       sleep 5; continue
     fi
