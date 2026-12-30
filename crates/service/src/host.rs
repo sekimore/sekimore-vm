@@ -226,7 +226,9 @@ impl Host for RealHost {
         }
         if let Ok(rd) = std::fs::read_dir(self.paths.exec_dir()) {
             for e in rd.flatten() {
-                if e.file_name().to_str().is_some_and(boot::is_copy) {
+                // a folder is none of ours, whatever its name
+                let file = e.file_type().is_ok_and(|t| !t.is_dir());
+                if file && e.file_name().to_str().is_some_and(boot::is_copy) {
                     remove(&e.path())?;
                 }
             }
@@ -474,6 +476,7 @@ mod tests {
             paths.nat_dir().join("gw-gvproxy.json"),
             paths.exec_dir().join("vfkit"),
         ];
+        std::fs::create_dir(paths.exec_dir().join("x-vmlinuz")).unwrap();
         for p in ours.iter().chain(theirs.iter()) {
             std::fs::write(p, b"").unwrap();
         }

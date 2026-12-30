@@ -238,6 +238,9 @@ How the runtime differs from Windows:
 - vfkit and gvproxy are copied into `exe/` (mode 700) while their sha256 is checked; the copies
   run, so a change to `VFKIT` after the check does not change what starts. So are the kernel and
   the initrd of a VM that boots directly: before the running VM is stopped, and until theirs ends.
+- A guest that resets or panics does not end vfkit: the VM boots again under the same pid, and the
+  daemon does not notice. Where rules were approved (`sekimore-vm approve`) the zones are then
+  closed until `up`, and `status` says `approved, not in force: run up`.
 
 | Row | PASS when |
 |---|---|
@@ -267,13 +270,15 @@ The rows are slice 2's, by the same names. What differs:
 | Row | On macOS |
 |---|---|
 | `openvmm.pin`, `host.smart-app-control` | no counterpart: `vfkit.pin` for the first; Smart App Control is Windows'. The row `windows.only` says so |
+| `rules.*` | not here yet |
 | `gw.boot.held` | INFO: macOS cannot hold a file against writing. vfkit boots from private copies instead: `gw.boot.copies` |
 | `gw.boot.cmdline` | PASS when the guest's `/proc/cmdline` is the whole command line, spaces included, that vfkit was given in its one `--bootloader` option |
 | `gw.boot.copies`, `gw.boot.copies.gone` | the kernel and the initrd in vfkit's command line are copies in `exe/` with the pinned sha256, readable by this user only; there are only those of the running VM, and none after `down` |
 | `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
 | `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
-| `zones.deny.host`, `zones.deny.lan` | not on Windows yet. From sandbox through the gateway, by address and under the allowed name: nothing arrives at a listener on this Mac's LAN address, and the LAN's gateway does not answer; the gw VM itself reaches both (the control) |
-| `by-hand.images-only`, `by-hand.readme` | the commands below, taken from this file and run in a new shell: `--images-only` and each other one exits 0, sandbox reaches github.com, and nothing is left running |
+| `zones.deny.host`, `zones.deny.lan` | not on Windows yet. From sandbox through the gateway, by address and under the allowed name: nothing arrives at a listener on this Mac's LAN address, the LAN's gateway does not answer, and the gateway's records give the address as the reason each time (not the port or the name); the gw VM itself reaches both (the control) |
+| `gw.panic` | only here: a kernel panic in the gw VM. vfkit boots it again by itself, under the same pid; sandbox is cut off meanwhile and gets through again |
+| `by-hand.images-only`, `by-hand.readme` | the commands below, taken from this file and run in a new shell (only `W` is this run's work folder): `--images-only` and each other one exits 0, sandbox reaches github.com, and nothing is left running |
 | `cleanup.down` | only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks |
 
 To start the two VMs by hand from those disks:
@@ -282,7 +287,8 @@ To start the two VMs by hand from those disks:
 bash test/accept/accept-gw.sh --images-only
 W=~/.sekimore-vm-accept
 export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
-export SEKIMORE_VM_GVPROXY=$(ls -t $W/bin/gvproxy-v* | head -n 1)
+SEKIMORE_VM_GVPROXY=$(ls -t $W/bin/gvproxy-v* | head -n 1)
+export SEKIMORE_VM_GVPROXY
 target/release/sekimore-vm up
 python3 test/accept/ctl.py $W/home/run/zone.sock 120 'systemctl is-system-running --wait; incus exec sandbox -- curl -sSI --retry 20 --retry-delay 1 --retry-all-errors https://github.com/'
 target/release/sekimore-vm down

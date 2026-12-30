@@ -56,6 +56,8 @@ r=$(uname -r)
 echo "sekivm: this disk has no modules for $r, the kernel booted directly: build the image again" > /dev/console
 sleep 1
 poweroff -f
+# never on with the boot, should that fail
+while :; do sleep 60; done
 E
 chmod 0755 /etc/initramfs-tools/scripts/local-bottom/sekivm-modules
 update-initramfs -u -k "$rel"

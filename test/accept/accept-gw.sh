@@ -143,7 +143,7 @@ zones_rows() {
 at_finish() { [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; }
 
 assert_host
-row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only)"
+row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only); not here yet: rules.* (approve, PR #115)"
 init_kit
 GW_PIN=$REPO/third_party/sekimore-gw/pin.json
 GW_COMMIT=$(pin_get "$GW_PIN" 'p["commit"]')
@@ -403,6 +403,8 @@ rec() { ex gw "bash $GUEST/records.sh $1" 20; }
 _v=$(rec api)
 [[ $_v == *'"approval_schema"'* && $_v == *'"rules_schema"'* ]]
 row gw.api.version "$(verdict_of $?)" "GET /v1/version on the unix socket in the gw VM: $_v"
+_v=$(rec change); _re='^\{"error":.* 409$'
+[[ $_v =~ $_re ]]; row gw.api.standalone "$(verdict_of $?)" "gateway.yml is standalone: a change over the API is refused: $_v"
 _s=$(rec "seen sandbox $ALLOW $DENIED"); _st=$(rec state)
 [ "$(kv "$_s" allowed-dns)" = 1 ] && [ "$(kv "$_s" allowed-tls)" = 1 ] && [ "$(kv "$_s" refused)" -ge 1 ] && [[ $_st == *'"state": "ok"'* ]]
 row gw.records "$(verdict_of $?)" "sandbox's records have $ALLOW as allowed (asked for and connected to) and $DENIED as refused: $_s; $_st"
@@ -563,6 +565,19 @@ _m=$(rec mark)
 _re='^manage=[0-9a-f]{16} first=[0-9a-f]{16} source=tenant/sandbox\.[A-Za-z0-9_]+$'
 [[ $_m =~ $_re ]] && [ "$_m" = "$_mark" ]
 row gw.records.restart "$(verdict_of $?)" "after the gw VM restarted, the first records are the same, sandbox's under the same source: $_mark -> $_m; $(rec state)"
+
+# --- a panic of the gw VM's kernel: OpenVMM ends then, vfkit boots the VM again under the same pid ----
+_p=$(vm_get gw pid); _i0=$(ex gw 'cat /proc/sys/kernel/random/boot_id')
+zn "watch $SB $ALLOW $IP" >/dev/null; sleep 2
+_t=$(now)
+ex gw 'sync; echo c > /proc/sysrq-trigger' 5 >/dev/null
+_i1=; for _i in $(seq 60); do _i1=$(ex gw 'cat /proc/sys/kernel/random/boot_id' 5) && [ "$_i1" != "$_i0" ] && break; sleep 0.5; done
+_reach=; for _i in $(seq 60); do _reach=$(zn "reach $SB" 10 | awk '{ print $1 }' | oneline); [[ $_reach == *'down, up' ]] && break; sleep 0.5; done
+_secs=$(calc "$(now) - $_t"); zn "unwatch $SB" >/dev/null
+_p1=$(vm_get gw pid); _h=$(boot_how)
+[ "$_p1" = "$_p" ] && [ "${#_i1}" = 36 ] && [ "$_i1" != "$_i0" ] && [[ $_reach == *'down, up' ]] && is_boot direct "$_h"
+row gw.panic "$(verdict_of $?)" "a kernel panic in the gw VM: vfkit boots it again in place (pid $_p, then $_p1; boot $_i0, then $_i1; $_h); sandbox's https meanwhile: ${_reach:-never down}, ${_secs}s in all, by the image's own rules"
+
 _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])")
 [ "$_b" = 0 ]; row relay.bad-frames "$(verdict_of $?)" "malformed frames on both wires: ${_b:-?}"
 

@@ -174,6 +174,20 @@ fn manifest(dir: &Path) -> Result<Option<Manifest>, VmmError> {
     Ok(Some(m))
 }
 
+/// A file that is copied: whether an error was one of reading it, and not of writing the copy.
+struct Source<R> {
+    file: R,
+    failed: bool,
+}
+
+impl<R: Read> Read for Source<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let r = self.file.read(buf);
+        self.failed = r.is_err();
+        r
+    }
+}
+
 /// Opens the file `name` of `dir` and checks it against `want`: held (Windows), or copied to
 /// `copy` while hashing (Unix). An error leaves no copy.
 fn open_checked(
@@ -200,7 +214,10 @@ fn open_checked(
         return Err(bad(format!("{size} bytes, want {}", want.size)));
     }
     // no more than the size is read, whatever the file does meanwhile
-    let mut src = (&mut f).take(want.size);
+    let mut src = Source {
+        file: (&mut f).take(want.size),
+        failed: false,
+    };
     let Some(copy) = copy else {
         let got = pin::sha256_hex(&mut src).map_err(io)?;
         if got != want.sha256 {
@@ -222,8 +239,8 @@ fn open_checked(
         path: copy.to_path_buf(),
         is_copy: true,
     };
-    // reading or writing: a full disk is the likely one, so the copy is what to name
-    let got = pin::copy_hashing(&mut src, &mut out._file).map_err(cio)?;
+    let got = pin::copy_hashing(&mut src, &mut out._file);
+    let got = got.map_err(|e| if src.failed { io(e) } else { cio(e) })?;
     if got != want.sha256 {
         return Err(bad(format!("sha256 {got}, want {}", want.sha256)));
     }
