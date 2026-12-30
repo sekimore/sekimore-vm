@@ -142,7 +142,8 @@ zones_rows() {
 }
 
 # the disks go with the run when asked to: also after a failure, but not from under a VM
-at_finish() { [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; }
+# after the last `down`. approve/settings.toml has [vm], which an older build cannot read
+at_finish() { rm -f "$WORK/approve/settings.toml"; [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"; }
 
 assert_host
 row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only)"
@@ -177,7 +178,7 @@ for vm in $VMS; do
   d=$DISKS/$vm
   mkdir -p "$d"
   if [ "$REPROVISION" = 1 ] || [ "$(cat "$d/recipe.txt" 2>/dev/null)" != "$(recipe "$vm")" ] || [ ! -f "$d/provisioned.ok" ] || [ ! -f "$d/disk.raw" ]; then
-    rm -f "${d:?}/provisioned.ok" "${d:?}/disk.raw" "${d:?}/recipe.txt" "${d:?}/efi-vars" "${d:?}/seed.iso"
+    rm -f "${d:?}/provisioned.ok" "${d:?}/disk.raw" "${d:?}/recipe.txt" "${d:?}/efi-vars" "${d:?}/seed.iso" "${d:?}/sizes.json"
     rm -rf "${d:?}/boot"
     new_disk "$vm" "$(vm_disk_gb "$vm")" "$(vm_wires "$vm")"
     TODO="$TODO $vm"
@@ -326,7 +327,8 @@ _e=$(for f in "$HERE/guest/zone.sh" "$HERE/guest/probe.py" "$HERE/guest/vsock-pr
 
 # ... and its rules approved, and the gateway waiting for them instead of the image's own
 [ ! -d "$VMHOME/approvals" ] || svm approve --withdraw >/dev/null
-note "the image's own rules: $(gw own-rules 60)"
+_o=$(gw own-rules 60)
+case $_o in ok*) note "the image's own rules: $_o" ;; *) die "the gw VM did not get the image's own rules back: $_o" ;; esac
 
 # --- the containers run; the helpers into them ---------------------------------------------------
 _o=$(zn ready 110)
@@ -514,6 +516,8 @@ zones_rows restarts "$ALLOW $TRUSTED_ONLY $DENIED" 2700 work.size restart.sandbo
 enter_rows
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
+# shellcheck source=SCRIPTDIR/kernel.sh
+. "$HERE/kernel.sh"
 # shellcheck source=SCRIPTDIR/approve.sh
 . "$HERE/approve.sh"
 
@@ -620,4 +624,8 @@ enter_closed "$_r"
 _l=$(boot_copies)
 [ -z "$_l" ]; row gw.boot.copies.gone "$(verdict_of $?)" "after down no copy of a kernel or initrd is left in exe/: ${_l:-none}"
 by_hand_rows
+
+# with the VMs down: starts them again from a copy of the disks
+# shellcheck source=SCRIPTDIR/sizes.sh
+. "$HERE/sizes.sh"
 finish 0

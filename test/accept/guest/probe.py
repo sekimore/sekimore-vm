@@ -14,9 +14,9 @@ caller judges).
   probe.py talk HOST PORT                            sends an HTTP request; how many bytes came back
   probe.py ports HOST PORT...                        "PORT open|closed|filtered" per port
   probe.py hold HOST PORT --sni NAME --wait FILE     handshake, wait until FILE exists, then echo
-  probe.py keep HOST PORT --sni NAME                 one connection: a request, its answer, a second
-                                                     of waiting, over and over. "open <epoch>" after
-                                                     the first answer, "cut <epoch> <why>" at its end
+  probe.py keep HOST PORT --sni NAME                 one connection: a request, its answer, three
+                                                     seconds of waiting, over and over. "open <epoch>" after
+                                                     the first answer, "at <epoch>" after each other one, "cut <epoch> <why>" at its end
 """
 
 import argparse
@@ -260,10 +260,9 @@ def cmd_keep(a):
                     raise OSError("closed")
                 b += c
             n += 1
-            if n == 1:
-                print("open %.2f" % time.time(), flush=True)
+            print("%s %.2f" % ("open" if n == 1 else "at", time.time()), flush=True)
             # nothing is to come now: what does come is the end
-            s.settimeout(1)
+            s.settimeout(3)
             try:
                 if not s.recv(1):
                     raise OSError("closed while idle")
