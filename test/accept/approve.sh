@@ -110,9 +110,16 @@ _r=$(svm status); _n=$(ap_net)
 ap_force "$_r" "$SHORT" && ap_has "$_r" 'waits for you: sekimore-vm approve accept' && [ "$_n" = "$AP_YES" ]
 row rules.request "$(verdict_of $?)" "the project's file now asks for $DENIED, nobody approved it: $_n; status: $_r"
 
-_r=$(svm restart gw); _c=$?; _n=$(ap_net)
-[ $_c = 0 ] && ap_force "$_r" "$SHORT" && [ "$_n" = "$AP_YES" ]
-row rules.restart-gw "$(verdict_of $?)" "after restart gw the approved version is in force again, nobody asked: exit $_c, $_n"
+# a wire may need some seconds to be connected again. Until then nothing gets through, and nothing more than allowed
+_r=$(svm restart gw); _c=$?; _t0=$(date +%s); _more=no; _n1=
+for _i in $(seq 10); do
+  _n=$(ap_net); [ "$_n" = "$AP_YES" ] && break
+  _n1=${_n1:-$_n}
+  ap_has "$_n" "(sandbox ($TRUSTED_ONLY|$DENIED)|trusted $DENIED) (yes|odd)" && _more="$_n"
+  [ $(( $(date +%s) - _t0 )) -lt 15 ] || break
+done
+[ $_c = 0 ] && ap_force "$_r" "$SHORT" && [ "$_n" = "$AP_YES" ] && [ "$_more" = no ]
+row rules.restart-gw "$(verdict_of $?)" "after restart gw the approved version is in force again, nobody asked: exit $_c, $(( $(date +%s) - _t0 ))s after it returned: $_n; more than allowed before: $_more${_n1:+; the first look: $_n1}"
 
 _o=$(svm down); _c0=$?; _r=$(svm up); _c=$?; _rd=$(zn ready 110)
 for _i in $(seq 30); do _n=$(ap_net); [ "$_n" = "$AP_YES" ] && break; sleep 1; done
@@ -156,7 +163,7 @@ _r=$(svm approve accept --withdraw); _c=$?; _s=$(svm status); _t=$(ap_tenants); 
 row rules.withdraw "$(verdict_of $?)" "withdrawn: $_r; the gateway: $_t; status: $_s; $_n"
 
 _o=$(gw own-rules 60)
-rm -f "$AP_DIR/settings.toml" # an older build in a later run cannot read [vm]
+# settings.toml stays until the end of the run: the daemon that runs now was started with it
 SEKIMORE_VM_CONFIG=$AP_WAS_CONFIG
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
 ok23 "$_h"; row rules.back "$(verdict_of $?)" "the image's own rules again: sandbox reaches https://$ALLOW/: $_h; gateway.yml $_o"

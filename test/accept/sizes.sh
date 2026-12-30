@@ -34,7 +34,15 @@ for c in "sandbox", "trusted":
 if s["sandbox"]["memory_mib"] + s["trusted"]["memory_mib"] >= s["memory_mib"]: bad.append("the containers may take all of the memory")
 print(", ".join(bad))' "$2" 2>&1
 }
-sz_kept() { ex zone 'incus exec sandbox -- cat /root/sizes /work/sizes-mark' 40 | tr '\n' ' ' | sed 's/ $//'; }
+# sz_kept: the two files of sizes.given after a change: "kept", or in words whether they are LOST, or were
+# never written, so that nothing is known; or that nobody could look
+SZ_WRITTEN=no
+sz_files() { ex zone 'incus exec sandbox -- cat /root/sizes /work/sizes-mark' 40 | tr '\n' ' ' | sed 's/ $//'; }
+sz_kept() {
+  [ $SZ_WRITTEN = yes ] || { echo "NOT WRITTEN before, so nothing is known about files"; return; }
+  _f=$(sz_files)
+  case $_f in 'kept work') echo kept ;; 'cat: /'*'No such file'*) echo "LOST: $_f" ;; *) echo "could not be read: $_f" ;; esac
+}
 # sz_notes <status JSON>: those on sizes; one on the space this Mac has left is not a fault
 sz_notes() { printf '%s' "$1" | json_get "' | '.join(n for n in s.get('notes', []) if 'has only' not in n)"; }
 # sz_want <disk MiB> <memory MiB>: the parts that the README promises of them: work, sandbox's and
@@ -67,8 +75,8 @@ cp -Rc "$DISKS" "$WORK/vm-sizes" 2>/dev/null || cp -R "$DISKS" "$WORK/vm-sizes" 
 export SEKIMORE_VM_DISKS=$WORK/vm-sizes
 _r=$(svm up); _c=$?
 ex zone 'incus exec sandbox -- sh -c "echo kept > /root/sizes; echo work > /work/sizes-mark"' 40 >/dev/null
-SZ0=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ0" "$_is")
-[ $_c = 0 ] && [ -z "$_b" ]; row sizes.given "$(verdict_of $?)" "the sizes of small.toml: $_is${_b:+; not as wanted: $_b}"
+SZ0=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ0" "$_is"); _f=$(sz_files); [ "$_f" = 'kept work' ] && SZ_WRITTEN=yes
+[ $_c = 0 ] && [ -z "$_b" ] && [ $SZ_WRITTEN = yes ]; row sizes.given "$(verdict_of $?)" "the sizes of small.toml: $_is${_b:+; not as wanted: $_b}; two files to keep written: $SZ_WRITTEN$([ $SZ_WRITTEN = yes ] || echo " ($_f)"); exit $_c$([ $_c = 0 ] || echo ": $_r")"
 svm down >/dev/null
 
 # no settings: this Mac's defaults
@@ -79,7 +87,7 @@ read -r _dm _dk < <(sz_defaults); _w=$(sz_want "$SZ_D" "$_dm"); _p=$(sz_parts "$
 # the free space moves while this runs: 2 GiB either way, when it is what decides
 _dok=no; [ "$SZ_M" = "$_dm" ] && [ $(( SZ_D - _dk )) -le 2048 ] && [ $(( _dk - SZ_D )) -le 2048 ] && _dok=yes
 _is=$(sz_is); _b=$(sz_bad "$SZ1" "$_is"); _k=$(sz_kept)
-[ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = 'kept work' ] && [ $_dok = yes ] && [ "$_p" = "$_w" ] && [ -z "$(sz_notes "$SZ1")" ]
+[ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ $_dok = yes ] && [ "$_p" = "$_w" ] && [ -z "$(sz_notes "$SZ1")" ]
 row sizes.default "$(verdict_of $?)" "the same disk with this Mac's sizes ($(( $(sz_get "$SZ1" '["memory_mib"]') / 1024 )) GiB memory for the zone VM, disk $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 )) GiB), up in ${_s}s: $_is; files from before: $_k${_b:+; not as wanted: $_b}; wanted: memory $_dm, disk $_dk or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) $_w, got $_p; exit $_c; notes: $(printf '%s' "$SZ1" | json_get "' | '.join(s.get('notes', []))"); the disk takes $(du -m "$WORK/vm-sizes/zone/disk.raw" | cut -f1) MiB on the Mac"
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
 ok23 "$_h"; row sizes.default.net "$(verdict_of $?)" "sandbox reaches https://$ALLOW/ with those sizes: $_h"
@@ -125,7 +133,7 @@ svm down >/dev/null
 printf '[vm]\nmemory = "3G"\ndisk = "%sG"\nwork = "%sG"\n' $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 + 10 )) $(( $(sz_get "$SZ1" '["work_mib"]') / 1024 + 6 )) > "$SZ_CONFIG"
 _r=$(svm up); _c=$?
 SZ2=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ2" "$_is"); _k=$(sz_kept)
-[ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = 'kept work' ] && [ "$(sz_get "$SZ2" '["memory_mib"]')" = 3072 ] && [ "$(sz_get "$SZ2" '["work_mib"]')" -gt "$(sz_get "$SZ1" '["work_mib"]')" ] && [ -z "$(sz_notes "$SZ2")" ]
+[ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ "$(sz_get "$SZ2" '["memory_mib"]')" = 3072 ] && [ "$(sz_get "$SZ2" '["work_mib"]')" -gt "$(sz_get "$SZ1" '["work_mib"]')" ] && [ -z "$(sz_notes "$SZ2")" ]
 row sizes.grow "$(verdict_of $?)" "new settings at the next start: $_is; files from before: $_k${_b:+; not as wanted: $_b}; exit $_c; notes: $(sz_notes "$SZ2")${_b:+; $_r}"
 svm down >/dev/null || DOWN_FAILED=1
 [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"

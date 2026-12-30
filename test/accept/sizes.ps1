@@ -53,6 +53,16 @@ function Sz-Defaults {
   $d = [Math]::Floor([Math]::Min($v.TotalSize / 1GB * 2 / 5, $v.AvailableFreeSpace / 1GB / 2))
   return @([long]([Math]::Min($g, 32) * 1024), [long]([Math]::Max(20, [Math]::Min($d, 160)) * 1024))
 }
+# the two files of sizes.given after a change: "kept", or in words whether they are LOST, or were never
+# written, so that nothing is known; or that nobody could look
+function Sz-Files { return ((Ex 'zone' 'incus exec sandbox -- cat /root/sizes /work/sizes-mark' 40).Out -replace '\s+', ' ').Trim() }
+function Sz-Kept([bool]$written) {
+  if (-not $written) { return 'NOT WRITTEN before, so nothing is known about files' }
+  $f = Sz-Files
+  if ($f -eq 'kept work') { return 'kept' }
+  if ($f -match '^cat: /.*No such file') { return "LOST: $f" }
+  return "could not be read: $f"
+}
 function Sz-Text($is) { return (($is.Keys | Sort-Object | ForEach-Object { "$_ $($is[$_])" }) -join ', ') }
 
 $old = @($env:SEKIMORE_VM_DISKS, $env:SEKIMORE_VM_CONFIG); $szJob = $null
@@ -70,7 +80,8 @@ try {
   $null = Ex 'zone' "incus exec sandbox -- sh -c 'echo kept > /root/sizes; echo work > /work/sizes-mark'" 40
   $small = Sz-Is; $s0 = (Get-Status).sizes
   $bad = @(Sz-Bad $s0 $small)
-  Row 'sizes.given' $(if ($r.Code -eq 0 -and $bad.Count -eq 0) { 'PASS' } else { 'FAIL' }) "the sizes of small.toml: $(Sz-Text $small)$(if ($bad) { "; not as wanted: $($bad -join ', ')" })"
+  $f0 = Sz-Files; $written = $f0 -eq 'kept work'
+  Row 'sizes.given' $(if ($r.Code -eq 0 -and $bad.Count -eq 0 -and $written) { 'PASS' } else { 'FAIL' }) "the sizes of small.toml: $(Sz-Text $small)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); two files to keep written: $(if ($written) { 'yes' } else { "no ($f0)" }); exit $($r.Code)$(if ($r.Code) { ": $($r.Out)" })"
   $null = Svm @('down')
 
   # no settings: this computer's defaults
@@ -82,9 +93,9 @@ try {
   # what is free, with what the disk takes already, moves while this runs: 8 GiB either way
   $def = @(Sz-Defaults); $want = Sz-Want $s.disk_mib $def[0]; $got = Sz-Parts $s
   $defOk = $s.memory_mib -eq $def[0] -and [Math]::Abs($s.disk_mib - $def[1]) -le 8192
-  $kept = (Ex 'zone' 'incus exec sandbox -- cat /root/sizes /work/sizes-mark' 40).Out -replace '\s+', ' '
+  $kept = Sz-Kept $written
   $bad = @(Sz-Bad $s $is)
-  $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept.Trim() -eq 'kept work' -and $defOk -and $got -eq $want -and @(Sz-Notes $st).Count -eq 0
+  $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $defOk -and $got -eq $want -and @(Sz-Notes $st).Count -eq 0
   Row 'sizes.default' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("the same disk with this computer's sizes ({0:N0} GiB memory for the zone VM, disk {1:N0} GiB), up in {2:N1}s: {3}; files from before: {4}{5}; wanted: memory {8}, disk {9} or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) {10}, got {11}; notes: {6}; exit {7}" -f ($s.memory_mib / 1024), ($s.disk_mib / 1024), $secs, (Sz-Text $is), $kept, $(if ($bad) { "; not as wanted: $($bad -join ', ')" }), (@(Sz-Notes $st) -join ' | '), $r.Code, $def[0], $def[1], $want, $got)
   $h = ''
   for ($i = 0; $i -lt 20 -and $h -notmatch '^ok [23]\d\d'; $i++) { $h = Zn "https $SB $AllowHost $ip" 30 }
@@ -142,9 +153,9 @@ try {
   [IO.File]::WriteAllText($SzConfig, "[vm]`nmemory = `"3G`"`ndisk = `"$([int]($s.disk_mib / 1024) + 10)G`"`nwork = `"$([int][Math]::Ceiling($s.work_mib / 1024) + 5)G`"`n", $Utf8)
   $r = Svm @('up')
   $st = Get-Status; $s2 = $st.sizes; $is = Sz-Is
-  $kept = (Ex 'zone' 'incus exec sandbox -- cat /root/sizes /work/sizes-mark' 40).Out -replace '\s+', ' '
+  $kept = Sz-Kept $written
   $bad = @(Sz-Bad $s2 $is)
-  $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept.Trim() -eq 'kept work' -and $s2.memory_mib -eq 3072 -and $s2.work_mib -gt $s.work_mib -and @(Sz-Notes $st).Count -eq 0
+  $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $s2.memory_mib -eq 3072 -and $s2.work_mib -gt $s.work_mib -and @(Sz-Notes $st).Count -eq 0
   Row 'sizes.grow' $(if ($ok) { 'PASS' } else { 'FAIL' }) "new settings at the next start: $(Sz-Text $is); files from before: $kept$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); notes: $(@(Sz-Notes $st) -join ' | '); exit $($r.Code)"
 } finally {
   if ($szJob) { Remove-Job -Force $szJob }

@@ -750,6 +750,25 @@ fn the_zone_vm_starts_with_its_sizes_and_its_containers_get_their_parts() {
     assert!(st.notes[1].contains("next up will refuse the settings: vm.memory: no"));
 }
 
+/// A restart that fails stops nothing but gw; the next up starts both, so the zone VM too takes the
+/// settings of that moment.
+#[test]
+fn an_up_after_a_failed_restart_takes_the_settings_of_then() {
+    let f = Fake::new(|w| w.sizes = Some(Ok(sizes_of(4096))));
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.w().crash_on_boot = Some("gw".into());
+    svc.restart("gw").unwrap_err();
+    f.w().crash_on_boot = None;
+    let mut other = sizes_of(8192);
+    other.disk_mib = 160 << 10;
+    f.w().sizes = Some(Ok(other));
+    svc.up().unwrap();
+    let calls = f.calls();
+    assert_eq!(calls.iter().filter(|c| *c == "start zone").count(), 2);
+    assert!(calls.iter().any(|c| c == "disk 163840"), "{calls:?}");
+}
+
 #[test]
 fn settings_that_do_not_fit_start_nothing() {
     let f = Fake::new(|w| w.sizes = Some(Err("vm.disk is 160 GiB already".into())));

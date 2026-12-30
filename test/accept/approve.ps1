@@ -104,10 +104,17 @@ try {
   $ok = $r.Out -match $inForce -and $r.Out -match 'waits for you: sekimore-vm approve accept' -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.request' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the project's file now asks for $DeniedHost, nobody approved it: $dns; status: $($r.Out)"
 
-  $r = Svm @('restart', 'gw')
-  $dns = Ap-Net
-  $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
-  Row 'rules.restart-gw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "after restart gw the approved version is in force again, nobody asked: exit $($r.Code), $dns"
+  # a wire may need some seconds to be connected again. Until then nothing gets through, and nothing more than allowed
+  $r = Svm @('restart', 'gw'); $t0 = Get-Date; $more = 'no'; $first = ''
+  for ($i = 0; $i -lt 10; $i++) {
+    $dns = Ap-Net
+    if ($dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')) { break }
+    if (-not $first) { $first = "; the first look: $dns" }
+    if ($dns -match "(sandbox ($TrustedOnlyHost|$DeniedHost)|trusted $DeniedHost) (yes|odd)") { $more = $dns }
+    if (((Get-Date) - $t0).TotalSeconds -ge 15) { break }
+  }
+  $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no') -and $more -eq 'no'
+  Row 'rules.restart-gw' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("after restart gw the approved version is in force again, nobody asked: exit {0}, {1:N0}s after it returned: {2}; more than allowed before: {3}{4}" -f $r.Code, ((Get-Date) - $t0).TotalSeconds, $dns, $more, $first)
 
   $r0 = Svm @('down'); $r = Svm @('up'); $rd = Zn 'ready' 110
   for ($i = 0; $i -lt 30; $i++) { $dns = Ap-Net; if ($dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')) { break }; Start-Sleep -Seconds 1 }
@@ -176,8 +183,7 @@ try {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'
   $null = Svm @('approve', '--withdraw')
   $own = Gw 'own-rules' 60
-  # an older build in a later run cannot read [vm]
-  Remove-Item -Force -ErrorAction SilentlyContinue $env:SEKIMORE_VM_CONFIG
+  # settings.toml stays until the end of the run: the daemon that runs now was started with it
   $env:SEKIMORE_VM_CONFIG = $ApOldConfig
 }
 $h = ''
