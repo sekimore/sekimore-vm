@@ -536,6 +536,37 @@ $raw" </dev/null
     row "restart.unconfined.$by" $? "$S started without the hook and without its profile ('$aa') is stopped by $u.service: $l; as it was before, it runs on its wire (control)" "start $r, AppArmor '$aa' (want 0, unconfined), $u.service: $x (0: as wanted), stopped: $st (0: yes), its log: '${l:-nothing}'; as before: $b (0: runs on its wire), eth0 '$(eth0_is $S)'; $T init $tp -> $(cpid $T)"
   done
 }
+# sandbox replaced by a new container, as after a build, and by one that does not work
+check_new() {
+  lib=/usr/local/lib/sekivm; tp=$(cpid $T); was=$(eth0_is $S); p0=$(cpid $S)
+  has() { cx $S sh -c 'for f in /home/dev /work /root; do [ "$(cat $f/sekivm-new 2>/dev/null)" = "$1" ] && echo "$f"; done' sh "$1" </dev/null | one; }
+  put() { cx $S sh -c 'for f in /home/dev /work /root; do echo "$1" > $f/sekivm-new; done; chown dev: /home/dev/sekivm-new' sh "$1" </dev/null; }
+  image() { cx $S docker image inspect -f '{{.Id}}' $NESTED </dev/null 2>&1; }
+  [ "$(nested $S $NESTED id -u)" = 0 ] || nested_image $S >/dev/null; put first; im=$(image)
+  o=$($lib/ct-make.sh $S sekivm-zone </dev/null 2>&1); r=$?; p1=$(cpid $S); k1=$(has first)
+  stop_ct $S; o2=$($lib/ct-start.sh $S </dev/null 2>&1); r2=$?; wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
+  k=$(has first); own=$(cx $S stat -c %U /home/dev/sekivm-new </dev/null 2>&1); im2=$(image); n=$(nested $S $NESTED id -u); $lib/confined.sh $S; cf=$?; left=$(incus list "^$S-" -c n -f csv </dev/null)
+  [ $r = 0 ] && [ "$p1" = "$p0" ] && [ "$k1" = "/home/dev /work /root" ] && [ $r2 = 0 ] && [ $b = 0 ] && [ "$k" = "/home/dev /work" ] && [ "$own" = dev ] && [[ $im == sha256:* ]] && [ "$im2" = "$im" ] && [ "$n" = 0 ] \
+    && [ $cf = 0 ] && [ "$(eth0_is $S)" = "$was" ] && nosuid "$(work_opts $S)" && [ -z "$left" ] && [ "$(cpid $T)" = "$tp" ]
+  row container.new $? "a new $S is made while the one in use works on; from its next start it is the new one: /home, /work and docker's images are there, a file in the old root is not; confined, on its wire; $T untouched" "make $r ($o), init $p0 -> $p1, files before '$k1'; start $r2 ($o2), https $b; files '$k' (want /home/dev /work) of '$own'; nested image '$im' -> '$im2', runs: '$n'; confined $cf; eth0 '$(eth0_is $S)' (before '$was'); /work $(work_opts $S); left: '$left'; $T init $tp -> $(cpid $T)"
+
+  # one whose init ends at once, and one without an init: the one before runs again, with its root
+  put second; t=$(mktemp -d); mkdir -p "$t/a/rootfs/sbin" "$t/a/rootfs/etc" "$t/b/rootfs/etc"
+  mkdir "$t/a/rootfs/bin"; cx $S cat /bin/busybox </dev/null > "$t/a/rootfs/bin/sh"; printf '#!/bin/sh\nexit 1\n' > "$t/a/rootfs/sbin/init"; chmod 0755 "$t/a/rootfs/bin/sh" "$t/a/rootfs/sbin/init"
+  bad=; said=
+  for x in a b; do
+    printf 'architecture: %s\ncreation_date: 1\n' "$(uname -m)" > "$t/$x/metadata.yaml"; tar -C "$t/$x" -czf "$t/$x.tgz" metadata.yaml rootfs
+    incus image import "$t/$x.tgz" --alias sekivm-bad-$x </dev/null >/dev/null 2>&1
+    o=$($lib/ct-make.sh $S sekivm-bad-$x </dev/null 2>&1) || bad="$bad $x: make: $o;"
+    stop_ct $S; o=$($lib/ct-start.sh $S </dev/null 2>&1); r=$?; wait_for 60 reaches $S || bad="$bad $x: $S not on its wire;"
+    said="$said $x: ${o#ERROR: };"; left=$(incus list "^$S-" -c n -f csv </dev/null)
+    [ $r = 3 ] && [ "$(has second)" = "/home/dev /work /root" ] && [ -z "$left" ] || bad="$bad $x: exit $r (want 3), files '$(has second)', left '$left';"
+    incus image delete sekivm-bad-$x </dev/null >/dev/null 2>&1
+  done
+  rm -r "${t:?}"; cx $S rm -f /home/dev/sekivm-new /work/sekivm-new /root/sekivm-new </dev/null
+  [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
+  row container.back $? "a new $S whose init ends at once (a) and one without an init (b): the one before runs again on its wire with all its files, and the reason is given:$said" "$bad said:$said"
+}
 check_restarts() {
   was=$(eth0_is $S); f0=$(fwd_pid a); tp=$(cpid $T)
   # trusted works on meanwhile: git in a repository of its own, and its gateway's DNS
@@ -633,7 +664,7 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
+  restarts) check_work_size; check_restarts; check_new; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
 esac
 echo DONE
