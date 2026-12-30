@@ -575,6 +575,53 @@ check_new() {
   [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
   row container.back $? "a new $S whose init ends at once (a) and one without an init (b): the one before runs again on its wire with all its files, and the reason is given:$said" "$bad said:$said"
 }
+# ct-start.sh cut off after each of its steps, and two more swaps after that: one that does not work, so
+# the container in use has to come back, and one that does
+check_cut() {
+  lib=/usr/local/lib/sekivm; tp=$(cpid $T); t=$(mktemp -d -p /root); mkdir -p "$t/i/rootfs/etc" "$t/bin"
+  printf 'architecture: %s\ncreation_date: 1\n' "$(uname -m)" > "$t/i/metadata.yaml"; tar -C "$t/i" -czf "$t/i.tgz" metadata.yaml rootfs
+  incus image import "$t/i.tgz" --alias sekivm-bad </dev/null >/dev/null 2>&1
+  # incus, which kills the script that called it once it has done what SV_AT says
+  printf '#!/bin/bash\n%s "$@"; r=$?\ncase "$*" in "$SV_AT"*) kill -9 "$SV_PID" ;; esac\nexit $r\n' "$(command -v incus)" > "$t/bin/incus"; chmod 0755 "$t/bin/incus"
+  gen() { incus config get $S user.sv-gen </dev/null 2>/dev/null; }
+  # swap <image> <generation> [<killed after>]: the exit code of ct-start.sh
+  swap() {
+    $lib/ct-make.sh $S "$1" </dev/null >/dev/null 2>&1 || echo "make failed,"; incus config set $S-next user.sv-gen="$2" </dev/null
+    is_stopped $S || stop_ct $S
+    if [ -n "${3:-}" ]; then SV_AT=$3 PATH=$t/bin:$PATH bash -c 'export SV_PID=$$; exec /usr/local/lib/sekivm/ct-start.sh "$1"' sh $S </dev/null >/dev/null 2>&1; echo $?
+    else $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; echo $?; fi
+  }
+  bad=; n=0; r=$(swap sekivm-zone g0); [ "$r" = 0 ] && [ "$(gen)" = g0 ] || bad=" at first: $r, $(gen);"
+  for at in "rename $S $S-old:old" "rename $S-next $S:old" "start $S:new" "config set $S user.sekivm.good=true:new" "delete -f $S-old:new"; do
+    n=$((n + 1)); was=$(gen); x=$(swap sekivm-zone "n$n" "${at%:*}"); left=$(incus list "^$S" -c n -f csv </dev/null | one)
+    if [ "${at##*:}" = old ]; then use=$was; else use=n$n; fi
+    y=$(swap sekivm-bad b$n); g=$(gen); z=$(swap sekivm-zone "g$n"); h=$(gen); after=$(incus list "^$S" -c n -f csv </dev/null | one)
+    [ "$x" = 137 ] && [ "$y" = 3 ] && [ "$g" = "$use" ] && [ "$z" = 0 ] && [ "$h" = "g$n" ] && [ "$after" = "$S" ] \
+      || bad="$bad after '${at%:*}' ($x, left: $left): a bad one: $y, then '$g' (want 3, '$use'); a good one: $z, then '$h' (want 0, 'g$n'); there: $after;"
+  done
+  [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
+  row container.cut $? "the change to a new $S, killed after each of its $n steps: after a further new one that does not start the $S in use is back, and a further good one is taken; no other one is left" "$bad"
+
+  # what $S's root can leave to keep its own replacement from happening: read-only subvolumes, by the
+  # name that was once used for the copy, of all /home, and in its root
+  mkdir -p "$t/i/rootfs/home/sv-one" "$t/i/rootfs/sbin" "$t/i/rootfs/bin"; echo one > "$t/i/rootfs/home/sv-one/f"; cx $S cat /bin/busybox </dev/null > "$t/i/rootfs/bin/sh"
+  printf '#!/bin/sh\ntrap "exit 0" TERM PWR\nwhile :; do read -t 1 x < /dev/zero; done\n' > "$t/i/rootfs/sbin/init"; chmod 0755 "$t/i/rootfs/bin/sh" "$t/i/rootfs/sbin/init"; tar -C "$t/i" -czf "$t/i2.tgz" metadata.yaml rootfs
+  incus image import "$t/i2.tgz" --alias sekivm-home </dev/null >/dev/null 2>&1; H=/var/lib/incus/storage-pools/$S/custom/default_home; bad=
+  # the program is this VM's, the user is $S's root
+  in_ns() { nsenter -t "$(cpid $S)" -U -S 0 -G 0 btrfs "$@"; }
+  P=/proc/$(cpid $S)/root
+  for a in "$P/home" "$P/root"; do in_ns subvolume create "$a/sv-s" >/dev/null 2>&1 && echo x > "$a/sv-s/f" && in_ns subvolume snapshot -r "$a/sv-s" "$a/.sekivm-new" >/dev/null 2>&1 || bad="$bad no subvolume in $a;"; done
+  [ "$(btrfs property get -ts "$H/.sekivm-new" ro 2>/dev/null)" = ro=true ] || bad="$bad control: not read-only;"
+  $lib/ct-make.sh $S sekivm-home </dev/null >/dev/null 2>&1; stop_ct $S; o=$($lib/ct-start.sh $S </dev/null 2>&1); r=$?
+  [ $r = 0 ] && [ "$(cat "$H/sv-one/f" 2>/dev/null)" = one ] && [ "$(incus list "^$S" -c n -f csv </dev/null | one)" = "$S" ] || bad="$bad with .sekivm-new: $r, $o, home '$(cat "$H/sv-one/f" 2>&1)';"
+  rm -rf "${H:?}/sv-one"; btrfs property set -ts "$H" ro true; $lib/ct-make.sh $S sekivm-home </dev/null >/dev/null 2>&1; stop_ct $S; o=$($lib/ct-start.sh $S </dev/null 2>&1); r=$?
+  [ $r = 0 ] && [[ $o == *"/home/sv-one of the new $S is left out"* ]] || bad="$bad with all of /home read-only: $r, $o;"
+  btrfs property set -ts "$H" ro false; btrfs property set -ts "$H/.sekivm-new" ro false; btrfs subvolume delete "$H/.sekivm-new" "$H/sv-s" >/dev/null 2>&1
+  r=$(swap sekivm-zone last); wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
+  [ -z "$bad" ] && [ "$r" = 0 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
+  row container.home-blocked $? "read-only subvolumes that $S's root made, in the way of the copy into /home, in its root, and all of /home read-only: the new $S is taken each time; a home that cannot be copied is told ($o)" "$bad then our own: $r, https $b"
+  rm -rf "${H:?}/sv-one"; for a in bad home; do incus image delete sekivm-$a </dev/null >/dev/null 2>&1; done; rm -rf "${t:?}"
+}
 # nodes of this VM's disk, memory and console, as an image could bring them
 disk=$(findmnt -no SOURCE /); con=$(sed 's/.* //' /sys/class/tty/console/active 2>/dev/null)
 # shellcheck disable=SC2046 # two numbers
@@ -805,7 +852,7 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_new; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
+  restarts) check_work_size; check_restarts; check_new; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
 esac
 echo DONE
