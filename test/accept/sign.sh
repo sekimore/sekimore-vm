@@ -42,6 +42,8 @@ cd / && rm -rf "${d:?}"
 G
 }
 
+# what the zone's own gateway says then: a program that is not there fails too
+SI_NOT='commits are not signed in this zone'
 si_rows() {
   _r=$(svm down); _r=$(svm up); _c=$?; _rd=$(zn ready 110)
   si_rules "git_signing: true
@@ -54,11 +56,11 @@ si_rows() {
     && [[ $_g == "exit 0, Good \"git\" signature for accept@example.org with ED25519 key $SI_FP,"* ]] && [ "$_n1" = $((_n0 + 1)) ]
   row sign.sandbox "$(verdict_of $?)" "a commit in sandbox with a key that only the host's agent has: $_g; the host's log had $_n0 signatures, then $_n1; status: $_s; files: $_f; approve exit $_c1: $(printf '%s\n' "$SI_TEXT" | grep git_signing)"
   _g=$(si_commit trusted); _g2=$(si_commit trusted ask); _n2=$(si_log)
-  [[ $_g == 'exit 0, not signed, '* && $_g2 == 'exit 128, not signed, '* ]] && [ "$_n2" = "$_n1" ]
+  [[ $_g == 'exit 0, not signed, '* && $_g2 == 'exit 128, not signed, '*"$SI_NOT"* ]] && [ "$_n2" = "$_n1" ]
   row sign.trusted "$(verdict_of $?)" "trusted, whose rules cannot have it: a commit: $_g; one with sandbox's settings: $_g2; signatures in the host's log: $_n2"
 
   si_rules '' >/dev/null; _c=$?; _h=$(https $SB); _g=$(si_commit sandbox); _g2=$(si_commit sandbox ask); _n3=$(si_log)
-  [ $_c = 0 ] && ok23 "$_h" && [[ $_g == 'exit 0, not signed, '* && $_g2 == 'exit 128, not signed, '* ]] && [ "$_n3" = "$_n1" ]
+  [ $_c = 0 ] && ok23 "$_h" && [[ $_g == 'exit 0, not signed, '* && $_g2 == 'exit 128, not signed, '*"$SI_NOT"* ]] && [ "$_n3" = "$_n1" ]
   row sign.no-rule "$(verdict_of $?)" "rules without git_signing, in the same container: a commit: $_g; one with the settings of before: $_g2; it still reaches https://$ALLOW/: $_h; signatures in the host's log: $_n3; approve exit $_c"
 }
 # this agent with this one key, or no row is of any worth
