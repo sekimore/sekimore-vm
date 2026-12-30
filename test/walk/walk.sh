@@ -57,31 +57,32 @@ step tools '^all there$' 'sekimore-vm exec sandbox --root -- bash -s < $KIT/setu
 
 # 5. the rules for work: github.com closes
 yes_step approve.work "closes:" 'sekimore-vm approve demo --file $KIT/rules.yml'
-step open "200" "sekimore-vm exec sandbox -- curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://pypi.org/"
+step open "200" "sekimore-vm exec sandbox -- curl -sS -m 10 -o /dev/null -w '%{http_code}\n' https://pypi.org/"
 step closed "Could not resolve host" 'sekimore-vm exec sandbox -- curl -sS -m 10 https://github.com/' 6
 step trusted "200" "sekimore-vm exec trusted -- curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://github.com/"
 
 # 6. code in, build, docker
-step code.in '' 'cd $VM && git branch -f zone-base HEAD && git bundle create - zone-base | sekimore-vm exec sandbox -- sh -c "cat > /work/ws.bundle && git clone -q -b zone-base /work/ws.bundle /work/workspace"'
+step code.in '' "cd \$VM && git branch -f zone-base HEAD && git bundle create - zone-base | sekimore-vm exec sandbox -- sh -c 'cat > /work/ws.bundle && git clone -b zone-base /work/ws.bundle /work/workspace'"
 step build "test result: ok" 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && cargo test -p sekimore-vm-api -p sekimore-vm-approve 2>&1 | tail -n 30"'
 step python "ok" 'sekimore-vm exec sandbox -- bash -lc "uv run --no-project --with pyyaml python3 -c \"import yaml; print(\\\"ok\\\", yaml.__version__)\""'
 step docker "Hello from Docker" 'sekimore-vm exec sandbox -- docker run --rm hello-world'
 
 # 7. Claude Code is there; the sign-in is a person's
+step login.shell "dev" 'echo "cd /work/workspace; id -un; pwd" | sekimore-vm exec sandbox -- zsh -l'
 step claude.there "[0-9]+\.[0-9]+" 'sekimore-vm exec sandbox -- bash -lc "claude --version"'
 
 # 8. a commit out
 step commit '' 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && git switch -q -c try && echo walk > walk.txt && git add walk.txt && git -c user.name=walk -c user.email=walk@example.com commit -q -m walk"'
-step code.out "walk.txt" 'cd $VM && sekimore-vm exec sandbox -- git -C /work/workspace bundle create - zone-base..try > $W/try.bundle && git fetch -q $W/try.bundle try:zone/try && git log --stat zone-base..zone/try'
+step code.out "walk.txt" 'cd $VM && sekimore-vm exec sandbox -- git -C /work/workspace bundle create - zone-base..try > /tmp/try.bundle && git fetch /tmp/try.bundle try:zone/try && git log -p zone-base..zone/try'
 
 # stop, start again without a question, everything still there
 step down '' 'sekimore-vm down'
 step up.again "rules sandbox +demo .* in force" 'sekimore-vm up'
 step still.there "walk" 'sekimore-vm exec sandbox -- bash -lc "cat /work/workspace/walk.txt && rustc --version && claude --version"'
 step still.closed "Could not resolve host" 'sekimore-vm exec sandbox -- curl -sS -m 10 https://github.com/' 6
-step refused "github.com" "$PY \$VM/test/accept/ctl.py \$W/home/run/gw.sock 30 'sekimore-gw records tenant/sandbox/first | grep refused'"
+step refused "github.com" "python3 \$VM/test/accept/ctl.py \$W/home/run/gw.sock 30 'sekimore-gw records tenant/sandbox/first | grep refused'"
 step withdraw "both zones are closed" 'sekimore-vm approve demo --withdraw'
 step all.closed '' 'sekimore-vm exec sandbox -- curl -sS -m 10 https://pypi.org/' '6|28'
 step down.last '' 'sekimore-vm down'
-(cd "$REPO" && git branch -q -D zone-base zone/try); rm -f "$W/try.bundle"; rm -rf "${WORK:?}/home/approvals"
+(cd "$REPO" && git branch -q -D zone-base zone/try); rm -f "/tmp/try.bundle"; rm -rf "${WORK:?}/home/approvals"
 finish 0
