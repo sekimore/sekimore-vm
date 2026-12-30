@@ -25,6 +25,8 @@ use crate::watch::{Dirty, Watch};
 /// and gives no notice of those that follow until the system has written the pages back (Linux: 30
 /// seconds, and up to 5 more). Contents read before that are read once more after it.
 const MAPPED: Duration = Duration::from_secs(60);
+/// So many paths that are left out are counted.
+const LEFT_OUT: usize = 100_000;
 /// Directories a walk keeps open; deeper ones are opened again from the top.
 const OPEN_DIRS: usize = 32;
 pub(crate) const CHUNK: usize = 256 * 1024;
@@ -72,6 +74,7 @@ struct Found {
     hashes: HashMap<String, Hashed>,
     /// Which directory each one is.
     dirs: HashMap<String, (u64, u64)>,
+    left_out: Vec<String>,
 }
 
 /// The contents of one version of a file.
@@ -94,6 +97,23 @@ pub struct Staged {
     path: String,
     key: Key,
     expect: Option<Key>,
+}
+
+/// One that did not get its name. It is not removed by itself: as long as the note says that it was
+/// about to get there, its absence would mean that it did.
+struct Unnamed {
+    dir: Arc<Dir>,
+    tmp: String,
+}
+
+impl Staged {
+    fn unnamed(mut self) -> Unnamed {
+        self.file = None;
+        Unnamed {
+            dir: self.dir.clone(),
+            tmp: std::mem::take(&mut self.tmp),
+        }
+    }
 }
 
 impl Drop for Staged {
@@ -123,6 +143,8 @@ pub struct Tree {
     /// why. The latter are not looked into.
     entries: BTreeMap<String, Rec>,
     odd: Vec<(String, String)>,
+    /// What the rules leave out, but for what no person made by hand.
+    left_out: Vec<String>,
     /// The sha256 of every file of it, for as long as the file stays the same version.
     hashes: HashMap<String, Hashed>,
     dirs: HashMap<String, (u64, u64)>,
@@ -133,7 +155,7 @@ pub struct Tree {
     stale: bool,
     parent: Option<(String, Arc<Dir>)>,
     /// Received files that did not get their name.
-    failed: Vec<Staged>,
+    failed: Vec<Unnamed>,
     unsynced: HashMap<String, Arc<Dir>>,
 }
 
@@ -179,6 +201,7 @@ impl Tree {
             pruned: Instant::now(),
             entries: BTreeMap::new(),
             odd: Vec::new(),
+            left_out: Vec::new(),
             hashes: HashMap::new(),
             dirs: HashMap::new(),
             again: BTreeSet::new(),
@@ -187,6 +210,15 @@ impl Tree {
             failed: Vec::new(),
             unsynced: HashMap::new(),
         })
+    }
+
+    /// The names that the rules left out in the last scan, and how often each was there.
+    pub fn left_out(&self) -> BTreeMap<String, usize> {
+        let mut n = BTreeMap::new();
+        for p in &self.left_out {
+            *n.entry(split(p).1.to_owned()).or_default() += 1;
+        }
+        n
     }
 
     /// Whether `folder` still names the directory that is open.
@@ -321,6 +353,7 @@ impl Tree {
         d.gone.extend(self.entries.keys().filter(gone).cloned());
         (self.entries, self.odd, self.hashes, self.dirs) =
             (out.entries, out.odd, out.hashes, out.dirs);
+        self.left_out = out.left_out;
         Ok(d)
     }
 
@@ -458,6 +491,9 @@ impl Tree {
         self.odd
             .retain(|(p, _)| !listed.contains(split(p).0) && !above(p, &whole));
         self.odd.append(&mut out.odd);
+        self.left_out
+            .retain(|p| !listed.contains(split(p).0) && !above(p, &whole));
+        self.left_out.append(&mut out.left_out);
         self.hashes.extend(out.hashes);
         self.dirs.extend(out.dirs);
         let mut d = Delta {
@@ -571,6 +607,10 @@ impl Tree {
                 continue;
             }
             if exclude.name(&name) {
+                let told = !name.starts_with("._") && name != ".DS_Store";
+                if told && out.left_out.len() < LEFT_OUT {
+                    out.left_out.push(full(&name));
+                }
                 continue;
             }
             let path = full(&name);
@@ -778,10 +818,7 @@ impl Tree {
         if let Err(e) = ahead(&names) {
             let r = all(e.to_string());
             // it may have been noted all the same
-            self.failed.extend(staged.into_iter().map(|mut s| {
-                s.file = None;
-                s
-            }));
+            self.failed.extend(staged.into_iter().map(Staged::unnamed));
             return r;
         }
         staged
@@ -792,8 +829,7 @@ impl Tree {
                 let k = keep.get(i).copied().unwrap_or_default();
                 let r = f.map_err(Fail::Io).and_then(|()| self.install(&mut s, k));
                 if r.is_err() {
-                    s.file = None;
-                    self.failed.push(s);
+                    self.failed.push(s.unnamed());
                 }
                 r
             })
@@ -805,15 +841,17 @@ impl Tree {
     }
 
     /// Removes the received files that did not get their name: once that is noted, where
-    /// [`Tree::placed`] is used.
+    /// [`Tree::placed`] is used. Without this they stay, also when the process ends.
     pub fn clear_failed(&mut self) {
-        self.failed.clear();
+        self.failed
+            .drain(..)
+            .for_each(|s| drop(s.dir.remove_file(&s.tmp)));
     }
 
     /// Whether a file got its name before the process ended: then its temporary name is gone, or
     /// holds the version it took the place of. What the name holds would not tell, once somebody
     /// has edited it. To be asked before the next scan clears up. A file that did not get there
-    /// is removed; but where nothing has the name, it gets it now: without an exchange (Windows)
+    /// is one more for [`Tree::clear_failed`]; but where nothing has the name, it gets it now: without an exchange (Windows)
     /// the process may have ended between "the old one is away" and "the new one is there".
     pub fn placed(&mut self, path: &str, tmp: &str, key: Key) -> bool {
         let Key::File(sha, _) = key else { return false };
@@ -839,7 +877,10 @@ impl Tree {
                         self.unsynced.insert(split(path).0.to_owned(), dir);
                         return true;
                     }
-                    let _ = dir.remove_file(n);
+                    self.failed.push(Unnamed {
+                        dir,
+                        tmp: n.to_owned(),
+                    });
                     return false;
                 }
                 _ => return false,

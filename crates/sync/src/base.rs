@@ -36,6 +36,8 @@ enum Note {
     Host,
     /// Both sides have it; the VM's side wrote it.
     Vm,
+    /// Both sides have it; the VM's side wrote it over one that the host's side had.
+    VmOver,
     /// It is about to be written there.
     ToHost,
     ToVm,
@@ -66,6 +68,8 @@ pub struct Base {
     map: BTreeMap<String, Key>,
     /// Whose version is the VM's.
     vm: HashSet<String>,
+    /// Those of them that the host's side had before.
+    over: HashSet<String>,
     coming: BTreeMap<String, Coming>,
     pending: Vec<Line>,
     file: Option<File>,
@@ -97,6 +101,7 @@ impl Base {
             lost: false,
             map: BTreeMap::new(),
             vm: HashSet::new(),
+            over: HashSet::new(),
             coming: BTreeMap::new(),
             pending: Vec::new(),
             file: None,
@@ -113,6 +118,7 @@ impl Base {
                 std::fs::rename(path, path.with_extension("unreadable"))?;
                 b.map.clear();
                 b.vm.clear();
+                b.over.clear();
                 b.coming.clear();
                 (b.fresh, b.lost) = (true, true);
                 b.tree.clear();
@@ -147,7 +153,7 @@ impl Base {
             Note::ToHost => (Some(By::Vm), None),
             Note::Staged(tmp) => (Some(By::Vm), Some(tmp.clone())),
             Note::ToVm => (Some(By::Host), None),
-            Note::Host | Note::Vm | Note::Not => (None, None),
+            Note::Host | Note::Vm | Note::VmOver | Note::Not => (None, None),
         };
         if let Some(by) = by {
             self.coming.insert(p, Coming { key: k, by, staged });
@@ -157,10 +163,14 @@ impl Base {
         if note == Note::Not {
             return;
         }
-        if note == Note::Vm && k.is_some() {
+        let over = note == Note::VmOver || self.map.contains_key(&p) && self.persons(&p);
+        self.vm.remove(&p);
+        self.over.remove(&p);
+        if note != Note::Host && k.is_some() {
             self.vm.insert(p.clone());
-        } else {
-            self.vm.remove(&p);
+            if over {
+                self.over.insert(p.clone());
+            }
         }
         match k {
             Some(k) => drop(self.map.insert(p, k)),
@@ -183,6 +193,11 @@ impl Base {
         } else {
             By::Host
         }
+    }
+
+    /// Whether the host's side ever had it, whoever wrote the version of now.
+    pub fn persons(&self, p: &str) -> bool {
+        !self.vm.contains(p) || self.over.contains(p)
     }
 
     pub fn set(&mut self, p: &str, k: Option<Key>, by: By) {
@@ -234,6 +249,7 @@ impl Base {
         self.map.clear();
         self.coming.clear();
         self.vm.clear();
+        self.over.clear();
         self.tree = tree.to_owned();
         self.rewrite()
     }
@@ -284,6 +300,7 @@ impl Base {
         for (p, k) in &self.map {
             let note = match self.by(p) {
                 By::Host => Note::Host,
+                By::Vm if self.persons(p) => Note::VmOver,
                 By::Vm => Note::Vm,
             };
             serde_json::to_writer(&mut b, &(p, Some(k), note))?;
@@ -388,6 +405,37 @@ mod tests {
         b.settled();
         b.save().unwrap();
         assert!(!Base::open(&f).unwrap().0.fresh);
+    }
+
+    #[test]
+    fn what_the_person_had_is_known_when_the_vm_wrote_over_it() {
+        let d = TestDir::new();
+        let f = d.join("base");
+        let (mut b, _) = Base::open(&f).unwrap();
+        b.restart("t").unwrap();
+        for p in ["theirs", "again"] {
+            b.set(p, k("1"), By::Host);
+            b.set(p, k("2"), By::Vm);
+            b.set(p, k("3"), By::Vm);
+        }
+        b.set("again", None, By::Vm);
+        b.set("again", k("4"), By::Vm);
+        b.set("the-vms", k("1"), By::Vm);
+        b.set("the-vms", k("2"), By::Vm);
+        b.save().unwrap();
+        for rewritten in [false, true] {
+            if rewritten {
+                b.rewrite().unwrap();
+            }
+            let (b, _) = Base::open(&f).unwrap();
+            for (p, persons) in [("theirs", true), ("again", false), ("the-vms", false)] {
+                assert_eq!(
+                    (b.by(p), b.persons(p)),
+                    (By::Vm, persons),
+                    "{p} {rewritten}"
+                );
+            }
+        }
     }
 
     #[test]
