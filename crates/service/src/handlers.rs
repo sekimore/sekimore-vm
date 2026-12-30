@@ -3,7 +3,7 @@
 
 use sekimore_vm_api::{
     ErrorBody, PATH_DOWN, PATH_FOLDERS, PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS,
-    PATH_RESTART_GW, PATH_STATUS, PATH_UP,
+    PATH_READY, PATH_RESTART_GW, PATH_STATUS, PATH_UP,
 };
 use serde::Serialize;
 
@@ -42,7 +42,7 @@ fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let want = match path {
         PATH_STATUS => "GET",
-        PATH_UP | PATH_DOWN | PATH_FOLDERS | PATH_FOLDER_ANSWER | PATH_RESTART_GW
+        PATH_UP | PATH_READY | PATH_DOWN | PATH_FOLDERS | PATH_FOLDER_ANSWER | PATH_RESTART_GW
         | PATH_GATEWAY | PATH_GATEWAY_KEYS => "POST",
         _ => return error(404, format!("no such path: {path}")),
     };
@@ -52,6 +52,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
     match path {
         PATH_STATUS => answer(Ok(api.status())),
         PATH_UP => answer(api.up()),
+        PATH_READY => answer(Ok(api.ready())),
         PATH_RESTART_GW => answer(api.restart("gw")),
         PATH_FOLDERS => answer(api.folders()),
         PATH_FOLDER_ANSWER => with_body(body, |a| api.answer_folder(&a)),
@@ -90,6 +91,9 @@ mod tests {
             }],
             wires: vec![],
             folders: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         }
     }
 
@@ -101,6 +105,10 @@ mod tests {
         fn up(&self) -> Result<Status, ApiError> {
             self.calls.lock().unwrap().push("up");
             self.up.clone().map(|_| st(VmState::Running))
+        }
+        fn ready(&self) -> Status {
+            self.calls.lock().unwrap().push("ready");
+            st(VmState::Running)
         }
         fn down(&self) -> Result<Status, ApiError> {
             self.calls.lock().unwrap().push("down");

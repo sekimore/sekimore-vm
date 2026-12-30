@@ -30,9 +30,15 @@ impl Api for Daemon {
             vms: vec![],
             wires: vec![],
             folders: self.0.status(),
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         }
     }
     fn up(&self) -> Result<Status, ApiError> {
+        unimplemented!()
+    }
+    fn ready(&self) -> Status {
         unimplemented!()
     }
     fn down(&self) -> Result<Status, ApiError> {

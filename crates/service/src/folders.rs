@@ -5,7 +5,7 @@
 //! ```toml
 //! [projects.shop.folders.work]
 //! host = "~/sekimore/shop"
-//! options = { history = "5GiB" }         # of replaced and removed files; this is the default
+//! options = { history = "5G" }         # of replaced and removed files; this is the default
 //! ```
 
 use std::collections::BTreeMap;
@@ -25,6 +25,7 @@ use serde::Deserialize;
 
 use crate::config::Paths;
 use crate::host::{tolerate_closed, Deadline};
+use crate::sizes::parse_size;
 use crate::sock::Stream;
 use crate::sys;
 use crate::term::one_line;
@@ -91,18 +92,6 @@ pub fn valid_name(p: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn size(s: &str) -> Option<u64> {
-    let n = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let unit = match &s[n.len()..] {
-        "MiB" => 1 << 20,
-        "GiB" => 1 << 30,
-        "TiB" => 1u64 << 40,
-        _ => return None,
-    };
-    let n: u64 = n.trim_end().parse().ok()?;
-    n.checked_mul(unit).filter(|n| *n > 0)
-}
-
 /// The folders of a settings file. No file is none.
 pub fn settings(paths: &Paths) -> Result<Vec<Folder>, String> {
     let f = &paths.settings;
@@ -149,11 +138,11 @@ pub fn parse(text: &str, user: Option<&Path>) -> Result<Vec<Folder>, String> {
                 wrong.push("the only direction yet is two-way".into());
             }
             let history = match t.options.history.as_deref() {
-                None => Some(Options::default().history_max),
-                Some(s) => size(s),
+                None => Ok(Options::default().history_max),
+                Some(h) => parse_size("history", h).map(|mib| mib << 20),
             };
-            if history.is_none() {
-                wrong.push("history is a size such as 5GiB or 500MiB".into());
+            if let Err(e) = &history {
+                wrong.push(e.clone());
             }
             let host = match (host.strip_prefix('~'), user) {
                 (Some(rest), Some(u)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
