@@ -21,7 +21,10 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
+/// How often the guest shows that it is there ([`ToHost::ALIVE`]).
+pub const KEEPALIVE: Duration = Duration::from_secs(1);
 pub const MAGIC: [u8; 4] = *b"SKVM";
 pub const PROTOCOL: u32 = 1;
 /// The kind of stream asked for: a command or a shell in a container.
@@ -370,6 +373,12 @@ impl ToGuest {
 }
 
 impl ToHost {
+    /// Says nothing: the guest sends one each [`KEEPALIVE`], the host drops it. vfkit closes the
+    /// guest's end of a connection that the host closed only when a write from the guest fails (a
+    /// vsock of Virtualization.framework has no half-close), so without it a command that prints
+    /// nothing would outlive its client.
+    pub const ALIVE: ToHost = ToHost::Taken(0);
+
     pub fn write<W: Write>(&self, w: &mut W) -> io::Result<()> {
         w.write_all(&match self {
             ToHost::Started => record(b's', b""),

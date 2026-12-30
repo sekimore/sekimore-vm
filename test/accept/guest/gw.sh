@@ -9,6 +9,12 @@
 #   gw.sh image                    what the image holds: the package, no Docker, DNS upstream
 #   gw.sh systemd                  the unit as systemd runs it: state, restarts, seccomp, tenants
 #   gw.sh restart|reload           systemctl restart / reload, then what the service logged since
+#   gw.sh direct <name>            the gw VM itself, past the gateway: "gw VM ok" when it resolves the
+#                                  name and gets https from it
+#   gw.sh keep <tag> <name>, kept|unkeep <tag>   probe.py keep from the gw VM itself, in the background;
+#                                  what it printed
+#   gw.sh service                  the service's PID and restarts: the same when it ran on
+#   gw.sh own-rules                the image's own gateway.yml again, after `approve` wrote its own
 set -u
 one() { tr '\t\n' '  ' | sed 's/  */ /g; s/ $//'; }
 ns() { echo "gwt-$1"; }
@@ -68,6 +74,21 @@ case ${1:-} in
     lines=$(journalctl -u sekimore-gw --since "$since" -o cat --no-pager | grep -E 'tenant .* up|ready mode=|reloaded|refused|failed' | sed 's/ready mode=[^ ]* /ready /' | one)
     echo "active=$(systemctl is-active sekimore-gw) nrestarts=$(systemctl show -P NRestarts sekimore-gw) log=[$lines]"
     ;;
+  direct)
+    o=$(curl -sS -o /dev/null --connect-timeout 4 -m 10 "https://$2/" 2>&1) && echo 'gw VM ok' || echo "gw VM: $(echo "$o" | one | cut -c1-120)"
+    ;;
+  keep)
+    rm -f "/run/sekivm-keep-$2"
+    systemd-run --quiet --collect --unit="sekivm-keep-$2" -p "StandardOutput=file:/run/sekivm-keep-$2" python3 "$(dirname "$0")/probe.py" keep "$3" 443 --sni "$3" 2>&1 && echo keeping
+    ;;
+  kept) one < "/run/sekivm-keep-$2" 2>&1; echo ;;
+  unkeep) systemctl stop "sekivm-keep-$2" >/dev/null 2>&1; echo ok ;;
+  service) echo "pid $(systemctl show -P MainPID sekimore-gw) restarts $(systemctl show -P NRestarts sekimore-gw)" ;;
+  own-rules)
+    # the copy it was provisioned from; nothing else writes there
+    if cmp -s /opt/sekivm/image/gateway.yml /etc/sekimore-gw/gateway.yml; then echo 'ok, as it was'
+    else install -m 0644 /opt/sekivm/image/gateway.yml /etc/sekimore-gw/gateway.yml && systemctl restart sekimore-gw && echo 'ok, put back'; fi
+    ;;
   *)
-    echo "usage: gw.sh ctr|ctrs|neigh|ip4|ip6|sysctls|listeners|wires|image|systemd|restart|reload ..." >&2; exit 2 ;;
+    echo "usage: gw.sh direct|keep|kept|unkeep|service|own-rules|ctr|ctrs|neigh|ip4|ip6|sysctls|listeners|wires|image|systemd|restart|reload ..." >&2; exit 2 ;;
 esac
