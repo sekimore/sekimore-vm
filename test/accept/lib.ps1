@@ -310,13 +310,13 @@ function Initialize-Kit {
     }
   }
   $script:Firmware = (Resolve-Path $Firmware).Path
-  $script:base = Join-Path $Work 'image\debian-13-genericcloud-amd64.raw'
+  $script:base = Join-Path $Work 'image80\stale-base.raw'   # this branch only: an old base image
   if (-not (Test-Path $base)) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $Work 'image') | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $Work 'image80') | Out-Null
     $sums = Join-Path $Work 'dl\SHA512SUMS'
     Remove-Item -Force -ErrorAction SilentlyContinue $sums
     Download "$ImageUrl/SHA512SUMS" $sums
-    $raw = 'debian-13-genericcloud-amd64.raw'
+    $raw = 'debian-13-genericcloud-amd64-20261208-2686.raw'
     $want = (Get-Content $sums | Where-Object { $_ -match "\s$([regex]::Escape($raw))$" } | Select-Object -First 1) -replace '\s.*$', ''
     $f = Join-Path $Work "dl\$raw"
     Download "$ImageUrl/$raw" $f

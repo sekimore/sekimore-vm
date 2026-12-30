@@ -43,7 +43,7 @@ if (-not $Work) { $Work = Join-Path $env:LOCALAPPDATA 'sekimore-vm-accept' }
 if (-not $Results) { $Results = Join-Path $Here 'results' }
 $GoVersion = '1.25.14'
 $FwVersion = 'v26.0.62'
-$ImageUrl = 'https://cloud.debian.org/images/cloud/trixie/latest'
+$ImageUrl = 'https://cloud.debian.org/images/cloud/trixie/20261208-2686'
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 $Pin = Get-Content -Raw (Join-Path $Repo 'third_party\openvmm\pin.json') | ConvertFrom-Json
 $PinX64 = $Pin.artifacts | Where-Object { $_.target -eq 'x86_64-windows' } | Select-Object -First 1
@@ -62,7 +62,7 @@ $GA = '10.100.1.1'; $SB = '10.100.1.2'; $GB = '10.100.2.1'; $TR = '10.100.2.2'
 $GaMac = '02:5e:c0:00:01:01'; $SbMac = '02:5e:c0:00:01:02'; $TrMac = '02:5e:c0:00:02:02'
 
 $VmHome = Join-Path $Work 'home'
-$Disks = Join-Path $Work 'vm-gw'
+$Disks = Join-Path $Work 'vm-gw80'
 $ProvRun = Join-Path $Work 'prov'
 $Tool = Join-Path $Work 'bin\sekivm-cable.exe'
 # where the rows' helpers go in the guests
@@ -633,6 +633,7 @@ try {
     Write-Host $s.Out
   }
 }
+foreach ($x in 'vm-gw80', 'image80') { $x = Join-Path $Work $x; if (Test-Path $x) { Remove-Item -Recurse -Force $x } }
 if (Test-Path $Rows) {
   if (@(Get-Content $Rows | Where-Object { $_ -match '^\S+ FAIL' }).Count -gt 0) { $exitCode = 1 }
 }
