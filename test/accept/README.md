@@ -254,7 +254,7 @@ Prerequisites, tools and environment variables are slice 1b's (`lib.sh` is what 
 The rows are slice 2's, by the same names. What differs:
 
 - `openvmm.pin` is `vfkit.pin`; `host.smart-app-control` is Windows' only.
-- Not here yet (Issue #79): `gw.boot.held`, `.mismatch`, `.uefi`, `.no-modules`, `gw.boot.time.*`, and those after a restart of the gw VM: `gw.restart.*`, `zones.wire.gw-restart`, `gw.systemd.boot`, `zones.a.after-restart`.
+- Not here yet (Issue #79): `gw.boot.held`, `.mismatch`, `.uefi`, `.no-modules`, `gw.boot.time.*`, and those after a restart of the gw VM: `gw.restart.*`, `zones.wire.gw-restart`, `gw.systemd.boot`, `zones.a.after-restart`, `gw.records.restart`.
 
 To start the two VMs by hand from those disks:
 
