@@ -54,6 +54,10 @@ pub trait Api: Send + Sync {
     fn up(&self) -> Result<Status, ApiError>;
     /// Waits until the containers can be used; one that cannot in time is in `not_ready`.
     fn ready(&self) -> Status;
+    /// Waits until every wire is connected at both ends; one that is not in time is in `not_ready`.
+    fn wires(&self) -> Status {
+        self.status()
+    }
     fn down(&self) -> Result<Status, ApiError>;
     /// Powers `vm` off when it runs and boots it again. The other VM and the relays keep
     /// running, so it needs them up.
@@ -324,12 +328,32 @@ impl<H: Host> Service<H> {
 
     /// Waits until every wire is connected at both ends, or `timing.wires`: what a zone sends before
     /// is lost, and a DNS query is not sent again for seconds. The wires that are not, each with why.
+    /// Without a VM or a relay there is nothing to wait for.
     fn wait_wires(&self) -> Vec<String> {
         let end = Instant::now() + self.timing.wires;
         loop {
-            let open: Vec<String> = {
-                let g = self.lock();
-                WIRES
+            let (open, vain): (Vec<String>, bool) = {
+                let mut g = self.lock();
+                if g.phase == Phase::Idle {
+                    for vm in g.vms.iter_mut() {
+                        let name = vm.name;
+                        vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
+                    }
+                }
+                let gone: Vec<String> = g
+                    .vms
+                    .iter()
+                    .filter(|v| v.state != VmState::Running)
+                    .map(|v| format!("the {} VM does not run", v.name))
+                    .collect();
+                if !gone.is_empty() {
+                    return gone;
+                }
+                let vain = g
+                    .relays
+                    .iter()
+                    .any(|r| !r.as_ref().is_some_and(|r| r.running()));
+                let open = WIRES
                     .iter()
                     .zip(&g.relays)
                     .filter_map(|(w, r)| {
@@ -346,9 +370,10 @@ impl<H: Host> Service<H> {
                             w.tenant, w.name
                         ))
                     })
-                    .collect()
+                    .collect();
+                (open, vain)
             };
-            if open.is_empty() || Instant::now() >= end {
+            if open.is_empty() || vain || Instant::now() >= end {
                 return open;
             }
             std::thread::sleep(self.timing.poll.min(Duration::from_millis(20)));
@@ -787,10 +812,17 @@ impl<H: Host> Api for Service<H> {
         self.when_ready()
     }
 
+    fn wires(&self) -> Status {
+        Status {
+            not_ready: self.wait_wires(),
+            ..self.status()
+        }
+    }
+
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
         drop(self.claim()?);
         let release = self.release_on_drop();
-        let r = self.restart_vm(vm).map(|()| self.wait_wires());
+        let r = self.restart_vm(vm);
         if let Err((true, e)) = &r {
             let mut g = self.lock();
             if let Some(v) = g.vms.iter_mut().find(|v| v.name == vm) {
@@ -802,11 +834,8 @@ impl<H: Host> Api for Service<H> {
             }
         }
         drop(release);
-        r.map(|not_ready| Status {
-            not_ready,
-            ..self.status()
-        })
-        .map_err(|(_, e)| ApiError::Failed(e))
+        r.map(|_| self.status())
+            .map_err(|(_, e)| ApiError::Failed(e))
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {

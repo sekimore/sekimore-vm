@@ -93,8 +93,8 @@ def cmd_first(a):
         s.settimeout(1.0)
         try:
             s.sendto(dns_query(a.name, 1), (a.server, 53))
-            s.recvfrom(4096)
-            return out(True, "query %d, %d ms" % (n, (time.monotonic() - t0) * 1000))
+            rcode, ips = dns_answers(s.recvfrom(4096)[0])
+            return out(rcode == 0 and bool(ips), "query %d, %d ms, rcode=%d" % (n, (time.monotonic() - t0) * 1000, rcode))
         except OSError:
             pass
         finally:

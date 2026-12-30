@@ -112,11 +112,12 @@ row rules.request "$(verdict_of $?)" "the project's file now asks for $DENIED, n
 
 # a wire may need some seconds to be connected again. Until then nothing gets through, and nothing more than allowed
 _r=$(svm restart gw); _c=$?; _t0=$(date +%s); _more=no; _n1=
-_f=$(zn "first $ALLOW" 40)
-[[ $_f == 'sandbox ok query 1, '*', trusted ok query 1, '* ]]
+_o=$(zn "first $ALLOW $TRUSTED_ONLY $DENIED $IP ${IP2:-$IP}" 60); _f=${_o%% | *}; _n="${_o#* | }, $(gw "direct $ALLOW" 30)"
+[ $_c = 0 ] && [[ $_f == 'sandbox ok query 1, '*', trusted ok query 1, '* ]]
 row rules.restart-gw.first "$(verdict_of $?)" "restart gw returns once both zones can use their network: the first DNS query of each is answered: $_f; exit $_c; in the gw VM, seconds after its boot: $(ex gw "journalctl -b -o short-monotonic --no-pager -u sekimore-gw -u sekivm-fwd@a -u sekivm-fwd@b | grep -E 'Started|connected' | cut -c1-150 | tail -n 8" 20)"
 for _i in $(seq 10); do
-  _n=$(ap_net); [ "$_n" = "$AP_YES" ] && break
+  [ "$_i" = 1 ] || _n=$(ap_net)
+  [ "$_n" = "$AP_YES" ] && break
   _n1=${_n1:-$_n}
   ap_has "$_n" "(sandbox ($TRUSTED_ONLY|$DENIED)|trusted $DENIED) (yes|odd)" && _more="$_n"
   [ $(( $(date +%s) - _t0 )) -lt 15 ] || break

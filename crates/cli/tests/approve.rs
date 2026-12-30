@@ -92,8 +92,8 @@ impl World {
         let vm = |n: &str| json!({"name": n, "state": "running", "ctl": true, "disk": "d", "console": "c"});
         match path {
             "/v1/status" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
-            "/v1/up" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
-            "/v1/ready" => {
+            "/v1/up" | "/v1/vms/gw/restart" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
+            "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
                 self.applied_at_ready = self.applied.len();
                 json!({"vms": [vm("gw"), vm("zone")], "wires": [], "not_ready": self.not_ready})
@@ -498,6 +498,30 @@ fn the_approved_copy_is_compared_with_the_keys_it_was_approved_with() {
     }
     // and are not signed for a file that has none of them
     assert_eq!(w.applied[2]["caller_keys"], json!([]));
+}
+
+/// A wire that is late keeps no zone closed: the rules are in force before the wait.
+#[test]
+fn restart_puts_the_rules_in_force_and_then_waits_for_the_wires() {
+    let h = Host::new("restart");
+    h.approve();
+    let before = h.applied();
+    h.world.lock().unwrap().not_ready = vec!["trusted has no network: wire b".into()];
+    let (code, out, err) = h.run(&["restart", "gw"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains(
+            "restart: trusted has no network: wire b. Run sekimore-vm up to wait once more"
+        ),
+        "{err}"
+    );
+    assert!(out.contains("in force"), "{out}");
+    let applied = h.applied();
+    assert!(applied > before);
+    assert_eq!(h.world.lock().unwrap().applied_at_ready, applied);
+    h.world.lock().unwrap().not_ready.clear();
+    let (code, out, err) = h.run(&["restart", "gw"]);
+    assert_eq!(code, 0, "{out}{err}");
 }
 
 #[test]

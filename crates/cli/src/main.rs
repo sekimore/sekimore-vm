@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
     ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_READY, PATH_RESTART_GW, PATH_STATUS,
-    PATH_UP,
+    PATH_UP, PATH_WIRES,
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
@@ -137,15 +137,40 @@ fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
     }
 }
 
-/// The gateway has just started or was running: the approved rules again, then the status. The
-/// VMs run also when the rules do not get there; the exit code says so.
-fn with_rules(cmd: &str, paths: &Paths, st: &Status, o: &Opts) -> ExitCode {
-    let r = approve::again(paths);
-    print(st, Some(&approve::look(paths, Some(st))), o);
-    match r {
+/// The gateway has just started or was running: the approved rules again, then the wait at `path`,
+/// then the status. The rules first: nobody in a container can delay them, and an interrupted wait
+/// leaves them in force. The VMs run also when the rules do not get there; the exit code says so.
+fn rules_then_wait(
+    cmd: &str,
+    paths: &Paths,
+    st: Status,
+    path: &str,
+    o: &Opts,
+) -> (ExitCode, Status) {
+    let rules = approve::again(paths);
+    // the daemon's limits: 20s for the wires, 180s for the containers
+    let (st, late) = match call(paths, "POST", path, Duration::from_secs(220)) {
+        Ok(Some(st)) => (st, None),
+        Ok(None) => (st, Some("the daemon went away".to_string())),
+        Err(e) => (st, Some(e)),
+    };
+    print(&st, Some(&approve::look(paths, Some(&st))), o);
+    let mut code = match rules {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(cmd, e),
+    };
+    if let Some(e) = late {
+        code = fail(
+            cmd,
+            format!("whether the zones can be used is not known: {e}"),
+        );
     }
+    (code, st)
+}
+
+/// Both VMs and both relays: what is missing may still come.
+fn all_run(st: &Status) -> bool {
+    st.vms.iter().all(|v| v.state == VmState::Running) && st.wires.iter().all(|w| w.relay)
 }
 
 /// What `status` shows when no daemon runs: everything stopped.
@@ -261,31 +286,18 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
     // shutdown
     match call(paths, "POST", PATH_UP, Duration::from_secs(660)) {
         Ok(Some(st)) => {
-            // the rules first: nobody in a container can delay them, and an interrupted wait
-            // leaves them in force
-            let rules = approve::again(paths);
-            let (st, late) = match call(paths, "POST", PATH_READY, Duration::from_secs(200)) {
-                Ok(Some(st)) => (st, None),
-                Ok(None) => (st, Some("the daemon went away".to_string())),
-                Err(e) => (st, Some(e)),
-            };
-            print(&st, Some(&approve::look(paths, Some(&st))), o);
-            let code = match rules {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fail("up", e),
-            };
-            if let Some(e) = late {
-                return fail("up", format!("the containers were not asked: {e}"));
-            }
+            let (code, st) = rules_then_wait("up", paths, st, PATH_READY, o);
             if st.not_ready.is_empty() {
                 return code;
             }
+            let but = st.not_ready.join("; ");
             fail(
                 "up",
-                format!(
-                    "the VMs run, but not all in them does: {}. Run up again to wait longer, or down and up",
-                    st.not_ready.join("; ")
-                ),
+                if all_run(&st) {
+                    format!("the VMs run, but not all in them does: {but}. Run up again to wait longer, or down and up")
+                } else {
+                    format!("{but}. Run up again")
+                },
             )
         }
         Ok(None) => fail("up", "the daemon went away"),
@@ -308,13 +320,18 @@ fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {
     // a poweroff (up to 60s), then a boot (up to 300s for the control channel)
     match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(420)) {
         Ok(Some(st)) => {
-            let code = with_rules("restart", paths, &st, o);
+            let (code, st) = rules_then_wait("restart", paths, st, PATH_WIRES, o);
             if st.not_ready.is_empty() {
                 return code;
             }
+            let but = st.not_ready.join("; ");
             fail(
                 "restart",
-                format!("the gw VM runs, but {}", st.not_ready.join("; ")),
+                if all_run(&st) {
+                    format!("{but}. Run sekimore-vm up to wait once more")
+                } else {
+                    format!("{but}. Run sekimore-vm up")
+                },
             )
         }
         Ok(None) => fail("restart", "no daemon runs: run up"),
