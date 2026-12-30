@@ -239,8 +239,10 @@ sekimore-vm logout github    # forgets it here, and says where to revoke it
 - One sign-in is enough for all projects. A project cannot start one, nor choose what it asks for.
 - The token is kept in the Keychain on macOS and in the Credential Manager on Windows (2560 bytes at
   most). There is none on Linux: it is in the daemon's memory until `down`.
-- macOS may ask once after each new build whether sekimore-vm may read it. Every program of your user
-  can read it from the Credential Manager.
+- macOS may ask once after each new build whether sekimore-vm may read it. After a no it asks again in
+  5 minutes at the earliest. Every program of your user can read it from the Credential Manager.
+- **Before you type the code, look at the page**: the app and what it asks for have to be what `login`
+  showed. If not, stop.
 - Revoked or expired: a zone's requests are refused, with the command to run. After two refusals within
   an hour a zone does not get that token until you sign in again, or until the hour is over.
 - `log/daemon.log` has when a token was given to which zone, at most one line a minute; never the token.
