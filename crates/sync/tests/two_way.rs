@@ -4,11 +4,10 @@ mod common;
 
 use std::fs;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::{opts, Pair};
 use sekimore_vm_sync::host::{Answer, Folder, Options, State, Status};
-use sekimore_vm_sync::testdir::TestDir;
 
 #[test]
 fn both_sides_at_first() {
@@ -1111,8 +1110,10 @@ fn a_junction_is_a_link() {
 #[cfg(unix)]
 #[test]
 fn the_agent_ends_after_a_host_that_left_without_a_word() {
+    use sekimore_vm_sync::testdir::TestDir;
     use sekimore_vm_sync::wire::{Conn, Msg, PROTOCOL};
     use std::os::unix::net::UnixStream;
+    use std::time::Instant;
     let through_vfkit = || {
         let ((host, h), (g, guest)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
         let (h2, g2) = (h.try_clone().unwrap(), g.try_clone().unwrap());
