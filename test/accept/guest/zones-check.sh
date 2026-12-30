@@ -433,28 +433,38 @@ check_work_size() {
   row work.size $? "/work from $was MiB back to the $want MiB of the image, its files kept: this run leaves the disk no larger" "$was -> $now MiB (want $want), ${d:-?} in $S; the containers' start $r; a file in it: '$k' (want $tok); $e"
 }
 
-# a pool filled by its own container, in a subvolume (its root's quota does not count that), with
-# data and then with small files (btrfs keeps those with its metadata)
-check_pool_full() {
-  ps=/usr/local/lib/sekivm/pool-spare.sh; unfill
+# check_full <step> <pool|root>: sandbox full by its own doing, stopped, and back by pool-spare.sh.
+# pool: in a subvolume, which its root's quota does not count. root: in its root, up to that quota, as
+# an ordinary build would. With data and then with small files, so that Incus finds no room either
+check_full() {
+  step=$1; ps=/usr/local/lib/sekivm/pool-spare.sh; unfill
   was=$(eth0_is $S); tp=$(cpid $T); $ps $S close >/dev/null 2>&1; echo kept | cx $S sh -c 'cat > /root/kept'
-  sv=$(subvol $S); o=$(fill $S /var/tmp/sv/fill 9216)
-  n=$(cx $S timeout 300 python3 -c 'import os
+  sv=256; if [ "$2" = pool ]; then sv=$(subvol $S); err="No space"; else cx $S mkdir -p /var/tmp/sv </dev/null; err="quota"; fi
+  o=$(fill $S /var/tmp/sv/fill 9216)
+  small() { cx $S timeout 300 python3 -c 'import os, sys
 n = 0
 try:
     while True:
-        f = os.open("/var/tmp/sv/s%d" % n, os.O_CREAT | os.O_WRONLY); os.write(f, b"x" * 1500); os.close(f); n += 1
-except OSError as e: print(n, "small files, then:", e.strerror)' </dev/null 2>&1 | tail -n 1)
-  stop_ct $S; s0=$?
-  e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?
-  if [ $r = 0 ]; then how="$S starts all the same"; else how="$S does not start ($(echo "$e" | head -n 1 | cut -c1-200))"; fi
+        f = os.open("/var/tmp/sv/%s%d" % (sys.argv[1], n), os.O_CREAT | os.O_WRONLY); os.write(f, b"x" * 1500); os.close(f); n += 1
+except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null 2>&1 | tail -n 1; }
+  n=$(small s); stop_ct $S; s0=$?
+  e=$(incus start $S </dev/null 2>&1); first=$?; r=$first
+  wait_for 15 is_stopped $S; st=$?
   po=$($ps $S open 2>&1); r2=$?
-  [ $r = 0 ] || { e=$(incus start $S </dev/null 2>&1); r=$?; }
+  for _ in 1 2 3 4 5; do [ $r = 0 ] && break; e2=$(incus start $S </dev/null 2>&1); r=$?; [ $r = 0 ] || sleep 2; done
   wait_for 60 reaches $S; b=$?
-  cx $S rm -rf /var/tmp/sv </dev/null; d=$?; pc=$($ps $S close 2>&1); r3=$?; v=$(writes $S); k=$(cx $S cat /root/kept </dev/null 2>&1)
+  # what was lent, full as well: it is not taken back under the container
+  o2=$(fill $S /var/tmp/sv/fill2 9216); g2=$(mib $S /var/tmp/sv/fill2); pn=$($ps $S close 2>&1); rn=$?; pid=$(cpid $S)
+  [ $r2 = 0 ] && [ $b = 0 ] && [ "$g2" -gt 0 ] && [ -n "$o2" ] && [ $rn = 1 ] && [[ $pn == *"still needs"* ]] && [ "${pid:-0}" -gt 0 ]
+  row "$step.close-in-use" $? "$S wrote $g2 MiB of what was lent, then: $o2; close is refused, and $S runs on: $pn" "open $r2, https $b, wrote $g2 MiB: '$o2'; close: exit $rn (want 1), $pn; init $pid"
+  # the files first: at a quota btrfs does not remove a subvolume
+  cx $S sh -c 'rm -rf /var/tmp/sv/*; rm -rf /var/tmp/sv' </dev/null; d=$?; pc=$($ps $S close 2>&1); r3=$?; v=$(writes $S); k=$(cx $S cat /root/kept </dev/null 2>&1)
   incus restart $S --timeout 30 </dev/null >/dev/null 2>&1; r4=$?; wait_for 60 reaches $S; b2=$?
-  [ "$sv" = 256 ] && [[ $o == *[Ss]pace* && $n == *"No space"* ]] && [ $s0 = 0 ] && [ $r2$r$b$d$r3$r4$b2 = 0000000 ] && [ "$v" = ok ] && [ "$k" = kept ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
-  row restart.pool-full $? "$S filled its own pool ($o; $n) and stopped: $how. From the VM: $po. Then it runs on its wire, deletes the files, and: $pc; it writes and restarts as before, its files kept; $T untouched" "subvolume '$sv'; full: '$o'; '$n'; stop $s0; $how (stopped: $st); open: $po ($r2); start $r $(echo "$e" | tail -n 1 | cut -c1-200), https $b; rm $d; close: $pc ($r3); writes: $v; kept: '$k'; restart $r4, https $b2; eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
+  detail="subvolume '$sv'; full: '$o'; '$n' (want $err); stop $s0; first start $first $(echo "$e" | head -n 1 | cut -c1-200), stopped: $st; open: $po ($r2); start $r $(echo "${e2:-}" | tail -n 1 | cut -c1-200), https $b; rm $d; close: $pc ($r3); writes: $v; kept: '$k'; restart $r4, https $b2; eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
+  if ! { [ "$sv" = 256 ] && [[ $o == *"$err"* && $n == *"$err"* ]] && [ $s0 = 0 ] && [ $r2$r$b$d$r3$r4$b2 = 0000000 ] && [ "$v" = ok ] && [ "$k" = kept ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]; }; then
+    res "$step" FAIL "$detail"
+  elif [ $first = 0 ]; then res "$step" INFO "$S started although its $2 was full, so this run does not show the recovery: $detail"
+  else res "$step" PASS "$S filled its $2 ($o; $n) and stopped, and does not start ($(echo "$e" | head -n 1 | cut -c1-200)). From the VM: $po. Then it runs on its wire, deletes the files, and: $pc; it writes and restarts as before, its files kept; $T untouched"; fi
   unfill
 }
 
@@ -490,6 +500,15 @@ lxc.apparmor.profile = unconfined" </dev/null
   stop_ct $S; incus config set $S raw.lxc="$raw
 lxc.seccomp.profile =" </dev/null
   refused restart.no-seccomp "$S set to run without a seccomp filter" "*no seccomp filter (mode 0;*" back
+  # the config names the right profile, and it is gone by the time the hook looks: an earlier hook
+  # unloads it (LXC has set it for the init by then, so LXC itself has nothing to say)
+  mkdir -p /usr/local/lib/sekivm-test
+  printf '#!/bin/sh\nsed -n "s/^\\(incus-%s_<[^ ]*>\\) (enforce)\$/\\1/p" /sys/kernel/security/apparmor/profiles | tr -d "\\n" > /sys/kernel/security/apparmor/.remove\n' $S > /usr/local/lib/sekivm-test/unload.sh
+  chmod 0755 /usr/local/lib/sekivm-test/unload.sh
+  stop_ct $S; incus config set $S raw.lxc="lxc.hook.start-host = /usr/local/lib/sekivm-test/unload.sh
+$raw" </dev/null
+  refused restart.profile-gone "$S's own profile in the config, but unloaded" "*AppArmor profile incus-${S}_<*is not loaded and enforced*" back
+  rm -rf /usr/local/lib/sekivm-test
   # an incusd that finds no AppArmor (its own switch for that): it loads no profile and only warns
   stop_ct $S; mkdir -p /run/systemd/system/incus.service.d
   printf '[Service]\nEnvironment=INCUS_SECURITY_APPARMOR=false\n' > /run/systemd/system/incus.service.d/sekivm-test.conf
@@ -613,7 +632,7 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_unconfined; check_pool_full ;;
+  restarts) check_work_size; check_restarts; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
 esac
 echo DONE

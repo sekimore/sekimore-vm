@@ -192,24 +192,33 @@ EOF
 cat > /usr/local/lib/sekivm/pool-spare.sh <<'EOF'
 #!/bin/bash
 # pool-spare.sh <container> open|close: the part of its pool that the container does not get.
-# open: lends it, so that a container whose pool is full starts again and files can be deleted in it.
-# close: takes it back; fails while the container still needs it.
+# open: lends it, and lets its root grow by as much, so that a container whose pool or root is full
+# starts again and files can be deleted in it. close: takes both back; fails while they are needed.
+# The root's size stays as it is in Incus's config; only btrfs's limit moves, which Incus sets
+# when the config changes and not at a start.
 set -eu
 c=${1:-} img=/var/lib/incus/disks/${1:-}.img pool=/var/lib/incus/storage-pools/${1:-}
 case $c:${2:-} in *[!a-z:]*|:*) false ;; *:open|*:close) [ -f "$img" ] ;; *) false ;; esac || { echo "usage: pool-spare.sh sandbox|trusted open|close" >&2; exit 2; }
 . /etc/sekivm/disk.env
 exec 9< "$img"; flock 9
-size=$(stat -c %s "$img")
+size=$(stat -c %s "$img") root=$pool/containers/$c
+limit=$(incus config device get "$c" root size </dev/null); limit=$(numfmt --from=iec-i "${limit%B}")
 if [ "$2" = open ]; then
   o=$(btrfs filesystem resize max "$pool" 2>&1) || { echo "$c's pool not opened: $o" >&2; exit 1; }
-  echo "$c's pool: all of its $((size / 1048576)) MiB; close it when files are deleted"
+  o=$(btrfs qgroup limit "$((limit + SPARE_MIB * 1048576))" "$root" 2>&1) || { echo "$c's root not opened: $o" >&2; exit 1; }
+  echo "$c's pool: all of its $((size / 1048576)) MiB, its root up to $((limit / 1048576 + SPARE_MIB)) MiB; close it when files are deleted"
   exit
 fi
 # deleted files give their space back a little later
 for _ in 1 2 3 4 5 6; do
   btrfs filesystem sync "$pool" >/dev/null
-  if o=$(btrfs filesystem resize "$((size - SPARE_MIB * 1048576))" "$pool" 2>&1); then
-    echo "$c's pool: $((size / 1048576 - SPARE_MIB)) MiB, $SPARE_MIB MiB kept back"
+  # btrfs would take a limit below what is used, and the container could write nothing at all
+  used=$(btrfs qgroup show --sync -f --raw "$root" | awk '$1 ~ /^[0-9]+\// { print $2; exit }')
+  if [ "${used:-$limit}" -ge "$limit" ]; then
+    o="ERROR: its root holds $((${used:-0} / 1048576)) MiB, of $((limit / 1048576)) without them"
+  elif o=$(btrfs filesystem resize "$((size - SPARE_MIB * 1048576))" "$pool" 2>&1); then
+    btrfs qgroup limit "$limit" "$root"
+    echo "$c's pool: $((size / 1048576 - SPARE_MIB)) MiB, $SPARE_MIB MiB kept back; its root up to $((limit / 1048576)) MiB"
     exit
   fi
   sleep 5

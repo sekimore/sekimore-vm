@@ -74,13 +74,26 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   | the VM | the rest, at least 2 GiB | Incus, logs, the guest agent |
 
   `/usr/local/lib/sekivm/work-grow.sh <MiB>` in the VM makes `/work` larger while the containers run, as far as the reserve allows. It cannot shrink. The rows grow it, then set it back with both containers stopped, so a run leaves the disk no larger.
-- A container that filled its own pool may not start again: Incus writes there at each start. From the VM:
+- A container that filled its root (3 GiB) or its own pool does not start again: Incus writes there at each start. From the VM:
 
   ```
-  /usr/local/lib/sekivm/pool-spare.sh sandbox open    # lends it the 256 MiB kept back
+  /usr/local/lib/sekivm/pool-spare.sh sandbox open    # lends it the 256 MiB kept back, for the pool and the root
   incus start sandbox                                 # then delete files in it
   /usr/local/lib/sekivm/pool-spare.sh sandbox close   # takes them back; fails while they are needed
   ```
+
+  If it filled those as well, the last resort is a larger pool, as far as the VM's disk allows. A pool does not shrink again:
+
+  ```
+  incus stop -f sandbox
+  /usr/local/lib/sekivm/disk-room.sh 1024             # is there room for 1 GiB more?
+  incus storage set sandbox size=5120MiB
+  incus config device set sandbox root size=4GiB      # when it is the root that is full
+  incus start sandbox                                 # then delete files in it
+  /usr/local/lib/sekivm/pool-spare.sh sandbox close
+  ```
+
+  `incus storage set <pool> size=` always hands the container the whole pool, the part kept back too: run `close` after it, whatever it was for.
 - The two provisioning boots run together. The zone VM's takes 2 to 5 minutes. The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size. The first gw provisioning takes about 10 minutes more than slice 1's (the build).
 - The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
@@ -112,9 +125,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither, and `incus exec` works again (`restart.incusd.exec`: after the failure above too) |
 | `zones.restart.tainted.<c>` | the container's root names its eth0 like the other wire, sets an alias, MTU, address and queue, and powers off: the other container restarts on its wire, and this one starts with none of it |
 | `zones.restart.reboot` | `reboot` by root in sandbox: a new init, confined, on its wire, with dockerd; trusted untouched |
-| `zones.restart.unconfined`, `zones.restart.no-seccomp`, `zones.restart.no-profile` | sandbox set to run without its AppArmor profile, without a seccomp filter, or under an incusd that loads no profile: `incus start` fails and the hook says why; as it was before, it runs again (the control) |
+| `zones.restart.unconfined`, `zones.restart.no-seccomp`, `zones.restart.no-profile`, `zones.restart.profile-gone` | sandbox set to run without its AppArmor profile, without a seccomp filter, under an incusd that loads no profile, or with its own profile named but no longer loaded: `incus start` fails and the hook says why; as it was before, it runs again (the control) |
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
-| `zones.restart.pool-full` | sandbox filled its own pool with data and small files and stopped: it runs again after `pool-spare.sh open` (the detail says whether it started without), deletes them, and the spare goes back; its other files kept, trusted untouched |
+| `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
+| `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on |
 | `gw.restart.<n>`, `gw.restart.time` | INFO: from the gw VM's poweroff until sandbox reaches the allowed host again, with the parts (openvmm exit, boot until the control channel, the rest); the median over `-RestartRounds` (3). Target about 5 s |
 | `relay.bad-frames`, `down` | no malformed frame; after `down` nothing is left |
 
