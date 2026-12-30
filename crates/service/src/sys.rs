@@ -32,7 +32,8 @@ pub fn join_kill_on_close_job() -> io::Result<()> {
     win::join_kill_on_close_job()
 }
 
-/// Unix has no job objects; the daemon there is for development only.
+/// Unix has no job objects: there each VMM process runs under a guard that ends it when the
+/// daemon dies (`sekimore_vm_vmm::guard`).
 #[cfg(not(windows))]
 pub fn join_kill_on_close_job() -> io::Result<()> {
     Ok(())

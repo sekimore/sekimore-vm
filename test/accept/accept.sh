@@ -494,7 +494,8 @@ row relay.bad-frames $_res "malformed frames on both wires: ${_bf:-?}"
 row relay.counters INFO "$(echo "$ST" | json_get "'; '.join('wire %s: gw>zone %d zone>gw %d frames, dropped %d %d' % (w['name'], w['frames'][0], w['frames'][1], w['dropped'][0], w['dropped'][1]) for w in s['wires'])")"
 
 # --- down.clean: nothing left after down, disks kept, a second up works -------------------------
-BEFORE=$(ours)
+# the daemon by its pid too: its path may be spelled differently from $SVM
+BEFORE=$( { ours; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
 _nb=$(echo $BEFORE | wc -w | tr -d ' ')
 _r=$(svm down); _c=$?
 # shellcheck disable=SC2086 # the pids
@@ -518,7 +519,7 @@ fi
 # --- daemon.crash: SIGKILL to the daemon alone takes vfkit and gvproxy with it; up rebuilds ------
 DPID=$(status_json | json_get "s['daemon']['pid']")
 if [ -n "$DPID" ]; then
-  KIDS=$(ours | tr ' ' '\n' | grep -vx "$DPID" | tr '\n' ' ')
+  KIDS=$(ours | tr ' ' '\n' | grep . | grep -vx "$DPID" | tr '\n' ' ')
   _nk=$(echo $KIDS | wc -w | tr -d ' ')
   kill -9 "$DPID"
   # shellcheck disable=SC2086 # the pids
