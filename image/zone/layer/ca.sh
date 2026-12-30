@@ -23,9 +23,15 @@ if command -v update-ca-trust >/dev/null; then to=/etc/pki/ca-trust/source/ancho
 elif command -v update-ca-certificates >/dev/null; then to=/usr/local/share/ca-certificates update=update-ca-certificates
 else to='' update=''; fi
 if [ -n "$update" ]; then
-  ours=$to/sekimore-gw.crt
-  if [ -n "$cert" ] || [ -e $ours ]; then
-    if [ -n "$cert" ]; then $bb mkdir -p $to && $bb cp $cert $ours; else $bb rm -f $ours; fi || r=1
+  # a name of its own for each: under one that is there already, update-ca-certificates makes no new link
+  # by hash, and who looks in the folder and not in the one file (OpenSSL, Python) does not find it
+  ours='' was=''
+  [ -z "$cert" ] || ours=$to/sekimore-gw-$($bb md5sum $cert | $bb cut -c1-8).crt
+  for f in $to/sekimore-gw*.crt; do
+    if [ -e "$f" ] && [ "$f" != "$ours" ]; then was=1; $bb rm -f "$f" || r=1; fi
+  done
+  if [ -n "$cert$was" ]; then
+    [ -z "$cert" ] || { $bb mkdir -p $to && $bb cp $cert $ours; } || r=1
     $update >/dev/null 2>&1 || { echo "ca.sh: $update failed" >&2; r=1; }
   fi
 elif [ -n "$cert" ] || $bb grep -qs '^# sekimore: begin' $bundle; then

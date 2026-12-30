@@ -18,6 +18,8 @@ use crate::enter::{EnterError, Zone, MAGIC, PROTOCOL};
 
 /// The kind of stream, beside [`crate::enter::KIND_EXEC`].
 pub const KIND_FILES: u8 = 2;
+/// The variables too are a file in the folder, for what the container starts itself.
+pub const ENV_FILE: &str = "env";
 /// Most files, and most bytes of all of them.
 pub const FILES_MAX: usize = 16;
 pub const BYTES_MAX: usize = 16 << 20;
@@ -69,7 +71,8 @@ impl Set {
         if self.files.len() > FILES_MAX {
             return Err("too many files");
         }
-        if !self.files.iter().all(|f| valid_name(&f.name)) {
+        let allowed = |n: &str| valid_name(n) && n != ENV_FILE;
+        if !self.files.iter().all(|f| allowed(&f.name)) {
             return Err("a file's name that is not allowed");
         }
         if twice(self.files.iter().map(|f| f.name.as_str()).collect()) {
@@ -301,6 +304,7 @@ mod tests {
             "../x",
             "/etc/passwd",
             "a/b",
+            "env",
             ".now",
             "-rf",
             "a b",

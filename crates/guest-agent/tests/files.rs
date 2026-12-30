@@ -121,6 +121,7 @@ fn each_zone_has_its_own_and_a_new_set_replaces_all() {
         vm.seen("sandbox"),
         [
             row("ca.crt", 0o444, "one"),
+            row("env", 0o444, "A=1 = 2\nB=\n"),
             row("old", 0o444, "x"),
             row("sekimore", 0o555, "p1")
         ]
@@ -147,7 +148,11 @@ fn each_zone_has_its_own_and_a_new_set_replaces_all() {
     }
     assert_eq!(
         vm.seen("sandbox"),
-        [row("ca.crt", 0o444, "two4"), row("new", 0o444, "n")]
+        [
+            row("ca.crt", 0o444, "two4"),
+            row("env", 0o444, "A=3\n"),
+            row("new", 0o444, "n")
+        ]
     );
     assert_eq!(vm.read("gateway/sandbox.env").unwrap(), "A=3\n");
     let mut was = String::new();
@@ -235,7 +240,10 @@ fn what_is_refused_changes_nothing() {
         failed(vm.hand(&b).unwrap(), "not allowed");
     }
     failed(vm.hand(&bytes[..bytes.len() - 1]).unwrap(), "cut short");
-    assert_eq!(vm.seen("sandbox"), [row("ca.crt", 0o444, "good")]);
+    assert_eq!(
+        vm.seen("sandbox"),
+        [row("ca.crt", 0o444, "good"), row("env", 0o444, "A=1\n")]
+    );
     assert_eq!(vm.read("calls").unwrap(), "sandbox\n");
     let left: Vec<PathBuf> = fs::read_dir(&vm.dir)
         .unwrap()

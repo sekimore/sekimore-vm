@@ -19,6 +19,9 @@
 #     any image; used from the next start, ct-start.sh) has them again
 #   - a container made from another Linux gets an init and docker of ours from the app layer
 #     (layer.sh next to this, with its files in layer/), mounted read-only at /opt/sekimore
+#   - the files of its gateway (certificate, git settings, the program sekimore), read-only at
+#     /opt/sekimore/gateway: a folder of the VM's memory, one for each container, which the guest agent
+#     fills when the host hands them over; gateway-in.sh has the container use them
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
 # port and runs what the host asks for in the containers.
 # Disk: the pools and /work are loop files whose sizes, with a reserve for the VM, fit on the disk
@@ -166,6 +169,63 @@ systemctl enable --now srv-work.mount >/dev/null 2>&1 || fail "srv-work.mount: $
 case ,$(findmnt -no OPTIONS /srv/work), in *,nosuid,*nodev,*|*,nodev,*nosuid,*) ;; *) fail "/srv/work is not nosuid,nodev: $(findmnt -no OPTIONS /srv/work)" ;; esac
 rmdir /srv/work/lost+found 2>/dev/null
 chown 1000:1000 /srv/work
+
+# the gateway's files. In memory, so that a boot begins without old ones; a filesystem of its own, as
+# /run is noexec and one of the files is a program. Room for two sets of 16 MiB for each container
+cat > /etc/systemd/system/run-sekivm-gateway.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the gateway's files for the containers (their /opt/sekimore/gateway)
+Before=incus.service sekivm-agent.service
+
+[Mount]
+What=tmpfs
+Where=/run/sekivm/gateway
+Type=tmpfs
+Options=nosuid,nodev,mode=0755,size=72m
+
+[Install]
+WantedBy=local-fs.target
+EOF
+systemctl daemon-reload
+systemctl enable --now run-sekivm-gateway.mount >/dev/null 2>&1 || fail "run-sekivm-gateway.mount: $(systemctl status run-sekivm-gateway.mount --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+cat > /usr/local/lib/sekivm/gateway-in.sh <<'EOF'
+#!/bin/bash
+# gateway-in.sh <container>: has the container use what is in its /opt/sekimore/gateway now: the
+# certificate is trusted (ca.sh of the app layer, which also takes the one before out), git reads
+# its settings, and sekimore is a command. The guest agent runs it after each new set, ct-start.sh for
+# a container that was made since. Nothing to do for one that does not run.
+# It runs programs of the container, as the container's root: whoever calls it sets it a time.
+c=$1
+[ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ] || exit 0
+if incus config device get "$c" app source </dev/null >/dev/null 2>&1; then sh='/opt/sekimore/libexec/busybox sh'; else sh=sh; fi
+# shellcheck disable=SC2016 # expanded in the container
+in='
+g=/opt/sekimore/gateway to=/usr/local/bin/sekimore
+bb=/opt/sekimore/libexec/busybox; [ -x $bb ] || bb=busybox
+# its start makes /run new, and in one with the app layer trusts the certificate too
+if [ $bb = busybox ]; then systemctl is-system-running --wait >/dev/null 2>&1
+else n=0; until [ -e /run/sekimore/ca.crt ] || [ $n -ge 30 ]; do n=$((n + 1)); $bb sleep 1; done; fi
+r=0
+$bb sh -c "$1" ca.sh || { echo "the certificate is not trusted"; r=1; }
+# git passes over a file that is not there, so the line can stay
+if command -v git >/dev/null; then
+  git config --system --get-all include.path 2>/dev/null | $bb grep -qxF $g/gitconfig || git config --system --add include.path $g/gitconfig
+else
+  $bb grep -qsF $g/gitconfig /etc/gitconfig || printf "[include]\n\tpath = %s\n" $g/gitconfig >> /etc/gitconfig
+fi || { echo "git does not have its settings"; r=1; }
+is=$($bb readlink $to)
+if [ -e $g/sekimore ]; then
+  [ "$is" = $g/sekimore ] || { $bb mkdir -p ${to%/*} && $bb rm -f $to && $bb ln -s $g/sekimore $to; }
+else
+  [ "$is" != $g/sekimore ] || $bb rm -f $to
+fi || { echo "$to is not the program of the gateway"; r=1; }
+# services that start from now on get the variables of today (env, by a generator of the image)
+[ $bb != busybox ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }
+exit $r'
+# shellcheck disable=SC2086 # $sh is one word or two
+exec incus exec "$c" --cwd / -- $sh -c "$in" gateway-in "$(cat /opt/sekimore/ca.sh)" </dev/null 2>&1
+EOF
+chmod 0755 /usr/local/lib/sekivm/gateway-in.sh
 
 printf 'RESERVE_MIB=%s\nSPARE_MIB=%s\nWORK_MIB=%s\n' "$RESERVE_MIB" "$SPARE_MIB" "$WORK_MIB" > /etc/sekivm/disk.env
 cat > /usr/local/lib/sekivm/disk-room.sh <<'EOF'
@@ -385,6 +445,8 @@ if [ -n "$layer" ]; then
   quiet incus config device add "$new" app disk source=/opt/sekimore path=/opt/sekimore readonly=true
   init='lxc.init.cmd = /opt/sekimore/init'
 fi
+mkdir -p "/run/sekivm/gateway/$c"
+quiet incus config device add "$new" gateway disk source="/run/sekivm/gateway/$c" path=/opt/sekimore/gateway readonly=true
 vols=$(incus storage volume list "$c" type=custom -c n -f csv </dev/null) || fail "Incus does not list the volumes of $c"
 for v in home:/home docker:/var/lib/docker; do
   if ! grep -qx "${v%%:*}" <<<"$vols"; then
@@ -423,6 +485,7 @@ has() { grep -qx "$1" <<<"$all"; }
 look() { all=$(incus list -c n -f csv </dev/null) || fail "Incus does not answer"; }
 mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock 9
+mkdir -p "/run/sekivm/gateway/$c"
 look
 [ "$(incus list "^$c\$" -c s -f csv </dev/null)" != RUNNING ] || { echo "$c runs already; a new one waits until it is stopped"; exit 0; }
 if has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; then
@@ -456,7 +519,14 @@ up() {
   p=$(pid); sleep 5
   [ "${p:-0}" -gt 0 ] && [ "$(pid)" = "$p" ] || { say="its init ended within 5 s"; return 1; }
 }
+# a container made since the gateway's files came does not use them yet. After a boot there are none
+# until the host hands them over
+files_in() {
+  [ -L "/run/sekivm/gateway/$c/.now" ] || return 0
+  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || echo "$c runs, but not with its gateway's files: $say" >&2
+}
 if up; then
+  files_in
   if has "$c-old"; then run incus delete -f "$c-old" || echo "$c-old is not deleted: $say" >&2; echo "$c is the new one"; else echo "$c runs"; fi
   exit 0
 fi
@@ -465,6 +535,7 @@ why=$say
 { run incus delete -f "$c" && run incus rename "$c-old" "$c"; } || fail "the new $c does not start ($why), and the one before is not back: $say"
 look
 up || fail "the new $c does not start ($why), nor does the one before: $say"
+files_in
 echo "ERROR: the new $c does not start, the one before runs again: $why" >&2
 exit 3
 EOF

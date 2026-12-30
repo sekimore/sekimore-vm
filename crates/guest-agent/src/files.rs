@@ -6,7 +6,8 @@
 //! <root>/<zone>/.set-<n>/<name>    a set, never changed once it is in use
 //! <root>/<zone>/.now               a link to the set in use: one rename changes all files at once
 //! <root>/<zone>/<name>             a link to .now/<name>
-//! <root>/<zone>.env                NAME=value, a line for each; not in the container
+//! <root>/<zone>/env                NAME=value, a line for each: part of the set
+//! <root>/<zone>.env                the same for the agent, out of the container's reach
 //! ```
 
 use std::ffi::OsStr;
@@ -17,7 +18,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use sekimore_vm_proto::files::Set;
+use sekimore_vm_proto::files::{Set, ENV_FILE};
 
 use crate::Config;
 
@@ -87,37 +88,46 @@ fn place(set: &Set, root: &Path) -> io::Result<()> {
         .map(|e| e.map(|e| e.file_name()))
         .collect::<io::Result<_>>()?;
     let n = names.iter().filter_map(|n| number(n)).max().unwrap_or(0) + 1;
+    // the one in use stays when the next has its place: somebody may just have looked where a link
+    // leads. All others go first, also what a full disk left half made: the room is for two
+    for n in names.iter().filter(|n| number(n).is_some()) {
+        if before.as_deref() != Some(Path::new(n)) {
+            fs::remove_dir_all(dir.join(n))?;
+        }
+    }
     let new = format!(".set-{n}");
     folder(&dir.join(&new))?;
-    for f in &set.files {
-        let mode = if f.program { 0o555 } else { 0o444 };
-        write(&dir.join(&new).join(&f.name), mode, &f.bytes)?;
+    let env: String = set.env.iter().map(|(n, v)| format!("{n}={v}\n")).collect();
+    let mut files: Vec<(&str, u32, &[u8])> = set
+        .files
+        .iter()
+        .map(|f| (&*f.name, if f.program { 0o555 } else { 0o444 }, &*f.bytes))
+        .collect();
+    if !env.is_empty() {
+        files.push((ENV_FILE, 0o444, env.as_bytes()));
+    }
+    for (name, mode, bytes) in &files {
+        write(&dir.join(&new).join(name), *mode, bytes)?;
         // it leads nowhere until the next step, and never to half a file
-        if !names.iter().any(|n| *n == *f.name) {
-            link(&Path::new(NOW).join(&f.name), &dir.join(&f.name))?;
+        if !names.iter().any(|n| n == name) {
+            link(&Path::new(NOW).join(name), &dir.join(name))?;
         }
     }
     link(Path::new(&new), &dir.join(NOW))?;
     for n in &names {
-        let at = dir.join(n);
-        if number(n).is_some() {
-            // the one before stays: somebody may just have looked where a link leads
-            if before.as_deref() != Some(Path::new(n)) {
-                fs::remove_dir_all(at)?;
-            }
-        } else if n != NOW && !set.files.iter().any(|f| *n == *f.name) {
-            gone(fs::remove_file(at))?;
+        let used = n == NOW || files.iter().any(|f| n == f.0);
+        if number(n).is_none() && !used {
+            gone(fs::remove_file(dir.join(n)))?;
         }
     }
-    let env = root.join(format!("{}.env", set.zone.as_str()));
-    if set.env.is_empty() {
-        return gone(fs::remove_file(env));
+    let outside = root.join(format!("{}.env", set.zone.as_str()));
+    if env.is_empty() {
+        return gone(fs::remove_file(outside));
     }
-    let lines: String = set.env.iter().map(|(n, v)| format!("{n}={v}\n")).collect();
-    let new = env.with_extension("env.new");
+    let new = outside.with_extension("env.new");
     gone(fs::remove_file(&new))?;
-    write(&new, 0o644, lines.as_bytes())?;
-    fs::rename(new, env)
+    write(&new, 0o644, env.as_bytes())?;
+    fs::rename(new, outside)
 }
 
 /// Runs `<hook> <zone>`. What it says can come from the container: it is cut and has no control
