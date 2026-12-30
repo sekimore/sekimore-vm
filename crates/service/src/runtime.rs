@@ -262,7 +262,7 @@ impl<H: Host> Service<H> {
         for s in &specs {
             self.host.wait_free(s)?;
         }
-        let said = sizes.as_ref().and_then(|s| self.host.disk_note(s));
+        let said = self.host.disk_note();
         if let Some(s) = &sizes {
             self.host.fit_disk(s)?;
             let mut g = self.lock();
@@ -314,6 +314,7 @@ impl<H: Host> Service<H> {
             ));
         }
         let (is, mut notes) = sizes::applied(&want, &out);
+        let want = sizes::settled(&want, &is);
         if let Err(e) = self.host.remember(&want, &is) {
             notes.push(format!("the zone VM's sizes were not kept: {e}"));
         }

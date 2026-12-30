@@ -34,7 +34,7 @@ function Sz-Bad($s, $is) {
   return $bad
 }
 # the notes on sizes; one on the space this computer has left is not a fault
-function Sz-Notes($st) { return @($st.PSObject.Properties | Where-Object { $_.Name -eq 'notes' } | ForEach-Object { $_.Value } | Where-Object { $_ -and $_ -notmatch 'has only|up made it' }) }
+function Sz-Notes($st) { return @($st.PSObject.Properties | Where-Object { $_.Name -eq 'notes' } | ForEach-Object { $_.Value } | Where-Object { $_ -and $_ -notmatch 'has only' }) }
 # what the README promises of that disk and memory: work, sandbox's and trusted's disk, sandbox's and
 # trusted's memory (MiB). Worked out here, not asked of the program
 function Sz-Want([long]$d, [long]$m) {
@@ -91,14 +91,21 @@ try {
   $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $got -eq '20480 4096 4096 4096' -and $s.memory_mib -eq $def[0]
   Row 'sizes.keep' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the sizes gone from the settings: the disk (all, /work, sandbox, trusted) keeps 20480 4096 4096 4096, is $got; memory by default $($def[0]), is $($s.memory_mib); inside: $(Sz-Text $is)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); files: $kept; exit $($r.Code)$(if ($r.Code) { ": $($r.Out)" })"
   $null = Svm @('down')
+  # its record gone, too: the same, and `up` says what to write
+  Remove-Item -Force -ErrorAction SilentlyContinue "$SzDisks\zone\sizes.json"
+  $r = Svm @('up'); $s = (Get-Status).sizes; $is = Sz-Is; $bad = @(Sz-Bad $s $is); $kept = Sz-Kept $written
+  $got = "$($s.disk_mib) $($s.work_mib) $($s.sandbox.disk_mib) $($s.trusted.disk_mib)"
+  $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $got -eq '20480 4096 4096 4096' -and $r.Out -match 'nothing is recorded of the zone VM.*disk = "60G"'
+  Row 'sizes.no-record' $(if ($ok) { 'PASS' } else { 'FAIL' }) "no sizes in the settings and no record: the disk keeps 20480 4096 4096 4096, is $got; inside: $(Sz-Text $is)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); files: $kept; exit $($r.Code), $(@($r.Out -split "`n" | Where-Object { $_ -match '^note' }) -join ' ')"
+  $null = Svm @('down')
   $env:SEKIMORE_VM_CONFIG = Join-Path $Work 'no-such.toml'
   $r = Svm @('up')
   $env:SEKIMORE_VM_CONFIG = $SzConfig
   $n = @((Get-Status).vms | Where-Object { $_.PSObject.Properties['pid'] -and $_.pid }).Count
   Row 'sizes.no-file' $(if ($r.Code -eq 1 -and $r.Out -match 'no-such\.toml is not there' -and $n -eq 0) { 'PASS' } else { 'FAIL' }) "SEKIMORE_VM_CONFIG names a file that is not there: up exits $($r.Code), VMs running: $n; $($r.Out)"
 
-  # this computer's defaults, on a disk of which nothing is recorded, as the image build leaves it
-  Remove-Item -Force -ErrorAction SilentlyContinue "$SzDisks\zone\sizes.json"
+  # this computer's defaults, on a disk marked as new, as the image build leaves it
+  [IO.File]::WriteAllText("$SzDisks\zone\sizes.json", '{"new": true}', $Utf8)
   $t0 = Get-Date
   $r = Svm @('up')
   $secs = ((Get-Date) - $t0).TotalSeconds
@@ -108,7 +115,6 @@ try {
   $defOk = $s.memory_mib -eq $def[0] -and [Math]::Abs($s.disk_mib - $def[1]) -le 8192
   $kept = Sz-Kept $written
   $bad = @(Sz-Bad $s $is)
-  if ($s.disk_mib -gt 20480 -and $r.Out -notmatch 'up made it .* instead of 20 GiB, for good') { $bad += 'up does not say that the disk grew' }
   $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $defOk -and $got -eq $want -and @(Sz-Notes $st).Count -eq 0
   Row 'sizes.default' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("the disk as new, with this computer's sizes ({0:N0} GiB memory for the zone VM, disk {1:N0} GiB), up in {2:N1}s: {3}; files from before: {4}{5}; wanted: memory {8}, disk {9} or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) {10}, got {11}; notes: {6}; exit {7}" -f ($s.memory_mib / 1024), ($s.disk_mib / 1024), $secs, (Sz-Text $is), $kept, $(if ($bad) { "; not as wanted: $($bad -join ', ')" }), (@(Sz-Notes $st) -join ' | '), $r.Code, $def[0], $def[1], $want, $got)
   $h = ''

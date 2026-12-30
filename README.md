@@ -111,7 +111,9 @@ disk = "150G"         # its root, home and nested containers
   VMs keep running.
 - They count from the zone VM's next start (`down`, then `up`).
 - **A disk grows for good.** It does not shrink: `up` refuses a smaller one and starts nothing. So it grows only
-  when you write a larger number for `disk` or `work`; nothing in it is lost. Without a number it keeps what it
+  when you write a larger number; nothing in it is lost. A part's number (`work`, or `disk` of sandbox or
+  trusted) makes the whole disk larger too when it does not fit: 60 GiB more for sandbox may take the disk from
+  160 GiB to 222. Without a number it keeps what it
   was made with. Memory, CPUs and processes follow the settings each time, both ways.
 - If `SEKIMORE_VM_CONFIG` names a file that is not there, `up` and `approve` refuse.
 - The disk is a sparse file and takes space only as it fills. When the computer itself has little left,

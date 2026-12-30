@@ -292,7 +292,7 @@ impl Host for Fake {
         self.w().calls.push(format!("disk {}", s.disk_mib));
         Ok(())
     }
-    fn disk_note(&self, _: &ZoneSizes) -> Option<String> {
+    fn disk_note(&self) -> Option<String> {
         self.w().disk_note.clone()
     }
     fn remember(&self, _: &ZoneSizes, s: &ZoneSizes) -> Result<(), String> {

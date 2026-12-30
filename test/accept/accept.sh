@@ -71,6 +71,7 @@ for vm in $VMS; do
   if [ "$REPROVISION" = 1 ] || [ "$_was" != "$WIRE_MTU" ] || [ ! -f "$d/provisioned.ok" ] || [ ! -f "$d/disk.raw" ]; then
     rm -f "$d/provisioned.ok" "$d/disk.raw" "$d/efi-vars" "$d/seed.iso" "$d/sizes.json"
     echo "$WIRE_MTU" > "$d/wire-mtu.txt"
+    [ "$vm" != zone ] || echo '{"new": true}' > "$d/sizes.json"
     new_disk "$vm" "$DISK_GB" "$(vm_wires "$vm")"
     TODO="$TODO $vm"
   else
