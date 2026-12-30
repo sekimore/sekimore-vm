@@ -107,8 +107,8 @@ for c in $CONTAINERS; do
 done
 t_incus=$(date +%s)
 
-# the containers' image: Debian with systemd, docker, git, python3 and busybox-static (the rows'
-# probes and nested container), built here from Debian's archive for this VM's architecture. With
+# the containers' image: Debian with systemd, docker, git, openssh-client (git signs with its
+# ssh-keygen), python3 and busybox-static (the rows' probes and nested container), built here from Debian's archive for this VM's architecture. With
 # trixie-security and trixie-updates, for the build and in the container: mmdebstrap adds neither
 # when it is given a mirror
 img=/var/lib/sekivm-image
@@ -116,7 +116,7 @@ rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
-  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static \
+  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,openssh-client,docker.io,docker-cli,apparmor,python3,busybox-static \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \

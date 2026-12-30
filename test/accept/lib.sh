@@ -103,7 +103,7 @@ finish() {
   _rc=$1
   FINISHED=1
   trap '' INT TERM HUP PIPE   # a second Ctrl-C does not cut this short
-  for p in $PROV_PIDS $LISTEN_PID; do kill -9 "$p" 2>/dev/null; done
+  for p in $PROV_PIDS $LISTEN_PID ${SIGN_PID:-}; do kill -9 "$p" 2>/dev/null; done
   # a run that stopped half-way leaves no VM either. Only this script's daemon, not the user's own
   if [ -n "${SVM:-}" ] && [ "${SEKIMORE_VM_HOME:-}" = "$VMHOME" ]; then
     _o=$(svm down) || { DOWN_FAILED=1; row cleanup.down FAIL "sekimore-vm down failed, so VMs may still run and the disks are kept: $_o"; }

@@ -101,7 +101,8 @@ cargo test
 
 ## Signed commits
 
-Not usable yet: the gw VM's part, in its image and in sekimore-gw, is still to come.
+Not usable yet without work by hand: `up` does not put the gateway's bundle, with the command that signs,
+into the containers. `test/accept/sign.sh` shows how.
 
 Git in the sandbox can sign commits and tags with your SSH key, which stays in your ssh-agent. It is off
 until both of these are there:
