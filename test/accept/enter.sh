@@ -19,6 +19,8 @@ agent_hash() { agent_files | while read -r _f _to; do echo "$_to $(sha256 "$_f")
 # push_agent <socket>: into the VM; prints the errors
 push_agent() { agent_files | while read -r _f _to; do push_file "$1" "$_f" "/opt/sekivm/image/$_to" 0644 < /dev/null; done; }
 
+BUILT_IN='incus stop sandbox --timeout 30; /usr/local/lib/sekivm/ct-start.sh sandbox'
+BUILT_OUT="/usr/local/lib/sekivm/ct-make.sh sandbox sekivm-zone; $BUILT_IN; for i in \$(seq 60); do incus exec sandbox -- docker info > /dev/null 2>&1 && break; sleep 2; done; incus exec sandbox -- rm -f /work/svm-kept /home/dev/svm-kept; incus exec sandbox -- docker image rm svm-build-base"
 # enter_rows: crates/cli/tests/live.rs runs the CLI under test against the running VMs, shell in a
 # pseudo terminal, and prints the rows
 enter_rows() {
@@ -30,6 +32,10 @@ enter_rows() {
     _sum=$(ex zone 'd=/run/sekivm/gateway; f=$d/sandbox.env; [ -e $f ] || { mkdir -p $d; echo R0lUX0NPTkZJR19QQVJBTUVURVJTPSd1c2VyLnN2bW9uZT1hIGInICd1c2VyLnN2bXR3bz0kKGlkKSAieCIgXCBgeWAgIycK | base64 -d > $f; touch /run/svm-env-of-test; }; sed -n "s/^GIT_CONFIG_PARAMETERS=//p" $f | tr -d "\n" | sha256sum | cut -c1-16')
     # a debug build: the daemon runs from target/release
     (cd "$REPO" && SEKIMORE_VM_EXE=$SVM SVM_VM_SEES=$_sees SVM_GIT_SUM=$_sum "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture rows) > "$_out" 2>&1
+    # what a down and an up do with a build that waits; and the image's own sandbox again after it
+    ex zone "$BUILT_IN" 180 > "$R/enter-build.txt"
+    (cd "$REPO" && SEKIMORE_VM_EXE=$SVM "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture rebuilt) >> "$_out" 2>&1
+    ex zone "$BUILT_OUT" 300 >> "$R/enter-build.txt"
     ex zone '[ ! -e /run/svm-env-of-test ] || rm -f /run/sekivm/gateway/sandbox.env /run/svm-env-of-test' > /dev/null
   else
     echo 'no cargo to build the test with' > "$_out"
@@ -37,7 +43,7 @@ enter_rows() {
   while read -r _k _s _r _d; do
     [ "$_k" = ROW ] && case $_r in PASS|FAIL|INFO) row "$_s" "$_r" "$_d" ;; esac
   done < "$_out"
-  for _k in exec.sandbox exec.trusted exec.bytes exec.arguments exec.codes exec.root exec.killed way-in shell shell.closed shell.paste ssh.sandbox ssh.trusted variables ssh.editor ssh.refused ssh.plain ssh.person ssh.removed time; do
+  for _k in exec.sandbox exec.trusted exec.bytes exec.arguments exec.codes exec.root exec.killed way-in shell shell.closed shell.paste ssh.sandbox ssh.trusted variables ssh.editor ssh.refused ssh.plain ssh.person ssh.removed time build.fails build.cancelled build.made build; do
     grep -qE "^ROW enter\.${_k//./\\.} (PASS|FAIL|INFO) " "$_out" || row "enter.$_k" FAIL "not checked: $(tail_of "$_out" 5)"
   done
 }
