@@ -392,6 +392,19 @@ if [ -n "$built" ]; then
     tar -C "$root" --numeric-owner --xattrs --xattrs-include='*' --exclude='dev/*' -xpf - 2>"/run/sekivm/ct-$c.tar" \
     || fail "unpacking the built root (at most $DISK): $(tail -n 5 "/run/sekivm/ct-$c.tar" | grep -m 1 . | cut -c1-200)"
   while IFS= read -r -d '' kv; do quiet incus config set "$new" "$kv"; done < "$built"
+  # who works in it: the image's USER, looked up in the image's own files (incus reads them inside the
+  # root). exec and shell take user.sekivm.login, the layer's init SEKIVM_USER
+  user=$(incus config get "$new" user.sekivm.user </dev/null)
+  login=$({ incus file pull "$new/etc/passwd" - </dev/null 2>/dev/null | head -c 1048576; echo; echo ::::; incus file pull "$new/etc/group" - </dev/null 2>/dev/null | head -c 1048576; } | LC_ALL=C tr -d '\000-\011\013-\037\177' \
+    | awk -F: -v who="${user:-0}" 'BEGIN { n = split(who, w, ":"); u = w[1]; g = w[2]; num = u ~ /^[0-9]+$/; if (num) { uid = u; gid = 0; name = u } }
+      $0 == "::::" { groups = 1; next }
+      !groups && !hit && ((num && $3 == u) || (!num && $1 == u)) && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { hit = 1; name = $1; uid = $3; gid = $4; home = $6; sh = $7 }
+      groups && n > 1 && $1 == g && $3 ~ /^[0-9]+$/ { gg = $3 }
+      END { if (n > 1) gid = g ~ /^[0-9]+$/ ? g : gg
+        if (uid == "" || gid == "" || length(uid) > 9 || length(gid) > 9) exit 1
+        print uid ":" gid ":" name ":" (home ~ /^\// ? home : "/") ":" (sh ~ /^\// ? sh : "/bin/sh") }') || fail "the image's USER $(echo "$user" | cut -c1-60) is not in its /etc/passwd or /etc/group"
+  quiet incus config set "$new" user.sekivm.login="$login"
+  quiet incus config set "$new" environment.SEKIVM_USER="$(cut -d: -f1,2 <<<"$login")"
 fi
 quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
 init=
