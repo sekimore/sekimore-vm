@@ -190,7 +190,9 @@ function Find-OpenVmm {
 # openvmm's command line for the provisioning boot (the runtime's, plus the seed and a NIC)
 function Prov-Args($vm) {
   $d = Join-Path $Disks $vm.Name
-  return @('--uefi', "firmware=$Firmware,default_boot_always_attempt", '--no-vmbus', '-p', '2', '-m', '2G',
+  # building is most of what these boots do: up to 8 CPUs, and no more than half the host's (two boots at once)
+  $cpus = [Math]::Max(2, [Math]::Min(8, [int][Math]::Floor([Environment]::ProcessorCount / 2)))
+  return @('--uefi', "firmware=$Firmware,default_boot_always_attempt", '--no-vmbus', '-p', "$cpus", '-m', '2G',
     '--pcie-root-complex', 'rc0', '--pcie-root-port', 'rc0:rp0', '--pcie-root-port', 'rc0:rp1',
     '--pcie-root-port', 'rc0:vsock', '--pcie-root-port', 'rc0:net',
     '--virtio-blk', "file:$d\disk.raw,pcie_port=rp0", '--virtio-blk', "file:$d\seed.iso,ro,pcie_port=rp1",

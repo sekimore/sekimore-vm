@@ -157,6 +157,13 @@ function Kv([string]$line, [string]$key) {
   if ($line -match "(^| )$([regex]::Escape($key))=(\S*)") { return $Matches[2] }
   return ''
 }
+# Stop-Prov: ends a provisioning boot (openvmm by its pid file, then the launcher that waits for it)
+function Stop-Prov($vm, $proc) {
+  if ($proc.HasExited) { return }
+  $pidf = Join-Path $Disks "$($vm.Name)\openvmm-provision.pid"
+  if (Test-Path $pidf) { Stop-Process -Force -ErrorAction SilentlyContinue -Id ([int]([IO.File]::ReadAllText($pidf).Trim())) }
+  if (-not $proc.WaitForExit(5000)) { Stop-Process -Force -ErrorAction SilentlyContinue -Id $proc.Id; $null = $proc.WaitForExit(5000) }
+}
 function Median([double[]]$v) {
   $s = @($v | Sort-Object)
   if ($s.Count -eq 0) { return 0 }
@@ -223,78 +230,95 @@ try {
   }
   if ($todo.Count -gt 0) {
     Note "provisioning boot: $(($todo | ForEach-Object { $_.Name }) -join ', ') (up to ${ProvisionTimeout}s)"
-    $procs = @{}; $stage = @{}
-    foreach ($vm in $todo) {
-      $d = Join-Path $Disks $vm.Name
-      $argv = @('launch', '-pidfile', "$d\openvmm-provision.pid", '-stdout', "$d\openvmm-provision.out", '-stderr', "$d\openvmm-provision.err", '--', $OpenVmm) + (Prov-Args $vm)
-      $p = Start-Process -FilePath $Tool -ArgumentList (($argv | ForEach-Object { Quote-Arg $_ }) -join ' ') -NoNewWindow -PassThru `
-        -RedirectStandardOutput "$d\launch.out" -RedirectStandardError "$d\launch.err"
-      $null = $p.Handle
-      $procs[$vm.Name] = $p
-      $stage[$vm.Name] = 'base'
-    }
+    # Both VMs at the same time. The first failure ends the other VM too: the run cannot go on with
+    # one, and a VM left behind would hold its disk against the next run.
+    $procs = @{}; $stage = @{}; $parts = @{}
+    $failed = ''
     $t = Get-Date
-    $pending = @($todo)
-    while ($pending.Count -gt 0 -and ((Get-Date) - $t).TotalSeconds -lt $ProvisionTimeout) {
-      Start-Sleep -Seconds 10
-      foreach ($vm in @($pending)) {
+    try {
+      foreach ($vm in $todo) {
         $d = Join-Path $Disks $vm.Name
-        $sock = Join-Path $ProvRun "$($vm.Name).sock"
-        $secs = [int]((Get-Date) - $t).TotalSeconds
-        $done = $false
-        if ($procs[$vm.Name].HasExited) {
-          Row "$($vm.Name).provision" 'FAIL' "openvmm exited ($($procs[$vm.Name].ExitCode)); $(Tail "$d\openvmm-provision.err") $(Tail "$d\com1-provision.log")"
-          $pending = @($pending | Where-Object { $_.Name -ne $vm.Name }); continue
-        }
-        if ($stage[$vm.Name] -eq 'base') {
-          $g = Exec-Guest $sock 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10
-          if ($g.Code -ne 0 -or $g.Out -notmatch '^(ok|FAIL)') { continue }
-          if ($g.Out -notmatch '^ok') { Row "$($vm.Name).provision" 'FAIL' "${secs}s: $($g.Out)"; $done = $true }
-          else {
-            Row "$($vm.Name).provision" 'PASS' "${secs}s: $($g.Out)"
+        Remove-Item -Force -ErrorAction SilentlyContinue "$d\openvmm-provision.pid"
+        $argv = @('launch', '-pidfile', "$d\openvmm-provision.pid", '-stdout', "$d\openvmm-provision.out", '-stderr', "$d\openvmm-provision.err", '--', $OpenVmm) + (Prov-Args $vm)
+        $p = Start-Process -FilePath $Tool -ArgumentList (($argv | ForEach-Object { Quote-Arg $_ }) -join ' ') -NoNewWindow -PassThru `
+          -RedirectStandardOutput "$d\launch.out" -RedirectStandardError "$d\launch.err"
+        $null = $p.Handle
+        $procs[$vm.Name] = $p
+        $stage[$vm.Name] = 'provision'
+      }
+      $pending = @($todo)
+      while ($pending.Count -gt 0 -and -not $failed -and ((Get-Date) - $t).TotalSeconds -lt $ProvisionTimeout) {
+        Start-Sleep -Seconds 1
+        foreach ($vm in @($pending)) {
+          $d = Join-Path $Disks $vm.Name
+          $sock = Join-Path $ProvRun "$($vm.Name).sock"
+          $n = $vm.Name
+          $secs = [int]((Get-Date) - $t).TotalSeconds
+          if ($procs[$n].HasExited) {
+            Row "$n.$($stage[$n])" 'FAIL' "${secs}s: openvmm exited ($($procs[$n].ExitCode)); $(Tail "$d\openvmm-provision.err") $(Tail "$d\com1-provision.log")"
+            $failed = $n; break
+          }
+          if ($stage[$n] -eq 'provision') {
+            $g = Exec-Guest $sock 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10
+            if ($g.Code -ne 0 -or $g.Out -notmatch '^(ok|FAIL)') { continue }
+            if ($g.Out -notmatch '^ok') { Row "$n.provision" 'FAIL' "${secs}s: $($g.Out)"; $failed = $n; break }
+            Row "$n.provision" 'PASS' "${secs}s: $($g.Out)"
+            $stage[$n] = 'image'; $vm.ImageStart = Get-Date; $parts[$n] = "$n ${secs}s"
             $e = Push-File $sock (Join-Path $Repo $vm.Image) '/opt/sekivm/image/provision.sh' '0755'
-            if (-not $e -and $vm.Name -eq 'gw') {
+            if (-not $e -and $n -eq 'gw') {
               $e = Push-Bytes $sock $Utf8.GetBytes($GwYml) '/opt/sekivm/image/gateway.yml'
               if (-not $e) { $e = Push-Bytes $sock $Utf8.GetBytes($PinEnv) '/opt/sekivm/image/pin.env' }
             }
             $s = if (-not $e) { Exec-Guest $sock 'systemd-run --quiet --collect --unit=sekivm-image bash /opt/sekivm/image/provision.sh' 20 } else { $null }
-            if ($e -or $s.Code -ne 0) { Row "$($vm.Name).image" 'FAIL' "could not start the image stage: $e $(if ($s) { $s.Out })"; $done = $true }
-            else { $stage[$vm.Name] = 'image'; $vm.ImageStart = Get-Date }
-          }
-        } else {
-          $g = Exec-Guest $sock "cat $($vm.Done) 2>/dev/null" 10
-          if ($g.Code -ne 0 -or $g.Out -notmatch '^(ok|FAIL)') { continue }
-          $isecs = [int]((Get-Date) - $vm.ImageStart).TotalSeconds
-          if ($g.Out -match '^ok') {
-            Row "$($vm.Name).image" 'PASS' "${isecs}s: $($g.Out)"
-            [IO.File]::WriteAllText("$d\provisioned.ok", $g.Out, $Utf8)
-            [IO.File]::WriteAllText("$d\recipe.txt", $vm.Recipe, $Utf8)
+            if ($e -or $s.Code -ne 0) { Row "$n.image" 'FAIL' "could not start the image stage: $e $(if ($s) { $s.Out })"; $failed = $n; break }
           } else {
-            $l = Exec-Guest $sock "tail -n 25 $($vm.Log)" 10
-            Row "$($vm.Name).image" 'FAIL' "${isecs}s: $($g.Out)"
-            Notes "$($vm.Name) image log (tail):"; Notes '```'; Notes $l.Out; Notes '```'
+            $g = Exec-Guest $sock "cat $($vm.Done) 2>/dev/null" 10
+            if ($g.Code -ne 0 -or $g.Out -notmatch '^(ok|FAIL)') { continue }
+            $isecs = [int]((Get-Date) - $vm.ImageStart).TotalSeconds
+            if ($g.Out -notmatch '^ok') {
+              $l = Exec-Guest $sock "tail -n 25 $($vm.Log)" 10
+              Row "$n.image" 'FAIL' "${isecs}s: $($g.Out)"
+              Notes "$n image log (tail):"; Notes '```'; Notes $l.Out; Notes '```'
+              $failed = $n; break
+            }
+            Row "$n.image" 'PASS' "${isecs}s: $($g.Out)"
+            $parts[$n] += " + ${isecs}s"
+            $vm.Ok = $g.Out
+            $null = Exec-Guest $sock 'systemctl poweroff' 10
+            $pending = @($pending | Where-Object { $_.Name -ne $n })
           }
-          $done = $true
-        }
-        if ($done) {
-          $null = Exec-Guest $sock 'systemctl poweroff' 10
-          $pending = @($pending | Where-Object { $_.Name -ne $vm.Name })
         }
       }
-    }
-    foreach ($vm in $pending) {
-      $l = Exec-Guest (Join-Path $ProvRun "$($vm.Name).sock") "tail -n 3 $($vm.Log) 2>/dev/null" 10
-      Row "$($vm.Name).provision" 'FAIL' "not done in ${ProvisionTimeout}s (stage $($stage[$vm.Name])); $($l.Out) $(Tail (Join-Path $Disks "$($vm.Name)\com1-provision.log"))"
-    }
-    foreach ($vm in $todo) {
-      if (-not $procs[$vm.Name].WaitForExit(90000)) {
-        $pidf = Join-Path $Disks "$($vm.Name)\openvmm-provision.pid"
-        if (Test-Path $pidf) { Stop-Process -Force -ErrorAction SilentlyContinue -Id ([int]([IO.File]::ReadAllText($pidf).Trim())) }
-        Stop-Process -Force -ErrorAction SilentlyContinue -Id $procs[$vm.Name].Id
+      foreach ($vm in $pending) {
+        $n = $vm.Name
+        if ($n -eq $failed) { continue }
+        $l = Exec-Guest (Join-Path $ProvRun "$n.sock") "tail -n 3 $($vm.Log) 2>/dev/null" 10
+        $why = if ($failed) { "stopped after $([int]((Get-Date) - $t).TotalSeconds)s, not finished, because the $failed VM failed" } else { "not done in ${ProvisionTimeout}s" }
+        Row "$n.$($stage[$n])" 'FAIL' "$why; $($l.Out) $(Tail (Join-Path $Disks "$n\com1-provision.log"))"
       }
-      Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $Disks "$($vm.Name)\com1-provision.log") (Join-Path $ResDir "$($vm.Name)-com1-provision.log")
+      # a finished disk is good once its VM has shut down by itself
+      foreach ($vm in @($todo | Where-Object { $_.ContainsKey('Ok') })) {
+        $d = Join-Path $Disks $vm.Name
+        if (-not $procs[$vm.Name].WaitForExit(90000)) { Row "$($vm.Name).image" 'FAIL' 'the VM did not shut down in 90 s: its disk is not used'; continue }
+        [IO.File]::WriteAllText("$d\provisioned.ok", $vm.Ok, $Utf8)
+        [IO.File]::WriteAllText("$d\recipe.txt", $vm.Recipe, $Utf8)
+      }
+      if (-not $failed -and $pending.Count -eq 0) { Row 'provision.time' 'INFO' "$([int]((Get-Date) - $t).TotalSeconds)s until both VMs were off, side by side (base + image): $(($todo | ForEach-Object { $parts[$_.Name] }) -join ', ')" }
+    } finally {
+      $left = @()
+      foreach ($vm in $todo) {
+        $n = $vm.Name
+        if ($procs.ContainsKey($n)) {
+          Stop-Prov $vm $procs[$n]
+          $pidf = Join-Path $Disks "$n\openvmm-provision.pid"
+          $q = if (Test-Path $pidf) { Get-Process -ErrorAction SilentlyContinue -Id ([int]([IO.File]::ReadAllText($pidf).Trim())) } else { $null }
+          if (-not $procs[$n].HasExited -or ($q -and $q.ProcessName -match 'openvmm')) { $left += $n }
+        }
+        Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $Disks "$($vm.Name)\com1-provision.log") (Join-Path $ResDir "$($vm.Name)-com1-provision.log")
+      }
+      Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ProvRun '*')
+      if ($failed) { Row 'provision.stopped' $(if ($left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "after the $failed VM failed, provisioning VMs still running: $(if ($left.Count) { $left -join ' ' } else { 'none' })" }
     }
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ProvRun '*')
   }
   if (@($Vms | Where-Object { Test-Path (Join-Path $Disks "$($_.Name)\provisioned.ok") }).Count -lt 2) { Die 'provisioning failed; see the rows above' }
 
