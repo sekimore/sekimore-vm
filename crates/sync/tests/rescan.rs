@@ -126,14 +126,17 @@ fn a_look_at_the_noticed_places_finds_the_same() {
     let mut told = std::collections::BTreeMap::new();
     // another one tries other changes
     let seed = std::env::var("SEKIMORE_SYNC_TEST_SEED").map_or(0, |s| s.parse().unwrap());
-    let (mut some, mut all) = (0, 0);
+    let (mut some, mut all, mut missed) = (0, 0, 0);
     let rounds = if cfg!(target_os = "linux") { 400 } else { 60 };
     for round in 0..rounds {
-        let delta = tree.scan(&exclude, LIMITS, &mut watch, round == 0, &mut || {
-            some += u64::from(round > 0);
+        // of everything now and then: the notices had named what it finds
+        let full = round % 20 == 0;
+        let delta = tree.scan(&exclude, LIMITS, &mut watch, full, &mut || {
+            some += u64::from(!full);
             Ok(())
         });
         let delta = delta.unwrap();
+        missed += u64::from(tree.missed);
         delta
             .gone
             .iter()
@@ -182,7 +185,31 @@ fn a_look_at_the_noticed_places_finds_the_same() {
             assert!(t.elapsed() < Duration::from_secs(20));
         }
     }
+    // elsewhere a notice may come later than this test waits
+    if cfg!(target_os = "linux") {
+        assert_eq!(missed, 0);
+    }
     assert!(some * 2 < all, "{some} names looked at, {all} are there");
+}
+
+#[test]
+fn a_change_without_a_notice_is_told_apart() {
+    let d = TestDir::new();
+    fs::create_dir_all(d.join("w/a/b")).unwrap();
+    let mut tree = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+    let mut scan = |what: &str| {
+        // no notices at all
+        let (mut w, e) = (Watch::default(), Exclude::default());
+        if !what.is_empty() {
+            fs::write(d.join("w/a/b").join(what), "x").unwrap();
+        }
+        tree.scan(&e, LIMITS, &mut w, true, &mut || Ok(())).unwrap();
+        tree.missed
+    };
+    assert_eq!(
+        [scan(""), scan(""), scan("new"), scan("")],
+        [false, false, true, false]
+    );
 }
 
 /// A program with the file mapped into its memory: its writes after the first change no time.

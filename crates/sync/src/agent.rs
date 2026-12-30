@@ -215,6 +215,7 @@ impl Agent {
                     set: std::mem::take(&mut set),
                     gone: std::mem::take(&mut gone),
                     odd: std::mem::take(&mut odds),
+                    missed: self.tree.missed,
                     more: $more,
                 })?
             };

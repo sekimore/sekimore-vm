@@ -139,6 +139,7 @@ fn guest(files: Vec<(&str, Rec, &[u8])>) -> Box<Script> {
                 set,
                 gone: vec![],
                 odd: vec![],
+                missed: false,
                 more: false,
             })
         }
@@ -377,6 +378,7 @@ fn everything_deleted_at_once() {
                     set,
                     gone,
                     odd: vec![],
+                    missed: false,
                     more: false,
                 });
             }
@@ -421,6 +423,7 @@ fn listings_without_end() {
                         set,
                         gone: vec![],
                         odd: vec![(name(0), "x".into())],
+                        missed: false,
                         more: true,
                     })?;
                 }
@@ -831,6 +834,7 @@ fn a_new_disk_at_every_link_multiplies_nothing() {
                             set,
                             gone,
                             odd: vec![],
+                            missed: false,
                             more: false,
                         })
                     }
