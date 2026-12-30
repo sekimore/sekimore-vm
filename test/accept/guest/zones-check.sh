@@ -123,7 +123,7 @@ check_dind() {
   done
   # a nested container leaves through its container's wire, and only as that wire may: curl from the
   # container's own files (the image has none), in the nested container's namespaces
-  nget() { nested "$1" -v /:/host:ro $NESTED chroot /host curl -sS -o /dev/null -m 15 -w '%{http_code}' "https://$2/" | tail -n 1; }
+  nget() { nested "$1" -v /:/host:ro $NESTED chroot /host curl -s -o /dev/null -m 15 -w '%{http_code}' "https://$2/" | tail -n 1; }
   a=$(nget $S "$ALLOWED"); b=$(nget $T "$TRUSTED_ONLY"); d=$(nget $S "$TRUSTED_ONLY")
   # 000: curl ran and got no answer. No output at all is not a refusal
   good "$a" && [[ $b == [234]?? ]] && [ "$d" = 000 ]
@@ -277,9 +277,12 @@ print(os.stat("/var/tmp/sv").st_ino)' </dev/null 2>&1 | tail -n 1
 # fill <c|vm> <file> <MiB>: dd's "no space" or "quota" line; nothing when all of it fitted
 fill() { cx "$1" timeout 600 dd if=/dev/zero of="$2" bs=1M count="$3" conv=fsync </dev/null 2>&1 | grep -iE 'quota|space' | head -n 1; }
 mib() { echo $(( $(cx "$1" stat -c %s "$2" </dev/null 2>/dev/null || echo 0) / 1048576 )); }
-unfill() { for c in $S $T; do cx "$c" rm -rf /var/tmp/sv /var/tmp/fill </dev/null; done; cx $S rm -f /work/fill </dev/null; sync; for c in $S $T; do wait_for 90 sh -c '[ "$(incus exec '"$c"' -- sh -c "dd if=/dev/zero of=/var/tmp/w bs=1M count=100 conv=fsync 2>/dev/null && echo ok; rm -f /var/tmp/w" </dev/null)" = ok ]'; done; }
+# the file first: at the root's quota btrfs does not remove the subvolume either (quota exceeded)
+unfill() { for c in $S $T; do wait_for 60 cx "$c" sh -c 'rm -rf /var/tmp/fill /var/tmp/sv; [ ! -e /var/tmp/fill ] && [ ! -e /var/tmp/sv ]' || echo "$c: /var/tmp not emptied: $(cx "$c" rm -rf /var/tmp/sv </dev/null 2>&1)" >&2; done; cx $S rm -f /work/fill </dev/null; sync; for c in $S $T; do wait_for 90 sh -c '[ "$(incus exec '"$c"' -- sh -c "dd if=/dev/zero of=/var/tmp/w bs=1M count=100 conv=fsync 2>/dev/null && echo ok; rm -f /var/tmp/w" </dev/null)" = ok ]'; done; }
 work_free() { cx "$1" df -BM --output=avail /work </dev/null 2>&1 | tail -n 1 | tr -dc 0-9; }
 check_disk() {
+  # a run that ended in the middle, on the same disk
+  unfill
   sv=$(subvol $S)
   size=$(incus config device get $S root size); want=$(( $(numfmt --from=iec-i "${size%B}") / 1048576 ))
   o=$(fill $S /var/tmp/fill $((want + 1024))); got=$(mib $S /var/tmp/fill); t=$(writes $T)
