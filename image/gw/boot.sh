@@ -45,7 +45,8 @@ kernels=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' | 
 apt-mark hold $kernels
 
 # A direct boot from a disk without the kernel's modules would come up without vsock, so without
-# a word to the host. The initrd says so on the console and resets, which ends the VMM.
+# a word to the host. The initrd says so on the console and powers off, which ends the VMM (a reset
+# ends OpenVMM, but vfkit starts the VM again by itself).
 cat > /etc/initramfs-tools/scripts/local-bottom/sekivm-modules <<'E'
 #!/bin/sh
 case ${1:-} in prereqs) exit 0 ;; esac
@@ -54,7 +55,7 @@ r=$(uname -r)
 [ -e "$rootmnt/usr/lib/modules/$r/modules.dep" ] && exit 0
 echo "sekivm: this disk has no modules for $r, the kernel booted directly: build the image again" > /dev/console
 sleep 1
-reboot -f
+poweroff -f
 E
 chmod 0755 /etc/initramfs-tools/scripts/local-bottom/sekivm-modules
 update-initramfs -u -k "$rel"

@@ -57,7 +57,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   - Without `boot.json` the VM boots with UEFI (the zone VM does). `sekimore-vm status -v` says which.
   - A file that is missing or differs: the VM does not start. `restart` finds it before it stops the running VM.
   - The kernel changes with the image: its packages are held in the VM, and the disk, kernel and initrd are made together. For a newer kernel, build the image again (`-Reprovision`): `boot.sh` installs Debian's current one, security fixes included, whatever the cached base image has, and fails when it cannot get it.
-  - A disk without that kernel's modules: the initrd says so on the console and resets, and `restart` fails with the kernel's name.
+  - A disk without that kernel's modules: the initrd says so on the console and powers off, and `restart` fails with the kernel's name.
 - The zone VM: the guest provisioning of slice 1, then `image\zone\provision.sh`: Incus with two unprivileged containers, sandbox (wire a) and trusted (wire b), each with its own uid range, dockerd, limits and disk space, `/work` shared by both, no AF_VSOCK (AppArmor and seccomp). A container whose init would not be under its own AppArmor profile and a seccomp filter does not start: the hook that makes its wire refuses (the reason: `journalctl -t sekivm-wire`). A second check judges the init that runs, and stops the container. A probe runs in the container (`guest\zone.sh`).
 - The zone VM's image holds Incus's seccomp policy as it was when the image was made (`raw.seccomp` replaces Incus's own). Make the image again (`-Reprovision`) when Incus is upgraded.
 - The wires in the zone VM: eth0 is a TAP that the container's start hook makes inside its network namespace, with address and route; it is never in the VM's own. Its forwarder attaches to it there. What a restart does to it:
@@ -230,7 +230,7 @@ How the runtime differs from Windows:
 ## Slice 2 on macOS (Issue #79)
 
 ```
-bash test/accept/accept-gw.sh                  # --reprovision, --remove-disks
+bash test/accept/accept-gw.sh                  # --reprovision, --images-only, --remove-disks
 ```
 
 Prerequisites, tools and environment variables are slice 1b's (`lib.sh` is what the two scripts share). The images are made by the scripts of slice 2, unchanged, in Debian's arm64 image; the disks (`vm-gw/` in the work folder) are made again when a recipe changes, and `--remove-disks` removes them at the end of the run.
@@ -245,6 +245,20 @@ The rows are slice 2's, by the same names. What differs:
 | `gw.boot.copies`, `gw.boot.copies.gone` | the kernel and the initrd in vfkit's command line are copies in `exe/` with the pinned sha256, readable by this user only; there are only those of the running VM, and none after `down` |
 | `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
 | `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
+
+To start the two VMs by hand from those disks:
+
+```
+bash test/accept/accept-gw.sh --images-only
+W=~/.sekimore-vm-accept
+export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
+export SEKIMORE_VM_GVPROXY=$(ls $W/bin/gvproxy-v*)
+target/release/sekimore-vm up
+python3 test/accept/ctl.py $W/home/run/zone.sock 60 'incus exec sandbox -- curl -sSI https://github.com/'
+target/release/sekimore-vm down
+```
+
+The gateway lets sandbox reach github.com, and trusted also api.github.com.
 
 ### On the self-hosted runner (`mac-accept` workflow)
 

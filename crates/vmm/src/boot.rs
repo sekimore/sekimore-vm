@@ -278,7 +278,8 @@ impl Direct {
     /// The kernel command line, without what the VMM's backend adds (the console).
     ///
     /// `loglevel` and `systemd.log_level` come after OpenVMM's own `debug`, which would make both
-    /// log at debug level. A panic resets the VM, which ends the VMM, so the daemon notices.
+    /// log at debug level. A panic resets the VM. That ends OpenVMM, so the daemon notices;
+    /// vfkit boots the VM again by itself.
     pub fn cmdline(&self) -> String {
         format!(
             "root=PARTUUID={} ro panic=-1 loglevel=7 systemd.log_level=info {MARK}",

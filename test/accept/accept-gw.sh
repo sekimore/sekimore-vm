@@ -3,11 +3,12 @@
 # zone VM image with Incus, on Apple silicon. The rows are accept-gw.ps1's (Windows), named alike;
 # a row that has no counterpart here is INFO and says why.
 #
-#   bash test/accept/accept-gw.sh [--reprovision] [--remove-disks] [--work DIR] [--results DIR]
+#   bash test/accept/accept-gw.sh [--reprovision] [--images-only] [--remove-disks] [--work DIR] [--results DIR]
 #
 # The images are made by the same scripts as on Windows (image/gw/provision.sh and boot.sh,
 # image/zone/provision.sh), in Debian's arm64 image, by the pinned vfkit. Its own disks (vm-gw/ in
-# the work folder), so slice 1b's stay as they are; --remove-disks removes them at the end.
+# the work folder), so slice 1b's stay as they are; --remove-disks removes them at the end. --images-only
+# stops when they are made.
 # The environment variables are accept.sh's, and RESTART_ROUNDS (3). See README.md.
 #
 # macOS bash 3.2 and BSD tools. Needs python3.
@@ -18,16 +19,18 @@ set -u
 
 REPROVISION=0
 REMOVE_DISKS=0
+IMAGES_ONLY=0
 WORK=${WORK:-$HOME/.sekimore-vm-accept}
 HERE=$(cd "$(dirname "$0")" && pwd)
 RESULTS=$HERE/results
 while [ $# -gt 0 ]; do
   case $1 in
     --reprovision) REPROVISION=1 ;;
+    --images-only) IMAGES_ONLY=1 ;;
     --remove-disks) REMOVE_DISKS=1 ;;
     --work) WORK=$2; shift ;;
     --results) RESULTS=$2; shift ;;
-    *) echo "usage: accept-gw.sh [--reprovision] [--remove-disks] [--work DIR] [--results DIR]" >&2; exit 2 ;;
+    *) echo "usage: accept-gw.sh [--reprovision] [--images-only] [--remove-disks] [--work DIR] [--results DIR]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -280,6 +283,7 @@ if [ -n "$TODO" ]; then
   rm -f "${PROV:?}"/*
 fi
 for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] || die "provisioning failed; see the rows above"; done
+[ "$IMAGES_ONLY" = 0 ] || finish 0
 
 # --- up ------------------------------------------------------------------------------------------
 t0=$(date +%s)
