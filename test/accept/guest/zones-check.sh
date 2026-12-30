@@ -447,6 +447,12 @@ try:
     while True:
         f = os.open("/var/tmp/sv/%s%d" % (sys.argv[1], n), os.O_CREAT | os.O_WRONLY); os.write(f, b"x" * 1500); os.close(f); n += 1
 except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null 2>&1 | tail -n 1; }
+  # the restart, where Incus writes to the pool too, and then new files
+  fine="restart 0, https 0, new files 200"
+  restarts_and_writes() {
+    incus restart $S --timeout 30 </dev/null >/dev/null 2>&1; r5=$?; wait_for 60 reaches $S; b5=$?
+    echo "restart $r5, https $b5, new files $(cx $S sh -c 'mkdir -p /root/new; n=0; for i in $(seq 200); do echo x 2>/dev/null > /root/new/$i && n=$((n + 1)); done; rm -rf /root/new; echo $n' </dev/null 2>/dev/null)"
+  }
   n=$(small s); stop_ct $S; s0=$?
   e=$(incus start $S </dev/null 2>&1); first=$?; r=$first
   wait_for 15 is_stopped $S; st=$?
@@ -455,20 +461,23 @@ except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null
   wait_for 60 reaches $S; b=$?
   # what was lent, full as well: it is not taken back under the container. With small files too:
   # when these had filled the pool, btrfs may leave none of the new space for data. How many fit is
-  # btrfs's choice (808 to 68193 seen), so what counts is that neither fits any more at the end
+  # btrfs's choice (808 to 68193 seen), so what counts is that neither fits any more at the end.
+  # In the pool btrfs may still find that it can do without the spare. Then close is right to take it,
+  # if the container restarts and writes after it; the root's quota is exact, so there it is refused
   o2=$(fill $S /var/tmp/sv/fill2 9216); g2=$(mib $S /var/tmp/sv/fill2); n2=$(small t); pn=$($ps $S close 2>&1); rn=$?; pid=$(cpid $S)
-  [ $r2 = 0 ] && [ $b = 0 ] && [[ $o2 == *"$err"* ]] && [[ $n2 == *"$err"* ]] && [ $rn = 1 ] && [[ $pn == *"still needs"* ]] && [ "${pid:-0}" -gt 0 ]
-  row "$step.close-in-use" $? "$S wrote $g2 MiB and $n2, in what was lent; close is refused, and $S runs on: $pn" "open $r2, https $b, wrote $g2 MiB: '$o2'; '$n2' (want $err); close: exit $rn (want 1), $pn; init $pid"
+  did="close is refused, and $S runs on"; again=
+  if [ $rn = 0 ] && [ "$2" = pool ]; then again=$(restarts_and_writes); did="close SUCCEEDED, the pool had room without the spare, and $S restarts, is on its wire and makes 200 new files"; fi
+  [ $r2 = 0 ] && [ $b = 0 ] && [[ $o2 == *"$err"* ]] && [[ $n2 == *"$err"* ]] && [ "${pid:-0}" -gt 0 ] && { [ "$again" = "$fine" ] || { [ $rn = 1 ] && [[ $pn == *"still needs"* ]]; }; }
+  row "$step.close-in-use" $? "$S wrote $g2 MiB and $n2, in what was lent; $did: $pn" "open $r2, https $b, wrote $g2 MiB: '$o2'; '$n2' (want $err); close: exit $rn (want 1${again:+, or 0 and then '$fine': '$again'}), $pn; init $pid"
   # deleted bit by bit: the first close that succeeds must leave enough for a restart and for new files.
   # Without fill2 the root is just below its quota, which is not enough yet
   no=0; why1=; pf=; for step1 in 'rm -f fill2' 'truncate -s -80M fill' 'rm -f fill' 'find . -name "*[12]" -delete' 'find . -name "*[345]" -delete' 'find . -name "*[678]" -delete'; do
     cx $S sh -c "cd /var/tmp/sv && $step1; sync" </dev/null >/dev/null 2>&1
     pf=$($ps $S close 2>&1); rf=$?; [ $rf = 0 ] && break; no=$((no + 1)); [ -n "$why1" ] || why1=$pf
   done
-  incus restart $S --timeout 30 </dev/null >/dev/null 2>&1; r5=$?; wait_for 60 reaches $S; b5=$?
-  nf=$(cx $S sh -c 'mkdir -p /root/new; n=0; for i in $(seq 200); do echo x 2>/dev/null > /root/new/$i && n=$((n + 1)); done; rm -rf /root/new; echo $n' </dev/null 2>/dev/null)
-  [ "$rf$r5$b5" = 000 ] && [ "$nf" = 200 ] && { [ "$2" = pool ] || [[ $no -ge 1 && $why1 == *"MiB more"* ]]; }
-  row "$step.close-room" $? "close refused $no times while files were deleted (first: ${why1:-never}), then: $pf; right after it $S restarts, is on its wire and makes $nf new files" "refused $no times, first: '$why1'; last after '$step1': exit $rf, $pf; restart $r5, https $b5, new files: '$nf' of 200"
+  again=$(restarts_and_writes)
+  [ "$rf" = 0 ] && [ "$again" = "$fine" ] && { [ "$2" = pool ] || [[ $no -ge 1 && $why1 == *"MiB more"* ]]; }
+  row "$step.close-room" $? "close refused $no times while files were deleted (first: ${why1:-never}), then: $pf; right after it $S restarts, is on its wire and makes 200 new files" "refused $no times, first: '$why1'; last after '$step1': exit $rf, $pf; then '$again' (want '$fine')"
   # the files first: at a quota btrfs does not remove a subvolume
   cx $S sh -c 'rm -rf /var/tmp/sv/*; rm -rf /var/tmp/sv' </dev/null; d=$?; pc=$($ps $S close 2>&1); r3=$?; v=$(writes $S); k=$(cx $S cat /root/kept </dev/null 2>&1)
   incus restart $S --timeout 30 </dev/null >/dev/null 2>&1; r4=$?; wait_for 60 reaches $S; b2=$?
