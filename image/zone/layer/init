@@ -24,6 +24,7 @@ mkdir -p /proc /sys /run /tmp
 mounted() { awk -v m="$1" '$2 == m { f = 1 } END { exit !f }' /proc/mounts; }
 mounted /sys || mount -t sysfs sysfs /sys
 # new at each start: what a dockerd that was killed left there would stop the next one
+if [ -L /run ]; then rm -f /run; mkdir /run; fi   # a link in the image would put it on another folder
 mount -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /run
 mkdir -p /run/lock $RUN
 # docker says /var/run; in an image where that is a folder of its own, its pid file would outlive a stop
@@ -42,11 +43,20 @@ fi
 own() { [ -e "$2" ] || [ -L "$2" ] || { mkdir -p "${2%/*}" && ln -s "$1" "$2"; }; }
 own $P/bin/docker /usr/local/bin/docker
 for p in docker-buildx docker-compose; do own $P/libexec/cli-plugins/$p /usr/local/lib/docker/cli-plugins/$p; done
-# dockerd and containerd look for this name alone, and without it run nested containers with no AppArmor profile
-own $P/libexec/apparmor_parser /sbin/apparmor_parser
-# what docker's profile includes, where it is there. Without its line `ptrace (readby)` docker exec is
+# AppArmor for nested containers: always the layer's, as it would be weaker or missing with what some image
+# has. The image's file stays below the mount
+ours() {
+  [ ! "$1" -ef "$2" ] || return 0
+  if [ -e "$2" ] && mount -o bind "$1" "$2" 2>/dev/null; then return; fi
+  if [ -e "$2" ] || [ -L "$2" ]; then mv "$2" "$2.image"; fi
+  mkdir -p "${2%/*}" && ln -s "$1" "$2" || say "$2 is not the layer's: nested containers may run without AppArmor"
+}
+# dockerd and containerd look for this name alone, and without it say nothing and use no profile
+ours $P/libexec/apparmor_parser /sbin/apparmor_parser
+ours $P/etc/apparmor/parser.conf /etc/apparmor/parser.conf
+# what docker's profile includes. Without the line `ptrace (readby)` of abstractions/base docker exec is
 # refused here: in Incus's AppArmor namespace runc does not count as unconfined
-for d in abi abstractions tunables; do own $P/etc/apparmor.d/$d /etc/apparmor.d/$d; done
+for d in abi abstractions tunables; do ours $P/etc/apparmor.d/$d /etc/apparmor.d/$d; done
 
 $bb sh $P/ca.sh || say "the certificates are not all in place"
 
@@ -56,6 +66,8 @@ case $user in
   *) group=$(awk -F: -v u="$user" '$3 == u { print $4; exit }' /etc/passwd 2>/dev/null); group=${group:-0} ;;   # as docker has it for a uid that the image does not know
 esac
 
+# in braces: read as a whole before it runs. A shell reads on in its file, which may be another one by then
+{
 export PATH="$P/libexec:$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # Incus sets container=lxc here (systemd keeps it from its services). dockerd and containerd take it for
 # 'no AppArmor' and would run nested containers unconfined
@@ -78,3 +90,5 @@ while [ -z "$stop" ]; do
   $bb sleep 3 & wait $!
 done
 say "stopped"
+exit 0
+}

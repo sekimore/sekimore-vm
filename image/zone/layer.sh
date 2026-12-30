@@ -100,6 +100,7 @@ done < <(find "$new" -type f)
 # the authorities of Debian's ca-certificates, for a dockerd in an image that has none
 cat "$root"/usr/share/ca-certificates/mozilla/*.crt > "$new/etc/ca-certificates.crt"; used="$used ca-certificates"
 mkdir "$new/etc/apparmor.d"; cp -r "$root"/etc/apparmor.d/{abi,abstractions,tunables} "$new/etc/apparmor.d/"
+mkdir "$new/etc/apparmor"; echo '# nothing: the features of the running kernel' > "$new/etc/apparmor/parser.conf"
 install -m 0755 "$src/init" "$src/ca.sh" "$new/"
 install -m 0644 "$src/daemon.json" "$new/etc/"
 for p in $(tr ' ' '\n' <<<"$used" | sort -u); do
@@ -108,6 +109,8 @@ for p in $(tr ' ' '\n' <<<"$used" | sort -u); do
 done > "$new/VERSIONS"
 cp -rL "$root/usr/share/common-licenses" "$new/doc/" 2>/dev/null || fail "no common-licenses"
 chown -R 0:0 "$new"; chmod -R u=rwX,go=rX "$new"
+odd=$(find "$new" \( ! -type f ! -type d ! -type l \) -o -perm /6000 | head -n 3)
+[ -z "$odd" ] || fail "neither file, folder nor link, or setuid: $odd"
 
 mkdir -p "${dest%/*}"; [ ! -e "$dest" ] || mv "$dest" "$work/old"
 mv "$new" "$dest"
