@@ -27,6 +27,8 @@ struct World {
     checks: Vec<Value>,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
+    /// What `up` answers of the containers.
+    not_ready: Vec<String>,
 }
 
 impl World {
@@ -88,7 +90,10 @@ impl World {
     fn daemon(&mut self, path: &str, body: &[u8]) -> Value {
         let vm = |n: &str| json!({"name": n, "state": "running", "ctl": true, "disk": "d", "console": "c"});
         match path {
-            "/v1/status" | "/v1/up" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
+            "/v1/status" => json!({"vms": [vm("gw"), vm("zone")], "wires": []}),
+            "/v1/up" => {
+                json!({"vms": [vm("gw"), vm("zone")], "wires": [], "not_ready": self.not_ready})
+            }
             "/v1/vms/gw/gateway" => {
                 let (code, body) = self.gateway(&serde_json::from_slice(body).unwrap());
                 json!({"code": code, "body": body})
@@ -128,6 +133,7 @@ impl Host {
                 "over_ceiling": [{"key": "allow_domains", "entry": "gist.example", "whole": true, "by": [".example"], "by_count": 1}],
                 "held_back": [], "approved_error": null}),
             turn: 0,
+            not_ready: vec![],
             applied: vec![],
             checks: vec![],
             broken: None,
@@ -527,6 +533,19 @@ fn a_ceiling_that_went_away_opens_nothing_silently() {
     }
     let (_, out, _) = h.run(&["status"]);
     assert!(out.contains(closed) && !out.contains("in force\n"), "{out}");
+    // closing needs no key
+    let k = h.dir.join("approvals/key");
+    std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o666)).unwrap();
+    for t in &mut h.world.lock().unwrap().tenants {
+        t["state"] = "up".into();
+    }
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("up: closed both zones: "), "{err}");
+    for t in &h.world.lock().unwrap().tenants {
+        assert_eq!(t["state"], "stopped");
+    }
+    std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o600)).unwrap();
     // a close that does not get there is not called one
     h.world.lock().unwrap().broken = Some("/v1/status");
     let (code, _, err) = h.run(&["up"]);
@@ -599,4 +618,23 @@ fn a_key_others_can_read_signs_nothing() {
         "{out}"
     );
     assert_eq!(h.applied(), 2);
+}
+
+#[test]
+fn up_says_which_container_is_late_after_it_put_the_rules_in_force() {
+    let h = Host::new("late");
+    h.approve();
+    h.world.lock().unwrap().not_ready = vec!["trusted has no network".into()];
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("the VMs run, but not all in them does: trusted has no network. Run up again"),
+        "{err}"
+    );
+    assert!(
+        out.contains("zone  running") && out.contains("in force\n"),
+        "{out}"
+    );
+    h.world.lock().unwrap().not_ready.clear();
+    assert_eq!(h.run(&["up"]).0, 0);
 }

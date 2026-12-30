@@ -23,8 +23,8 @@ if [ -r "/sys/class/block/$part/partition" ]; then
   disk=$(basename "$(dirname "$(readlink -f "/sys/class/block/$part")")")
   # exit 1: nothing to grow
   o=$(growpart "/dev/$disk" "$(cat "/sys/class/block/$part/partition")" 2>&1) || case $o in NOCHANGE*) ;; *) echo "note the VM's partition did not grow: $(echo "$o" | one)" ;; esac
-  o=$(resize2fs "$src" 2>&1) || echo "note the VM's filesystem did not grow: $(echo "$o" | one)"
 fi
+o=$(resize2fs "$src" 2>&1) || echo "note the VM's filesystem did not grow: $(echo "$o" | one)"
 
 # is there room for <MiB> more, with the VM's reserve
 room() { o=$("$lib/disk-room.sh" "$1" 2>&1) && return; echo "note $2 stays at $3 MiB, no room for $1 MiB more on the VM's disk:$o"; return 1; }

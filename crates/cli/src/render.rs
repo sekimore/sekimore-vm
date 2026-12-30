@@ -124,6 +124,7 @@ mod tests {
             wires: vec![],
             sizes: None,
             notes: vec![],
+            not_ready: vec![],
         };
         let out = render(&st, true);
         assert!(out.contains("  boot direct  kernel 6.12.1\n"), "{out}");
@@ -179,6 +180,7 @@ mod tests {
             ],
             sizes: None,
             notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(
             render(&st, false),
@@ -206,6 +208,7 @@ mod tests {
             wires: vec![wire("a", 1024, false, true, true, [0, 0])],
             sizes: None,
             notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(
             render(&st, false),
@@ -226,6 +229,7 @@ mod tests {
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],
             sizes: None,
             notes: vec![],
+            not_ready: vec![],
         };
         let out = render(&st, true);
         assert_eq!(

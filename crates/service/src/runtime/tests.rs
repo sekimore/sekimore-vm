@@ -92,6 +92,8 @@ struct World {
     /// what sizes.sh in the zone VM prints, and its exit code
     sizes_out: (String, i32),
     remembered: Option<ZoneSizes>,
+    /// what ready.sh in the zone VM prints
+    ready: Option<Result<(String, i32), String>>,
     space: Option<String>,
 }
 
@@ -217,6 +219,10 @@ impl Host for Fake {
     }
     fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
         let mut w = self.0.lock().unwrap();
+        if cmd.contains("SEKIVM_READY") {
+            w.calls.push(format!("ready {vm}"));
+            return w.ready.clone().unwrap_or(Ok((String::new(), 0)));
+        }
         if cmd.contains("SEKIVM_SIZES") {
             let head = cmd.lines().nth(1).unwrap().to_string();
             w.calls.push(format!("sizes {vm} {head}"));
@@ -756,4 +762,34 @@ fn containers_without_their_limits_do_not_run() {
         "{e}"
     );
     assert!(all(&svc.status(), VmState::Failed));
+}
+
+#[test]
+fn up_waits_for_the_containers_each_time_and_keeps_the_vms_when_one_is_late() {
+    let f = Fake::new(|w| {
+        w.sizes = Some(Ok(sizes_of(8192)));
+        w.ready = Some(Ok((
+            "waits trusted is not up: starting (RUNNING)\n".into(),
+            0,
+        )));
+    });
+    let svc = Service::new(f.clone(), fast());
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running));
+    assert_eq!(st.not_ready, ["trusted is not up: starting (RUNNING)"]);
+    let calls = f.calls();
+    let sizes = calls.iter().position(|c| c.starts_with("sizes ")).unwrap();
+    let ready = calls.iter().position(|c| c == "ready zone").unwrap();
+    assert!(sizes < ready, "{calls:?}");
+    // a second up starts nothing, and asks again
+    f.w().ready = None;
+    assert!(svc.up().unwrap().not_ready.is_empty());
+    let calls = f.calls();
+    assert_eq!(calls.iter().filter(|c| *c == "ready zone").count(), 2);
+    assert_eq!(calls.iter().filter(|c| *c == "start zone").count(), 1);
+    // no answer is not "ready"
+    f.w().ready = Some(Err("timed out".into()));
+    let st = svc.up().unwrap();
+    assert_eq!(st.not_ready, ["the containers were not asked: timed out"]);
+    assert!(all(&svc.status(), VmState::Running));
 }

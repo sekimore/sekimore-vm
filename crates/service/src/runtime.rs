@@ -26,6 +26,11 @@ use crate::state::{next, Event};
 /// Incus's start, the containers' start, then pools that grow while their files move.
 const SIZES_TIMEOUT: Duration = Duration::from_secs(240);
 
+/// For both containers together, after the zone VM answers.
+const READY_LIMIT: Duration = Duration::from_secs(120);
+/// The script's last look at each container comes on top.
+const READY_TIMEOUT: Duration = Duration::from_secs(180);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
     /// Another `up` or `down` is under way.
@@ -287,6 +292,24 @@ impl<H: Host> Service<H> {
         g.sizes = Some((want, is));
         g.notes = notes;
         Ok(())
+    }
+
+    /// The status once the containers can be used. One that cannot in time is said, not an
+    /// error: the VMs keep running, so a person can look into it.
+    fn when_ready(&self) -> Status {
+        let not_ready =
+            match self
+                .host
+                .exec("zone", &sizes::ready_script(READY_LIMIT), READY_TIMEOUT)
+            {
+                Ok((out, 0)) => sizes::not_ready(&out),
+                Ok((_, code)) => vec![format!("the containers were not asked: exit {code}")],
+                Err(e) => vec![format!("the containers were not asked: {e}")],
+            };
+        Status {
+            not_ready,
+            ..self.status()
+        }
     }
 
     /// The sizes and what is to be said of them, for the status.
@@ -636,6 +659,7 @@ impl<H: Host> Api for Service<H> {
             wires,
             sizes,
             notes,
+            not_ready: Vec::new(),
         }
     }
 
@@ -653,7 +677,7 @@ impl<H: Host> Api for Service<H> {
             if relays_up && g.vms.iter().all(|v| v.state == VmState::Running) {
                 g.phase = Phase::Idle;
                 drop(g);
-                return Ok(self.status());
+                return Ok(self.when_ready());
             }
             let leftovers =
                 g.vms.iter().any(|v| v.proc.is_some()) || g.relays.iter().any(|r| r.is_some());
@@ -684,7 +708,7 @@ impl<H: Host> Api for Service<H> {
             self.tear_down(false);
         }
         drop(_release);
-        r.map(|_| self.status()).map_err(ApiError::Failed)
+        r.map(|_| self.when_ready()).map_err(ApiError::Failed)
     }
 
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {

@@ -85,6 +85,7 @@ mod tests {
             wires: vec![],
             sizes: None,
             notes: vec![],
+            not_ready: vec![],
         }
     }
 

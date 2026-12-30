@@ -186,8 +186,14 @@ mod win {
         use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
         let (mut free, mut total) = (0u64, 0u64);
         // SAFETY: a wide C string and two out-parameters of ours.
-        if unsafe { GetDiskFreeSpaceExW(wide(dir).as_ptr(), &mut free, &mut total, null_mut()) }
-            == 0
+        if unsafe {
+            GetDiskFreeSpaceExW(
+                wide(dir.as_os_str()).as_ptr(),
+                &mut free,
+                &mut total,
+                null_mut(),
+            )
+        } == 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -215,7 +221,7 @@ mod win {
         // value, so the last error decides.
         unsafe {
             SetLastError(NO_ERROR);
-            let low = GetCompressedFileSizeW(wide(file).as_ptr(), &mut high);
+            let low = GetCompressedFileSizeW(wide(file.as_os_str()).as_ptr(), &mut high);
             if low == INVALID_FILE_SIZE && GetLastError() != NO_ERROR {
                 return Err(io::Error::last_os_error());
             }

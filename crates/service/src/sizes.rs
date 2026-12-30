@@ -37,6 +37,7 @@ const PART_MIN: u64 = 4 * GIB;
 const HOST_LOW: u64 = 20 * GIB;
 
 const SCRIPT: &str = include_str!("../../../image/zone/sizes.sh");
+const READY: &str = include_str!("../../../image/zone/ready.sh");
 
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -356,6 +357,22 @@ pub fn script(s: &ZoneSizes) -> String {
         c(&s.trusted),
         s.work_mib
     )
+}
+
+/// What the zone VM is given to run at the end of each `up`.
+pub fn ready_script(limit: std::time::Duration) -> String {
+    format!(
+        "bash -s <<'SEKIVM_READY'\nLIMIT={}\n{READY}\nSEKIVM_READY\n",
+        limit.as_secs()
+    )
+}
+
+/// The containers it waited for in vain, each with why.
+pub fn not_ready(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.strip_prefix("waits "))
+        .map(|l| l.chars().filter(|c| !c.is_control()).take(300).collect())
+        .collect()
 }
 
 /// What of the script's output is in force: the disk's parts as they are, and what is to be said.
