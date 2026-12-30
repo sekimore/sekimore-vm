@@ -55,5 +55,7 @@ for f in vfkit sekimore-vm; do
   if [ "$got" != "$want" ]; then
     echo "ERROR: $f has entitlements $got, want $want" >&2; fail=1
   fi
+  # starts under the hardened runtime
+  "$p" --version || { echo "ERROR: $f --version failed" >&2; fail=1; }
 done
 exit $fail
