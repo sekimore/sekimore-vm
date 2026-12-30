@@ -121,6 +121,8 @@ pub struct Paths {
     pub settings: PathBuf,
     /// The person's own folder.
     pub user: Option<PathBuf>,
+    /// `SEKIMORE_VM_CONFIG` names the settings: that file has to be there.
+    pub settings_named: bool,
 }
 
 fn exe(name: &str) -> String {
@@ -149,7 +151,9 @@ impl Paths {
         })?;
         let bin = home.join("bin");
         let user = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-        let settings = get("SEKIMORE_VM_CONFIG").unwrap_or_else(|| {
+        let named = get("SEKIMORE_VM_CONFIG");
+        let settings_named = named.is_some();
+        let settings = named.unwrap_or_else(|| {
             get("XDG_CONFIG_HOME")
                 .or_else(|| user.as_ref().map(|h| h.join(".config")))
                 .unwrap_or_else(|| home.clone())
@@ -165,6 +169,7 @@ impl Paths {
             approvals: get("SEKIMORE_VM_APPROVALS").unwrap_or_else(|| home.join("approvals")),
             settings,
             user,
+            settings_named,
             home,
         })
     }
@@ -223,6 +228,18 @@ impl Paths {
     /// The sync's own files for one folder.
     pub fn sync_dir(&self, project: &str, folder: &str) -> PathBuf {
         self.home.join("sync").join(project).join(folder)
+    }
+
+    /// Without a settings file the defaults count and nothing is kept closed: fine for a person who
+    /// has none, wrong for one who names a file that is gone or misspelled.
+    pub fn check_settings(&self) -> Result<(), String> {
+        if self.settings_named && matches!(self.settings.try_exists(), Ok(false)) {
+            return Err(format!(
+                "{} is not there, and SEKIMORE_VM_CONFIG names it: put it back, or unset SEKIMORE_VM_CONFIG",
+                self.settings.display()
+            ));
+        }
+        Ok(())
     }
 
     pub fn api_dir(&self) -> PathBuf {
@@ -523,6 +540,27 @@ mod tests {
         for f in ["work/a", "work/a/not-yet", "work/h", "work/h/.ssh"] {
             assert!(p.not_shareable(&home.join(f)).is_some(), "{f}");
         }
+    }
+
+    #[test]
+    fn only_settings_that_are_named_have_to_be_there() {
+        let d = std::env::temp_dir().join(format!("sekivm-named-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("c.toml");
+        let p = paths(&[
+            ("SEKIMORE_VM_HOME", d.to_str().unwrap()),
+            ("SEKIMORE_VM_CONFIG", f.to_str().unwrap()),
+        ])
+        .unwrap();
+        let e = p.check_settings().unwrap_err();
+        assert!(e.contains("c.toml is not there"), "{e}");
+        std::fs::write(&f, "").unwrap();
+        p.check_settings().unwrap();
+        paths(&[("SEKIMORE_VM_HOME", d.join("none").to_str().unwrap())])
+            .unwrap()
+            .check_settings()
+            .unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

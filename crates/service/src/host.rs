@@ -95,7 +95,11 @@ pub trait Host: Send + Sync {
         Ok(())
     }
     /// Keeps what the zone VM's disk has now.
-    fn remember(&self, _s: &ZoneSizes) -> Result<(), String> {
+    fn disk_note(&self) -> Option<String> {
+        None
+    }
+
+    fn remember(&self, _asked: &ZoneSizes, _is: &ZoneSizes) -> Result<(), String> {
         Ok(())
     }
     /// Whether the host runs out of space for a disk of this size.
@@ -284,8 +288,12 @@ impl Host for RealHost {
         sizes::fit_disk(&self.paths, s)
     }
 
-    fn remember(&self, s: &ZoneSizes) -> Result<(), String> {
-        sizes::remember(&self.paths, s)
+    fn disk_note(&self) -> Option<String> {
+        sizes::disk_note(&self.paths)
+    }
+
+    fn remember(&self, asked: &ZoneSizes, is: &ZoneSizes) -> Result<(), String> {
+        sizes::remember(&self.paths, asked, is)
     }
 
     fn space_note(&self, disk_mib: u64) -> Option<String> {

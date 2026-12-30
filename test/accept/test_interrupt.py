@@ -30,6 +30,7 @@ STUBS = {
     "go": "echo go version stub",
     # hangs once, in the command that BLOCK_AT names, and logs every call
     "sekimore-vm": """echo "$1" >> "$T/calls"
+echo "${SSH_AUTH_SOCK-none} ${SEKIMORE_VM_CONFIG-none}" >> "$T/persons"
 if [ "$1" = "$BLOCK_AT" ] && [ ! -e "$T/blocked" ]; then : > "$T/blocked"; exec sleep 60; fi
 if [ "$1" = down ] && [ -e "$T/blocked" ]; then echo "stub down"; exit "$DOWN_EXIT"; fi""",
 }
@@ -48,7 +49,7 @@ class Stubbed(unittest.TestCase):
         work = d / "work"
         (work / "image").mkdir(parents=True)
         (work / "image/base.raw").touch()
-        env = dict(os.environ, T=str(d), BLOCK_AT="", DOWN_EXIT="0")
+        env = dict(os.environ, T=str(d), SSH_AUTH_SOCK="/persons-agent", SEKIMORE_VM_CONFIG="/persons.toml", BLOCK_AT="", DOWN_EXIT="0")
         env.update(PATH=f"{d}/bin:{env['PATH']}", WORK=str(work))
         for k, n in ("VFKIT", "vfkit"), ("GVPROXY", "gvproxy"), ("GO", "go"), ("SEKIMORE_VM", "sekimore-vm"):
             env[k] = str(d / "bin" / n)
@@ -118,6 +119,9 @@ class Interrupted(Stubbed):
         if not close_output:
             p.stdout.close()
         calls = (d / "calls").read_text().split()[before:]
+        # no call has the agent or the settings of the person whose Mac it is
+        ours = {f"none {work}/no-settings.toml", f"none {HERE}/small.toml"}
+        self.assertLessEqual(set((d / "persons").read_text().splitlines()), ours)
         found = list((d / "results").glob("*/summary.md"))
         return rc, calls, found[0].read_text() if found else "", disks.exists()
 
