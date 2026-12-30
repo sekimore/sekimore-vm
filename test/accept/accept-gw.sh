@@ -173,6 +173,15 @@ recipe() {
   [ "$1" = zone ] && _x="$_x $(agent_hash)"
   echo "$_x"
 }
+# A person's work is on the zone's disk (Issue #148): only --reprovision deletes a finished one.
+keep_zone() {
+  d=$DISKS/zone
+  [ "$REPROVISION" = 0 ] && [ -f "$d/provisioned.ok" ] && [ -f "$d/disk.raw" ] || return 0
+  [ "$(cat "$d/recipe.txt" 2>/dev/null)" != "$(recipe zone)" ] || return 0
+  SVM=   # finish leaves the VMs that run alone
+  die "nothing was changed: this sekimore-vm makes the zone VM's disk anew, and that deletes everything in the zone (/work, tools, sign-ins): $d/disk.raw. Take out what you want to keep, then run again with --reprovision; or go back to the sekimore-vm you had"
+}
+keep_zone
 TODO=
 for vm in $VMS; do
   d=$DISKS/$vm

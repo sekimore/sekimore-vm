@@ -221,7 +221,8 @@ try {
   # A disk is redone when its recipe changed: the image script, the seed's wires and MTU, and for
   # the gw VM gateway.yml and the sekimore-gw pin.
   $todo = @()
-  foreach ($vm in $Vms) {
+  # the zone first: a refusal changes no disk
+  foreach ($vm in @($Vms | Sort-Object { $_.Name -ne 'zone' })) {
     $d = Join-Path $Disks $vm.Name
     New-Item -ItemType Directory -Force -Path $d | Out-Null
     # the guest provisioning (the forwarder units the image builds on) and the image stage
@@ -230,6 +231,10 @@ try {
     if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk) $(Agent-Hash)" }
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
+    # a person's work is on the zone's disk (Issue #148): only -Reprovision deletes a finished one
+    if ($vm.Name -eq 'zone' -and -not $Reprovision -and $was -ne $recipe -and (Test-Path "$d\provisioned.ok") -and (Test-Path "$d\disk.raw")) {
+      Die "no disk was changed: this sekimore-vm makes the zone VM's disk anew, and that deletes everything in the zone (/work, tools, sign-ins): $d\disk.raw. Take out what you want to keep, then run again with -Reprovision; or go back to the sekimore-vm you had"
+    }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
       Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\sizes.json", "$d\disk.raw", "$d\recipe.txt"
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$d\boot"
