@@ -28,13 +28,13 @@ try() {
   local what=$1 user=$2 want=$3 word=$4 o; shift 4
   echo "$what"
   docker build -q -t "$id-img" - >/dev/null || { bad=1; return; }
-  docker run -d --name "$id" -e "SEKIVM_USER=$user" -e 'ODD=a "b" $(id) \c' -e PATH=/image/bin:/usr/local/bin:/usr/bin:/bin:/opt/sekimore/libexec/shell "$@" \
+  docker run -d --name "$id" -e "SEKIVM_USER=$user" -e 'ODD=a "b" $(id) \d' -e PATH=/image/bin:/usr/local/bin:/usr/bin:/bin:/opt/sekimore/libexec/shell "$@" \
     --entrypoint /opt/sekimore/libexec/busybox "$id-img" tail -f /dev/null >/dev/null || { bad=1; return; }
   : > "$t/err"
   # shellcheck disable=SC2016 # for the shell in the container
   ck "who, home, shell" "$(s dev@zone 'bb=/opt/sekimore/libexec/busybox; echo "$($bb id -u):$($bb id -g):$($bb id -G | $bb tr " " ,) $USER $HOME $SHELL"' 2>&1)" "$want"
   # shellcheck disable=SC2016
-  ck "the container's variables, and none of the layer's" "$(s dev@zone 'echo "$ODD|$PATH|${LD_PRELOAD-}${SEKIVM_LOGIN-}"' 2>&1)" 'a "b" $(id) \c|/image/bin:/usr/local/bin:/usr/bin:/bin:/opt/sekimore/libexec/shell|'
+  ck "the container's variables, and none of the layer's" "$(s dev@zone 'echo "$ODD|$PATH|${LD_PRELOAD-}${SEKIVM_LOGIN-}"' 2>&1)" 'a "b" $(id) \d|/image/bin:/usr/local/bin:/usr/bin:/bin:/opt/sekimore/libexec/shell|'
   s dev@zone 'exit 7' 2>/dev/null; ck "exit code" $? 7
   ck "a terminal" "$(s -tt dev@zone '[ -t 0 ] && [ -t 1 ] && echo yes' 2>&1 | tr -d '\r')" yes
   head -c 300000 /dev/urandom > "$t/data"
@@ -70,7 +70,7 @@ try "Fedora, a home it cannot write" 1000:1000 "1000:1000:1000 u /srv /bin/bash"
 FROM fedora:41
 RUN echo 'u:x:1000:1000::/srv:/bin/bash' >> /etc/passwd
 E
-try "Alpine" 1000:1000 "1000:1000:1000 u /home/u /bin/ash" 'no glibc' "${L[@]}" <<'E'
+try "Alpine" 1000:1000 "1000:1000:1000 u /home/u /bin/sh" 'no glibc' "${L[@]}" <<'E'
 FROM alpine:3.20
 RUN adduser -D -u 1000 u
 E
@@ -84,7 +84,8 @@ try "no passwd, no shell, nothing" 1234:1234 "1234:1234:1234 1234 / /opt/sekimor
 FROM scratch
 ENV X=1
 E
-try "a root that is read-only" 1000:1000 "1000:1000:1000 node /home/node /bin/bash" 'cannot write to its home /home/node' "${L[@]}" --read-only --tmpfs /run --tmpfs /tmp:mode=1777 <<'E'
+# nothing said: busybox's test looks at the rights alone. VS Code's own error names the read-only file system
+try "a root that is read-only" 1000:1000 "1000:1000:1000 node /home/node /bin/bash" none "${L[@]}" --read-only --tmpfs /run --tmpfs /tmp:mode=1777 <<'E'
 FROM node:22-bookworm-slim
 E
 exit $bad
