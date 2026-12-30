@@ -7,7 +7,12 @@ New-Item -ItemType Directory -Force $ApDir | Out-Null
 $ApFile = Join-Path $ApDir 'config.yml'
 # not the settings of the person whose machine this is
 $ApOldConfig = $env:SEKIMORE_VM_CONFIG
-$env:SEKIMORE_VM_CONFIG = Join-Path $ApDir 'settings.toml'
+$ApSettings = [IO.Path]::GetFullPath((Join-Path $ApDir 'settings.toml'))
+# these rows write and delete it: only ever in the acceptance's own folder
+$ApRoot = [IO.Path]::GetFullPath($Work).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+if (-not $ApSettings.StartsWith($ApRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "approve.ps1: $ApSettings is not below $ApRoot" }
+$env:SEKIMORE_VM_CONFIG = $ApSettings
+[IO.File]::Delete($ApSettings)   # what an earlier run, perhaps of another version, left
 
 # the whole version, as the command that is printed has it; status shows its first 12 digits
 function Ap-Id([string]$out) { if ($out -match '--id ([0-9a-f]{64})(\s|$)') { return $Matches[1] }; return 'none' }
