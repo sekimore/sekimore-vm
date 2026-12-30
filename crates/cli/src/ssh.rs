@@ -1,7 +1,7 @@
 //! SSH into the zones' containers, for editors (VS Code Remote-SSH) and plain `ssh`.
 //!
 //! `ssh-config` writes a client configuration of its own, with a key for this alone. The person
-//! includes it with one line. Its ProxyCommand is `ssh-proxy`: `sshd -i` in the container over the
+//! includes it with one line; what the rest of that file changes in it is refused ([`check`]). Its ProxyCommand is `ssh-proxy`: `sshd -i` in the container over the
 //! stream of `exec`, so no port listens on the host, in the VM or in the container.
 
 use std::io::{self, Write};
@@ -15,7 +15,10 @@ use sekimore_vm_service::sys::private_dir;
 
 use crate::enter;
 
-pub const USAGE: &str = "       sekimore-vm ssh-config [--sandbox] | --remove";
+mod check;
+
+pub const USAGE: &str =
+    "       sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>] | --check | --remove";
 
 /// Behind the last dot as the design has it, `<project>.<zone>`; there is one project so far.
 fn host(zone: Zone) -> String {
@@ -85,6 +88,15 @@ fn public_key(line: &str) -> Option<String> {
 /// A path as ssh_config takes it: quoted, with `/` also on Windows, and `%` doubled. `None` for
 /// one that cannot be written there.
 fn quoted(p: &Path) -> Option<String> {
+    Some(plain(p)?.replace('%', "%%"))
+}
+
+/// The same for `Include`, which has no way to write a `%` and takes some characters as a pattern.
+fn included(p: &Path) -> Option<String> {
+    plain(p).filter(|s| !s.contains(['%', '*', '?', '[', ']']))
+}
+
+fn plain(p: &Path) -> Option<String> {
     let s = p.to_str()?;
     let s = if cfg!(windows) {
         s.trim_start_matches(r"\\?\").replace('\\', "/")
@@ -92,15 +104,29 @@ fn quoted(p: &Path) -> Option<String> {
         s.to_string()
     };
     let bad = |c: char| c.is_control() || matches!(c, '"' | '\\' | '$' | '`');
-    (!s.contains(bad)).then(|| format!("\"{}\"", s.replace('%', "%%")))
+    (!s.contains(bad)).then(|| format!("\"{s}\""))
+}
+
+/// What the configuration is written from.
+struct Written {
+    zones: Vec<Zone>,
+    exe: PathBuf,
+    home: PathBuf,
+    /// The person's configuration, when it is not the one ssh reads by itself.
+    file: Option<PathBuf>,
 }
 
 /// Our configuration. The first value ssh finds for an option counts, so each one that a
 /// `Host *` of the person could turn on is here.
-fn config(files: &Files, exe: &Path, zones: &[Zone]) -> Option<String> {
+fn config(files: &Files, a: &Written) -> Option<String> {
     let mut s = String::from("# written by sekimore-vm ssh-config; changes here are lost\n");
-    for &z in zones {
-        let (name, exe) = (host(z), quoted(exe)?);
+    for &z in &a.zones {
+        let (name, exe, home) = (host(z), quoted(&a.exe)?, quoted(&a.home)?);
+        // both as they are now: an editor starts ssh with other variables
+        let file = match &a.file {
+            Some(f) => format!(" --file {}", quoted(f)?),
+            None => String::new(),
+        };
         let (key, known) = (quoted(&files.key())?, quoted(&files.known_hosts(z))?);
         s.push_str(&format!(
             "
@@ -108,18 +134,30 @@ Host {name}
   HostName {name}
   HostKeyAlias {name}
   User dev
-  ProxyCommand {exe} ssh-proxy {zone}
+  ProxyCommand {exe} ssh-proxy {zone} --home {home}{file}
   IdentityFile {key}
   IdentitiesOnly yes
   IdentityAgent none
+  AddKeysToAgent no
   PreferredAuthentications publickey
+  PasswordAuthentication no
+  HostbasedAuthentication no
+  PubkeyAcceptedKeyTypes ssh-ed25519
+  HostKeyAlgorithms ssh-ed25519
   UserKnownHostsFile {known}
   GlobalKnownHostsFile none
   StrictHostKeyChecking yes
   UpdateHostKeys no
+  VerifyHostKeyDNS no
+  CanonicalizeHostname no
   CheckHostIP no
   ForwardAgent no
   ForwardX11 no
+  ForwardX11Trusted no
+  GatewayPorts no
+  ClearAllForwardings no
+  SetEnv LANG=C.UTF-8
+  RemoteCommand none
   Tunnel no
   PermitLocalCommand no
   ControlMaster no
@@ -146,17 +184,44 @@ fn replace(path: &Path, text: &str) -> io::Result<()> {
 }
 
 pub fn ssh_config(args: &[String]) -> ExitCode {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let r = match (Paths::from_env(), &args[..]) {
-        (Some(p), []) => write_config(&p, &[Zone::Trusted]),
-        (Some(p), ["--sandbox"]) => write_config(&p, &[Zone::Sandbox, Zone::Trusted]),
-        (Some(p), ["--remove"]) => remove(&p),
-        (None, _) => Err("no home folder: set SEKIMORE_VM_HOME".into()),
-        _ => {
-            eprintln!("usage:\n{USAGE}");
-            return ExitCode::from(2);
-        }
+    let usage = || {
+        eprintln!("usage:\n{USAGE}");
+        ExitCode::from(2)
     };
+    let (mut sandbox, mut verb, mut file) = (false, None, None);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(a) = args.next() {
+        match a {
+            "--sandbox" if !sandbox => sandbox = true,
+            "--check" | "--remove" if verb.is_none() => verb = Some(a),
+            "--file" if file.is_none() => match args.next() {
+                Some(f) if !f.is_empty() => file = Some(PathBuf::from(f)),
+                _ => return usage(),
+            },
+            _ => return usage(),
+        }
+    }
+    if verb.is_some() && sandbox || verb == Some("--remove") && file.is_some() {
+        return usage();
+    }
+    let r = Paths::from_env()
+        .ok_or_else(|| "no home folder: set SEKIMORE_VM_HOME".to_string())
+        .and_then(|mut p| {
+            let full = |f: &Path| std::path::absolute(f).map_err(|e| e.to_string());
+            p.home = full(&p.home)?;
+            let file = file.as_deref().map(full).transpose()?;
+            match verb {
+                Some("--remove") => remove(&p),
+                Some(_) => check_all(&p, file.as_deref()),
+                None => {
+                    let zones: &[Zone] = match sandbox {
+                        true => &[Zone::Sandbox, Zone::Trusted],
+                        false => &[Zone::Trusted],
+                    };
+                    write_config(&p, zones, file)
+                }
+            }
+        });
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -166,7 +231,40 @@ pub fn ssh_config(args: &[String]) -> ExitCode {
     }
 }
 
-fn write_config(paths: &Paths, zones: &[Zone]) -> Result<(), String> {
+/// The hosts that are in our configuration now.
+fn written(files: &Files) -> Vec<Zone> {
+    let text = std::fs::read_to_string(files.config()).unwrap_or_default();
+    [Zone::Sandbox, Zone::Trusted]
+        .into_iter()
+        .filter(|&z| text.lines().any(|l| l == format!("Host {}", host(z))))
+        .collect()
+}
+
+fn check_all(paths: &Paths, file: Option<&Path>) -> Result<(), String> {
+    let files = Files::new(paths);
+    let zones = written(&files);
+    if zones.is_empty() {
+        return Err("nothing is set up: run sekimore-vm ssh-config".into());
+    }
+    for z in zones {
+        if !check::check(&files.config(), file, &host(z))? {
+            return Err(not_included(file, z));
+        }
+        println!("{}: ok", host(z));
+    }
+    Ok(())
+}
+
+fn not_included(file: Option<&Path>, z: Zone) -> String {
+    format!(
+        "{} is not in {} as sekimore-vm ssh-config wrote it. Run that again, with --file when ssh \
+         reads another file",
+        host(z),
+        check::name(file)
+    )
+}
+
+fn write_config(paths: &Paths, zones: &[Zone], file: Option<PathBuf>) -> Result<(), String> {
     let files = Files::new(paths);
     private_dir(&paths.home)
         .and_then(|_| private_dir(&files.dir))
@@ -188,7 +286,20 @@ fn write_config(paths: &Paths, zones: &[Zone]) -> Result<(), String> {
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let odd = || format!("a path with \" \\ $ or ` in it: {}", files.dir.display());
-    let text = config(&files, &exe, zones).ok_or_else(odd)?;
+    let include = included(&files.config()).ok_or_else(|| {
+        format!(
+            "ssh cannot include a file with % * ? [ or ] in its path: {}",
+            files.config().display()
+        )
+    })?;
+    let include = format!("Include {include}");
+    let w = Written {
+        zones: zones.to_vec(),
+        exe,
+        home: paths.home.clone(),
+        file,
+    };
+    let text = config(&files, &w).ok_or_else(odd)?;
     replace(&files.config(), &text).map_err(|e| format!("{}: {e}", files.config().display()))?;
     println!(
         "hosts: {}",
@@ -198,13 +309,26 @@ fn write_config(paths: &Paths, zones: &[Zone]) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    println!("as the first line of ~/.ssh/config, once:");
-    println!("  Include {}", quoted(&files.config()).ok_or_else(odd)?);
     if zones.contains(&Zone::Sandbox) {
         println!(
-            "VS Code in sandbox: what runs there, the AI too, can act on this computer through VS Code.\n\
-             ssh, shell and exec in a terminal do not have this. https://github.com/sekimore/sekimore-vm/issues/44"
+            "VS Code in sandbox: the AI there can read and change your files and run programs on this \
+             computer. No setting prevents it. https://github.com/sekimore/sekimore-vm/issues/44\n\
+             \"sekimore-vm shell sandbox\" does not have this risk."
         );
+    }
+    let file = w.file.as_deref();
+    let mut there = true;
+    for &z in zones {
+        // wrong in it already, or going to be: said now, and again by each connection
+        if !check::check(&files.config(), file, &host(z))? {
+            there = false;
+            check::check_before(&files.config(), &include, file, &host(z))?;
+        }
+    }
+    if !there {
+        println!("as the first line of {}, once:", check::name(file));
+        println!("  {include}");
+        println!("then: sekimore-vm ssh-config --check");
     }
     Ok(())
 }
@@ -258,17 +382,22 @@ impl HostKey {
     }
 }
 
-/// `ssh-proxy <zone>`, for ssh: its stdin and stdout are the connection.
+/// `ssh-proxy <zone> --home <folder> [--file <ssh configuration>]`, for ssh: its stdin and stdout
+/// are the connection.
 pub fn ssh_proxy(args: &[String]) -> ExitCode {
-    let zone = match args {
-        [z] => Zone::from_name(z),
-        _ => None,
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (zone, home, file) = match a[..] {
+        [z, "--home", h] => (Zone::from_name(z), h, None),
+        [z, "--home", h, "--file", f] => (Zone::from_name(z), h, Some(Path::new(f))),
+        _ => (None, "", None),
     };
     let Some(zone) = zone else {
-        eprintln!("usage: sekimore-vm ssh-proxy sandbox|trusted (ssh runs it)");
+        eprintln!(
+            "usage: sekimore-vm ssh-proxy <zone> --home <folder> [--file <file>] (ssh runs it)"
+        );
         return ExitCode::from(2);
     };
-    match proxy(zone) {
+    match proxy(zone, Path::new(home), file) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("sekimore-vm: ssh: {e}");
@@ -277,13 +406,23 @@ pub fn ssh_proxy(args: &[String]) -> ExitCode {
     }
 }
 
-fn proxy(zone: Zone) -> Result<u8, String> {
-    let paths = Paths::from_env().ok_or("no home folder: set SEKIMORE_VM_HOME")?;
+fn proxy(zone: Zone, home: &Path, file: Option<&Path>) -> Result<u8, String> {
+    let paths = Paths::from_lookup(|k| match k {
+        "SEKIMORE_VM_HOME" => Some(home.into()),
+        _ => std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+    })
+    .ok_or("no home folder")?;
     let files = Files::new(&paths);
     let key = std::fs::read_to_string(files.public_key())
         .ok()
         .and_then(|k| public_key(k.trim_end()))
         .ok_or("no key: run sekimore-vm ssh-config")?;
+    // before the zone gets a byte: ssh has nothing to talk to yet
+    if !check::check(&files.config(), file, &host(zone))? {
+        return Err(not_included(file, zone));
+    }
     let req = ExecRequest {
         command: ["sh", "-c", SSHD, "sh", &key].map(String::from).to_vec(),
         root: true,

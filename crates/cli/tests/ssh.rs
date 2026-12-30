@@ -72,7 +72,42 @@ impl Home {
                 enter::serve(vm, c, &r.method, exec_zone(&r.path).unwrap(), &r.body);
             }
         });
+        std::fs::write(d.join("own"), "").unwrap();
         Home(d)
+    }
+
+    /// The person's ssh configuration, instead of the one of whoever runs this.
+    fn own(&self) -> String {
+        self.0.join("own").to_str().unwrap().into()
+    }
+
+    fn write_own(&self, text: &str) {
+        std::fs::write(self.own(), text).unwrap();
+    }
+
+    fn set_up(&self, args: &[&str]) -> Output {
+        self.run(&[&["ssh-config", "--file", &self.own()], args].concat())
+    }
+
+    /// Set up, with the Include line in the person's file and `more` around it.
+    fn included(&self, before: &str, after: &str) -> Output {
+        self.write_own("");
+        let o = self.set_up(&["--sandbox"]);
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        let line = include(&o);
+        self.write_own(&format!("{before}\n{line}\n{after}\n"));
+        o
+    }
+
+    /// `ssh-proxy` as the configuration has it, started without this program's variables.
+    fn proxy(&self, zone: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
+            .args(["ssh-proxy", zone, "--home", self.0.to_str().unwrap()])
+            .args(["--file", &self.own()])
+            .env_remove("SEKIMORE_VM_HOME")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -93,6 +128,12 @@ fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+fn include(o: &Output) -> String {
+    let t = text(&o.stdout);
+    let l = t.lines().find(|l| l.starts_with("  Include "));
+    l.unwrap_or_else(|| panic!("{t}")).trim().to_string()
+}
+
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap()
 }
@@ -100,7 +141,7 @@ fn read(p: &Path) -> String {
 #[test]
 fn the_configuration_is_the_zones_asked_for_and_ssh_reads_it() {
     let h = Home::new("config", vec![]);
-    let o = h.run(&["ssh-config"]);
+    let o = h.set_up(&[]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     let c = read(&h.ssh("config"));
     assert!(c.contains("Host sekimore-vm.trusted") && !c.contains("sandbox"));
@@ -108,21 +149,17 @@ fn the_configuration_is_the_zones_asked_for_and_ssh_reads_it() {
     assert!(!text(&o.stdout).contains("issues/44"));
     let key = read(&h.ssh("id_ed25519"));
 
-    let o = h.run(&["ssh-config", "--sandbox"]);
-    assert!(
-        text(&o.stdout).contains("can act on this computer")
-            && text(&o.stdout).contains("issues/44")
-    );
+    let o = h.set_up(&["--sandbox"]);
+    let t = text(&o.stdout);
+    assert!(t.contains("can read and change your files and run programs on this computer"));
+    assert!(t.contains("No setting prevents it") && t.contains("issues/44"));
     assert_eq!(read(&h.ssh("id_ed25519")), key, "the key stays");
     // what ssh makes of it, with a person's own settings after it
     let own = h.0.join("own");
-    let include = text(&o.stdout);
-    let include = include.lines().find(|l| l.contains("Include")).unwrap();
-    std::fs::write(
-        &own,
-        format!("{include}\nHost *\n  ForwardAgent yes\n  User me\n  IdentityFile ~/.ssh/mine\n"),
-    )
-    .unwrap();
+    h.write_own(&format!(
+        "{}\nHost *\n  ForwardAgent yes\n  User me\n  IdentityFile ~/.ssh/mine\n",
+        include(&o)
+    ));
     let ssh = |host: &str| {
         let o = Command::new("ssh")
             .arg("-G")
@@ -165,16 +202,15 @@ fn the_host_key_goes_to_known_hosts_and_the_rest_to_ssh() {
     let all = [format!("{KEY}\n").as_bytes(), rest].concat();
     for says in [vec![all.clone()], all.iter().map(|b| vec![*b]).collect()] {
         let h = Home::new("key", says);
-        let o = h.run(&["ssh-proxy", "sandbox"]);
-        assert!(text(&o.stderr).contains("run sekimore-vm ssh-config"));
-        assert!(h.run(&["ssh-config", "--sandbox"]).status.success());
+        assert_eq!(h.proxy("sandbox").status.code(), Some(125));
+        h.included("", "");
         // one of before the image was built again
         std::fs::write(
             h.ssh("known_hosts.sandbox"),
             "sekimore-vm.sandbox ssh-ed25519 old\n",
         )
         .unwrap();
-        let o = h.run(&["ssh-proxy", "sandbox"]);
+        let o = h.proxy("sandbox");
         assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
         assert_eq!(o.stdout, rest);
         assert_eq!(
@@ -196,8 +232,8 @@ fn a_container_cannot_write_anything_else_into_known_hosts() {
     ];
     for says in cases {
         let h = Home::new("bad", vec![says.clone()]);
-        h.run(&["ssh-config", "--sandbox"]);
-        let o = h.run(&["ssh-proxy", "sandbox"]);
+        h.included("", "");
+        let o = h.proxy("sandbox");
         let e = text(&o.stderr);
         assert_eq!(o.status.code(), Some(125), "{e}");
         assert!(e.contains("no host key"), "{e}");
@@ -207,9 +243,99 @@ fn a_container_cannot_write_anything_else_into_known_hosts() {
     let h = Home::new("uses", vec![]);
     for a in [
         &["ssh-proxy"][..],
-        &["ssh-proxy", "gw"],
+        &["ssh-proxy", "sandbox"],
+        &["ssh-proxy", "gw", "--home", "/x"],
+        &["ssh-config", "--file"],
+        &["ssh-config", "--check", "--sandbox"],
         &["ssh-config", "--all"],
     ] {
         assert_eq!(h.run(a).status.code(), Some(2), "{a:?}");
     }
+}
+
+/// ssh adds these up, or takes the first one: a `Host *` of the person would act on the zone.
+#[test]
+fn what_the_persons_configuration_changes_is_refused_and_named() {
+    let agent = "Host *\n  ForwardAgent yes\n  IdentityAgent /tmp/agent";
+    let cases = [
+        (
+            "",
+            "Host *\n  RemoteForward 18272 127.0.0.1:80",
+            "remoteforward 18272",
+        ),
+        ("", "Host *\n  SendEnv SECRET_*", "sendenv SECRET_*"),
+        (
+            "",
+            "Host *\n  IdentityFile ~/.ssh/mine",
+            "identityfile ~/.ssh/mine",
+        ),
+        (
+            "",
+            "Host *\n  LocalForward 18273 127.0.0.1:80",
+            "localforward 18273",
+        ),
+        (agent, "", "forwardagent yes"),
+        (agent, "", "identityagent /tmp/agent"),
+        ("SetEnv TOKEN=abc", "", "setenv TOKEN"),
+        (
+            "StrictHostKeyChecking no",
+            "",
+            "stricthostkeychecking false",
+        ),
+        ("ForwardX11 yes", "", "forwardx11 yes"),
+    ];
+    let h = Home::new("person", vec![format!("{KEY}\nin").into_bytes()]);
+    for (before, after, named) in cases {
+        h.included(before, after);
+        let (check, again) = (h.set_up(&["--check"]), h.set_up(&["--sandbox"]));
+        let o = h.proxy("sandbox");
+        for (o, code) in [(&check, 1), (&again, 1), (&o, 125)] {
+            let e = text(&o.stderr);
+            assert_eq!(o.status.code(), Some(code), "{named}: {e}");
+            assert!(e.contains(&format!("  {named}")), "{named}: {e}");
+            assert!(
+                e.contains("Host * !sekimore-vm.*") && !e.contains("abc"),
+                "{e}"
+            );
+        }
+        assert!(o.stdout.is_empty(), "ssh got a byte: {named}");
+    }
+    // with the pattern that the message names, and with what does no harm
+    h.included(
+        "",
+        "Host * !sekimore-vm.*\n  RemoteForward 18272 127.0.0.1:80\n  ForwardAgent yes\n\
+         Host *\n  SendEnv LANG LC_*\n  Compression yes\n  ServerAliveInterval 60",
+    );
+    let o = h.set_up(&["--check"]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout),
+        "sekimore-vm.sandbox: ok\nsekimore-vm.trusted: ok\n"
+    );
+    assert_eq!(h.proxy("sandbox").stdout, b"in");
+}
+
+#[test]
+fn the_persons_configuration_is_looked_at_before_the_line_is_in_it() {
+    let h = Home::new("before", vec![format!("{KEY}\nin").into_bytes()]);
+    h.write_own("Host *\n  RemoteForward 18272 127.0.0.1:80\n");
+    let o = h.set_up(&["--sandbox"]);
+    let e = text(&o.stderr);
+    assert!(
+        !o.status.success() && e.contains("remoteforward 18272"),
+        "{e}"
+    );
+    assert!(e.contains(&h.own()) && !e.contains(".try"), "{e}");
+    // without the line nothing connects, whatever the caller does
+    h.write_own("");
+    assert!(h.set_up(&["--sandbox"]).status.success());
+    for o in [h.set_up(&["--check"]), h.proxy("sandbox")] {
+        assert!(!o.status.success() && text(&o.stderr).contains("is not in"));
+    }
+    assert!(std::fs::read_dir(h.0.join("ssh")).unwrap().all(|f| !f
+        .unwrap()
+        .file_name()
+        .to_str()
+        .unwrap()
+        .contains(".try")));
 }

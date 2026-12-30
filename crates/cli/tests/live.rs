@@ -308,10 +308,60 @@ fn closed(home: &std::path::Path) -> Result<String, String> {
     )
 }
 
+/// Stands in for ~/.ssh/config, which is not touched here.
+fn own_config(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("enter-ssh-config")
+}
+
+/// Sets SSH up with a person's configuration that says `more` after the Include line.
+fn ssh_set_up(home: &std::path::Path, more: &str) -> Result<(), String> {
+    let own = own_config(home);
+    std::fs::write(&own, "").map_err(|e| e.to_string())?;
+    let o = Command::new(program())
+        .args(["ssh-config", "--sandbox", "--file"])
+        .arg(&own)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let t = String::from_utf8_lossy(&o.stdout).into_owned();
+    let Some(line) = t.lines().find(|l| l.starts_with("  Include ")) else {
+        let e = String::from_utf8_lossy(&o.stderr).into_owned();
+        return Err(format!("no Include line: {t} {e}"));
+    };
+    std::fs::write(&own, format!("{line}\n{more}\n")).map_err(|e| e.to_string())
+}
+
+/// A person's `Host *` that would open a way back: no connection, and the reason.
+fn ssh_person(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    ssh_set_up(
+        home,
+        "Host *\n  RemoteForward 18272 127.0.0.1:9\n  SendEnv SVM_SECRET",
+    )?;
+    let bad = ssh(home, &[], h, "echo in");
+    ssh_set_up(
+        home,
+        "Host * !sekimore-vm.*\n  RemoteForward 18272 127.0.0.1:9",
+    )?;
+    let good = ssh(home, &[], h, "echo in");
+    let ok = bad.out.is_empty()
+        && bad.err.contains("remoteforward 18272")
+        && bad.err.contains("sendenv SVM_SECRET")
+        && good.text() == "in\n"
+        && good.code == Some(0);
+    check(
+        ok,
+        format!(
+            "with Host *: {}; with Host * !sekimore-vm.*: {}",
+            bad.all(),
+            good.all()
+        ),
+    )
+}
+
 fn ssh(home: &std::path::Path, args: &[&str], host: &str, cmd: &str) -> Out {
     let o = Command::new("ssh")
         .arg("-F")
-        .arg(home.join("ssh").join("config"))
+        .arg(own_config(home))
         .args(args)
         .args([host, cmd])
         .stdin(Stdio::null())
@@ -385,7 +435,7 @@ fn ssh_editor(home: &std::path::Path) -> Result<String, String> {
         .port();
     let mut c = Command::new("ssh")
         .arg("-F")
-        .arg(home.join("ssh").join("config"))
+        .arg(own_config(home))
         .args(["-N", "-D", &format!("127.0.0.1:{socks}"), h])
         .stdin(Stdio::null())
         .spawn()
@@ -445,20 +495,19 @@ fn rows() {
     row("shell", shell(&home));
     row("shell.closed", closed(&home));
     row("shell.paste", paste(&home));
-    let made = Command::new(program())
-        .args(["ssh-config", "--sandbox"])
-        .output()
-        .unwrap();
-    println!("{}", String::from_utf8_lossy(&made.stdout));
-    println!("{}", String::from_utf8_lossy(&made.stderr));
+    if let Err(e) = ssh_set_up(&home, "") {
+        println!("ssh-config: {e}");
+    }
     row("ssh.sandbox", ssh_session(&home, "sandbox"));
     row("ssh.trusted", ssh_session(&home, "trusted"));
     row("ssh.editor", ssh_editor(&home));
     row("ssh.refused", ssh_refused(&home));
+    row("ssh.person", ssh_person(&home));
     let gone = Command::new(program())
         .args(["ssh-config", "--remove"])
         .status()
         .unwrap();
+    let _ = std::fs::remove_file(own_config(&home));
     let left = std::fs::read_dir(home.join("ssh")).map_or(0, |d| d.count());
     row(
         "ssh.removed",

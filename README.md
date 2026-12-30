@@ -94,15 +94,33 @@ Do not put it in a folder a zone can write to. On macOS and Linux a key that oth
 ### SSH, for VS Code Remote-SSH
 
 ```
-sekimore-vm ssh-config --sandbox     # once; without --sandbox only trusted
+sekimore-vm ssh-config --sandbox      # once; without --sandbox only trusted
 ```
 
-Put the `Include` line it prints first in `~/.ssh/config`. Then `ssh sekimore-vm.sandbox`, or in VS
-Code *Remote-SSH: Connect to Host...*, `sekimore-vm.sandbox`, folder `/work`.
+Put the `Include` line it prints first in `~/.ssh/config`, then:
 
-- **VS Code in sandbox: what runs there, the AI too, can act on this computer through VS Code**
-  ([Issue #44](https://github.com/sekimore/sekimore-vm/issues/44)). `ssh`, `shell` and `exec` in a
-  terminal do not have this.
+```
+sekimore-vm ssh-config --check
+ssh sekimore-vm.sandbox               # VS Code: Remote-SSH: Connect to Host..., folder /work
+```
+
+- **VS Code in sandbox: the AI there can read and change your files and run programs on this computer.
+  No setting prevents it** ([Issue #44](https://github.com/sekimore/sekimore-vm/issues/44)).
+  `sekimore-vm shell sandbox` does not have this risk.
+- `ssh` in a terminal shows what the zone prints as it is: it can set the clipboard, for one. `shell` and
+  `exec` take that out.
+- **A `Host *` of yours acts on the zones too**: a `RemoteForward` in it would let the zone reach this
+  computer. Write `Host * !sekimore-vm.*` instead. `--check` and each connection look at what `ssh -G` says,
+  and refuse with the lines that are in the way.
+- VS Code with `remote.SSH.configFile`: `ssh-config --sandbox --file <that file>`, and the `Include` line
+  goes in there.
+- VS Code fetches its server and extensions from inside the zone. Either the zone's rules allow
+  `update.code.visualstudio.com`, `vscode.download.prss.microsoft.com`, `.vscode-cdn.net`,
+  `marketplace.visualstudio.com`, `.vscode-unpkg.net`, `.gallerycdn.vsassets.io` and
+  `.gallery.vsassets.io`; or VS Code's settings have the computer fetch them:
+  `"remote.SSH.localServerDownload": "always"`, `"remote.downloadExtensionsLocally": true`. Neither has been
+  tried with VS Code yet.
+- Windows: with the `ssh` that comes with Windows. Git's own may not find the included file.
 - Nothing listens: `ssh` runs `sekimore-vm ssh-proxy`, which starts an `sshd` in the container for
   this connection. The key is for this alone, the host key is checked without a question.
 - Forwarding goes from the host into the container only. No agent, no X11, no `-R`.
