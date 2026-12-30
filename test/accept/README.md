@@ -108,8 +108,9 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 |---|---|
 | `gw.config` | `gw-config` writes one tenant per wire with every wire MAC of the seeds |
 | `*.provision`, `*.image` | both disks provisioned; the image stage done (the gw VM's build time in the detail) |
-| `provision.time` | INFO: the time until both disks were done, and each VM's parts |
-| `provision.stopped` | only when a VM failed: neither provisioning VM runs any more |
+| `*.shutdown` | after its image stage the VM shut down by itself within 90 s, and openvmm exited with 0; otherwise its disk is not used |
+| `provision.time` | INFO, when all of that went well: the time until both VMs were off, and each one's parts |
+| `provision.stopped` | only when it did not (a VM failed, the time ran out, no clean shutdown): neither provisioning VM runs any more |
 | `zone.containers` | both containers run after `up`, started at boot |
 | `gw.wires`, `relay.*.link`, `zone.cable.*` | each wire is `lan0` in its tenant's namespace and up, none in the gw VM's own namespace; the forwarders connected |
 | `gw.no-docker` | no docker, dockerd, containerd or podman, and no toolchain left in the gw VM |
