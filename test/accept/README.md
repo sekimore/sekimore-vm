@@ -256,12 +256,13 @@ The rows are slice 2's, by the same names. What differs:
 
 | Row | On macOS |
 |---|---|
-| `openvmm.pin`, `host.smart-app-control` | no counterpart: `vfkit.pin` for the first; Smart App Control is Windows' |
+| `openvmm.pin`, `host.smart-app-control` | no counterpart: `vfkit.pin` for the first; Smart App Control is Windows'. The row `windows.only` says so |
 | `gw.boot.held` | INFO: macOS cannot hold a file against writing. vfkit boots from private copies instead: `gw.boot.copies` |
 | `gw.boot.cmdline` | PASS when the guest's `/proc/cmdline` is the whole command line, spaces included, that vfkit was given in its one `--bootloader` option |
 | `gw.boot.copies`, `gw.boot.copies.gone` | the kernel and the initrd in vfkit's command line are copies in `exe/` with the pinned sha256, readable by this user only; there are only those of the running VM, and none after `down` |
 | `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
 | `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
+| `cleanup.down` | only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks |
 
 To start the two VMs by hand from those disks:
 
