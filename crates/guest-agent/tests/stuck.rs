@@ -2,14 +2,18 @@
 //! was sent to it.
 #![cfg(target_os = "linux")]
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use sekimore_vm_guest_agent::{serve, Config};
 use sekimore_vm_proto::enter::{Size, Start, ToGuest, Tty, Zone};
+use sekimore_vm_proto::signing;
+
+/// One test at a time: the open files are counted.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A connection to the host as vfkit carries it: the guest's end closes only when a write to a host
 /// that is gone fails.
@@ -24,12 +28,67 @@ fn through_vfkit() -> (UnixStream, UnixStream) {
     (host, guest)
 }
 
+fn ends(t: std::thread::JoinHandle<()>, what: &str) {
+    let end = Instant::now() + Duration::from_secs(8);
+    while !t.is_finished() {
+        assert!(Instant::now() < end, "{what}: still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    t.join().unwrap();
+}
+
+/// Nothing is written on the stream of signatures while nobody signs, so with vfkit the guest does
+/// not learn that the host has gone. The host's next stream ends the old one, as sekimore-gw closes
+/// that; or its next request does.
+#[test]
+fn a_stream_of_signatures_ends_when_the_host_went() {
+    let _alone = ALONE.lock();
+    let path = std::env::temp_dir().join(format!("svm-stuck-sign-{}", std::process::id()));
+    let gateway = UnixListener::bind(&path).unwrap();
+    let open = || {
+        let (mut host, guest) = through_vfkit();
+        let cfg = Config {
+            incus: "/nonexistent".into(),
+            control: "/nonexistent".into(),
+            signing: Some(path.clone()),
+        };
+        let t = std::thread::spawn(move || serve(guest, &cfg));
+        assert_eq!(signing::start(&mut host).unwrap(), Ok(()));
+        (host, t, gateway.accept().unwrap().0)
+    };
+    let (host, old, at_gateway) = open();
+    drop(host);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!old.is_finished(), "the stand-in is not like vfkit");
+    let (mut host, new, mut newer) = open();
+    drop(at_gateway);
+    ends(old, "replaced");
+    // the new one works
+    let mut b = [0; 3];
+    newer.write_all(b"ask").unwrap();
+    host.read_exact(&mut b).unwrap();
+    host.write_all(b"yes").unwrap();
+    newer.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"yes");
+
+    drop(host);
+    newer
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let _ = newer.write_all(b"ask");
+    assert_eq!(newer.read(&mut b).unwrap(), 0, "the gateway sees the end");
+    drop(newer);
+    ends(new, "asked");
+    std::fs::remove_file(&path).unwrap();
+}
+
 fn open_files() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
 
 #[test]
 fn unread_input_does_not_keep_a_session() {
+    let _alone = ALONE.lock();
     let d = std::env::temp_dir().join(format!("svm-stuck-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     let incus: PathBuf = d.join("incus");
@@ -58,6 +117,7 @@ fn unread_input_does_not_keep_a_session() {
         let cfg = Config {
             incus: incus.clone(),
             control: "/nonexistent".into(),
+            signing: None,
         };
         let t = std::thread::spawn(move || serve(guest, &cfg));
         let start = Start {

@@ -143,6 +143,34 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+## Signed commits
+
+Not usable yet: the gw VM's part, in its image and in sekimore-gw, is still to come.
+
+A zone can have git sign commits and tags with your SSH key, which stays in your ssh-agent. It is
+off until you name the key when the daemon starts:
+
+```
+ssh-keygen -lf ~/.ssh/id_ed25519.pub    # the fingerprint, SHA256:...
+SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
+```
+
+- Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
+- Only signatures of git with this one key: no login, no other key, no list of them.
+- Nobody sees what is signed, only its hash. Code in the zone can have any commit or tag signed in
+  your name. Best use a key for this alone.
+- `sekimore-vm status` says whether it is on and, if no signature can be given now, why.
+- `log/daemon.log` has a line with the hash for each signature. If it cannot be written, there is
+  no signature.
+- After 10,000 signatures in the 24 hours from the first one it stops, for all zones: no person makes
+  as many. `sekimore-vm status` says so. Look at the log, which has every hash and the time. If those
+  are not yours, something in a zone or in the gw VM asked for them: take the key out of the agent
+  (`ssh-add -d`) and make the VMs anew before you go on. `sekimore-vm down` and `up` lifts the stop, or
+  the end of the 24 hours.
+- With `ssh-add -c` the agent asks you each time. It cannot tell which zone asks or for what, and
+  after a yes the next question can come at once. While a question is open, your own programs wait
+  for the agent too.
+
 ## Spikes
 
 - [spike/wiring](spike/wiring/) — one gateway per wire, emulated with containers on Linux
