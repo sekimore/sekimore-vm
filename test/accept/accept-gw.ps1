@@ -209,6 +209,8 @@ try {
   # --- the runtime's environment -----------------------------------------------------------------
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
+  # the images' sizes, not those this computer would give
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Here 'small.toml'
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run
@@ -227,7 +229,7 @@ try {
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
-      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\disk.raw", "$d\recipe.txt"
+      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\sizes.json", "$d\disk.raw", "$d\recipe.txt"
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$d\boot"
       $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
@@ -659,6 +661,9 @@ try {
   $r = Svm @('down')
   $left = @(Wait-Gone $before 30)
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
+
+  # with the VMs down: starts them again from a copy of the disks
+  Rows-File 'sizes.ps1'
 } catch {
   $exitCode = 1
   Write-Host "ERROR: $($_.Exception.Message)"

@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
+    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus, ZoneSizes,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::Boot;
@@ -20,7 +20,11 @@ use sekimore_vm_vmm::{Verified, VmSpec};
 use crate::config::{VMS, WIRES};
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
+use crate::sizes;
 use crate::state::{next, Event};
+
+/// Incus's start, the containers' start, then pools that grow while their files move.
+const SIZES_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -149,6 +153,10 @@ struct Inner {
     vms: Vec<Vm>,
     relays: Vec<Option<Box<dyn Relay>>>,
     verified: Option<Verified>,
+    /// What the running zone VM was asked to be, and what it is.
+    sizes: Option<(ZoneSizes, ZoneSizes)>,
+    /// What its start had to say.
+    notes: Vec<String>,
 }
 
 pub struct Service<H: Host> {
@@ -185,6 +193,8 @@ impl<H: Host> Service<H> {
                 vms,
                 relays: WIRES.iter().map(|_| None).collect(),
                 verified: None,
+                sizes: None,
+                notes: Vec::new(),
             }),
             exit: AtomicBool::new(false),
             info,
@@ -221,8 +231,17 @@ impl<H: Host> Service<H> {
         let verified = self.host.verify()?;
         // a VMM left by a daemon that was killed is still ending: its sockets and disk first
         let specs: Vec<VmSpec> = self.lock().vms.iter().map(|v| v.spec.clone()).collect();
+        let sizes = self.host.sizes()?;
         for s in &specs {
             self.host.wait_free(s)?;
+        }
+        if let Some(s) = &sizes {
+            self.host.fit_disk(s)?;
+            let mut g = self.lock();
+            if let Some(vm) = g.vms.iter_mut().find(|v| v.name == "zone") {
+                vm.spec.mem = format!("{}M", s.memory_mib);
+                vm.spec.cpus = s.cpus;
+            }
         }
         self.host
             .clean()
@@ -239,7 +258,68 @@ impl<H: Host> Service<H> {
             }
             g.verified = Some(verified);
         }
-        self.wait_ctl(None)
+        self.wait_ctl(None)?;
+        sizes.map_or(Ok(()), |s| self.apply_sizes(s))
+    }
+
+    /// Gives the containers in the zone VM that just started their parts. An error when a limit
+    /// is not in force: one container could take what is the other's.
+    fn apply_sizes(&self, want: ZoneSizes) -> Result<(), String> {
+        let (out, code) = self
+            .host
+            .exec("zone", &sizes::script(&want), SIZES_TIMEOUT)
+            .map_err(|e| format!("the containers' sizes: {e}"))?;
+        if code != 0 {
+            let out: String = out
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .collect();
+            return Err(format!(
+                "the containers' limits are not in force: {}",
+                out.split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        }
+        let (is, mut notes) = sizes::applied(&want, &out);
+        if let Err(e) = self.host.remember(&is) {
+            notes.push(format!("the zone VM's sizes were not kept: {e}"));
+        }
+        let mut g = self.lock();
+        g.sizes = Some((want, is));
+        g.notes = notes;
+        Ok(())
+    }
+
+    /// The sizes and what is to be said of them, for the status.
+    fn sizes_now(&self) -> (Option<ZoneSizes>, Vec<String>) {
+        let (now, mut notes) = {
+            let g = self.lock();
+            (g.sizes.clone(), g.notes.clone())
+        };
+        let next = self.host.sizes();
+        let sizes = match (now, next) {
+            (Some((asked, is)), Ok(Some(next))) => {
+                if next != asked {
+                    notes.push(format!(
+                        "the settings ask for {} at the zone VM's next start: down, then up",
+                        sizes::summary(&next)
+                    ));
+                }
+                Some(is)
+            }
+            (Some((_, is)), Ok(None)) => Some(is),
+            (now, Err(e)) => {
+                notes.push(format!("the next up will refuse the settings: {e}"));
+                now.map(|(_, is)| is)
+            }
+            (None, Ok(next)) => next,
+        };
+        if let Some(n) = sizes
+            .as_ref()
+            .and_then(|s| self.host.space_note(s.disk_mib))
+        {
+            notes.push(n);
+        }
+        (sizes, notes)
     }
 
     /// Waits until every starting VM (`only`: that one) answers on its control channel; an error
@@ -353,6 +433,8 @@ impl<H: Host> Service<H> {
             }
         }
         g.verified = None;
+        g.sizes = None;
+        g.notes.clear();
         drop(g);
         let _ = self.host.clean();
     }
@@ -547,10 +629,13 @@ impl<H: Host> Api for Service<H> {
             .zip(relays)
             .map(|(w, st)| relay::wire_status(w.name, w.port, st.is_some(), st.as_ref()))
             .collect();
+        let (sizes, notes) = self.sizes_now();
         Status {
             daemon: Some(self.info.clone()),
             vms,
             wires,
+            sizes,
+            notes,
         }
     }
 

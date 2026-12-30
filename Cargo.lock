@@ -401,6 +401,7 @@ dependencies = [
  "sekimore-vm-vmm",
  "serde",
  "serde_json",
+ "toml",
  "uds_windows",
  "windows-sys 0.61.2",
 ]

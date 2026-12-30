@@ -7,11 +7,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sekimore_vm_api::ZoneSizes;
 use sekimore_vm_cable::{Config as CableConfig, Stats, Wire};
 use sekimore_vm_vmm::boot::Boot;
 use sekimore_vm_vmm::{Verified, VmProcess, VmSpec, Vmm};
 
 use crate::config::{Paths, WireDef, CTL_PORT, VMS, WIRES};
+use crate::sizes;
 use crate::sock;
 
 pub type Proc = Box<dyn VmProcess>;
@@ -70,6 +72,22 @@ pub trait Host: Send + Sync {
     }
     /// Where to look when a VM failed.
     fn vm_logs(&self, vm: &str) -> String;
+    /// The zone VM's sizes for its next start; `None` leaves it as [`Host::spec`] has it.
+    fn sizes(&self) -> Result<Option<ZoneSizes>, String> {
+        Ok(None)
+    }
+    /// Makes the disk of the zone VM, which does not run, as long as it is to be.
+    fn fit_disk(&self, _s: &ZoneSizes) -> Result<(), String> {
+        Ok(())
+    }
+    /// Keeps what the zone VM's disk has now.
+    fn remember(&self, _s: &ZoneSizes) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether the host runs out of space for a disk of this size.
+    fn space_note(&self, _disk_mib: u64) -> Option<String> {
+        None
+    }
 }
 
 pub struct RealHost {
@@ -219,6 +237,22 @@ impl Host for RealHost {
 
     fn wait_free(&self, spec: &VmSpec) -> Result<(), String> {
         self.vmm.wait_free(spec).map_err(|e| e.to_string())
+    }
+
+    fn sizes(&self) -> Result<Option<ZoneSizes>, String> {
+        sizes::wanted(&self.paths).map(Some)
+    }
+
+    fn fit_disk(&self, s: &ZoneSizes) -> Result<(), String> {
+        sizes::fit_disk(&self.paths, s)
+    }
+
+    fn remember(&self, s: &ZoneSizes) -> Result<(), String> {
+        sizes::remember(&self.paths, s)
+    }
+
+    fn space_note(&self, disk_mib: u64) -> Option<String> {
+        sizes::host_note(&self.paths, disk_mib)
     }
 
     fn vm_logs(&self, vm: &str) -> String {

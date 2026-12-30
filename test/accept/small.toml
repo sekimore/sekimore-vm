@@ -1,0 +1,14 @@
+# The acceptance's sizes: those of the images, so that the rows fill disks and memory quickly.
+[vm]
+memory = "2G"
+cpus = 2
+disk = "20G"
+work = "4G"
+
+[vm.sandbox]
+memory = "768M"
+disk = "4G"
+
+[vm.trusted]
+memory = "768M"
+disk = "4G"

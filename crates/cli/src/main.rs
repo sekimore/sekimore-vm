@@ -24,7 +24,7 @@ use sekimore_vm_api::{
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
-use sekimore_vm_service::{daemon, relay, sys};
+use sekimore_vm_service::{daemon, relay, sizes, sys};
 use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
@@ -149,6 +149,18 @@ fn with_rules(cmd: &str, paths: &Paths, st: &Status, o: &Opts) -> ExitCode {
 
 /// What `status` shows when no daemon runs: everything stopped.
 fn stopped(paths: &Paths) -> Status {
+    let (sizes, mut notes) = match sizes::wanted(paths) {
+        Ok(s) => (Some(s), vec![]),
+        Err(e) => (
+            None,
+            vec![format!("the next up will refuse the settings: {e}")],
+        ),
+    };
+    notes.extend(
+        sizes
+            .as_ref()
+            .and_then(|s| sizes::host_note(paths, s.disk_mib)),
+    );
     Status {
         daemon: None,
         vms: VMS
@@ -169,6 +181,8 @@ fn stopped(paths: &Paths) -> Status {
             .iter()
             .map(|w| relay::wire_status(w.name, w.port, false, None))
             .collect(),
+        sizes,
+        notes,
     }
 }
 
