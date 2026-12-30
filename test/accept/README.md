@@ -79,13 +79,26 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   | the VM | the rest, at least 2 GiB | Incus, logs, the guest agent |
 
   `/usr/local/lib/sekivm/work-grow.sh <MiB>` in the VM makes `/work` larger while the containers run, as far as the reserve allows. It cannot shrink. The rows grow it, then set it back with both containers stopped, so a run leaves the disk no larger.
-- A container that filled its own pool may not start again: Incus writes there at each start. From the VM:
+- A container that filled its root (3 GiB) or its own pool mostly does not start again: Incus writes there at each start. From the VM:
 
   ```
-  /usr/local/lib/sekivm/pool-spare.sh sandbox open    # lends it the 256 MiB kept back
+  /usr/local/lib/sekivm/pool-spare.sh sandbox open    # lends it the 256 MiB kept back, for the pool and the root
   incus start sandbox                                 # then delete files in it
   /usr/local/lib/sekivm/pool-spare.sh sandbox close   # takes them back; fails while they are needed
   ```
+
+  If it filled those as well, the last resort is a larger pool, as far as the VM's disk allows. A pool does not shrink again:
+
+  ```
+  incus stop -f sandbox
+  /usr/local/lib/sekivm/disk-room.sh 1024             # is there room for 1 GiB more?
+  incus storage set sandbox size=5120MiB
+  incus config device set sandbox root size=4GiB      # when it is the root that is full
+  incus start sandbox                                 # then delete files in it
+  /usr/local/lib/sekivm/pool-spare.sh sandbox close
+  ```
+
+  `incus storage set <pool> size=` always hands the container the whole pool, the part kept back too: run `close` after it, whatever it was for.
 - The two provisioning boots run together, each with half the host's CPUs (8 at most), and take 1 to 2 minutes, more when Debian's mirrors are slow. When one fails, the other is stopped at once and reported as stopped, not finished; a disk already finished is kept. Nothing is kept between builds: the packages come from Debian and sekimore-gw is built from source each time (Issue #86 has the numbers).
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
@@ -95,8 +108,9 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 |---|---|
 | `gw.config` | `gw-config` writes one tenant per wire with every wire MAC of the seeds |
 | `*.provision`, `*.image` | both disks provisioned; the image stage done (the gw VM's build time in the detail) |
-| `provision.time` | INFO: the time until both disks were done, and each VM's parts |
-| `provision.stopped` | only when a VM failed: neither provisioning VM runs any more |
+| `*.shutdown` | after its image stage the VM shut down by itself within 90 s, and openvmm exited with 0; otherwise its disk is not used |
+| `provision.time` | INFO, when all of that went well: the time until both VMs were off, and each one's parts |
+| `provision.stopped` | only when it did not (a VM failed, the time ran out, no clean shutdown): neither provisioning VM runs any more |
 | `zone.containers` | both containers run after `up`, started at boot |
 | `gw.wires`, `relay.*.link`, `zone.cable.*` | each wire is `lan0` in its tenant's namespace and up, none in the gw VM's own namespace; the forwarders connected |
 | `gw.no-docker` | no docker, dockerd, containerd or podman, and no toolchain left in the gw VM |
@@ -105,7 +119,19 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.a.dns.allow`, `zones.a.dns.deny` | the sandbox's gateway answers the allowed name and refuses (NXDOMAIN) another |
 | `zones.a.https.allow`, `zones.a.sni.deny` | https to the allowed host passes through the gateway (certificate checked); the same address with another SNI, or none, is refused (certificate not checked, so only the gateway can refuse) |
 | `zones.gw.by-wire` | a name allowed on wire b only: trusted gets it, sandbox gets neither the DNS answer nor the connection |
-| `gw.api.not-on-wire` | from the sandbox only DNS answers on the gateway's address; the service listens on IP only in the tenants' namespaces; the API is the unix socket, not in a tenant's namespace |
+| `gw.api.not-on-wire` | from the sandbox only DNS answers on the gateway's address; the service listens on IP only in the tenants' namespaces; the API is the unix socket, for root and one group, not in a tenant's namespace |
+| `gw.api.version`, `gw.api.standalone` | the API answers on the unix socket in the gw VM and names the approval format it knows; with the image's standalone `gateway.yml` it refuses a change (that it takes signed rules, and only those: `rules.*`) |
+| `gw.records`, `gw.records.room`, `gw.records.restart` | the records name the allowed host (asked for, connected to) and the refused one; at their bound (512 MiB for both tenants) they leave the disk 512 MiB or more; after a restart of the gw VM they are still there, under the same source |
+| `rules.look` | `approve` without a terminal: shows what the project's file would open, with its lines and their number, says that the image's own rules are in force, and changes nothing |
+| `rules.whole-version` | the 12 digits that are shown approve nothing: `--id` takes the whole sha256 |
+| `rules.approve` | the version shown, given by its id, is in force in the running gw VM: sandbox gets the common host only, trusted also its own |
+| `rules.request` | a later edit of the file opens nothing; `status` says that it waits |
+| `rules.restart-gw`, `rules.gateway-crash` | after `restart gw` the approved version is in force again without a question; after a crash of the service the zones are closed, `status` says so, `up` brings it back |
+| `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
+| `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
+| `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
+| `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
+| `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
 | `zones.<c>.unprivileged`, `zones.idmap`, `zones.escape.uid-to-trusted-rootfs` | neither container's root is the VM's; their uid ranges do not overlap; sandbox's root uid outside its container cannot write trusted's root (trusted's can: the control) |
 | `zones.<c>.wire`, `zones.vm.no-wire`, `zones.vm.no-bridge`, `zones.sandbox.to-trusted-wire`, `zones.escape.nic` | each container has its wire as eth0, address and route from its config; the VM has neither wire nor a bridge; sandbox gets neither a page from trusted nor an answer from trusted's gateway (trusted gets each: the control). A TCP connection alone says nothing: the gateway takes it itself, then judges it |
@@ -120,9 +146,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither, and `incus exec` works again (`restart.incusd.exec`: after the failure above too) |
 | `zones.restart.tainted.<c>` | the container's root names its eth0 like the other wire, sets an alias, MTU, address and queue, and powers off: the other container restarts on its wire, and this one starts with none of it |
 | `zones.restart.reboot` | `reboot` by root in sandbox: a new init, confined, on its wire, with dockerd; trusted untouched |
-| `zones.restart.unconfined`, `zones.restart.no-seccomp`, `zones.restart.no-profile` | sandbox set to run without its AppArmor profile, without a seccomp filter, or under an incusd that loads no profile: `incus start` fails and the hook says why; as it was before, it runs again (the control) |
+| `zones.restart.unconfined`, `zones.restart.no-seccomp`, `zones.restart.no-profile`, `zones.restart.profile-gone` | sandbox set to run without its AppArmor profile, without a seccomp filter, under an incusd that loads no profile, or with its own profile named but no longer loaded: `incus start` fails and the hook says why; as it was before, it runs again (the control) |
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
-| `zones.restart.pool-full` | sandbox filled its own pool with data and small files and stopped: it runs again after `pool-spare.sh open` (the detail says whether it started without), deletes them, and the spare goes back; its other files kept, trusted untouched |
+| `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
+| `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on |
 | `gw.kernel` | INFO, when the image is built: its kernel, and the base image's |
 | `gw.boot`, `gw.boot.held` | the gw VM runs the image's kernel, booted directly, by the status and by the guest itself, with its modules on the disk; the two files cannot be written, renamed or deleted while it runs |
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
@@ -226,25 +253,55 @@ How the runtime differs from Windows:
 | `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
 | `disk.lock` | SIGKILL to the daemon and `up` at once, while the old vfkit still runs: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |
 
+## Slice 2 on macOS (Issue #79)
+
+```
+bash test/accept/accept-gw.sh                  # --reprovision, --images-only, --remove-disks
+```
+
+Prerequisites, tools and environment variables are slice 1b's (`lib.sh` is what the two scripts share). The images are made by the scripts of slice 2, unchanged, in Debian's arm64 image; the disks (`vm-gw/` in the work folder) are made again when a recipe changes, and `--remove-disks` removes them at the end of the run.
+
+The rows are slice 2's, by the same names. What differs:
+
+- `openvmm.pin` is `vfkit.pin`; `host.smart-app-control` is Windows' only (the row `windows.only` lists what is not here).
+- `cleanup.down` is there only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks.
+- Not here yet (Issue #79): `gw.boot.held`, `.mismatch`, `.uefi`, `.no-modules`, `gw.boot.time.*`, and those after a restart of the gw VM: `gw.restart.*`, `zones.wire.gw-restart`, `gw.systemd.boot`, `zones.a.after-restart`, `gw.records.restart`.
+
+To start the two VMs by hand from those disks:
+
+```
+bash test/accept/accept-gw.sh --images-only
+W=~/.sekimore-vm-accept
+export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
+export SEKIMORE_VM_GVPROXY=$(ls $W/bin/gvproxy-v*)
+target/release/sekimore-vm up
+python3 test/accept/ctl.py $W/home/run/zone.sock 60 'incus exec sandbox -- curl -sSI https://github.com/'
+target/release/sekimore-vm down
+```
+
+The gateway lets sandbox reach github.com, and trusted also api.github.com.
+
 ### On the self-hosted runner (`mac-accept` workflow)
 
-`.github/workflows/mac-accept.yml` runs this script on a maintainer's Mac (labels `self-hosted,
+`.github/workflows/mac-accept.yml` runs these scripts on a maintainer's Mac (labels `self-hosted,
 macOS, ARM64, vm-mac-arm64`, the runner of `mac-spike`; the two share the concurrency group
 `mac-vm`). It is started by hand only:
 
 ```
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
 ```
 
 It uses the runner's Homebrew vfkit (`VFKIT=/opt/homebrew/bin/vfkit`) until a build is pinned.
 Only `summary.md` is printed in the job log and uploaded; the console (unmasked addresses and
 paths) stays in `test/accept/results/console.log` of the workspace until the next checkout
-cleans it. The disks stay in `~/.sekimore-vm-accept` between runs.
+cleans it. The disks stay in `~/.sekimore-vm-accept` between runs; those of `gw_image`
+(`accept-gw.sh`) are made anew and removed each time.
 
 ## Linux check of the scripts
 
-`accept.ps1`, `accept-gw.ps1`, `lib.ps1` (their shared helpers) and `boot.ps1` (the direct boot's rows): parse, 5.1 syntax, ASCII, variable spellings:
+`accept.ps1`, `accept-gw.ps1`, `lib.ps1` (their shared helpers), `boot.ps1` (the direct boot's rows) and every other `.ps1` here: parse, 5.1 syntax, ASCII, variable spellings:
 
 ```
 bash test/accept/ps-check-in-docker.sh
