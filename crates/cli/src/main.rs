@@ -4,18 +4,26 @@
 //! sekimore-vm up [-v]              start the daemon if needed, boot the gw VM and the zone VM
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
+//! sekimore-vm restart gw [-v]      boot the gw VM again; the zone VM and the wires stay up
+//! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
+//!                                  print the gw VM's gateway.yml: one tenant per wire
 //! ```
 
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use sekimore_vm_api::{ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_STATUS, PATH_UP};
+use sekimore_vm_api::{
+    ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_RESTART_GW, PATH_STATUS, PATH_UP,
+};
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
+use sekimore_vm_service::gwconf::{self, Allow};
 use sekimore_vm_service::{daemon, relay, sys};
 
 mod render;
 
-const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]";
+const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
+       sekimore-vm restart gw [-v] [--json]
+       sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]";
 
 struct Opts {
     verbose: bool,
@@ -33,11 +41,23 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    if cmd == "gw-config" {
+        return gw_config(&args[1..]);
+    }
+    let mut rest = &args[1..];
+    if cmd == "restart" {
+        // only the gw VM restarts on its own: the zone VM's wires end at the gateway
+        if rest.first().map(String::as_str) != Some("gw") {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        rest = &rest[1..];
+    }
     let mut o = Opts {
         verbose: false,
         json: false,
     };
-    for a in &args[1..] {
+    for a in rest {
         match a.as_str() {
             "-v" | "--verbose" => o.verbose = true,
             "--json" => o.json = true,
@@ -66,6 +86,7 @@ fn main() -> ExitCode {
         "up" => up(&paths, &o),
         "status" => status(&paths, &o),
         "down" => down(&paths, &o),
+        "restart" => restart_gw(&paths, &o),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -190,6 +211,68 @@ fn status(paths: &Paths, o: &Opts) -> ExitCode {
         }
         Err(e) => fail("status", e),
     }
+}
+
+fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {
+    // a poweroff (up to 60s), then a boot (up to 300s for the control channel)
+    match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(420)) {
+        Ok(Some(st)) => {
+            print(&st, o);
+            ExitCode::SUCCESS
+        }
+        Ok(None) => fail("restart", "no daemon runs: run up"),
+        Err(e) => fail("restart", e),
+    }
+}
+
+/// `--allow sandbox=github.com,.pythonhosted.org --allow-tcp trusted=github.com:22`, each
+/// repeatable; a tenant not named gets an empty list.
+fn gw_config(args: &[String]) -> ExitCode {
+    let mut allow: Vec<(String, Allow)> = WIRES
+        .iter()
+        .map(|w| (w.tenant.to_string(), Allow::default()))
+        .collect();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let tcp = match flag.as_str() {
+            "--allow" => false,
+            "--allow-tcp" => true,
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        let Some((tenant, names)) = it.next().and_then(|v| v.split_once('=')) else {
+            return fail("gw-config", format!("{flag} takes <tenant>=<name>,..."));
+        };
+        let Some((_, a)) = allow.iter_mut().find(|(t, _)| t == tenant) else {
+            return fail("gw-config", format!("no tenant {tenant}"));
+        };
+        for n in names.split(',').filter(|n| !n.is_empty()) {
+            let ok = if tcp {
+                gwconf::valid_host_port(n)
+            } else {
+                gwconf::valid_domain(n)
+            };
+            if !ok {
+                return fail("gw-config", format!("{flag}: not a valid name: {n:?}"));
+            }
+            if tcp {
+                a.tcp.push(n.to_string());
+            } else {
+                a.domains.push(n.to_string());
+            }
+        }
+    }
+    print!(
+        "{}",
+        gwconf::gateway_yml(|t| allow
+            .iter()
+            .find(|(n, _)| n == t)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default())
+    );
+    ExitCode::SUCCESS
 }
 
 fn down(paths: &Paths, o: &Opts) -> ExitCode {

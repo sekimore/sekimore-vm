@@ -1,0 +1,69 @@
+#!/bin/bash
+# The gw VM side of accept-gw.ps1's rows, run as root in the gw VM over the control channel.
+# One line of output per call (key=value where a row reads several things).
+#   gw.sh ctr <tenant> <counter>   packets of one guard counter in gwt-<tenant>
+#   gw.sh ctrs <tenant>            every guard counter: name=packets ...
+#   gw.sh neigh|ip4|ip6|sysctls <tenant>   what a guard row compares before and after an attack
+#   gw.sh listeners <tenant>       the service's TCP/UDP listeners there and in the root namespace
+#   gw.sh wires                    the root namespace's links; lan0 in each tenant; forwarder states
+#   gw.sh image                    what the image holds: the package, no Docker, DNS upstream
+#   gw.sh systemd                  the unit as systemd runs it: state, restarts, seccomp, tenants
+#   gw.sh restart|reload           systemctl restart / reload, then what the service logged since
+set -u
+one() { tr '\n' ' ' | sed 's/  */ /g; s/ $//'; }
+ns() { echo "gwt-$1"; }
+case ${1:-} in
+  ctr)
+    ip netns exec "$(ns "$2")" nft list counters 2>/dev/null |
+      awk -v n="$3" '/counter /{ c=$2 } /packets/{ if (c == n) { print $2; f=1; exit } } END { if (!f) print 0 }'
+    ;;
+  ctrs)
+    ip netns exec "$(ns "$2")" nft list counters 2>/dev/null | awk '/counter /{ c=$2 } /packets/{ printf "%s=%s ", c, $2 }'; echo
+    ;;
+  neigh) ip -n "$(ns "$2")" neigh show dev lan0 | one; echo ;;
+  ip4) { ip -n "$(ns "$2")" -4 -o addr show dev lan0; ip -n "$(ns "$2")" -4 route; } | one; echo ;;
+  ip6) { ip -n "$(ns "$2")" -6 route 2>&1; ip -n "$(ns "$2")" -6 -o addr show dev lan0 2>&1; } | one; echo ;;
+  sysctls)
+    # shellcheck disable=SC2016 # expanded by the inner sh
+    ip netns exec "$(ns "$2")" sh -c 'for k in ipv6/conf/lan0/disable_ipv6 ipv6/conf/lan0/accept_ra ipv4/ip_forward ipv4/conf/lan0/rp_filter ipv4/conf/lan0/arp_ignore ipv4/conf/lan0/arp_announce; do printf "%s=%s " $k $(cat /proc/sys/net/$k); done'
+    echo
+    ;;
+  listeners)
+    socks() { "$@" ss -Hltunp 2>/dev/null | grep 'sekimore-gw' | awk '{ print $1, $5 }' | sort | paste -sd, -; }
+    echo "root=[$(socks)] tenant=[$(socks ip netns exec "$(ns "$2")")] api_root=$(ss -Hxlp 2>/dev/null | grep -c 'api.sock') api_tenant=$(ip netns exec "$(ns "$2")" ss -Hxlp 2>/dev/null | grep -c 'api.sock') api_mode=$(stat -c '%a %U:%G' /run/sekimore-gw/api.sock 2>&1)"
+    ;;
+  wires)
+    printf 'root=[%s]' "$(ip -o link show | awk -F': ' '{ print $2 }' | cut -d@ -f1 | paste -sd' ' -)"
+    for d in /run/netns/gwt-*; do
+      [ -e "$d" ] || continue
+      n=${d##*/}
+      printf ' %s=[%s]' "$n" "$(ip -n "$n" -br link show lan0 2>&1 | one)"
+    done
+    for f in /run/sekivm/fwd-*.state; do [ -f "$f" ] && printf ' %s=%s' "${f##*/}" "$(head -c 60 "$f" | one)"; done
+    echo
+    ;;
+  image)
+    docker=$(for c in docker dockerd containerd podman; do command -v "$c"; done | paste -sd' ' -)
+    echo "image=[$(cat /var/lib/sekivm/gw-image 2>&1)] package=$(dpkg-query -W -f '${Version}' sekimore-gw 2>&1) cargo=$(command -v cargo || echo none) containers=[${docker:-none}] resolv=[$(grep '^nameserver' /etc/resolv.conf | one)] kernel=$(uname -r)"
+    ;;
+  systemd)
+    pid=$(systemctl show -P MainPID sekimore-gw)
+    st=/proc/$pid/status
+    filt=$(systemctl show -P SystemCallFilter sekimore-gw | wc -w)
+    sys=$(grep -E '^(Seccomp|Seccomp_filters|NoNewPrivs|CapBnd):' "$st" 2>/dev/null | one)
+    ready=$(journalctl -b -u sekimore-gw -o cat --no-pager | grep -o 'ready tenants=[^ ]* secs=[0-9.]*' | tail -n 1)
+    eperm=$(journalctl -b -u sekimore-gw -o cat --no-pager | grep -ciE 'operation not permitted|bad system call|SIGSYS')
+    echo "active=$(systemctl is-active sekimore-gw) nrestarts=$(systemctl show -P NRestarts sekimore-gw) syscallfilter_entries=$filt $sys ready=[$ready] eperm_lines=$eperm status=[$(sekimore-gw status 2>&1 | one)] tenants=[$(sekimore-gw tenants 2>&1 | paste -sd';' -)]"
+    ;;
+  restart|reload)
+    since=$(date '+%Y-%m-%d %H:%M:%S')
+    sleep 1
+    systemctl "$1" sekimore-gw 2>&1 | one
+    for _ in $(seq 50); do systemctl is-active -q sekimore-gw && break; sleep 0.1; done
+    sleep 0.5
+    lines=$(journalctl -u sekimore-gw --since "$since" -o cat --no-pager | grep -E 'tenant .* up|ready tenants|reloaded|refused|failed' | one)
+    echo "active=$(systemctl is-active sekimore-gw) nrestarts=$(systemctl show -P NRestarts sekimore-gw) log=[$lines]"
+    ;;
+  *)
+    echo "usage: gw.sh ctr|ctrs|neigh|ip4|ip6|sysctls|listeners|wires|image|systemd|restart|reload ..." >&2; exit 2 ;;
+esac

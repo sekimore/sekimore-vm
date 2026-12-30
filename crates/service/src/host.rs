@@ -47,6 +47,9 @@ pub trait Host: Send + Sync {
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String>;
     /// Removes the sockets a previous run left (also after a crash).
     fn clean(&self) -> io::Result<()>;
+    /// Removes one VM's own vsock socket, which its VMM left when it exited; the relays'
+    /// sockets of that VM stay (they keep listening).
+    fn clean_vm(&self, vm: &str) -> io::Result<()>;
     /// Where to look when a VM failed.
     fn vm_logs(&self, vm: &str) -> String;
 }
@@ -109,6 +112,10 @@ impl Host for RealHost {
 
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String> {
         exec(&self.paths.vsock(vm), cmd, timeout)
+    }
+
+    fn clean_vm(&self, vm: &str) -> io::Result<()> {
+        remove(&self.paths.vsock(vm))
     }
 
     fn clean(&self) -> io::Result<()> {

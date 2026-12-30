@@ -8,6 +8,7 @@
 //! | GET | `/v1/status` | [`Status`] |
 //! | POST | `/v1/up` | [`Status`] once both VMs answer on their control channel |
 //! | POST | `/v1/down` | [`Status`]; the daemon exits after answering |
+//! | POST | `/v1/vms/gw/restart` | [`Status`] once the gw VM answers again; the zone VM and the relays keep running |
 //!
 //! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
 
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 pub const PATH_STATUS: &str = "/v1/status";
 pub const PATH_UP: &str = "/v1/up";
 pub const PATH_DOWN: &str = "/v1/down";
+pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
 
 /// The state of one VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

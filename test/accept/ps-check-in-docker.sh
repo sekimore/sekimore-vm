@@ -1,5 +1,5 @@
 #!/bin/bash
-# Static checks of accept.ps1 in Linux PowerShell (it cannot run here: OpenVMM and WHP are
+# Static checks of accept.ps1, accept-gw.ps1 and lib.ps1 in Linux PowerShell (it cannot run here: OpenVMM and WHP are
 # Windows only): it parses, has no syntax Windows PowerShell 5.1 lacks (&&, ||, ternary, ??,
 # ?.), is ASCII (5.1 reads a file without a BOM as ANSI), has LF line ends, spells every variable
 # one way (PowerShell ignores case: $r and $R are one variable) and assigns no automatic variable.
@@ -28,44 +28,59 @@ cp "$tgz" "$ctx/pwsh.tgz"
 printf 'FROM debian:trixie\nADD pwsh.tgz /opt/pwsh/\nRUN chmod +x /opt/pwsh/pwsh\nENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 POWERSHELL_TELEMETRY_OPTOUT=1\n' > "$ctx/Dockerfile"
 docker build -q -t sekimore-vm-pwsh "$ctx" >/dev/null || die "docker build"
 fails=0
-f=$here/accept.ps1
-if LC_ALL=C grep -nP '[^\x00-\x7F]' "$f"; then echo "FAIL  accept.ps1 is not ASCII"; fails=$((fails + 1)); else echo "ok    accept.ps1 is ASCII"; fi
-if grep -q $'\r' "$f"; then echo "FAIL  accept.ps1 has CR"; fails=$((fails + 1)); else echo "ok    accept.ps1 has LF line ends"; fi
+for f in "$here"/accept.ps1 "$here"/accept-gw.ps1 "$here"/lib.ps1; do
+  n=$(basename "$f")
+  if LC_ALL=C grep -nP '[^\x00-\x7F]' "$f"; then echo "FAIL  $n is not ASCII"; fails=$((fails + 1)); else echo "ok    $n is ASCII"; fi
+  if grep -q $'\r' "$f"; then echo "FAIL  $n has CR"; fails=$((fails + 1)); else echo "ok    $n has LF line ends"; fi
+done
 cat > "$ctx/check.ps1" <<'PS'
 $ErrorActionPreference = 'Stop'
 $bad = 0
-$tokens = $null; $errs = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile('/k/accept.ps1', [ref]$tokens, [ref]$errs)
-if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "FAIL  parse: $($_.Extent.StartLineNumber): $($_.Message)" }; $bad++ }
-else { Write-Host 'ok    accept.ps1 parses' }
-$new = $ast.FindAll({ param($a)
-    $a -is [System.Management.Automation.Language.PipelineChainAst] -or
-    $a -is [System.Management.Automation.Language.TernaryExpressionAst] -or
-    ($a -is [System.Management.Automation.Language.BinaryExpressionAst] -and $a.Operator -eq 'QuestionQuestion') -or
-    ($a -is [System.Management.Automation.Language.MemberExpressionAst] -and $a.NullConditional) }, $true)
-if ($new.Count -gt 0) { $new | ForEach-Object { Write-Host "FAIL  not in 5.1: line $($_.Extent.StartLineNumber): $($_.Extent.Text)" }; $bad++ }
-else { Write-Host 'ok    no PowerShell 7-only syntax' }
-$vars = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)
-$spell = @{}
-foreach ($v in $vars) {
-  $n = $v.VariablePath.UserPath
-  if ($n -match ':') { continue }
-  $k = $n.ToLowerInvariant()
-  if (-not $spell.ContainsKey($k)) { $spell[$k] = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal) }
-  $null = $spell[$k].Add($n)
+function Parse([string]$path) {
+  $tokens = $null; $errs = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errs)
+  $n = Split-Path -Leaf $path
+  if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Host "FAIL  $n parse: $($_.Extent.StartLineNumber): $($_.Message)" }; $script:bad++ }
+  else { Write-Host "ok    $n parses" }
+  return $ast
 }
-$clash = @($spell.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | ForEach-Object { ($_.Value | Sort-Object) -join '/' })
-if ($clash.Count -gt 0) { Write-Host "FAIL  one variable, several spellings (PowerShell ignores case): $($clash -join ', ')"; $bad++ }
-else { Write-Host "ok    every variable has one spelling ($($spell.Count) names)" }
-$auto = @('args', 'input', 'host', 'pid', 'home', 'error', 'matches', 'this', 'psitem', 'event', 'sender', 'myinvocation',
-  'profile', 'pwd', 'psboundparameters', 'executioncontext', 'foreach', 'switch', 'ofs', 'stacktrace', 'iswindows', 'islinux', 'ismacos')
-$assigned = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) |
-  ForEach-Object { $_.Left.FindAll({ param($b) $b -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) }
-$assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ForEachStatementAst] }, $true) | ForEach-Object { $_.Variable }
-$assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ParameterAst] }, $true) | ForEach-Object { $_.Name }
-$hit = @($assigned | Where-Object { $_ -and $auto -contains $_.VariablePath.UserPath.ToLowerInvariant() } | ForEach-Object { "line $($_.Extent.StartLineNumber): `$$($_.VariablePath.UserPath)" })
-if ($hit.Count -gt 0) { Write-Host "FAIL  assigns an automatic variable: $($hit -join ', ')"; $bad++ }
-else { Write-Host 'ok    no automatic variable assigned' }
+$asts = @{}
+foreach ($n in @('accept.ps1', 'accept-gw.ps1', 'lib.ps1')) { $asts[$n] = Parse "/k/$n" }
+foreach ($n in $asts.Keys) {
+  $ast = $asts[$n]
+  $new = $ast.FindAll({ param($a)
+      $a -is [System.Management.Automation.Language.PipelineChainAst] -or
+      $a -is [System.Management.Automation.Language.TernaryExpressionAst] -or
+      ($a -is [System.Management.Automation.Language.BinaryExpressionAst] -and $a.Operator -eq 'QuestionQuestion') -or
+      ($a -is [System.Management.Automation.Language.MemberExpressionAst] -and $a.NullConditional) }, $true)
+  if ($new.Count -gt 0) { $new | ForEach-Object { Write-Host "FAIL  $n not in 5.1: line $($_.Extent.StartLineNumber): $($_.Extent.Text)" }; $bad++ }
+  else { Write-Host "ok    $n has no PowerShell 7-only syntax" }
+  $auto = @('args', 'input', 'host', 'pid', 'home', 'error', 'matches', 'this', 'psitem', 'event', 'sender', 'myinvocation',
+    'profile', 'pwd', 'psboundparameters', 'executioncontext', 'foreach', 'switch', 'ofs', 'stacktrace', 'iswindows', 'islinux', 'ismacos')
+  $assigned = $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true) |
+    ForEach-Object { $_.Left.FindAll({ param($b) $b -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) }
+  $assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ForEachStatementAst] }, $true) | ForEach-Object { $_.Variable }
+  $assigned += $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.ParameterAst] }, $true) | ForEach-Object { $_.Name }
+  $hit = @($assigned | Where-Object { $_ -and $auto -contains $_.VariablePath.UserPath.ToLowerInvariant() } | ForEach-Object { "line $($_.Extent.StartLineNumber): `$$($_.VariablePath.UserPath)" })
+  if ($hit.Count -gt 0) { Write-Host "FAIL  $n assigns an automatic variable: $($hit -join ', ')"; $bad++ }
+  else { Write-Host "ok    $n assigns no automatic variable" }
+}
+# one spelling per variable, over each script together with lib.ps1, which it dot-sources
+foreach ($n in @('accept.ps1', 'accept-gw.ps1')) {
+  $vars = @($asts[$n], $asts['lib.ps1']) | ForEach-Object { $_.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) }
+  $spell = @{}
+  foreach ($v in $vars) {
+    $vn = $v.VariablePath.UserPath
+    if ($vn -match ':') { $vn = $vn.Substring($vn.IndexOf(':') + 1); if ($v.VariablePath.UserPath -notmatch '^script:') { continue } }
+    $k = $vn.ToLowerInvariant()
+    if (-not $spell.ContainsKey($k)) { $spell[$k] = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::Ordinal) }
+    $null = $spell[$k].Add($vn)
+  }
+  $clash = @($spell.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | ForEach-Object { ($_.Value | Sort-Object) -join '/' })
+  if ($clash.Count -gt 0) { Write-Host "FAIL  $n + lib.ps1: one variable, several spellings (PowerShell ignores case): $($clash -join ', ')"; $bad++ }
+  else { Write-Host "ok    $n + lib.ps1: every variable has one spelling ($($spell.Count) names)" }
+}
+$ast = $asts['accept.ps1']
 # the deny probes: a list of 3-element lists, not one flat list
 $p = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$probes' }, $true)
 # returned with a leading comma, so the pipeline does not unroll the outer list

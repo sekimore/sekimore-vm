@@ -1,7 +1,7 @@
 //! The REST routes: a pure function from a request to a status code and a JSON body, so the
 //! tests need no socket.
 
-use sekimore_vm_api::{ErrorBody, PATH_DOWN, PATH_STATUS, PATH_UP};
+use sekimore_vm_api::{ErrorBody, PATH_DOWN, PATH_RESTART_GW, PATH_STATUS, PATH_UP};
 use serde::Serialize;
 
 use crate::runtime::{Api, ApiError};
@@ -20,7 +20,7 @@ fn error(code: u16, msg: impl Into<String>) -> (u16, Vec<u8>) {
 pub fn route(api: &dyn Api, method: &str, path: &str) -> (u16, Vec<u8>) {
     let want = match path {
         PATH_STATUS => "GET",
-        PATH_UP | PATH_DOWN => "POST",
+        PATH_UP | PATH_DOWN | PATH_RESTART_GW => "POST",
         _ => return error(404, format!("no such path: {path}")),
     };
     if method != want {
@@ -29,6 +29,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str) -> (u16, Vec<u8>) {
     let r = match path {
         PATH_STATUS => Ok(api.status()),
         PATH_UP => api.up(),
+        PATH_RESTART_GW => api.restart("gw"),
         _ => api.down(),
     };
     match r {
@@ -78,6 +79,11 @@ mod tests {
             self.calls.lock().unwrap().push("down");
             Ok(st(VmState::Stopped))
         }
+        fn restart(&self, vm: &str) -> Result<Status, ApiError> {
+            assert_eq!(vm, "gw");
+            self.calls.lock().unwrap().push("restart");
+            Ok(st(VmState::Running))
+        }
     }
 
     fn api(up: Result<(), ApiError>) -> FakeApi {
@@ -96,7 +102,11 @@ mod tests {
         assert_eq!(s.vms[0].state, VmState::Running);
         assert_eq!(route(&a, "GET", "/v1/status").0, 200);
         assert_eq!(route(&a, "POST", "/v1/down").0, 200);
-        assert_eq!(*a.calls.lock().unwrap(), ["up", "status", "down"]);
+        assert_eq!(route(&a, "POST", "/v1/vms/gw/restart").0, 200);
+        assert_eq!(
+            *a.calls.lock().unwrap(),
+            ["up", "status", "down", "restart"]
+        );
     }
 
     #[test]
@@ -118,6 +128,8 @@ mod tests {
         assert_eq!(route(&a, "GET", "/v1/up").0, 405);
         assert_eq!(route(&a, "POST", "/v1/status").0, 405);
         assert_eq!(route(&a, "DELETE", "/v1/down").0, 405);
+        assert_eq!(route(&a, "GET", "/v1/vms/gw/restart").0, 405);
+        assert_eq!(route(&a, "POST", "/v1/vms/zone/restart").0, 404);
         assert_eq!(route(&a, "GET", "/").0, 404);
         assert_eq!(route(&a, "GET", "/v1/status/../up").0, 404);
         assert!(a.calls.lock().unwrap().is_empty());
