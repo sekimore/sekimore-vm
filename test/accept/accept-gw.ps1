@@ -458,7 +458,7 @@ try {
   $p = Oneline (Zn "ports $GA 22 53 80 443 8080 15001" 30)
   $l = Gw 'listeners sandbox'
   $want = '22 filtered, 53 open, 80 filtered, 443 filtered, 8080 filtered, 15001 filtered'
-  $lOk = (Kv $l 'root') -eq '' -and (Kv $l 'tenant') -eq "tcp ${GA}:15001,tcp ${GA}:53,udp ${GA}:53" -and [int](Kv $l 'api_root') -ge 1 -and (Kv $l 'api_tenant') -eq '0'
+  $lOk = (Kv $l 'root') -eq '' -and (Kv $l 'tenant') -eq "tcp ${GA}:15001,tcp ${GA}:53,udp ${GA}:53" -and [int](Kv $l 'api_root') -ge 1 -and (Kv $l 'api_tenant') -eq '0' -and $l -match 'api_mode=660 root:sekimore-gw-admin( |$)'
   Row 'gw.api.not-on-wire' $(if ($p -eq $want -and $lOk) { 'PASS' } else { 'FAIL' }) "from sandbox to $GA`: $p (want: $want); gw: $l"
 
   Records-Rows
