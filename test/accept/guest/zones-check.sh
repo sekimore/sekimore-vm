@@ -571,7 +571,10 @@ check_new() {
 # sandbox from a Dockerfile, built in its own dockerd (ct-build.sh). The base is the nested image: no
 # registry is among the gateway's names
 check_build() {
-  lib=/usr/local/lib/sekivm; build=$lib/ct-build.sh; tp=$(cpid $T); was=$(eth0_is $S); p0=$(cpid $S)
+  lib=/usr/local/lib/sekivm; build=$lib/ct-build.sh
+  # busybox's ip and iproute2's say it with other blanks, and only one says linkdown
+  wire_is() { eth0_is $S | sed 's/ linkdown//' | xargs; }
+  tp=$(cpid $T); was=$(wire_is); p0=$(cpid $S)
   wait_for 120 cx $S docker info; [ "$(nested $S $NESTED id -u)" = 0 ] || nested_image $S >/dev/null
   # one that fails: the step is named, and the one in use stays
   o=$(printf 'FROM %s\nRUN true\nRUN echo this-step-fails; exit 7\n' $NESTED | $build $S 2>&1); r=$?
@@ -588,8 +591,8 @@ check_build() {
   n=$(timeout 90 incus exec $S -- docker run --rm $NESTED id -u </dev/null 2>&1); $lib/confined.sh $S; cf=$?
   v=$(incus config show $S --expanded </dev/null | grep -cE '^  (security.idmap.isolated: "true"|security.nesting: "true"|security.guestapi: "false"|limits.memory: |raw.apparmor: |raw.seccomp: )')
   [ $r = 0 ] && [[ $o == *"sha256:$(printf %s "$file" | sha256sum | cut -d' ' -f1) "* ]] && [[ $o == *"image's CMD is not run"* ]] && [ "$p1" = "$p0" ] && [ $r2 = 0 ] && [ $dk = 0 ] && [[ $got == "hello dark blue page /home/dev "* ]] \
-    && [ "$login" = 1234:1235:tester:/home/tester:/bin/sh ] && [ "$n" = 0 ] && [ $cf = 0 ] && [ "$v" = 6 ] && [ "$(eth0_is $S)" = "$was" ] && nosuid "$(work_opts $S)" && [ "$(cpid $T)" = "$tp" ]
-  row container.build $? "$S from a Dockerfile: its hash, build argument, ENV, USER ($login) and new home are there, /home/dev too; docker runs a nested container; confined, limited and on its wire as before; $T untouched" "build $r ($o), init $p0 -> $p1; start $r2 ($o2), docker $dk; '$got'; login '$login'; nested '$n'; confined $cf, $v of 6 settings; eth0 '$(eth0_is $S)' (before '$was'); /work $(work_opts $S); $T init $tp -> $(cpid $T)"
+    && [ "$login" = 1234:1235:tester:/home/tester:/bin/sh ] && [ "$n" = 0 ] && [ $cf = 0 ] && [ "$v" = 6 ] && [ "$(wire_is)" = "$was" ] && nosuid "$(work_opts $S)" && [ "$(cpid $T)" = "$tp" ]
+  row container.build $? "$S from a Dockerfile: its hash, build argument, ENV, USER ($login) and new home are there, /home/dev too; docker runs a nested container; confined, limited and on its wire as before; $T untouched" "build $r ($o), init $p0 -> $p1; start $r2 ($o2), docker $dk; '$got'; login '$login'; nested '$n'; confined $cf, $v of 6 settings; eth0 '$(wire_is)' (before '$was'); /work $(work_opts $S); $T init $tp -> $(cpid $T)"
   # the zone image's own again, for the rows after this
   $lib/ct-make.sh $S sekivm-zone </dev/null >/dev/null 2>&1; stop_ct $S; $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; wait_for 120 cx $S docker info
 }
