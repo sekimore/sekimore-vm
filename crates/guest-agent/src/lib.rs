@@ -10,6 +10,7 @@
 #![cfg(target_os = "linux")]
 
 mod env;
+mod login;
 mod session;
 mod sys;
 

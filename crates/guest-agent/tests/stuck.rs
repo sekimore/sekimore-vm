@@ -93,7 +93,7 @@ fn unread_input_does_not_keep_a_session() {
     let d = std::env::temp_dir().join(format!("svm-stuck-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     let incus: PathBuf = d.join("incus");
-    let sh = "#!/bin/bash\nwhile [ \"$1\" != -- ]; do shift; done; shift\nexec \"$@\"\n";
+    let sh = "#!/bin/bash\n[ \"$1\" != config ] || exit 0\nwhile [ \"$1\" != -- ]; do shift; done; shift\nexec \"$@\"\n";
     std::fs::write(&incus, sh).unwrap();
     std::fs::set_permissions(&incus, std::fs::Permissions::from_mode(0o755)).unwrap();
     let before = open_files();

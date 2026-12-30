@@ -421,7 +421,9 @@ if [ -n "$built" ]; then
       groups && n > 1 && $1 == g && $3 ~ /^[0-9]+$/ { gg = $3 }
       END { if (n > 1) gid = g ~ /^[0-9]+$/ ? g : gg
         if (uid == "" || gid == "" || length(uid) > 9 || length(gid) > 9) exit 1
-        print uid ":" gid ":" name ":" (home ~ /^\// ? home : "/") ":" (sh ~ /^\// ? sh : "/bin/sh") }') || fail "the image's USER $(echo "$user" | cut -c1-60) is not in its /etc/passwd or /etc/group"
+        print uid ":" gid ":" name ":" (home ~ /^\// ? home : "/") ":" (sh ~ /^\// && sh !~ /\/(nologin|false)$/ ? sh : "/bin/sh") }') || fail "the image's USER $(echo "$user" | cut -c1-60) is not in its /etc/passwd or /etc/group"
+  # a shell that the image names and does not have
+  sh=${login##*:}; [ "$(incus file pull "$new$sh" - </dev/null 2>/dev/null | head -c 1 | wc -c)" = 1 ] || login=${login%:*}:/bin/sh
   quiet incus config set "$new" user.sekivm.login="$login"
   quiet incus config set "$new" environment.SEKIVM_USER="$(cut -d: -f1,2 <<<"$login")"
 fi

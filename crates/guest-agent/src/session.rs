@@ -14,6 +14,7 @@ use std::time::Duration;
 use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, KEEPALIVE, RECORD_MAX, WINDOW};
 
 use crate::env::{self, Vars};
+use crate::login::{self, Login};
 use crate::{sys, Config};
 
 /// How long a command has after the host is gone, from the hang-up to the kill.
@@ -44,22 +45,30 @@ fn vars(s: &Start, cfg: &Config) -> (Vars, Option<String>) {
 
 /// The arguments of `incus` for a session. The command itself is behind `--` as it came: nothing
 /// here goes through a shell.
-pub fn incus_args(s: &Start, vars: &Vars) -> Vec<String> {
-    let (user, home) = if s.root {
-        ("root", "/root")
-    } else {
-        ("dev", "/home/dev")
+pub fn incus_args(s: &Start, vars: &Vars, login: Option<&Login>) -> Vec<String> {
+    let (user, home, shell) = match login {
+        // a person's image may have no bash; for root, sh is what docker's RUN needs too
+        Some(_) if s.root => ("root", "/root", "/bin/sh"),
+        None if s.root => ("root", "/root", "/bin/bash"),
+        Some(l) => (l.name.as_str(), l.home.as_str(), l.shell.as_str()),
+        None => ("dev", "/home/dev", "/bin/bash"),
     };
+    let lang = login.and_then(|l| l.lang.as_deref());
     let mut a: Vec<String> = ["exec", s.zone.as_str(), "--cwd", "/work"]
         .map(String::from)
         .to_vec();
     a.push(if s.tty.is_some() { "-t" } else { "-T" }.into());
+    if let (Some(l), false) = (login, s.root) {
+        // the image may have no setpriv. The user's other groups are missing so; docker's socket is
+        // the user's own there
+        a.extend([format!("--user={}", l.uid), format!("--group={}", l.gid)]);
+    }
     let mut env = vec![
         format!("HOME={home}"),
         format!("USER={user}"),
         format!("LOGNAME={user}"),
-        "SHELL=/bin/bash".into(),
-        "LANG=C.UTF-8".into(),
+        format!("SHELL={shell}"),
+        format!("LANG={}", lang.unwrap_or("C.UTF-8")),
     ];
     if let Some(t) = &s.tty {
         env.push(format!("TERM={}", t.term));
@@ -69,7 +78,7 @@ pub fn incus_args(s: &Start, vars: &Vars) -> Vec<String> {
         a.extend(["--env".into(), e]);
     }
     a.push("--".into());
-    if !s.root {
+    if !s.root && login.is_none() {
         // not incus exec --user: that leaves out the user's other groups (docker)
         a.extend(
             [
@@ -83,7 +92,7 @@ pub fn incus_args(s: &Start, vars: &Vars) -> Vec<String> {
         );
     }
     if s.argv.is_empty() {
-        a.extend(["/bin/bash", "-l"].map(String::from));
+        a.extend(Login::shell_args(shell));
     } else {
         a.extend(s.argv.iter().cloned());
     }
@@ -140,9 +149,14 @@ struct Ends {
     tty: Option<OwnedFd>,
 }
 
-fn spawn(start: &Start, vars: &Vars, cfg: &Config) -> io::Result<(Child, Ends)> {
+fn spawn(
+    start: &Start,
+    vars: &Vars,
+    login: Option<&Login>,
+    cfg: &Config,
+) -> io::Result<(Child, Ends)> {
     let mut cmd = Command::new(&cfg.incus);
-    cmd.args(incus_args(start, vars));
+    cmd.args(incus_args(start, vars, login));
     sys::own_session(&mut cmd, start.tty.is_some());
     if let Some(t) = &start.tty {
         let (ours, theirs) = sys::pty(t.size)?;
@@ -281,8 +295,15 @@ fn listen(
 
 pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
     let out = Mutex::new(conn);
+    let login = match login::of(&cfg.incus, start.zone.as_str()) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = ToHost::Failed(e).write(&mut *lock(&out));
+            return;
+        }
+    };
     let (vars, without) = vars(start, cfg);
-    let (child, ends) = match spawn(start, &vars, cfg) {
+    let (child, ends) = match spawn(start, &vars, login.as_ref(), cfg) {
         Ok(x) => x,
         Err(e) => {
             let _ = ToHost::Failed(format!("incus exec: {e}")).write(&mut *lock(&out));
@@ -363,6 +384,10 @@ mod tests {
     use sekimore_vm_proto::enter::{Size, Tty, Zone};
 
     fn args(root: bool, tty: bool, argv: &[&str]) -> String {
+        args_of(None, root, tty, argv)
+    }
+
+    fn args_of(login: Option<&Login>, root: bool, tty: bool, argv: &[&str]) -> String {
         incus_args(
             &Start {
                 zone: Zone::Sandbox,
@@ -374,6 +399,7 @@ mod tests {
                 argv: argv.iter().map(|s| s.to_string()).collect(),
             },
             &vec![("A".into(), "$x y".into())],
+            login,
         )
         .join(" ")
     }
@@ -391,5 +417,28 @@ mod tests {
         let a = args(true, true, &[]);
         assert!(a.contains(" -t ") && a.contains(" --env TERM=xterm "));
         assert!(a.contains("HOME=/root") && a.ends_with(" -- /bin/bash -l"));
+    }
+
+    #[test]
+    fn in_a_persons_image_it_is_that_images_user_and_shell() {
+        let mut l = Login {
+            uid: 1234,
+            gid: 5,
+            name: "vs".into(),
+            home: "/home/vs".into(),
+            shell: "/usr/bin/zsh".into(),
+            lang: None,
+        };
+        let a = args_of(Some(&l), false, true, &[]);
+        assert!(a.starts_with("exec sandbox --cwd /work -t --user=1234 --group=5 --env "));
+        assert!(a.contains(
+            " HOME=/home/vs --env USER=vs --env LOGNAME=vs --env SHELL=/usr/bin/zsh --env LANG=C.UTF-8 "
+        ));
+        assert!(a.ends_with(" -- /usr/bin/zsh -l"));
+        assert!(args_of(Some(&l), false, false, &["id"]).ends_with(" -- id"));
+        l.lang = Some("ja_JP.UTF-8".into());
+        let a = args_of(Some(&l), true, false, &[]);
+        assert!(!a.contains("--user") && a.contains(" LANG=ja_JP.UTF-8 "));
+        assert!(a.contains("HOME=/root") && a.ends_with(" -- /bin/sh -l"));
     }
 }
