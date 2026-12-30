@@ -8,8 +8,8 @@
 #     no guest API, limits on memory, CPU, processes and its root's size (a btrfs pool's quota)
 #   - /srv/work at /work in both, idmapped (shift), from a nosuid,nodev mount of the VM: the flags
 #     come with the bind mount
-#   - AF_VSOCK denied: Incus's generated seccomp policy plus two rules (raw.seccomp); nested
-#     containers inherit it. io_uring goes with it: it makes sockets past seccomp
+#   - AF_VSOCK denied: by AppArmor (raw.apparmor), whichever call asks for the socket, and by one
+#     more rule in Incus's generated seccomp policy (raw.seccomp); nested containers inherit both
 #   - everything a container needs at start is its config, not set at run time: its wire's TAP as
 #     eth0 (nictype=physical), eth0's address and default route (raw.lxc lxc.net.0.ipv4.*), and
 #     /etc/resolv.conf in its root before its first start, so its dockerd starts with the gateway
@@ -18,8 +18,9 @@
 # sekivm-zones.service then starts the containers, which take them (boot.autostart=false: not
 # Incus). A wire's forwarder attaches to its TAP inside the container's network namespace, never
 # in the VM's. So a forwarder that ends leaves eth0, its address and its routes in place, and the
-# next one attaches again; a gw VM restart only redials the cable; a container restart moves the
-# TAP to the VM (down) and back while the forwarder holds it.
+# next one attaches again; a container restart moves the TAP to the VM (down) and back while the
+# forwarder holds it. A gw VM restart does not reach this side: the relay on the host keeps the
+# forwarder's connection.
 # The wires: /etc/sekivm/wire-<name>.env (PORT, MAC, MTU) from the guest provisioning; this adds
 # CT, the wire's container. The zone side gets no address in the VM.
 # Writes "ok <detail>" or "FAIL <why>" to /var/lib/sekivm/zone-image; the log is
@@ -37,12 +38,14 @@ t0=$(date +%s)
 # the containers: name, wire, n (10.100.n.0/24), memory, CPUs, processes, root size
 CONTAINERS="sandbox:a:1 trusted:b:2"
 CT_MEM=768MiB CT_CPUS=2 CT_PROCS=2000 CT_DISK=3GiB POOL_SIZE=8GiB
-# AF_VSOCK (40): socket() fails with EAFNOSUPPORT (97), as on a kernel without vsock. LXC's
-# syntax; raw.seccomp replaces Incus's whole policy, so it is the generated one plus this line
+# AF_VSOCK, by which a container could reach the other wire's relay on the host. AppArmor judges
+# where the kernel makes the socket. seccomp alone is not enough: it does not see io_uring's
+# IORING_OP_SOCKET, and LXC drops the rule for x86's 32-bit calls without a word (libseccomp has
+# only a pseudo number for "socket" there, and LXC takes that as "not on this architecture")
+VSOCK_AA='deny network vsock,'
+# and seccomp, so that socket() fails as on a kernel without vsock: AF_VSOCK (40), EAFNOSUPPORT
+# (97). LXC's syntax; raw.seccomp replaces Incus's whole policy, so it is the generated one plus this
 VSOCK_DENY='socket errno 97 [0,40,SCMP_CMP_EQ]'
-# seccomp does not see what io_uring runs, and IORING_OP_SOCKET opens an AF_VSOCK socket. ENOSYS
-# (38), as on a kernel without io_uring: programs fall back
-URING_DENY='io_uring_setup errno 38'
 IMG=sekivm-zone
 
 for c in $CONTAINERS; do
@@ -152,7 +155,7 @@ EOF
   incus init "$IMG" "$name" -c security.nesting=true \
     -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
     -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false \
-    -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
+    -c raw.apparmor="$VSOCK_AA" -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
     >/tmp/sekivm-init.err 2>&1 || fail "incus init $name: $(tail -n 1 /tmp/sekivm-init.err | cut -c1-160)"
   incus config device override "$name" root size="$CT_DISK" >/dev/null 2>/tmp/sekivm-quota.err \
     || fail "root size $CT_DISK for $name: $(tail -n 1 /tmp/sekivm-quota.err | cut -c1-160)"
@@ -166,11 +169,11 @@ EOF
 done
 
 # Incus's seccomp policy for these containers, from a first start of one without its NIC (no TAP
-# yet in this boot) and without raw.seccomp; then the two rules on both
+# yet in this boot) and without raw.seccomp; then the vsock rule on both
 first=sandbox
 incus start "$first" </dev/null 2>/tmp/sekivm-start.err || { start_log "$first"; fail "first start of $first: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
 head -n 1 "/var/lib/incus/security/seccomp/$first" 2>/dev/null | grep -qx 2 || fail "no generated seccomp policy of $first (/var/lib/incus/security/seccomp/$first)"
-{ cat "/var/lib/incus/security/seccomp/$first"; echo "$VSOCK_DENY"; echo "$URING_DENY"; } > /var/lib/sekivm/zone-seccomp
+{ cat "/var/lib/incus/security/seccomp/$first"; echo "$VSOCK_DENY"; } > /var/lib/sekivm/zone-seccomp
 incus stop -f "$first" </dev/null
 for c in $CONTAINERS; do incus config set "${c%%:*}" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)" </dev/null || fail "raw.seccomp on ${c%%:*}"; done
 
@@ -245,7 +248,7 @@ ExecStart=/usr/local/lib/sekivm/wire-fwd.sh %i
 EOF
 
 # each container once with everything but the cable (no forwarder in this boot): the image proves
-# here that the container starts with the two rules and the idmapped /work, takes its NIC, gets
+# here that the container starts with the vsock rules and the idmapped /work, takes its NIC, gets
 # its address and route from its config, and runs dockerd
 checks=
 for c in $CONTAINERS; do
@@ -260,7 +263,7 @@ EOF
   # before the container's init runs
   incus config set "$name" raw.lxc="$(printf 'lxc.net.0.ipv4.address = 10.100.%s.2/24\nlxc.net.0.ipv4.gateway = 10.100.%s.1\n' "$n" "$n")" \
     >/tmp/sekivm-nic.err 2>&1 || fail "raw.lxc (eth0's address) on $name: $(tail -n 1 /tmp/sekivm-nic.err | cut -c1-160)"
-  incus start "$name" </dev/null 2>/tmp/sekivm-start.err || { start_log "$name"; fail "$name did not start with Incus's policy plus the two rules: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
+  incus start "$name" </dev/null 2>/tmp/sekivm-start.err || { start_log "$name"; fail "$name did not start with the vsock rules: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
   ok=
   for _ in $(seq 60); do incus exec "$name" -- true >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
   [ -n "$ok" ] || { start_log "$name"; fail "incus exec $name does not answer"; }
@@ -270,6 +273,7 @@ EOF
   wk=$(incus exec "$name" -- findmnt -no OPTIONS /work 2>&1)
   # shellcheck disable=SC2016 # perl's variables
   v=$(incus exec "$name" -- perl -e 'use Socket; socket(my $s, 40, SOCK_STREAM, 0) or die "$!\n"; print "open\n"' 2>&1)
+  aa=$(cat "/proc/$(incus list "^$name\$" -c p -f csv)/attr/current" 2>&1 | tr -d '\0')
   ok=
   for _ in $(seq 120); do incus exec "$name" -- docker info >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
   if [ "$a" != "10.100.$n.2/24 " ] || ! echo "$r" | grep -q "default via 10.100.$n.1 dev eth0" || [ "$m" != "$mac $mtu " ]; then
@@ -277,6 +281,7 @@ EOF
   fi
   case ,$wk, in *,nosuid,*nodev,*|*,nodev,*nosuid,*) ;; *) fail "/work in $name: $wk (want nosuid,nodev)" ;; esac
   case $v in *'Address family not supported'*) ;; *) fail "socket(AF_VSOCK) in $name: '$v' (want EAFNOSUPPORT)" ;; esac
+  case $aa in *'(enforce)'*) ;; *) fail "no enforced AppArmor profile on $name: '$aa'" ;; esac
   [ -n "$ok" ] || fail "dockerd in $name did not answer: $(incus exec "$name" -- docker info 2>&1 | tail -n 1 | cut -c1-120); $(incus exec "$name" -- journalctl -u docker -n 3 --no-pager 2>&1 | tr '\n' ' ' | cut -c1-200)"
   incus stop "$name" --timeout 30 </dev/null >/dev/null 2>&1 || incus stop -f "$name" </dev/null
   # stopped: the TAP is back in the VM, down

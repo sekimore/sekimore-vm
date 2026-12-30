@@ -44,7 +44,7 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 | `down.clean` | after `down` there are no openvmm or daemon processes (the relays run in the daemon), no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | killing the daemon takes openvmm and its workers with it (and the relays, its threads); the next `up` boots from the disks |
 
-## Slice 2: the gw VM image with sekimore-gw (Issue #62)
+## Slice 2: the gw VM image with sekimore-gw, the zone VM image with Incus (Issues #62, #78)
 
 ```
 powershell -ExecutionPolicy Bypass -File test\accept\accept-gw.ps1
@@ -53,14 +53,26 @@ powershell -ExecutionPolicy Bypass -File test\accept\accept-gw.ps1
 Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so slice 1's stay.
 
 - The gw VM: Debian 13 genericcloud, the guest provisioning of slice 1, then `image\gw\provision.sh` in the same boot. It builds the sekimore-gw `.deb` from `third_party\sekimore-gw\pin.json` with Debian's cargo, installs it and `gateway.yml` (`sekimore-vm gw-config`: one tenant per wire, found by MAC), and removes the toolchain. At boot each wire's TAP is created down; the gateway moves it into its tenant's namespace, and the wire's forwarder attaches to it there. No Docker.
-- The zone VM: as in slice 1, plus curl (`image\zone\provision.sh`). It stands in for the containers: wire a (sandbox) and wire b (trusted) are both in its namespace, and a probe picks its wire by its source address. The Incus containers come later in Issue #62.
-- A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, and for the gw VM `gateway.yml` and the pin. The first gw provisioning takes about 10 minutes more than slice 1's (the build).
-- The rows' helpers (`guest\zone.sh`, `guest\gw.sh`, `guest\probe.py`, spike/vz-wiring's `wire-attack.py`) are copied into the guests at each run.
+- The zone VM: the guest provisioning of slice 1, then `image\zone\provision.sh`: Incus with two unprivileged containers, sandbox (wire a) and trusted (wire b), each with its own uid range, dockerd, limits and a root quota (btrfs), `/work` shared by both, no AF_VSOCK (AppArmor and seccomp). eth0's address and `/work`'s `nosuid,nodev` are in the containers' config. A probe runs in the container (`guest\zone.sh`).
+- The wires in the zone VM: each TAP is persistent and is the container's eth0 (`nictype=physical`); its forwarder attaches to it inside the container's network namespace. What a restart does to it:
+
+  | What restarts | eth0 | The forwarder |
+  |---|---|---|
+  | the gw VM | stays | the same process, still connected: the relay on the host keeps its side |
+  | the forwarder | stays, with its address and routes | a new process attaches to it again |
+  | the container | leaves for the VM (down), comes back at the start, configured from the config | keeps running, on the same TAP |
+  | the zone VM | created again at boot, before the containers start | started after the containers |
+  | the container's root deletes eth0 | gone: only that container is cut off | ends; makes a new TAP, which the container's next restart takes |
+
+- The two provisioning boots run together. The zone VM's takes about 5 minutes. Its disk is a 16 GB sparse file, the gw VM's 8 GB.
+- A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size. The first gw provisioning takes about 10 minutes more than slice 1's (the build).
+- The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
 
 | Row | PASS when |
 |---|---|
 | `gw.config` | `gw-config` writes one tenant per wire with every wire MAC of the seeds |
 | `*.provision`, `*.image` | both disks provisioned; the image stage done (the gw VM's build time in the detail) |
+| `zone.containers` | both containers run after `up`, started at boot |
 | `gw.wires`, `relay.*.link`, `zone.cable.*` | each wire is `lan0` in its tenant's namespace and up, none in the gw VM's own namespace; the forwarders connected |
 | `gw.no-docker` | no docker, dockerd, containerd or podman, and no toolchain left in the gw VM |
 | `gw.systemd`, `gw.systemd.boot` | the service is active under systemd with its `SystemCallFilter` (seccomp mode 2) and `NoNewPrivileges`, both tenants up at boot, no restart, no EPERM in its log; again after the gw VM restarts |
@@ -70,6 +82,14 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.gw.by-wire` | a name allowed on wire b only: trusted gets it, sandbox gets neither the DNS answer nor the connection |
 | `gw.api.not-on-wire` | from the sandbox only DNS answers on the gateway's address; the service listens on IP only in the tenants' namespaces; the API is the unix socket, not in a tenant's namespace |
 | `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
+| `zones.<c>.unprivileged`, `zones.idmap`, `zones.escape.uid-to-trusted-rootfs` | neither container's root is the VM's; their uid ranges do not overlap; sandbox's root uid outside its container cannot write trusted's root (trusted's can: the control) |
+| `zones.<c>.wire`, `zones.vm.no-wire`, `zones.vm.no-bridge`, `zones.sandbox.to-trusted-wire`, `zones.escape.nic` | each container has its wire as eth0, address and route from its config; the VM has neither wire nor a bridge; sandbox gets neither a page from trusted nor an answer from trusted's gateway (trusted gets each: the control). A TCP connection alone says nothing: the gateway takes it itself, then judges it |
+| `zones.<c>.dind.*`, `zones.gw.by-wire.nested`, `zones.nested.*` | dockerd with overlay2 runs containers, also `--privileged`; it has resolved through the wire's gateway since its first start; nested containers leave by their container's wire and stay inside it |
+| `zones.<c>.vsock`, `zones.sandbox.vsock.*` | no AF_VSOCK socket for root, for dev, or in a nested container (`--privileged`, `seccomp=unconfined`, the host's namespaces), by `socket`, io_uring or the 32-bit calls; the zone VM's root gets one by the same probe (the control) |
+| `zones.<c>.confined`, `zones.<c>.incus-api`, `zones.escape.kernel`, `zones.escape.paths`, `zones.sandbox.sees-trusted` | AppArmor and seccomp; no Incus API; none of the VM's kernel settings, disk or files; nothing of trusted's processes, environment or files. The VM's root, or trusted, gets each (the control) |
+| `zones.<c>.work`, `zones.work.*`, `zones.escape.suid-in-work`, `zones.escape.mknod`, `zones.escape.work-mount` | `/work` is dev's (1000) in both and in the VM, `nosuid,nodev`, which sandbox's root cannot take off; a setuid-root file there runs as dev; no usable device; git works on the other's repository |
+| `zones.escape.pids`, `zones.escape.hog`, `zones.escape.disk-full` | sandbox stops at its process, memory and disk limits while trusted works |
+| `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither |
 | `gw.restart.<n>`, `gw.restart.time` | INFO: from the gw VM's poweroff until sandbox reaches the allowed host again, with the parts (openvmm exit, boot until the control channel, the rest); the median over `-RestartRounds` (3). Target about 5 s |
 | `relay.bad-frames`, `down` | no malformed frame; after `down` nothing is left |
 

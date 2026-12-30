@@ -520,17 +520,24 @@ try {
     $rr = Svm @('restart', 'gw')
     $tC = Get-Date
     $reach = ''
-    $end = (Get-Date).AddSeconds(120)
-    while ((Get-Date) -lt $end) {
-      $reach = Zn "reach $SB" 10
-      if ($reach -match '(^|\n)up ') { break }
-      Start-Sleep -Milliseconds 500
-    }
-    $upAt = if ($reach -match '(^|\n)up ([0-9.]+)') { [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) } else { [double]::NaN }
-    $downAt = if ($reach -match '(^|\n)down ([0-9.]+)') { [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture) } else { [double]::NaN }
-    # the watch must have seen the outage after the poweroff, not a failure before it
-    $wentDown = -not [double]::IsNaN($downAt) -and -not [double]::IsNaN($u0) -and $downAt -ge $u0 - 0.5
     $exitS = ($tB - $tA).TotalSeconds; $bootS = ($tC - $tB).TotalSeconds
+    # The outage is the one over the gw VM's exit: down after the poweroff, up after the exit. A
+    # single request that failed at another time (github.com slow to answer) is not it.
+    $upAt = [double]::NaN; $downAt = [double]::NaN
+    $end = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $end -and [double]::IsNaN($upAt)) {
+      $reach = Zn "reach $SB" 10
+      foreach ($line in ($reach -split "`r?`n")) {
+        $f = @($line.Trim() -split ' ')
+        if ($f.Count -ne 2 -or $f[0] -notin @('up', 'down')) { continue }
+        $at = [double]::Parse($f[1], [Globalization.CultureInfo]::InvariantCulture)
+        if ($f[0] -eq 'down') { if ([double]::IsNaN($upAt)) { $downAt = $at } }
+        elseif ([double]::IsNaN($upAt) -and $at -gt $u0 + $exitS) { $upAt = $at }
+      }
+      if ([double]::IsNaN($upAt)) { Start-Sleep -Milliseconds 500 }
+    }
+    $null = Zn "unwatch $SB"
+    $wentDown = -not [double]::IsNaN($downAt) -and -not [double]::IsNaN($u0) -and $downAt -ge $u0 - 0.5 -and $downAt -le $u0 + $exitS + 1
     if ($gone -and $rr.Code -eq 0 -and $wentDown -and -not [double]::IsNaN($upAt) -and -not [double]::IsNaN($u0)) {
       $total = $upAt - $u0
       $totals += $total
@@ -543,14 +550,14 @@ try {
     $med = Median $totals
     Row 'gw.restart.time' 'INFO' ('median {0:N1}s over {1} rounds ({2}); target about 5 s (Issue #62)' -f $med, $totals.Count, (($totals | ForEach-Object { '{0:N1}s' -f $_ }) -join ', '))
   } else { Row 'gw.restart.time' 'FAIL' 'no round measured' }
-  # the zone side of those restarts: the forwarders redialled, and nothing in the containers changed
+  # the zone side of those restarts: the relays kept its connections, and nothing in the containers changed
   $wa1 = Zn "wire $SB"; $wb1 = Zn "wire $TR"
   $same = $true
   foreach ($pr in @(@($wa0, $wa1), @($wb0, $wb1))) {
     if ((Kv $pr[1] 'state') -ne 'connected' -or (Kv $pr[0] 'fwd-pid') -notmatch '^[1-9]' -or (Kv $pr[0] 'fwd-pid') -ne (Kv $pr[1] 'fwd-pid') -or
-      -not (Kv $pr[0] 'eth0') -or (Kv $pr[0] 'eth0') -ne (Kv $pr[1] 'eth0') -or [int](Kv $pr[1] 'connects') -lt [int](Kv $pr[0] 'connects') + $totals.Count) { $same = $false }
+      -not (Kv $pr[0] 'eth0') -or (Kv $pr[0] 'eth0') -ne (Kv $pr[1] 'eth0')) { $same = $false }
   }
-  Row 'zones.wire.gw-restart' $(if ($same -and $totals.Count -gt 0) { 'PASS' } else { 'FAIL' }) "after $($totals.Count) restarts of the gw VM each forwarder is the same process, connected again, and eth0 the same: sandbox $wa0 -> $wa1; trusted $wb0 -> $wb1"
+  Row 'zones.wire.gw-restart' $(if ($same -and $totals.Count -gt 0 -and $totals.Count -eq $RestartRounds) { 'PASS' } else { 'FAIL' }) "after $($totals.Count) restarts of the gw VM each forwarder of the zone VM is the same process, connected, and eth0 the same: sandbox $wa0 -> $wa1; trusted $wb0 -> $wb1"
   # after the VM restarts: a fresh boot of the gateway, its tenants created anew
   Systemd-Row 'gw.systemd.boot' 'after the gw VM restarts, the service again under systemd'
   $h = Zn "https $SB $AllowHost $ip" 30

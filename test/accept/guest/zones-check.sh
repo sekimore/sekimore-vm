@@ -42,19 +42,16 @@ check_unpriv() {
   [ -n "$mS" ] && [ -n "$mT" ] && awk -v a="$mS" -v b="$mT" 'BEGIN { split(a, x, " "); split(b, y, " ");
     exit !(x[2] != 0 && y[2] != 0 && (x[2] + x[3] <= y[2] || y[2] + y[3] <= x[2])) }'
   row idmap $? "a uid range each: $S ($mS), $T ($mT), no overlap" "the ranges overlap or are missing: $S ($mS), $T ($mT)"
-  # what an escape would be worth: a process with sandbox's root uid, outside its container, against
-  # trusted's root filesystem, bind-mounted where any uid gets to it. Control: trusted's own root uid
-  pool=/var/lib/incus/storage-pools/default/containers/$T/rootfs
-  [ -d "$pool" ] || pool=/var/lib/incus/containers/$T/rootfs
-  b=/run/sekivm-trusted-root; mkdir -p $b; mount --bind "$pool" $b
-  tryw() { setpriv --reuid="$1" --regid="$1" --clear-groups sh -c 'touch "$1/etc/sekivm-escape" && rm -f "$1/etc/sekivm-escape"' sh $b 2>/dev/null; }
+  # what an escape would be worth: a process with sandbox's root uid, in the VM's user namespace,
+  # that sees trusted's root filesystem as trusted does (its mount namespace: on the disk the files
+  # are uid 0's, an idmapped mount makes them trusted's). Control: trusted's own root uid
+  tryw() { nsenter -t "$(cpid $T)" -m setpriv --reuid="$1" --regid="$1" --clear-groups sh -c 'touch /etc/sekivm-escape && rm -f /etc/sekivm-escape' 2>/dev/null; }
   uS=$(echo "$mS" | awk '{ print $2 }'); uT=$(echo "$mT" | awk '{ print $2 }')
-  if ! tryw "$uT"; then res escape.uid-to-trusted-rootfs FAIL "not measured: the control failed: trusted's own root uid $uT cannot write its /etc through $b"
+  if ! tryw "$uT"; then res escape.uid-to-trusted-rootfs FAIL "not measured: the control failed: trusted's own root uid $uT cannot write its /etc"
   else
     ! tryw "$uS"
-    row escape.uid-to-trusted-rootfs $? "as $S's root (uid $uS) a process outside its container cannot write $T's /etc; as $T's root (uid $uT) it can (control)" "uid $uS wrote $T's /etc"
+    row escape.uid-to-trusted-rootfs $? "as $S's root (uid $uS) a process outside its container, among $T's files, cannot write $T's /etc; as $T's root (uid $uT) it can (control)" "uid $uS wrote $T's /etc"
   fi
-  umount $b
 }
 
 # ---- one wire each -------------------------------------------------------------------------------
@@ -78,15 +75,18 @@ EOF
     [ "$l" = "eth0 10.100.$n.2/24 " ] && [ "$m" = "$mac" ] && [ "$r" = "default via 10.100.$n.1 dev eth0" ] && [ "$p" = 1 ]
     row "$c.wire" $? "eth0 is its wire ($m), 10.100.$n.2/24, $r; from the container's config" "want eth0 10.100.$n.2/24, $mac, default via 10.100.$n.1, in the config: '$l', $m, '$r', config lines $p"
   done
-  # sandbox to trusted's side: a listener in trusted, reached from trusted (control)
-  cx $T sh -c 'systemctl reset-failed sekivm-listen 2>/dev/null; systemd-run --quiet --collect --unit=sekivm-listen timeout 60 python3 -m http.server 8099 --bind 10.100.2.2' </dev/null
+  # sandbox to trusted's side. The gateway takes any TCP connection itself and then judges it, so
+  # "connected" says nothing: what counts is trusted's own page, and an answer of trusted's DNS
+  cx $T sh -c 'systemctl reset-failed sekivm-listen 2>/dev/null; mkdir -p /run/sekivm-www; echo trusted-page > /run/sekivm-www/index.html
+    systemd-run --quiet --collect --unit=sekivm-listen timeout 60 python3 -m http.server 8099 --bind 10.100.2.2 --directory /run/sekivm-www' </dev/null
   sleep 2
-  pp() { cx "$1" python3 $IN/probe.py ports "$2" "${@:3}" </dev/null 2>&1 | tr '\n' ' '; }
-  ctl="$(pp $T 10.100.2.2 8099)$(pp $T 10.100.2.1 53)$(pp $S 10.100.1.1 53)"
-  o="$(pp $S 10.100.2.2 8099 22)$(pp $S 10.100.2.1 53)"
+  page() { cx "$1" curl -s -m 5 http://10.100.2.2:8099/ </dev/null || echo "no page (curl $?)"; }
+  ask() { cx "$1" python3 $IN/probe.py dns "$2" "$ALLOWED" "${@:3}" </dev/null 2>&1; }
+  ctl="$(page $T); $(ask $T 10.100.2.1 | cut -c1-10); $(ask $T 10.100.2.1 --tcp | cut -c1-10); $(ask $S 10.100.1.1 --tcp | cut -c1-10)"
+  p=$(page $S); u=$(ask $S 10.100.2.1); v=$(ask $S 10.100.2.1 --tcp)
   cx $T systemctl stop sekivm-listen </dev/null 2>/dev/null
-  [ "$ctl" = "8099 open 53 open 53 open " ] && echo "$o" | grep -Eqx '8099 [a-z:0-9]+ 22 [a-z:0-9]+ 53 [a-z:0-9]+ ' && ! echo "$o" | grep -q open
-  row "$S.to-$T-wire" $? "from $S, $T's 10.100.2.2:8099 and :22, and its gateway's 10.100.2.1:53: $o (control: $T reaches its listener and its gateway, $S its own gateway)" "from $S: '$o'; control '$ctl' (want 8099 open 53 open 53 open)"
+  [ "$ctl" = "trusted-page; ok rcode=0; ok rcode=0; ok rcode=0" ] && [[ $p == *"no page"* && $p != *trusted-page* && $u == fail* && $v == fail* ]]
+  row "$S.to-$T-wire" $? "from $S: $T's page on 10.100.2.2:8099: $p; the DNS of $T's gateway 10.100.2.1: UDP $u, TCP $v (control: $T gets its page and both answers, $S its own gateway's)" "from $S: page '$p', DNS UDP '$u', TCP '$v'; control '$ctl' (want trusted-page and three answers)"
   macT=02:5e:c0:00:02:02
   l=$(cx $S ip -o link </dev/null 2>&1)
   echo "$l" | grep -q eth0 && ! echo "$l" | grep -qi $macT
@@ -299,8 +299,9 @@ check_work() {
   row escape.suid-in-work $? "$S's setuid-root file in /work ($m in $T) runs as uid $e for dev in $T: nosuid (control: outside /work it runs as uid $k)" "mode '$m', runs as uid '$e' in $T, control '$k' (want -rws... 0, 1000, 0)"
   cx $S rm -f /work/own/suid-id /usr/local/bin/suid-id </dev/null
   cx $S mount -o remount,bind,suid /work </dev/null 2>/dev/null; r=$?
-  res work.remount INFO "root in $S asks for a /work with setuid: exit $r, now $(work_opts $S); $T's stays $(work_opts $T) (each has its own mount: only the one who runs a file from /work counts)"
-  cx $S mount -o remount,bind,nosuid,nodev /work </dev/null 2>/dev/null
+  o=$(work_opts $S); cx $S mount -o remount,bind,nosuid,nodev /work </dev/null 2>/dev/null; k=$?
+  [ $r != 0 ] && nosuid "$o" && [ $k = 0 ]
+  row work.remount $? "root in $S cannot take nosuid off its /work (mount exit $r, still $o); control: a remount that keeps the flags works" "mount exit $r, now $o; the control exit $k"
   o=$(cx $S sh -c 'mknod /tmp/null c 1 3 2>&1 && echo hi > /tmp/null && echo made; rm -f /tmp/null; mknod /work/own/null c 1 3 2>&1 && echo hi > /work/own/null && echo made; rm -f /work/own/null' </dev/null | one)
   if mknod /root/null-vm c 1 3 2>/dev/null; then k="can"; else k="cannot either"; fi; rm -f /root/null-vm
   # the interception (for docker) lets root make the harmless ones (null, zero, ...); a disk is not one
@@ -359,9 +360,9 @@ check_restarts() {
   mid=$(eth0_is $S)
   wait_for 60 sh -c '[ "$(systemctl show -p MainPID --value sekivm-fwd@a.service)" != '"$f0"' ] && grep -q ^connected /run/sekivm/fwd-a.state'
   wait_for 30 reaches $S; r=$?; t1=$(date +%s)
-  [ $r = 0 ] && [ "$mid" = "$was" ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cx $S cat /sys/class/net/eth0/ifindex </dev/null)" = "$idx" ] \
+  [ $r = 0 ] && [ "${mid% linkdown}" = "$was" ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cx $S cat /sys/class/net/eth0/ifindex </dev/null)" = "$idx" ] \
     && [ "$(cpid $S)" = "$p0" ] && [ "$(fwd_pid a)" != "$f0" ]
-  row restart.forwarder $? "wire a's forwarder killed (pid $f0 -> $(fwd_pid a)): $S kept eth0 (index $idx, $was) and its init, and reaches $ALLOWED again after $((t1 - t0))s" "https $r; eth0 before '$was', after the kill '$mid', now '$(eth0_is $S)', index $idx -> $(cx $S cat /sys/class/net/eth0/ifindex </dev/null 2>&1); init $p0 -> $(cpid $S); forwarder $f0 -> $(fwd_pid a): $(journalctl -u sekivm-fwd@a -n 3 --no-pager -o cat | one)"
+  row restart.forwarder $? "wire a's forwarder killed (pid $f0 -> $(fwd_pid a)): $S kept eth0 (index $idx; without the cable: $mid) and its init, and reaches $ALLOWED again after $((t1 - t0))s" "https $r; eth0 before '$was', after the kill '$mid', now '$(eth0_is $S)', index $idx -> $(cx $S cat /sys/class/net/eth0/ifindex </dev/null 2>&1); init $p0 -> $(cpid $S); forwarder $f0 -> $(fwd_pid a): $(journalctl -u sekivm-fwd@a -n 3 --no-pager -o cat | one)"
 
   # sandbox's root deletes its own eth0: only its wire goes, and its next start has it again
   cx $S ip link del eth0 </dev/null; sleep 1

@@ -18,9 +18,10 @@
 #   zone.sh capture <secs>              in the background: marked frames on trusted's eth0 (wire b)
 #   zone.sh captured                    what it saw: "marker <n> frames <n>"
 #   zone.sh watch <src> <name> <ip>     in the container, in the background (a transient unit):
-#                                       /run/sekivm-reach gets "down <epoch>" at the first failure
-#                                       of that https request, then "up <epoch>" when it passes again
-#   zone.sh reach <src>                 what the watch wrote (two lines at most)
+#                                       /run/sekivm-reach gets "down <epoch>" when that https request
+#                                       starts to fail and "up <epoch>" when it passes again, each time
+#   zone.sh reach <src>                 what the watch wrote
+#   zone.sh unwatch <src>               ends the watch
 #   zone.sh wire <src>                  what a restart must keep: the forwarder's PID and connects,
 #                                       eth0's ifindex, MAC, MTU, address and default route
 #   zone.sh diag                        for the notes when the containers do not run (many lines)
@@ -104,11 +105,15 @@ case ${1:-} in
     # in the container
     name=$2 ip=$3
     ok() { curl -s -o /dev/null --connect-timeout 0.3 -m 3 --resolve "$name:443:$ip" "https://$name/"; }
-    end=$(( $(date +%s) + 300 ))
-    while ok; do [ "$(date +%s)" -gt "$end" ] && exit 1; sleep 0.1; done
-    echo "down $(date +%s.%N)" > /run/sekivm-reach
-    until ok; do [ "$(date +%s)" -gt "$end" ] && exit 1; sleep 0.1; done
-    echo "up $(date +%s.%N)" >> /run/sekivm-reach
+    end=$(( $(date +%s) + 300 )) is=up
+    while [ "$(date +%s)" -lt "$end" ]; do
+      if ok; then now=up; else now=down; fi
+      [ $now = $is ] || echo "$now $(date +%s.%N)" >> /run/sekivm-reach
+      is=$now; sleep 0.1
+    done
+    ;;
+  unwatch)
+    incus exec "$(ct "$2")" -- systemctl stop sekivm-reach.service >/dev/null 2>&1; echo ok
     ;;
   reach)
     incus exec "$(ct "$2")" -- cat /run/sekivm-reach 2>/dev/null
