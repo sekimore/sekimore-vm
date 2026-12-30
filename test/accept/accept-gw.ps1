@@ -560,7 +560,8 @@ try {
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'work.grow.interrupted', 'vm.disk') 2400
   Zones-Rows 'restarts' $AllowHost @('work.size', 'restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.reboot', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec',
     'restart.unconfined', 'restart.no-seccomp', 'restart.no-profile', 'restart.unconfined.forwarder', 'restart.unconfined.boot', 'restart.profile-gone',
-    'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.root-full', 'restart.root-full.close-in-use') 2700
+    'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.pool-full.close-room',
+    'restart.root-full', 'restart.root-full.close-in-use', 'restart.root-full.close-room') 3300
 
   Boot-Rows
 
