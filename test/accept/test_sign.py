@@ -66,7 +66,7 @@ class Sign(unittest.TestCase):
             (self.d / n).mkdir(parents=True)
         (self.d / "home/log/daemon.log").touch()
         self.tool("sekimore-vm", SVM)
-        self.tool("unsigned", 'echo "sekimore: ${SAYS-commits are not signed in this zone}" >&2; exit 1')
+        self.tool("unsigned", 'echo "sekimore: ${SAYS-git_signing is not in its approved rules}" >&2; exit 1')
         self.tool("timeout", 'shift; exec "$@"')  # macOS has none; in the zone it is Debian's
         # the person's agent with another key, and a door before it that counts who comes
         real, self.door = self.d / "real", self.d / "person"
@@ -137,7 +137,7 @@ class Sign(unittest.TestCase):
         self.assertIn("ssh-ed25519", (self.d / "keys").read_text())
 
     def test_trusted_has_to_say_why(self):
-        os.environ["SAYS"] = "something else"
+        os.environ["SAYS"] = "the gateway ended the connection: commits are not signed in this zone"
         self.addCleanup(os.environ.pop, "SAYS")
         rows, out = self.run_rows()
         self.assertEqual(rows["sign.trusted"], "FAIL", out)

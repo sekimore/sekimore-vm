@@ -69,7 +69,7 @@ si_rows() {
   row sign.sandbox "$(verdict_of $?)" "a commit in sandbox with a key that only the host's agent has: $_g; the host's log had $_n0 signatures, then $_n1; status: $_s; files: $_f; approve exit $_c1: $(printf '%s\n' "$SI_TEXT" | grep git_signing)"
   # those files name sandbox's gateway; then with its own, which says that this zone has none
   _g=$(si_commit trusted); si_bundle trusted; _f3=$(si_files trusted services.json); _g2=$(si_commit trusted); _n2=$(si_log)
-  [[ $_g == 'exit 128, '* && $_f2 == ok* ]] && [[ $_g2 == 'exit 128, '*'commits are not signed in this zone'* && $_f3 == 'ok 1' ]] && [ "$_n2" = "$_n1" ]
+  [[ $_g == 'exit 128, '* && $_f2 == ok* ]] && [[ $_g2 == 'exit 128, '*'git_signing is not in its approved rules'* && $_f3 == 'ok 1' ]] && [ "$_n2" = "$_n1" ]
   row sign.trusted "$(verdict_of $?)" "the same files in trusted, whose rules cannot have it: $_g; and at its own gateway: $_g2; signatures in the host's log: $_n2; files: $_f2, $_f3"
 
   si_rules '' >/dev/null; _c=$?; _h=$(https $SB); _g=$(si_commit sandbox); _n3=$(si_log)
