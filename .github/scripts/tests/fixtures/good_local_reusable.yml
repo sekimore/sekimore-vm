@@ -1,0 +1,6 @@
+name: t
+on:
+  push:
+jobs:
+  j:
+    uses: ./.github/workflows/ci.yml

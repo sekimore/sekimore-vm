@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/crc-org/vfkit",
+  "tag": "v0.6.4",
+  "commit": "f02465693e0cec8bb3b92a9d8324644c63a2e7f2",
+  "source_url": "https://github.com/crc-org/vfkit/archive/refs/tags/v0.6.4.tar.gz",
+  "source_sha256": "ff496bd6ee6772ed070f286c4282a8a2e2f5231d4f8e98b2255b883ba69af42d",
+  "go_toolchain": "go1.25.6",
+  "patches": [
+    "spike/vz-wiring/vfkit-suspend.patch",
+    "spike/vz-wiring/vfkit-diskcache.patch"
+  ]
+}
