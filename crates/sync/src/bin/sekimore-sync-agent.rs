@@ -13,6 +13,12 @@ fn main() -> ExitCode {
         eprintln!("usage: sekimore-sync-agent <folder> <directory of its own, outside the folder>");
         return ExitCode::from(2);
     };
+    #[cfg(unix)]
+    if rustix::process::geteuid().is_root() {
+        // the zone writes in the folder too: whatever it gets this program to do, it could do itself
+        eprintln!("sekimore-sync-agent: not as root: run it as the folder's owner");
+        return ExitCode::from(2);
+    }
     let link = Link {
         reader: Box::new(io::stdin()),
         writer: Box::new(io::stdout()),

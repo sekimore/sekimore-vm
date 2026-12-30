@@ -256,6 +256,8 @@ pub fn tree(d: &Path) -> BTreeMap<String, String> {
 
 #[cfg(windows)]
 pub fn junction(to: &Path, at: &Path) {
+    // mklink takes "/" for an option
+    let [to, at] = [to, at].map(|p| p.to_string_lossy().replace('/', "\\"));
     let s = std::process::Command::new("cmd")
         .args(["/d", "/c", "mklink", "/J"])
         .arg(at)
