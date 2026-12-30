@@ -226,21 +226,50 @@ How the runtime differs from Windows:
 | `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
 | `disk.lock` | SIGKILL to the daemon and `up` at once, while the old vfkit still runs: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |
 
+## Slice 2 on macOS (Issue #79)
+
+```
+bash test/accept/accept-gw.sh                  # --reprovision, --images-only, --remove-disks
+```
+
+Prerequisites, tools and environment variables are slice 1b's (`lib.sh` is what the two scripts share). The images are made by the scripts of slice 2, unchanged, in Debian's arm64 image; the disks (`vm-gw/` in the work folder) are made again when a recipe changes, and `--remove-disks` removes them at the end of the run.
+
+The rows are slice 2's, by the same names. What differs:
+
+- `openvmm.pin` is `vfkit.pin`; `host.smart-app-control` is Windows' only.
+- Not here yet (Issue #79): `gw.boot.held`, `.mismatch`, `.uefi`, `.no-modules`, `gw.boot.time.*`, and those after a restart of the gw VM: `gw.restart.*`, `zones.wire.gw-restart`, `gw.systemd.boot`, `zones.a.after-restart`.
+
+To start the two VMs by hand from those disks:
+
+```
+bash test/accept/accept-gw.sh --images-only
+W=~/.sekimore-vm-accept
+export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
+export SEKIMORE_VM_GVPROXY=$(ls $W/bin/gvproxy-v*)
+target/release/sekimore-vm up
+python3 test/accept/ctl.py $W/home/run/zone.sock 60 'incus exec sandbox -- curl -sSI https://github.com/'
+target/release/sekimore-vm down
+```
+
+The gateway lets sandbox reach github.com, and trusted also api.github.com.
+
 ### On the self-hosted runner (`mac-accept` workflow)
 
-`.github/workflows/mac-accept.yml` runs this script on a maintainer's Mac (labels `self-hosted,
+`.github/workflows/mac-accept.yml` runs these scripts on a maintainer's Mac (labels `self-hosted,
 macOS, ARM64, vm-mac-arm64`, the runner of `mac-spike`; the two share the concurrency group
 `mac-vm`). It is started by hand only:
 
 ```
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
 ```
 
 It uses the runner's Homebrew vfkit (`VFKIT=/opt/homebrew/bin/vfkit`) until a build is pinned.
 Only `summary.md` is printed in the job log and uploaded; the console (unmasked addresses and
 paths) stays in `test/accept/results/console.log` of the workspace until the next checkout
-cleans it. The disks stay in `~/.sekimore-vm-accept` between runs.
+cleans it. The disks stay in `~/.sekimore-vm-accept` between runs; those of `gw_image`
+(`accept-gw.sh`) are made anew and removed each time.
 
 ## Linux check of the scripts
 
