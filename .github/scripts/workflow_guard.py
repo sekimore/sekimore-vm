@@ -6,8 +6,12 @@ Fails when:
   * a workflow with a job on a self-hosted runner (runs-on contains
     `self-hosted` or a home label) can be triggered by anything other than
     `workflow_dispatch`, or
-  * a job that uses the `release` environment (the signing secrets) may run on
-    a self-hosted runner, whatever triggers it.
+  * a job that uses the `release` environment (the signing secrets) runs on
+    anything but literal GitHub-hosted labels (macos-*, ubuntu-*, windows-*),
+    whatever triggers it, or names its environment with an expression, or
+  * a job calls a reusable workflow other than a local ./.github/workflows/ one.
+
+Labels and environment names are compared case-insensitively, as GitHub does.
 
 The home runners are the maintainer's own machines: manual dispatch only.
 
@@ -24,6 +28,8 @@ HOME_LABELS = {"self-hosted", "vm-mac-arm64", "vm-win-x64", "windows-build"}
 ALLOWED_EVENTS = {"workflow_dispatch"}
 SECRET_ENVIRONMENTS = {"release"}
 EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+HOSTED_LABEL = re.compile(r"(macos|ubuntu|windows)-[a-z0-9.-]+")
+LOCAL_REUSABLE = "./.github/workflows/"
 
 
 def events(doc):
@@ -71,8 +77,25 @@ def self_hosted_reason(job):
                 return "runs-on uses an expression that cannot be resolved"
             matrix = (job.get("strategy") or {}).get("matrix")
             values += list(strings(matrix))
-    hit = sorted({v.strip() for v in values if v.strip() in HOME_LABELS})
+    hit = sorted({v.strip() for v in values if v.strip().lower() in HOME_LABELS})
     return "runs-on has " + ", ".join(hit) if hit else None
+
+
+def hosted_only_reason(job):
+    """Return a reason string unless runs-on is only literal GitHub-hosted labels."""
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, str):
+        labels = [runs_on]
+    elif isinstance(runs_on, list) and runs_on and all(isinstance(v, str) for v in runs_on):
+        labels = runs_on
+    else:
+        return "runs-on is not a literal label or list of labels"
+    bad = [
+        v
+        for v in labels
+        if v.strip().lower() in HOME_LABELS or not HOSTED_LABEL.fullmatch(v.strip().lower())
+    ]
+    return "runs-on has " + ", ".join(bad) if bad else None
 
 
 def environment_name(job):
@@ -99,6 +122,12 @@ def check(path):
     for name, job in jobs.items():
         if not isinstance(job, dict):
             continue
+        uses = job.get("uses")
+        if uses is not None and not (isinstance(uses, str) and uses.startswith(LOCAL_REUSABLE)):
+            errors.append(
+                f"{path}: job `{name}` calls the reusable workflow {uses!r}; "
+                f"only local ones ({LOCAL_REUSABLE}...) are allowed"
+            )
         reason = self_hosted_reason(job)
         env = environment_name(job)
         if env is not None and EXPR.search(env):
@@ -106,11 +135,13 @@ def check(path):
                 f"{path}: job `{name}` sets its environment with an expression; "
                 "name it literally"
             )
-        elif reason and env in SECRET_ENVIRONMENTS:
-            errors.append(
-                f"{path}: job `{name}` ({reason}) uses the `{env}` environment "
-                "on a self-hosted runner; it must run on a GitHub-hosted runner"
-            )
+        elif env is not None and env.strip().lower() in SECRET_ENVIRONMENTS:
+            hosted = hosted_only_reason(job)
+            if hosted:
+                errors.append(
+                    f"{path}: job `{name}` ({hosted}) uses the `{env}` environment; "
+                    "it must run on GitHub-hosted labels only (macos-*, ubuntu-*, windows-*)"
+                )
         if reason:
             extra = sorted(set(evs) - ALLOWED_EVENTS - {"pull_request_target"})
             if extra:

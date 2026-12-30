@@ -11,7 +11,7 @@ Project licence: **Apache-2.0** (`LICENSE`).
 Approved by the project owner (Issue #1):
 
 1. **Prebuilt VM images are published.** They go in each release of a separate public repo in the sekimore org (for example `sekimore/vm-images`), together with their corresponding source (Debian source packages, kernel source). We are then the distributor of the GPL binaries in them. Local assembly from the lock stays as the offline path.
-2. **vfkit and gvproxy ship with the app.** vfkit is our patched build (with the suspend patch), signed; gvproxy is the pinned release. Each carries its Apache-2.0 text, upstream NOTICE and Go module notices.
+2. **vfkit and gvproxy ship with the app.** vfkit is our patched build (v0.6.4 with `vfkit-suspend.patch` and `vfkit-diskcache.patch`, pinned in `third_party/vfkit/`), signed; gvproxy is the pinned release. Each carries its Apache-2.0 text, upstream NOTICE and Go module notices.
 3. **The gateway is redesigned as a standalone service.** It is a generic gateway in the sekimore org that runs on plain Debian and ships as a `.deb` with a systemd service (design issue in this repository). The gw VM image carries it as a Debian package, with no Docker inside. Its licence notices and source go with the VM image releases; it also needs its own notice file and source offer as a package.
 
 Also decided: the trusted zone adds no defenses against AI-written code that the person runs there.

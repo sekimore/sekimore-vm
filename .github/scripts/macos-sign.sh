@@ -4,7 +4,8 @@
 #   sekimore-vm  no entitlements
 # IDENTITY "-" signs ad hoc (no timestamp); anything else is the SHA-1 of a Developer ID
 # Application identity in $KEYCHAIN, signed with a secure timestamp.
-# Prints only the flags and entitlements, not the certificate's subject.
+# Prints only the flags and entitlements, not the certificate's subject. Runs nothing it signed
+# (macos-smoke.sh does, after the keychain is removed).
 # Usage: macos-sign.sh IDENTITY DIR
 set -euo pipefail
 
@@ -21,8 +22,8 @@ else
   [ -z "${KEYCHAIN:-}" ] || args+=(--keychain "$KEYCHAIN")
 fi
 
-codesign "${args[@]}" --entitlements "$ent" "$dir/vfkit"
-codesign "${args[@]}" "$dir/sekimore-vm"
+codesign "${args[@]}" --identifier io.github.sekimore.vfkit --entitlements "$ent" "$dir/vfkit"
+codesign "${args[@]}" --identifier io.github.sekimore.sekimore-vm "$dir/sekimore-vm"
 
 # entitlements of a signed file as JSON ({} when it has none)
 entitlements_json() {
@@ -38,8 +39,14 @@ for f in vfkit sekimore-vm; do
   echo "== $f"
   codesign --verify --strict --deep --verbose=2 "$p"
   # the flags line only: the Authority lines name the certificate's owner
-  flags=$(codesign -dv "$p" 2>&1 | grep -E '^CodeDirectory ' || true)
+  info=$(codesign -dv "$p" 2>&1)
+  flags=$(printf '%s\n' "$info" | grep -E '^CodeDirectory ' || true)
+  ident=$(printf '%s\n' "$info" | sed -n 's/^Identifier=//p')
   echo "$flags"
+  echo "Identifier=$ident"
+  if [ "$ident" != "io.github.sekimore.$f" ]; then
+    echo "ERROR: $f has identifier $ident, want io.github.sekimore.$f" >&2; fail=1
+  fi
   case $flags in
     *"(runtime)"* | *",runtime"* | *"runtime,"*) ;;
     *) echo "ERROR: $f is not signed with the hardened runtime" >&2; fail=1 ;;
@@ -55,7 +62,5 @@ for f in vfkit sekimore-vm; do
   if [ "$got" != "$want" ]; then
     echo "ERROR: $f has entitlements $got, want $want" >&2; fail=1
   fi
-  # starts under the hardened runtime
-  "$p" --version || { echo "ERROR: $f --version failed" >&2; fail=1; }
 done
 exit $fail

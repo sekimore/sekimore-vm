@@ -39,7 +39,10 @@ if ! command -v go >/dev/null; then
   [ -x "$cached/go" ] || { echo "no go on PATH or in the runner's tool cache" >&2; exit 1; }
   PATH="$cached:$PATH"
 fi
-export GOTOOLCHAIN
+# Fixed here, not taken from the runner's go env: where modules and the toolchain come from and
+# what checks them.
+export GOTOOLCHAIN GOENV=off GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GONOSUMDB='' \
+  GOPRIVATE='' GOINSECURE='' GOFLAGS=''
 GOTOOLCHAIN=$(pinval go_toolchain)
 (cd "$work/src" && go version)
 # a source tarball reports the tag in gitArchiveVersion, which wins over gitVersion

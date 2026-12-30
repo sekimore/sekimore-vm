@@ -1,0 +1,85 @@
+name: release-macos-dryrun-temp
+
+# Temporary: runs release-macos.yml's build and dry-run jobs on this PR, because
+# workflow_dispatch needs the file on main. Removed before merging.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.101.0
+
+jobs:
+  # No environment and no secrets: everything that compiles runs here.
+  build:
+    name: build (unsigned)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag is on main
+        if: github.event_name == 'push'
+        run: .github/scripts/check-tag-on-main.sh
+      # dtolnay/rust-toolchain has no release tags; the commit is the head of its `stable` branch.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+      - name: Build
+        run: .github/scripts/macos-build.sh "$RUNNER_TEMP/dist"
+      - name: Hash
+        id: hash
+        run: |
+          sums=$(.github/scripts/macos-hash.sh "$RUNNER_TEMP/dist")
+          echo "$sums"
+          echo "sha256=$sums" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-unsigned
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  dry-run:
+    name: dry run (ad hoc)
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # download the build artifact of this run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: .github/scripts/macos-fetch-build.sh "$RUNNER_TEMP/dist"
+      - name: Sign ad hoc and verify
+        run: .github/scripts/macos-sign.sh - "$RUNNER_TEMP/dist"
+      - name: Smoke test
+        run: .github/scripts/macos-smoke.sh "$RUNNER_TEMP/dist"
+      - name: Package
+        run: |
+          name="sekimore-vm-dryrun-${GITHUB_SHA::7}-macos-arm64"
+          mkdir -p "$RUNNER_TEMP/out"
+          # the zip unpacks into a folder named like the zip
+          ditto "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$name"
+          ditto -c -k --keepParent "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out/$name.zip"
+          (cd "$RUNNER_TEMP/out" && shasum -a 256 "$name.zip" | tee SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64-dryrun
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 1

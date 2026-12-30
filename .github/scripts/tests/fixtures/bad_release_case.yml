@@ -1,0 +1,9 @@
+name: t
+on:
+  workflow_dispatch:
+jobs:
+  j:
+    runs-on: Self-Hosted
+    environment: Release
+    steps:
+      - run: echo hi

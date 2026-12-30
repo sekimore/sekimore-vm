@@ -13,6 +13,8 @@ GOOD = [
     "good_hosted_pull_request",
     "good_matrix_hosted",
     "good_release_hosted",
+    "good_release_hosted_list",
+    "good_local_reusable",
 ]
 BAD = [
     "bad_push",
@@ -25,6 +27,12 @@ BAD = [
     "bad_release_selfhosted",
     "bad_release_selfhosted_object",
     "bad_release_expression",
+    "bad_release_case",
+    "bad_release_unknown_label",
+    "bad_release_matrix",
+    "bad_release_home_label",
+    "bad_selfhosted_case",
+    "bad_remote_reusable",
 ]
 
 

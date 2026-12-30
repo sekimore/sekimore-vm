@@ -1,0 +1,9 @@
+name: t
+on:
+  workflow_dispatch:
+jobs:
+  j:
+    runs-on: Windows-Build
+    environment: release
+    steps:
+      - run: echo hi
