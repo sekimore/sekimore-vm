@@ -16,6 +16,7 @@ Work in progress.
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
 | `crates/proto` | wire formats: the cable's frames, the control channel, sessions in the containers |
 | `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; in the gw VM: takes the stream of signatures. Built there with Debian's `rustc` |
+| `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream; not joined to the daemon yet |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
@@ -45,7 +46,8 @@ environment goes in except the terminal's kind.
 - A container can make its prompt look like your own. `shell` says on a line of its own which zone it
   enters, and when it ended.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
-- A command ends with its client: close the window and it is gone.
+- A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
+  `docker run`) goes on until `down`.
 
 ## Rules
 

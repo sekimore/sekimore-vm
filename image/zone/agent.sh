@@ -30,6 +30,7 @@ RuntimeDirectory=sekivm-control
 RuntimeDirectoryMode=0700
 ExecStart=
 ExecStart=/usr/local/bin/sekivm-cable serve -listen unix:/run/sekivm-control/ctl.sock
+TimeoutStopSec=3
 UNIT
     cat > /etc/systemd/system/sekivm-agent.service <<UNIT
 [Unit]
@@ -43,9 +44,26 @@ StartLimitIntervalSec=0
 ExecStart=/usr/local/bin/sekivm-agent --port 1025 --control /run/sekivm-control/ctl.sock$signing
 Restart=always
 RestartSec=1
+# its sessions are in its cgroup: what of them ignores the TERM is killed then
+TimeoutStopSec=3
 
 [Install]
 WantedBy=multi-user.target
+UNIT
+    # Power-off within the 60 s that 'down' gives it. Incus waits 5 minutes for its running
+    # operations, and an exec whose client is gone with input unread stays one for good; its units
+    # may take 10 minutes. --force: not for operations. The containers have 25 s of their own
+    # (boot.host_shutdown_timeout, provision.sh; Docker gives what runs in it 15 s), then Incus kills them
+    install -d /etc/systemd/system/incus-startup.service.d /etc/systemd/system/incus.service.d
+    cat > /etc/systemd/system/incus-startup.service.d/sekivm-zone.conf <<'UNIT'
+[Service]
+ExecStop=
+ExecStop=-/bin/sh -c 'systemctl -q is-active incus.service || exit 0; exec /usr/libexec/incus/incusd shutdown --force --timeout 30'
+TimeoutStopSec=35
+UNIT
+    cat > /etc/systemd/system/incus.service.d/sekivm-zone.conf <<'UNIT'
+[Service]
+TimeoutStopSec=5
 UNIT
     systemctl daemon-reload
     systemctl enable -q sekivm-agent.service

@@ -252,7 +252,7 @@ EOF
   # unpacking need
   incus init "$IMG" "$name" -s "$name" -c security.nesting=true \
     -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
-    -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false \
+    -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false -c boot.host_shutdown_timeout=25 \
     -c raw.apparmor="$VSOCK_AA" -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
     >/tmp/sekivm-init.err 2>&1 || fail "incus init $name: $(tail -n 1 /tmp/sekivm-init.err | cut -c1-160)"
   incus config device set "$name" root size="$CT_DISK" >/dev/null 2>/tmp/sekivm-quota.err \

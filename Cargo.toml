@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/api", "crates/approve", "crates/cable", "crates/cli", "crates/guest-agent", "crates/proto", "crates/service", "crates/vmm"]
+members = ["crates/api", "crates/approve", "crates/cable", "crates/cli", "crates/guest-agent", "crates/proto", "crates/service", "crates/sync", "crates/vmm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,10 +25,12 @@ getrandom = "0.3"
 httparse = "1.10"
 libc = "0.2"
 ring = "0.17"
+rustix = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+unicode-normalization = "0.1"
 uds_windows = "1.2"
 windows-sys = "0.61"
 

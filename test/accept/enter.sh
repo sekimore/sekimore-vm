@@ -37,18 +37,22 @@ enter_rows() {
   done
 }
 
-# enter_open, enter_closed: a session that runs while 'down' does
+# enter_open, enter_closed: a session that runs while 'down' does, of a command that ignores the hang-up
+# and the TERM. enter_closed <what down printed>. 'down' gives the VMs 60 s, then stops them by force
 enter_open() {
-  "$SVM" exec sandbox -- sh -c 'echo in; sleep 4275' < /dev/null > "$R/enter-down.out" 2> "$R/enter-down.err" &
+  "$SVM" exec sandbox -- sh -c 'trap "" HUP INT TERM; echo in; while :; do sleep 1; done' < /dev/null > "$R/enter-down.out" 2> "$R/enter-down.err" &
   _session=$!
   sleep 5
   _ran=no; kill -0 "$_session" 2>/dev/null && [ "$(cat "$R/enter-down.out")" = in ] && _ran=yes
+  _opened=$(date +%s)
 }
 enter_closed() {
+  _took=$(( $(date +%s) - _opened ))
   for _i in $(seq 15); do kill -0 "$_session" 2>/dev/null || break; sleep 1; done
   kill "$_session" 2>/dev/null
   wait "$_session"; _code=$?
   _says=$(tail_of "$R/enter-down.err"); _v=FAIL
-  [ "$_ran" = yes ] && [ "$_code" = 125 ] && [ -n "$_says" ] && _v=PASS
-  row enter.down "$_v" "exec ran in sandbox before down: $_ran; it ended with $_code (want 125) and says: $_says"
+  [ "$_ran" = yes ] && [ "$_code" = 125 ] && [ -n "$_says" ] && [ "$_took" -lt 60 ] \
+    && ! printf '%s\n' "$1" | grep -q 'by force' && _v=PASS
+  row enter.down "$_v" "exec ran in sandbox before down: $_ran; it ended with $_code (want 125) and says: $_says; the VMs were off after $_took s (want under 60), down: $(printf '%s' "$1" | tr '\n' ' ')"
 }
