@@ -16,6 +16,8 @@
 //!   vm/<vm>/disk.raw     the disks (SEKIMORE_VM_DISKS for another folder); on macOS also
 //!                        vm/<vm>/efi-vars, the VM's EFI variable store, and
 //!                        vm/<vm>/disk.raw.lock, held by the vfkit using the disk
+//!   vm/<vm>/boot/        the image's kernel, initrd and boot.json (sekimore_vm_vmm::boot): with a
+//!                        boot.json the VM boots them directly, without one the disk with UEFI
 //!   bin/                 Windows: openvmm.exe and MSVM.fd unless named by SEKIMORE_VM_OPENVMM
 //!                        and SEKIMORE_VM_FIRMWARE. macOS: vfkit and gvproxy unless named by
 //!                        SEKIMORE_VM_VFKIT and SEKIMORE_VM_GVPROXY
@@ -207,6 +209,10 @@ impl Paths {
     pub fn disk(&self, vm: &str) -> PathBuf {
         self.disks.join(vm).join("disk.raw")
     }
+    /// The kernel and initrd a VM boots directly, when its image has them.
+    pub fn boot(&self, vm: &str) -> PathBuf {
+        self.disks.join(vm).join("boot")
+    }
     pub fn console(&self, vm: &str) -> PathBuf {
         self.log_dir().join(format!("{vm}-com1.log"))
     }
@@ -274,6 +280,7 @@ mod tests {
     fn defaults_live_under_home() {
         let p = paths(&[("SEKIMORE_VM_HOME", "/h")]).unwrap();
         assert_eq!(p.disk("gw"), PathBuf::from("/h/vm/gw/disk.raw"));
+        assert_eq!(p.boot("gw"), PathBuf::from("/h/vm/gw/boot"));
         assert_eq!(p.api_socket(), PathBuf::from("/h/api/api.sock"));
         assert_eq!(
             p.vsock_port("zone", 1026),

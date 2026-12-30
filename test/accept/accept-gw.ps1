@@ -79,6 +79,7 @@ foreach ($f in @($Rows, $MetaFile, $NotesFile)) { [IO.File]::WriteAllText($f, ''
 Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 
 . (Join-Path $PSScriptRoot 'lib.ps1')
+. (Join-Path $PSScriptRoot 'boot.ps1')
 
 # a file's bytes, with CRLF turned into LF (a Windows checkout may have CRLF)
 function Lf-Bytes([string]$path) {
@@ -208,12 +209,13 @@ try {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
     # the guest provisioning (the forwarder units the image builds on) and the image stage
     $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
-    if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256)" }
+    if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256) $(Sha256-Hex (Lf-Bytes (Join-Path $Repo 'image\gw\boot.sh')))" }
     if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk)" }
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
       Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\disk.raw", "$d\recipe.txt"
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$d\boot"
       $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
       $c = Native $Tool @('seed', '-out', "$d\seed.iso", '-vm', $vm.Name, '-mtu', "$WireMtu", '-bin', $GuestBin, '-wires', $vm.Wires)
@@ -256,6 +258,7 @@ try {
             if (-not $e -and $vm.Name -eq 'gw') {
               $e = Push-Bytes $sock $Utf8.GetBytes($GwYml) '/opt/sekivm/image/gateway.yml'
               if (-not $e) { $e = Push-Bytes $sock $Utf8.GetBytes($PinEnv) '/opt/sekivm/image/pin.env' }
+              if (-not $e) { $e = Push-File $sock (Join-Path $Repo 'image\gw\boot.sh') '/opt/sekivm/image/boot.sh' '0755' }
             }
             $s = if (-not $e) { Exec-Guest $sock 'systemd-run --quiet --collect --unit=sekivm-image bash /opt/sekivm/image/provision.sh' 20 } else { $null }
             if ($e -or $s.Code -ne 0) { Row "$($vm.Name).image" 'FAIL' "could not start the image stage: $e $(if ($s) { $s.Out })"; $done = $true }
@@ -265,7 +268,9 @@ try {
           $g = Exec-Guest $sock "cat $($vm.Done) 2>/dev/null" 10
           if ($g.Code -ne 0 -or $g.Out -notmatch '^(ok|FAIL)') { continue }
           $isecs = [int]((Get-Date) - $vm.ImageStart).TotalSeconds
-          if ($g.Out -match '^ok') {
+          $e = if ($g.Out -match '^ok' -and $vm.Name -eq 'gw') { Take-Boot $sock "$d\boot" } else { '' }
+          if ($e) { Row 'gw.image' 'FAIL' "${isecs}s: the kernel and initrd for the direct boot: $e" }
+          elseif ($g.Out -match '^ok') {
             Row "$($vm.Name).image" 'PASS' "${isecs}s: $($g.Out)"
             [IO.File]::WriteAllText("$d\provisioned.ok", $g.Out, $Utf8)
             [IO.File]::WriteAllText("$d\recipe.txt", $vm.Recipe, $Utf8)
@@ -509,6 +514,8 @@ try {
     'escape.pids', 'escape.hog', 'vm.memory', 'sandbox.apt-sources', 'trusted.apt-sources',
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'vm.disk') 2400
   Zones-Rows 'restarts' $AllowHost @('restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.unconfined', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec') 1500
+
+  Boot-Rows
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()

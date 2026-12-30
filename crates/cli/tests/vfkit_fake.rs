@@ -53,6 +53,7 @@ fn install(dir: &Path, name: &str) -> (PathBuf, String) {
 fn spec(d: &Path, vm: &str, nic: bool) -> VmSpec {
     VmSpec {
         name: vm.into(),
+        boot: d.join("boot"),
         firmware: d.join(format!("{vm}-efi-vars")),
         disks: vec![d.join(format!("{vm}.raw"))],
         mem: "1G".into(),

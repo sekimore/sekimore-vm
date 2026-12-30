@@ -53,6 +53,11 @@ powershell -ExecutionPolicy Bypass -File test\accept\accept-gw.ps1
 Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so slice 1's stay.
 
 - The gw VM: Debian 13 genericcloud, the guest provisioning of slice 1, then `image\gw\provision.sh` in the same boot. It builds the sekimore-gw `.deb` from `third_party\sekimore-gw\pin.json` with Debian's cargo, installs it and `gateway.yml` (`sekimore-vm gw-config`: one tenant per wire, found by MAC), and removes the toolchain. At boot each wire's TAP is created down; the gateway moves it into its tenant's namespace, and the wire's forwarder attaches to it there. No Docker.
+- How the gw VM boots (`crates/vmm/src/boot.rs`, `image\gw\boot.sh`): OpenVMM loads the image's kernel and initrd itself, without UEFI and GRUB. The host takes both files once, at the end of the provisioning, to `vm-gw\gw\boot\`, with their sha256 in `boot.json`; it checks them at every start and never reads them from the VM again.
+  - Without `boot.json` the VM boots with UEFI (the zone VM does). `sekimore-vm status -v` says which.
+  - A file that is missing or differs: the VM does not start. `restart` finds it before it stops the running VM.
+  - The kernel changes with the image: its packages are held in the VM, and the disk, kernel and initrd are made together (`-Reprovision`).
+  - A disk without that kernel's modules: the initrd says so on the console and resets, and `restart` fails with the kernel's name.
 - The zone VM: the guest provisioning of slice 1, then `image\zone\provision.sh`: Incus with two unprivileged containers, sandbox (wire a) and trusted (wire b), each with its own uid range, dockerd, limits and disk space, `/work` shared by both, no AF_VSOCK (AppArmor and seccomp). A container whose init is not under its AppArmor profile and a seccomp filter is stopped. A probe runs in the container (`guest\zone.sh`).
 - The zone VM's image holds Incus's seccomp policy as it was when the image was made (`raw.seccomp` replaces Incus's own). Make the image again (`-Reprovision`) when Incus is upgraded.
 - The wires in the zone VM: eth0 is a TAP that the container's start hook makes inside its network namespace, with address and route; it is never in the VM's own. Its forwarder attaches to it there. What a restart does to it:
@@ -105,6 +110,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither, and `incus exec` works again (`restart.incusd.exec`: after the failure above too) |
 | `zones.restart.tainted.<c>` | the container's root names its eth0 like the other wire, sets an alias, MTU, address and queue, and powers off: the other container restarts on its wire, and this one starts with none of it |
 | `zones.restart.unconfined` | sandbox started without its AppArmor profile is stopped; with it, it runs again (the control) |
+| `gw.boot`, `gw.boot.held` | the gw VM runs the image's kernel, booted directly, by the status and by the guest itself, with its modules on the disk; the two files cannot be changed while it runs |
+| `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
+| `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |
+| `gw.boot.no-modules` | a disk without the kernel's modules: `restart gw` fails at once, the console says why; it boots again with the modules back |
 | `gw.restart.<n>`, `gw.restart.time` | INFO: from the gw VM's poweroff until sandbox reaches the allowed host again, with the parts (openvmm exit, boot until the control channel, the rest); the median over `-RestartRounds` (3). Target about 5 s |
 | `relay.bad-frames`, `down` | no malformed frame; after `down` nothing is left |
 
@@ -221,7 +230,7 @@ cleans it. The disks stay in `~/.sekimore-vm-accept` between runs.
 
 ## Linux check of the scripts
 
-`accept.ps1`, `accept-gw.ps1` and `lib.ps1` (their shared helpers): parse, 5.1 syntax, ASCII, variable spellings:
+`accept.ps1`, `accept-gw.ps1`, `lib.ps1` (their shared helpers) and `boot.ps1` (the direct boot's rows): parse, 5.1 syntax, ASCII, variable spellings:
 
 ```
 bash test/accept/ps-check-in-docker.sh
