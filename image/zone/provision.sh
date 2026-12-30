@@ -558,13 +558,13 @@ fi
 # container's config: refused, not repaired
 s=$(mktemp -d); trap 'rm -rf "${s:?}"; state "FAIL $id ended early"' EXIT
 inside docker image inspect "$tag" </dev/null 2>/dev/null | head -c 1048576 > "$s/image" || :
-jq -e 'length == 1 and (.[0].Config | type == "object")' "$s/image" >/dev/null 2>&1 || fail "docker does not describe what it built"
+jq -e 'length == 1 and (.[0].Config | type == "object") and (.[0].Id | type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$s/image" >/dev/null 2>&1 || fail "docker does not describe what it built"
 jq -e '[.[0].Config | (.Env // [])[], (.User // ""), (.WorkingDir // "") | select(type != "string" or test("[\\x00-\\x1f\\x7f]"))] | length == 0' "$s/image" >/dev/null 2>&1 \
   || fail "a control character in the image's ENV, USER or WORKDIR"
 jq -e '(.[0].Config.Env // []) | length <= 100 and all(length <= 8192 and test("^[A-Za-z_][A-Za-z0-9_]*="))' "$s/image" >/dev/null 2>&1 \
   || fail "the image's ENV: at most 100, of 8 KiB, with names of letters, digits and _"
 { jq -j '(.[0].Config.Env // [])[] | "environment." + . + "\u0000"' "$s/image"
-  jq -j '.[0] | "user.sekivm.user=" + (.Config.User // ""), "\u0000", "user.sekivm.workdir=" + (.Config.WorkingDir // ""), "\u0000", "user.sekivm.image=" + (.Id // ""), "\u0000"' "$s/image"
+  jq -j '.[0] | "user.sekivm.user=" + (.Config.User // ""), "\u0000", "user.sekivm.workdir=" + (.Config.WorkingDir // ""), "\u0000", "user.sekivm.image=" + .Id, "\u0000"' "$s/image"
   printf 'user.sekivm.dockerfile=%s\0' "$id"; } > "$s/settings"
 runs=$(jq -r '.[0].Config | [(select((.Entrypoint // []) != []) | "ENTRYPOINT"), (select((.Cmd // []) != []) | "CMD")] | join(" and ")' "$s/image")
 
