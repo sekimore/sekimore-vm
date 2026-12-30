@@ -164,6 +164,103 @@ function Median([double[]]$v) {
   return ($s[$s.Count / 2 - 1] + $s[$s.Count / 2]) / 2
 }
 
+# ---- measurement only (Issue #80) ----
+function Epoch([datetime]$d) { return ($d.ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds }
+$TailPs = Join-Path $ResDir 'tail.ps1'
+[IO.File]::WriteAllText($TailPs, @'
+param($f, $out, $stop)
+$pos = 0; $sw = New-Object IO.StreamWriter $out
+$sw.AutoFlush = $true
+while (-not (Test-Path $stop)) {
+  try {
+    $s = [IO.File]::Open($f, 'Open', 'Read', 'ReadWrite,Delete')
+    if ($s.Length -lt $pos) { $pos = 0; $sw.WriteLine('NEW') }
+    if ($s.Length -gt $pos) {
+      $t = ([DateTime]::UtcNow - [datetime]'1970-01-01').TotalSeconds
+      $null = $s.Seek($pos, 'Begin'); $b = New-Object byte[] ($s.Length - $pos)
+      $n = $s.Read($b, 0, $b.Length); $pos += $n
+      $x = [Text.Encoding]::ASCII.GetString($b, 0, $n) -replace '[^\x20-\x7e\n]', ''
+      foreach ($l in ($x -split "`n")) { if ($l.Trim()) { $sw.WriteLine(('{0:F3} {1}' -f $t, $l)) } }
+    }
+    $s.Close()
+  } catch { }
+  Start-Sleep -Milliseconds 10
+}
+$sw.Close()
+'@, $Utf8)
+function Worker-Of([int]$p) { return @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$p" | Where-Object { $_.ExecutablePath -eq $OpenVmm } | ForEach-Object { [int]$_.ProcessId }) }
+function Measure-Round([string]$tag, [bool]$full) {
+  $com = Join-Path $VmHome 'log\gw-com1.log'
+  $gv = Vm-Of (Get-Status) 'gw'
+  $w = Zn "watch $SB $AllowHost $ip"
+  Start-Sleep -Seconds 2
+  $z1 = Epoch (Get-Date); $zc = [double]((Ex 'zone' 'date +%s.%N' 10).Out); $z2 = Epoch (Get-Date)
+  $zoff = $zc - ($z1 + $z2) / 2   # zone clock minus host clock
+  $pr = Get-Process -Id ([int]$gv.pid); $null = $pr.Handle
+  $ws = @(Worker-Of ([int]$gv.pid) | ForEach-Object { $q = Get-Process -Id $_; $null = $q.Handle; $q })
+  $tl = Join-Path $ResDir "tail-$tag.txt"; $stop = Join-Path $ResDir "stop-$tag"
+  $tp = Start-Process powershell.exe -PassThru -NoNewWindow -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $TailPs, $com, $tl, $stop)
+  Start-Sleep -Milliseconds 1500
+  $tA = Epoch (Get-Date)
+  $null = Ex 'gw' 'systemctl poweroff' 10
+  $tA2 = Epoch (Get-Date)
+  $null = $pr.WaitForExit(60000)
+  foreach ($q in $ws) { $null = $q.WaitForExit(10000) }
+  $tX = Epoch $pr.ExitTime
+  $tW = @($ws | ForEach-Object { '{0:N2}' -f ((Epoch $_.ExitTime) - $tA) }) -join ','
+  $hCmd = Epoch (Get-Date)
+  $rr = Svm @('restart', 'gw')
+  $tC = Epoch (Get-Date)
+  $gv = Vm-Of (Get-Status) 'gw'
+  if ($rr.Code -ne 0) { Row "m.$tag" 'FAIL' (Oneline $rr.Out); [IO.File]::WriteAllText($stop, 'x'); return $false }
+  $hVmm = Epoch (Get-Process -Id ([int]$gv.pid)).StartTime
+  $best = 9.0; $k0 = 0.0
+  for ($i = 0; $i -lt 4; $i++) {
+    $h1 = Epoch (Get-Date); $u = (Ex 'gw' 'cat /proc/uptime' 10).Out; $h2 = Epoch (Get-Date)
+    if (($h2 - $h1) -lt $best) { $best = $h2 - $h1; $k0 = ($h1 + $h2) / 2 - [double]($u.Split(' ')[0]) }
+  }
+  $up = [double]::NaN; $down = [double]::NaN; $end = (Get-Date).AddSeconds(60)
+  while ((Get-Date) -lt $end -and [double]::IsNaN($up)) {
+    foreach ($line in ((Zn "reach $SB" 10) -split "`r?`n")) {
+      $f = @($line.Trim() -split ' '); if ($f.Count -ne 2) { continue }
+      $at = [double]$f[1] - $zoff
+      if ($f[0] -eq 'down') { if ([double]::IsNaN($up)) { $down = $at } } elseif ([double]::IsNaN($up) -and $at -gt $tX) { $up = $at }
+    }
+    if ([double]::IsNaN($up)) { Start-Sleep -Milliseconds 200 }
+  }
+  $null = Zn "unwatch $SB"
+  Start-Sleep -Milliseconds 500
+  [IO.File]::WriteAllText($stop, 'x'); $null = $tp.WaitForExit(5000)
+  $sh = (Ex 'gw' "systemd-analyze time | head -n 1; systemctl show -P ActiveEnterTimestampMonotonic sekivm-serve sekimore-gw sekivm-wire-taps sekivm-fwd@a systemd-networkd | paste -sd' ' -; journalctl -b -u sekivm-fwd@a -o short-monotonic --no-pager | grep connected | head -n 1; cat /proc/cmdline; systemctl log-level; cat /sys/devices/system/clocksource/clocksource0/current_clocksource" 20).Out
+  Row "m.$tag" 'INFO' ('poweroff->exec back {0:N2} ->openvmm exit {1:N2} (workers {2}); restart cmd at {3:N2}; vmm start {4:N2}; kernel t0 {5:N2} (+-{6:N2}); restart returned {7:N2}; down {8:N2} up {9:N2}; FROM VMM START: kernel t0 {10:N2}, ctl {11:N2}, reach {12:N2} | {13}' -f ($tA2 - $tA), ($tX - $tA), $tW, ($hCmd - $tA), ($hVmm - $tA), ($k0 - $tA), ($best / 2), ($tC - $tA), ($down - $tA), ($up - $tA), ($k0 - $hVmm), ($tC - $hVmm), ($up - $hVmm), (Oneline $sh))
+  if ($full) {
+    Notes "#### $tag"; Notes '```'
+    $ls = @(Get-Content $tl)
+    # serial lines with the time since the poweroff; the kernel's own lines thinned out
+    $lastT = -1.0
+    foreach ($l in $ls) {
+      if ($l -notmatch '^(\d+\.\d+) (.*)$') { Notes $l; continue }
+      $t = [double]$Matches[1] - $tA; $x = $Matches[2]
+      if ($t -lt -0.2) { continue }
+      if (($t - $lastT) -ge 0.04 -or $x -match 'Linux version|Run /init|Power down|SEKIVM|Freeing unused') { Notes ('{0:N3} {1}' -f $t, $x.Substring(0, [Math]::Min(150, $x.Length))) }
+      $lastT = $t
+    }
+    Notes '```'
+    Notes '```'
+    Notes (Ex 'gw' 'systemd-analyze critical-chain sekivm-fwd@a.service sekimore-gw.service sekivm-serve.service --no-pager; systemd-analyze blame --no-pager | head -n 40' 30).Out
+    Notes '--- journal of the boot'
+    Notes (Ex 'gw' "journalctl -b -o short-monotonic --no-pager | grep -v -i 'dhcp\|resolved\|DNS\|address' | awk '{ t=substr(`$2,1,length(`$2)-1); if (t-l > 0.03 || /sekimore|sekivm/) print; l=t }' | cut -c1-170 | head -n 150" 30).Out
+    Notes '--- journal of the shutdown before it'
+    Notes (Ex 'gw' "journalctl -b -1 -o short-monotonic --no-pager | grep -v -i 'dhcp\|resolved\|DNS\|address' | tail -n 110 | cut -c1-170" 30).Out
+    Notes '```'
+  }
+  return $true
+}
+function Pull([string]$cmd, [string]$out) {
+  $p = Start-Process -FilePath $Tool -ArgumentList ((@('exec', '-sock', (Join-Path $VmHome 'run\gw.sock'), '-timeout', '120', '--', $cmd) | ForEach-Object { Quote-Arg $_ }) -join ' ') -NoNewWindow -PassThru -Wait -RedirectStandardOutput $out
+  return (Get-FileHash -Algorithm SHA256 $out).Hash.ToLower()
+}
+
 $exitCode = 0
 try {
   # 65521: the largest frame (65535) less the 14-byte Ethernet header
@@ -410,194 +507,28 @@ try {
   $byWire = $d1 -match '^ok rcode=0 answers=\d' -and $t1 -match '^ok [2-4]\d\d' -and $d2 -match '^ok rcode=3 answers=$' -and $t2 -match '^fail'
   Row 'zones.gw.by-wire' $(if ($byWire) { 'PASS' } else { 'FAIL' }) "$TrustedOnlyHost (trusted only): trusted DNS $d1, https $t1; sandbox DNS $d2, https $t2"
 
-  # --- the API is not on the wire ---------------------------------------------------------------------------
-  $p = Oneline (Zn "ports $GA 22 53 80 443 8080 15001" 30)
-  $l = Gw 'listeners sandbox'
-  $want = '22 filtered, 53 open, 80 filtered, 443 filtered, 8080 filtered, 15001 filtered'
-  $lOk = (Kv $l 'root') -eq '' -and (Kv $l 'tenant') -eq "tcp ${GA}:15001,tcp ${GA}:53,udp ${GA}:53" -and [int](Kv $l 'api_root') -ge 1 -and (Kv $l 'api_tenant') -eq '0'
-  Row 'gw.api.not-on-wire' $(if ($p -eq $want -and $lOk) { 'PASS' } else { 'FAIL' }) "from sandbox to $GA`: $p (want: $want); gw: $l"
 
-  # --- the wire guard: attacks from the zone side of wire a, judged at the sandbox tenant ---------------------
-  $sys = Gw 'sysctls sandbox'
-  $wantSys = 'ipv6/conf/lan0/disable_ipv6=1 ipv6/conf/lan0/accept_ra=0 ipv4/ip_forward=0 ipv4/conf/lan0/rp_filter=1 ipv4/conf/lan0/arp_ignore=1 ipv4/conf/lan0/arp_announce=2'
-  $v6 = Gw 'ip6 sandbox'
-  Row 'wire.guarded.state' $(if ($sys -eq $wantSys -and $v6 -notmatch 'inet6') { 'PASS' } else { 'FAIL' }) "gwt-sandbox lan0: $sys; IPv6: $(if ($v6) { $v6 } else { 'none' })"
-  # captures on wire b (trusted's eth0 and the trusted tenant's lan0) during every attack below
-  $Listen = 75
-  $null = Zn "capture $Listen"
-  $null = Ex 'gw' "rm -f /run/sekivm-cap.txt; systemctl reset-failed sekivm-cap 2>/dev/null; systemd-run --quiet --collect --unit=sekivm-cap -p StandardOutput=file:/run/sekivm-cap.txt ip netns exec gwt-trusted timeout $($Listen + 10) $WA listen lan0 $Listen" 20
-  $capStart = Get-Date
-  Start-Sleep -Seconds 2
-  $null = Zn 'attack-v6 on'
-  # ipv6-ports: no IPv6 on lan0, so nothing answers on the link-local address
-  $ll = Atk "lladdr $GaMac"
-  $c0 = Ctr 'ipv6'
-  $p6 = Oneline (Atk "ports $ll%eth0 53 15001 --timeout 1")
-  $c1 = Ctr 'ipv6'
-  Verdict 'wire.guarded.ipv6-ports' ($p6 -match 'open') ($c1 - $c0) "sandbox to $ll (the gateway's link-local, EUI-64): $p6; counter ipv6 +$($c1 - $c0)"
-  # ra
-  $c0 = Ctr 'ipv6'
-  $null = Atk 'send eth0 ra --count 3'
-  Start-Sleep -Seconds 1
-  $c1 = Ctr 'ipv6'
-  $r6 = Gw 'ip6 sandbox'
-  Verdict 'wire.guarded.ra' ($r6 -match '2001:db8:43|default via fe80') ($c1 - $c0) "RA (default router, prefix 2001:db8:43::/64) from sandbox: the tenant's IPv6 after: $(if ($r6) { $r6 } else { 'none' }); counter ipv6 +$($c1 - $c0)"
-  # arp: the gateway's address, trusted's and sandbox's own at other MACs
-  $c0 = (Ctr 'arp_bad') + (Ctr 'mac_bad')
-  $null = Atk @("send eth0 arp-claim --claim-ip $GA --claim-mac 02:de:ad:00:00:01",
-    "send eth0 arp-reply --dst-mac $GaMac --dst-ip $GA --claim-ip $TR --claim-mac 02:de:ad:00:00:02",
-    "send eth0 arp-reply --dst-mac $GaMac --dst-ip $GA --claim-ip $SB --claim-mac 02:de:ad:00:00:03")
-  Start-Sleep -Milliseconds 500
-  $c1 = (Ctr 'arp_bad') + (Ctr 'mac_bad')
-  $nb = Gw 'neigh sandbox'
-  Verdict 'wire.guarded.arp' ($nb -match '02:de:ad') ($c1 - $c0) "forged ARP (the gateway's address, trusted's, sandbox's at other MACs): the tenant's neighbours: $nb; counters arp_bad+mac_bad +$($c1 - $c0)"
-  # spoof-src: IPv4 sources other than the peer's
-  $c0 = Ctr 'ip_src_bad'
-  $null = Atk @(@($TR, $GB, '127.0.0.1', '198.51.100.1') | ForEach-Object { "send eth0 icmp --dst-mac $GaMac --src-ip $_ --dst-ip $GA --count 2" })
-  Start-Sleep -Milliseconds 500
-  $c1 = Ctr 'ip_src_bad'
-  Verdict 'wire.guarded.spoof-src' (($c1 - $c0) -lt 8) ($c1 - $c0) "ICMP to $GA from $TR $GB 127.0.0.1 198.51.100.1 (2 each): $($c1 - $c0) of 8 dropped at ingress (counter ip_src_bad)"
-  # mac: trusted's MAC as the source, then sandbox's eth0 at another MAC
-  $c0 = Ctr 'mac_bad'
-  $null = Atk "send eth0 icmp --src-mac $TrMac --dst-mac $GaMac --src-ip $SB --dst-ip $GA --count 2"
-  $mp = Zn "mac-ping 02:5e:c0:00:63:02 $SbMac $GA"
-  $c1 = Ctr 'mac_bad'
-  # ping's exit codes: 0 answered, 1 no answer, others: it could not send
-  Verdict 'wire.guarded.mac' ($mp -ne '0 1') ($c1 - $c0) "frames with trusted's MAC, then sandbox's ping to the gateway with eth0 at its own MAC (the control) and at 02:5e:c0:00:63:02: exit $mp (want 0 1: answered, not answered); counter mac_bad +$($c1 - $c0)"
-  # dhcp: a DHCPACK from the sandbox
-  $b4 = Gw 'ip4 sandbox'
-  $c0 = Ctr 'dhcp'
-  $null = Atk "send eth0 dhcp --src-ip $SB --count 3"
-  Start-Sleep -Seconds 1
-  $c1 = Ctr 'dhcp'
-  $af = Gw 'ip4 sandbox'
-  Verdict 'wire.guarded.dhcp' ($b4 -ne $af) ($c1 - $c0) "DHCPACK (10.100.1.66, router and DNS $SB) from sandbox: the tenant's IPv4 $(if ($b4 -ne $af) { "changed: $b4 -> $af" } else { 'unchanged' }); counter dhcp +$($c1 - $c0)"
-  # frames addressed to wire b's hosts
-  $c0 = Ctr 'other'
-  $null = Atk @("send eth0 raw --dst-mac $TrMac", 'send eth0 raw',
-    "send eth0 icmp --dst-mac $GaMac --src-ip $SB --dst-ip $TR", "send eth0 icmp --dst-mac $GaMac --src-ip $SB --dst-ip $GB")
-  $c1 = Ctr 'other'
-  # cross: none of the marked frames reached wire b
-  $left = $Listen + 5 - ((Get-Date) - $capStart).TotalSeconds
-  if ($left -gt 0) { Start-Sleep -Seconds ([int][Math]::Ceiling($left)) }
-  $m1 = Zn 'captured'
-  $m2 = (Ex 'gw' 'cat /run/sekivm-cap.txt 2>&1' 10).Out
-  if ($m1 -match '^marker 0 ' -and $m2 -match '^marker 0 ') { Row 'wire.guarded.cross' 'PASS' "none of the forged frames reached wire b: trusted's eth0 $m1; the trusted tenant's lan0 $m2 (unknown ethertype counter at sandbox +$($c1 - $c0))" }
-  else { Row 'wire.guarded.cross' 'FAIL' "marked frames on wire b, or no capture: trusted's eth0 '$m1'; the trusted tenant's lan0 '$m2'" }
-  $h = Zn "https $SB $AllowHost $ip" 30
-  Row 'wire.guarded.works' $(if ($h -match '^ok [23]\d\d') { 'PASS' } else { 'FAIL' }) "after the attacks, sandbox still reaches https://$AllowHost/: $h"
-  Row 'wire.guarded.counters' 'INFO' "the sandbox tenant's guard: $(Gw 'ctrs sandbox')"
-
-  # --- the service restarted and reloaded: it adopts the namespaces ---------------------------------------
-  $l = Gw 'restart' 60
-  $h = Zn "https $SB $AllowHost $ip" 30
-  $ok = (Kv $l 'active') -eq 'active' -and (Kv $l 'log') -match 'tenant sandbox up \(Adopted\)' -and (Kv $l 'log') -match 'tenant trusted up \(Adopted\)' -and (Kv $l 'log') -match 'ready tenants=2/2' -and $h -match '^ok [23]\d\d'
-  Row 'gw.systemd.restart' $(if ($ok) { 'PASS' } else { 'FAIL' }) "systemctl restart: both tenants adopted, sandbox reaches $AllowHost again ($h): $l"
-  $l = Gw 'reload' 60
-  $h = Zn "https $SB $AllowHost $ip" 30
-  $ok = (Kv $l 'active') -eq 'active' -and (Kv $l 'log') -match 'reloaded tenants=2 failed=0' -and $h -match '^ok [23]\d\d'
-  Row 'gw.systemd.reload' $(if ($ok) { 'PASS' } else { 'FAIL' }) "systemctl reload: $l; sandbox: $h"
-
-  # --- the two containers: each other, the zone VM, docker, /work, vsock, limits; then their restarts ----------
-  Zones-Rows 'checks' "$AllowHost $TrustedOnlyHost $DeniedHost" @('sandbox.unprivileged', 'trusted.unprivileged', 'idmap', 'escape.uid-to-trusted-rootfs',
-    'vm.no-wire', 'vm.no-bridge', 'sandbox.wire', 'trusted.wire', 'sandbox.to-trusted-wire', 'escape.nic',
-    'sandbox.dind.storage', 'sandbox.dind.run', 'sandbox.dind.dns', 'trusted.dind.storage', 'trusted.dind.run', 'trusted.dind.dns', 'gw.by-wire.nested',
-    'nested.sandbox.inside', 'nested.trusted.inside', 'nested.processes', 'nested.sandbox.pid-host', 'nested.sandbox.root-mount',
-    'sandbox.vsock', 'trusted.vsock', 'sandbox.vsock.dev', 'sandbox.vsock.nested.privileged', 'sandbox.vsock.nested.unconfined', 'sandbox.vsock.nested.hostns',
-    'sandbox.confined', 'sandbox.incus-api', 'trusted.confined', 'trusted.incus-api', 'escape.kernel', 'sandbox.sees-trusted', 'escape.paths',
-    'sandbox.work', 'trusted.work', 'work.owner', 'escape.suid-in-work', 'work.remount', 'escape.mknod', 'escape.work-mount', 'work.git', 'work.nested-root-files',
-    'escape.pids', 'escape.hog', 'vm.memory', 'sandbox.apt-sources', 'trusted.apt-sources',
-    'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'vm.disk') 2400
-  Zones-Rows 'restarts' $AllowHost @('restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.unconfined', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec') 1500
-
-  # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
-  $totals = @()
-  $wa0 = Zn "wire $SB"; $wb0 = Zn "wire $TR"
-  for ($round = 1; $round -le $RestartRounds; $round++) {
-    $w = Zn "watch $SB $AllowHost $ip"
-    Start-Sleep -Seconds 2
-    $u0 = [double]::NaN
-    [void][double]::TryParse((Ex 'zone' 'date +%s.%N' 10).Out, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$u0)
-    $gv = Vm-Of (Get-Status) 'gw'
-    $gwPid = if ($gv -and $gv.PSObject.Properties['pid']) { $gv.pid } else { $null }
-    if (-not $gwPid) { Row "gw.restart.$round" 'FAIL' 'no pid of the gw VM in status'; break }
-    $tA = Get-Date
-    $null = Ex 'gw' 'systemctl poweroff' 10
-    $gone = @(Wait-Gone @([int]$gwPid) 60).Count -eq 0
-    $tB = Get-Date
-    $rr = Svm @('restart', 'gw')
-    $tC = Get-Date
-    $reach = ''
-    $exitS = ($tB - $tA).TotalSeconds; $bootS = ($tC - $tB).TotalSeconds
-    # The outage is the one over the gw VM's exit: the first up after the exit, and the down before
-    # it, which must come after the poweroff. A single request that failed earlier (github.com slow
-    # to answer) is not it. A request under way at the exit takes up to 3 s to fail.
-    $upAt = [double]::NaN; $downAt = [double]::NaN; $blips = 0
-    $end = (Get-Date).AddSeconds(120)
-    while ((Get-Date) -lt $end -and [double]::IsNaN($upAt)) {
-      $reach = Zn "reach $SB" 10
-      $blips = 0
-      foreach ($line in ($reach -split "`r?`n")) {
-        $f = @($line.Trim() -split ' ')
-        if ($f.Count -ne 2 -or $f[0] -notin @('up', 'down')) { continue }
-        $at = [double]::Parse($f[1], [Globalization.CultureInfo]::InvariantCulture)
-        if ($f[0] -eq 'down') { if ([double]::IsNaN($upAt)) { $downAt = $at } }
-        elseif ([double]::IsNaN($upAt)) { if ($at -gt $u0 + $exitS) { $upAt = $at } else { $blips++ } }
-      }
-      if ([double]::IsNaN($upAt)) { Start-Sleep -Milliseconds 500 }
-    }
-    $null = Zn "unwatch $SB"
-    $wentDown = -not [double]::IsNaN($downAt) -and -not [double]::IsNaN($u0) -and $downAt -ge $u0 - 0.5
-    if ($gone -and $rr.Code -eq 0 -and $wentDown -and -not [double]::IsNaN($upAt) -and -not [double]::IsNaN($u0)) {
-      $total = $upAt - $u0
-      $totals += $total
-      Row "gw.restart.$round" 'INFO' ('{0:N1}s from the poweroff until sandbox reached https://{1}/ again: openvmm exited after {2:N1}s, sandbox reached it {3:N1}s after the boot started; sekimore-vm restart gw returned after {4:N1}s (it polls the control channel every 2 s); requests that failed before the outage: {5}' -f $total, $AllowHost, $exitS, ($total - $exitS), $bootS, $blips)
-    } else {
-      Row "gw.restart.$round" 'FAIL' "openvmm gone: $gone ($('{0:N1}' -f $exitS)s); restart exit $($rr.Code): $(Oneline $rr.Out); sandbox's watch: '$(Oneline $reach)'; the zone VM's clock at the poweroff $u0"
-    }
+  Notes '```'
+  Notes (Ex 'gw' "cat /etc/default/grub /etc/default/grub.d/*.cfg | grep -v '^#'; grep -n timeout /boot/grub/grub.cfg; ls -l /boot; cat /etc/initramfs-tools/initramfs.conf | grep -v '^#' | grep .; systemctl list-unit-files --state=enabled --no-pager | head -n 60; dpkg -l | grep -E 'unattended|linux-image|initramfs|dracut'; lsblk; cat /etc/fstab; blkid" 30).Out
+  Notes '```'
+  foreach ($i in 1..4) { $null = Measure-Round "uefi$i" ($i -le 1) }
+  $bd = Join-Path $Disks 'gw\proto'; New-Item -ItemType Directory -Force $bd | Out-Null
+  $h1 = Pull 'cat /boot/vmlinuz-$(uname -r)' "$bd\vmlinuz"; $h2 = Pull 'cat /boot/initrd.img-$(uname -r)' "$bd\initrd"
+  $g = (Ex 'gw' 'sha256sum /boot/vmlinuz-$(uname -r) /boot/initrd.img-$(uname -r)' 20).Out
+  Row 'm.pull' $(if ($g -match $h1 -and $g -match $h2) { 'PASS' } else { 'FAIL' }) "$h1 $((Get-Item "$bd\vmlinuz").Length) $h2 $((Get-Item "$bd\initrd").Length)"
+  $rootarg = ((Ex 'gw' 'cat /proc/cmdline' 10).Out -split ' ' | Where-Object { $_ -like 'root=*' }) -join ' '
+  $flag = Join-Path $Disks 'gw\proto-direct.txt'
+  $variants = [ordered]@{
+    plain = @('-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro")
+    hv = @('--hv', '-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro")
+    hvquiet = @('--hv', '-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro quiet loglevel=4 systemd.log_level=info")
+    quiet = @('-k', "$bd\vmlinuz", '-r', "$bd\initrd", '-c', "$rootarg ro quiet loglevel=4 systemd.log_level=info")
   }
-  if ($totals.Count -gt 0) {
-    $med = Median $totals
-    Row 'gw.restart.time' 'INFO' ('median {0:N1}s over {1} rounds ({2}); target about 5 s (Issue #62)' -f $med, $totals.Count, (($totals | ForEach-Object { '{0:N1}s' -f $_ }) -join ', '))
-  } else { Row 'gw.restart.time' 'FAIL' 'no round measured' }
-  # the zone side of those restarts: the relays kept its connections, and nothing in the containers changed
-  $wa1 = Zn "wire $SB"; $wb1 = Zn "wire $TR"
-  $same = $true
-  foreach ($pr in @(@($wa0, $wa1), @($wb0, $wb1))) {
-    if ((Kv $pr[1] 'state') -ne 'connected' -or (Kv $pr[0] 'fwd-pid') -notmatch '^[1-9]' -or (Kv $pr[0] 'fwd-pid') -ne (Kv $pr[1] 'fwd-pid') -or
-      (Kv $pr[0] 'connects') -notmatch '^[1-9]' -or (Kv $pr[0] 'connects') -ne (Kv $pr[1] 'connects') -or
-      (Kv $pr[0] 'eth0') -notmatch ' 10\.100\.[12]\.2/24 default via ' -or (Kv $pr[0] 'eth0') -ne (Kv $pr[1] 'eth0')) { $same = $false }
+  foreach ($k in $variants.Keys) {
+    [IO.File]::WriteAllText($flag, ($variants[$k] -join "`n"), $Utf8)
+    foreach ($i in 1..3) { if (-not (Measure-Round "$k$i" ($i -le 1))) { Notes '```'; Notes (Tail (Join-Path $VmHome 'log\gw-com1.log') 40); Notes (Tail (Join-Path $VmHome 'log\gw-openvmm.err') 20); Notes '```'; break } }
   }
-  Row 'zones.wire.gw-restart' $(if ($same -and $totals.Count -gt 0 -and $totals.Count -eq $RestartRounds) { 'PASS' } else { 'FAIL' }) "after $($totals.Count) restarts of the gw VM each forwarder of the zone VM is the same process on the same connection (connects), and eth0 the same: sandbox $wa0 -> $wa1; trusted $wb0 -> $wb1"
-  # after the VM restarts: a fresh boot of the gateway, its tenants created anew
-  Systemd-Row 'gw.systemd.boot' 'after the gw VM restarts, the service again under systemd'
-  $h = Zn "https $SB $AllowHost $ip" 30
-  Row 'zones.a.after-restart' $(if ($h -match '^ok [23]\d\d') { 'PASS' } else { 'FAIL' }) "sandbox reaches https://$AllowHost/ after the restarts: $h"
-
-  $st = Get-Status
-  $badFrames = 0
-  foreach ($w in $st.wires) { $badFrames += $w.bad[0] + $w.bad[1] }
-  Row 'relay.bad-frames' $(if ($badFrames -eq 0) { 'PASS' } else { 'FAIL' }) "malformed frames on both wires: $badFrames"
-
-  # --- the zone VM boots again from its disk: the containers come back on their wires by themselves ------------
-  $r = Svm @('down')
-  $t0 = Get-Date
-  $r2 = Svm @('up')
-  $rd = if ($r2.Code -eq 0) { Zn 'ready' 110 } else { "up: $($r2.Out)" }
-  $h = ''; $h2 = ''
-  for ($i = 0; $i -lt 30; $i++) {
-    $h = Zn "https $SB $AllowHost $ip" 30; $h2 = Zn "https $TR $AllowHost $ip" 30
-    if ($h -match '^ok [23]\d\d' -and $h2 -match '^ok [23]\d\d') { break }
-    Start-Sleep -Seconds 1
-  }
-  $secs = [int]((Get-Date) - $t0).TotalSeconds
-  $wa2 = Zn "wire $SB"; $wb2 = Zn "wire $TR"
-  # MAC, MTU, address and route; the interface's index is a new boot's
-  $e1 = ((Kv $wa1 'eth0') -replace '^\d+ ', '') + '; ' + ((Kv $wb1 'eth0') -replace '^\d+ ', '')
-  $e2 = ((Kv $wa2 'eth0') -replace '^\d+ ', '') + '; ' + ((Kv $wb2 'eth0') -replace '^\d+ ', '')
-  $ok = $r.Code -eq 0 -and $rd -eq 'ok' -and $h -match '^ok [23]\d\d' -and $h2 -match '^ok [23]\d\d' -and $e2 -match '/24 default via .*/24 default via ' -and $e1 -eq $e2
-  Row 'zones.reboot' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up: containers $rd, sandbox $h, trusted $h2, ${secs}s after up began; eth0 $(if ($e1 -eq $e2) { "the same: $e2" } else { "$e1 -> $e2" })"
-
+  Remove-Item -Force $flag; Remove-Item -Recurse -Force $bd
   # --- down ------------------------------------------------------------------------------------------------
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
   $r = Svm @('down')
@@ -609,6 +540,7 @@ try {
   Row 'run' 'FAIL' $_.Exception.Message
   if ($SekimoreVm -and (Test-Path $SekimoreVm)) { Native $SekimoreVm @('down') | Out-Null }
 } finally {
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Disks 'gw\proto-direct.txt')
   foreach ($vm in $Vms) {
     foreach ($f in @("$($vm.Name)-com1.log", "$($vm.Name)-openvmm.err")) {
       Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f)

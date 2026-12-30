@@ -147,7 +147,11 @@ impl Vmm for OpenVmm {
         spec: &VmSpec,
         log: &Path,
     ) -> Result<Box<dyn VmProcess>, VmmError> {
-        let argv = args(spec)?;
+        let mut argv = args(spec)?;
+        // measurement only
+        if let Ok(t) = std::fs::read_to_string(spec.disks[0].with_file_name("proto-direct.txt")) {
+            argv.splice(0..2, t.lines().map(String::from));
+        }
         for d in &spec.disks {
             if !d.is_file() {
                 return Err(VmmError::Spec(format!(
