@@ -14,6 +14,7 @@ use sekimore_gw_signing::Fingerprint;
 use sekimore_vm_api::Status;
 use sekimore_vm_guest_agent::Config;
 use sekimore_vm_service::runtime::{Api, ApiError};
+use sekimore_vm_service::signing::Signing;
 
 /// A gw VM with the guest agent; the gateway waits on `gateway`.
 struct Vm(PathBuf);
@@ -144,7 +145,7 @@ fn a_zone_gets_signatures_of_git_with_the_one_key_and_nothing_else() {
     let line = ok(p.cmd("ssh-keygen", "agent").args(["-lf", "key.pub"]));
     let key = Fingerprint::parse(line.split(' ').nth(1).unwrap()).unwrap();
     let (vm, agent) = (Vm(p.dir.join("gateway")), p.dir.join("agent"));
-    std::thread::spawn(move || sekimore_vm_service::signing::run(&vm, key, Some(agent)));
+    std::thread::spawn(move || Signing::new(key, Some(agent)).run(&vm));
 
     let public = std::fs::read_to_string(p.dir.join("key.pub")).unwrap();
     std::fs::write(p.dir.join("signers"), format!("me@example {public}")).unwrap();

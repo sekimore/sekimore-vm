@@ -90,8 +90,36 @@ impl Agent {
     }
 
     fn signer(&self, answer: Duration) -> Signer {
-        Signer::new(Fingerprint::of(&key()), Some(self.path.clone()), answer)
+        self.logging(answer).0
     }
+
+    /// With the lines it logs.
+    fn logging(&self, answer: Duration) -> (Signer, Lines) {
+        signer(Some(self.path.clone()), answer)
+    }
+}
+
+type Lines = Arc<Mutex<Vec<String>>>;
+
+fn signer(agent: Option<PathBuf>, answer: Duration) -> (Signer, Lines) {
+    let lines = Lines::default();
+    let l = lines.clone();
+    let log = Box::new(move |m: &str| {
+        l.lock().unwrap().push(m.into());
+        Ok(())
+    });
+    let agent = super::Agent::new(agent);
+    let s = Signer::new(Fingerprint::of(&key()), agent, answer, log);
+    (s, lines)
+}
+
+/// How many lines have `text`.
+fn count(l: &Lines, text: &str) -> usize {
+    l.lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.contains(text))
+        .count()
 }
 
 trait Both: Read + Write {}
@@ -273,17 +301,177 @@ fn the_late_answer_to_a_request_given_up_goes_nowhere() {
 
 #[test]
 fn an_agent_that_answers_something_else_gets_no_signature_out() {
-    for answer in [
-        None,
-        Some(vec![]),
-        Some(vec![14]),
-        Some(signature(&sign(9))),
-        Some(vec![0; MAX_REPLY + 1]),
+    for (answer, why) in [
+        (None, ""),
+        (Some(vec![]), "no valid length"),
+        (Some(vec![14]), "does not fit"),
+        (Some(signature(&sign(9))), "not one of the key"),
+        (Some(vec![0; MAX_REPLY + 1]), "no valid length"),
+        (Some(vec![0; MAX_REPLY]), "does not fit"),
     ] {
         let a = Agent::new(move |_, _| answer.clone());
-        let (mut g, _t) = served(a.signer(ANSWER));
+        let (signer, lines) = a.logging(ANSWER);
+        let (mut g, _t) = served(signer);
         assert_eq!(ask(&mut g, &sign(1)), REFUSAL);
+        assert_eq!(count(&lines, why), 1, "{why}: {lines:?}");
+        assert_eq!(count(&lines, "signed"), 0);
     }
+}
+
+#[test]
+fn each_signature_has_its_line_before_it_leaves() {
+    let a = Agent::honest();
+    let (signer, lines) = a.logging(ANSWER);
+    let (mut g, _t) = served(signer);
+    for n in 1..=3 {
+        assert_eq!(ask(&mut g, &sign(n)), signature(&sign(n)));
+        let hash = format!("signed sha512:{} at ", format!("{n:02x}").repeat(64));
+        assert_eq!(count(&lines, &hash), 1, "{lines:?}");
+    }
+    assert_eq!(lines.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn without_the_line_there_is_no_signature() {
+    let a = Agent::honest();
+    let (mut signer, _) = a.logging(ANSWER);
+    let full = Arc::new(AtomicBool::new(true));
+    let f = full.clone();
+    signer.log = Box::new(move |_| match f.load(Ordering::SeqCst) {
+        true => Err(io::ErrorKind::StorageFull.into()),
+        false => Ok(()),
+    });
+    let now = signer.now.clone();
+    let (mut g, _t) = served(signer);
+    assert_eq!(ask(&mut g, &sign(1)), REFUSAL);
+    let why = lock(&now).stopped.clone().unwrap();
+    assert!(why.contains("daemon's log"), "{why}");
+    full.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(ask(&mut g, &sign(1)), signature(&sign(1)));
+    assert_eq!(lock(&now).stopped, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_is_an_error_of_the_line() {
+    let mut full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    assert!(line(&mut full, "x").is_err());
+    let mut v = vec![];
+    line(&mut v, "x").unwrap();
+    assert_eq!(v, b"signing: x\n");
+}
+
+#[test]
+fn a_day_has_a_bound_and_says_how_to_lift_it() {
+    let a = Agent::honest();
+    let (mut signer, lines) = a.logging(ANSWER);
+    signer.day.1 = DAY_MAX - 1;
+    let now = signer.now.clone();
+    let (mut g, t) = served(signer);
+    assert_eq!(ask(&mut g, &sign(1)), signature(&sign(1)));
+    for _ in 0..20 {
+        assert_eq!(ask(&mut g, &sign(2)), REFUSAL);
+    }
+    assert_eq!(a.seen(), 1, "the agent is not asked for more");
+    assert_eq!(count(&lines, "sekimore-vm down and up"), 1, "{lines:?}");
+    assert_eq!(lines.lock().unwrap().len(), 3, "and one for the refusals");
+    let why = lock(&now).stopped.clone().unwrap();
+    assert!(why.contains("10000 signatures in a day"), "{why}");
+
+    // the next day
+    drop(g);
+    let (mut signer, _) = t.join().unwrap();
+    let Some(yesterday) = Instant::now().checked_sub(DAY) else {
+        return; // a computer that has not run for a day
+    };
+    signer.day.0 = yesterday;
+    assert!(signer.answer(&sign(3)).is_ok());
+    assert_eq!((signer.day.1, lock(&now).stopped.clone()), (1, None));
+}
+
+#[test]
+fn a_flood_over_the_stream_is_slowed_and_logged_in_one_line() {
+    let a = Agent::honest();
+    let (signer, lines) = a.logging(ANSWER);
+    let (mut g, _t) = served(signer);
+    let more = 10;
+    let t = Instant::now();
+    for _ in 0..BURST + more {
+        assert_eq!(ask(&mut g, &[19]), REFUSAL);
+    }
+    let least = Duration::from_secs(1) / RATE * (more - 1);
+    assert!(t.elapsed() >= least, "{:?}", t.elapsed());
+    assert_eq!(count(&lines, "refused"), 1, "{lines:?}");
+}
+
+#[test]
+fn a_later_line_has_the_number_of_all_refusals() {
+    let a = Agent::honest();
+    let (mut s, lines) = a.logging(ANSWER);
+    for _ in 0..5 {
+        s.note_refusal("x");
+    }
+    s.next_line = Instant::now();
+    s.note_refusal("x");
+    assert_eq!(lines.lock().unwrap().len(), 2);
+    assert_eq!(count(&lines, "refused 6 so far"), 1, "{lines:?}");
+}
+
+#[test]
+fn a_key_the_agent_does_not_have_is_said() {
+    let empty = vec![12, 0, 0, 0, 0];
+    let e = empty.clone();
+    let a = Agent::new(move |_, _| Some(e.clone()));
+    let (signer, lines) = a.logging(ANSWER);
+    let (mut g, _t) = served(signer);
+    for _ in 0..3 {
+        assert_eq!(ask(&mut g, LIST), empty);
+    }
+    assert_eq!(count(&lines, "does not show SHA256:"), 1, "{lines:?}");
+}
+
+#[test]
+fn status_says_why_no_signature_is_given() {
+    let has = Arc::new(AtomicBool::new(false));
+    let h = has.clone();
+    let a = Agent::new(move |_, _| {
+        let list = [vec![12, 0, 0, 0, 1], framed(&key()), framed(b"me@example")].concat();
+        Some(match h.load(Ordering::SeqCst) {
+            true => list,
+            false => vec![12, 0, 0, 0, 0],
+        })
+    });
+    let off = Signing::default().status();
+    assert_eq!((off.on, off.why), (false, None));
+
+    let s = Signing::new(Fingerprint::of(&key()), Some(a.path.clone()));
+    let why = |s: &Signing| {
+        let st = s.status();
+        assert!(st.on);
+        st.why.unwrap_or_default()
+    };
+    assert!(why(&s).contains("does not show"));
+    has.store(true, Ordering::SeqCst);
+    assert!(why(&s).contains("no stream"));
+    lock(&s.now).stream = None;
+    assert_eq!(why(&s), "");
+    lock(&s.now).stopped = Some("stopped".into());
+    assert_eq!(why(&s), "stopped");
+
+    let none = Signing::new(Fingerprint::of(&key()), None);
+    assert!(why(&none).contains("SSH_AUTH_SOCK"));
+    let hangs = Agent::new(|_, _| {
+        std::thread::sleep(Duration::from_secs(5));
+        None
+    });
+    let s = Signing::new(Fingerprint::of(&key()), Some(hangs.path.clone()));
+    let t = Instant::now();
+    assert!(why(&s).contains("in time"));
+    assert!(t.elapsed() < Duration::from_secs(4));
 }
 
 #[test]
@@ -322,7 +510,7 @@ fn without_an_agent_every_request_is_refused() {
         name()
     };
     for agent in [None, Some(nowhere)] {
-        let (mut g, _t) = served(Signer::new(Fingerprint::of(&key()), agent, ANSWER));
+        let (mut g, _t) = served(signer(agent, ANSWER).0);
         assert_eq!(ask(&mut g, LIST), REFUSAL);
         assert_eq!(ask(&mut g, &sign(1)), REFUSAL);
     }
@@ -415,7 +603,7 @@ fn the_stream_is_opened_again() {
         guest: Arc::new(guest),
         opened: AtomicUsize::new(0),
     };
-    std::thread::spawn(move || keep_open(&vm, signer));
+    std::thread::spawn(move || keep_open(&vm, signer, START));
     for n in [3, 4] {
         let got = rx.recv_timeout(Duration::from_secs(20)).unwrap();
         assert_eq!(got, (n, signature(&sign(n as u8))));
@@ -431,7 +619,61 @@ fn a_guests_reason_is_one_clean_line() {
         }),
         opened: AtomicUsize::new(1),
     };
-    let why = open(&vm).err().unwrap().unwrap();
+    let why = open(&vm, START).err().unwrap().unwrap();
     assert!(!why.contains(char::is_control), "{why:?}");
     assert!(why.contains("gateway"), "{why:?}");
+}
+
+#[test]
+fn a_guest_that_does_not_answer_the_start_is_given_up_and_an_open_stream_may_be_silent() {
+    let start = Duration::from_millis(300);
+    let mute = Vm {
+        guest: Arc::new(|_, c: Stream| {
+            std::thread::sleep(Duration::from_secs(5));
+            drop(c);
+        }),
+        opened: AtomicUsize::new(1),
+    };
+    let t = Instant::now();
+    assert!(matches!(open(&mute, start), Err(Some(_))));
+    assert!(t.elapsed() < Duration::from_secs(4));
+
+    let a = Agent::honest();
+    let mut signer = a.signer(ANSWER);
+    let (tx, rx) = mpsc::channel();
+    let slow = Vm {
+        guest: Arc::new(move |_, mut c: Stream| {
+            c.read_exact(&mut [0; 4 + signing::HEADER]).unwrap();
+            ToHost::Started.write(&mut c).unwrap();
+            std::thread::sleep(start * 3);
+            tx.send(ask(&mut c, &sign(1))).unwrap();
+        }),
+        opened: AtomicUsize::new(1),
+    };
+    let s = open(&slow, start).unwrap();
+    std::thread::spawn(move || signer.serve(&s));
+    let got = rx.recv_timeout(Duration::from_secs(10));
+    assert_eq!(got.expect("the stream lives on"), signature(&sign(1)));
+}
+
+#[test]
+fn a_stream_that_breaks_at_once_is_tried_less_and_less() {
+    let a = Agent::honest();
+    let (signer, lines) = a.logging(ANSWER);
+    let (tx, rx) = mpsc::channel();
+    let vm = Vm {
+        guest: Arc::new(move |_, mut c: Stream| {
+            let _ = tx.send(Instant::now());
+            let _ = c.read_exact(&mut [0; 4 + signing::HEADER]);
+            let _ = ToHost::Started.write(&mut c);
+        }),
+        opened: AtomicUsize::new(1),
+    };
+    std::thread::spawn(move || keep_open(&vm, signer, START));
+    let at: Vec<Instant> = (0..3)
+        .map(|_| rx.recv_timeout(Duration::from_secs(20)).unwrap())
+        .collect();
+    assert!(at[1] - at[0] >= Duration::from_millis(900));
+    assert!(at[2] - at[1] >= Duration::from_millis(1900));
+    assert_eq!(count(&lines, "ended"), 1, "{lines:?}");
 }

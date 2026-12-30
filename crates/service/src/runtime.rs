@@ -7,7 +7,7 @@
 //! after a poweroff or a crash) while the other VM and the relays keep running.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{DaemonInfo, Status, VmState, VmStatus};
@@ -18,6 +18,7 @@ use sekimore_vm_vmm::{Verified, VmSpec};
 use crate::config::{VMS, WIRES};
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
+use crate::signing::Signing;
 use crate::sock::Stream;
 use crate::state::{next, Event};
 
@@ -154,6 +155,7 @@ pub struct Service<H: Host> {
     inner: Mutex<Inner>,
     exit: AtomicBool,
     info: DaemonInfo,
+    signing: Arc<Signing>,
 }
 
 impl<H: Host> Service<H> {
@@ -173,6 +175,7 @@ impl<H: Host> Service<H> {
             version: env!("CARGO_PKG_VERSION").into(),
             openvmm_commit: host.vmm_commit(),
             vmm: host.vmm_describe(),
+            signing: Default::default(),
         };
         Service {
             host,
@@ -185,7 +188,14 @@ impl<H: Host> Service<H> {
             }),
             exit: AtomicBool::new(false),
             info,
+            signing: Arc::default(),
         }
+    }
+
+    /// What `status` says of signatures.
+    pub fn with_signing(mut self, signing: Arc<Signing>) -> Self {
+        self.signing = signing;
+        self
     }
 
     /// `down` finished: the daemon should exit once it has answered.
@@ -555,7 +565,10 @@ impl<H: Host> Api for Service<H> {
             .map(|(w, st)| relay::wire_status(w.name, w.port, st.is_some(), st.as_ref()))
             .collect();
         Status {
-            daemon: Some(self.info.clone()),
+            daemon: Some(DaemonInfo {
+                signing: self.signing.status(),
+                ..self.info.clone()
+            }),
             vms,
             wires,
         }

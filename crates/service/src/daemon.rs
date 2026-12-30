@@ -15,7 +15,7 @@ use crate::handlers::route;
 use crate::host::{Host, RealHost};
 use crate::http::{read_request, roundtrip, write_response, HttpError};
 use crate::runtime::{Service, Timing};
-use crate::signing;
+use crate::signing::Signing;
 use crate::sock::{self, Listener, Stream};
 use crate::sys;
 
@@ -56,8 +56,12 @@ pub fn run(paths: Paths) -> io::Result<()> {
         paths: paths.clone(),
         vmm,
     };
-    let svc = Arc::new(Service::new(host, Timing::default()));
-    signing::start(svc.clone());
+    let signing = Arc::new(Signing::from_env());
+    let svc = Arc::new(Service::new(host, Timing::default()).with_signing(signing.clone()));
+    {
+        let svc = svc.clone();
+        std::thread::spawn(move || signing.run(&*svc));
+    }
     // `lock` stays held until the process exits
     eprintln!(
         "sekimore-vm daemon: pid {} on {}",

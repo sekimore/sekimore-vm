@@ -63,8 +63,15 @@ SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
 - Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
 - Only signatures of git with this one key: no login, no other key, no list of them.
 - Nobody sees what is signed, only its hash. Code in the zone can have any commit or tag signed in
-  your name. Best use a key for this alone; `ssh-add -c` has the agent ask you each time.
-- `log/daemon.log` has a line with the hash for each signature.
+  your name. Best use a key for this alone.
+- `sekimore-vm status` says whether it is on and, if no signature can be given now, why.
+- `log/daemon.log` has a line with the hash for each signature. If it cannot be written, there is
+  no signature.
+- After 10,000 signatures in a day it stops: no person makes as many. Look at the log, then
+  `sekimore-vm down` and `up` lifts it, or the day's end.
+- With `ssh-add -c` the agent asks you each time. It cannot tell which zone asks or for what, and
+  after a yes the next question can come at once. While a question is open, your own programs wait
+  for the agent too.
 
 ## Spikes
 
