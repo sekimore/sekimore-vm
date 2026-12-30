@@ -42,11 +42,12 @@ pub fn render(st: &Status, verbose: bool) -> String {
     if verbose {
         match &st.daemon {
             Some(d) => {
-                let _ = writeln!(
-                    out,
-                    "daemon pid {}  version {}  openvmm {}",
-                    d.pid, d.version, d.openvmm_commit
-                );
+                let vmm = if d.vmm.is_empty() {
+                    format!("openvmm {}", d.openvmm_commit)
+                } else {
+                    d.vmm.clone()
+                };
+                let _ = writeln!(out, "daemon pid {}  version {}  {vmm}", d.pid, d.version);
             }
             None => out.push_str("daemon not running\n"),
         }
@@ -159,6 +160,7 @@ mod tests {
                 pid: 7,
                 version: "0.1.0".into(),
                 openvmm_commit: "22d0ffd".into(),
+                vmm: String::new(),
             }),
             vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],

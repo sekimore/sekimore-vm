@@ -3,17 +3,23 @@
 //! ```text
 //! <home>                 SEKIMORE_VM_HOME, default %LOCALAPPDATA%\sekimore-vm (Windows),
 //!                        $XDG_STATE_HOME/sekimore-vm or ~/.local/state/sekimore-vm (Unix)
-//!   api\api.sock         the REST API; api\daemon.lock, one daemon per user
-//!   run\                 only the VMs' vsock sockets: a guest can connect to any <base>_<port>
-//!                        that has a listener, so nothing else may listen here
-//!   log\                 openvmm's stdout and stderr, the serial consoles, the daemon's log
+//!   api/api.sock         the REST API; api/daemon.lock, one daemon per user
+//!   run/                 only the VMs' sockets. Windows: OpenVMM's vsock sockets; a guest can
+//!                        connect to any <base>_<port> that has a listener, so nothing else may
+//!                        listen here. macOS: <vm>.sock (vfkit's socket for the control port),
+//!                        <vm>.sock_<port> (a wire's relay, which vfkit dials) and
+//!                        <vm>-vfkit.sock (vfkit's REST endpoint)
+//!   net/                 macOS: the gw VM's NAT (gvproxy's socket, config and token)
+//!   log/                 the VMM's stdout and stderr, the serial consoles, the daemon's log
 //!                        (with the relays' lines; the relays run in the daemon)
-//!   vm\<vm>\disk.raw     the disks (SEKIMORE_VM_DISKS for another folder)
-//!   bin\                 openvmm.exe and MSVM.fd unless named by SEKIMORE_VM_OPENVMM and
-//!                        SEKIMORE_VM_FIRMWARE
+//!   vm/<vm>/disk.raw     the disks (SEKIMORE_VM_DISKS for another folder); on macOS also
+//!                        vm/<vm>/efi-vars, the VM's EFI variable store
+//!   bin/                 Windows: openvmm.exe and MSVM.fd unless named by SEKIMORE_VM_OPENVMM
+//!                        and SEKIMORE_VM_FIRMWARE. macOS: vfkit and gvproxy unless named by
+//!                        SEKIMORE_VM_VFKIT and SEKIMORE_VM_GVPROXY
 //! ```
 //!
-//! The directories `api`, `run` and `log` are open to the user only.
+//! The directories `api`, `run`, `net` and `log` are open to the user only.
 
 use std::path::{Path, PathBuf};
 
@@ -64,11 +70,20 @@ pub const WIRES: [WireDef; 2] = [
     },
 ];
 
+/// The VMM of this system, as the log names use it.
+pub const VMM: &str = if cfg!(target_os = "macos") {
+    "vfkit"
+} else {
+    "openvmm"
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub home: PathBuf,
     pub openvmm: PathBuf,
     pub firmware: PathBuf,
+    pub vfkit: PathBuf,
+    pub gvproxy: PathBuf,
     pub disks: PathBuf,
 }
 
@@ -100,6 +115,8 @@ impl Paths {
         Some(Paths {
             openvmm: get("SEKIMORE_VM_OPENVMM").unwrap_or_else(|| bin.join(exe("openvmm"))),
             firmware: get("SEKIMORE_VM_FIRMWARE").unwrap_or_else(|| bin.join("MSVM.fd")),
+            vfkit: get("SEKIMORE_VM_VFKIT").unwrap_or_else(|| bin.join("vfkit")),
+            gvproxy: get("SEKIMORE_VM_GVPROXY").unwrap_or_else(|| bin.join("gvproxy")),
             disks: get("SEKIMORE_VM_DISKS").unwrap_or_else(|| home.join("vm")),
             home,
         })
@@ -120,9 +137,31 @@ impl Paths {
     pub fn log_dir(&self) -> PathBuf {
         self.home.join("log")
     }
-    /// OpenVMM's vsock base socket of a VM (OpenVMM binds it).
+    /// The gw VM's NAT (macOS).
+    pub fn nat_dir(&self) -> PathBuf {
+        self.home.join("net")
+    }
+    /// The folders open to the user only.
+    pub fn private_dirs(&self) -> [PathBuf; 4] {
+        [
+            self.api_dir(),
+            self.run_dir(),
+            self.nat_dir(),
+            self.log_dir(),
+        ]
+    }
+    /// The socket through which the host reaches a VM's control port: OpenVMM's vsock base socket
+    /// or vfkit's socket for that port (the VMM binds it).
     pub fn vsock(&self, vm: &str) -> PathBuf {
         self.run_dir().join(format!("{vm}.sock"))
+    }
+    /// vfkit's REST endpoint of a VM (macOS).
+    pub fn vmm_api(&self, vm: &str) -> PathBuf {
+        self.run_dir().join(format!("{vm}-vfkit.sock"))
+    }
+    /// A VM's EFI variable store (macOS; created at its first boot).
+    pub fn efi_vars(&self, vm: &str) -> PathBuf {
+        self.disks.join(vm).join("efi-vars")
     }
     /// Where a guest's connect to host port `port` arrives (a relay binds it).
     pub fn vsock_port(&self, vm: &str, port: u32) -> PathBuf {
@@ -134,12 +173,12 @@ impl Paths {
     pub fn console(&self, vm: &str) -> PathBuf {
         self.log_dir().join(format!("{vm}-com1.log"))
     }
-    /// openvmm's stdout and stderr: this with `.out` and `.err`.
+    /// The VMM's stdout and stderr: this with `.out` and `.err`.
     pub fn vmm_log(&self, vm: &str) -> PathBuf {
-        self.log_dir().join(format!("{vm}-openvmm.log"))
+        self.log_dir().join(format!("{vm}-{VMM}.log"))
     }
 
-    /// Every socket path the daemon and OpenVMM use, to check their length up front.
+    /// Every socket path the daemon and the VMM use, to check their length up front.
     pub fn socket_paths(&self) -> Vec<PathBuf> {
         let mut v = vec![self.api_socket()];
         for vm in VMS {
@@ -147,16 +186,25 @@ impl Paths {
             for w in WIRES {
                 v.push(self.vsock_port(vm.name, w.port));
             }
+            if cfg!(target_os = "macos") {
+                v.push(self.vmm_api(vm.name));
+                if vm.nic_mac.is_some() {
+                    let nat = self.nat_dir();
+                    v.push(sekimore_vm_vmm::gvproxy::files(&nat, vm.name).socket);
+                    v.push(nat.join(sekimore_vm_vmm::gvproxy::VFKIT_END_MAX));
+                }
+            }
         }
         v
     }
 
-    /// Whether `name` (a file in the run directory) is one of ours: a VM's base socket or a
-    /// port socket of it.
+    /// Whether `name` (a file in the run directory) is one of ours: a VM's base socket, a port
+    /// socket of it, or its vfkit's REST socket.
     pub fn is_run_socket(name: &str) -> bool {
         VMS.iter().any(|vm| {
             let base = format!("{}.sock", vm.name);
             name == base
+                || name == format!("{}-vfkit.sock", vm.name)
                 || name
                     .strip_prefix(&base)
                     .and_then(|r| r.strip_prefix('_'))
@@ -195,6 +243,8 @@ mod tests {
             PathBuf::from("/h/run/zone.sock_1026")
         );
         assert!(p.openvmm.starts_with("/h/bin"));
+        assert_eq!(p.vfkit, PathBuf::from("/h/bin/vfkit"));
+        assert_eq!(p.nat_dir(), PathBuf::from("/h/net"));
     }
 
     #[test]
@@ -204,9 +254,14 @@ mod tests {
             ("SEKIMORE_VM_OPENVMM", "/o/openvmm.exe"),
             ("SEKIMORE_VM_FIRMWARE", "/f/MSVM.fd"),
             ("SEKIMORE_VM_DISKS", "/d"),
+            ("SEKIMORE_VM_VFKIT", "/v/vfkit"),
+            ("SEKIMORE_VM_GVPROXY", "/g/gvproxy"),
         ])
         .unwrap();
         assert_eq!(p.openvmm, PathBuf::from("/o/openvmm.exe"));
+        assert_eq!(p.vfkit, PathBuf::from("/v/vfkit"));
+        assert_eq!(p.gvproxy, PathBuf::from("/g/gvproxy"));
+        assert_eq!(p.efi_vars("gw"), PathBuf::from("/d/gw/efi-vars"));
         assert_eq!(p.firmware, PathBuf::from("/f/MSVM.fd"));
         assert_eq!(p.disk("zone"), PathBuf::from("/d/zone/disk.raw"));
     }
@@ -224,7 +279,13 @@ mod tests {
 
     #[test]
     fn only_vm_sockets_count_as_run_sockets() {
-        for ok in ["gw.sock", "zone.sock", "gw.sock_1024", "zone.sock_1026"] {
+        for ok in [
+            "gw.sock",
+            "zone.sock",
+            "gw.sock_1024",
+            "zone.sock_1026",
+            "gw-vfkit.sock",
+        ] {
             assert!(Paths::is_run_socket(ok), "{ok}");
         }
         for no in [
@@ -234,6 +295,8 @@ mod tests {
             "other.sock",
             "gw.sock.bak",
             "disk.raw",
+            "gw-vfkit.sock.bak",
+            "other-vfkit.sock",
         ] {
             assert!(!Paths::is_run_socket(no), "{no}");
         }

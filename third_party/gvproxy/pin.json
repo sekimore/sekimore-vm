@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/containers/gvisor-tap-vsock",
+  "tag": "v0.9.1",
+  "artifacts": [
+    {
+      "target": "aarch64-macos",
+      "file": "gvproxy",
+      "url": "https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-darwin",
+      "sha256": "25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3"
+    },
+    {
+      "target": "x86_64-macos",
+      "file": "gvproxy",
+      "url": "https://github.com/containers/gvisor-tap-vsock/releases/download/v0.9.1/gvproxy-darwin",
+      "sha256": "25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3"
+    }
+  ]
+}

@@ -1,5 +1,6 @@
-//! The pinned VMM build (`third_party/openvmm/pin.json`): the fork's commit and the sha256 of its
-//! binary per target. The runtime starts nothing else.
+//! The pinned builds of what the runtime starts: OpenVMM (`third_party/openvmm/pin.json`: the
+//! fork's commit and the sha256 of its binary per target), vfkit (`third_party/vfkit/pin.json`)
+//! and gvproxy (`third_party/gvproxy/pin.json`). The runtime starts nothing else.
 
 use std::fmt;
 use std::fs::File;
@@ -12,11 +13,23 @@ use sha2::{Digest, Sha256};
 use crate::Verified;
 
 const OPENVMM_PIN: &str = include_str!("../../../third_party/openvmm/pin.json");
+const VFKIT_PIN: &str = include_str!("../../../third_party/vfkit/pin.json");
+const GVPROXY_PIN: &str = include_str!("../../../third_party/gvproxy/pin.json");
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Pin {
+    /// What the pin is for (`openvmm`, `vfkit`, `gvproxy`), for the messages.
+    #[serde(skip)]
+    pub what: String,
     pub repository: String,
+    /// The source commit; empty when the pin names a release by its tag only.
+    #[serde(default)]
     pub commit: String,
+    #[serde(default)]
+    pub tag: String,
+    /// The binaries per target. None yet: nothing built is pinned (vfkit until its signed
+    /// release build is).
+    #[serde(default)]
     pub artifacts: Vec<Artifact>,
 }
 
@@ -24,6 +37,7 @@ pub struct Pin {
 pub struct Artifact {
     /// `<arch>-<os>` as Rust names them, e.g. `x86_64-windows`.
     pub target: String,
+    #[serde(default)]
     pub ci_artifact: String,
     pub file: String,
     pub sha256: String,
@@ -33,14 +47,16 @@ pub struct Artifact {
 pub enum PinError {
     /// No pinned build for this target.
     NoPin {
+        what: String,
         target: String,
-        commit: String,
+        version: String,
     },
     Mismatch {
+        /// What was pinned, e.g. `vfkit build (v0.6.4 f02465693)`.
+        pinned: String,
         path: PathBuf,
         got: String,
         want: String,
-        commit: String,
     },
     Io(PathBuf, io::Error),
 }
@@ -48,19 +64,22 @@ pub enum PinError {
 impl fmt::Display for PinError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PinError::NoPin { target, commit } => {
-                write!(f, "no pinned openvmm build for {target} (commit {commit})")
+            PinError::NoPin {
+                what,
+                target,
+                version,
+            } => {
+                write!(f, "no pinned {what} build for {target} ({version})")
             }
             PinError::Mismatch {
+                pinned,
                 path,
                 got,
                 want,
-                commit,
             } => write!(
                 f,
-                "{} is not the pinned openvmm build (commit {}): sha256 {got}, want {want}",
+                "{} is not the pinned {pinned}: sha256 {got}, want {want}",
                 path.display(),
-                short(commit)
             ),
             PinError::Io(p, e) => write!(f, "{}: {e}", p.display()),
         }
@@ -69,25 +88,28 @@ impl fmt::Display for PinError {
 
 impl std::error::Error for PinError {}
 
-fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(9)]
+/// Whether `s` is a sha256 as the pins write it: 64 lowercase hex digits.
+pub fn is_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl Pin {
-    pub fn parse(json: &str) -> Result<Pin, String> {
-        let p: Pin = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        if p.commit.len() != 40 || !p.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("commit {:?} is not a full commit id", p.commit));
+    pub fn parse(what: &str, json: &str) -> Result<Pin, String> {
+        let mut p: Pin = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        p.what = what.to_string();
+        let full = p.commit.len() == 40 && p.commit.bytes().all(|b| b.is_ascii_hexdigit());
+        if !(full || p.commit.is_empty() && !p.tag.is_empty()) {
+            return Err(format!(
+                "{what}: commit {:?} is not a full commit id (and no tag)",
+                p.commit
+            ));
         }
         for a in &p.artifacts {
-            if a.sha256.len() != 64
-                || !a
-                    .sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if !is_sha256(&a.sha256) {
                 return Err(format!(
-                    "{}: sha256 {:?} is not lowercase hex",
+                    "{what} {}: sha256 {:?} is not lowercase hex",
                     a.target, a.sha256
                 ));
             }
@@ -95,13 +117,24 @@ impl Pin {
         Ok(p)
     }
 
+    /// The pinned version for messages: the tag and the short commit, whichever there are.
+    pub fn version(&self) -> String {
+        let c = &self.commit[..self.commit.len().min(9)];
+        match (self.tag.is_empty(), c.is_empty()) {
+            (false, false) => format!("{} {c}", self.tag),
+            (false, true) => self.tag.clone(),
+            _ => format!("commit {c}"),
+        }
+    }
+
     pub fn artifact(&self, target: &str) -> Result<&Artifact, PinError> {
         self.artifacts
             .iter()
             .find(|a| a.target == target)
             .ok_or_else(|| PinError::NoPin {
+                what: self.what.clone(),
                 target: target.to_string(),
-                commit: self.commit.clone(),
+                version: self.version(),
             })
     }
 
@@ -109,28 +142,46 @@ impl Pin {
     /// open in the returned [`Verified`]; on Windows without write or delete sharing, so nothing
     /// replaces it while it is held.
     pub fn verify(&self, target: &str, path: &Path) -> Result<Verified, PinError> {
-        let want = &self.artifact(target)?.sha256;
+        let want = self.artifact(target)?.sha256.clone();
+        self.verify_sha256(&want, path)
+    }
+
+    /// As [`Pin::verify`] against `want` instead of the pin's own hash for the target.
+    pub fn verify_sha256(&self, want: &str, path: &Path) -> Result<Verified, PinError> {
         let mut f = open_exclusive(path).map_err(|e| PinError::Io(path.to_path_buf(), e))?;
         let got = sha256_hex(&mut f).map_err(|e| PinError::Io(path.to_path_buf(), e))?;
-        if &got != want {
+        if got != want {
             return Err(PinError::Mismatch {
+                pinned: format!("{} build ({})", self.what, self.version()),
                 path: path.to_path_buf(),
                 got,
-                want: want.clone(),
-                commit: self.commit.clone(),
+                want: want.to_string(),
             });
         }
         Ok(Verified {
             path: path.to_path_buf(),
             sha256: got,
             _file: f,
+            helpers: Vec::new(),
         })
     }
 }
 
 /// The pin of the OpenVMM fork this build starts.
 pub fn openvmm() -> Pin {
-    Pin::parse(OPENVMM_PIN).expect("third_party/openvmm/pin.json is checked by the tests")
+    Pin::parse("openvmm", OPENVMM_PIN)
+        .expect("third_party/openvmm/pin.json is checked by the tests")
+}
+
+/// The pin of vfkit (macOS). Its source is pinned; no binary is yet (see [`crate::vfkit`]).
+pub fn vfkit() -> Pin {
+    Pin::parse("vfkit", VFKIT_PIN).expect("third_party/vfkit/pin.json is checked by the tests")
+}
+
+/// The pin of gvproxy (macOS: the gw VM's user-mode NAT).
+pub fn gvproxy() -> Pin {
+    Pin::parse("gvproxy", GVPROXY_PIN)
+        .expect("third_party/gvproxy/pin.json is checked by the tests")
 }
 
 /// This build's target as the pin names it.
@@ -174,8 +225,10 @@ mod tests {
 
     fn pin_for(sha: &str) -> Pin {
         Pin {
+            what: "openvmm".into(),
             repository: "r".into(),
             commit: "0".repeat(40),
+            tag: String::new(),
             artifacts: vec![Artifact {
                 target: "t".into(),
                 ci_artifact: "a".into(),
@@ -261,8 +314,46 @@ mod tests {
         let short_commit = ok
             .replace(&"0".repeat(40), "22d0ffd")
             .replace("SHA", &"a".repeat(64));
-        assert!(Pin::parse(&upper).is_err());
-        assert!(Pin::parse(&short_commit).is_err());
-        assert!(Pin::parse(&ok.replace("SHA", &"a".repeat(64))).is_ok());
+        assert!(Pin::parse("t", &upper).is_err());
+        assert!(Pin::parse("t", &short_commit).is_err());
+        assert!(Pin::parse("t", &ok.replace("SHA", &"a".repeat(64))).is_ok());
+        // a tag alone will do, nothing at all will not
+        let tag_only = r#"{"repository":"r","tag":"v1","artifacts":[]}"#;
+        assert_eq!(Pin::parse("t", tag_only).unwrap().version(), "v1");
+        assert!(Pin::parse("t", r#"{"repository":"r"}"#).is_err());
+    }
+
+    #[test]
+    fn the_vfkit_pin_names_its_source_and_no_binary_yet() {
+        let p = vfkit();
+        assert_eq!(p.what, "vfkit");
+        assert!(p.repository.ends_with("crc-org/vfkit"), "{}", p.repository);
+        assert_eq!(p.commit.len(), 40);
+        assert!(matches!(
+            p.artifact("aarch64-macos"),
+            Err(PinError::NoPin { .. })
+        ));
+    }
+
+    #[test]
+    fn the_gvproxy_pin_names_the_macos_release_binary() {
+        let p = gvproxy();
+        let a = p.artifact("aarch64-macos").unwrap();
+        assert_eq!(
+            a.sha256,
+            "25d14c07b1aa04a99ceca014be7fb723be045a8884320b59e5b14dbe58e1eff3"
+        );
+        assert_eq!(p.tag, "v0.9.1");
+    }
+
+    #[test]
+    fn a_mismatch_names_what_and_its_version() {
+        let p = temp_file("named.exe", b"abd");
+        let mut pin = pin_for(&"a".repeat(64));
+        pin.what = "vfkit".into();
+        pin.commit.clear();
+        pin.tag = "v0.6.4".into();
+        let e = pin.verify("t", &p).unwrap_err().to_string();
+        assert!(e.contains("not the pinned vfkit build (v0.6.4)"), "{e}");
     }
 }
