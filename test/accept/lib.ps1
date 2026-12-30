@@ -6,6 +6,13 @@ variables ($Work, $Rows, $Tool, ... ; $script:X where a step sets one). ASCII on
 
 function Note([string]$m) { Write-Host "== $m" }
 function Die([string]$m) { throw "accept.ps1: $m" }
+# A person's work is on the zone's disk (Issue #148): a finished one is not deleted unasked.
+function Keep-Zone([string]$dir, [string]$recipe) {
+  $disk = Join-Path $dir 'disk.raw'; $of = Join-Path $dir 'recipe.txt'
+  if (-not (Test-Path $disk) -or -not (Test-Path (Join-Path $dir 'provisioned.ok'))) { return }
+  if ((Test-Path $of) -and ([IO.File]::ReadAllText($of)).Trim() -eq $recipe) { return }
+  Die "no disk was changed: this sekimore-vm makes the zone VM's disk anew, and that deletes everything in the zone (/work, tools, sign-ins): $disk. Take out what you want to keep, then run again with -Reprovision; or go back to the sekimore-vm you had"
+}
 function Row([string]$step, [string]$res, [string]$detail) {
   $d = ($detail -replace '\s+', ' ').Trim()
   [IO.File]::AppendAllText($Rows, "$step $res $d`n", $Utf8)

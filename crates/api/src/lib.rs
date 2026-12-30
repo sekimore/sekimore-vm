@@ -25,6 +25,8 @@ pub const PATH_STATUS: &str = "/v1/status";
 pub const PATH_UP: &str = "/v1/up";
 /// Waits until the containers can be used, or its time limit is over.
 pub const PATH_READY: &str = "/v1/ready";
+/// Waits until the wires are connected at both ends, or its time limit is over.
+pub const PATH_WIRES: &str = "/v1/wires";
 pub const PATH_DOWN: &str = "/v1/down";
 pub const PATH_FOLDERS: &str = "/v1/folders";
 pub const PATH_FOLDER_ANSWER: &str = "/v1/folders/answer";
@@ -78,7 +80,8 @@ pub struct VmStatus {
     /// When the guest last looked (Unix time, by the guest); absent: never, as far as it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_checked: Option<u64>,
-    /// Why the VM failed, when it did; or, stopped, that it did not power off by itself.
+    /// Why the VM failed, when it did; or, stopped or just restarted, that it did not
+    /// power off by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub disk: String,
@@ -124,6 +127,17 @@ pub struct DaemonInfo {
     /// The VMM and its pinned version, e.g. `openvmm <commit>` or `vfkit v0.6.4 <commit>`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vmm: String,
+    /// Signatures of git with the person's ssh-agent.
+    #[serde(default)]
+    pub signing: Signing,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signing {
+    pub on: bool,
+    /// Why it is off or, while it is on, why no signature is given now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,8 +157,8 @@ pub struct Status {
     /// reached). Some are from inside the zone VM.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
-    /// In the answer to [`PATH_READY`] only: the containers that could not be used within its time limit,
-    /// each with why. The VMs run.
+    /// In the answers to [`PATH_READY`] and [`PATH_WIRES`] only: the wires that are not connected and
+    /// (the first of them) the containers that could not be used within the time limit, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_ready: Vec<String>,
 }
@@ -191,6 +205,9 @@ pub struct FolderStatus {
     #[serde(default)]
     pub skipped: Vec<(String, String)>,
     pub skipped_count: usize,
+    /// Names that are never synced and are in the person's folder, and how often each is there.
+    #[serde(default)]
+    pub left_out: Vec<(String, usize)>,
     /// Bytes of replaced and removed files kept on the host.
     pub history: u64,
     /// When both sides were last seen to be the same (Unix time).

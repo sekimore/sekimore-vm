@@ -15,6 +15,9 @@ use sekimore_vm_sync::host::{Folder, Handle, Options, State, Status};
 use sekimore_vm_sync::testdir::TestDir;
 use sekimore_vm_sync::wire::Link;
 
+/// Longer than any machine takes: only what never comes is given up.
+pub const LONG: Duration = Duration::from_secs(120);
+
 pub fn opts() -> Options {
     Options {
         quiet: Duration::from_millis(150),
@@ -195,7 +198,7 @@ impl Pair {
                 return s;
             }
             assert!(
-                t.elapsed() < Duration::from_secs(30),
+                t.elapsed() < LONG,
                 "waited for: {what}\n{s:#?}\n{:?}\n{:?}",
                 self.tree("host"),
                 self.tree("vm")
@@ -204,25 +207,41 @@ impl Pair {
         }
     }
 
-    /// Until nothing has been left to do for a while.
+    /// Until everything was looked at that is there now, and nothing was left to do.
     pub fn settle(&self) -> Status {
-        let mut since = Instant::now();
-        let t = since;
+        let t = Instant::now();
         loop {
-            self.look();
-            std::thread::sleep(Duration::from_millis(30));
+            self.rounds(2);
             let s = self.handle.status();
-            if s.state != State::Synced {
-                since = Instant::now();
-            }
-            if since.elapsed() > self.opts.quiet * 4 {
+            if s.state == State::Synced {
                 return s;
             }
+            assert!(t.elapsed() < LONG, "never settled: {s:#?}");
+        }
+    }
+
+    /// Until both sides were looked at so many times from now on, but for the first, which may
+    /// have begun before.
+    pub fn rounds(&self, n: u64) {
+        // first: of the rounds that begin from here on one looks at everything
+        self.handle.wake();
+        let (t, end) = (Instant::now(), self.handle.rounds() + n);
+        while self.handle.rounds() < end {
+            self.handle.wake();
+            std::thread::sleep(Duration::from_millis(20));
             assert!(
-                t.elapsed() < Duration::from_secs(60),
-                "never settled: {s:#?}"
+                t.elapsed() < LONG,
+                "stands still: {:#?}",
+                self.handle.status()
             );
         }
+    }
+
+    /// Done while nothing looks, so that it is found all at once however slow the machine is.
+    pub fn at_once(&mut self, f: impl FnOnce(&Pair)) {
+        self.stop();
+        f(self);
+        self.start();
     }
 
     /// `{path: contents}`, "/" for a directory.

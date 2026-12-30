@@ -154,7 +154,7 @@ fn a_look_at_the_noticed_places_finds_the_same() {
                 break;
             }
             late += 1;
-            if began.elapsed() > Duration::from_secs(20) {
+            if began.elapsed() > common::LONG {
                 assert_eq!(tree.entries(), other.entries(), "round {round}: no notice");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -199,7 +199,7 @@ fn a_look_at_the_noticed_places_finds_the_same() {
             if now != n {
                 (n, last) = (now, Instant::now());
             }
-            assert!(t.elapsed() < Duration::from_secs(20));
+            assert!(t.elapsed() < common::LONG);
         }
     }
     println!("looks that came before their notice: {late}");

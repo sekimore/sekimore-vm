@@ -12,6 +12,7 @@ name = "sekimore-vm"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 sekimore-vm-api.workspace = true
 sekimore-vm-approve.workspace = true
 sekimore-vm-service.workspace = true
@@ -27,6 +28,7 @@ libc.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+sekimore-gw-signing.workspace = true
 sekimore-vm-guest-agent.workspace = true
 sekimore-vm-sync.workspace = true
 
