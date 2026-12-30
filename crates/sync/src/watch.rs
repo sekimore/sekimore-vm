@@ -1,82 +1,150 @@
-//! Notices of changes in a folder. Only a hint to look now: what changed is read from a scan, so
-//! a lost or a false notice costs time, nothing else.
+//! Notices of changes in a folder: which directories to look at again. What changed is read from
+//! the folder, never from the notice. Where notices are missing or lost, whole scans find the
+//! change later.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::names::Exclude;
+use crate::names::{split, Exclude};
 use crate::os::Dir;
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
-/// Never notices anything where the system has no notices, or refuses them: the caller polls.
+/// More than this many places at once: a whole scan is cheaper.
+const PLACES: usize = 5_000;
+
+/// Where something changed since the last look.
+#[derive(Debug, Default, PartialEq)]
+pub struct Dirty {
+    /// Anywhere.
+    pub all: bool,
+    /// In these directories, not below them.
+    pub dirs: BTreeSet<String>,
+    /// These may be directories that came from elsewhere: anywhere in them.
+    pub deep: BTreeSet<String>,
+}
+
+impl Dirty {
+    /// Something happened to `path`. `came`: it may be there only since then.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", windows)),
+        allow(dead_code)
+    )]
+    fn at(&mut self, path: &str, came: bool) {
+        if cfg!(windows) && path.contains('~') {
+            self.all = true; // maybe a short name, which the scan does not know
+        }
+        self.dir(split(path).0);
+        if came {
+            self.deep.insert(path.to_owned());
+        }
+    }
+
+    fn dir(&mut self, path: &str) {
+        self.dirs.insert(path.to_owned());
+        if self.dirs.len() + self.deep.len() > PLACES {
+            *self = Dirty {
+                all: true,
+                ..Dirty::default()
+            };
+        }
+    }
+}
+
+type Notes = Arc<Mutex<Dirty>>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Never notices anything where the system has no notices, or refuses them, or where others can
+/// change the files without this machine: a network drive. The caller scans.
 #[derive(Default)]
-pub struct Watch(Option<imp::Watch>);
+pub struct Watch {
+    imp: Option<imp::Watch>,
+    notes: Notes,
+}
 
 impl Watch {
     pub fn new(top: &std::path::Path, exclude: Exclude, waker: Waker) -> Watch {
-        Watch(imp::Watch::new(top, exclude, waker).ok())
+        let notes = Notes::default();
+        let local = Dir::open_path(top).is_ok_and(|d| d.is_local());
+        let imp = local.then(|| imp::Watch::new(top, exclude, notes.clone(), waker).ok());
+        Watch {
+            imp: imp.flatten(),
+            notes,
+        }
     }
 
+    /// What was noticed since the last call.
+    pub fn take(&mut self) -> Dirty {
+        std::mem::take(&mut *lock(&self.notes))
+    }
+
+    /// A scan of the whole folder begins.
     pub fn begin(&mut self) {
-        if let Some(w) = &mut self.0 {
+        if let Some(w) = &mut self.imp {
             w.begin();
         }
     }
 
     /// A scan is about to list this directory.
-    pub fn directory(&mut self, dir: &Dir) {
-        if let Some(w) = &mut self.0 {
-            w.directory(dir);
+    pub fn directory(&mut self, path: &str, dir: &Dir) {
+        if let Some(w) = &mut self.imp {
+            w.directory(path, dir);
         }
     }
 
+    /// The scan of the whole folder has ended.
     pub fn end(&mut self) {
-        if let Some(w) = &mut self.0 {
+        if let Some(w) = &mut self.imp {
             w.end();
         }
     }
 
-    /// Every directory of the last scan is watched.
+    /// Every directory that was scanned is watched.
     pub fn ok(&self) -> bool {
-        self.0.as_ref().is_some_and(|w| w.ok())
+        self.imp.as_ref().is_some_and(|w| w.ok())
     }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::io;
     use std::mem::MaybeUninit;
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags};
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
-    use super::{Dir, Exclude, Waker};
+    use super::{lock, Dir, Exclude, Notes, Waker};
 
     /// One watch per directory, put on the very directory the scan opened.
     pub struct Watch {
         fd: Arc<OwnedFd>,
         stop: Arc<OwnedFd>,
-        watched: HashSet<i32>,
+        /// The directory of each watch, as it was named when it was last scanned.
+        paths: Arc<Mutex<HashMap<i32, String>>>,
         seen: HashSet<i32>,
         missed: bool,
     }
 
     impl Watch {
-        pub fn new(_top: &Path, exclude: Exclude, waker: Waker) -> io::Result<Watch> {
+        pub fn new(_top: &Path, exclude: Exclude, notes: Notes, waker: Waker) -> io::Result<Watch> {
             let fd = Arc::new(inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?);
             let stop = Arc::new(eventfd(0, EventfdFlags::CLOEXEC)?);
-            let (f, s) = (fd.clone(), stop.clone());
+            let paths = Arc::new(Mutex::new(HashMap::new()));
+            let (f, s, p) = (fd.clone(), stop.clone(), paths.clone());
             std::thread::Builder::new()
                 .name("sync-watch".into())
-                .spawn(move || listen(&f, &s, &exclude, &waker))?;
+                .spawn(move || listen(&f, &s, &p, &exclude, &notes, &waker))?;
             Ok(Watch {
                 fd,
                 stop,
-                watched: HashSet::new(),
+                paths,
                 seen: HashSet::new(),
                 missed: true,
             })
@@ -87,7 +155,7 @@ mod imp {
             self.missed = false;
         }
 
-        pub fn directory(&mut self, dir: &Dir) {
+        pub fn directory(&mut self, path: &str, dir: &Dir) {
             let flags = WatchFlags::MODIFY
                 | WatchFlags::ATTRIB
                 | WatchFlags::CLOSE_WRITE
@@ -96,21 +164,29 @@ mod imp {
                 | WatchFlags::CREATE
                 | WatchFlags::DELETE
                 | WatchFlags::ONLYDIR;
+            // held, so that the first notice finds the path
+            let mut paths = lock(&self.paths);
             match inotify::add_watch(
                 &*self.fd,
                 format!("/proc/self/fd/{}", dir.fd().as_raw_fd()),
                 flags,
             ) {
-                Ok(wd) => drop(self.seen.insert(wd)),
+                Ok(wd) => {
+                    paths.insert(wd, path.to_owned());
+                    self.seen.insert(wd);
+                }
                 Err(_) => self.missed = true,
             }
         }
 
         pub fn end(&mut self) {
-            for wd in self.watched.difference(&self.seen) {
-                let _ = inotify::remove_watch(&*self.fd, *wd);
-            }
-            std::mem::swap(&mut self.watched, &mut self.seen);
+            lock(&self.paths).retain(|wd, _| {
+                let keep = self.seen.contains(wd);
+                if !keep {
+                    let _ = inotify::remove_watch(&*self.fd, *wd);
+                }
+                keep
+            });
         }
 
         pub fn ok(&self) -> bool {
@@ -124,7 +200,14 @@ mod imp {
         }
     }
 
-    fn listen(fd: &OwnedFd, stop: &OwnedFd, exclude: &Exclude, waker: &Waker) {
+    fn listen(
+        fd: &OwnedFd,
+        stop: &OwnedFd,
+        paths: &Mutex<HashMap<i32, String>>,
+        exclude: &Exclude,
+        notes: &Notes,
+        waker: &Waker,
+    ) {
         let mut buf = [MaybeUninit::uninit(); 16384];
         loop {
             let mut fds = [
@@ -141,8 +224,35 @@ mod imp {
             let mut r = inotify::Reader::new(fd, &mut buf);
             while let Ok(e) = r.next() {
                 let name = e.file_name().and_then(|n| n.to_str().ok());
-                hit |= !e.events().contains(ReadFlags::IGNORED)
-                    && !name.is_some_and(|n| exclude.name(n));
+                let what = e.events();
+                if what.contains(ReadFlags::QUEUE_OVERFLOW) {
+                    lock(notes).all = true;
+                    hit = true;
+                    continue;
+                }
+                if name.is_some_and(|n| exclude.name(n)) {
+                    continue;
+                }
+                let mut paths = lock(paths);
+                if what.contains(ReadFlags::IGNORED) {
+                    paths.remove(&e.wd()); // the directory is gone: its parent has a notice of it
+                    continue;
+                }
+                let Some(dir) = paths.get(&e.wd()) else {
+                    continue;
+                };
+                hit = true;
+                match name {
+                    Some(n) if what.intersects(ReadFlags::CREATE | ReadFlags::MOVED_TO) => {
+                        let p = if dir.is_empty() {
+                            n.to_owned()
+                        } else {
+                            format!("{dir}/{n}")
+                        };
+                        lock(notes).at(&p, true);
+                    }
+                    _ => lock(notes).dir(dir),
+                }
             }
             if hit {
                 waker();
@@ -159,7 +269,7 @@ mod imp {
     use std::path::Path;
     use std::ptr::null;
 
-    use super::{Dir, Exclude, Waker};
+    use super::{lock, Dir, Exclude, Notes, Waker};
 
     type Ref = *const c_void;
     type Callback =
@@ -211,8 +321,14 @@ mod imp {
     // NoDefer | IgnoreSelf (what this process writes) | FileEvents
     const FLAGS: u32 = 0x2 | 0x8 | 0x10;
 
+    // MustScanSubDirs | UserDropped | KernelDropped | RootChanged | Mount | Unmount
+    const LOST: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x40 | 0x80;
+    // ItemCreated | ItemRenamed
+    const CAME: u32 = 0x100 | 0x800;
+
     struct Listener {
         exclude: Exclude,
+        notes: Notes,
         waker: Waker,
         top: usize,
     }
@@ -231,24 +347,36 @@ mod imp {
         info: *mut c_void,
         n: usize,
         paths: *const *const c_char,
-        _: *const u32,
+        flags: *const u32,
         _: *const u64,
     ) {
         // SAFETY: `info` is the Listener given at creation, alive until `release`; `paths` holds
-        // n C strings for the time of this call.
-        let (l, paths) = unsafe {
+        // n C strings and `flags` n numbers for the time of this call.
+        let (l, paths, flags) = unsafe {
             (
                 &*info.cast::<Listener>(),
                 std::slice::from_raw_parts(paths, n),
+                std::slice::from_raw_parts(flags, n),
             )
         };
-        let ours = |p: &*const c_char| {
+        let mut hit = false;
+        for (p, flags) in paths.iter().zip(flags) {
             // SAFETY: as above.
             let p = unsafe { CStr::from_ptr(*p) }.to_bytes();
             let below = String::from_utf8_lossy(p.get(l.top..).unwrap_or_default());
-            !below.split('/').any(|c| !c.is_empty() && l.exclude.name(c))
-        };
-        if paths.iter().any(ours) {
+            let below = below.trim_matches('/');
+            if !below.is_empty() && below.split('/').any(|c| l.exclude.name(c)) {
+                continue;
+            }
+            hit = true;
+            let mut notes = lock(&l.notes);
+            if flags & LOST != 0 || below.is_empty() {
+                notes.all = true;
+            } else {
+                notes.at(below, flags & CAME != 0);
+            }
+        }
+        if hit {
             (l.waker)();
         }
     }
@@ -259,11 +387,12 @@ mod imp {
     }
 
     impl Watch {
-        pub fn new(top: &Path, exclude: Exclude, waker: Waker) -> io::Result<Watch> {
+        pub fn new(top: &Path, exclude: Exclude, notes: Notes, waker: Waker) -> io::Result<Watch> {
             let top = top.canonicalize()?;
             let path = CString::new(top.as_os_str().as_bytes())?;
             let info = Box::new(Listener {
                 exclude,
+                notes,
                 waker,
                 top: path.as_bytes().len(),
             });
@@ -307,7 +436,7 @@ mod imp {
         }
 
         pub fn begin(&mut self) {}
-        pub fn directory(&mut self, _: &Dir) {}
+        pub fn directory(&mut self, _: &str, _: &Dir) {}
         pub fn end(&mut self) {}
         pub fn ok(&self) -> bool {
             true
@@ -343,7 +472,7 @@ mod imp {
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 
-    use super::{Dir, Exclude, Waker};
+    use super::{lock, Dir, Exclude, Notes, Waker};
 
     /// One handle for the whole folder.
     pub struct Watch {
@@ -352,7 +481,7 @@ mod imp {
     }
 
     impl Watch {
-        pub fn new(top: &Path, exclude: Exclude, waker: Waker) -> io::Result<Watch> {
+        pub fn new(top: &Path, exclude: Exclude, notes: Notes, waker: Waker) -> io::Result<Watch> {
             let dir = OpenOptions::new()
                 .access_mode(fs::FILE_LIST_DIRECTORY)
                 .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
@@ -366,14 +495,14 @@ mod imp {
             std::thread::Builder::new()
                 .name("sync-watch".into())
                 .spawn(move || {
-                    let _ = listen(&dir, &s, &exclude, &waker);
+                    let _ = listen(&dir, &s, &exclude, &notes, &waker);
                     l.store(true, Ordering::Relaxed);
                 })?;
             Ok(Watch { stop, lost })
         }
 
         pub fn begin(&mut self) {}
-        pub fn directory(&mut self, _: &Dir) {}
+        pub fn directory(&mut self, _: &str, _: &Dir) {}
         pub fn end(&mut self) {}
         pub fn ok(&self) -> bool {
             !self.lost.load(Ordering::Relaxed)
@@ -386,7 +515,13 @@ mod imp {
         }
     }
 
-    fn listen(dir: &File, stop: &AtomicBool, exclude: &Exclude, waker: &Waker) -> io::Result<()> {
+    fn listen(
+        dir: &File,
+        stop: &AtomicBool,
+        exclude: &Exclude,
+        notes: &Notes,
+        waker: &Waker,
+    ) -> io::Result<()> {
         let h = dir.as_raw_handle() as HANDLE;
         let what = fs::FILE_NOTIFY_CHANGE_FILE_NAME
             | fs::FILE_NOTIFY_CHANGE_DIR_NAME
@@ -432,29 +567,39 @@ mod imp {
                     return Err(io::Error::last_os_error());
                 }
             }
-            // no bytes: more changes than the buffer holds
-            if n == 0
-                || names(&buf, n as usize)
-                    .iter()
-                    .any(|p| !p.split('\\').any(|c| exclude.name(c)))
-            {
+            let mut hit = n == 0;
+            if hit {
+                lock(notes).all = true; // more changes than the buffer holds
+            }
+            for (came, p) in names(&buf, n as usize) {
+                if !p.split('/').any(|c| exclude.name(c)) {
+                    lock(notes).at(&p, came);
+                    hit = true;
+                }
+            }
+            if hit {
                 waker();
             }
         }
         Ok(())
     }
 
-    fn names(buf: &[u32], n: usize) -> Vec<String> {
+    /// Each path, and whether it may be new there.
+    fn names(buf: &[u32], n: usize) -> Vec<(bool, String)> {
         // the records are 4-byte aligned: next offset, action, length of the name, the name
         let mut out = Vec::new();
         let mut at = 0;
         while let (true, Some(r)) = (at * 4 < n, buf.get(at..)) {
-            let [next, _, len, name @ ..] = r else { break };
+            let [next, action, len, name @ ..] = r else {
+                break;
+            };
             let units = name
                 .iter()
                 .flat_map(|w| [*w as u16, (*w >> 16) as u16])
                 .take(*len as usize / 2);
-            out.push(String::from_utf16_lossy(&units.collect::<Vec<_>>()));
+            let p = String::from_utf16_lossy(&units.collect::<Vec<_>>());
+            let came = [fs::FILE_ACTION_ADDED, fs::FILE_ACTION_RENAMED_NEW_NAME].contains(action);
+            out.push((came, p.replace('\\', "/")));
             if *next == 0 {
                 break;
             }

@@ -4,13 +4,14 @@
 //! `base`: a first line that says what it is, then one JSON line per change, appended. It is
 //! rewritten when it has grown to a few times its contents. A line cut by a crash is dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::history::By;
 use crate::model::Key;
 
 const FORMAT: u32 = 1;
@@ -22,11 +23,16 @@ struct Head {
     tree: String,
 }
 
+/// A path, what it is, and whether the VM's side made it so.
+type Line = (String, Option<Key>, bool);
+
 pub struct Base {
     path: PathBuf,
     pub tree: String,
     map: BTreeMap<String, Key>,
-    pending: Vec<(String, Option<Key>)>,
+    /// Whose version is the VM's.
+    vm: HashSet<String>,
+    pending: Vec<Line>,
     file: Option<File>,
     lines: usize,
 }
@@ -53,6 +59,7 @@ impl Base {
             path: path.to_owned(),
             tree: String::new(),
             map: BTreeMap::new(),
+            vm: HashSet::new(),
             pending: Vec::new(),
             file: None,
             lines: 0,
@@ -67,6 +74,7 @@ impl Base {
             Err(why) => {
                 std::fs::rename(path, path.with_extension("unreadable"))?;
                 b.map.clear();
+                b.vm.clear();
                 b.tree.clear();
                 Ok((b, Some(why)))
             }
@@ -86,14 +94,19 @@ impl Base {
         }
         self.tree = head.tree;
         for l in lines {
-            let (p, k): (String, Option<Key>) =
+            let (p, k, vm): Line =
                 serde_json::from_slice(l).map_err(|e| format!("a bad line: {e}"))?;
-            self.apply(p, k);
+            self.apply(p, k, vm);
         }
         Ok(())
     }
 
-    fn apply(&mut self, p: String, k: Option<Key>) {
+    fn apply(&mut self, p: String, k: Option<Key>, vm: bool) {
+        if vm {
+            self.vm.insert(p.clone());
+        } else {
+            self.vm.remove(&p);
+        }
         match k {
             Some(k) => drop(self.map.insert(p, k)),
             None => drop(self.map.remove(&p)),
@@ -108,14 +121,25 @@ impl Base {
         &self.map
     }
 
-    pub fn set(&mut self, p: &str, k: Option<Key>) {
-        self.pending.push((p.to_owned(), k));
-        self.apply(p.to_owned(), k);
+    /// Whose version it is.
+    pub fn by(&self, p: &str) -> By {
+        if self.vm.contains(p) {
+            By::Vm
+        } else {
+            By::Host
+        }
+    }
+
+    pub fn set(&mut self, p: &str, k: Option<Key>, by: By) {
+        let vm = by == By::Vm && k.is_some();
+        self.pending.push((p.to_owned(), k, vm));
+        self.apply(p.to_owned(), k, vm);
     }
 
     /// Forgets everything: the VM's folder is another one now.
     pub fn restart(&mut self, tree: &str) -> io::Result<()> {
         self.map.clear();
+        self.vm.clear();
         self.tree = tree.to_owned();
         self.rewrite()
     }
@@ -154,7 +178,7 @@ impl Base {
         })?;
         b.push(b'\n');
         for l in &self.map {
-            serde_json::to_writer(&mut b, &(l.0, Some(l.1)))?;
+            serde_json::to_writer(&mut b, &(l.0, Some(l.1), self.vm.contains(l.0)))?;
             b.push(b'\n');
         }
         write_new(&self.path, &b)?;
@@ -182,10 +206,10 @@ mod tests {
         let (mut b, _) = Base::open(&f).unwrap();
         b.restart("t").unwrap();
         let start = std::fs::read(&f).unwrap().len();
-        b.set("a", k("1"));
+        b.set("a", k("1"), By::Vm);
         b.save().unwrap();
-        b.set("b/c", Some(Key::Dir));
-        b.set("a", None);
+        b.set("b/c", Some(Key::Dir), By::Host);
+        b.set("a", None, By::Vm);
         b.save().unwrap();
         let whole = std::fs::read(&f).unwrap();
         for n in start..=whole.len() {
@@ -194,6 +218,7 @@ mod tests {
             assert_eq!(why, None);
             assert_eq!(b.tree, "t");
             let lines = whole[start..n].iter().filter(|c| **c == b'\n').count();
+            assert_eq!(b.by("a") == By::Vm, [1, 2].contains(&lines));
             let want = [vec![], vec!["a"], vec!["a", "b/c"], vec!["b/c"]];
             assert_eq!(b.map().keys().collect::<Vec<_>>(), want[lines]);
         }
@@ -207,7 +232,7 @@ mod tests {
             "{\"format\":2,\"tree\":\"t\"}\n",
             "garbage\n",
             "",
-            "{\"format\":1,\"tree\":\"t\"}\nx\n[\"a\",null]\n",
+            "{\"format\":1,\"tree\":\"t\"}\nx\n[\"a\",null,false]\n",
         ] {
             std::fs::write(&f, text).unwrap();
             let (b, why) = Base::open(&f).unwrap();
@@ -228,12 +253,13 @@ mod tests {
         b.restart("t").unwrap();
         for i in 0..30 {
             for _ in 0..1000 {
-                b.set("a", k(&i.to_string()));
+                b.set("a", k(&i.to_string()), By::Vm);
             }
             b.save().unwrap();
         }
         assert!(std::fs::read(&f).unwrap().len() < 11_000 * 90);
         let (b, _) = Base::open(&f).unwrap();
-        assert_eq!(b.get("a"), k("29"));
+        assert_eq!((b.get("a"), b.by("a")), (k("29"), By::Vm));
+        assert_eq!(b.by("b"), By::Host);
     }
 }

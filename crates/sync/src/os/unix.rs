@@ -208,6 +208,28 @@ impl Dir {
         Ok(fs::fsync(&self.fd)?)
     }
 
+    /// Not a drive of another computer.
+    pub fn is_local(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            // NFS, SMB, CIFS, SMB2, FUSE, 9p
+            const REMOTE: [u32; 6] = [
+                0x6969,
+                0x517b,
+                0xff53_4d42,
+                0xfe53_4d42,
+                0x6573_5546,
+                0x0102_1997,
+            ];
+            fs::fstatfs(&self.fd).is_ok_and(|s| !REMOTE.contains(&(s.f_type as u32)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            const MNT_LOCAL: u32 = 0x1000;
+            fs::fstatfs(&self.fd).is_ok_and(|s| s.f_flags & MNT_LOCAL != 0)
+        }
+    }
+
     pub fn free_space(&self) -> io::Result<u64> {
         let s = fs::fstatvfs(&self.fd)?;
         Ok(s.f_bavail.saturating_mul(s.f_frsize))
