@@ -101,7 +101,7 @@ pub fn render(st: &Status, verbose: bool) -> String {
                 for (n, c) in [("sandbox", &s.sandbox), ("trusted", &s.trusted)] {
                     let _ = writeln!(out, "  {n} up to {}", container(c));
                 }
-                let _ = writeln!(out, "  /work up to {}", gib(s.work_mib));
+                let _ = writeln!(out, "  /work up to {}", part(s.work_mib));
             }
         }
     }
@@ -138,8 +138,17 @@ fn container(c: &ContainerSizes) -> String {
         gib(c.memory_mib),
         c.cpus,
         c.processes,
-        gib(c.disk_mib)
+        part(c.disk_mib)
     )
+}
+
+/// A part of the disk; 0 is one that is not recorded, until the VM runs and says it.
+fn part(mib: u64) -> String {
+    if mib == 0 {
+        "not known".into()
+    } else {
+        gib(mib)
+    }
 }
 
 #[cfg(test)]
