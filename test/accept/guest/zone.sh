@@ -126,7 +126,7 @@ case ${1:-} in
     echo "fwd-pid=$(systemctl show -p MainPID --value "sekivm-fwd@$w.service") connects=$(sed -n 's/.*connects=\([0-9]*\).*/\1/p' "/run/sekivm/fwd-$w.state" 2>/dev/null) state=$(cut -d' ' -f1 "/run/sekivm/fwd-$w.state" 2>/dev/null | one) eth0=[$(incus exec "$c" -- sh -c 'cd /sys/class/net/eth0 && cat ifindex address mtu; ip -4 -o addr show dev eth0 | awk "{ print \$4 }"; ip -4 route show default' 2>&1 | one)]"
     ;;
   diag)
-    systemctl status --no-pager -n 20 sekivm-wire-taps.service sekivm-zones.service incus.service sekivm-fwd@a.service sekivm-fwd@b.service 2>&1 | cut -c1-240 | tail -n 90
+    systemctl status --no-pager -n 20 srv-work.mount sekivm-zones.service incus.service sekivm-fwd@a.service sekivm-fwd@b.service 2>&1 | cut -c1-240 | tail -n 90
     for c in sandbox trusted; do incus info --show-log "$c" 2>&1 | tail -n 15 | cut -c1-240; done
     ;;
   *)

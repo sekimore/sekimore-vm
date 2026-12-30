@@ -71,7 +71,7 @@ EOF
     l=$(cx "$c" ip -o -4 addr show </dev/null 2>&1 | awk '$4 !~ /^(127\.|172\.29\.|172\.30\.0\.)/ { print $2, $4 }' | tr '\n' ' ')
     m=$(cx "$c" cat /sys/class/net/eth0/address </dev/null 2>&1)
     r=$(cx "$c" ip -4 route show default </dev/null 2>&1 | one)
-    p=$(incus config show "$c" | grep -c "lxc.net.0.ipv4.address = 10.100.$n.2/24")
+    p=$(incus config show "$c" | grep -cE "lxc.hook.start-host = .*/wire-ct.sh up [ab] 10.100.$n.2/24 10.100.$n.1( |\$)")
     [ "$l" = "eth0 10.100.$n.2/24 " ] && [ "$m" = "$mac" ] && [ "$r" = "default via 10.100.$n.1 dev eth0" ] && [ "$p" = 1 ]
     row "$c.wire" $? "eth0 is its wire ($m), 10.100.$n.2/24, $r; from the container's config" "want eth0 10.100.$n.2/24, $mac, default via 10.100.$n.1, in the config: '$l', $m, '$r', config lines $p"
   done
@@ -260,17 +260,18 @@ import os; os._exit(0)' </dev/null >/dev/null 2>&1 &
 }
 
 # ---- disk space: what fills, and what must still be writable -------------------------------------
-# writes <c|vm> [<MiB>]: that many MiB, written and synced: ok or dd's error
+# writes <c|vm> [<MiB>]: that many MiB, written and synced: ok or dd's error. In the VM as nobody:
+# its root still gets the 5% ext4 keeps for uid 0 when the disk is full
 writes() {
   w='rm -f "$1"; o=$(dd if=/dev/zero of="$1" bs=1M count="$2" conv=fsync 2>&1); r=$?; rm -f "$1"; [ $r = 0 ] && echo ok || echo "$o" | head -n 1'
-  if [ "$1" = vm ]; then sh -c "$w" sh /var/lib/sekivm-write "${2:-100}"; else cx "$1" sh -c "$w" sh /var/tmp/write "${2:-100}" </dev/null; fi
+  if [ "$1" = vm ]; then setpriv --reuid=65534 --regid=65534 --clear-groups sh -c "$w" sh /var/tmp/sekivm-write "${2:-100}"; else cx "$1" sh -c "$w" sh /var/tmp/write "${2:-100}" </dev/null; fi
 }
 # subvol <c>: a btrfs subvolume at /var/tmp/sv, by the ioctl (BTRFS_IOC_SUBVOL_CREATE), as any user
 # of the container could: "256", a subvolume's root inode, when it is one
 subvol() {
   cx "$1" python3 -c 'import fcntl, os, struct
 d = os.open("/var/tmp", os.O_RDONLY)
-fcntl.ioctl(d, 0x5000940E, struct.pack("q4088s", 0, b"sv"))
+fcntl.ioctl(d, 0x5000940E, bytearray(struct.pack("q4088s", 0, b"sv")))
 print(os.stat("/var/tmp/sv").st_ino)' </dev/null 2>&1 | tail -n 1
 }
 # fill <c|vm> <file> <MiB>: dd's "no space" or "quota" line; nothing when all of it fitted
