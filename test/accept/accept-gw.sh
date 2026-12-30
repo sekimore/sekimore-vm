@@ -265,19 +265,26 @@ if [ -n "$TODO" ]; then
     [ -n "$FAILED" ] && _why="stopped after $(( $(date +%s) - t0 ))s, not finished, because the $FAILED VM failed"
     row "$vm.$_st" FAIL "$_why; $(prov_ex "$vm" "tail -n 3 $(image_log "$vm") 2>/dev/null" 10) $(tail_of "$DISKS/$vm/com1-provision.log")"
   done
-  # a finished disk is good once its VM has shut down by itself
+  # a finished disk is good once its VM has shut down by itself: vfkit's exit code is not 0 when it
+  # crashed or was killed on the way
   _n=0
   for vm in $DONE_VMS; do
     eval "_p=\$PROV_$vm"
-    if wait_gone 90 "$_p" >/dev/null; then
-      recipe "$vm" > "$DISKS/$vm/recipe.txt"; mv "$DISKS/$vm/image.txt" "$DISKS/$vm/provisioned.ok"; _n=$((_n + 1))
-    else row "$vm.image" FAIL 'the VM did not shut down in 90 s: its disk is not used'; fi
+    wait_gone 90 "$_p" >/dev/null || { row "$vm.shutdown" FAIL 'the VM did not shut down in 90 s: its disk is not used'; continue; }
+    wait "$_p"; _c=$?
+    [ $_c = 0 ] || { row "$vm.shutdown" FAIL "vfkit exited with $_c during the shutdown: its disk is not used; $(tail_of "$DISKS/$vm/vfkit-provision.log")"; continue; }
+    row "$vm.shutdown" PASS 'the VM shut down by itself, vfkit exited with 0'
+    recipe "$vm" > "$DISKS/$vm/recipe.txt"; mv "$DISKS/$vm/image.txt" "$DISKS/$vm/provisioned.ok"; _n=$((_n + 1))
   done
-  [ "$_n" = "$(echo $TODO | wc -w | tr -d ' ')" ] && row provision.time INFO "$(( $(date +%s) - t0 ))s until both VMs were off, side by side:$PARTS"
+  _well=no
+  [ "$_n" = "$(echo $TODO | wc -w | tr -d ' ')" ] && { _well=yes; row provision.time INFO "$(( $(date +%s) - t0 ))s until both VMs were off, side by side:$PARTS"; }
   for p in $PROV_PIDS; do kill -9 "$p" 2>/dev/null; done
   # shellcheck disable=SC2086 # the pids
   _left=$(wait_gone 10 $PROV_PIDS)
-  [ -z "$FAILED" ] || { [ -z "$_left" ]; row provision.stopped "$(verdict_of $?)" "after the $FAILED VM failed, provisioning VMs still running: ${_left:-none}"; }
+  if [ $_well = no ]; then
+    _why='provisioning did not end well'; [ -n "$FAILED" ] && _why="the $FAILED VM failed"
+    [ -z "$_left" ]; row provision.stopped "$(verdict_of $?)" "after $_why, provisioning VMs still running: ${_left:-none}"
+  fi
   for vm in $TODO; do cp "$DISKS/$vm/com1-provision.log" "$R/$vm-com1-provision.log" 2>/dev/null; done
   PROV_PIDS=
   rm -f "${PROV:?}"/*
@@ -469,9 +476,12 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   sandbox.work trusted.work work.owner escape.suid-in-work work.remount escape.mknod escape.work-mount work.git work.nested-root-files \
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
-zones_rows restarts "$ALLOW" 2100 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
+zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
   restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec \
-  restart.unconfined restart.no-seccomp restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.pool-full
+  restart.unconfined restart.no-seccomp restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
+  restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
+
+# --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
 
 boot_rows
 
