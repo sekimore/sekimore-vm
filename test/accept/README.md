@@ -114,6 +114,8 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
   bash test/image/layer.sh ubuntu:22.04=1000:1000 alpine:3.20=1000
   ```
+
+  SSH into such containers, on eight kinds of image: `bash test/image/ssh.sh <volume>`, with the layer's tree in a docker volume.
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
 - The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
