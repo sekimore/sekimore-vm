@@ -124,6 +124,21 @@ else {
   if ($said -match '-mask 192\.0\.2\.7=<host-lan> -mask 192\.0\.2\.1=<lan-gateway> \| head, x PASS x$') { Write-Host 'ok    the addresses a rows file adds are masked' }
   else { Write-Host "FAIL  the addresses a rows file adds are not masked: $said"; $bad++ }
 }
+# sizes.ps1's copy of a VM has the disk's record, and an `up` that failed is told in its own words
+Set-StrictMode -Version Latest
+foreach ($f in $asts['sizes.ps1'].FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -in 'Sz-Copy', 'Sz-Status' }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }
+$Disks = '/tmp/disks'; $SzDisks = '/tmp/sizes'; $Tool = 'tool'
+function Native($exe, $argv) { return [pscustomobject]@{ Code = 0; Out = '' } }
+$null = New-Item -ItemType Directory "$Disks/zone/boot", "$Disks/gw"
+[IO.File]::WriteAllText("$Disks/zone/sizes.json", 'record'); [IO.File]::WriteAllText("$Disks/zone/boot/kernel", 'k')
+foreach ($v in 'gw', 'zone') { Sz-Copy ([pscustomobject]@{ Name = $v; Disk = '20G' }) }
+$got = @(Get-ChildItem -Recurse -File $SzDisks | ForEach-Object { $_.FullName.Substring(11) } | Sort-Object) -join ' '
+if ($got -eq 'zone/boot/kernel zone/sizes.json') { Write-Host 'ok    Sz-Copy: the record of the disk and the boot files go with it' }
+else { Write-Host "FAIL  Sz-Copy: '$got'"; $bad++ }
+function Get-Status { return [pscustomobject]@{ vms = @() } }
+$said = ''; try { $null = Sz-Status ([pscustomobject]@{ Code = 1; Out = 'why not' }) } catch { $said = "$_" }
+if ($said -match 'exited 1: why not') { Write-Host 'ok    Sz-Status: a failed up is told in its own words' }
+else { Write-Host "FAIL  Sz-Status: '$said'"; $bad++ }
 exit $bad
 PS
 docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" sekimore-vm-pwsh /opt/pwsh/pwsh -NoProfile -File /check.ps1 || fails=$((fails + $?))

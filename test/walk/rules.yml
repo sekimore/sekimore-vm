@@ -1,0 +1,19 @@
+# While somebody works in sandbox (step 5 of walk.sh): github.com is closed there.
+schema: 1
+allow_domains:
+  - .debian.org
+  - api.anthropic.com
+  - platform.claude.com
+  - claude.ai
+  - downloads.claude.ai
+  - pypi.org
+  - .pythonhosted.org
+  - index.crates.io
+  - static.crates.io
+  - registry-1.docker.io
+  - auth.docker.io
+  - .docker.com
+  - docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com
+trusted:
+  add:
+    - github.com

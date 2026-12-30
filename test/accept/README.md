@@ -137,7 +137,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
-| `sizes.default`, `sizes.default.net` | a copy of the same disks started without settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
+| `sizes.keep` | on a copy of the disks, the sizes gone from the settings: the disk and its parts stay as they are, memory follows the default, files are there |
+| `sizes.no-record` | the same with the disk's record gone: nothing grows, and `up` says what to write to make it larger |
+| `sizes.no-file` | `SEKIMORE_VM_CONFIG` names a file that is not there: `up` refuses and no VM starts |
+| `sizes.default`, `sizes.default.net` | the same copy marked as new, as the image build leaves it, and without sizes in the settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
 | `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
 | `sizes.both-full` | with the defaults, sandbox and trusted at their memory limits at the same time, then over them: each is stopped by its own limit, the VM as a whole does not run out of memory, sandbox has its network after it |
 | `sizes.again` | `down` and `up` twice more: the same sizes, no note |
@@ -327,6 +330,16 @@ target/release/sekimore-vm down
 
 The first command makes the images and starts nothing. After a `git pull` it refuses when the zone's image has changed: a new one deletes everything in the zone (Issue #148). Take your work out, then `--reprovision`. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
 
+### A person's first day, command by command (`test/walk`)
+
+```
+bash test/walk/walk.sh
+```
+
+Runs on macOS what a person types on the first day, each command as one row `walk.NN.<name>` with its exit code and its time: make the images, `up`, approve rules on a terminal, install tools, put a repository in as a git bundle, close github.com, build, run a container, `shell` and ssh, take a commit out, `down` and `up`, a larger disk, `restart gw`, withdraw. It says nothing about a sign-in or an editor: those need a person.
+
+The disks have the Mac's default sizes. The folder is its own, `~/.sekimore-vm-walk`, and goes at the end; it refuses to run for a user with a `~/.config/sekimore-vm/config.toml`. It makes and deletes the branches `zone-base` and `zone/try` in this clone, so use a clone that has no such branches of yours.
+
 ### On the self-hosted runner (`mac-accept` workflow)
 
 `.github/workflows/mac-accept.yml` runs these scripts on a maintainer's Mac (labels `self-hosted,
@@ -337,6 +350,7 @@ macOS, ARM64, vm-mac-arm64`, the runner of `mac-spike`; the two share the concur
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f walk=true
 ```
 
 It uses the runner's Homebrew vfkit (`VFKIT=/opt/homebrew/bin/vfkit`) until a build is pinned.
