@@ -136,7 +136,10 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
-| `sizes.default`, `sizes.default.net` | a copy of the same disks started without settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
+| `sizes.keep` | on a copy of the disks, the sizes gone from the settings: the disk and its parts stay as they are, memory follows the default, files are there |
+| `sizes.no-record` | the same with the disk's record gone: nothing grows, and `up` says what to write to make it larger |
+| `sizes.no-file` | `SEKIMORE_VM_CONFIG` names a file that is not there: `up` refuses and no VM starts |
+| `sizes.default`, `sizes.default.net` | the same copy marked as new, as the image build leaves it, and without sizes in the settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
 | `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
 | `sizes.both-full` | with the defaults, sandbox and trusted at their memory limits at the same time, then over them: each is stopped by its own limit, the VM as a whole does not run out of memory, sandbox has its network after it |
 | `sizes.again` | `down` and `up` twice more: the same sizes, no note |
