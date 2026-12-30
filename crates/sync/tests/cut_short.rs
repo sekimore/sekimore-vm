@@ -1,0 +1,144 @@
+//! A process killed, and a disk full, in the middle of the work.
+
+mod common;
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use common::{opts, tree, Pair};
+use sekimore_vm_sync::host::Folder;
+
+const CHILD: &str = "SEKIMORE_SYNC_TEST_CHILD";
+
+/// Not a test: what the test below starts and kills, both sides in one process.
+#[test]
+fn child() {
+    let Some(d) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        return;
+    };
+    let mut f = Folder::open(&d.join("host"), &d.join("state"), opts()).unwrap();
+    f.run(&mut || {
+        let (a, b) = common::tcp_pair();
+        let (vm, private) = (d.join("vm"), d.join("private"));
+        std::thread::spawn(move || drop(sekimore_vm_sync::agent::serve(b.into(), &vm, &private)));
+        Ok(a.into())
+    });
+}
+
+#[test]
+fn killed_at_any_moment() {
+    let mut p = Pair::new(opts());
+    let text = |n: usize, version: usize| format!("{version}:{n};").repeat(3000);
+    let n = 150;
+    for i in 0..n {
+        p.write("host", &format!("h/{i}"), &text(i, 0));
+        p.write("vm", &format!("v/{i}"), &text(i, 0));
+    }
+    let dir = p.dir.to_path_buf();
+    let whole = |side: &str| {
+        for (f, c) in tree(&dir.join(side)) {
+            let Some(i) = f.split_once('/').and_then(|(_, i)| i.parse::<usize>().ok()) else {
+                continue;
+            };
+            assert!(
+                (0..100).any(|v| c == text(i, v)),
+                "{side}/{f}: {} bytes",
+                c.len()
+            );
+        }
+    };
+    let run = |edits: &dyn Fn(), before: u64, after: u64| {
+        let mut c = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child"])
+            .env(CHILD, &dir)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(before));
+        edits();
+        std::thread::sleep(Duration::from_millis(after));
+        c.kill().unwrap();
+        c.wait().unwrap();
+        whole("host");
+        whole("vm");
+    };
+    // during the first sync, when nothing is known yet to have been the same
+    (1..=10).for_each(|i| run(&|| (), i * 40, 0));
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!((s.conflict_count, s.synced), (0, 2 * n + 2), "{s:#?}");
+    p.stop();
+    // and with a few edits on each side that the next runs carry over, too few to ask
+    for round in 1..=25 {
+        let edits = || {
+            for i in round * 3..round * 3 + 3 {
+                p.write("host", &format!("h/{i}"), &text(i, round));
+                p.write("vm", &format!("v/{i}"), &text(i, round));
+            }
+        };
+        run(&edits, 100 + round as u64 * 17, 150 + round as u64 * 11);
+    }
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!((s.conflict_count, s.synced), (0, 2 * n + 2), "{s:#?}");
+    for round in 1..=25 {
+        let i = round * 3;
+        assert_eq!(p.read("vm", &format!("h/{i}")), text(i, round));
+        assert_eq!(p.read("host", &format!("v/{i}")), text(i, round));
+    }
+}
+
+/// `SEKIMORE_SYNC_TEST_SMALL_DISK`: a directory on a file system of a few MiB (small-disk-test.sh).
+#[cfg(unix)]
+#[test]
+fn a_full_disk_on_either_side() {
+    let Some(small) = std::env::var_os("SEKIMORE_SYNC_TEST_SMALL_DISK").map(PathBuf::from) else {
+        eprintln!("not run: no SEKIMORE_SYNC_TEST_SMALL_DISK");
+        return;
+    };
+    for side in ["host", "vm"] {
+        let far = if side == "host" { "vm" } else { "host" };
+        let mut p = Pair::new(opts());
+        // this side's folder is on the small disk
+        let disk = small.join(side);
+        std::fs::create_dir(&disk).unwrap();
+        std::fs::remove_dir(p.path(side, "")).unwrap();
+        std::os::unix::fs::symlink(&disk, p.dir.join(side)).unwrap();
+        p.write(side, "mine", "mine");
+        for i in 0..40 {
+            p.write(far, &format!("d/{i:02}"), &i.to_string().repeat(300_000));
+        }
+        p.start();
+        let s = p.until("told", |s| {
+            s.error.as_ref().is_some_and(|e| e.contains("full"))
+        });
+        assert_eq!(s.state, sekimore_vm_sync::host::State::Syncing);
+        std::thread::sleep(Duration::from_millis(500));
+        for (f, c) in p
+            .tree(side)
+            .into_iter()
+            .filter(|(f, _)| !f.contains(".sekimore"))
+        {
+            let want = p.tree(far).remove(&f);
+            assert!(want.is_none() || want == Some(c), "{side}/{f} is not whole");
+        }
+        // only while the next attempt is under way
+        p.until("no temporary file", |_| {
+            p.tree(side).keys().all(|f| !f.contains(".sekimore"))
+        });
+        assert_eq!(p.read(far, "mine"), "mine");
+        // room again: the rest follows by itself
+        for i in 5..40 {
+            std::fs::remove_file(p.path(far, &format!("d/{i:02}"))).unwrap();
+        }
+        let s = p.settle();
+        p.same();
+        assert_eq!((s.error, p.tree(side).len()), (None, 7));
+        p.life.store(0, std::sync::atomic::Ordering::SeqCst);
+        p.stop();
+        std::fs::remove_dir_all(&disk).unwrap();
+    }
+}
