@@ -9,6 +9,7 @@
 //! on, never looked into.
 #![cfg(target_os = "linux")]
 
+mod env;
 mod session;
 mod sys;
 
@@ -27,6 +28,8 @@ pub struct Config {
     pub incus: PathBuf,
     /// Where the control channel's own server listens.
     pub control: PathBuf,
+    /// `<zone>.env` in here: the variables of the zone's gateway ([`env`]).
+    pub env: PathBuf,
     /// Where sekimore-gw takes the stream of signatures; none in the zone VM.
     pub signing: Option<PathBuf>,
 }

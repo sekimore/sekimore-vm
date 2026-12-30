@@ -478,6 +478,33 @@ fn ssh_session(home: &std::path::Path, zone: &str) -> Result<String, String> {
     check(ok, format!("without a question, {s:.1} s: {}", o.all()))
 }
 
+/// What the gateway sets for git has quotes that git needs: without one of them each command of git
+/// stops. `SVM_GIT_SUM` is the value's sum, from its file in the VM.
+fn variables(home: &std::path::Path) -> Result<String, String> {
+    let sum = std::env::var("SVM_GIT_SUM").unwrap_or_default();
+    let sum = sum.trim();
+    let cmd = "printf %s \"$GIT_CONFIG_PARAMETERS\" | sha256sum | cut -c1-16; \
+               git config --list > /dev/null; echo git-$?";
+    let want = format!("{sum}\ngit-0\n");
+    let by_exec = exec(&["sandbox", "--", "sh", "-c", cmd], b"");
+    let by_ssh = ssh(home, &[], "sekimore-vm.sandbox", cmd);
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send(&format!("{cmd}\r"));
+    let by_shell = t.see("git-0", 20).and_then(|_| t.see(sum, 1));
+    t.send("exit\r");
+    // of nothing: the file has no such line
+    let some = sum.len() == 16 && sum != "e3b0c44298fc1c14";
+    check(
+        some && by_exec.text() == want && by_ssh.text() == want && by_shell.is_ok(),
+        format!(
+            "want {want:?}; exec: {}; ssh: {}; shell: {by_shell:?}",
+            by_exec.all(),
+            by_ssh.all()
+        ),
+    )
+}
+
 /// GET / of a port of the zone through ssh's SOCKS port, as VS Code reaches its server.
 fn through_socks(socks: u16, port: u16) -> std::io::Result<String> {
     use std::io::Read;
@@ -589,6 +616,7 @@ fn rows() {
     }
     row("ssh.sandbox", ssh_session(&home, "sandbox"));
     row("ssh.trusted", ssh_session(&home, "trusted"));
+    row("variables", variables(&home));
     row("ssh.editor", ssh_editor(&home));
     row("ssh.refused", ssh_refused(&home));
     row("ssh.plain", ssh_plain(&home));
