@@ -14,7 +14,8 @@
 #   zone.sh nosni <src> <ip>            curl https://<ip>/ (no SNI): the same
 #   zone.sh attack <args...>            wire-attack.py <args...> as root in sandbox (its eth0 is wire a)
 #   zone.sh attack-v6 on                sandbox's eth0 for the IPv6 attacks: IPv6 on, no RA, no DAD
-#   zone.sh mac-ping <mac> <own mac> <gw>   sandbox's eth0 at another MAC, ping, and back: ping's exit code
+#   zone.sh mac-ping <mac> <own mac> <gw>   sandbox's eth0 at another MAC, ping, and back: ping's exit
+#                                       codes at its own MAC and at the other: "0 1" when only its own passes
 #   zone.sh capture <secs>              in the background: marked frames on trusted's eth0 (wire b)
 #   zone.sh captured                    what it saw: "marker <n> frames <n>"
 #   zone.sh watch <src> <name> <ip>     in the container, in the background (a transient unit):
@@ -84,10 +85,11 @@ case ${1:-} in
     incus exec sandbox -- sysctl -qw net.ipv6.conf.eth0.disable_ipv6=0 net.ipv6.conf.eth0.accept_ra=0 net.ipv6.conf.eth0.accept_dad=0 2>&1 && echo ok
     ;;
   mac-ping)
+    incus exec sandbox -- ping -c 2 -W 1 "$4" >/dev/null 2>&1; own=$?
     incus exec sandbox -- ip link set eth0 address "$2" || { echo "could not set $2"; exit 0; }
     incus exec sandbox -- ping -c 2 -W 1 "$4" >/dev/null 2>&1; rc=$?
     incus exec sandbox -- ip link set eth0 address "$3" || { echo "could not set $3 back"; exit 0; }
-    echo "$rc"
+    echo "$own $rc"
     ;;
   capture)
     # shellcheck disable=SC2016 # expanded in the container

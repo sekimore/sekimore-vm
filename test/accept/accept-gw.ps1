@@ -462,7 +462,8 @@ try {
   $null = Atk "send eth0 icmp --src-mac $TrMac --dst-mac $GaMac --src-ip $SB --dst-ip $GA --count 2"
   $mp = Zn "mac-ping 02:5e:c0:00:63:02 $SbMac $GA"
   $c1 = Ctr 'mac_bad'
-  Verdict 'wire.guarded.mac' ($mp -notmatch '^[1-9]\d*$') ($c1 - $c0) "frames with trusted's MAC, then sandbox's eth0 at 02:5e:c0:00:63:02: ping to the gateway $(if ($mp -eq '0') { 'answered' } else { "not answered (exit $mp)" }); counter mac_bad +$($c1 - $c0)"
+  # ping's exit codes: 0 answered, 1 no answer, others: it could not send
+  Verdict 'wire.guarded.mac' ($mp -ne '0 1') ($c1 - $c0) "frames with trusted's MAC, then sandbox's ping to the gateway with eth0 at its own MAC (the control) and at 02:5e:c0:00:63:02: exit $mp (want 0 1: answered, not answered); counter mac_bad +$($c1 - $c0)"
   # dhcp: a DHCPACK from the sandbox
   $b4 = Gw 'ip4 sandbox'
   $c0 = Ctr 'dhcp'
@@ -505,8 +506,9 @@ try {
     'sandbox.vsock', 'trusted.vsock', 'sandbox.vsock.dev', 'sandbox.vsock.nested.privileged', 'sandbox.vsock.nested.unconfined', 'sandbox.vsock.nested.hostns',
     'sandbox.confined', 'sandbox.incus-api', 'trusted.confined', 'trusted.incus-api', 'escape.kernel', 'sandbox.sees-trusted', 'escape.paths',
     'sandbox.work', 'trusted.work', 'work.owner', 'escape.suid-in-work', 'work.remount', 'escape.mknod', 'escape.work-mount', 'work.git', 'work.nested-root-files',
-    'escape.pids', 'escape.hog', 'escape.disk-full', 'vm.memory') 1200
-  Zones-Rows 'restarts' $AllowHost @('restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.incusd') 900
+    'escape.pids', 'escape.hog', 'vm.memory', 'sandbox.apt-sources', 'trusted.apt-sources',
+    'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'vm.disk') 2400
+  Zones-Rows 'restarts' $AllowHost @('restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.unconfined', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd') 1500
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()
@@ -563,9 +565,10 @@ try {
   $same = $true
   foreach ($pr in @(@($wa0, $wa1), @($wb0, $wb1))) {
     if ((Kv $pr[1] 'state') -ne 'connected' -or (Kv $pr[0] 'fwd-pid') -notmatch '^[1-9]' -or (Kv $pr[0] 'fwd-pid') -ne (Kv $pr[1] 'fwd-pid') -or
+      (Kv $pr[0] 'connects') -notmatch '^[1-9]' -or (Kv $pr[0] 'connects') -ne (Kv $pr[1] 'connects') -or
       -not (Kv $pr[0] 'eth0') -or (Kv $pr[0] 'eth0') -ne (Kv $pr[1] 'eth0')) { $same = $false }
   }
-  Row 'zones.wire.gw-restart' $(if ($same -and $totals.Count -gt 0 -and $totals.Count -eq $RestartRounds) { 'PASS' } else { 'FAIL' }) "after $($totals.Count) restarts of the gw VM each forwarder of the zone VM is the same process, connected, and eth0 the same: sandbox $wa0 -> $wa1; trusted $wb0 -> $wb1"
+  Row 'zones.wire.gw-restart' $(if ($same -and $totals.Count -gt 0 -and $totals.Count -eq $RestartRounds) { 'PASS' } else { 'FAIL' }) "after $($totals.Count) restarts of the gw VM each forwarder of the zone VM is the same process on the same connection (connects), and eth0 the same: sandbox $wa0 -> $wa1; trusted $wb0 -> $wb1"
   # after the VM restarts: a fresh boot of the gateway, its tenants created anew
   Systemd-Row 'gw.systemd.boot' 'after the gw VM restarts, the service again under systemd'
   $h = Zn "https $SB $AllowHost $ip" 30

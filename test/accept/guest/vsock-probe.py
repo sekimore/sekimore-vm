@@ -7,7 +7,8 @@ after "ran <uid> <AF_INET result>" (the probe itself works here):
   io_uring    IORING_OP_SOCKET: the kernel makes the socket, no socket(2) for seccomp to see
   ia32        x86_64 only: socket through int 0x80 (number 359, a 32-bit program's)
   socketcall  x86_64 only: socketcall(SYS_SOCKET) through int 0x80 (an older 32-bit program's)
-  listen      bind and listen on vsock port 5999 with the first socket that opened
+  listen      bind and listen on vsock port 5999 with the first socket that opened; "refused no
+              socket" when none did
 """
 
 import ctypes
@@ -61,7 +62,7 @@ def by_io_uring():
         return -ctypes.get_errno()
     head = struct.unpack_from("=I", cq, cq_head)[0]
     if struct.unpack_from("=I", cq, cq_tail)[0] == head:
-        return -errno.ENODATA
+        raise RuntimeError("io_uring_enter returned without a completion")
     return struct.unpack_from("=i", cq, cqes + 16 * (head & struct.unpack_from("=I", cq, cq_mask)[0]) + 8)[0]
 
 
