@@ -10,6 +10,7 @@
 //! on, never looked into.
 #![cfg(target_os = "linux")]
 
+mod env;
 mod files;
 mod session;
 mod sys;
@@ -29,7 +30,7 @@ pub struct Config {
     pub incus: PathBuf,
     /// Where the control channel's own server listens.
     pub control: PathBuf,
-    /// Where the containers' files from the gateway are.
+    /// Where the containers' files from the gateway are, and `<zone>.env`, its variables ([`env`]).
     pub files: PathBuf,
     /// Has a container take them in: `<hook> <zone>`.
     pub hook: PathBuf,

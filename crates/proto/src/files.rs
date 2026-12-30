@@ -14,7 +14,7 @@
 
 use std::io::Read;
 
-use crate::enter::{EnterError, Zone, MAGIC, PROTOCOL};
+use crate::enter::{EnterError, Zone, GATEWAY_VARS, MAGIC, PROTOCOL};
 
 /// The kind of stream, beside [`crate::enter::KIND_EXEC`] and [`crate::signing::KIND_SIGNING`].
 pub const KIND_FILES: u8 = 4;
@@ -23,10 +23,11 @@ pub const ENV_FILE: &str = "env";
 /// Most files, and most bytes of all of them.
 pub const FILES_MAX: usize = 16;
 pub const BYTES_MAX: usize = 16 << 20;
-/// Most variables, the longest value, and the most of all of them.
-pub const VARS_MAX: usize = 32;
+/// The longest value of a variable, and the largest file of all of them.
 pub const VALUE_MAX: usize = 4 << 10;
 pub const ENV_MAX: usize = 16 << 10;
+// all that may be set fits into it, so the sum needs no check
+const _: () = assert!(GATEWAY_VARS.len() * (VALUE_MAX + 64) <= ENV_MAX);
 const BODY_MAX: usize = BYTES_MAX + (64 << 10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,12 +55,6 @@ pub fn valid_name(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
-pub fn valid_var(s: &str) -> bool {
-    (1..=64).contains(&s.len())
-        && !s.starts_with(|c: char| c.is_ascii_digit())
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
 impl Set {
     /// Why it cannot be put into a zone, if so.
     pub fn check(&self) -> Result<(), &'static str> {
@@ -84,11 +79,8 @@ impl Set {
         if self.arch.is_empty() && self.files.iter().any(|f| f.program) {
             return Err("a program without its processor");
         }
-        if self.env.len() > VARS_MAX {
-            return Err("too many variables");
-        }
-        if !self.env.iter().all(|(n, _)| valid_var(n)) {
-            return Err("a variable's name that is not allowed");
+        if !self.env.iter().all(|(n, _)| GATEWAY_VARS.contains(&&**n)) {
+            return Err("a variable that a gateway may not set");
         }
         if twice(self.env.iter().map(|(n, _)| n.as_str()).collect()) {
             return Err("a variable twice");
@@ -99,15 +91,6 @@ impl Set {
             .any(|(_, v)| v.len() > VALUE_MAX || v.chars().any(char::is_control))
         {
             return Err("a variable's value that is not allowed");
-        }
-        if self
-            .env
-            .iter()
-            .map(|(n, v)| n.len() + v.len() + 2)
-            .sum::<usize>()
-            > ENV_MAX
-        {
-            return Err("the variables are too large");
         }
         Ok(())
     }
@@ -227,7 +210,7 @@ fn text(b: &mut &[u8]) -> Result<String, EnterError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enter::Ask;
+    use crate::enter::{Ask, GIT_VAR};
 
     fn set() -> Set {
         let file = |name: &str, program, bytes: &[u8]| File {
@@ -242,7 +225,7 @@ mod tests {
                 file("ca.crt", false, b"PEM\0\xff"),
                 file("sekimore", true, b""),
             ],
-            env: vec![("A_1".into(), "x = y".into()), ("B".into(), String::new())],
+            env: vec![(GIT_VAR.into(), "'x.y=z'".into())],
         }
     }
 
@@ -318,9 +301,14 @@ mod tests {
         .map(named)
         .into();
         all.push(named(&"a".repeat(65)));
-        all.extend(["", "1A", "A-B", "A=B", "A\n", "B"].map(|n| var(n, "x")));
-        all.extend(["a\nb", "a\0", "\u{1b}[2J", "a\r"].map(|v| var("A", v)));
-        all.push(var("A", &"x".repeat(VALUE_MAX + 1)));
+        all.extend(
+            ["", "PATH", "LD_PRELOAD", "A=B", "GIT_CONFIG_PARAMETERS\n"].map(|n| var(n, "x")),
+        );
+        all.extend(["a\nb", "a\0", "\u{1b}[2J", "a\r"].map(|v| var(GIT_VAR, v)));
+        all.push(var(GIT_VAR, &"x".repeat(VALUE_MAX + 1)));
+        let mut twice = set();
+        twice.env.push(twice.env[0].clone());
+        all.push(twice);
         let mut many = set();
         many.files = (0..=FILES_MAX)
             .map(|i| File {
@@ -330,16 +318,6 @@ mod tests {
             })
             .collect();
         all.push(many);
-        let mut many = set();
-        many.env = (0..=VARS_MAX)
-            .map(|i| (format!("V{i}"), String::new()))
-            .collect();
-        all.push(many);
-        let mut large = set();
-        large.env = (0..5)
-            .map(|i| (format!("V{i}"), "x".repeat(VALUE_MAX)))
-            .collect();
-        all.push(large);
         let mut large = set();
         large.files[0].bytes = vec![0; BYTES_MAX + 1];
         all.push(large);

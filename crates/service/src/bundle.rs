@@ -7,7 +7,7 @@ use std::net::Shutdown;
 use std::time::{Duration, Instant};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
-use sekimore_vm_proto::enter::{ToHost, Zone};
+use sekimore_vm_proto::enter::{ToHost, Zone, GATEWAY_VARS};
 use sekimore_vm_proto::files::{File, Set, BYTES_MAX};
 use serde::Deserialize;
 
@@ -84,6 +84,10 @@ pub fn read(zone: Zone, answer: &[u8]) -> Result<Set, String> {
             name: f.path,
         });
     }
+    // by its name here: the gateway and this version do not fit, and the person has to know why
+    if let Some(v) = b.env.iter().find(|v| !GATEWAY_VARS.contains(&&*v.name)) {
+        return Err(format!("it may not set the variable {}", one_line(&v.name)));
+    }
     let set = Set {
         zone,
         arch: arch.into(),
@@ -144,7 +148,7 @@ mod tests {
                 {"path": "ca.crt", "mode": "0444", "content_base64": "UEVN"},
                 {"path": "sekimore", "mode": "0555", "content_base64": "AAH/"},
             ],
-            "env": [{"name": "A", "value": "1"}],
+            "env": [{"name": "GIT_CONFIG_PARAMETERS", "value": "'a.b=c'"}],
             "program": {"path": "sekimore", "arch": "arm64", "version": "0.5.0"},
         })
     }
@@ -197,7 +201,10 @@ mod tests {
             (with("/files/0/path", json!("sekimore")), "twice"),
             (with("/files/0/mode", json!("4755")), "neither"),
             (with("/files/0/content_base64", json!("*")), "not base64"),
-            (with("/env/0/name", json!("A B")), "not allowed"),
+            (
+                with("/env/0/name", json!("LD_PRELOAD")),
+                "not set the variable LD_PRELOAD",
+            ),
             (with("/env/0/value", json!("a\nB=1")), "not allowed"),
             (
                 with("/files", json!(vec![good()["files"][0].clone(); 17])),

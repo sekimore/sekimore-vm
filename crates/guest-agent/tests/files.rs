@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use sekimore_vm_guest_agent::{serve, Config};
-use sekimore_vm_proto::enter::{ToHost, Zone};
+use sekimore_vm_proto::enter::{Start, ToHost, Zone, GIT_VAR};
 use sekimore_vm_proto::files::{File, Set};
 
 struct Vm {
@@ -32,10 +32,11 @@ impl Vm {
         Vm { dir }
     }
 
-    fn hand(&self, bytes: &[u8]) -> Option<ToHost> {
+    /// What the agent answers, until its last word. `whole`: nothing more comes from the host.
+    fn all(&self, bytes: &[u8], whole: bool) -> Vec<ToHost> {
         let (mut host, guest) = UnixStream::pair().unwrap();
         let cfg = Config {
-            incus: "/nonexistent".into(),
+            incus: self.dir.join("incus"),
             control: "/nonexistent".into(),
             files: self.dir.join("gateway"),
             hook: self.dir.join("hook"),
@@ -45,9 +46,24 @@ impl Vm {
             s.spawn(|| serve(guest, &cfg));
             // refused before the end is read: then the write fails
             let _ = host.write_all(bytes);
-            let _ = host.shutdown(std::net::Shutdown::Write);
-            ToHost::read(&mut host).unwrap()
+            if whole {
+                let _ = host.shutdown(std::net::Shutdown::Write);
+            }
+            let mut all = Vec::new();
+            while let Some(r) = ToHost::read(&mut host).unwrap() {
+                let last = matches!(r, ToHost::Exit(_) | ToHost::Failed(_));
+                all.push(r);
+                if last {
+                    break;
+                }
+            }
+            drop(host);
+            all
         })
+    }
+
+    fn hand(&self, bytes: &[u8]) -> Option<ToHost> {
+        self.all(bytes, true).pop()
     }
 
     fn put(&self, s: &Set) -> ToHost {
@@ -115,19 +131,22 @@ fn each_zone_has_its_own_and_a_new_set_replaces_all() {
             ("sekimore", true, "p1"),
             ("old", false, "x"),
         ],
-        &[("A", "1 = 2"), ("B", "")],
+        &[(GIT_VAR, "'a.b=1 = 2'")],
     );
     assert_eq!(vm.put(&first), ToHost::Exit(0));
     assert_eq!(
         vm.seen("sandbox"),
         [
             row("ca.crt", 0o444, "one"),
-            row("env", 0o444, "A=1 = 2\nB=\n"),
+            row("env", 0o444, "GIT_CONFIG_PARAMETERS='a.b=1 = 2'\n"),
             row("old", 0o444, "x"),
             row("sekimore", 0o555, "p1")
         ]
     );
-    assert_eq!(vm.read("gateway/sandbox.env").unwrap(), "A=1 = 2\nB=\n");
+    assert_eq!(
+        vm.read("gateway/sandbox.env").unwrap(),
+        "GIT_CONFIG_PARAMETERS='a.b=1 = 2'\n"
+    );
     assert!(!vm.dir.join("gateway/trusted").exists());
 
     assert_eq!(
@@ -143,7 +162,7 @@ fn each_zone_has_its_own_and_a_new_set_replaces_all() {
         let next = set(
             Zone::Sandbox,
             &[("ca.crt", false, &format!("two{i}")), ("new", false, "n")],
-            &[("A", "3")],
+            &[(GIT_VAR, "3")],
         );
         assert_eq!(vm.put(&next), ToHost::Exit(0));
     }
@@ -151,11 +170,14 @@ fn each_zone_has_its_own_and_a_new_set_replaces_all() {
         vm.seen("sandbox"),
         [
             row("ca.crt", 0o444, "two4"),
-            row("env", 0o444, "A=3\n"),
+            row("env", 0o444, "GIT_CONFIG_PARAMETERS=3\n"),
             row("new", 0o444, "n")
         ]
     );
-    assert_eq!(vm.read("gateway/sandbox.env").unwrap(), "A=3\n");
+    assert_eq!(
+        vm.read("gateway/sandbox.env").unwrap(),
+        "GIT_CONFIG_PARAMETERS=3\n"
+    );
     let mut was = String::new();
     std::io::Read::read_to_string(&mut open, &mut was).unwrap();
     assert_eq!(was, "one");
@@ -225,7 +247,11 @@ fn failed(r: ToHost, why: &str) {
 #[test]
 fn what_is_refused_changes_nothing() {
     let vm = Vm::new("refused", "");
-    let good = set(Zone::Sandbox, &[("ca.crt", false, "good")], &[("A", "1")]);
+    let good = set(
+        Zone::Sandbox,
+        &[("ca.crt", false, "good")],
+        &[(GIT_VAR, "1")],
+    );
     vm.put(&good);
     let other = Set {
         arch: "sparc".into(),
@@ -243,7 +269,10 @@ fn what_is_refused_changes_nothing() {
     failed(vm.hand(&bytes[..bytes.len() - 1]).unwrap(), "cut short");
     assert_eq!(
         vm.seen("sandbox"),
-        [row("ca.crt", 0o444, "good"), row("env", 0o444, "A=1\n")]
+        [
+            row("ca.crt", 0o444, "good"),
+            row("env", 0o444, "GIT_CONFIG_PARAMETERS=1\n")
+        ]
     );
     assert_eq!(vm.read("calls").unwrap(), "sandbox\n");
     let left: Vec<PathBuf> = fs::read_dir(&vm.dir)
@@ -270,4 +299,46 @@ fn a_container_that_does_not_take_it_is_said_and_cannot_flood() {
     failed(vm.put(&good), "exit status: 4");
     fs::remove_file(Path::new(&vm.dir).join("hook")).unwrap();
     failed(vm.put(&good), "did not take them in");
+}
+
+/// What this agent wrote is what its sessions read, for that zone alone and until the next set.
+#[test]
+fn a_session_gets_the_variables_of_the_set_in_use() {
+    let vm = Vm::new("session", "");
+    let incus = vm.dir.join("incus");
+    let stub = "#!/bin/sh\n[ \"$1\" = exec ] || exit 0\nfor a; do echo \"[$a]\"; done\n";
+    fs::write(&incus, stub).unwrap();
+    fs::set_permissions(&incus, fs::Permissions::from_mode(0o755)).unwrap();
+    let told = |zone| {
+        let start = Start {
+            zone,
+            root: false,
+            tty: None,
+            argv: vec!["true".into()],
+        };
+        let mut all = String::new();
+        for r in vm.all(&start.encode().unwrap(), false) {
+            match r {
+                ToHost::Stdout(b) | ToHost::Stderr(b) => all += &String::from_utf8_lossy(&b),
+                _ => {}
+            }
+        }
+        assert!(
+            all.contains("[true]") && !all.contains("without the gateway"),
+            "{all}"
+        );
+        let ours = |l: &&str| l.contains(GIT_VAR);
+        all.lines().filter(ours).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(told(Zone::Sandbox), "");
+    for v in ["'a.b=c d' 'e.f=$(id) \\'\\''x'", ""] {
+        assert_eq!(
+            vm.put(&set(Zone::Sandbox, &[], &[(GIT_VAR, v)])),
+            ToHost::Exit(0)
+        );
+        assert_eq!(told(Zone::Sandbox), format!("[{GIT_VAR}={v}]"));
+        assert_eq!(told(Zone::Trusted), "");
+    }
+    vm.put(&set(Zone::Sandbox, &[], &[]));
+    assert_eq!(told(Zone::Sandbox), "");
 }
