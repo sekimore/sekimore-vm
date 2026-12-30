@@ -5,6 +5,10 @@
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
 //! sekimore-vm restart gw [-v]      boot the gw VM again; the zone VM and the wires stay up
+//! sekimore-vm shell sandbox|trusted [--root]
+//!                                  a terminal in the zone's container
+//! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
+//!                                  a command in it: stdin, stdout, stderr and the exit code
 //! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
@@ -28,7 +32,9 @@ use sekimore_vm_service::{daemon, relay, sys};
 use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
+mod enter;
 mod render;
+mod tty;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
@@ -65,6 +71,9 @@ fn main() -> ExitCode {
     if cmd == "boot-files" {
         return boot_files(&args[1..]);
     }
+    if matches!(cmd, "shell" | "exec") {
+        return enter::main(cmd, &args[1..]);
+    }
     if cmd == "approve" {
         return match Paths::from_env() {
             Some(p) => approve::main(&p, &args[1..]),
@@ -99,7 +108,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("{USAGE}");
+        println!("{USAGE}\n{}", enter::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {

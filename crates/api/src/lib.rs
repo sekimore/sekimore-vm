@@ -9,12 +9,15 @@
 //! | POST | `/v1/up` | [`Status`] once both VMs answer on their control channel |
 //! | POST | `/v1/down` | [`Status`]; the daemon exits after answering |
 //! | POST | `/v1/vms/gw/restart` | [`Status`] once the gw VM answers again; the zone VM and the relays keep running |
+//! | POST | `/v1/zones/{zone}/exec` | a session in the zone's container, see [`enter`] |
 //! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is |
 //! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
 //!
 //! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
 
 use serde::{Deserialize, Serialize};
+
+pub mod enter;
 
 pub const PATH_STATUS: &str = "/v1/status";
 pub const PATH_UP: &str = "/v1/up";

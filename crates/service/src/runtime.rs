@@ -20,6 +20,7 @@ use sekimore_vm_vmm::{Verified, VmSpec};
 use crate::config::{VMS, WIRES};
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
+use crate::sock::Stream;
 use crate::state::{next, Event};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +49,10 @@ pub trait Api: Send + Sync {
     /// running, so it needs them up.
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
         Err(ApiError::Failed(format!("restart {vm}: not supported")))
+    }
+    /// A new connection to the zone VM's control port, for a session ([`crate::enter`]).
+    fn open_zone(&self) -> Result<Stream, ApiError> {
+        Err(ApiError::Failed("no zone VM".into()))
     }
     /// Passes one request on to sekimore-gw's API in the running gw VM.
     fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
@@ -619,6 +624,16 @@ impl<H: Host> Api for Service<H> {
         drop(release);
         r.map(|_| self.status())
             .map_err(|(_, e)| ApiError::Failed(e))
+    }
+
+    fn open_zone(&self) -> Result<Stream, ApiError> {
+        let zone = |v: &Vm| v.name == "zone" && v.state == VmState::Running;
+        if !self.lock().vms.iter().any(zone) {
+            return Err(ApiError::Busy(
+                "the zone VM does not run: sekimore-vm up starts it".into(),
+            ));
+        }
+        self.host.open("zone").map_err(ApiError::Failed)
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {

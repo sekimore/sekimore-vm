@@ -64,6 +64,8 @@ WA="python3 $GUEST/wire-attack.py"   # in the gw VM; the zone's side is zone.sh 
 . "$HERE/lib.sh"
 # shellcheck source=SCRIPTDIR/boot.sh
 . "$HERE/boot.sh"
+# shellcheck source=SCRIPTDIR/enter.sh
+. "$HERE/enter.sh"
 
 oneline() { tr -d '\r' | tr '\n' ',' | sed 's/,$//; s/,/, /g'; }
 verdict_of() { if [ "$1" = 0 ]; then echo PASS; else echo FAIL; fi; }
@@ -157,6 +159,7 @@ printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$GW_COMMIT" "$(pin_get 
 recipe() {
   _x="$(sha256 "$SPIKE/guest/provision.sh") $(sha256 "$REPO/image/$1/provision.sh") $(vm_wires "$1") mtu $WIRE_MTU disk $(vm_disk_gb "$1")"
   [ "$1" = gw ] && _x="$_x $(sha256 "$GW_YML") $(sha256 "$PIN_ENV") $(sha256 "$REPO/image/gw/boot.sh")"
+  [ "$1" = zone ] && _x="$_x $(agent_hash)"
   echo "$_x"
 }
 TODO=
@@ -181,7 +184,7 @@ start_image() {
       push_file "$_s" "$GW_YML" $_dir/gateway.yml 0644
       push_file "$_s" "$PIN_ENV" $_dir/pin.env 0644
       push_file "$_s" "$REPO/image/gw/boot.sh" $_dir/boot.sh 0755
-    fi)
+    else push_agent "$_s"; fi)
   [ -z "$_e" ] || { echo "$_e"; return; }
   _e=$(prov_ex "$1" "systemd-run --quiet --collect --unit=sekivm-image bash $_dir/provision.sh" 20) || echo "systemd-run: $_e"
 }
@@ -492,6 +495,8 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
   restart.unconfined restart.no-seccomp restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
 
+enter_rows
+
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
 
 _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])")
@@ -514,9 +519,11 @@ row zones.reboot "$(verdict_of $?)" "down and up: containers $_rd, sandbox $_h, 
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
 _n=$(echo $_b | wc -w | tr -d ' ')
+enter_open
 _r=$(svm down); _c=$?
 _l=$(wait_gone 30 $_b)
 # the daemon, two vfkit, gvproxy and their guards at least: fewer means the process match is broken
 [ $_c = 0 ] && [ -z "$_l" ] && [ "$_n" -ge 7 ]
 row down "$(verdict_of $?)" "down exit $_c; $_n processes before (daemon, guards, vfkit, gvproxy), left: ${_l:-none}"
+enter_closed
 finish 0

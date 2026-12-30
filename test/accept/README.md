@@ -152,6 +152,15 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on |
 | `gw.kernel` | INFO, when the image is built: its kernel, and the base image's |
 | `gw.boot`, `gw.boot.held` | the gw VM runs the image's kernel, booted directly, by the status and by the guest itself, with its modules on the disk; the two files cannot be written, renamed or deleted while it runs |
+| `enter.exec.sandbox`, `enter.exec.trusted` | `exec` runs in the container it names, as `dev` in `/work` with the docker group; stdout and stderr apart, the exit code comes back |
+| `enter.exec.bytes`, `enter.exec.arguments`, `enter.exec.codes` | 8 MiB of every byte value through `cat` and back unchanged; arguments with spaces, quotes, `$`, `*`, a newline and a leading dash arrive as given; exit 0, 255, 137 (killed) and 127 (no such program) |
+| `enter.exec.root` | `--root` is uid 0 of the container only, another uid in the zone VM |
+| `enter.exec.killed`, `enter.shell.closed` | the client killed, or its window closed: the program in the container ends too, also one that ignores the hang-up |
+| `enter.way-in` | what a session shows sandbox: three streams, nothing of the host's environment, no socket and no process of the way in; the same lists taken in the VM do show them (the control) |
+| `enter.shell` | in a pseudo console: a login shell with the window's size, a new size, Ctrl-C (also in a flood of output), the exit code; the title and the clipboard are dropped, and `exec --raw` shows them (the control) |
+| `enter.shell.paste` | 200 kB at once arrive unchanged; a program that does not read them still ends with its window |
+| `enter.down` | `down` while a command runs in sandbox: the client ends with 125 and says why |
+| `enter.time` | INFO: `exec sandbox -- true` from start to end |
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
 | `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |
 | `gw.boot.no-modules` | a disk without the kernel's modules: `restart gw` fails at once, the console says why; it boots again with the modules back |
