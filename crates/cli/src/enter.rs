@@ -208,8 +208,8 @@ impl Window {
     }
 }
 
-/// Runs until the command ends, with `input` or our own stdin for its stdin and its stdout for `out`. The threads for stdin and the size end
-/// with the process.
+/// Runs until the command ends, with `input` or our own stdin for its stdin and its stdout for `out`.
+/// The threads for stdin and the size end with the process.
 pub fn session(
     mut conn: Stream,
     shell: bool,

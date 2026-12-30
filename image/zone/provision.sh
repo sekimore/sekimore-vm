@@ -561,8 +561,8 @@ flock -n 8 || { echo "ERROR: a build of $c runs already" >&2; exit 1; }
 # whoever reads the output may go: the build ends by --cancel, not by that
 trap '' PIPE
 exec 3>&1
-echo $$ > "$d/owner"
 rm -f "$d/cancel" "$d/full" "$d/pid" "$d/log.old"; : > "$d/log"
+echo $$ > "$d/owner"
 id='' t0=$(date +%s)
 state() { echo "$*" > "$d/state.new"; mv "$d/state.new" "$d/state"; }
 fail() { state "FAIL $id $*"; echo "ERROR: $*" >&2 || :; trap - EXIT; exit 1; }
@@ -601,10 +601,11 @@ set +e
 # a container whose pool is full may not start again: a build is stopped before that
 while sleep 3; do [ "$(free)" -ge $KEEP_MIB ] || { touch "$d/full"; kill -TERM "$(cat "$d/pid")"; break; }; done >/dev/null 2>&1 3>&- 8>&- & guard=$!
 # its own process group ends with it: incus exec passes the signal on, docker then stops the build
-{ timeout -k 30 "$SECS" incus exec "$c" -T --cwd / --env DOCKER_BUILDKIT=1 -- docker buildx build --builder default --progress plain --tag "$tag" "${args[@]}" - < "$d/Dockerfile" 2>&1 & echo $! > "$d/pid"; wait $!; echo $? > "$d/rc"; } | { if [ -n "$live" ]; then tee -p -a /dev/fd/3; else cat; fi; } | keep
+{ timeout -k 30 "$SECS" incus exec "$c" -T --cwd / --env DOCKER_BUILDKIT=1 -- docker buildx build --builder default --progress plain --tag "$tag" "${args[@]}" - < "$d/Dockerfile" 2>&1 & echo $! > "$d/pid"; [ ! -e "$d/cancel" ] || kill -TERM $!; wait $!; echo $? > "$d/rc"; } | { if [ -n "$live" ]; then tee -p -a /dev/fd/3; else cat; fi; } | keep
 rc=$(cat "$d/rc"); rm -f "$d/pid"; kill $guard 2>/dev/null; wait $guard 2>/dev/null
 set -e
-if [ -e "$d/cancel" ]; then fail "cancelled after $(($(date +%s) - t0)) s"; fi
+uncancelled() { [ ! -e "$d/cancel" ] || fail "cancelled after $(($(date +%s) - t0)) s"; }
+uncancelled
 if [ -e "$d/full" ] && [ "$rc" != 0 ]; then
   inside docker builder prune -f </dev/null >/dev/null 2>&1 || :
   fail "stopped: less than $KEEP_MIB MiB were free in $c's pool; $(free) MiB are after deleting what the build left"
@@ -636,9 +637,12 @@ need=$(jq -r '.[0].Size | if type == "number" and . >= 0 and . < 1e15 then . / 1
 [ "$need" -le "$most" ] || fail "the image has $need MiB, and the root of $c may hold $most"
 [ $((free - need)) -ge $KEEP_MIB ] || fail "the image has $need MiB and $free are free in $c's pool, of which $KEEP_MIB have to stay"
 
+uncancelled
 ct=$(inside docker create "$tag" x </dev/null 2>"$s/err" | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
 o=$(inside docker export "$ct" </dev/null 2>"$s/err" | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
 inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :
+[ ! -e "$d/cancel" ] || incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
+uncancelled
 # the image before this one has no name any more
 [ -z "$old" ] || [ "$old" = "$(jq -r '.[0].Id' "$s/image")" ] || inside docker image rm "$old" </dev/null >/dev/null 2>&1 || :
 trap - EXIT; rm -rf "${s:?}"
