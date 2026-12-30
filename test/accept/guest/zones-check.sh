@@ -441,7 +441,7 @@ check_full() {
   was=$(eth0_is $S); tp=$(cpid $T); $ps $S close >/dev/null 2>&1; echo kept | cx $S sh -c 'cat > /root/kept'
   sv=256; if [ "$2" = pool ]; then sv=$(subvol $S); err="No space"; else cx $S mkdir -p /var/tmp/sv </dev/null; err="quota"; fi
   o=$(fill $S /var/tmp/sv/fill 9216)
-  small() { cx $S timeout 300 python3 -c 'import os, sys
+  small() { cx $S timeout "${2:-300}" python3 -c 'import os, sys
 n = 0
 try:
     while True:
@@ -488,7 +488,7 @@ except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null
     # what the files before left, packed: else this pool takes far more small files, and less data
     btrfs balance start -musage=50 -dusage=50 /var/lib/incus/storage-pools/$S >/dev/null 2>&1
     o3=$(fill $S /var/tmp/sv/fill 9216); cx $S sh -c 'truncate -s -100M /var/tmp/sv/fill; sync' </dev/null; $ps $S open >/dev/null 2>&1
-    n3=$(small u); g3=$(mib $S /var/tmp/sv/fill); pn=$($ps $S close 2>&1); rn=$?
+    n3=$(small u 900); g3=$(mib $S /var/tmp/sv/fill); pn=$($ps $S close 2>&1); rn=$?
     cx $S sh -c 'cd /var/tmp/sv && find . -name "u*" -delete; sync' </dev/null; pf=$($ps $S close 2>&1); rf=$?; again=$(restarts_and_writes); bn=$(bounds)
     [[ $o3 == *"$err"* ]] && [[ $n3 == *"$err"* ]] && [ $rn = 1 ] && [ $rf = 0 ] && [ "$bn" = "$bounds0" ] && [ "$again" = "$fine" ] && [ "$(mib $S /var/tmp/sv/fill)" = "$g3" ]
     row "$step.close-given-back" $? "$S holds $g3 MiB of data and filled what was lent with small files ($n3): close is refused ($pn). With only these deleted it succeeds: $pf; $S restarts, is on its wire and makes 200 new files, its data whole" "data '$o3' $g3 MiB, now $(mib $S /var/tmp/sv/fill); '$n3'; close $rn (want 1), $pn; after the small files are deleted: $rf (want 0), $pf; bounds '$bn' (before '$bounds0'); '$again'"
