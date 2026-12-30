@@ -10,8 +10,18 @@ use unicode_normalization::UnicodeNormalization;
 pub const PATH_MAX: usize = 1000;
 /// Our own files while they are being written or replaced. Never synced, on either side.
 pub const TMP_PREFIX: &str = ".sekimore-sync-";
-/// Never synced, on either side, at any depth, however it is spelled.
-pub const DEFAULT_EXCLUDE: [&str; 3] = [".git", "node_modules", ".DS_Store"];
+/// Never synced, on either side, at any depth, however it is spelled: repositories, whose settings
+/// and hooks make the host's own tools run commands, and what builds make.
+pub const DEFAULT_EXCLUDE: [&str; 8] = [
+    ".git",
+    ".hg",
+    ".jj",
+    "node_modules",
+    "target",
+    "dist",
+    ".venv",
+    ".DS_Store",
+];
 
 const WINDOWS_BAD: &str = "<>:\"\\|?*";
 
@@ -26,6 +36,9 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
     if name.chars().any(char::is_control) {
         return Some("control-char");
     }
+    if name.chars().any(bidi) {
+        return Some("bidi-char");
+    }
     if name.contains(|c| WINDOWS_BAD.contains(c)) || name.ends_with(['.', ' ']) || device(name) {
         return Some("windows-name");
     }
@@ -33,6 +46,11 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
         return Some("windows-short-name");
     }
     None
+}
+
+/// Changes the direction of what follows: a name that ends in `exe` can look like one in `pdf`.
+fn bidi(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// `NUL`, `com1.txt`, `CONIN$`: devices on Windows, whatever follows the first dot.
@@ -190,6 +208,9 @@ mod tests {
             ("a\0", "invalid-name"),
             ("a\x1b[2J", "control-char"),
             ("a\u{85}", "control-char"),
+            ("invoice\u{202e}fdp.exe", "bidi-char"),
+            ("a\u{2066}b", "bidi-char"),
+            ("a\u{200f}", "bidi-char"),
             ("a:b", "windows-name"),
             ("a\\b", "windows-name"),
             ("a.", "windows-name"),
@@ -220,6 +241,9 @@ mod tests {
             "ü",
             "a b",
             "nul_",
+            // right to left by itself, and the joiners some scripts and emoji need
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}.txt",
+            "\u{646}\u{645}\u{6cc}\u{200c}\u{62e}",
         ] {
             assert_eq!(name_problem(n), None, "{n:?}");
         }
@@ -267,6 +291,8 @@ mod tests {
             "._x",
             ".sekimore-sync-tmp-1",
             ".DS_store",
+            ".HG",
+            "Target",
         ] {
             assert!(e.name(n), "{n:?}");
         }

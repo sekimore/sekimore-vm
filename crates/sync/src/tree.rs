@@ -21,6 +21,10 @@ use crate::names::{fold, path_problem, split, Exclude, TMP_PREFIX};
 use crate::os::{self, Dir, Kind, Meta};
 use crate::watch::{Dirty, Watch};
 
+/// A program that has a file mapped into its memory changes the times with its first write only,
+/// and gives no notice of those that follow until the system has written the pages back (Linux: 30
+/// seconds, and up to 5 more). Contents read before that are read once more after it.
+const MAPPED: Duration = Duration::from_secs(60);
 /// Directories a walk keeps open; deeper ones are opened again from the top.
 const OPEN_DIRS: usize = 32;
 pub(crate) const CHUNK: usize = 256 * 1024;
@@ -65,9 +69,18 @@ pub struct Delta {
 struct Found {
     entries: BTreeMap<String, Rec>,
     odd: Vec<(String, String)>,
-    hashes: HashMap<String, (Meta, Sha)>,
+    hashes: HashMap<String, Hashed>,
     /// Which directory each one is.
     dirs: HashMap<String, (u64, u64)>,
+}
+
+/// The contents of one version of a file.
+#[derive(Clone, Copy)]
+struct Hashed {
+    meta: Meta,
+    sha: Sha,
+    /// Read when no write through memory to that version could still come.
+    late: bool,
 }
 
 /// A complete file under a temporary name, next to where it will go.
@@ -96,13 +109,17 @@ pub struct Tree {
     pub history: History,
     /// Whose version a file is that a cut run left on its way into the history.
     pub leftovers: By,
+    /// After this a file's times are believed: [`MAPPED`].
+    pub mapped: Duration,
+    /// The scan under way is one of everything.
+    full: bool,
     pruned: Instant,
     /// The last scan: every name, and those that cannot be on a host, as they may be shown, with
     /// why. The latter are not looked into.
     entries: BTreeMap<String, Rec>,
     odd: Vec<(String, String)>,
     /// The sha256 of every file of it, for as long as the file stays the same version.
-    hashes: HashMap<String, (Meta, Sha)>,
+    hashes: HashMap<String, Hashed>,
     dirs: HashMap<String, (u64, u64)>,
     /// Directories to look at again whether or not there is a notice: changed by this side, or
     /// with something in them that could not be read.
@@ -144,6 +161,8 @@ impl Tree {
             top: Dir::open_path(folder)?,
             history: History::open(history)?,
             leftovers: By::Host,
+            mapped: MAPPED,
+            full: false,
             pruned: Instant::now(),
             entries: BTreeMap::new(),
             odd: Vec::new(),
@@ -238,6 +257,7 @@ impl Tree {
         self.parent = None;
         // taken before anything is looked at: what changes from here on is noted for the next one
         let dirty = watch.take();
+        self.full = full;
         let r = if full || self.stale || dirty.all || !watch.ok() {
             self.stale = true;
             self.scan_all(exclude, limits, watch, tick)
@@ -545,20 +565,23 @@ impl Tree {
                 Kind::Link => Rec::plain(RecKind::Link),
                 Kind::Other => Rec::plain(RecKind::Other),
                 Kind::File => {
+                    let late = self.is_old(&m);
                     let known = self
                         .hashes
                         .get(&path)
-                        .filter(|(v, _)| *v == m)
-                        .map(|(_, s)| *s);
+                        .filter(|h| h.meta == m && (h.late || !late || !self.full))
+                        .copied();
+                    let late = known.map_or(late, |h| h.late);
                     let sha = match known {
-                        Some(s) => Ok(Some(s)),
+                        Some(h) => Ok(Some(h.sha)),
                         None if m.size > limits.file => Ok(None),
                         None => hash(dir, &name, &m, tick),
                     };
                     match sha {
                         Ok(sha) => {
-                            if let Some(s) = sha {
-                                out.hashes.insert(path.clone(), (m, s));
+                            if let Some(sha) = sha {
+                                out.hashes
+                                    .insert(path.clone(), Hashed { meta: m, sha, late });
                             }
                             Rec {
                                 kind: RecKind::File,
@@ -579,6 +602,12 @@ impl Tree {
             out.entries.insert(path, rec);
         }
         Ok(todo)
+    }
+
+    fn is_old(&self, m: &Meta) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.unwrap_or_default().as_nanos() as i64;
+        now.saturating_sub(m.mtime.max(m.ctime)) > self.mapped.as_nanos() as i64
     }
 
     /// Only a run that was cut leaves one: no write is under way during a scan.
@@ -615,7 +644,7 @@ impl Tree {
             Kind::Dir => Ok(Some((Key::Dir, m))),
             Kind::File => {
                 let sha = match self.hashes.get(path) {
-                    Some((v, s)) if *v == m => *s,
+                    Some(h) if h.meta == m => h.sha,
                     _ => hash(dir, name, &m, &mut || Ok(()))?
                         .ok_or(Fail::Changed("it is being written"))?,
                 };
@@ -768,7 +797,9 @@ impl Tree {
         }
         if let (Ok(Some(m)), Key::File(sha, _)) = (s.dir.stat(&name), s.key) {
             if m.same_but_name(&written) {
-                self.hashes.insert(s.path.clone(), (m, sha));
+                let late = false;
+                self.hashes
+                    .insert(s.path.clone(), Hashed { meta: m, sha, late });
             }
         }
         self.unsynced

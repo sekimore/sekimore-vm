@@ -91,6 +91,68 @@ fn killed_at_any_moment() {
     }
 }
 
+/// One person edits the same files again and again, each file on one side only, while the process
+/// is killed again and again. That is never a conflict, and the newest version keeps the name.
+#[test]
+fn edits_on_one_side_never_conflict() {
+    let mut p = Pair::new(opts());
+    let (files, edited) = (100, 60);
+    for i in 0..files {
+        p.write("host", &format!("h/{i}"), "0");
+        p.write("vm", &format!("v/{i}"), "0");
+    }
+    p.start();
+    p.settle();
+    p.stop();
+    let dir = p.dir.to_path_buf();
+    let kills = 60;
+    // where the kills hit: files that arrived on the other side
+    let mut arrived = 0;
+    for round in 1..=kills {
+        let edit = || {
+            for i in 0..edited {
+                p.write("host", &format!("h/{i}"), &format!("{round}:{i}"));
+                p.write("vm", &format!("v/{i}"), &format!("{round}:{i}"));
+            }
+        };
+        // before the start, or while it runs
+        if round % 2 == 0 {
+            edit();
+        }
+        let mut c = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child"])
+            .env(CHILD, &dir)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        if round % 2 == 1 {
+            std::thread::sleep(Duration::from_millis(100));
+            edit();
+        }
+        std::thread::sleep(Duration::from_millis(150 + round * 5));
+        c.kill().unwrap();
+        c.wait().unwrap();
+        arrived += (0..edited)
+            .filter(|i| p.read("vm", &format!("h/{i}")) == format!("{round}:{i}"))
+            .count();
+    }
+    assert!(arrived > 0, "every kill came too early to show anything");
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!(
+        (s.question, s.conflict_count),
+        (None, 0),
+        "{:?}",
+        s.conflicts
+    );
+    for i in 0..edited {
+        for f in [format!("h/{i}"), format!("v/{i}")] {
+            assert_eq!(p.read("host", &f), format!("{kills}:{i}"), "{f}");
+        }
+    }
+}
+
 /// `SEKIMORE_SYNC_TEST_SMALL_DISK`: a directory on a file system of a few MiB (small-disk-test.sh).
 #[cfg(unix)]
 #[test]
@@ -133,6 +195,15 @@ fn a_full_disk_on_either_side() {
         // room again: the rest follows by itself
         for i in 5..40 {
             std::fs::remove_file(p.path(far, &format!("d/{i:02}"))).unwrap();
+        }
+        // some of them had arrived: most of the project goes, and that is asked about
+        let s = p.until("asked, or done", |s| {
+            s.question.is_some() || s.state == sekimore_vm_sync::host::State::Synced
+        });
+        if let Some(q) = s.question {
+            let _ = p
+                .handle
+                .answer(&q.id, sekimore_vm_sync::host::Answer::Apply);
         }
         let s = p.settle();
         p.same();
