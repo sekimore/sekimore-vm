@@ -3,12 +3,13 @@
 # zone VM image with Incus, on Apple silicon. The rows are accept-gw.ps1's (Windows), named alike;
 # a row that has no counterpart here is INFO and says why.
 #
-#   bash test/accept/accept-gw.sh [--reprovision] [--images-only] [--remove-disks] [--work DIR] [--results DIR]
+#   bash test/accept/accept-gw.sh [--reprovision] [--redo-changed] [--images-only] [--remove-disks] [--work DIR] [--results DIR]
 #
 # The images are made by the same scripts as on Windows (image/gw/provision.sh and boot.sh,
 # image/zone/provision.sh), in Debian's arm64 image, by the pinned vfkit. Its own disks (vm-gw/ in
 # the work folder), so slice 1b's stay as they are; --remove-disks removes them at the end. --images-only
-# stops when they are made.
+# stops when they are made. A finished zone disk whose recipe has changed is redone only with
+# --reprovision, or with --redo-changed, which is for a runner: nobody works in its zones.
 # The environment variables are accept.sh's, and RESTART_ROUNDS (3). See README.md.
 #
 # macOS bash 3.2 and BSD tools. Needs python3.
@@ -18,6 +19,7 @@
 set -u
 
 REPROVISION=0
+REDO_CHANGED=0
 REMOVE_DISKS=0
 IMAGES_ONLY=0
 WORK=${WORK:-$HOME/.sekimore-vm-accept}
@@ -26,11 +28,12 @@ RESULTS=$HERE/results
 while [ $# -gt 0 ]; do
   case $1 in
     --reprovision) REPROVISION=1 ;;
+    --redo-changed) REDO_CHANGED=1 ;;
     --images-only) IMAGES_ONLY=1 ;;
     --remove-disks) REMOVE_DISKS=1 ;;
     --work) WORK=$2; shift ;;
     --results) RESULTS=$2; shift ;;
-    *) echo "usage: accept-gw.sh [--reprovision] [--images-only] [--remove-disks] [--work DIR] [--results DIR]" >&2; exit 2 ;;
+    *) echo "usage: accept-gw.sh [--reprovision] [--redo-changed] [--images-only] [--remove-disks] [--work DIR] [--results DIR]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -173,6 +176,14 @@ recipe() {
   [ "$1" = zone ] && _x="$_x $(agent_hash)"
   echo "$_x"
 }
+# A person's work is on the zone's disk (Issue #148): a finished one is not deleted unasked.
+keep_zone() {
+  d=$DISKS/zone
+  [ "$REPROVISION$REDO_CHANGED" = 00 ] && [ -f "$d/provisioned.ok" ] && [ -f "$d/disk.raw" ] || return 0
+  [ "$(cat "$d/recipe.txt" 2>/dev/null)" != "$(recipe zone)" ] || return 0
+  die "no disk was changed: this sekimore-vm makes the zone VM's disk anew, and that deletes everything in the zone (/work, tools, sign-ins): $d/disk.raw. Take out what you want to keep, then run again with --reprovision; or go back to the sekimore-vm you had"
+}
+keep_zone
 TODO=
 for vm in $VMS; do
   d=$DISKS/$vm
@@ -509,8 +520,8 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
 zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
-  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back \
-  restart.unconfined restart.no-seccomp restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
+  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.devices container.setuid escape.devices escape.devices.both escape.devices.docker container.docker \
+  restart.unconfined restart.no-seccomp restart.no-devices restart.bad-devices restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
 
 enter_rows
