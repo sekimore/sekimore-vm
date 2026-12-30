@@ -121,6 +121,17 @@ pub struct DaemonInfo {
     /// The VMM and its pinned version, e.g. `openvmm <commit>` or `vfkit v0.6.4 <commit>`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vmm: String,
+    /// Signatures of git with the person's ssh-agent.
+    #[serde(default)]
+    pub signing: Signing,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signing {
+    pub on: bool,
+    /// Why it is off or, while it is on, why no signature is given now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

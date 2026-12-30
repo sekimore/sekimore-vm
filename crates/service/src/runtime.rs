@@ -7,7 +7,7 @@
 //! after a poweroff or a crash) while the other VM and the relays keep running.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
@@ -20,6 +20,7 @@ use sekimore_vm_vmm::{Verified, VmSpec};
 use crate::config::{VMS, WIRES};
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
+use crate::signing::Signing;
 use crate::sizes;
 use crate::sock::Stream;
 use crate::state::{next, Event};
@@ -64,6 +65,10 @@ pub trait Api: Send + Sync {
     /// A new connection to the zone VM's control port, for a session ([`crate::enter`]).
     fn open_zone(&self) -> Result<Stream, ApiError> {
         Err(ApiError::Failed("no zone VM".into()))
+    }
+    /// The same for the gw VM, for the stream of signatures ([`crate::signing`]).
+    fn open_gw(&self) -> Result<Stream, ApiError> {
+        Err(ApiError::Failed("no gw VM".into()))
     }
     /// Passes one request on to sekimore-gw's API in the running gw VM.
     fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
@@ -197,6 +202,7 @@ pub struct Service<H: Host> {
     inner: Mutex<Inner>,
     exit: AtomicBool,
     info: DaemonInfo,
+    signing: Arc<Signing>,
 }
 
 impl<H: Host> Service<H> {
@@ -216,6 +222,7 @@ impl<H: Host> Service<H> {
             version: env!("CARGO_PKG_VERSION").into(),
             openvmm_commit: host.vmm_commit(),
             vmm: host.vmm_describe(),
+            signing: Default::default(),
         };
         Service {
             host,
@@ -230,7 +237,14 @@ impl<H: Host> Service<H> {
             }),
             exit: AtomicBool::new(false),
             info,
+            signing: Arc::default(),
         }
+    }
+
+    /// What `status` says of signatures.
+    pub fn with_signing(mut self, signing: Arc<Signing>) -> Self {
+        self.signing = signing;
+        self
     }
 
     /// `down` finished: the daemon should exit once it has answered.
@@ -617,6 +631,16 @@ impl<H: Host> Service<H> {
         Ok(forced)
     }
 
+    fn open(&self, vm: &str) -> Result<Stream, ApiError> {
+        let up = |v: &Vm| v.name == vm && v.state == VmState::Running;
+        if !self.lock().vms.iter().any(up) {
+            return Err(ApiError::Busy(format!(
+                "the {vm} VM does not run: sekimore-vm up starts it"
+            )));
+        }
+        self.host.open(vm).map_err(ApiError::Failed)
+    }
+
     /// Waits until every VMM has exited, or `d`.
     fn wait_exit(&self, d: Duration) {
         let end = Instant::now() + d;
@@ -707,7 +731,10 @@ impl<H: Host> Api for Service<H> {
             .collect();
         let (sizes, notes) = self.sizes_now();
         Status {
-            daemon: Some(self.info.clone()),
+            daemon: Some(DaemonInfo {
+                signing: self.signing.status(),
+                ..self.info.clone()
+            }),
             vms,
             wires,
             sizes,
@@ -793,13 +820,11 @@ impl<H: Host> Api for Service<H> {
     }
 
     fn open_zone(&self) -> Result<Stream, ApiError> {
-        let zone = |v: &Vm| v.name == "zone" && v.state == VmState::Running;
-        if !self.lock().vms.iter().any(zone) {
-            return Err(ApiError::Busy(
-                "the zone VM does not run: sekimore-vm up starts it".into(),
-            ));
-        }
-        self.host.open("zone").map_err(ApiError::Failed)
+        self.open("zone")
+    }
+
+    fn open_gw(&self) -> Result<Stream, ApiError> {
+        self.open("gw")
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
