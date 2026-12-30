@@ -5,6 +5,7 @@
 //! reaches a port of the host. ssh itself says what it would use (`ssh -G`). Each difference from
 //! our file alone counts, unless it is known to do no harm: an option we do not know is refused.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -96,34 +97,51 @@ fn other_kind_of_key(line: &str) -> bool {
     public.push(".pub");
     [Path::new(&public), &f]
         .iter()
-        .all(|f| match std::fs::read(f) {
-            Ok(b) => is_other_kind(&b),
+        .all(|f| match std::fs::metadata(f) {
+            // not a pipe: opening one waits
+            Ok(m) => m.is_file() && is_other_kind(f).unwrap_or(false),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         })
 }
 
 /// Of a public key or a private one; one of OpenSSH's has its kind in the clear, with a passphrase
-/// too.
-fn is_other_kind(file: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(file);
-    let mut lines = text.trim_start().lines();
-    let first = lines.next().unwrap_or_default().trim_end();
-    let inside = match first {
-        "-----BEGIN RSA PRIVATE KEY-----" | "-----BEGIN DSA PRIVATE KEY-----" => return true,
-        "-----BEGIN OPENSSH PRIVATE KEY-----" => {
-            let b: String = lines
-                .take_while(|l| !l.starts_with('-'))
-                .map(str::trim)
-                .collect();
-            base64::engine::general_purpose::STANDARD
-                .decode(b)
-                .unwrap_or_default()
-        }
-        _ => first.as_bytes().to_vec(),
-    };
-    let has = |kind: &str| inside.windows(kind.len()).any(|w| w == kind.as_bytes());
+/// too. No more is read than that takes: what follows in a key without a passphrase is the secret.
+fn is_other_kind(file: &Path) -> std::io::Result<bool> {
+    // the first line, and 66 to 69 bytes in base64: without a cipher the kind ends at byte 66 at the
+    // latest, and the secret of the shortest key begins after byte 98
+    const CLEAR: u64 = 132;
+    // with a cipher its name and salt come before the kind
+    const SEALED: u64 = 512;
+    let mut f = std::fs::File::open(file)?;
+    let mut b = Vec::new();
+    f.by_ref().take(CLEAR).read_to_end(&mut b)?;
     let others = ["ssh-", "sk-", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384"];
-    !has(super::KEY_TYPE) && others.iter().any(|k| has(k))
+    if b.starts_with(b"-----BEGIN RSA PRIVATE KEY") || b.starts_with(b"-----BEGIN DSA PRIVATE KEY")
+    {
+        return Ok(true);
+    }
+    if !b.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
+        let t = String::from_utf8_lossy(&b);
+        return Ok(others.iter().any(|k| t.trim_start().starts_with(k)));
+    }
+    const MAGIC: &[u8] = b"openssh-key-v1\0";
+    // after the magic, which has an "ssh-" too
+    let decoded = |b: &[u8]| {
+        let t = String::from_utf8_lossy(b);
+        let lines = t.lines().skip(1).take_while(|l| !l.starts_with('-'));
+        let t: String = lines.map(str::trim).collect();
+        let whole = t.get(..t.len() / 4 * 4).unwrap_or_default();
+        let b = base64::engine::general_purpose::STANDARD.decode(whole);
+        let b = b.unwrap_or_default();
+        b.strip_prefix(MAGIC).unwrap_or_default().to_vec()
+    };
+    let mut inside = decoded(&b);
+    if !inside.starts_with(b"\0\0\0\x04none") {
+        f.take(SEALED - CLEAR).read_to_end(&mut b)?;
+        inside = decoded(&b);
+    }
+    let has = |kind: &str| inside.windows(kind.len()).any(|w| w == kind.as_bytes());
+    Ok(!has(super::KEY_TYPE) && others.iter().any(|k| has(k)))
 }
 
 /// What `all` has that `ours` has not. `None` when our host is not in `all` at all.
@@ -412,7 +430,7 @@ mod tests {
         assert_eq!(of("b.pub"), Some(vec![line("b.pub")]));
         // without a .pub file
         let private = |kind: &str| {
-            let b = [b"openssh-key-v1\0\0\0\0\x04none\0\0\0", kind.as_bytes()].concat();
+            let b = [b"openssh-key-v1\0\0\0\0\x04none\0\0\0\x04none\0\0\0\0\0\0\0\x01\0\0\0\x33\0\0\0\x0b", kind.as_bytes()].concat();
             let b = base64::engine::general_purpose::STANDARD.encode(b);
             let (x, y) = b.split_at(30);
             format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{x}\n{y}\n-----END OPENSSH PRIVATE KEY-----\n")
@@ -423,6 +441,40 @@ mod tests {
         std::fs::write(d.join("f"), "-----BEGIN RSA PRIVATE KEY-----\n").unwrap();
         assert_eq!(of("c"), Some(vec![]));
         assert_eq!(of("f"), Some(vec![]));
+        // keys as ssh-keygen writes them
+        for (n, args) in [
+            ("g", ["-t", "ed25519", "-N", ""]),
+            ("h", ["-t", "ed25519", "-N", "secret"]),
+            ("i", ["-t", "ecdsa", "-N", "secret"]),
+            ("j", ["-t", "rsa", "-N", ""]),
+        ] {
+            let mut c = Command::new("ssh-keygen");
+            c.args(["-q", "-C", "", "-f"]).arg(d.join(n)).args(args);
+            assert!(c.stdin(Stdio::null()).status().unwrap().success());
+            std::fs::remove_file(d.join(format!("{n}.pub"))).unwrap();
+            assert_eq!(of(n), Some(vec![]), "{n}");
+        }
+        for (n, pass) in [("k", ""), ("l", "secret")] {
+            let mut c = Command::new("ssh-keygen");
+            c.args(["-q", "-C", "", "-t", "ecdsa", "-b", "521", "-N", pass, "-f"]);
+            assert!(c
+                .arg(d.join(n))
+                .stdin(Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+            std::fs::remove_file(d.join(format!("{n}.pub"))).unwrap();
+            assert_eq!(of(n), Some(vec![line(n)]), "{n}");
+        }
+        // not a file
+        std::fs::create_dir(d.join("m")).unwrap();
+        assert_eq!(of("m"), Some(vec![line("m")]));
+        #[cfg(unix)]
+        {
+            let made = Command::new("mkfifo").arg(d.join("n")).status().unwrap();
+            assert!(made.success());
+            assert_eq!(of("n"), Some(vec![line("n")]));
+        }
         for unknown in ["d", "e", "%u", "${USER}"] {
             assert_eq!(of(unknown), Some(vec![line(unknown)]));
         }

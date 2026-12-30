@@ -336,6 +336,53 @@ fn ssh_set_up(home: &std::path::Path, more: &str) -> Result<(), String> {
     std::fs::write(&own, format!("{line}\n{more}\n")).map_err(|e| e.to_string())
 }
 
+/// What the check refused, for a public log: the file is of a person's computer, so nothing but the
+/// names of options is said, and how many lines there were besides.
+fn options(err: &str) -> String {
+    let (mut names, mut others, mut in_list) = (Vec::new(), 0, false);
+    for l in err.lines().map(str::trim_end) {
+        if l.starts_with("sekimore-vm: ") && l.contains(" changes the connection to ") {
+            in_list = true;
+            continue;
+        }
+        in_list &= !l.starts_with("Put the Include line");
+        let word = l.strip_prefix("  ").and_then(|l| l.split(' ').next());
+        match word {
+            Some(w)
+                if in_list
+                    && !w.is_empty()
+                    && (w == "Match" || w.bytes().all(|b| b.is_ascii_lowercase())) =>
+            {
+                names.push(w)
+            }
+            _ => others += 1,
+        }
+    }
+    format!("refused {names:?}, {others} other lines")
+}
+
+#[test]
+fn nothing_of_a_persons_files_gets_into_the_row() {
+    let refused = "sekimore-vm: ssh-proxy: the ssh configuration changes the connection to sekimore-vm.sandbox:\r\n  \
+                   sendenv ALICE_CORP\r\n  Match exec \"corp\"   (/etc/ssh/alice-corp.conf line 3)\r\n\
+                   Put the Include line first in /home/alice/c, and keep what changes it from the zones:\r\n  \
+                   Host * !sekimore-vm.*                for: Host *\r\n";
+    for (err, want) in [
+        ("", "refused [], 0 other lines"),
+        (
+            "/etc/ssh/alice-corp.conf: line 3: Bad configuration option: x\n",
+            "refused [], 1 other lines",
+        ),
+        (
+            "alice@db.corp.example is here\n  alice\n",
+            "refused [], 2 other lines",
+        ),
+        (refused, "refused [\"sendenv\", \"Match\"], 2 other lines"),
+    ] {
+        assert_eq!(options(err), want);
+    }
+}
+
 /// The configuration that this system has for everybody passes the check of its own ssh.
 fn ssh_plain(home: &std::path::Path) -> Result<String, String> {
     let system = match std::env::var("ProgramData") {
@@ -351,12 +398,13 @@ fn ssh_plain(home: &std::path::Path) -> Result<String, String> {
     );
     let o = ssh(home, &[], "sekimore-vm.sandbox", "echo in");
     ssh_set_up(home, "")?;
-    // the log is public and the file is of a person's computer: only which options it was
-    let words = o.err.lines().filter_map(|l| l.split_whitespace().next());
-    let words: Vec<&str> = words.collect();
     check(
         o.text() == "in\n" && o.code == Some(0),
-        format!("{v}, {system} there: {there}, exit {:?} {words:?}", o.code),
+        format!(
+            "{v}, {system} there: {there}, exit {:?}, {}",
+            o.code,
+            options(&o.err)
+        ),
     )
 }
 
