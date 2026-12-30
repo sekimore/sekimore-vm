@@ -292,6 +292,33 @@ fn hostile(answer: Vec<u8>) -> impl Fn(UnixStream) + Send + Sync {
         let mut b = [0u8; 4096];
         let _ = c.read(&mut b);
         let _ = c.write_all(&answer);
+        // closing with input unread would be a reset, now and then
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        let _ = std::io::copy(&mut c, &mut std::io::sink());
+    }
+}
+
+#[test]
+fn the_exit_code_arrives_when_the_command_ends_before_its_input() {
+    let mut answer = Vec::new();
+    for m in [
+        ToHost::Started,
+        ToHost::Stdout(b"first\n".to_vec()),
+        ToHost::Exit(7),
+    ] {
+        m.write(&mut answer).unwrap();
+    }
+    // closes at once, with input on its way
+    let h = Home::with("early", move |mut c: UnixStream| {
+        let mut b = [0u8; 4096];
+        let _ = c.read(&mut b);
+        let _ = c.write_all(&answer);
+    });
+    let input = vec![b'x'; 1 << 20];
+    for _ in 0..30 {
+        let o = h.run(&["exec", "sandbox", "--", "head", "-1"], &input);
+        assert_eq!(o.status.code(), Some(7), "{}", text(&o.stderr));
+        assert_eq!(text(&o.stdout), "first\n");
     }
 }
 
