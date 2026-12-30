@@ -151,6 +151,7 @@ mod tests {
         v.kernel = Some("6.12.1-cloud-arm64".into());
         v.boot = Some("direct".into());
         let mut st = Status {
+            folders: vec![],
             daemon: None,
             vms: vec![v],
             wires: vec![],
