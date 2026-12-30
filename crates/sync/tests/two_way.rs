@@ -582,13 +582,17 @@ fn edits_between_other_changes() {
         &[("a", "0"), ("b", "0"), ("d/c", "0"), ("d/e", "0")],
     );
     p.write("vm", ".git/x", "stays");
+    // elsewhere the two spellings are one file
+    let spellings = cfg!(target_os = "linux");
     for i in 1..12 {
+        let twice = spellings && i % 4 == 2;
         let v = i.to_string();
         p.write("vm", "a", &v);
         p.write("host", "d/c", &v);
         match i % 4 {
             0 => p.write("host", &format!("new{i}"), &v),
             1 => p.write("vm", &format!("n/new{i}"), &v),
+            _ if !spellings => {}
             2 => p.write("vm", "d/C", "another spelling"),
             _ => fs::remove_file(p.path("vm", "d/C")).unwrap(),
         }
@@ -599,14 +603,14 @@ fn edits_between_other_changes() {
         let s = p.settle();
         assert_eq!(
             (p.read("host", "a"), p.read("vm", "d/c")),
-            (v.clone(), if i % 4 == 2 { (i - 1).to_string() } else { v }),
+            (v.clone(), if twice { (i - 1).to_string() } else { v }),
             "{i}"
         );
         assert_eq!(p.read("host", "b"), p.read("vm", "b"));
         assert_eq!(s.conflict_count, i / 3, "{:?}", s.conflicts);
         assert_eq!(
             s.skipped_count,
-            if i % 4 == 2 { 2 } else { 0 },
+            if twice { 2 } else { 0 },
             "{:?}",
             s.skipped
         );

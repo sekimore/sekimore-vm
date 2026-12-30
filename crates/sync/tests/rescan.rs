@@ -40,6 +40,8 @@ impl Dice {
                 .into_iter()
                 .flatten()
                 .flatten()
+                // stays: next to it a look at a few places is seen to be small
+                .filter(|e| e.file_name() != "big")
                 .filter(|e| !dirs || e.file_type().is_ok_and(|t| t.is_dir()))
                 .map(|e| e.path())
                 .collect();
