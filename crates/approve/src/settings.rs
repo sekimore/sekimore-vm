@@ -10,6 +10,9 @@
 //! trusted.add = ["status.example"]
 //! trusted.remove = ["pypi.org"]
 //!
+//! [git_signing]
+//! key = "SHA256:..."                     # git in the sandbox can sign with this key of your agent
+//!
 //! [forges."ghes.example"]                # not for the gateway: who signs in there (`login`)
 //! oauth_client_id = "..."
 //! scopes = ["repo", "project", "security_events"]
@@ -18,6 +21,7 @@
 use std::io;
 use std::path::Path;
 
+use sekimore_gw_signing::Fingerprint;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize, Default)]
@@ -33,6 +37,8 @@ struct File {
     projects: std::collections::BTreeMap<String, Project>,
     #[serde(default, skip_serializing)]
     forges: std::collections::BTreeMap<String, Forge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_signing: Option<GitSigning>,
 }
 
 /// How the person signs in to a forge.
@@ -41,6 +47,27 @@ struct File {
 pub struct Forge {
     pub oauth_client_id: Option<String>,
     pub scopes: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GitSigning {
+    key: Key,
+}
+
+/// Read here, so that a mistake is reported with its line.
+#[derive(Deserialize, Serialize)]
+#[serde(try_from = "String")]
+struct Key(String);
+
+impl TryFrom<String> for Key {
+    type Error = String;
+    fn try_from(s: String) -> Result<Key, String> {
+        match Fingerprint::parse(&s) {
+            Ok(_) => Ok(Key(s)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -77,19 +104,25 @@ pub struct Settings {
     removed: std::collections::BTreeMap<String, Vec<String>>,
     /// By the forge's host.
     pub forges: std::collections::BTreeMap<String, Forge>,
+    /// The fingerprint of the key that git in a sandbox can sign with.
+    pub signing_key: Option<String>,
     /// There is a file.
     pub there: bool,
 }
 
 impl Settings {
-    /// The ceiling in a few words; that there is none is said, too.
+    /// The ceiling and the key for signatures in a few words; that there is no ceiling is said, too.
     pub fn describe(&self, file: &Path) -> String {
         let f = crate::review::safe(&file.display().to_string());
-        match (self.ceiling.len(), self.there) {
+        let mut s = match (self.ceiling.len(), self.there) {
             (0, true) => format!("no ceiling in {f}"),
             (0, false) => format!("no ceiling: {f} is not there"),
             (n, _) => format!("ceiling: {n} entries of {f}"),
+        };
+        if let Some(k) = &self.signing_key {
+            s += &format!("; git_signing: key {k}");
         }
+        s
     }
 
     /// Everything here that keeps something of `project` closed.
@@ -128,6 +161,7 @@ fn parse(text: &str, there: bool) -> Result<Settings, String> {
             .map(|(n, p)| (n, p.trusted.remove))
             .collect(),
         forges: f.forges,
+        signing_key: f.git_signing.map(|g| g.key.0),
         there,
     })
 }
@@ -177,5 +211,21 @@ mod tests {
         );
         let v: serde_json::Value = serde_json::from_slice(&s.document).unwrap();
         assert_eq!(v["ceiling"]["deny_domains"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn the_signing_key_reaches_the_gateway_only_if_there_is_one() {
+        const KEY: &str = "SHA256:eomEJOdcUphRs8qyRec1VM8LWI4HNJSgtt4BzZOoi1k";
+        let of = |t: &str| -> serde_json::Value {
+            serde_json::from_slice(&parse(t, true).unwrap().document).unwrap()
+        };
+        let v = of(&format!("[git_signing]\nkey = \"{KEY}\"\n"));
+        assert_eq!(v["git_signing"], serde_json::json!({ "key": KEY }));
+        // a gateway that does not know it would refuse the document
+        assert!(of("[ceiling]\n").get("git_signing").is_none());
+        for bad in ["key = \"SHA256:x\"", "key = 1", "keys = \"x\""] {
+            let e = parse(&format!("\n[git_signing]\n{bad}\n"), true).unwrap_err();
+            assert!(e.contains("line 3"), "{bad}: {e}");
+        }
     }
 }

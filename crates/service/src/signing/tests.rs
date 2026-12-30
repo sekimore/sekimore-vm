@@ -101,6 +101,24 @@ impl Agent {
 
 type Lines = Arc<Mutex<Vec<String>>>;
 
+/// A settings file with `text`.
+fn file(text: &str) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let p = std::env::temp_dir().join(format!("svm-signing-{}-{n}.toml", std::process::id()));
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+/// One that names the key of these tests.
+fn keyed() -> PathBuf {
+    file(&section(Fingerprint::of(&key())))
+}
+
+fn section(k: Fingerprint) -> String {
+    format!("[git_signing]\nkey = \"{k}\"\n")
+}
+
 fn signer(agent: Option<PathBuf>, answer: Duration) -> (Signer, Lines) {
     let lines = Lines::default();
     let l = lines.clone();
@@ -109,7 +127,11 @@ fn signer(agent: Option<PathBuf>, answer: Duration) -> (Signer, Lines) {
         Ok(())
     });
     let agent = super::Agent::new(agent);
-    let s = Signer::new(Fingerprint::of(&key()), agent, answer, log);
+    let settings = Settings {
+        file: Some(keyed()),
+        no_log: false,
+    };
+    let s = Signer::new(settings, agent, answer, log);
     (s, lines)
 }
 
@@ -477,7 +499,7 @@ fn status_says_why_no_signature_is_given() {
     let off = Signing::default().status();
     assert_eq!((off.on, off.why), (false, None));
 
-    let s = Signing::new(Fingerprint::of(&key()), Some(a.path.clone()));
+    let s = Signing::new(keyed(), Some(a.path.clone()));
     let why = |s: &Signing| {
         let st = s.status();
         assert!(st.on);
@@ -491,13 +513,13 @@ fn status_says_why_no_signature_is_given() {
     lock(&s.now).stopped = Some("stopped".into());
     assert_eq!(why(&s), "stopped");
 
-    let none = Signing::new(Fingerprint::of(&key()), None);
+    let none = Signing::new(keyed(), None);
     assert!(why(&none).contains("SSH_AUTH_SOCK"));
     let hangs = Agent::new(|_, _| {
         std::thread::sleep(Duration::from_secs(5));
         None
     });
-    let s = Signing::new(Fingerprint::of(&key()), Some(hangs.path.clone()));
+    let s = Signing::new(keyed(), Some(hangs.path.clone()));
     let t = Instant::now();
     assert!(why(&s).contains("in time"));
     assert!(t.elapsed() < Duration::from_secs(4));
@@ -713,4 +735,51 @@ fn a_stream_that_breaks_at_once_is_tried_less_and_less() {
     assert!(at[1] - at[0] >= Duration::from_millis(900));
     assert!(at[2] - at[1] >= Duration::from_millis(1900));
     assert_eq!(count(&lines, "ended"), 1, "{lines:?}");
+}
+
+#[test]
+fn the_key_is_the_one_the_settings_have_now() {
+    let a = Agent::honest();
+    let mut signer = a.signer(ANSWER);
+    let f = signer.settings.file.clone().unwrap();
+    assert!(signer.answer(&sign(1)).is_ok());
+    std::fs::write(&f, section(Fingerprint::of(b"another"))).unwrap();
+    assert!(signer.answer(&sign(2)).is_err());
+    std::fs::write(&f, "[ceiling]\ndeny_domains = []\n").unwrap();
+    assert_eq!(signer.answer(&sign(3)).unwrap_err(), "off in the settings");
+    std::fs::remove_file(&f).unwrap();
+    assert_eq!(signer.answer(&sign(3)).unwrap_err(), "off in the settings");
+    assert_eq!(a.seen(), 1);
+    std::fs::write(&f, section(Fingerprint::of(&key()))).unwrap();
+    assert!(signer.answer(&sign(4)).is_ok());
+}
+
+#[test]
+fn a_mistake_in_the_settings_is_off_and_said_with_its_line() {
+    let k = Fingerprint::of(&key());
+    for bad in [
+        "\n[git_signing]\nkey = \"SHA256:x\"\n".into(),
+        "\n[git_signing]\nkey = 1\n".into(),
+        format!("\n[git_signing]\nkye = \"{k}\"\n"),
+        format!("\n[git_signing]\nkey = \"{k}\n"),
+    ] {
+        let f = file(&bad);
+        let s = Signing::new(f.clone(), None).status();
+        let why = s.why.unwrap();
+        assert!(!s.on && why.contains("line 3"), "{bad}: {why}");
+        assert!(why.starts_with(&f.display().to_string()), "{why}");
+    }
+    let s = Signing::new(file("\n[git_signing]\n"), None).status();
+    assert!(!s.on && s.why.unwrap().contains("line 2"));
+}
+
+#[test]
+fn without_a_log_there_is_no_signing() {
+    let mut s = Signing::new(keyed(), None);
+    s.settings.no_log = true;
+    let st = s.status();
+    assert!(!st.on && st.why.unwrap().contains("no log"));
+    // and nothing to say to who does not use it
+    s.settings.file = Some(file(""));
+    assert_eq!(s.status(), sekimore_vm_api::Signing::default());
 }

@@ -1,7 +1,12 @@
 //! Signatures of git with the person's ssh-agent, for a zone: the daemon opens a stream to
 //! sekimore-gw in the gw VM ([`sekimore_vm_proto::signing`]) and answers what comes over it.
 //!
-//! Off unless [`KEY_VAR`] names the one key to sign with.
+//! Off unless the person's settings name the one key to sign with, looked up for each request:
+//!
+//! ```toml
+//! [git_signing]
+//! key = "SHA256:..."      # as ssh-keygen -l prints it
+//! ```
 //!
 //! The gateway filters what a zone asks. The host trusts neither VM, so the same filter
 //! ([`sekimore_gw_signing`]) stands here again, with the key from the host's own settings. A gw VM
@@ -33,13 +38,12 @@ use sekimore_gw_signing::{
     frame_len, framed, Failed, Filter, Fingerprint, Request, MAX_REPLY, MAX_REQUEST, REFUSAL,
 };
 use sekimore_vm_proto::signing;
+use serde::Deserialize;
 
 use crate::host::{tolerate_closed, Deadline};
 use crate::runtime::{Api, ApiError};
 use crate::term::one_line;
 
-/// The fingerprint of the key to sign with, as `ssh-keygen -l` prints it, when the daemon starts.
-pub const KEY_VAR: &str = "SEKIMORE_VM_SIGNING_KEY";
 /// How long the agent has for an answer: the person may have to confirm or to touch a key.
 pub const ANSWER: Duration = Duration::from_secs(30);
 /// Requests at once, and a second after that. A signed commit is two: git's ssh-keygen lists the
@@ -109,12 +113,69 @@ fn agent_path(var: Option<PathBuf>) -> Option<PathBuf> {
     var
 }
 
+/// The settings file has other parts too, which are not this program's to judge.
+#[derive(Deserialize, Default)]
+struct File {
+    git_signing: Option<Section>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Section {
+    key: Key,
+}
+
+/// Read here, so that a mistake is reported with its line.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Key(Fingerprint);
+
+impl TryFrom<String> for Key {
+    type Error = String;
+    fn try_from(s: String) -> Result<Key, String> {
+        Fingerprint::parse(&s).map(Key).map_err(|e| e.to_string())
+    }
+}
+
+/// Where the key is named.
+#[derive(Clone, Default)]
+struct Settings {
+    file: Option<PathBuf>,
+    /// There is no log for the lines of the signatures.
+    no_log: bool,
+}
+
+impl Settings {
+    /// The key as the file has it now; none: signing is off.
+    fn key(&self) -> Result<Option<Fingerprint>, String> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        // of several lines the first says where, the last what
+        let at = |e: String| {
+            let mut l = e.trim_end().lines();
+            let first = l.next().unwrap_or_default();
+            let last = l.next_back().map(|l| format!(": {l}")).unwrap_or_default();
+            one_line(&format!("{}: {first}{last}", file.display()))
+        };
+        let text = match std::fs::read_to_string(file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            r => r.map_err(|e| at(e.to_string()))?,
+        };
+        let f: File = toml::from_str(&text).map_err(|e| at(e.to_string()))?;
+        match f.git_signing {
+            Some(_) if self.no_log => {
+                Err("the daemon has no log: its stderr is closed or goes nowhere".into())
+            }
+            k => Ok(k.map(|s| s.key.0)),
+        }
+    }
+}
+
 /// What the person set, and what `status` says of it.
 #[derive(Default)]
 pub struct Signing {
-    key: Option<Fingerprint>,
-    /// Why there is no key, if one was meant.
-    off: Option<String>,
+    settings: Settings,
     /// For `status` alone: it does not wait for a request of a zone.
     agent: Agent,
     now: Arc<Mutex<Now>>,
@@ -133,48 +194,41 @@ fn lock(m: &Mutex<Now>) -> MutexGuard<'_, Now> {
 }
 
 impl Signing {
-    pub fn from_env() -> Signing {
-        let Some(key) = std::env::var_os(KEY_VAR).filter(|k| !k.is_empty()) else {
-            return Signing::default();
-        };
-        match Fingerprint::parse(&key.to_string_lossy()) {
-            Ok(_) if nowhere(&io::stderr()) => Signing {
-                off: Some("the daemon has no log: its stderr is closed or goes nowhere".into()),
-                ..Signing::default()
-            },
-            Ok(k) => {
-                let agent = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
-                Signing::new(k, agent_path(agent))
-            }
-            Err(e) => Signing {
-                off: Some(format!("{KEY_VAR} {e}")),
-                ..Signing::default()
-            },
-        }
+    /// With the agent of the environment.
+    pub fn from_env(settings: PathBuf) -> Signing {
+        let agent = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
+        let mut s = Signing::new(settings, agent_path(agent));
+        s.settings.no_log = nowhere(&io::stderr());
+        s
     }
 
-    pub fn new(key: Fingerprint, agent: Option<PathBuf>) -> Signing {
+    pub fn new(settings: PathBuf, agent: Option<PathBuf>) -> Signing {
         let now = Now {
             stopped: None,
             stream: Some("no stream to the gateway yet".into()),
         };
         Signing {
-            key: Some(key),
-            off: None,
+            settings: Settings {
+                file: Some(settings),
+                no_log: false,
+            },
             agent: Agent::new(agent),
             now: Arc::new(Mutex::new(now)),
         }
     }
 
-    /// Asks the agent, so it knows of an `ssh-add` at once.
+    /// Reads the settings and asks the agent, so it knows of a change and of an `ssh-add` at once.
     pub fn status(&self) -> sekimore_vm_api::Signing {
-        let Some(key) = self.key else {
-            return sekimore_vm_api::Signing {
-                on: false,
-                why: self.off.clone(),
-            };
+        let key = match self.settings.key() {
+            Ok(Some(k)) => k,
+            r => {
+                return sekimore_vm_api::Signing {
+                    on: false,
+                    why: r.err(),
+                }
+            }
         };
-        let agent = self.check(key).err();
+        let agent = check(&self.agent, key).err();
         let now = lock(&self.now);
         sekimore_vm_api::Signing {
             on: true,
@@ -182,34 +236,22 @@ impl Signing {
         }
     }
 
-    /// Whether the agent has the key.
-    fn check(&self, key: Fingerprint) -> Result<(), String> {
-        let m = self.agent.ask(&Request::List, CHECK)?;
-        let r = Filter::new(key).reply(&Request::List, &m);
-        match r.map_err(|e| e.to_string())?.has_key {
-            true => Ok(()),
-            false => Err(missing(key)),
-        }
-    }
-
-    /// Keeps the stream open and answers what comes over it, for good. Returns if signing is off.
+    /// Keeps the stream open while a key is named, and answers what comes over it, for good.
     pub fn run(&self, api: &dyn Api) {
-        let mut log = to_stderr();
-        let Some(key) = self.key else {
-            if let Some(why) = &self.off {
-                let _ = log(&format!("off: {why}"));
-            }
-            return;
-        };
-        let _ = log(&match (self.check(key), &self.agent.path) {
-            (Ok(()), Some(a)) => format!("with {key} in the agent at {}", a.display()),
-            (Err(e), _) => format!("none yet: {e}"),
-            (Ok(()), None) => unreachable!("no path, no answer"),
-        });
         let agent = Agent::new(self.agent.path.clone());
-        let mut signer = Signer::new(key, agent, ANSWER, log);
+        let mut signer = Signer::new(self.settings.clone(), agent, ANSWER, to_stderr());
         signer.now = self.now.clone();
         keep_open(api, signer, START);
+    }
+}
+
+/// Whether the agent has the key.
+fn check(agent: &Agent, key: Fingerprint) -> Result<(), String> {
+    let m = agent.ask(&Request::List, CHECK)?;
+    let r = Filter::new(key).reply(&Request::List, &m);
+    match r.map_err(|e| e.to_string())?.has_key {
+        true => Ok(()),
+        false => Err(missing(key)),
     }
 }
 
@@ -220,7 +262,24 @@ fn missing(key: Fingerprint) -> String {
 fn keep_open(api: &dyn Api, mut signer: Signer, start: Duration) {
     let mut wait = Duration::from_secs(1);
     let mut said = String::new();
+    let mut setting = Ok(None);
     loop {
+        let key = signer.settings.key();
+        if key != setting {
+            let _ = (signer.log)(&match &key {
+                Ok(Some(k)) => match check(&signer.agent, *k) {
+                    Ok(()) => format!("with {k}, which the agent has"),
+                    Err(e) => format!("none yet: {e}"),
+                },
+                Ok(None) => "off".into(),
+                Err(e) => format!("off: {e}"),
+            });
+            setting = key.clone();
+        }
+        if !matches!(key, Ok(Some(_))) {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
         let why = match open(api, start) {
             Ok(stream) => {
                 let _ = (signer.log)("the stream to the gateway is open");
@@ -351,7 +410,7 @@ impl Agent {
 }
 
 struct Signer {
-    filter: Filter,
+    settings: Settings,
     agent: Agent,
     answer: Duration,
     log: Log,
@@ -368,10 +427,10 @@ struct Signer {
 }
 
 impl Signer {
-    fn new(key: Fingerprint, agent: Agent, answer: Duration, log: Log) -> Signer {
+    fn new(settings: Settings, agent: Agent, answer: Duration, log: Log) -> Signer {
         let now = Instant::now();
         Signer {
-            filter: Filter::new(key),
+            settings,
             agent,
             answer,
             log,
@@ -410,15 +469,16 @@ impl Signer {
     }
 
     fn answer(&mut self, m: &[u8]) -> Result<Vec<u8>, String> {
-        let request = self
-            .filter
+        let key = self.settings.key()?;
+        let filter = Filter::new(key.ok_or("off in the settings")?);
+        let request = filter
             .request(m)
             .map_err(|e| format!("not permitted: {e}"))?;
         let Request::Sign(s) = &request else {
             let m = self.agent.ask(&request, self.answer)?;
-            let r = self.filter.reply(&request, &m).map_err(|e| e.to_string())?;
+            let r = filter.reply(&request, &m).map_err(|e| e.to_string())?;
             if !r.has_key {
-                self.seldom(&missing(self.filter.key()));
+                self.seldom(&missing(filter.key()));
             }
             return Ok(r.message);
         };
@@ -430,7 +490,7 @@ impl Signer {
             .agent
             .ask(&request, self.answer)
             .and_then(|m| {
-                let r = self.filter.reply(&request, &m);
+                let r = filter.reply(&request, &m);
                 r.map_err(|e: Failed| e.to_string())
             })
             .and_then(|r| {
