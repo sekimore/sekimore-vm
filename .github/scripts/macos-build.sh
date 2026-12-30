@@ -42,13 +42,14 @@ fi
 export GOTOOLCHAIN
 GOTOOLCHAIN=$(pinval go_toolchain)
 (cd "$work/src" && go version)
+# a source tarball reports the tag in gitArchiveVersion, which wins over gitVersion
 version="$(pinval tag)-sekimore"
 [ -z "$patch_ids" ] || version="$version-$(printf '%s' "$patch_ids" | shasum -a 256 | cut -c1-8)"
 (
   cd "$work/src"
   GOPATH="$work/go" GOMODCACHE="$work/go/mod" GOCACHE="$work/go/cache" GOFLAGS="-mod=readonly" \
     CGO_ENABLED=1 CGO_CFLAGS=-mmacosx-version-min=13.0 GOOS=darwin GOARCH=arm64 \
-    go build -trimpath -ldflags "-X github.com/crc-org/vfkit/pkg/cmdline.gitVersion=$version" \
+    go build -trimpath -ldflags "-X github.com/crc-org/vfkit/pkg/cmdline.gitArchiveVersion=$version" \
     -o "$out/vfkit" ./cmd/vfkit
 )
 
