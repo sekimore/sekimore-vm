@@ -84,6 +84,8 @@ pub struct Settings {
     pub ceiling: Vec<String>,
     /// What a project's trusted zone does not get on this computer.
     removed: std::collections::BTreeMap<String, Vec<String>>,
+    /// The fingerprint of the key that git in a sandbox can sign with.
+    pub signing_key: Option<String>,
     /// There is a file.
     pub there: bool,
 }
@@ -134,6 +136,7 @@ fn parse(text: &str, there: bool) -> Result<Settings, String> {
             .into_iter()
             .map(|(n, p)| (n, p.trusted.remove))
             .collect(),
+        signing_key: f.git_signing.map(|g| g.key.0),
         there,
     })
 }

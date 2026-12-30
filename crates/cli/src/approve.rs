@@ -206,7 +206,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     };
     let look_at = |approved| -> Result<_, String> {
         let (c, others) = check(&gw, &req, &project, approved, &settings.document)?;
-        let r = review(&req.bytes, &c, &others)
+        let r = review(&req.bytes, &c, &others, settings.signing_key.as_deref())
             .map_err(|e| format!("the gateway refuses {}:\n{e}", shown(&file)))?;
         Ok((r, others))
     };

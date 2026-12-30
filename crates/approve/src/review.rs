@@ -118,7 +118,7 @@ fn is_wildcard(entry: &str) -> bool {
     entry.starts_with(['.', '*'])
 }
 
-fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool) {
+fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool, key: Option<&str>) {
     let at = match (added, lines.find(&c.key, &c.entry)) {
         (true, Some(n)) => format!("line {n}"),
         (true, None) => "new".into(),
@@ -131,11 +131,14 @@ fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool) {
         safe(&c.key),
         safe(&c.entry),
         if is_wildcard(&c.entry) {
-            " and everything under it"
+            " and everything under it".into()
         } else if c.key == SIGNING {
-            ": it can sign any commit or tag with your key, unseen"
+            format!(
+                ": it can sign any commit or tag, for any repository and with any author's name, unseen, with your key {}",
+                safe(key.unwrap_or("(none in your settings)"))
+            )
         } else {
-            ""
+            String::new()
         }
     );
 }
@@ -159,8 +162,14 @@ pub struct Review {
 }
 
 /// The review: every line that opens or closes something, what is cut off, and the keys that do
-/// nothing. `Err` when the gateway refuses the file: why, line by line.
-pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<Review, String> {
+/// nothing. `Err` when the gateway refuses the file: why, line by line. `key` is the fingerprint the
+/// settings name for git's signatures.
+pub fn review(
+    config: &[u8],
+    c: &Checked,
+    others: &[String],
+    key: Option<&str>,
+) -> Result<Review, String> {
     let text = String::from_utf8_lossy(config);
     if !c.ok {
         let mut e: Vec<String> = c.errors.iter().map(|e| error_line(&text, e)).collect();
@@ -190,10 +199,12 @@ pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<Review, S
             continue;
         }
         let _ = writeln!(out, "{title}:");
-        added.iter().for_each(|c| change(&mut out, &lines, c, true));
+        added
+            .iter()
+            .for_each(|c| change(&mut out, &lines, c, true, key));
         removed
             .iter()
-            .for_each(|c| change(&mut out, &lines, c, false));
+            .for_each(|c| change(&mut out, &lines, c, false, key));
     }
     let opening = |v: &[Change]| v.iter().filter(|c| c.effect == "opens").count();
     let (new, gone) = (opening(&ch.added), opening(&ch.removed));
@@ -313,6 +324,7 @@ mod tests {
                 approved_error: None,
             },
             &[],
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -340,7 +352,7 @@ mod tests {
             approved_error: None,
         };
         assert_eq!(
-            review(FILE.as_bytes(), &c, &[]).unwrap_err(),
+            review(FILE.as_bytes(), &c, &[], None).unwrap_err(),
             "line 4: config: allow_domains: \"pypi.org\": why\\u{1b}"
         );
     }
@@ -365,10 +377,15 @@ mod tests {
             approved_error: None,
         };
         let file = b"allow_domains: [pypi.org]\ngit_signing: true\n";
-        let r = review(file, &checked("opens", vec![]), &[]).unwrap();
+        let r = review(file, &checked("opens", vec![]), &[], Some("SHA256:abc")).unwrap();
         let line = r.text.lines().find(|l| l.contains("git_signing")).unwrap();
         assert!(line.trim_start().starts_with("sandbox "), "{line}");
-        assert!(line.contains("any commit or tag with your key"), "{line}");
+        assert!(
+            line.contains("for any repository and with any author's name"),
+            "{line}"
+        );
+        assert!(line.contains("your key SHA256:abc"), "{line}");
+        assert!(!r.text.contains("both zones  git_signing"), "{}", r.text);
         assert!(line.ends_with("(line 2)"), "{line}");
         let held = Cut {
             key: "git_signing".into(),
@@ -377,7 +394,7 @@ mod tests {
             by: vec!["no git_signing.key in the settings".into()],
             by_count: 1,
         };
-        let r = review(file, &checked("none", vec![held]), &[]).unwrap();
+        let r = review(file, &checked("none", vec![held]), &[], None).unwrap();
         assert!(r.text.contains("no git_signing.key in the settings"));
         assert!(r.text.contains("held back by your settings"));
     }
