@@ -178,6 +178,8 @@ fn value() -> String {
     )
 }
 
+const LEFT: &str =
+    "An unused token may be left: see the applications at https://github.com/settings/applications";
 const WHO: &str = "{\"event\":\"who\",\"login\":\"octocat\",\"note\":null}\n";
 
 impl Stage {
@@ -349,25 +351,38 @@ fn a_sign_in_that_fails_says_why_and_keeps_nothing() {
     for (lines, why) in [
         (
             page("https://github.com.evil.example/x", "AB-12"),
-            "not one of github.com",
+            "another page than https://github.com/login/device",
         ),
         (
             page("https://evil.example/", "AB-12"),
-            "not one of github.com",
+            "another page than https://github.com/login/device",
         ),
         (
             page("https://github.com/x?next=y", "AB-12"),
-            "not one of github.com",
+            "another page than https://github.com/login/device",
         ),
         (
             page("https://github.com/x", "AB\u{1b}[2J"),
-            "not one of github.com",
+            "another page than https://github.com/login/device",
         ),
         (
             device() + "{\"event\":\"failed\",\"why\":\"you refused it\"}\n",
             "you refused it",
         ),
-        (device(), "the gateway ended it"),
+        // also a token's line without its end
+        (device(), LEFT),
+        (device() + value().trim_end(), LEFT),
+        (device() + &value()[..60], LEFT),
+        (device() + &device(), "a second page"),
+        (value(), "before you were asked"),
+        (
+            page("https://github.com/apps/other/installations/new", "AB-12"),
+            "another page than",
+        ),
+        (
+            page("https://github.com//evil.example/", "AB-12"),
+            "another page than",
+        ),
         (device() + "gho_Test0123456789\n", "no sign-in"),
         (
             device() + "{\"event\":\"value\",\"value_base64\":\"\",\"missing_scopes\":[]}\n",
@@ -419,7 +434,10 @@ fn it_lasts_over_a_restart_and_ends_with_logout() {
         "the host cannot read it: sekimore-vm status there says why"
     );
     let why = s.s.status()[0].why.clone().unwrap();
-    assert_eq!(why, "no longer in a test: sekimore-vm login github");
+    assert_eq!(
+        why,
+        "no longer in a test: asked again in 5 min, or sekimore-vm login github"
+    );
     s.login(200, &(device() + &value() + WHO)).0.unwrap();
     let r = s.s.logout(&*s.gw, &id()).unwrap();
     assert_eq!((r.kept, r.gateway), (true, None));
@@ -458,4 +476,169 @@ fn names_and_hosts_that_are_safe_everywhere() {
     ] {
         assert!(!of(n, h), "{n:?} {h:?}");
     }
+}
+
+/// A key store that asks the person: each question waits until `open`.
+#[derive(Default)]
+struct Asking {
+    inner: Memory,
+    asked: Arc<AtomicUsize>,
+    open: Arc<AtomicBool>,
+    says_no: bool,
+    keeps: bool,
+}
+
+impl Store for Asking {
+    fn place(&self) -> &'static str {
+        "a test"
+    }
+    fn lasts(&self) -> bool {
+        false
+    }
+    fn put(&self, key: &str, value: &Value) -> Result<(), String> {
+        self.inner.put(key, value)
+    }
+    fn get(&self, key: &str) -> Result<Option<Value>, String> {
+        let v = self.inner.get(key);
+        if !key.starts_with("try-") {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            while !self.open.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.says_no {
+                return Err("the person said no".into());
+            }
+        }
+        v
+    }
+    fn remove(&self, key: &str) -> Result<(), String> {
+        match self.keeps && !key.starts_with("try-") {
+            true => Err("locked".into()),
+            false => self.inner.remove(key),
+        }
+    }
+}
+
+impl Stage {
+    /// Signed in, with the rules in force.
+    fn with_asking(a: Asking) -> (Stage, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let (asked, open) = (a.asked.clone(), a.open.clone());
+        let s = stage_with(Box::new(a), PathBuf::new());
+        s.s.approve(approved()).unwrap();
+        s.listens();
+        s.login(200, &(device() + &value() + WHO)).0.unwrap();
+        s.gw.got.lock().unwrap().clear();
+        (s, asked, open)
+    }
+
+    fn ask(&self, zone: &str) {
+        let q = json!({"event": "secret", "id": "5f", "tenant": zone, "project": "shop", "name": "github", "reason": "needed"});
+        writeln!(self.gw.events.lock().unwrap().as_ref().unwrap(), "{q}").unwrap();
+    }
+
+    fn answers(&self) -> Vec<Json> {
+        let g = self.gw.got.lock().unwrap();
+        let of = g.iter().filter(|(p, _)| p.ends_with("/answer"));
+        of.map(|(_, b)| b.clone()).collect()
+    }
+}
+
+#[test]
+fn a_logout_or_a_withdrawal_while_the_person_is_asked_wins() {
+    for what in ["logout", "withdraw", "a new sign-in"] {
+        let (s, asked, open) = Stage::with_asking(Asking::default());
+        s.ask("sandbox");
+        s.wait("question", || {
+            (asked.load(Ordering::SeqCst) == 1).then_some(())
+        });
+        match what {
+            "logout" => assert!(s.s.logout(&*s.gw, &id()).unwrap().kept),
+            "withdraw" => s.s.approve(ApprovedSecrets::default()).unwrap(),
+            _ => s.login(200, &(device() + &value() + WHO)).0.unwrap(),
+        }
+        open.store(true, Ordering::SeqCst);
+        s.wait("answer", || s.answers().pop());
+        assert_eq!(s.answers()[0]["missing"], true, "{what}");
+        assert_eq!(s.answers().len(), 1);
+    }
+}
+
+#[test]
+fn the_person_is_asked_once_at_a_time_and_left_alone_after_a_no() {
+    let (s, asked, open) = Stage::with_asking(Asking {
+        says_no: true,
+        ..Asking::default()
+    });
+    for zone in ["sandbox", "trusted", "sandbox", "trusted"] {
+        s.ask(zone);
+    }
+    s.wait("question", || {
+        (asked.load(Ordering::SeqCst) == 1).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    open.store(true, Ordering::SeqCst);
+    s.wait("four answers", || (s.answers().len() == 4).then_some(()));
+    assert_eq!(
+        s.question("sandbox", "shop", "github", "needed")["hint"],
+        CANNOT_READ
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let why = s.s.status()[0].why.clone().unwrap();
+    assert_eq!(
+        why,
+        "the person said no: asked again in 5 min, or sekimore-vm login github"
+    );
+}
+
+#[test]
+fn a_logout_does_all_it_can_and_says_what_failed() {
+    let (s, _, open) = Stage::with_asking(Asking {
+        keeps: true,
+        ..Asking::default()
+    });
+    open.store(true, Ordering::SeqCst);
+    let r = s.s.logout(&*s.gw, &id()).unwrap();
+    assert_eq!((r.gateway, r.store.as_deref()), (None, Some("locked")));
+    assert_eq!(s.gw.got.lock().unwrap()[0].0, "/v1/secrets/github/forget");
+    // still in the store, and given to nobody
+    assert_eq!(
+        s.question("sandbox", "shop", "github", "needed")["missing"],
+        true
+    );
+}
+
+#[test]
+fn what_comes_after_the_token_does_not_undo_it() {
+    let second = value().replace(&b64(TOKEN), &b64("gho_Other0123456789"));
+    for more in [
+        String::new(),
+        "{\"event\":\"failed\",\"why\":\"no\"}\n".into(),
+        "junk\n".into(),
+        second + WHO,
+        device(),
+    ] {
+        let s = stage();
+        let (_, out) = s.login(200, &(device() + &value() + &more));
+        let last: Json = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"], "stored", "{more}");
+        assert!(s
+            .log
+            .lock()
+            .unwrap()
+            .join("")
+            .contains("github.com: signed in"));
+        let v = s.s.store.get("github@github.com").unwrap().unwrap();
+        assert_eq!(v.as_slice(), TOKEN.as_bytes(), "{more}");
+    }
+}
+
+#[test]
+fn two_sign_ins_try_the_store_side_by_side() {
+    let s = stage();
+    std::thread::scope(|t| {
+        for _ in 0..8 {
+            t.spawn(|| (0..200).for_each(|_| s.s.try_store().unwrap()));
+        }
+    });
 }

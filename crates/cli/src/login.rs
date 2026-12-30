@@ -10,7 +10,8 @@ use sekimore_vm_approve::review::safe;
 use sekimore_vm_approve::settings::{self, Settings};
 use sekimore_vm_approve::store::Store;
 use sekimore_vm_service::config::Paths;
-use sekimore_vm_service::secrets::{self, login::revoke_page};
+use sekimore_vm_service::secrets;
+use sekimore_vm_service::secrets::login::{left, revoke_page};
 use sekimore_vm_service::{http, sock};
 
 use crate::approve::Rest;
@@ -119,9 +120,13 @@ fn terms(l: &Login) -> String {
         false => format!("the OAuth app {}", safe(&l.client_id)),
     };
     format!(
-        "{0}: signs in as {app}, for {1}\nBy itself this token reaches every repository and project you can reach on {0}.\nThe gateway holds the zones to the approved rules.\n",
+        "{0}: signs in as {app}, for {1}\nBy itself this token reaches every repository and project you can reach on {0}.\nThe gateway holds the zones to the approved rules.\nCompare the page with this: {2}, and nothing more than {1}. If it shows anything else, stop.\n",
         l.id.host,
-        l.scopes.iter().map(|s| safe(s)).collect::<Vec<_>>().join(", ")
+        l.scopes.iter().map(|s| safe(s)).collect::<Vec<_>>().join(", "),
+        match l.client_id == GITHUB_CLIENT_ID {
+            true => "the app is \"GitHub CLI\" by GitHub",
+            false => "the app is the one your administrator or you registered",
+        }
     )
 }
 
@@ -150,7 +155,7 @@ fn login(paths: &Paths, id: SecretId) -> Result<(), String> {
 
 fn follow(l: &Login, r: impl BufRead, out: &mut impl Write) -> Result<(), String> {
     let id = &l.id;
-    let mut place = None;
+    let (mut place, mut shown) = (None, false);
     let mut say = |t: String| {
         write!(out, "{t}")
             .and_then(|()| out.flush())
@@ -163,13 +168,16 @@ fn follow(l: &Login, r: impl BufRead, out: &mut impl Write) -> Result<(), String
                 url,
                 code,
                 expires_secs,
-            } => say(format!(
-                "{}open  {}\ncode  {}\nwaiting for you, {} minutes at most (Ctrl-C stops)\n",
-                terms(l),
-                safe(&url),
-                safe(&code),
-                expires_secs.div_ceil(60)
-            ))?,
+            } => {
+                shown = true;
+                say(format!(
+                    "{}open  {}\ncode  {}\nwaiting for you, {} minutes at most (Ctrl-C stops)\n",
+                    terms(l),
+                    safe(&url),
+                    safe(&code),
+                    expires_secs.div_ceil(60)
+                ))?
+            }
             LoginEvent::Alive => {}
             LoginEvent::Stored {
                 place: p,
@@ -216,6 +224,7 @@ fn follow(l: &Login, r: impl BufRead, out: &mut impl Write) -> Result<(), String
     }
     match place {
         Some(p) => say(format!("signed in to {}, kept in {}\n", id.host, safe(&p))),
+        None if shown => Err(format!("the daemon went away. {}", left(&id.host))),
         None => Err("the daemon went away".into()),
     }
 }
@@ -223,11 +232,20 @@ fn follow(l: &Login, r: impl BufRead, out: &mut impl Write) -> Result<(), String
 fn logout(paths: &Paths, id: SecretId) -> Result<(), String> {
     let r: LoggedOut = Rest(paths).post(PATH_LOGOUT, &id)?;
     print!("{}", logged_out(&id, &r));
-    Ok(())
+    match r.store {
+        Some(e) => Err(format!(
+            "it could not be deleted ({}). Nobody gets it from sekimore-vm any more; delete the entry {}@{} by hand",
+            safe(&e),
+            id.name,
+            id.host
+        )),
+        None => Ok(()),
+    }
 }
 
 fn logged_out(id: &SecretId, r: &LoggedOut) -> String {
     let mut t = match r.kept {
+        _ if r.store.is_some() => format!("logged out of {}\n", id.host),
         true => format!(
             "logged out of {}: no token is kept here any more\n",
             id.host
@@ -322,6 +340,7 @@ mod tests {
             "github.com: signs in as the OAuth app own-1, for repo\n\
              By itself this token reaches every repository and project you can reach on github.com.\n\
              The gateway holds the zones to the approved rules.\n\
+             Compare the page with this: the app is the one your administrator or you registered, and nothing more than repo. If it shows anything else, stop.\n\
              open  https://github.com/login/device\n\
              code  AB-12\n\
              waiting for you, 15 minutes at most (Ctrl-C stops)\n\
@@ -337,7 +356,9 @@ mod tests {
             r.is_ok() && out.ends_with("signed in to github.com, kept in the Keychain\n"),
             "{out}"
         );
-        assert_eq!(told(DEVICE).0.unwrap_err(), "the daemon went away");
+        assert_eq!(told("").0.unwrap_err(), "the daemon went away");
+        let e = told(DEVICE).0.unwrap_err();
+        assert!(e.contains("token may be left: see the applications at https://github.com/settings/applications"), "{e}");
         let (r, _) = told("{\"event\":\"failed\",\"why\":\"no\\u001b[31m\"}\n");
         assert_eq!(r.unwrap_err(), "no\\u{1b}[31m");
     }
@@ -347,6 +368,7 @@ mod tests {
         let r = LoggedOut {
             kept: true,
             gateway: None,
+            store: None,
         };
         let t = logged_out(&id("github", "github.com"), &r);
         assert_eq!(

@@ -27,6 +27,7 @@ fn ctx(what: &str, e: impl std::fmt::Display) -> io::Error {
 
 /// Runs the daemon until `down`. Returns an error when it cannot start.
 pub fn run(paths: Paths) -> io::Result<()> {
+    sys::no_core_dumps().map_err(|e| ctx("no core dumps", e))?;
     for d in paths.private_dirs() {
         sys::private_dir(&d).map_err(|e| ctx(&d.display().to_string(), e))?;
     }

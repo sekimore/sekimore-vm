@@ -27,6 +27,8 @@ struct World {
     checks: Vec<Value>,
     /// What the daemon may give the gateway.
     secrets: Value,
+    /// One that knows nothing of secrets.
+    old_daemon: bool,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
     /// What `up` answers of the containers.
@@ -148,6 +150,7 @@ impl Host {
             applied: vec![],
             checks: vec![],
             secrets: Value::Null,
+            old_daemon: false,
             broken: None,
         }));
         let l = UnixListener::bind(dir.join("api/api.sock")).unwrap();
@@ -159,6 +162,10 @@ impl Host {
                 let Ok(r) = read_request(&mut c) else {
                     continue;
                 };
+                if r.path == "/v1/secrets/approved" && w.lock().unwrap().old_daemon {
+                    write_response(&mut c, 404, b"{\"error\":\"not found\"}").unwrap();
+                    continue;
+                }
                 let b = w.lock().unwrap().daemon(&r.path, &r.body);
                 write_response(&mut c, 200, b.to_string().as_bytes()).unwrap();
             }
@@ -396,6 +403,22 @@ fn the_daemon_learns_which_secrets_are_approved() {
     assert_eq!(h.world.lock().unwrap().secrets, both);
     h.run(&["approve", "shop", "--withdraw"]);
     assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
+}
+
+#[test]
+fn a_withdrawal_closes_the_zones_whatever_the_daemon_says_of_secrets() {
+    let h = Host::new("olddaemon");
+    h.approve();
+    h.world.lock().unwrap().old_daemon = true;
+    let (code, _, err) = h.run(&["approve", "shop", "--withdraw"]);
+    for t in &h.world.lock().unwrap().tenants {
+        assert_eq!(t["state"], "stopped");
+    }
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("and closed, but the daemon was not told"),
+        "{err}"
+    );
 }
 
 #[test]

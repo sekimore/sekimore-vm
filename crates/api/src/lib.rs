@@ -80,7 +80,8 @@ pub struct VmStatus {
     /// When the guest last looked (Unix time, by the guest); absent: never, as far as it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_checked: Option<u64>,
-    /// Why the VM failed, when it did; or, stopped, that it did not power off by itself.
+    /// Why the VM failed, when it did; or, stopped or just restarted, that it did not
+    /// power off by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub disk: String,
@@ -216,6 +217,9 @@ pub struct LoggedOut {
     /// Why the gateway may still have it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
+    /// Why the key store still has it. It is given to nobody all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

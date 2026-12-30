@@ -50,6 +50,11 @@ const LINE_MAX: u64 = 64 * 1024;
 /// takes the token from itself only.
 const REFUSALS: u32 = 2;
 const REFUSED: Duration = Duration::from_secs(60 * 60);
+/// After the store gave nothing, until it is asked again: the person may have said no.
+const STORE_PAUSE: Duration = Duration::from_secs(5 * 60);
+/// The gateway waits as long for an answer. After it nobody is asked for one.
+const ANSWER: Duration = Duration::from_secs(20);
+const CANNOT_READ: &str = "the host cannot read it: sekimore-vm status there says why";
 
 type Log = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -61,6 +66,10 @@ pub struct Secrets {
     /// The approved names changed.
     changed: Condvar,
     asked: AtomicUsize,
+    /// Held while the store is asked for a value: the system may ask the person, once at a time.
+    reading: Mutex<()>,
+    /// Held while a value goes to the gateway, from the last look at whether it may.
+    giving: Mutex<()>,
     log: Log,
 }
 
@@ -72,17 +81,22 @@ struct Inner {
     stream: Option<String>,
     /// Lines of the log and when
     said: BTreeMap<String, Instant>,
+    /// The number of the last one that was kept
+    last: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Kept {
+    /// Which one this is, among those of its name.
+    #[serde(skip)]
+    number: u64,
     login: Option<String>,
     /// How often the forge refused it, by zone, and when the last time.
     #[serde(skip)]
     refused: BTreeMap<String, (u32, Instant)>,
-    /// The key store failed the last time.
+    /// The key store failed, or the person said no there, and when.
     #[serde(skip)]
-    error: Option<String>,
+    error: Option<(String, Instant)>,
 }
 
 fn key(id: &SecretId) -> String {
@@ -160,6 +174,8 @@ impl Secrets {
             }),
             changed: Condvar::new(),
             asked: AtomicUsize::new(0),
+            reading: Mutex::new(()),
+            giving: Mutex::new(()),
             log,
         }
     }
@@ -179,7 +195,13 @@ impl Secrets {
         }
         self.lock().approved = a;
         self.changed.notify_all();
+        self.given();
         Ok(())
+    }
+
+    /// Waits for a value that is on its way out, so that after this none of before goes any more.
+    fn given(&self) {
+        drop(self.giving.lock());
     }
 
     fn note(&self, g: &Inner) -> Result<(), String> {
@@ -235,57 +257,72 @@ impl Secrets {
         rows
     }
 
-    /// The value for a question; or why there is none, for the zone to read.
-    fn answer(&self, q: &Asked) -> Result<Value, String> {
-        let id = {
+    /// Which value a question is for, and the number of the one that is kept; or why there is none,
+    /// for the zone to read.
+    fn find(&self, g: &Inner, q: &Asked) -> Result<(SecretId, u64), String> {
+        let of = |s: &&sekimore_vm_api::ApprovedSecret| s.zone == q.tenant && s.name == q.name;
+        let s = g.approved.secrets.iter().find(of);
+        let Some(s) = s.filter(|_| g.approved.project == q.project) else {
+            return Err(NOT_APPROVED.into());
+        };
+        let Some(host) = s.host.clone() else {
+            return Err(NO_SIGN_IN.into());
+        };
+        let id = SecretId {
+            name: s.name.clone(),
+            host,
+        };
+        let Some(k) = g.kept.get(&key(&id)) else {
+            return Err(format!("on the host, run {}", command(&id)));
+        };
+        let refused = k.refused.get(&q.tenant).filter(|(n, _)| *n >= REFUSALS);
+        if refused.is_some_and(|(_, at)| at.elapsed() < REFUSED) {
+            return Err(format!(
+                "{} refuses the token: on the host, run {}",
+                id.host,
+                command(&id)
+            ));
+        }
+        if (k.error.as_ref()).is_some_and(|(_, at)| at.elapsed() < STORE_PAUSE) {
+            return Err(CANNOT_READ.into());
+        }
+        Ok((id, k.number))
+    }
+
+    /// The value for a question, and the number `find` had for it.
+    fn answer(&self, q: &Asked) -> Result<(Value, u64), String> {
+        let came = Instant::now();
+        if q.reason == "rejected" {
             let mut g = self.lock();
-            let of = |s: &&sekimore_vm_api::ApprovedSecret| s.zone == q.tenant && s.name == q.name;
-            let s = g.approved.secrets.iter().find(of);
-            let Some(s) = s.filter(|_| g.approved.project == q.project) else {
-                return Err(NOT_APPROVED.into());
-            };
-            let Some(host) = s.host.clone() else {
-                return Err(NO_SIGN_IN.into());
-            };
-            let id = SecretId {
-                name: s.name.clone(),
-                host,
-            };
-            let Some(k) = g.kept.get_mut(&key(&id)) else {
-                return Err(format!("on the host, run {}", command(&id)));
-            };
-            k.refused.retain(|_, (_, at)| at.elapsed() < REFUSED);
-            if q.reason == "rejected" {
-                let n = k.refused.get(&q.tenant).map_or(0, |(n, _)| *n);
-                k.refused.insert(q.tenant.clone(), (n + 1, Instant::now()));
+            // only of one that would be given
+            if let Ok((id, _)) = self.find(&g, q) {
+                if let Some(k) = g.kept.get_mut(&key(&id)) {
+                    let r = k.refused.entry(q.tenant.clone()).or_insert((0, came));
+                    let old = r.1.elapsed() >= REFUSED;
+                    *r = (if old { 1 } else { r.0 + 1 }, came);
+                }
             }
-            if k.refused
-                .get(&q.tenant)
-                .is_some_and(|(n, _)| *n >= REFUSALS)
-            {
-                return Err(format!(
-                    "{} refuses the token: on the host, run {}",
-                    id.host,
-                    command(&id)
-                ));
-            }
-            id
-        };
-        // without the lock: the system may ask the person first
+        }
+        self.find(&self.lock(), q)?;
+        let _one = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        if came.elapsed() > ANSWER {
+            return Err("the host was busy".into());
+        }
+        // the one before may have been refused
+        let (id, number) = self.find(&self.lock(), q)?;
+        // without that lock: the system may ask the person first
         let got = self.store.get(&key(&id));
-        let mut g = self.lock();
-        let error = match &got {
-            Ok(Some(_)) => None,
-            Ok(None) => Some(format!("no longer in {}", self.store.place())),
-            Err(e) => Some(one_line(e)),
+        let error = match got {
+            Ok(Some(v)) => return Ok((v, number)),
+            Ok(None) => format!("no longer in {}", self.store.place()),
+            Err(e) => one_line(&e),
         };
-        if let Some(k) = g.kept.get_mut(&key(&id)) {
-            k.error = error;
+        if let Some(k) = self.lock().kept.get_mut(&key(&id)) {
+            if k.number == number {
+                k.error = Some((error, Instant::now()));
+            }
         }
-        match got {
-            Ok(Some(v)) => Ok(v),
-            _ => Err("the host cannot read it: sekimore-vm status there says why".into()),
-        }
+        Err(CANNOT_READ.into())
     }
 
     /// Asks the gateway something short, on a connection of its own.
@@ -299,6 +336,12 @@ impl Secrets {
 
     fn reply(&self, api: &dyn Api, q: &Asked) {
         let answer = self.answer(q);
+        let giving = self.giving.lock().unwrap_or_else(PoisonError::into_inner);
+        // the store may have asked the person for long: signed out or withdrawn meanwhile
+        let answer = answer.and_then(|(v, number)| match self.find(&self.lock(), q)? {
+            (_, n) if n == number => Ok(v),
+            _ => Err("it has just changed on the host: send it again".into()),
+        });
         let what = answer.as_ref().map_or_else(|e| e.as_str(), |_| "given");
         match what == NOT_APPROVED {
             // the VM chose the name: no line of its own for each
@@ -306,22 +349,26 @@ impl Secrets {
             false => self.seldom(&format!("{} for {}: {what}", q.name, q.tenant)),
         }
         let mut b = json!({"tenant": q.tenant, "name": q.name});
-        let body = match &answer {
+        let path = format!("/v1/events/{}/answer", q.id);
+        let sent = match &answer {
             Err(hint) => {
+                drop(giving);
                 b["missing"] = true.into();
                 b["hint"] = hint.as_str().into();
-                Zeroizing::new(b.to_string())
+                self.call(api, &path, b.to_string().as_bytes())
             }
             Ok(v) => {
                 // not a part of `b`, which nobody would overwrite
                 let v = Zeroizing::new(BASE64_STANDARD.encode(&**v));
                 let b = b.to_string();
                 let open = b.trim_end_matches('}');
-                Zeroizing::new(format!("{open},\"value_base64\":\"{}\"}}", v.as_str()))
+                let b = Zeroizing::new(format!("{open},\"value_base64\":\"{}\"}}", v.as_str()));
+                let sent = self.call(api, &path, b.as_bytes());
+                drop(giving);
+                sent
             }
         };
-        let path = format!("/v1/events/{}/answer", q.id);
-        match self.call(api, &path, body.as_bytes()) {
+        match sent {
             Ok(200 | 404) => {}
             Ok(code) => self.seldom(&format!("the gateway took the answer with {code}")),
             Err(_) => self.seldom("an answer did not reach the gateway"),
@@ -353,20 +400,26 @@ impl Secrets {
         if !is_id(id) {
             return Err("not the name of a secret and a host".into());
         }
-        self.store.remove(&key(id))?;
+        // from here on nobody gets it, whatever fails below
         let kept = {
             let mut g = self.lock();
             let kept = g.kept.remove(&key(id)).is_some();
-            self.note(&g)?;
+            if let Err(e) = self.note(&g) {
+                (self.log)(&e);
+            }
             kept
         };
-        (self.log)(&format!("{} for {}: logged out", id.name, id.host));
+        self.given();
+        let gateway = self.forget(api, &id.name).err();
+        let store = self.store.remove(&key(id)).err().map(|e| one_line(&e));
+        let end = store
+            .as_ref()
+            .map_or(String::new(), |e| format!(", but {e}"));
+        (self.log)(&format!("{} for {}: logged out{end}", id.name, id.host));
         Ok(LoggedOut {
             kept,
-            gateway: match self.forget(api, &id.name) {
-                Err(e) if e != NOT_RUNNING => Some(e),
-                _ => None,
-            },
+            gateway: gateway.filter(|e| e != NOT_RUNNING),
+            store,
         })
     }
 
@@ -479,8 +532,13 @@ impl Kept {
                 command(id)
             ));
         }
-        let e = self.error.as_ref()?;
-        Some(format!("{e}: {}", command(id)))
+        let (e, at) = self.error.as_ref()?;
+        let left = STORE_PAUSE.checked_sub(at.elapsed())?;
+        Some(format!(
+            "{e}: asked again in {} min, or {}",
+            left.as_secs().div_ceil(60),
+            command(id)
+        ))
     }
 }
 

@@ -360,14 +360,17 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
             )
         }
     };
-    if daemon::running(paths) {
-        send_secrets(paths, &ApprovedSecrets::default())
-            .map_err(|e| format!("{done}, but not closed: {e}"))?;
-    }
-    // a gateway that does not run has forgotten its rules
+    let named = match daemon::running(paths) {
+        true => send_secrets(paths, &ApprovedSecrets::default()),
+        false => Ok(()),
+    };
+    // whatever came of that. A gateway that does not run has forgotten its rules
     if gw_state(paths)? != VmState::Stopped {
         close(&Rest(paths), &zones()).map_err(|e| format!("{done}, but not closed: {e}"))?;
     }
+    named.map_err(|e| {
+        format!("{done} and closed, but the daemon was not told that it may give no secrets ({e}): sekimore-vm down ends it")
+    })?;
     println!("{done}: both zones are closed");
     Ok(true)
 }

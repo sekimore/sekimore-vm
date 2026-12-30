@@ -5,6 +5,7 @@
 
 use std::io::{BufReader, Read, Write};
 use std::net::Shutdown;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use sekimore_vm_api::{ErrorBody, Login, LoginEvent, SecretId};
@@ -50,12 +51,18 @@ fn is(s: &str, max: usize, more: &[u8]) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || more.contains(&b))
 }
 
-/// The page is the forge's own, and neither it nor the code has anything a terminal obeys.
+/// The page is the one where GitHub takes a code, on github.com and on a server of one's own: no
+/// other of the forge's, where the person would be asked for something else.
 fn shows(host: &str, url: &str, code: &str) -> bool {
-    let path = url
-        .strip_prefix("https://")
-        .and_then(|r| r.strip_prefix(host));
-    path.is_some_and(|p| p.starts_with('/') && is(p, 200, b"/-_")) && is(code, 32, b"-")
+    url == format!("https://{host}/login/device") && is(code, 32, b"-")
+}
+
+/// For the end of a sign-in of which it is not known whether the forge issued a token.
+pub fn left(host: &str) -> String {
+    format!(
+        "An unused token may be left: see the applications at {}",
+        revoke_page(host)
+    )
 }
 
 fn scopes(v: Vec<String>) -> Vec<String> {
@@ -72,8 +79,11 @@ pub fn revoke_page(host: &str) -> String {
 
 impl Secrets {
     /// Whether a token could be kept, before the person goes and gets one.
-    fn try_store(&self) -> Result<(), String> {
-        let k = "try@sekimore-vm";
+    pub(super) fn try_store(&self) -> Result<(), String> {
+        // its own for each: two can run at once, also in the daemons of two folders
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let k = &format!("try-{}-{n}@sekimore-vm", std::process::id());
         let v = Value::new(vec![b'x'; 64]);
         let same = self.store.put(k, &v).and_then(|()| self.store.get(k));
         let gone = self.store.remove(k);
@@ -95,7 +105,12 @@ impl Secrets {
         }
         self.store.put(&key(id), v)?;
         let mut g = self.lock();
-        g.kept.insert(key(id), Kept::default());
+        g.last += 1;
+        let new = Kept {
+            number: g.last,
+            ..Kept::default()
+        };
+        g.kept.insert(key(id), new);
         // without the note it is not known after the next start, but it works until then
         if let Err(e) = self.note(&g) {
             (self.log)(&e);
@@ -173,31 +188,58 @@ impl Secrets {
         lines: &mut Lines<R>,
         tell: &mut dyn FnMut(LoginEvent) -> bool,
     ) -> Result<(), String> {
-        let mut kept = false;
+        let (mut shown, mut kept) = (false, false);
+        // a line that was cut is not read, and it can have been the token
+        let lost = |shown: bool, why: String| match shown {
+            true => format!("{why}. {}", left(&id.host)),
+            false => why,
+        };
         loop {
             let l = match lines.next() {
                 Ok(Some(l)) => l,
                 // only whose it is was not said
                 _ if kept => return Ok(()),
-                Ok(None) => return Err("the gateway ended it".into()),
-                Err(e) => return Err(one_line(&format!("the gateway: {e}"))),
+                Ok(None) => return Err(lost(shown, "the gateway ended it".into())),
+                Err(e) => return Err(lost(shown, one_line(&format!("the gateway: {e}")))),
             };
-            // not the error itself: it could quote the value
-            let said = serde_json::from_slice(&l)
-                .map_err(|_| "the gateway wrote something that is no sign-in".to_string())?;
+            let said = match serde_json::from_slice(&l) {
+                Ok(s) => s,
+                Err(_) if kept => return Ok(()),
+                // not the error itself: it could quote the value
+                Err(_) => {
+                    let why = "the gateway wrote something that is no sign-in";
+                    return Err(lost(shown, why.into()));
+                }
+            };
             let there = match said {
+                // it is signed in, whatever else comes than whose it is
+                Said::Device { .. } | Said::Value { .. } | Said::Failed { .. } if kept => {
+                    return Ok(())
+                }
+                Said::Device { .. } if shown => {
+                    let why = "the gateway gave a second page to open";
+                    return Err(lost(shown, why.into()));
+                }
+                Said::Value { .. } if !shown => {
+                    return Err("the gateway gave a token before you were asked".into())
+                }
                 Said::Device {
                     url,
                     code,
                     expires_secs,
                 } => {
                     if !shows(&id.host, &url, &code) {
-                        return Err(format!("the page to open is not one of {}", id.host));
+                        return Err(format!(
+                            "the gateway gave another page than https://{}/login/device",
+                            id.host
+                        ));
                     }
+                    shown = true;
                     tell(LoginEvent::Device {
                         url,
                         code,
-                        expires_secs,
+                        // what GitHub gives, and the gateway at most
+                        expires_secs: expires_secs.min(15 * 60),
                     })
                 }
                 Said::Value {
@@ -206,7 +248,8 @@ impl Secrets {
                     extra_scopes,
                 } => {
                     let v = BASE64_STANDARD.decode(value_base64.as_bytes());
-                    let v = Value::new(v.map_err(|_| "the gateway gave no token".to_string())?);
+                    let v = v.map_err(|_| lost(shown, "the gateway gave no token".into()))?;
+                    let v = Value::new(v);
                     // also when the client is gone: the person said yes in the browser
                     self.keep(id, &v).map_err(|e| {
                         format!(
@@ -246,7 +289,7 @@ impl Secrets {
                 Said::Other => tell(LoginEvent::Alive),
             };
             if !there {
-                return Err("the command that asked is gone".into());
+                return Err(lost(shown, "the command that asked is gone".into()));
             }
         }
     }
