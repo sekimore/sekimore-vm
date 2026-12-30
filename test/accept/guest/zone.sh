@@ -7,6 +7,7 @@
 #   zone.sh push                        the scripts next to this one into both containers
 #   zone.sh setup                       each container's eth0 and routes
 #   zone.sh dns <server> <name>         probe.py's DNS query: ok rcode=<n> answers=<ip,...>
+#   zone.sh first <net's arguments>     the first DNS answer of each container, and net, at the same time
 #   zone.sh ports <server> <port...>    probe.py's TCP connects to the gateway: a line per port
 #   zone.sh https <src> <name> <ip>     curl https://<name>/ to <ip>: "ok <code>" or "fail <why>"
 #   zone.sh httpsk <src> <name> <ip>    the same without checking the certificate: only the gateway
@@ -78,6 +79,12 @@ case ${1:-} in
     ;;
   dns)
     incus exec "$(ct "$2")" -- python3 "$IN/probe.py" dns "$2" "$3" --timeout 3
+    ;;
+  first) # <the arguments of net>: each container's first DNS answer | what net says, looked at together
+    exec 21< <(incus exec sandbox -- python3 "$IN/probe.py" first 10.100.1.1 "$2" </dev/null 2>&1 | one; echo) \
+      22< <(incus exec trusted -- python3 "$IN/probe.py" first 10.100.2.1 "$2" </dev/null 2>&1 | one; echo) \
+      23< <(bash "$0" net "${@:2}")
+    IFS= read -r a <&21; IFS= read -r b <&22; IFS= read -r l <&23; echo "sandbox $a, trusted $b | $l"
     ;;
   ports)
     s=$2; shift 2

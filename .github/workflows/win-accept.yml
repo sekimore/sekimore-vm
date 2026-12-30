@@ -55,6 +55,8 @@ jobs:
           $file = if ($env:GW_IMAGE -eq 'true') { 'test\accept\accept-gw.ps1' } else { 'test\accept\accept.ps1' }
           $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $file, '-FetchOpenVmm')
           if ($env:REPROVISION -eq 'true') { $argv += '-Reprovision' }
+          # these disks belong to the runner: one whose recipe has changed is made anew
+          if ($env:GW_IMAGE -eq 'true') { $argv += '-RedoChanged' }
           if ($env:MTU_SWEEP -eq 'true' -and $env:GW_IMAGE -ne 'true') { $argv += '-MtuSweep' }
           # no -Wait: it would also wait for any daemon or openvmm.exe left behind, until the timeout
           $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -NoNewWindow -PassThru `
