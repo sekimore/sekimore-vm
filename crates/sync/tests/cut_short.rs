@@ -231,7 +231,7 @@ fn edits_on_one_side_never_conflict() {
         };
         // every fourth kill comes at any time, the others in the work, however slow the machine is
         if round % 4 != 0 {
-            let end = Instant::now() + Duration::from_secs(30);
+            let end = Instant::now() + common::LONG;
             while there() == 0 {
                 assert!(Instant::now() < end, "round {round}: nothing arrives");
                 std::thread::sleep(Duration::from_millis(2));
@@ -284,7 +284,7 @@ fn a_full_disk_on_either_side() {
             s.error.as_ref().is_some_and(|e| e.contains("full"))
         });
         assert_eq!(s.state, sekimore_vm_sync::host::State::Syncing);
-        std::thread::sleep(Duration::from_millis(500));
+        p.rounds(5);
         for (f, c) in p
             .tree(side)
             .into_iter()

@@ -1252,13 +1252,46 @@ mod tests {
                 None => std::fs::remove_file(d.join("w/f")).unwrap(),
             }
             let mut t = Tree::open(&d.join("w"), &d.join("h2")).unwrap();
-            assert_eq!(t.placed("f", &tmp, key("new")), want, "{name_is:?}");
+            // asked again, as after one more kill, it says the same until it is cleared up
+            for _ in 0..2 {
+                assert_eq!(t.placed("f", &tmp, key("new")), want, "{name_is:?}");
+            }
+            t.clear_failed();
             let now = std::fs::read_to_string(d.join("w/f")).unwrap();
             assert_eq!(now, name_is.unwrap_or("new"));
             assert_eq!(std::fs::read_dir(d.join("w")).unwrap().count(), 1);
             // and nothing under the temporary name: it had arrived
             assert!(t.placed("f", &tmp, key("new")));
         }
+    }
+
+    /// The person's version was set apart, and then the new one does not get the name.
+    #[test]
+    fn a_conflict_that_fails_gives_the_name_back() {
+        let key = |c: &str| Key::File(Sha::of(c.as_bytes()), false);
+        let d = TestDir::new();
+        std::fs::create_dir(d.join("w")).unwrap();
+        std::fs::write(d.join("w/f"), "mine").unwrap();
+        let mut t = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+        let mut body = Some(b"new".to_vec());
+        let s = t.stage("f", key("new"), Some(key("mine")), &mut || Ok(body.take()));
+        let s = s.unwrap_or_else(|e| panic!("{e}"));
+        let keep = Keep {
+            apart: true,
+            ..Keep::default()
+        };
+        let r = t.commit(vec![s], &[keep], &mut |names| {
+            // away for a moment: it is still open here
+            std::fs::rename(d.join("w").join(names[0].1), d.join("away"))
+        });
+        assert!(r[0].is_err());
+        t.clear_failed();
+        let all: Vec<_> = std::fs::read_dir(d.join("w"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(all, ["f"]);
+        assert_eq!(std::fs::read_to_string(d.join("w/f")).unwrap(), "mine");
     }
 
     #[test]

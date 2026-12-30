@@ -74,6 +74,9 @@ pub struct Base {
     pending: Vec<Line>,
     file: Option<File>,
     lines: usize,
+    /// Nothing can be saved.
+    #[cfg(test)]
+    pub broken: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Writes a file whole or not at all.
@@ -106,6 +109,8 @@ impl Base {
             pending: Vec::new(),
             file: None,
             lines: 0,
+            #[cfg(test)]
+            broken: Default::default(),
         };
         let text = match std::fs::read(path) {
             Ok(t) => t,
@@ -264,6 +269,11 @@ impl Base {
 
     /// Makes every note durable. After an error the next call writes everything anew.
     pub fn save(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            self.file = None;
+            return Err(io::Error::other("broken by the test"));
+        }
         if self.pending.is_empty() && self.file.is_some() {
             return Ok(());
         }

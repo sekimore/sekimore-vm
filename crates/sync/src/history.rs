@@ -338,6 +338,22 @@ mod tests {
         assert_eq!(h.size(), of(3, 5));
     }
 
+    /// Both versions are of the same two days, whatever the year of the clock is.
+    #[test]
+    fn a_clock_that_is_ahead_ages_nothing() {
+        let d = TestDir::new();
+        for t in ["20200101-000000", "20200102-000000"] {
+            std::fs::create_dir_all(d.join("h/host").join(t)).unwrap();
+            std::fs::write(d.join("h/host").join(t).join("a"), t).unwrap();
+        }
+        let mut h = History::open(&d.join("h")).unwrap();
+        h.prune(Duration::from_secs(2 * 86400));
+        assert!(d.join("h/host/20200101-000000/a").exists());
+        h.prune(Duration::from_secs(86400 - 1));
+        assert!(!d.join("h/host/20200101-000000").exists());
+        assert!(d.join("h/host/20200102-000000/a").exists());
+    }
+
     #[test]
     fn a_flood_pushes_out_only_its_own() {
         let d = TestDir::new();
