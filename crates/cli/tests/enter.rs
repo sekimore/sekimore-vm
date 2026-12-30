@@ -3,12 +3,10 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +18,9 @@ use sekimore_vm_proto::enter::ToHost;
 use sekimore_vm_service::enter;
 use sekimore_vm_service::http::read_request;
 use sekimore_vm_service::runtime::{Api, ApiError};
+
+mod terminal;
+use terminal::Terminal;
 
 /// Runs what is behind the `--` of setpriv or, for root, of incus.
 const INCUS: &str = r#"#!/bin/bash
@@ -234,128 +235,45 @@ fn neither_side_waits_for_one_that_is_gone() {
     }
 }
 
-/// The CLI on a terminal of its own.
-struct Terminal {
-    ours: std::fs::File,
-    theirs: OwnedFd,
-    child: Child,
-    seen: String,
-}
-
-fn set_size(fd: &impl AsRawFd, rows: u16, cols: u16) {
-    let w = libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    assert_eq!(
-        unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &w) },
-        0
-    );
-}
-
-impl Terminal {
-    fn start(mut c: Command) -> Terminal {
-        let (mut m, mut s) = (-1, -1);
-        let null = std::ptr::null_mut();
-        assert_eq!(
-            unsafe { libc::openpty(&mut m, &mut s, null, null.cast(), null.cast()) },
-            0
-        );
-        let (m, s) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(s)) };
-        set_size(&m, 33, 77);
-        unsafe {
-            c.pre_exec(|| {
-                libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY, 0);
-                Ok(())
-            });
-        }
-        let child = c
-            .env("TERM", "xterm-ghostty")
-            .stdin(s.try_clone().unwrap())
-            .stdout(s.try_clone().unwrap())
-            .stderr(s.try_clone().unwrap())
-            .spawn()
-            .unwrap();
-        Terminal {
-            ours: m.into(),
-            theirs: s,
-            child,
-            seen: String::new(),
-        }
-    }
-
-    fn send(&mut self, s: &str) {
-        self.ours.write_all(s.as_bytes()).unwrap();
-    }
-
-    /// Reads until `want` shows.
-    fn see(&mut self, want: &str) {
-        let end = Instant::now() + Duration::from_secs(15);
-        while !self.seen.contains(want) {
-            assert!(Instant::now() < end, "no {want:?} in {:?}", self.seen);
-            let mut p = libc::pollfd {
-                fd: self.ours.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut p, 1, 100) } == 1 {
-                let mut b = [0u8; 4096];
-                let n = self.ours.read(&mut b).unwrap();
-                self.seen.push_str(&text(&b[..n]));
-            }
-        }
-    }
-
-    fn lflag(&self) -> libc::tcflag_t {
-        unsafe {
-            let mut t: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(self.theirs.as_raw_fd(), &mut t), 0);
-            t.c_lflag
-        }
-    }
-}
-
 #[test]
 fn a_shell_has_its_size_ctrl_c_the_exit_code_and_a_harmless_output() {
     let h = Home::agent("shell");
-    let mut t = Terminal::start(h.cli(&["shell", "sandbox"]));
+    let mut t = Terminal::start(&h.0, &["shell", "sandbox"]);
+    let see = |t: &Terminal, s: &str| t.see(s, 15).unwrap();
     t.send("echo size $(stty size) $TERM\r");
-    t.see("size 33 77 xterm-256color");
-    set_size(&t.ours, 40, 100);
+    see(&t, "size 33 77 xterm-256color");
+    t.resize(40, 100);
     // sent once the shell has the new size
     std::thread::sleep(Duration::from_millis(600));
     t.send("echo size $(stty size)\r");
-    t.see("size 40 100");
+    see(&t, "size 40 100");
     t.send("sleep 100\r");
     std::thread::sleep(Duration::from_millis(300));
     t.send("\x03");
     t.send("echo still-$((40+2))\r");
-    t.see("still-42");
+    see(&t, "still-42");
     // the clipboard, the title; and a mode that is left on
     t.send("printf 'A\\033]52;c;aGk=\\007B\\033]0;x\\007C\\033[31mD\\033[?1003h\\n'\r");
-    t.see("ABC\x1b[31mD\x1b[?1003h");
+    see(&t, "ABC\x1b[31mD\x1b[?1003h");
+    assert!(!t.at_rest());
     t.send("exit 9\r");
-    t.see("\x1b[?1003l");
-    until("the shell ends", 10, || {
-        t.child.try_wait().unwrap().is_some()
-    });
-    assert_eq!(t.child.wait().unwrap().code(), Some(9));
-    assert!(!t.seen.contains("\x1b]"), "{:?}", t.seen);
-    let on = libc::ICANON | libc::ECHO | libc::ISIG;
-    assert_eq!(t.lflag() & on, on, "the terminal is back as it was");
+    assert_eq!(t.exit_code(10), Some(9));
+    see(&t, "\x1b[?1003l");
+    assert!(!t.seen().contains("\x1b]"), "{:?}", t.seen());
+    assert!(t.at_rest());
 }
 
 #[test]
 fn exec_on_a_terminal_is_cleaned_and_raw_is_not() {
     let h = Home::agent("clean");
     let cmd = ["printf", "A\\033]52;c;aGk=\\007\\033[2JB\\n"];
-    let mut t = Terminal::start(h.cli(&[&["exec", "sandbox", "--"][..], &cmd].concat()));
-    t.see("AB\r\n");
-    let mut t = Terminal::start(h.cli(&[&["exec", "sandbox", "--raw", "--"][..], &cmd].concat()));
-    t.see("A\x1b]52;c;aGk=\x07\x1b[2JB\r\n");
+    let t = Terminal::start(&h.0, &[&["exec", "sandbox", "--"][..], &cmd].concat());
+    t.see("AB\r\n", 15).unwrap();
+    let t = Terminal::start(
+        &h.0,
+        &[&["exec", "sandbox", "--raw", "--"][..], &cmd].concat(),
+    );
+    t.see("A\x1b]52;c;aGk=\x07\x1b[2JB\r\n", 15).unwrap();
     // a pipe gets the bytes
     let o = h.run(&[&["exec", "sandbox", "--"][..], &cmd].concat(), b"");
     assert_eq!(o.stdout, b"A\x1b]52;c;aGk=\x07\x1b[2JB\n");
@@ -442,11 +360,15 @@ fn a_shell_cut_off_leaves_the_terminal_as_it_was() {
         .write(&mut answer)
         .unwrap();
     let h = Home::with("cut-off", hostile(answer));
-    let mut t = Terminal::start(h.cli(&["shell", "sandbox"]));
-    t.see("sekimore-vm: shell: the connection to the zone VM ended");
-    assert!(t.seen.contains("\x1b[?1049l"));
-    assert_eq!(t.child.wait().unwrap().code(), Some(125));
-    assert!(t.lflag() & libc::ICANON != 0);
+    let mut t = Terminal::start(&h.0, &["shell", "sandbox"]);
+    t.see(
+        "sekimore-vm: shell: the connection to the zone VM ended",
+        15,
+    )
+    .unwrap();
+    assert!(t.seen().contains("\x1b[?1049l"));
+    assert_eq!(t.exit_code(10), Some(125));
+    assert!(t.at_rest());
 }
 
 #[test]

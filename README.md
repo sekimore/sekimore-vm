@@ -13,7 +13,8 @@ Work in progress.
 | `crates/service` | the daemon: owns the VMs and the relays, REST API on a per-user AF_UNIX socket |
 | `crates/api` | REST types (serde), shared with other clients |
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
-| `crates/proto` | wire formats: the cable's frames, the control channel |
+| `crates/proto` | wire formats: the cable's frames, the control channel, sessions in the containers |
+| `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; built there with Debian's `rustc` |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
@@ -26,7 +27,18 @@ sekimore-vm status    # one line per VM and per wire (-v for details, --json)
 sekimore-vm down      # power off, stop the relays, remove the sockets; disks stay
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
+sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
+sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
 ```
+
+Both run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
+environment goes in except the terminal's kind.
+
+- What a container writes on your terminal is cleaned: no clipboard, no window title, no queries
+  that type an answer for you. `exec` on a terminal keeps text and colours only; `exec --raw` and a
+  pipe or file get the exact bytes.
+- `exec` exits with the command's code; 125 is sekimore-vm's own failure.
+- A command ends with its client: close the window and it is gone.
 
 Checks on Linux:
 

@@ -26,3 +26,12 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 sekimore-vm-guest-agent.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

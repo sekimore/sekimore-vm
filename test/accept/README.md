@@ -125,6 +125,13 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.pool-full` | sandbox filled its own pool with data and small files and stopped: it runs again after `pool-spare.sh open` (the detail says whether it started without), deletes them, and the spare goes back; its other files kept, trusted untouched |
 | `gw.kernel` | INFO, when the image is built: its kernel, and the base image's |
 | `gw.boot`, `gw.boot.held` | the gw VM runs the image's kernel, booted directly, by the status and by the guest itself, with its modules on the disk; the two files cannot be written, renamed or deleted while it runs |
+| `enter.exec.sandbox`, `enter.exec.trusted` | `exec` runs in the container it names, as `dev` in `/work` with the docker group; stdout and stderr apart, the exit code comes back |
+| `enter.exec.bytes`, `enter.exec.arguments`, `enter.exec.codes` | 8 MiB of every byte value through `cat` and back unchanged; arguments with spaces, quotes, `$` and `*` arrive as given; exit 0, 255, 137 (killed) and 127 (no such program) |
+| `enter.exec.root` | `--root` is uid 0 of the container only, another uid in the zone VM |
+| `enter.exec.killed`, `enter.shell.closed` | the client killed, or its window closed: the program in the container ends too, also one that ignores the hang-up |
+| `enter.way-in` | what a session shows sandbox: three streams, nothing of the host's environment, no socket and no process of the way in |
+| `enter.shell` | in a pseudo console: a login shell with the window's size, a new size, Ctrl-C (also in a flood of output), the exit code; the title and the clipboard are dropped |
+| `enter.time` | INFO: `exec sandbox -- true` from start to end |
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
 | `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |
 | `gw.boot.no-modules` | a disk without the kernel's modules: `restart gw` fails at once, the console says why; it boots again with the modules back |

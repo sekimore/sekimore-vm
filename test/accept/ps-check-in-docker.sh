@@ -1,5 +1,5 @@
 #!/bin/bash
-# Static checks of accept.ps1, accept-gw.ps1, lib.ps1 and boot.ps1 in Linux PowerShell (it cannot run here: OpenVMM and WHP are
+# Static checks of accept.ps1, accept-gw.ps1, lib.ps1, boot.ps1 and enter.ps1 in Linux PowerShell (it cannot run here: OpenVMM and WHP are
 # Windows only): it parses, has no syntax Windows PowerShell 5.1 lacks (&&, ||, ternary, ??,
 # ?.), is ASCII (5.1 reads a file without a BOM as ANSI), has LF line ends, spells every variable
 # one way (PowerShell ignores case: $r and $R are one variable) and assigns no automatic variable.
@@ -28,7 +28,7 @@ cp "$tgz" "$ctx/pwsh.tgz"
 printf 'FROM debian:trixie\nADD pwsh.tgz /opt/pwsh/\nRUN chmod +x /opt/pwsh/pwsh\nENV DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 POWERSHELL_TELEMETRY_OPTOUT=1\n' > "$ctx/Dockerfile"
 docker build -q -t sekimore-vm-pwsh "$ctx" >/dev/null || die "docker build"
 fails=0
-for f in "$here"/accept.ps1 "$here"/accept-gw.ps1 "$here"/lib.ps1 "$here"/boot.ps1; do
+for f in "$here"/accept.ps1 "$here"/accept-gw.ps1 "$here"/lib.ps1 "$here"/boot.ps1 "$here"/enter.ps1; do
   n=$(basename "$f")
   if LC_ALL=C grep -nP '[^\x00-\x7F]' "$f"; then echo "FAIL  $n is not ASCII"; fails=$((fails + 1)); else echo "ok    $n is ASCII"; fi
   if grep -q $'\r' "$f"; then echo "FAIL  $n has CR"; fails=$((fails + 1)); else echo "ok    $n has LF line ends"; fi
@@ -45,7 +45,7 @@ function Parse([string]$path) {
   return $ast
 }
 $asts = @{}
-foreach ($n in @('accept.ps1', 'accept-gw.ps1', 'lib.ps1', 'boot.ps1')) { $asts[$n] = Parse "/k/$n" }
+foreach ($n in @('accept.ps1', 'accept-gw.ps1', 'lib.ps1', 'boot.ps1', 'enter.ps1')) { $asts[$n] = Parse "/k/$n" }
 foreach ($n in $asts.Keys) {
   $ast = $asts[$n]
   $new = $ast.FindAll({ param($a)
@@ -67,7 +67,7 @@ foreach ($n in $asts.Keys) {
 }
 # one spelling per variable, over each script together with what it dot-sources (accept.ps1 only lib.ps1)
 foreach ($n in @('accept.ps1', 'accept-gw.ps1')) {
-  $with = @($asts[$n], $asts['lib.ps1']); if ($n -eq 'accept-gw.ps1') { $with += $asts['boot.ps1'] }
+  $with = @($asts[$n], $asts['lib.ps1']); if ($n -eq 'accept-gw.ps1') { $with += $asts['boot.ps1'], $asts['enter.ps1'] }
   $vars = $with | ForEach-Object { $_.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] }, $true) }
   $spell = @{}
   foreach ($v in $vars) {
