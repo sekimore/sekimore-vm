@@ -574,6 +574,7 @@ try {
   Enter-Rows
 
   # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
+  Rows-File 'kernel.ps1'
   Rows-File 'approve.ps1'
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
@@ -683,6 +684,8 @@ try {
   Row 'run' 'FAIL' $_.Exception.Message
   if ($SekimoreVm -and (Test-Path $SekimoreVm)) { Native $SekimoreVm @('down') | Out-Null }
 } finally {
+  # after the last `down`: it has [vm], which an older build in a later run cannot read
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Work 'approve\settings.toml')
   foreach ($vm in $Vms) {
     foreach ($f in @("$($vm.Name)-com1.log", "$($vm.Name)-openvmm.err")) {
       Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f)

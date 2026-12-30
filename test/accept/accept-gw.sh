@@ -142,7 +142,8 @@ zones_rows() {
 }
 
 # the disks go with the run when asked to: also after a failure, but not from under a VM
-at_finish() { [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"; }
+# after the last `down`. approve/settings.toml has [vm], which an older build cannot read
+at_finish() { rm -f "$WORK/approve/settings.toml"; [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"; }
 
 assert_host
 row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only)"
@@ -515,6 +516,8 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
 enter_rows
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
+# shellcheck source=SCRIPTDIR/kernel.sh
+. "$HERE/kernel.sh"
 # shellcheck source=SCRIPTDIR/approve.sh
 . "$HERE/approve.sh"
 
