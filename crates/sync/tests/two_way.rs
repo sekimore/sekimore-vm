@@ -209,7 +209,9 @@ fn many_deletes_ask_first() {
         fs::remove_dir_all(p.path(side, "d")).unwrap();
         let q = p
             .until("a question about all", |s| {
-                s.question.as_ref().is_some_and(|q| q.on_host + q.in_vm == 12)
+                s.question
+                    .as_ref()
+                    .is_some_and(|q| q.on_host + q.in_vm == 12)
             })
             .question
             .unwrap();
