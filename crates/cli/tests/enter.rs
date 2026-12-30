@@ -48,6 +48,9 @@ impl Api for Vm {
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }
+    fn ready(&self) -> Status {
+        unreachable!()
+    }
     fn down(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }

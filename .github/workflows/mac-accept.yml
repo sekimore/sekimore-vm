@@ -48,7 +48,7 @@ jobs:
           # the inputs arrive as env vars only and are compared with fixed values
           file=accept.sh args=()
           # slice 2 makes its disks anew each time and leaves none on the machine
-          if [ "$GW_IMAGE" = true ]; then file=accept-gw.sh args=(--remove-disks); fi
+          if [ "$GW_IMAGE" = true ]; then file=../walk/walk.sh; fi
           if [ "$REPROVISION" = true ]; then args+=(--reprovision); fi
           # accept.sh fetches the pinned vfkit. While third_party/vfkit/pin.json has no build: the
           # runner's Homebrew vfkit, which accept.sh reports as vfkit.pin INFO.

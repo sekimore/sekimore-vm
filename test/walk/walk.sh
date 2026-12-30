@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# A person's first day with the zones, as one script (macOS): make the images, start, approve rules, put
+# tools and code in, build, take a commit out, stop, start again, withdraw. The commands are those a person
+# types, each a row with how long it took. What needs a person (a sign-in, an editor) is not here.
+#
+#   bash test/walk/walk.sh [--work DIR]
+#
+# Each command runs with the environment a new terminal has after the exports below. Its disks go at the end.
+# shellcheck disable=SC2034,SC2154,SC2086,SC2016
+HERE=$(cd "$(dirname "$0")/../accept" && pwd)
+WALK=$(cd "$(dirname "$0")" && pwd)
+WORK=$HOME/.sekimore-vm-accept RESULTS=$HERE/results SELF=walk.sh TITLE="A first day with the zones, macOS"
+[ "${1:-}" != --work ] || WORK=$2
+DISKS=$WORK/vm-gw VMS="gw zone" SVM=
+# shellcheck source=SCRIPTDIR/../accept/lib.sh
+. "$HERE/lib.sh"
+verdict_of() { if [ "$1" = 0 ]; then echo PASS; else echo FAIL; fi; }
+at_finish() { [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; }
+
+assert_host
+N=0
+# step <name> <pattern the output must have, or ""> <command as a person types it> [exit code]
+step() {
+  N=$((N + 1)); _t0=$(date +%s)
+  bash -c "$3" </dev/null > "$R/step-$N.log" 2>&1; _c=$?
+  _s=$(( $(date +%s) - _t0 ))
+  _ok=1; echo "$_c" | grep -qxE "${4:-0}" || _ok=0
+  [ -z "$2" ] || grep -qE -- "$2" "$R/step-$N.log" || _ok=0
+  [ $_ok = 1 ]; row "walk.$(printf %02d $N).$1" "$(verdict_of $?)" "${_s}s, exit $_c: $ $3 => $(tail -n 14 "$R/step-$N.log" | tr -d '\r' | cut -c1-200)"
+  [ $_ok = 1 ]
+}
+# the same on a terminal, with y typed at the question
+yes_step() { step "$1" "$2" "$PY $HERE/at-tty.py '' 'y\\n' $3"; }
+
+export VM=$REPO W=$WORK KIT=$WALK
+export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
+export PATH=$VM/target/release:$PATH
+[ ! -e "$HOME/.config/sekimore-vm/config.toml" ] || die "this user has settings of their own (~/.config/sekimore-vm/config.toml): not touched"
+
+# 1. the images
+step images '' 'cd $VM && bash test/accept/accept-gw.sh --images-only' || finish 1
+# its results are a part of this run's, and not the newest run
+_d=$(ls -d "$RESULTS"/*/ | tail -n 1); _d=${_d%/}; [ "$_d" = "$R" ] || mv "$_d" "$R/images"
+SVM=$REPO/target/release/sekimore-vm TOOL=$WORK/bin/sekivm-cable
+SEKIMORE_VM_GVPROXY=$(ls -t $W/bin/gvproxy-v* 2>/dev/null | head -n 1); export SEKIMORE_VM_GVPROXY
+
+# 2. start
+step up "zone  running.*ctl ok" 'sekimore-vm up' || finish 1
+step status.sizes "sandbox" 'sekimore-vm status -v'
+step first.open "200" "sekimore-vm exec sandbox -- curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://github.com/"
+
+# 3. the rules while tools are installed
+yes_step approve.setup "rules sandbox +demo .* in force" 'sekimore-vm approve demo --file $KIT/rules.setup.yml'
+
+# 4. the tools
+step tools '^all there$' 'sekimore-vm exec sandbox --root -- bash -s < $KIT/setup.sh'
+
+# 5. the rules for work: github.com closes
+yes_step approve.work "closes:" 'sekimore-vm approve demo --file $KIT/rules.yml'
+step open "200" "sekimore-vm exec sandbox -- curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://pypi.org/"
+step closed "Could not resolve host" 'sekimore-vm exec sandbox -- curl -sS -m 10 https://github.com/' 6
+step trusted "200" "sekimore-vm exec trusted -- curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://github.com/"
+
+# 6. code in, build, docker
+step code.in '' 'cd $VM && git branch -f zone-base HEAD && git bundle create - zone-base | sekimore-vm exec sandbox -- sh -c "cat > /work/ws.bundle && git clone -q -b zone-base /work/ws.bundle /work/workspace"'
+step build "test result: ok" 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && cargo test -p sekimore-vm-api -p sekimore-vm-approve 2>&1 | tail -n 30"'
+step python "ok" 'sekimore-vm exec sandbox -- bash -lc "uv run --no-project --with pyyaml python3 -c \"import yaml; print(\\\"ok\\\", yaml.__version__)\""'
+step docker "Hello from Docker" 'sekimore-vm exec sandbox -- docker run --rm hello-world'
+
+# 7. Claude Code is there; the sign-in is a person's
+step claude.there "[0-9]+\.[0-9]+" 'sekimore-vm exec sandbox -- bash -lc "claude --version"'
+
+# 8. a commit out
+step commit '' 'sekimore-vm exec sandbox -- bash -lc "cd /work/workspace && git switch -q -c try && echo walk > walk.txt && git add walk.txt && git -c user.name=walk -c user.email=walk@example.com commit -q -m walk"'
+step code.out "walk.txt" 'cd $VM && sekimore-vm exec sandbox -- git -C /work/workspace bundle create - zone-base..try > $W/try.bundle && git fetch -q $W/try.bundle try:zone/try && git log --stat zone-base..zone/try'
+
+# stop, start again without a question, everything still there
+step down '' 'sekimore-vm down'
+step up.again "rules sandbox +demo .* in force" 'sekimore-vm up'
+step still.there "walk" 'sekimore-vm exec sandbox -- bash -lc "cat /work/workspace/walk.txt && rustc --version && claude --version"'
+step still.closed "Could not resolve host" 'sekimore-vm exec sandbox -- curl -sS -m 10 https://github.com/' 6
+step refused "github.com" "$PY \$VM/test/accept/ctl.py \$W/home/run/gw.sock 30 'sekimore-gw records tenant/sandbox/first | grep refused'"
+step withdraw "both zones are closed" 'sekimore-vm approve demo --withdraw'
+step all.closed '' 'sekimore-vm exec sandbox -- curl -sS -m 10 https://pypi.org/' '6|28'
+step down.last '' 'sekimore-vm down'
+(cd "$REPO" && git branch -q -D zone-base zone/try); rm -f "$W/try.bundle"; rm -rf "${WORK:?}/home/approvals"
+finish 0
