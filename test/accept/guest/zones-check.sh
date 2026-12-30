@@ -582,7 +582,8 @@ check_layer() {
   o=$($lib/ct-make.sh --layer $S sekivm-other </dev/null 2>&1); r=$?; stop_ct $S; o2=$($lib/ct-start.sh $S </dev/null 2>&1); r2=$?; up; u=$?
   i=$(tr '\0' ' ' < "/proc/$(cpid $S)/cmdline"); $lib/confined.sh $S; cf=$?
   d=$(dk 10 info --format '{{.Driver}} {{.ServerVersion}}' | one)
-  n=$(dk 90 run --rm --init --memory 64m $NESTED sh -c 'cat /sys/fs/cgroup/memory.max /proc/1/attr/current' | one)
+  dk 30 rm -f sekivm-layer >/dev/null; dk 90 run -d --init --memory 64m --name sekivm-layer $NESTED sleep 600 >/dev/null
+  n=$(dk 30 exec sekivm-layer cat /sys/fs/cgroup/memory.max /proc/1/attr/current | one); dk 30 rm -f sekivm-layer >/dev/null
   w=$(dk 90 run --rm -v $l:$l:ro $NESTED $bb wget -q -T 15 -O /dev/null "https://$ALLOWED/" | one; echo "exit ${PIPESTATUS[0]}")
   a=$(dk 60 pull "$ALLOWED/sekimore/none:none" | tail -n 1)
   ro=$(cx $S $bb touch $l/x </dev/null 2>&1)
@@ -593,7 +594,7 @@ check_layer() {
   [ $r = 0 ] && [ $r2 = 0 ] && [ $u = 0 ] && [[ $i == $l/* ]] && [ $cf = 0 ] && [[ $d == overlay2\ * ]] && [ "$n" = "67108864 docker-default (enforce)" ] && [ "$w" = "exit 0" ] \
     && [ -n "$a" ] && ! echo "$a" | grep -qiE 'lookup|no such host|timeout|refused|deadline|unreachable|reset|EOF|daemon running|certificate' \
     && [[ $ro == *ead-only* ]] && [ $k = 0 ] && [ "$kl" = 1 ] && [ $sr = 0 ] && [ $r3 = 0 ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
-  row container.layer $? "$S from an image with nothing but one static program: init and docker ($d) are the app layer's, for the image's user, confined; a nested container has its limit, its AppArmor profile and $ALLOWED by the wire; a killed dockerd is started again; it stops in ${st}s; then it is ours again, $T untouched" "make $r ($o), start $r2 ($o2), docker info $u, PID 1 '$i', confined $cf, driver '$d'; nested '$n' (want 67108864 docker-default (enforce)), wget '$w', pull '$a'; layer written: '$ro'; after a kill: $k, told $kl times; stop $sr after ${st}s; ours again $r3 ($o3), https $b, eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
+  row container.layer $? "$S from an image with nothing but one static program: init and docker ($d) are the app layer's, for the image's user, confined; a nested container has its limit, its AppArmor profile, docker exec, and $ALLOWED by the wire; a killed dockerd is started again; it stops in ${st}s; then it is ours again, $T untouched" "make $r ($o), start $r2 ($o2), docker info $u, PID 1 '$i', confined $cf, driver '$d'; nested '$n' (want 67108864 docker-default (enforce)), wget '$w', pull '$a'; layer written: '$ro'; after a kill: $k, told $kl times; stop $sr after ${st}s; ours again $r3 ($o3), https $b, eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
 }
 check_restarts() {
   was=$(eth0_is $S); f0=$(fwd_pid a); tp=$(cpid $T)

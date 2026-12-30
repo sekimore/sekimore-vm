@@ -99,6 +99,7 @@ done < <(find "$new" -type f)
 
 # the authorities of Debian's ca-certificates, for a dockerd in an image that has none
 cat "$root"/usr/share/ca-certificates/mozilla/*.crt > "$new/etc/ca-certificates.crt"; used="$used ca-certificates"
+mkdir "$new/etc/apparmor.d"; cp -r "$root"/etc/apparmor.d/{abi,abstractions,tunables} "$new/etc/apparmor.d/"
 install -m 0755 "$src/init" "$src/ca.sh" "$new/"
 install -m 0644 "$src/daemon.json" "$new/etc/"
 for p in $(tr ' ' '\n' <<<"$used" | sort -u); do

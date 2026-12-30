@@ -44,6 +44,9 @@ own $P/bin/docker /usr/local/bin/docker
 for p in docker-buildx docker-compose; do own $P/libexec/cli-plugins/$p /usr/local/lib/docker/cli-plugins/$p; done
 # dockerd and containerd look for this name alone, and without it run nested containers with no AppArmor profile
 own $P/libexec/apparmor_parser /sbin/apparmor_parser
+# what docker's profile includes, where it is there. Without its line `ptrace (readby)` docker exec is
+# refused here: in Incus's AppArmor namespace runc does not count as unconfined
+for d in abi abstractions tunables; do own $P/etc/apparmor.d/$d /etc/apparmor.d/$d; done
 
 $bb sh $P/ca.sh || say "the certificates are not all in place"
 
