@@ -51,7 +51,7 @@ case ${1:-} in
     st=/proc/$pid/status
     filt=$(systemctl show -P SystemCallFilter sekimore-gw | wc -w)
     sys=$(grep -E '^(Seccomp|Seccomp_filters|NoNewPrivs|CapBnd):' "$st" 2>/dev/null | one)
-    ready=$(journalctl -b -u sekimore-gw -o cat --no-pager | grep -o 'ready tenants=[^ ]* secs=[0-9.]*' | tail -n 1)
+    ready=$(journalctl -b -u sekimore-gw -o cat --no-pager | grep -o 'ready mode=.* secs=[0-9.]*' | sed 's/mode=[^ ]* //' | tail -n 1)
     eperm=$(journalctl -b -u sekimore-gw -o cat --no-pager | grep -ciE 'operation not permitted|bad system call|SIGSYS')
     echo "active=$(systemctl is-active sekimore-gw) nrestarts=$(systemctl show -P NRestarts sekimore-gw) syscallfilter_entries=$filt $sys ready=[$ready] eperm_lines=$eperm status=[$(sekimore-gw status 2>&1 | one)] tenants=[$(sekimore-gw tenants 2>&1 | paste -sd';' -)]"
     ;;
@@ -60,12 +60,12 @@ case ${1:-} in
     sleep 1
     systemctl "$1" sekimore-gw 2>&1 | one
     # restart returns at READY (Type=notify); reload only sends SIGHUP: wait for its log line
-    want='ready tenants'; [ "$1" = reload ] && want='reloaded tenants'
+    want='ready mode='; [ "$1" = reload ] && want='reloaded tenants'
     for _ in $(seq 100); do
       journalctl -u sekimore-gw --since "$since" -o cat --no-pager | grep -q "$want" && break
       sleep 0.1
     done
-    lines=$(journalctl -u sekimore-gw --since "$since" -o cat --no-pager | grep -E 'tenant .* up|ready tenants|reloaded|refused|failed' | one)
+    lines=$(journalctl -u sekimore-gw --since "$since" -o cat --no-pager | grep -E 'tenant .* up|ready mode=|reloaded|refused|failed' | sed 's/ready mode=[^ ]* /ready /' | one)
     echo "active=$(systemctl is-active sekimore-gw) nrestarts=$(systemctl show -P NRestarts sekimore-gw) log=[$lines]"
     ;;
   *)
