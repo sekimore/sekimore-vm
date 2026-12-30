@@ -74,7 +74,8 @@ pub struct VmStatus {
     /// When the guest last looked (Unix time, by the guest); absent: never, as far as it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_checked: Option<u64>,
-    /// Why the VM failed, when it did; or, stopped, that it did not power off by itself.
+    /// Why the VM failed, when it did; or, stopped or just restarted, that it did not
+    /// power off by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub disk: String,
@@ -120,6 +121,17 @@ pub struct DaemonInfo {
     /// The VMM and its pinned version, e.g. `openvmm <commit>` or `vfkit v0.6.4 <commit>`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vmm: String,
+    /// Signatures of git with the person's ssh-agent.
+    #[serde(default)]
+    pub signing: Signing,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signing {
+    pub on: bool,
+    /// Why it is off or, while it is on, why no signature is given now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
