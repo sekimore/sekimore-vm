@@ -107,13 +107,11 @@ fn parse_size(key: &str, s: &str) -> Result<u64, String> {
 
 /// A size as a person reads it.
 pub fn gib(mib: u64) -> String {
-    if mib < GIB {
-        format!("{mib} MiB")
-    } else if mib % GIB == 0 {
-        format!("{} GiB", mib / GIB)
-    } else {
+    match (mib / GIB, mib % GIB) {
+        (0, _) => format!("{mib} MiB"),
+        (whole, 0) => format!("{whole} GiB"),
         // down, so that parts never look like more than the whole
-        format!("{}.{} GiB", mib / GIB, mib % GIB * 10 / GIB)
+        (whole, rest) => format!("{whole}.{} GiB", rest * 10 / GIB),
     }
 }
 
