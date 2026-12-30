@@ -165,12 +165,51 @@ fn a_file_here_and_a_directory_there_stay() {
     assert_eq!(s.skipped[0].0, "x");
 }
 
+/// One side makes a file of a directory in which the other goes on working.
+#[test]
+fn work_in_a_directory_that_became_a_file_stays() {
+    for (side, far) in [("vm", "host"), ("host", "vm")] {
+        let mut p = Pair::synced(opts(), &[("d/a", "0"), ("d/e/b", "0"), ("other", "0")]);
+        p.stop();
+        fs::remove_dir_all(p.path(side, "d")).unwrap();
+        p.write(side, "d", "a file");
+        p.write(far, "d/a", "edited");
+        p.write(far, "d/e/new", "new");
+        p.start();
+        let s = p.settle();
+        assert_eq!(
+            s.skipped,
+            [(
+                "d".into(),
+                "a file on one side and a directory on the other".into()
+            )]
+        );
+        assert_eq!(p.read(side, "d"), "a file");
+        assert_eq!(p.read(far, "d/a"), "edited");
+        assert_eq!(p.read(far, "d/e/new"), "new");
+        assert_eq!(p.read(far, "d/e/b"), "0");
+        // the rest goes on, and so does this once the names differ
+        p.write(side, "other", "1");
+        p.settle();
+        assert_eq!(p.read(far, "other"), "1");
+        fs::rename(p.path(side, "d"), p.path(side, "d.txt")).unwrap();
+        let s = p.settle();
+        p.same();
+        assert_eq!((s.skipped_count, s.conflict_count), (0, 0), "{side}");
+        assert_eq!(p.read(side, "d/a"), "edited");
+        assert_eq!(p.read(far, "d.txt"), "a file");
+    }
+}
+
 #[test]
 fn left_out_names_stay() {
     let p = Pair::synced(opts(), &[("a", "0")]);
     p.write("vm", ".git/hooks/pre-commit", "vm");
     p.write("vm", "sub/.GIT", "vm");
     p.write("vm", "Node_Modules/x", "vm");
+    for d in [".hg", ".jj", "target", "dist", ".venv"] {
+        p.write("vm", &format!("sub/{d}/x"), "vm");
+    }
     p.write("host", "p/.git/config", "host");
     p.write("host", "p/file", "host");
     p.settle();
@@ -181,7 +220,7 @@ fn left_out_names_stay() {
             .count(),
         0
     );
-    assert!(!p.path("host", "sub/.GIT").exists());
+    assert_eq!(fs::read_dir(p.path("host", "sub")).unwrap().count(), 0);
     assert!(p.path("vm", "p/file").exists() && !p.path("vm", "p/.git").exists());
     // the directory goes in the VM as far as it was synced, and is not brought back
     fs::remove_dir_all(p.path("host", "sub")).unwrap();
@@ -273,6 +312,69 @@ fn many_deletes_ask_first() {
     assert_eq!(p.tree("host").len(), 1);
     assert_eq!(p.history("host").len(), 12);
     assert!(p.handle.answer(&q.id, Answer::Apply).is_err());
+}
+
+/// Far below the number that always asks, and nearly all there is.
+#[test]
+fn most_of_a_small_project_asks() {
+    for (side, conflicts) in [("vm", false), ("host", false), ("vm", true)] {
+        let mut p = Pair::new(opts());
+        for i in 0..40 {
+            p.write("host", &format!("src/{i}"), "mine");
+        }
+        p.write("host", "README", "mine");
+        if conflicts {
+            (0..40).for_each(|i| p.write("vm", &format!("src/{i}"), "other"));
+        }
+        p.start();
+        if !conflicts {
+            p.settle();
+            // what the zone adds does not make it less
+            (0..200).for_each(|i| p.write("vm", &format!("junk/{i}"), "j"));
+            p.settle();
+            fs::remove_dir_all(p.path(side, "src")).unwrap();
+        }
+        let q = p
+            .until("a question about all", |s| {
+                s.question
+                    .as_ref()
+                    .is_some_and(|q| q.on_host + q.in_vm == 40)
+            })
+            .question
+            .unwrap();
+        assert!(!q.all_gone && !q.new_in_vm);
+        assert_eq!(
+            p.read(if side == "vm" { "host" } else { "vm" }, "src/7"),
+            "mine"
+        );
+        p.handle.answer(&q.id, Answer::Restore).unwrap();
+        assert_eq!(p.settle().question, None);
+        p.same();
+        assert_eq!(p.read("vm", "src/7"), "mine");
+    }
+}
+
+#[test]
+fn a_few_of_many_do_not_ask() {
+    let mut p = Pair::new(opts());
+    for i in 0..41 {
+        p.write("host", &format!("{i}"), "mine");
+    }
+    p.start();
+    p.settle();
+    // half, but not more; then nine of the rest are too few for the rule, and add up to it
+    (0..20).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    let s = p.until("done, or asked", |s| {
+        s.question.is_some() || p.tree("host").len() == 21
+    });
+    assert_eq!(s.question, None);
+    p.settle();
+    (20..29).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    let s = p.until("a question", |s| {
+        s.question.as_ref().is_some_and(|q| q.on_host == 9)
+    });
+    assert_eq!(s.question.unwrap().lately, 20);
+    assert_eq!(p.tree("host").len(), 21);
 }
 
 #[test]

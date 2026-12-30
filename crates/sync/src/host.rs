@@ -26,10 +26,15 @@ use crate::{BATCH_BYTES, BATCH_FILES, HISTORY_DAYS, STAGE_FILES};
 const MIN_GAP: Duration = Duration::from_millis(100);
 /// Deletes and rewrites add up over this time toward [`Options::mass`].
 const WINDOW: u64 = 600;
+/// Deletes and conflicts from this number on also pause the folder when they are more than half of
+/// its files: in a small project [`Options::mass`] is all of it.
+const SHARE_FROM: usize = 10;
 /// How much a listing may hold in all, so that the zone cannot fill the host's memory.
 const LISTING_MAX: usize = 256 << 20;
 /// Entries of a list in [`Status`].
 const SHOWN: usize = 100;
+/// Characters of a text in it.
+const SHOWN_CHARS: usize = 300;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -433,7 +438,7 @@ impl Folder {
                 let mut c = self.handle.lock();
                 if c.status.state != State::Failed {
                     c.status.state = State::Waiting;
-                    c.status.error = Some(printable(&why));
+                    c.status.error = Some(shown(&why));
                 }
             }
             if !self.handle.sleep(self.opts.retry) {
@@ -724,7 +729,7 @@ impl Folder {
         self.next_due = None;
         let mut c = self.handle.lock();
         c.status.state = State::Failed;
-        c.status.error = Some(printable(&why));
+        c.status.error = Some(shown(&why));
     }
 
     fn skip(&mut self, p: &str, why: impl Into<String>) {
@@ -904,6 +909,7 @@ impl Folder {
         for (p, k) in agreed {
             self.base.set(&p, k, By::Host);
         }
+        clash.extend(self.in_the_way(&acts));
         if !clash.is_empty() {
             for p in clash {
                 self.skip(&p, "a file on one side and a directory on the other");
@@ -993,6 +999,33 @@ impl Folder {
         self.answered(&acts);
         self.publish(pending);
         r.map(|()| decided)
+    }
+
+    /// Files where the other side goes on working in a directory of that name: what changed in there
+    /// has no place on the side of the file.
+    fn in_the_way(&self, acts: &[Act]) -> BTreeSet<String> {
+        let made: HashSet<(Side, &str)> = acts
+            .iter()
+            .filter(|a| a.new == Some(Key::Dir))
+            .map(|a| (a.side, a.path.as_str()))
+            .collect();
+        let mut out = BTreeSet::new();
+        for a in acts.iter().filter(|a| a.new.is_some()) {
+            let there = match a.side {
+                Side::Host => &self.host,
+                Side::Vm => &self.vm,
+            };
+            let mut p = split(&a.path).0;
+            while !p.is_empty() {
+                if there.get(p).is_some_and(|r| r.kind != RecKind::Dir)
+                    && !made.contains(&(a.side, p))
+                {
+                    out.insert(p.to_owned());
+                }
+                p = split(p).0;
+            }
+        }
+        out
     }
 
     /// What every file of the host was when both sides had it is noted, but for those that are
@@ -1093,6 +1126,12 @@ impl Folder {
             > 1;
         let all_gone =
             had && (!files(&self.vm) || !files(&self.host)) && hits.iter().filter(open).count() > 0;
+        let share = [Side::Host, Side::Vm].iter().any(|side| {
+            let lost =
+                |a: &&&Act| a.side == *side && (a.conflict || !a.new.is_some_and(|k| k.is_file()));
+            let lost: Vec<&Act> = hits.iter().filter(lost).filter(open).copied().collect();
+            self.most_of_it(*side, &lost)
+        });
         // whoever forgets what both had turns every change into a conflict
         let new_in_vm = self.base.fresh && hits.iter().filter(open).count() > 0;
         let need = hits
@@ -1103,7 +1142,7 @@ impl Folder {
             .map(|r| weight(r.size))
             .sum();
         let history_full = need > 0 && !self.tree.history.fits(need);
-        if most <= self.opts.mass && !all_gone && !history_full && !new_in_vm {
+        if most <= self.opts.mass && !share && !all_gone && !history_full && !new_in_vm {
             if self.asked.as_ref().is_some_and(|a| a.answer.is_none()) {
                 self.asked = None; // whoever did it has undone it
             }
@@ -1133,11 +1172,7 @@ impl Folder {
             new_in_vm,
             all_gone,
             history_full,
-            paths: changes
-                .keys()
-                .take(SHOWN)
-                .map(|(_, p)| printable(p))
-                .collect(),
+            paths: changes.keys().take(SHOWN).map(|(_, p)| shown(p)).collect(),
         };
         self.asked = Some(Asked {
             q,
@@ -1145,6 +1180,36 @@ impl Folder {
             answer: None,
         });
         true
+    }
+
+    /// Whether these are more than half of the files both sides had; or of those the person's side
+    /// wrote, which the VM's side cannot add to.
+    fn most_of_it(&self, side: Side, lost: &[&Act]) -> bool {
+        if lost.is_empty() {
+            return false;
+        }
+        let lately = match side {
+            Side::Host => &self.window.host,
+            Side::Vm => &self.window.vm,
+        };
+        let known = |p: &str| self.base.get(p).is_some();
+        let gone = lately.keys().filter(|p| !known(p)).count();
+        let of = |mine: bool| {
+            let counts = |p: &str| !mine || self.base.by(p) == By::Host;
+            let lost: Vec<&&Act> = lost.iter().filter(|a| counts(&a.path)).collect();
+            let n = lost.len() + gone;
+            let files = self.base.map().iter();
+            let files = || {
+                files
+                    .clone()
+                    .filter(|(p, k)| k.is_file() && counts(p))
+                    .count()
+            };
+            // in conflict from the start: neither side's list of what both had knows them
+            let new = lost.iter().filter(|a| !known(&a.path)).count();
+            n >= SHARE_FROM && !lost.is_empty() && 2 * n > files() + new + gone
+        };
+        of(false) || of(true)
     }
 
     /// The question is closed once everything it was about is done.
@@ -1561,7 +1626,6 @@ impl Folder {
         );
         let skipped_count = skipped.len();
         skipped.truncate(SHOWN);
-        let cut = |s: &str| printable(&s.chars().take(300).collect::<String>());
         if pending == 0 && question.is_none() {
             self.broken = None;
         }
@@ -1577,15 +1641,15 @@ impl Folder {
                 (_, 0) => State::Synced,
                 _ => State::Syncing,
             },
-            error: self.trouble.as_deref().or(self.broken.as_deref()).map(printable).or_else(|| {
-                self.base_lost.as_ref().map(|w| format!("the record of what was synced could not be read ({}); both sides were compared anew", printable(w)))
+            error: self.trouble.as_deref().or(self.broken.as_deref()).map(shown).or_else(|| {
+                self.base_lost.as_ref().map(|w| format!("the record of what was synced could not be read ({}); both sides were compared anew", shown(w)))
             }),
             synced: self.base.map().len(),
             pending,
             question,
-            conflicts: self.copies.iter().take(SHOWN).map(|p| cut(p)).collect(),
+            conflicts: self.copies.iter().take(SHOWN).map(|p| shown(p)).collect(),
             conflict_count: self.copies.len(),
-            skipped: skipped.into_iter().map(|(p, w)| (cut(&p), cut(&w))).collect(),
+            skipped: skipped.into_iter().map(|(p, w)| (shown(&p), shown(&w))).collect(),
             skipped_count,
             history: self.tree.history.size(),
             last_sync,
@@ -1618,6 +1682,15 @@ struct Heard {
     failed: Option<String>,
     /// The rest of the listing is still on its way.
     cut: bool,
+}
+
+/// A text of the zone's, short and harmless enough for a terminal.
+fn shown(s: &str) -> String {
+    let mut out: String = s.chars().take(SHOWN_CHARS).collect();
+    if out.len() < s.len() {
+        out.push_str("...");
+    }
+    printable(&out)
 }
 
 /// Whose version it is that is written on this side.

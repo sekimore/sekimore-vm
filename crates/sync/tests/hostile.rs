@@ -865,3 +865,20 @@ fn a_new_disk_at_every_link_multiplies_nothing() {
         assert!(q.new_in_vm && q.conflicts > 90, "{trick}: {q:#?}");
     }
 }
+
+#[test]
+fn a_long_error_is_shown_short() {
+    let h = Host::new();
+    let s = h.run(
+        opts(),
+        Duration::from_secs(1),
+        Box::new(|c, _| {
+            c.send(&Msg::Failed {
+                why: "\u{1b}[2J".repeat(50_000),
+            })
+        }),
+    );
+    let e = s.error.unwrap();
+    assert!(e.starts_with("the guest: ") && e.ends_with("..."), "{e}");
+    assert!(e.len() < 3000 && !e.contains('\u{1b}'), "{}", e.len());
+}

@@ -184,3 +184,36 @@ fn a_look_at_the_noticed_places_finds_the_same() {
     }
     assert!(some * 2 < all, "{some} names looked at, {all} are there");
 }
+
+/// A program with the file mapped into its memory: its writes after the first change no time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_write_through_memory_is_found() {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, at: i64) -> *mut u8;
+    }
+    let d = TestDir::new();
+    let f = d.join("w/db");
+    fs::create_dir(d.join("w")).unwrap();
+    fs::write(&f, [b'a'; 4096]).unwrap();
+    let mut tree = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+    tree.mapped = Duration::from_millis(500);
+    let mut scan = |full| {
+        let mut w = Watch::default();
+        let e = Exclude::default();
+        tree.scan(&e, LIMITS, &mut w, full, &mut || Ok(())).unwrap();
+        tree.entries()["db"].sha.unwrap()
+    };
+    let file = fs::OpenOptions::new().read(true).write(true).open(&f);
+    let file = file.unwrap();
+    // SAFETY: a shared mapping of one page of a file that stays that long, used through `m` alone.
+    let m = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 1, file.as_raw_fd(), 0) };
+    assert_ne!(m as isize, -1);
+    unsafe { m.write_volatile(b'b') };
+    scan(true);
+    unsafe { m.write_volatile(b'c') };
+    let real = || sekimore_vm_sync::model::Sha::of(&fs::read(&f).unwrap());
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(scan(true), real());
+}
