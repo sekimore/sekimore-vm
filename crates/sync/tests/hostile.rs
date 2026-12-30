@@ -578,6 +578,8 @@ fn a_guest_that_hangs_is_not_synced() {
                 let t = since.get().unwrap_or_else(Instant::now);
                 since.set(Some(t));
                 let t = t.elapsed();
+                // of after that moment, however long this thread was not run meanwhile
+                let s = h.handle.lock().unwrap().as_ref().unwrap().status();
                 let e = s.error.as_ref();
                 let e = e.is_some_and(|e| e.contains("answer") || e.contains("without end"));
                 told.set(told.get() || e);

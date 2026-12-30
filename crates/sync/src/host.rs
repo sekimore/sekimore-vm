@@ -190,7 +190,7 @@ struct Control {
     stop: bool,
     /// Everything is to be looked at.
     look: bool,
-    /// Rounds that came to their end.
+    /// Rounds that came to their end, also those that found a side that cannot be looked at.
     rounds: u64,
     remote: Option<Remote>,
 }
@@ -257,8 +257,9 @@ impl Handle {
         }
     }
 
-    /// For tests: how often both sides were looked at, and what was found was told. One that ends
-    /// may have begun before anything that was done just now; the second from here on did not.
+    /// For tests: how often both sides were looked at, or that this failed, and what was found was
+    /// told. One that ends may have begun before anything that was done just now; the second from
+    /// here on did not.
     #[doc(hidden)]
     pub fn rounds(&self) -> u64 {
         self.lock().rounds
@@ -327,7 +328,8 @@ struct Asked {
     q: Question,
     changes: Changes,
     since: Instant,
-    /// It is what an answer left open: that is asked however few they are.
+    /// It is what an answer left open: that is asked however few they are, once. A log that is
+    /// written all the time would keep the folder waiting for ever otherwise.
     rest: bool,
 }
 
@@ -337,6 +339,8 @@ struct Given {
     changes: Changes,
     /// It has begun, and some of it was still to be done.
     any: bool,
+    /// What it leaves open is asked.
+    asks: bool,
 }
 
 impl Given {
@@ -895,6 +899,7 @@ impl Folder {
             answer: a,
             changes: q.changes,
             any: false,
+            asks: !q.rest,
         });
         true
     }
@@ -1363,9 +1368,12 @@ impl Folder {
             .map(|(p, r)| cost(p, r.size))
             .sum();
         let history_full = need > 0 && !self.tree.history.fits(need);
-        let just_now = self.given.as_ref().is_some_and(|g| !g.any);
-        let rest = (just_now || self.asked.as_ref().is_some_and(|a| a.rest))
-            && hits.iter().any(|a| open(&a));
+        let left = self.given.as_ref().is_some_and(|g| !g.any && g.asks);
+        let stands = |a: &&Act| {
+            let asked = self.asked.as_ref().filter(|q| q.rest);
+            asked.is_some_and(|q| q.changes.get(&(a.side, a.path.clone())) == Some(&a.new))
+        };
+        let rest = hits.iter().filter(open).any(|a| left || stands(a));
         if most <= self.opts.mass && !share && !all_gone && !history_full && !unknown && !rest {
             let undone = self.asked.take(); // by whoever did it
             self.no_longer_shown(undone);
