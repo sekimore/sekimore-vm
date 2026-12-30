@@ -103,13 +103,18 @@ cargo test
 
 Not usable yet: the gw VM's part, in its image and in sekimore-gw, is still to come.
 
-A zone can have git sign commits and tags with your SSH key, which stays in your ssh-agent. It is
-off until you name the key when the daemon starts:
+Git in the sandbox can sign commits and tags with your SSH key, which stays in your ssh-agent. It is off
+until both of these are there:
 
-```
-ssh-keygen -lf ~/.ssh/id_ed25519.pub    # the fingerprint, SHA256:...
-SEKIMORE_VM_SIGNING_KEY=SHA256:... sekimore-vm up
-```
+- in the project's `config.yml`, which you approve: `git_signing: true`
+- in your settings file, the key's fingerprint, as `ssh-keygen -lf ~/.ssh/id_ed25519.pub` prints it:
+
+  ```toml
+  [git_signing]
+  key = "SHA256:..."
+  ```
+
+A change of the key counts at once for the host, and for the gateway from the next `up`.
 
 - Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
 - Only signatures of git with this one key: no login, no other key, no list of them.

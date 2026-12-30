@@ -294,6 +294,9 @@ mod tests {
             }),
             vms: vec![],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         for (on, why, line) in [
             (false, None, ""),

@@ -16,6 +16,8 @@ sekimore-vm-proto.workspace = true
 sekimore-vm-vmm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# the settings file
+toml.workspace = true
 
 [dev-dependencies]
 ring.workspace = true

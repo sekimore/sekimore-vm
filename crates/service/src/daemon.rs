@@ -56,7 +56,7 @@ pub fn run(paths: Paths) -> io::Result<()> {
         paths: paths.clone(),
         vmm,
     };
-    let signing = Arc::new(Signing::from_env());
+    let signing = Arc::new(Signing::from_env(paths.settings.clone()));
     let svc = Arc::new(Service::new(host, Timing::default()).with_signing(signing.clone()));
     {
         let svc = svc.clone();
