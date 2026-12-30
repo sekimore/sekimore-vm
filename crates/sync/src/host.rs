@@ -39,7 +39,7 @@ pub struct Options {
     pub max_file: u64,
     /// A folder with more files and directories is not synced.
     pub max_entries: usize,
-    /// More deletes and rewrites than this on one side, in ten minutes, pause the folder.
+    /// More deletes, rewrites and conflicts than this on one side, in ten minutes, pause the folder.
     pub mass: usize,
     /// A change is taken over once it has looked the same for this long.
     pub quiet: Duration,
@@ -98,7 +98,8 @@ pub enum State {
     Stopped,
 }
 
-/// What a paused folder asks: may these files be deleted or replaced?
+/// What a paused folder asks: may these files be deleted or replaced? In a conflict the host's
+/// file is replaced as well, and kept next to the VM's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     /// Names exactly these changes. An answer to another question is refused.
@@ -107,6 +108,13 @@ pub struct Question {
     pub in_vm: usize,
     /// Done without asking in the last minutes; they count as well.
     pub lately: usize,
+    /// How many of those on the host are conflicts.
+    #[serde(default)]
+    pub conflicts: usize,
+    /// The VM's folder is another one than the host's was synced with, so what each side changed
+    /// is not known.
+    #[serde(default)]
+    pub new_in_vm: bool,
     /// One side has lost all its files.
     pub all_gone: bool,
     /// The history has no room for these versions but by dropping older ones of the host's.
@@ -119,9 +127,10 @@ pub struct Question {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Answer {
-    /// Delete and replace them; the old ones go to the history.
+    /// Delete and replace them. The old ones go to the history; those in conflict stay as copies.
     Apply,
-    /// Put back what both sides last had; the new ones go to the history.
+    /// Put back what the other side still has, in a conflict the host's; the new ones go to the
+    /// history of their side.
     Restore,
 }
 
@@ -304,8 +313,6 @@ pub struct Folder {
     dirty: bool,
     since: HashMap<String, Seen>,
     next_due: Option<Instant>,
-    /// Sent to the VM, and the answer lost with the link: it may be there.
-    unacked: HashMap<String, Option<Key>>,
     asked: Option<Asked>,
     window: Window,
     skipped: BTreeMap<String, String>,
@@ -399,7 +406,6 @@ impl Folder {
             dirty: true,
             since: HashMap::new(),
             next_due: None,
-            unacked: HashMap::new(),
             asked: None,
             window: window.unwrap_or_default(),
             skipped: BTreeMap::new(),
@@ -459,9 +465,9 @@ impl Folder {
             _ => return Err(conn.refuse("the guest speaks another protocol").into()),
         };
         if self.base.tree != tree {
-            // a new disk in the VM: an empty folder there is new, not emptied
+            // a new disk in the VM: an empty folder there is new, not emptied. The zone can say so
+            // at any time; see `ask`
             self.base.restart(&tree)?;
-            self.unacked.clear();
         }
         self.vm.clear();
         self.changed = None;
@@ -811,20 +817,41 @@ impl Folder {
         false
     }
 
+    /// What was on its way when the last link or process ended. Where it arrived, it is what both
+    /// sides had: an edit of the other side since then is one edit, not two.
+    fn what_came(&mut self) {
+        for (p, (key, by)) in self.base.all_coming().clone() {
+            let side = match by {
+                By::Host => &self.vm,
+                By::Vm => &self.host,
+            };
+            let there = side.get(&p);
+            if there.is_some_and(|r| r.kind == RecKind::File && r.sha.is_none()) {
+                continue; // being written: looked at again
+            }
+            let mut now = there.and_then(Rec::key);
+            if by == By::Vm && !self.opts.exec {
+                now = adopt_exec(now, key, None);
+            }
+            // a link or what cannot be read is there, and has no key
+            if now == key && there.is_some() == key.is_some() {
+                self.base.set(&p, key, by);
+            } else {
+                self.base.not_coming(&p);
+            }
+        }
+    }
+
     fn decide_all(&mut self, conn: &mut Conn, host_now: i64) -> Result<Duration, Broken> {
         let began = Instant::now();
-        let some = self.changed.take().filter(|_| self.unacked.is_empty());
+        self.what_came();
+        let all = self.base.all_coming().is_empty();
+        let some = self.changed.take().filter(|_| all);
         let later = match &some {
             // what is left out, and why, depends on names and kinds alone
             Some(_) => HashSet::new(),
             None => self.look(),
         };
-        for (p, k) in std::mem::take(&mut self.unacked) {
-            // the host's own version, and not a change made in the VM
-            if self.keys(&p).0 == k && self.base.get(&p) != k {
-                self.base.set(&p, k, By::Host);
-            }
-        }
         let paths: BTreeSet<&String> = match &some {
             Some(l) => l.iter().chain(self.since.keys()).collect(),
             None => self
@@ -869,6 +896,7 @@ impl Folder {
                 }
                 Verdict::ToHost => acts.push(act(Side::Host, v, h, false)),
                 Verdict::ToVm => acts.push(act(Side::Vm, h, v, false)),
+                Verdict::Conflict if restore(Side::Host) => acts.push(act(Side::Vm, h, v, false)),
                 Verdict::Conflict => acts.push(act(Side::Host, v, h, true)),
                 Verdict::TypeConflict => clash.push(p.clone()),
             }
@@ -924,6 +952,9 @@ impl Folder {
         let decided = began.elapsed();
         let r = self.apply(conn, &ready);
         self.note_lately(&ready);
+        if self.base.fresh && self.all_known() {
+            self.base.settled();
+        }
         self.save();
         let r = r.and_then(|()| Ok(conn.check()?));
         let left: Vec<&Act> = acts
@@ -962,6 +993,18 @@ impl Folder {
         self.answered(&acts);
         self.publish(pending);
         r.map(|()| decided)
+    }
+
+    /// What every file of the host was when both sides had it is noted, but for those that are
+    /// never synced. "Nothing to do" would not do: the zone can hide a name for a while behind a
+    /// link or a second spelling.
+    fn all_known(&self) -> bool {
+        self.host.iter().all(|(p, r)| {
+            r.kind != RecKind::File
+                || self.base.get(p).is_some()
+                || r.size > self.opts.max_file
+                || path_problem(p).is_some()
+        })
     }
 
     // ---- when to act
@@ -1050,15 +1093,17 @@ impl Folder {
             > 1;
         let all_gone =
             had && (!files(&self.vm) || !files(&self.host)) && hits.iter().filter(open).count() > 0;
+        // whoever forgets what both had turns every change into a conflict
+        let new_in_vm = self.base.fresh && hits.iter().filter(open).count() > 0;
         let need = hits
             .iter()
-            .filter(|a| a.side == Side::Host && self.base.by(&a.path) == By::Host)
+            .filter(|a| a.side == Side::Host && !a.conflict && self.base.by(&a.path) == By::Host)
             .filter(open)
             .filter_map(|a| self.host.get(&a.path))
             .map(|r| weight(r.size))
             .sum();
         let history_full = need > 0 && !self.tree.history.fits(need);
-        if most <= self.opts.mass && !all_gone && !history_full {
+        if most <= self.opts.mass && !all_gone && !history_full && !new_in_vm {
             if self.asked.as_ref().is_some_and(|a| a.answer.is_none()) {
                 self.asked = None; // whoever did it has undone it
             }
@@ -1084,6 +1129,8 @@ impl Folder {
             on_host: n(Side::Host),
             in_vm: n(Side::Vm),
             lately: self.window.host.len() + self.window.vm.len(),
+            conflicts: hits.iter().filter(|a| a.conflict).count(),
+            new_in_vm,
             all_gone,
             history_full,
             paths: changes
@@ -1126,10 +1173,29 @@ impl Folder {
         let _ = serde_json::to_vec(&self.window).map(|b| write_new(&self.state.join("window"), &b));
     }
 
-    fn save(&mut self) {
-        if let Err(e) = self.base.save() {
+    fn save(&mut self) -> bool {
+        let r = self.base.save();
+        if let Err(e) = &r {
             self.trouble = Some(format!("what is synced cannot be noted: {e}"));
         }
+        r.is_ok()
+    }
+
+    /// Notes what `acts` are about to write. False: it could not be noted, so nothing is written.
+    fn note_ahead<'a>(&mut self, acts: impl Iterator<Item = (&'a Act, Option<Key>)>) -> bool {
+        let mut noted = Vec::new();
+        for (a, k) in acts {
+            self.base.coming(&a.path, k, whose(a.side));
+            noted.push(a);
+        }
+        let ok = self.save();
+        if !ok {
+            for a in noted {
+                self.base.not_coming(&a.path);
+                self.went_wrong(a, Some("on the host: it cannot be noted".into()));
+            }
+        }
+        ok
     }
 
     // ---- acting
@@ -1158,11 +1224,7 @@ impl Folder {
     }
 
     fn did(&mut self, a: &Act) {
-        let by = match a.side {
-            Side::Host => By::Vm,
-            Side::Vm => By::Host,
-        };
-        self.base.set(&a.path, a.new, by);
+        self.base.set(&a.path, a.new, whose(a.side));
         self.done.insert(a.path.clone());
     }
 
@@ -1175,6 +1237,7 @@ impl Folder {
     }
 
     fn went_wrong(&mut self, a: &Act, why: Option<String>) {
+        self.base.not_coming(&a.path);
         if let Some(s) = self.since.get_mut(&a.path) {
             s.why = why;
         }
@@ -1200,6 +1263,7 @@ impl Folder {
         let why = match o {
             Outcome::Ok => return self.did(a),
             Outcome::NotEmpty => {
+                self.base.not_coming(&a.path);
                 self.done.insert(a.path.clone());
                 return self.skip(
                     &a.path,
@@ -1232,7 +1296,11 @@ impl Folder {
         let went = |a: &Act| a.new.is_none() && !is(a.old, true);
         let emptied = |a: &Act| !made(a) && is(a.old, true);
 
-        for a in on(Side::Host, &made) {
+        let mut dirs = on(Side::Host, &made);
+        if !dirs.is_empty() && !self.note_ahead(dirs.iter().map(|a| (a, a.new))) {
+            dirs.clear();
+        }
+        for a in dirs {
             let keep = self.keep(&a);
             let r = a
                 .old
@@ -1297,6 +1365,11 @@ impl Folder {
 
     fn vm_ops(&mut self, conn: &mut Conn, acts: &[Act]) -> Result<(), Broken> {
         for batch in acts.chunks(BATCH_FILES) {
+            // a file that takes a directory's name follows later
+            let after = |a: &Act| a.new.filter(|k| !k.is_file());
+            if !self.note_ahead(batch.iter().map(|a| (a, after(a)))) {
+                continue;
+            }
             let mut ops = Vec::new();
             let mut counts = Vec::new();
             for a in batch {
@@ -1314,8 +1387,6 @@ impl Folder {
                     ops.push(Op::Mkdir { path: path() });
                 }
                 counts.push(ops.len() - n);
-                let after = if a.new == Some(Key::Dir) { a.new } else { None };
-                self.unacked.insert(a.path.clone(), after);
             }
             let n = ops.len();
             conn.send(&Msg::Do { ops })?;
@@ -1325,9 +1396,8 @@ impl Folder {
                     .by_ref()
                     .take(n)
                     .fold(Outcome::Ok, |a, b| if a == Outcome::Ok { b } else { a });
-                self.unacked.remove(&a.path);
                 let part = Act {
-                    new: a.new.filter(|k| !k.is_file()),
+                    new: after(a),
                     ..a.clone()
                 };
                 self.vm_result(&part, o);
@@ -1403,6 +1473,9 @@ impl Folder {
                 });
                 ready.push(a);
             }
+            if !self.note_ahead(ready.iter().map(|a| (a, a.new))) {
+                continue;
+            }
             conn.send(&Msg::Get {
                 files: files.iter().map(|f| (f.path.clone(), f.size)).collect(),
             })?;
@@ -1433,8 +1506,8 @@ impl Folder {
                 })
             };
             let files: Vec<PutFile> = batch.iter().filter_map(file).collect();
-            for f in &files {
-                self.unacked.insert(f.path.clone(), Some(f.key));
+            if !self.note_ahead(batch.iter().map(|(a, _)| (a, a.new))) {
+                continue;
             }
             conn.queue(&Msg::Put {
                 files: files.clone(),
@@ -1460,7 +1533,6 @@ impl Folder {
             conn.flush()?;
             let r = self.results(conn, files.len())?;
             for ((a, _), o) in batch.iter().zip(r) {
-                self.unacked.remove(&a.path);
                 self.vm_result(a, o);
             }
             self.save();
@@ -1548,6 +1620,14 @@ struct Heard {
     cut: bool,
 }
 
+/// Whose version it is that is written on this side.
+fn whose(s: Side) -> By {
+    match s {
+        Side::Host => By::Vm,
+        Side::Vm => By::Host,
+    }
+}
+
 fn other(s: Side) -> Side {
     match s {
         Side::Host => Side::Vm,
@@ -1555,9 +1635,10 @@ fn other(s: Side) -> Side {
     }
 }
 
-/// A file would be deleted or replaced by it. A conflict keeps both.
+/// A file would be deleted or replaced by it. In a conflict it is kept under another name; to
+/// whoever has a thousand of them that is no less of a mess.
 fn destroys(a: &Act) -> bool {
-    !a.conflict && a.old.is_some_and(|k| k.is_file())
+    a.old.is_some_and(|k| k.is_file())
 }
 
 /// Only for the person: it holds old versions of their files.

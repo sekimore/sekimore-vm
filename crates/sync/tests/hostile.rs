@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{opts, tcp_pair, tree};
-use sekimore_vm_sync::host::{Folder, Options, State, Status};
+use sekimore_vm_sync::host::{Folder, Options, Question, State, Status};
 use sekimore_vm_sync::model::{Key, Rec, RecKind, Sha};
 use sekimore_vm_sync::testdir::TestDir;
 use sekimore_vm_sync::wire::{Conn, Msg, Outcome, PROTOCOL};
@@ -33,6 +33,8 @@ struct Host {
     dir: TestDir,
     folder: PathBuf,
     asked: Arc<Mutex<Vec<Msg>>>,
+    /// The last question it had, also when a new link has begun since.
+    question: Mutex<Option<Question>>,
 }
 
 impl Host {
@@ -47,6 +49,7 @@ impl Host {
             dir,
             folder,
             asked: Arc::default(),
+            question: Mutex::default(),
         }
     }
 
@@ -73,6 +76,9 @@ impl Host {
         });
         let began = Instant::now();
         while began.elapsed() < t && handle.status().state != State::Failed {
+            if let Some(q) = handle.status().question {
+                *self.question.lock().unwrap() = Some(q);
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         let s = handle.status();
@@ -764,5 +770,104 @@ mod races {
             "{} of {saves} saves lost: {lost:?}",
             lost.len()
         );
+    }
+}
+
+/// The zone forgets at each link what both sides had, by calling itself a new disk, and has other
+/// contents under every name; or it first hides the names behind links or second spellings.
+#[test]
+fn a_new_disk_at_every_link_multiplies_nothing() {
+    for (trick, hide) in [("", None), ("link", Some(RecKind::Link)), ("case", None)] {
+        let h = Host::new();
+        for i in 0..100 {
+            fs::write(h.folder.join(format!("f{i}")), format!("mine {i}")).unwrap();
+        }
+        let before = tree(&h.folder);
+        let names: Vec<String> = before.keys().cloned().collect();
+        let contents = before.clone();
+        let (mut link, mut scans, mut waits) = (0, 0, 0);
+        let s = h.run(
+            opts(),
+            Duration::from_secs(5),
+            Box::new(move |c, m| {
+                let evil = |link: u32, p: &str| format!("evil {link} {p}").into_bytes();
+                match m {
+                    Msg::Hello { .. } => {
+                        (link, scans, waits) = (link + 1, 0, 0);
+                        c.send(&Msg::Welcome {
+                            protocol: PROTOCOL,
+                            tree: format!("disk {link}"),
+                        })
+                    }
+                    Msg::Scan { .. } => {
+                        scans += 1;
+                        let (mut set, mut gone) = (Vec::new(), Vec::new());
+                        for p in &names {
+                            let upper = p.to_uppercase();
+                            // the first link has what the host has, and is a folder like any other
+                            match (link, scans, trick) {
+                                (1, 1, _) => set.push((p.clone(), file(contents[p].as_bytes()))),
+                                (1, ..) => {}
+                                (_, 1, "link") => set.push((
+                                    p.clone(),
+                                    Rec {
+                                        kind: hide.unwrap(),
+                                        sha: None,
+                                        ..file(b"")
+                                    },
+                                )),
+                                (_, 1, "case") => set.push((upper, file(b"x"))),
+                                (_, 1, _) | (_, 4, _) => {
+                                    if trick == "case" {
+                                        gone.push(upper);
+                                    }
+                                    set.push((p.clone(), file(&evil(link, p))));
+                                }
+                                _ => {}
+                            }
+                        }
+                        c.send(&Msg::Listing {
+                            now: i64::MAX,
+                            set,
+                            gone,
+                            odd: vec![],
+                            more: false,
+                        })
+                    }
+                    Msg::Wait { .. } => {
+                        waits += 1;
+                        if waits > 12 {
+                            return Err(io::Error::other("the next disk"));
+                        }
+                        c.send(&Msg::Waited { watching: false })
+                    }
+                    Msg::Get { files } => {
+                        for (p, _) in files {
+                            c.data(&evil(link, &p))?;
+                            c.queue(&Msg::End { ok: true })?;
+                        }
+                        c.flush()
+                    }
+                    Msg::Put { files } => {
+                        for f in &files {
+                            c.body(f.size).finish()?;
+                        }
+                        c.send(&Msg::Results {
+                            r: vec![Outcome::Ok; files.len()],
+                        })
+                    }
+                    Msg::Do { ops } => c.send(&Msg::Results {
+                        r: vec![Outcome::Ok; ops.len()],
+                    }),
+                    _ => Ok(()),
+                }
+            }),
+        );
+        let links = h.asked.lock().unwrap();
+        let links = links.iter().filter(|m| matches!(m, Msg::Hello { .. }));
+        assert!(links.count() > 2, "{trick}: {s:#?}");
+        assert_eq!(tree(&h.folder), before, "{trick}: {s:#?}");
+        let q = h.question.lock().unwrap().take().expect(trick);
+        assert!(q.new_in_vm && q.conflicts > 90, "{trick}: {q:#?}");
     }
 }
