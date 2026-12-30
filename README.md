@@ -118,7 +118,7 @@ ssh sekimore-vm.sandbox               # VS Code: Remote-SSH: Connect to Host...,
   `exec`, `sessiontype`, `user` or `tagged`: how those come out is only known when ssh connects.
 - Further `IdentityFile` lines may stay: ssh offers the zone no key but ours, which is ECDSA P-521. A key of
   yours of that kind is refused.
-- The check cannot see: options on ssh's command line (`-R`, `-A`, `-o`, `-P`, `-F`); a connection that is open
+- The check cannot see: options on ssh's command line (`-R`, `-o`, `-F`); a connection that is open
   already (`-S`); another `ssh` than the one in the `PATH`; an alias of yours with
   `HostName sekimore-vm.sandbox`. `SendEnv` of `LANG`, `LC_*`, `COLORTERM` and `NO_COLOR` is let through, as
   macOS and Debian set it for every host: put no secret into a variable of such a name.
