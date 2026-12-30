@@ -4,6 +4,8 @@
 #   records.sh api                         GET /v1/version on the unix socket
 #   records.sh seen <tenant> <ok> <no>     how many records of <ok> as allowed (DNS, TLS) and of <no>
 #                                          as refused: allowed-dns=<n> allowed-tls=<n> refused=<n>
+#   records.sh denied <tenant> <ip:port>   the reasons, of the last 200 records of connections, why one
+#                                          to there was refused: "<n> x <reason>", or "none"
 #   records.sh change                      the code and answer to a change of a tenant that is not there
 #   records.sh mark                        what a restart must keep: the first record of the gateway's
 #                                          stream and of three of sandbox's, each hashed; sandbox's source
@@ -18,6 +20,13 @@ case ${1:-} in
     curl -sS -m 10 --unix-socket /run/sekimore-gw/api.sock -X PUT -H 'Content-Type: application/json' -d '{}' \
       -w ' %{http_code}' http://localhost/v1/tenants/none 2>&1
     echo
+    ;;
+  denied)
+    sekimore-gw records "tenant/$2/conn" --last 200 --json | python3 -c '
+import collections, json, sys
+r = json.load(sys.stdin)["records"]
+c = collections.Counter(x["reason"] for x in r if x.get("event") == "deny" and x.get("orig") == sys.argv[1])
+print("; ".join("%d x %s" % (n, w) for w, n in c.items()) or "none")' "$3" 2>&1 | tail -n 1
     ;;
   seen)
     json records "tenant/$2/first" | python3 -c '
