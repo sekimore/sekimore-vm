@@ -63,22 +63,31 @@ function Sz-Kept([bool]$written) {
   if ($f -match '^cat: /.*No such file') { return "LOST: $f" }
   return "could not be read: $f"
 }
+# the status after an `up`; one that failed has no sizes, and its own words say why
+function Sz-Status($up) {
+  $st = Get-Status
+  if (-not $st.PSObject.Properties['sizes']) { throw "no sizes in the status, up exited $($up.Code): $($up.Out)" }
+  return $st
+}
+# a VM's disk with all that belongs to it. Its record, too: without it `up` refuses the numbers of small.toml
+function Sz-Copy($vm) {
+  $from = Join-Path $Disks $vm.Name; $to = Join-Path $SzDisks $vm.Name
+  New-Item -ItemType Directory -Force $to | Out-Null
+  $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, "$from\disk.raw", "$to\disk.raw")
+  if ($c.Code -ne 0) { throw "sparse copy of $($vm.Name): $($c.Out)" }
+  if (Test-Path "$from\boot") { Copy-Item -Recurse -Force "$from\boot" $to }
+  if (Test-Path "$from\sizes.json") { Copy-Item -Force "$from\sizes.json" $to }
+}
 function Sz-Text($is) { return (($is.Keys | Sort-Object | ForEach-Object { "$_ $($is[$_])" }) -join ', ') }
 
 $old = @($env:SEKIMORE_VM_DISKS, $env:SEKIMORE_VM_CONFIG); $szJob = $null
 try {
-  foreach ($vm in $Vms) {
-    $from = Join-Path $Disks $vm.Name; $to = Join-Path $SzDisks $vm.Name
-    New-Item -ItemType Directory -Force $to | Out-Null
-    $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, "$from\disk.raw", "$to\disk.raw")
-    if ($c.Code -ne 0) { throw "sparse copy of $($vm.Name): $($c.Out)" }
-    if (Test-Path "$from\boot") { Copy-Item -Recurse -Force "$from\boot" $to }
-  }
+  foreach ($vm in $Vms) { Sz-Copy $vm }
   $env:SEKIMORE_VM_DISKS = $SzDisks
   # the small sizes first, and files to keep
   $r = Svm @('up')
   $null = Ex 'zone' "incus exec sandbox -- sh -c 'echo kept > /root/sizes; echo work > /work/sizes-mark'" 40
-  $small = Sz-Is; $s0 = (Get-Status).sizes
+  $small = Sz-Is; $s0 = (Sz-Status $r).sizes
   $bad = @(Sz-Bad $s0 $small)
   $f0 = Sz-Files; $written = $f0 -eq 'kept work'
   Row 'sizes.given' $(if ($r.Code -eq 0 -and $bad.Count -eq 0 -and $written) { 'PASS' } else { 'FAIL' }) "the sizes of small.toml: $(Sz-Text $small)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); two files to keep written: $(if ($written) { 'yes' } else { "no ($f0)" }); exit $($r.Code)$(if ($r.Code) { ": $($r.Out)" })"
@@ -86,14 +95,14 @@ try {
 
   # settings without sizes: the disk stays as it is, memory follows. Then a file that is not there
   [IO.File]::WriteAllText($SzConfig, '', $Utf8); $env:SEKIMORE_VM_CONFIG = $SzConfig
-  $r = Svm @('up'); $s = (Get-Status).sizes; $is = Sz-Is; $bad = @(Sz-Bad $s $is); $kept = Sz-Kept $written
+  $r = Svm @('up'); $s = (Sz-Status $r).sizes; $is = Sz-Is; $bad = @(Sz-Bad $s $is); $kept = Sz-Kept $written
   $got = "$($s.disk_mib) $($s.work_mib) $($s.sandbox.disk_mib) $($s.trusted.disk_mib)"; $def = @(Sz-Defaults)
   $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $got -eq '20480 4096 4096 4096' -and $s.memory_mib -eq $def[0]
   Row 'sizes.keep' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the sizes gone from the settings: the disk (all, /work, sandbox, trusted) keeps 20480 4096 4096 4096, is $got; memory by default $($def[0]), is $($s.memory_mib); inside: $(Sz-Text $is)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); files: $kept; exit $($r.Code)$(if ($r.Code) { ": $($r.Out)" })"
   $null = Svm @('down')
   # its record gone, too: the same, and `up` says what to write
   Remove-Item -Force -ErrorAction SilentlyContinue "$SzDisks\zone\sizes.json"
-  $r = Svm @('up'); $s = (Get-Status).sizes; $is = Sz-Is; $bad = @(Sz-Bad $s $is); $kept = Sz-Kept $written
+  $r = Svm @('up'); $s = (Sz-Status $r).sizes; $is = Sz-Is; $bad = @(Sz-Bad $s $is); $kept = Sz-Kept $written
   $got = "$($s.disk_mib) $($s.work_mib) $($s.sandbox.disk_mib) $($s.trusted.disk_mib)"
   $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $got -eq '20480 4096 4096 4096' -and $r.Out -match 'nothing is recorded of the zone VM.*disk = "60G"'
   Row 'sizes.no-record' $(if ($ok) { 'PASS' } else { 'FAIL' }) "no sizes in the settings and no record: the disk keeps 20480 4096 4096 4096, is $got; inside: $(Sz-Text $is)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); files: $kept; exit $($r.Code), $(@($r.Out -split "`n" | Where-Object { $_ -match '^note' }) -join ' ')"
@@ -109,7 +118,7 @@ try {
   $t0 = Get-Date
   $r = Svm @('up')
   $secs = ((Get-Date) - $t0).TotalSeconds
-  $st = Get-Status; $s = $st.sizes; $is = Sz-Is
+  $st = Sz-Status $r; $s = $st.sizes; $is = Sz-Is
   # what is free, with what the disk takes already, moves while this runs: 8 GiB either way
   $def = @(Sz-Defaults); $want = Sz-Want $s.disk_mib $def[0]; $got = Sz-Parts $s
   $defOk = $s.memory_mib -eq $def[0] -and [Math]::Abs($s.disk_mib - $def[1]) -le 8192
@@ -153,7 +162,7 @@ try {
   # two more starts: the same sizes, no note
   $same = $true; $now = ''; $why = @()
   foreach ($i in 1, 2) {
-    $null = Svm @('down'); $r = Svm @('up'); $st = Get-Status; $now = Sz-Parts $st.sizes
+    $null = Svm @('down'); $r = Svm @('up'); $st = Sz-Status $r; $now = Sz-Parts $st.sizes
     $why = @(@(Sz-Bad $st.sizes (Sz-Is)) + @(Sz-Notes $st) | Where-Object { $_ })
     if ($r.Code -ne 0 -or $now -ne $got -or $why.Count) { $same = $false }
   }
@@ -172,7 +181,7 @@ try {
   $null = Svm @('down')
   [IO.File]::WriteAllText($SzConfig, "[vm]`nmemory = `"3G`"`ndisk = `"$([int]($s.disk_mib / 1024) + 10)G`"`nwork = `"$([int][Math]::Ceiling($s.work_mib / 1024) + 5)G`"`n", $Utf8)
   $r = Svm @('up')
-  $st = Get-Status; $s2 = $st.sizes; $is = Sz-Is
+  $st = Sz-Status $r; $s2 = $st.sizes; $is = Sz-Is
   $kept = Sz-Kept $written
   $bad = @(Sz-Bad $s2 $is)
   $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $s2.memory_mib -eq 3072 -and $s2.work_mib -gt $s.work_mib -and @(Sz-Notes $st).Count -eq 0
