@@ -19,7 +19,7 @@ param(
   [string]$SekimoreVm = '',
   [string]$Go = '',
   [string]$Firmware = '',
-  [int]$ProvisionTimeout = 25,
+  [int]$ProvisionTimeout = 2400,
   [switch]$Reprovision,
   [switch]$FetchOpenVmm,
   [int]$WireMtu = 65520,
@@ -292,6 +292,7 @@ try {
             $parts[$n] += " + ${isecs}s"
             $vm.Ok = $g.Out
             $null = Exec-Guest $sock 'systemctl poweroff' 10
+            if ($n -eq 'gw') { Stop-Process -Force -Id ([int]([IO.File]::ReadAllText("$d\openvmm-provision.pid").Trim())) }
             $pending = @($pending | Where-Object { $_.Name -ne $n })
           }
         }
