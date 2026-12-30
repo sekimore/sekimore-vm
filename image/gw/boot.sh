@@ -2,9 +2,9 @@
 # The gw VM image's boot and shutdown (Issue #80), run by provision.sh as root at the end of the
 # provisioning boot. Its last step leaves what the host boots directly (crates/vmm/src/boot.rs)
 # in /var/lib/sekivm/boot: vmlinuz, initrd.img, and "info" with RELEASE, ROOT (the root partition's
-# UUID) and both sha256. The host takes them once, now, and never reads them from this disk again.
+# UUID), both sha256, and BASE (the kernel of the base image). The host takes them once, now, and never reads them from this disk again.
 set -eu
-rel=$(uname -r)
+base=$(uname -r)
 
 # systemd reads /proc/self/mountinfo at most 5 times in a second, then not for the rest of it. A
 # boot mounts more than that at once, so /boot/efi, and all that needs local-fs.target, waited
@@ -15,14 +15,31 @@ cat > /etc/systemd/system.conf.d/sekivm-boot.conf <<'E'
 ManagerEnvironment=SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=1000
 E
 
-# unattended-upgrades holds a shutdown while an upgrade runs. Without python3-gi it cannot listen
-# for the shutdown: it asks every 3 s, so each shutdown waits up to 3 s for nothing, and one during
-# an upgrade was held for 0.1 s in a test; with it, for logind's whole limit (30 s).
-DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends python3-gi
+# The kernel comes with the image, so a build must take Debian's newest. The base image (cached on
+# the host, and rebuilt by Debian only now and then) may have an older one than the security
+# archive: install the current one, and fail without it.
+#
+# python3-gi: unattended-upgrades holds a shutdown while an upgrade runs. Without python3-gi it
+# cannot listen for the shutdown: it asks every 3 s, so each shutdown waits up to 3 s for nothing,
+# and one during an upgrade was held for 0.1 s in a test; with it, for logind's whole limit (30 s).
+meta=linux-image-cloud-$(dpkg --print-architecture)
+ok=
+for i in 1 2 3 4 5; do
+  # Error-Mode: by default a failed update only warns, and the old lists would name an old kernel
+  if apt-get -q -o APT::Update::Error-Mode=any update &&
+    DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends "$meta" python3-gi; then
+    ok=1; break
+  fi
+  echo "boot.sh: apt attempt $i failed" >&2; sleep 5
+done
+[ -n "$ok" ] || { echo "boot.sh: could not get Debian's current kernel ($meta) and python3-gi" >&2; exit 1; }
+apt-cache policy | grep -q -- '-security' || { echo "boot.sh: no security archive in apt's sources" >&2; exit 1; }
 apt-get -q clean
 python3 -c 'import dbus.mainloop.glib, gi.repository.GLib'
+rel=$(dpkg-query -W -f '${Depends}' "$meta" | sed -n 's/^linux-image-\([^ ,]*\).*/\1/p')
+[ -f "/boot/vmlinuz-$rel" ] || { echo "boot.sh: no kernel of $meta ('$rel')" >&2; exit 1; }
 
-# The kernel comes with the image: a newer one installed here would not be what boots.
+# a newer one installed here later would not be what boots
 kernels=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'linux-image-*' | sed -n 's/^ii *//p')
 # shellcheck disable=SC2086 # a list of packages
 apt-mark hold $kernels
@@ -50,4 +67,4 @@ cp "/boot/initrd.img-$rel" "$out/initrd.img"
 root=$(findmnt -n -o PARTUUID /)
 [ -n "$root" ] || { echo "no PARTUUID of the root partition" >&2; exit 1; }
 sum() { sha256sum "$1" | cut -d' ' -f1; }
-echo "RELEASE=$rel ROOT=$root KERNEL=$(sum "$out/vmlinuz") INITRD=$(sum "$out/initrd.img")" > "$out/info"
+echo "RELEASE=$rel ROOT=$root KERNEL=$(sum "$out/vmlinuz") INITRD=$(sum "$out/initrd.img") BASE=$base" > "$out/info"

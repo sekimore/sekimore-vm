@@ -166,9 +166,8 @@ fn open_checked(
     let p = dir.join(name);
     let bad = |what: String| {
         err(format!(
-            "{}: {what}. Direct boot takes only the files the image was built with: build the image again, or remove {} to boot with UEFI",
-            p.display(),
-            dir.join(MANIFEST).display()
+            "{}: {what}. Direct boot takes only the files the image was built with: build the image again",
+            p.display()
         ))
     };
     let mut f = match pin::open_exclusive(&p) {
@@ -252,7 +251,9 @@ pub struct Taken<'a> {
 }
 
 /// Writes `dir`'s [`MANIFEST`] for the kernel and the initrd that lie there, last and at once,
-/// so a build that stops half-way leaves UEFI. `arch`: the guest's, as `std::env::consts::ARCH`.
+/// so a first build
+/// that stops half-way leaves UEFI. An older manifest stays as it was, and with other files next
+/// to it the VM does not start: an image's builder removes the folder first. `arch`: the guest's, as `std::env::consts::ARCH`.
 pub fn pin_files(dir: &Path, t: &Taken, arch: &str) -> Result<(), VmmError> {
     let measure = |name: &str, want: &str| -> Result<(Pinned, Vec<u8>), VmmError> {
         let p = dir.join(name);
@@ -365,7 +366,7 @@ mod tests {
         std::fs::write(d.join(INITRD), b"inotrd").unwrap();
         let e = message(resolve(&d, None));
         assert!(
-            e.contains(INITRD) && e.contains("sha256") && e.contains("to boot with UEFI"),
+            e.contains(INITRD) && e.contains("sha256") && e.contains("build the image again"),
             "{e}"
         );
         std::fs::write(d.join(INITRD), b"initrd and more").unwrap();

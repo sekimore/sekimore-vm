@@ -7,8 +7,8 @@ lib.ps1: Take-Boot when the image is built, Boot-Rows on the running VMs. ASCII 
 # own sha256 and pinned by sekimore-vm boot-files. Returns the error, or ''.
 function Take-Boot([string]$sock, [string]$dir) {
   $i = Exec-Guest $sock 'cat /var/lib/sekivm/boot/info' 20
-  if ($i.Code -ne 0 -or $i.Out -notmatch '^RELEASE=(\S+) ROOT=(\S+) KERNEL=(\S+) INITRD=(\S+)$') { return "info: $($i.Out)" }
-  $rel = $Matches[1]; $rootId = $Matches[2]; $ks = $Matches[3]; $rs = $Matches[4]
+  if ($i.Code -ne 0 -or $i.Out -notmatch '^RELEASE=(\S+) ROOT=(\S+) KERNEL=(\S+) INITRD=(\S+) BASE=(\S+)$') { return "info: $($i.Out)" }
+  $rel = $Matches[1]; $rootId = $Matches[2]; $ks = $Matches[3]; $rs = $Matches[4]; $baseRel = $Matches[5]
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   foreach ($n in @('vmlinuz', 'initrd.img')) {
     $argv = @('exec', '-sock', $sock, '-timeout', '120', '--', "cat /var/lib/sekivm/boot/$n")
@@ -19,6 +19,7 @@ function Take-Boot([string]$sock, [string]$dir) {
   $r = Svm @('boot-files', $dir, '--release', $rel, '--root', $rootId, '--kernel-sha256', $ks, '--initrd-sha256', $rs)
   if ($r.Code -ne 0) { return $r.Out }
   $null = Exec-Guest $sock 'rm -rf /var/lib/sekivm/boot' 20
+  Row 'gw.kernel' 'INFO' "the image has Debian's current kernel, ${rel}; the base image came with ${baseRel}$(if ($rel -eq $baseRel) { ', the same' })"
   return ''
 }
 
@@ -57,16 +58,27 @@ function Boot-Rows {
   Row 'gw.boot' $(if ($how -match '^direct \S+$') { 'PASS' } else { 'FAIL' }) "the gw VM booted the image's kernel directly, by the status and by the guest's own command line and uname, with that kernel's modules on its disk: $how"
   if ($how -notmatch '^direct \S+$') { Row 'gw.boot.rows' 'FAIL' 'the other rows of the direct boot did not run'; return }
 
-  # the files of a running VM cannot be changed or removed
-  $held = @()
-  foreach ($n in @('vmlinuz', 'initrd.img')) {
-    try { $s = [IO.File]::Open((Join-Path $dir $n), 'Open', 'Write', 'ReadWrite, Delete'); $s.Dispose(); $held += "$n opened for writing" } catch [IO.IOException] { }
-  }
-  Row 'gw.boot.held' $(if ($held.Count -eq 0) { 'PASS' } else { 'FAIL' }) "vmlinuz and initrd.img cannot be opened for writing while the VM runs: $(if ($held.Count) { $held -join ', ' } else { 'sharing violation' })"
-
   # From here a stop half-way leaves the image changed: the next run then builds it again.
   $okText = [IO.File]::ReadAllText($ok); Remove-Item -Force $ok
   $good = [IO.File]::ReadAllText($json)
+
+  # the files of a running VM cannot be changed, removed or replaced: each try must end in a sharing
+  # violation (0x80070020), not in just any error
+  $odd = @()
+  foreach ($n in @('vmlinuz', 'initrd.img')) {
+    $f = Join-Path $dir $n
+    foreach ($do in @('write', 'rename', 'delete')) {
+      $got = 'done'
+      try {
+        if ($do -eq 'write') { $s = [IO.File]::Open($f, 'Open', 'Write', 'ReadWrite, Delete'); $s.Dispose() }
+        elseif ($do -eq 'rename') { [IO.File]::Move($f, "$f.moved"); [IO.File]::Move("$f.moved", $f) }
+        else { [IO.File]::Delete($f) }
+      } catch { $got = '0x{0:X8}' -f $_.Exception.GetBaseException().HResult }
+      if ($got -ne '0x80070020') { $odd += "$do $n`: $got" }
+    }
+  }
+  Row 'gw.boot.held' $(if ($odd.Count -eq 0) { 'PASS' } else { 'FAIL' }) "vmlinuz and initrd.img cannot be written, renamed or deleted while the VM runs: $(if ($odd.Count) { $odd -join ', ' } else { 'a sharing violation each time' })"
+  if ($odd.Count -gt 0) { Row 'gw.boot.rows' 'FAIL' 'the other rows of the direct boot did not run'; return }
 
   # another hash: refused before the running VM is stopped
   $was = (Vm-Of (Get-Status) 'gw').pid
@@ -108,10 +120,13 @@ function Boot-Rows {
   $e = Push-Bytes (Join-Path $VmHome 'run\gw.sock') $Utf8.GetBytes("$unit`n") '/etc/systemd/system/sekivm-accept-modules.service'
   $r = Ex 'gw' 'systemctl enable sekivm-accept-modules.service && mv /usr/lib/modules /usr/lib/modules.away && sync && echo moved'
   if ($e -or $r.Out -notmatch 'moved$') { Row 'gw.boot.no-modules' 'FAIL' "could not move the modules away: $e $(Oneline $r.Out)"; return }
+  # openvmm empties the console's file at each start; so a line found later is this boot's
+  $com = Join-Path $VmHome 'log\gw-com1.log'; $said = 'sekivm: this disk has no modules'
+  $old = Select-String -Path $com -Pattern $said -Quiet
   $t = Get-Date
   $r = Svm @('restart', 'gw')
   $secs = ((Get-Date) - $t).TotalSeconds
-  $con = Select-String -Path (Join-Path $VmHome 'log\gw-com1.log') -Pattern 'sekivm: this disk has no modules' | Select-Object -First 1
+  $con = Select-String -Path $com -Pattern $said | Select-Object -First 1
   Move-Item -Force $json $off
   $r2 = Svm @('up')
   $h = if ($r2.Code -eq 0) { Boot-How } else { "up: $(Oneline $r2.Out)" }
@@ -119,7 +134,7 @@ function Boot-Rows {
   Move-Item -Force $off $json
   $r3 = Svm @('restart', 'gw')
   $h3 = if ($r3.Code -eq 0) { Boot-How } else { "restart: $(Oneline $r3.Out)" }
-  $pass = $r.Code -ne 0 -and $r.Out -match 'direct boot of kernel' -and $con -and $h -match '^uefi ' -and $h3 -match '^direct '
+  $pass = $r.Code -ne 0 -and $r.Out -match 'exited with .*direct boot of kernel' -and $secs -lt 30 -and -not $old -and $con -and $h -match '^uefi ' -and $h3 -match '^direct '
   Row 'gw.boot.no-modules' $(if ($pass) { 'PASS' } else { 'FAIL' }) ('a disk without the kernel''s modules: restart gw fails after {0:N1}s, not at a timeout: {1}; the console: {2}; with the modules back: {3}, then {4}' -f $secs, (Oneline $r.Out), $(if ($con) { $con.Line.Trim() } else { 'nothing' }), $h, $h3)
   if ($pass -and $c.Out -match '(?m)^back\s*$') { [IO.File]::WriteAllText($ok, $okText, $Utf8) }
 }
