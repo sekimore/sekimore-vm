@@ -47,14 +47,22 @@ if [ -n "$cert" ]; then
   # named by content: update-ca-certificates does not see a new certificate under an old name
   [ -z "$to" ] || ours=$to/sekimore-gw-$($bb md5sum $cert | $bb cut -c1-8).crt
 fi
-was=$($bb cat $state 2>/dev/null)
-others() { for f in $to/sekimore-gw*.crt; do [ ! -e "$f" ] || [ "$f" = "$ours" ] || echo "$f"; done; }
+# a pipe or a folder there would hold this up: whoever put it there, the record is lost
+if [ -e $state ] && [ ! -f $state ]; then $bb rm -rf $state; was=busy; else was=$($bb cat $state 2>/dev/null); fi
+# only names as ours are: somebody may have a sekimore-gw-mine.crt
+x='[0-9a-f]'
+others() { for f in $to/sekimore-gw-$x$x$x$x$x$x$x$x.crt; do [ ! -e "$f" ] || [ "$f" = "$ours" ] || echo "$f"; done; }
 # what is wrong with the bundle, by looking at it: only that says who is trusted
 wrong() {
   # never empty: this grep takes an empty list of patterns for one that fits everything
   { echo none; lines $bundle; } > $run/ca.has
   [ -z "$want" ] || [ -z "$(echo "$want" | $bb grep -vxFf $run/ca.has)" ] || echo "the gateway's certificate is not in $bundle"
-  [ -z "$(printf '%s\n' "$was" | $bb grep -vxF "${want:-busy}" | $bb grep . | $bb grep -xFf $run/ca.has)" ] || echo "a certificate of before is still in $bundle"
+  old=$(printf '%s\n' "$was" | $bb grep -vxF "${want:-busy}" | $bb grep . | $bb grep -xFf $run/ca.has)
+  [ -n "$old" ] || return 0
+  # who still gives it, if it is a file of the folder: a copy that somebody made
+  from=''
+  [ -z "$to" ] || from=$($bb find $to -type f | while read -r f; do [ -z "$(lines "$f" | $bb grep -xF "$old")" ] || echo "$f"; done)
+  echo "a certificate of before is still in $bundle${from:+, from }"$from
 }
 todo=1
 if [ "$was" = "$want" ] && [ -z "$(wrong)" ]; then
@@ -71,6 +79,8 @@ if [ -n "$todo" ]; then
   if [ -n "$update" ]; then
     others | while read -r f; do $bb rm -f "$f"; done
     [ -z "$cert" ] || { $bb mkdir -p $to && $bb cp $cert $ours; } || r=1
+    # what a killed update left there, Debian's next one would add to
+    $bb rm -f $bundle.new
     # shellcheck disable=SC2086 # nothing when it is not needed
     $update $fresh >/dev/null 2>&1 || { echo "ca.sh: $update failed" >&2; r=1; }
   else
