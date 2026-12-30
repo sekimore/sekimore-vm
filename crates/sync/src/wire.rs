@@ -169,6 +169,10 @@ impl From<std::net::TcpStream> for Link {
     }
 }
 
+const KEEPALIVE: Duration = Duration::from_secs(1);
+/// [`Msg::Busy`] as a frame.
+const BUSY: &[u8] = b"\0\0\0\x07j\"busy\"";
+
 #[derive(Default)]
 struct State {
     input: VecDeque<Vec<u8>>,
@@ -180,6 +184,8 @@ struct State {
     /// Why the link is over.
     dead: Option<String>,
     woken: bool,
+    /// See [`Conn::keep_alive`].
+    alive: bool,
 }
 
 #[derive(Default)]
@@ -316,9 +322,14 @@ impl Conn {
                     if g.dead.is_some() {
                         return;
                     }
-                    match s.wait(g, None) {
+                    let next = g.alive.then(|| Instant::now() + KEEPALIVE);
+                    match s.wait(g, next) {
                         Some(n) => g = n,
-                        None => return,
+                        None => g = s.lock(),
+                    }
+                    if next.is_some_and(|t| Instant::now() >= t) && g.output.is_empty() {
+                        g.output_len += BUSY.len();
+                        break BUSY.to_vec();
                     }
                 };
                 g.writing = true;
@@ -341,6 +352,15 @@ impl Conn {
             at: 0,
             output: Vec::new(),
         })
+    }
+
+    /// From now on [`Msg::Busy`] is sent whenever nothing else was for a second: the guest's side
+    /// does. Some VMMs (vfkit) close the guest's end of a connection that the host has closed only
+    /// when a write from the guest fails; without one, an agent that waits for the next request
+    /// would stay for ever and keep the folder's lock.
+    pub fn keep_alive(&self) {
+        self.shared.lock().alive = true;
+        self.shared.changed.notify_all();
     }
 
     pub fn remote(&self) -> Remote {
@@ -592,6 +612,11 @@ impl Body<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sign_of_life_is_a_message() {
+        assert_eq!(over(BUSY).recv_or_wake(None).unwrap(), Some(Msg::Busy));
+    }
 
     fn over(bytes: &[u8]) -> Conn {
         let link = Link {

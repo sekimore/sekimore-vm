@@ -2,7 +2,8 @@
 //! side wrote, `<history>/vm/<time>/<path>` for those the VM's side wrote.
 //!
 //! After [`crate::HISTORY_DAYS`] a version goes when there is a newer one of its path. The newest
-//! stays whatever the clock says: a clock that is a year ahead for a moment removes no last copy.
+//! stays whatever the clock says, and the days are counted back from the newest version of all: a
+//! clock that is a year ahead for a moment removes nothing.
 //!
 //! It has a size it stays within. The VM's versions go first, so that a flood of writes in there
 //! pushes out nothing of the person's; when only the host's are left, the caller has to ask.
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::os::{self, Dir};
-use crate::tree::{stamp, Fail};
+use crate::tree::{stamp, unstamp, Fail};
 
 /// Whose version it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -29,6 +30,8 @@ pub struct Keep {
     pub by: By,
     /// Older versions of the host's may go for it.
     pub force: bool,
+    /// It is the person's and in conflict: it stays in the folder, under a name of its own.
+    pub apart: bool,
 }
 
 /// What a file of this size counts: a flood of tiny files fills a disk as well.
@@ -36,6 +39,15 @@ pub fn weight(size: u64) -> u64 {
     size.div_ceil(4096)
         .saturating_mul(4096)
         .saturating_add(4096)
+}
+
+/// A directory in the history, and a flood of deep ones.
+const DIR: u64 = 4096;
+
+/// The most that a file of this path and size can add.
+pub fn cost(path: &str, size: u64) -> u64 {
+    let dirs = 1 + path.matches('/').count() as u64;
+    weight(size).saturating_add(DIR * dirs)
 }
 
 struct Part {
@@ -106,18 +118,17 @@ impl Part {
                         continue;
                     }
                     std::fs::remove_file(&path)?;
-                    let n = weight(m.len());
-                    self.size = self.size.saturating_sub(n);
-                    if let Some(all) = self.times.get_mut(&t) {
-                        *all = all.saturating_sub(n);
-                    }
                 }
             }
             if t.as_str() < oldest {
                 // the empty ones, children first
                 dirs.iter().rev().for_each(|d| drop(std::fs::remove_dir(d)));
-                if !top.exists() {
-                    self.times.remove(&t);
+                let was = self.times.remove(&t).unwrap_or_default();
+                self.size = self.size.saturating_sub(was);
+                if top.exists() {
+                    let n = weigh(&top)?;
+                    self.size += n;
+                    self.times.insert(t, n);
                 }
             }
         }
@@ -131,6 +142,7 @@ fn weigh(top: &Path) -> io::Result<u64> {
     while let Some(d) = todo.pop() {
         let m = std::fs::symlink_metadata(&d)?;
         if m.is_dir() {
+            n = n.saturating_add(DIR);
             for e in std::fs::read_dir(&d)? {
                 todo.push(e?.path());
             }
@@ -168,8 +180,8 @@ impl History {
     }
 
     /// Makes room for a file. False: there can be none for it, and it is not to be kept.
-    pub fn room(&mut self, size: u64, k: Keep) -> Result<bool, Fail> {
-        let n = weight(size);
+    pub fn room(&mut self, path: &str, size: u64, k: Keep) -> Result<bool, Fail> {
+        let n = cost(path, size);
         while self.size().saturating_add(n) > self.max {
             let r = match self.vm.drop_oldest() {
                 Some(r) => r,
@@ -220,9 +232,10 @@ impl History {
                     last = e
                 }
                 Err(e) => return Err(e),
-                Ok(()) => {
-                    *part.times.entry(top).or_default() += weight(size);
-                    part.size += weight(size);
+                Ok(dirs) => {
+                    let n = weight(size) + DIR * dirs;
+                    *part.times.entry(top).or_default() += n;
+                    part.size += n;
                     return Ok(());
                 }
             }
@@ -231,7 +244,14 @@ impl History {
     }
 
     pub fn prune(&mut self, keep: Duration) {
-        let Some(oldest) = SystemTime::now().checked_sub(keep).map(stamp) else {
+        // by the newest version, where that is older than the clock says: a clock that is ahead
+        // must not age everything at once
+        let times = self.host.times.keys().chain(self.vm.times.keys());
+        let Some(newest) = times.filter_map(|t| unstamp(t)).max() else {
+            return;
+        };
+        let now = SystemTime::now().min(newest);
+        let Some(oldest) = now.checked_sub(keep).map(stamp) else {
             return;
         };
         for p in [&mut self.host, &mut self.vm] {
@@ -241,21 +261,23 @@ impl History {
     }
 }
 
-fn keep_in(history: &Dir, top: &str, from: &Dir, name: &str, path: &str) -> io::Result<()> {
+/// Returns how many directories it made.
+fn keep_in(history: &Dir, top: &str, from: &Dir, name: &str, path: &str) -> io::Result<u64> {
     let (parent, last) = crate::names::split(path);
-    let mut d = history.try_clone()?;
+    let (mut d, mut made) = (history.try_clone()?, 0);
     for c in [top]
         .into_iter()
         .chain(parent.split('/').filter(|c| !c.is_empty()))
     {
         match d.create_dir(c) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-            _ => d = d.open_dir(c)?,
+            r => made += u64::from(r.is_ok()),
         }
+        d = d.open_dir(c)?;
     }
     match from.rename_new(name, &d, last) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
-        r => return r,
+        r => return r.map(|()| made),
     }
     let (mut f, m) = from.open_file(name)?;
     let mut to = d.create_file(last, false, Some(m.mode))?;
@@ -273,7 +295,7 @@ fn keep_in(history: &Dir, top: &str, from: &Dir, name: &str, path: &str) -> io::
         let _ = d.remove_file(last);
         return Err(e);
     }
-    from.remove_file(name)
+    from.remove_file(name).map(|()| made)
 }
 
 #[cfg(test)]
@@ -296,7 +318,8 @@ mod tests {
             std::fs::write(f, c).unwrap();
         }
         let mut h = History::open(&d.join("h")).unwrap();
-        assert_eq!(h.size(), 5 * weight(1));
+        let of = |files: u64, dirs: u64| files * weight(1) + dirs * DIR;
+        assert_eq!(h.size(), of(5, 6));
         h.prune(Duration::from_secs(1));
         let left =
             |t: &str, p: &str| std::fs::read_to_string(d.join("h/host").join(t).join(p)).ok();
@@ -305,11 +328,14 @@ mod tests {
         assert_eq!(left("20200102-000000", "a/x").unwrap(), "second");
         assert!(!d.join("h/host/20200103-000000").exists());
         assert_eq!(left("20200104-000000", "b").unwrap(), "2");
-        assert_eq!(h.size(), 3 * weight(1));
+        assert_eq!(h.size(), of(3, 5));
         assert_eq!(History::open(&d.join("h")).unwrap().size(), h.size());
         // younger than that: every version stays
         h.prune(Duration::from_secs(200 * 365 * 24 * 3600));
-        assert_eq!(h.size(), 3 * weight(1));
+        assert_eq!(h.size(), of(3, 5));
+        // two days, and the clock says years later
+        h.prune(Duration::from_secs(2 * 86400 + 1));
+        assert_eq!(h.size(), of(3, 5));
     }
 
     #[test]
@@ -318,10 +344,10 @@ mod tests {
         std::fs::create_dir(d.join("w")).unwrap();
         let w = Dir::open_path(&d.join("w")).unwrap();
         let mut h = History::open(&d.join("h")).unwrap();
-        h.max = 10 * weight(1);
+        h.max = 20 * weight(1);
         let put = |h: &mut History, n: &str, k: Keep| -> Result<bool, Fail> {
             std::fs::write(d.join("w/f"), "x").unwrap();
-            let fits = h.room(1, k)?;
+            let fits = h.room(n, 1, k)?;
             h.take(&w, "f", n, k.by, fits)?;
             Ok(fits)
         };
@@ -329,7 +355,7 @@ mod tests {
             Keep::default(),
             Keep {
                 by: By::Vm,
-                force: false,
+                ..Keep::default()
             },
         );
         for i in 0..4 {
@@ -339,25 +365,27 @@ mod tests {
             assert!(put(&mut h, &format!("d/flood{i}"), vm).unwrap());
             assert!(h.size() <= h.max);
         }
-        for i in 4..10 {
-            assert!(put(&mut h, &format!("mine{i}"), host).unwrap(), "{i}");
+        let mut mine = 4;
+        while h.fits(cost("mine", 1)) {
+            assert!(put(&mut h, &format!("mine{mine}"), host).unwrap());
+            mine += 1;
         }
+        assert!(mine > 12, "{mine}");
         // only the person's are left: the VM's are not kept, the person's have to be asked about
         assert!(!put(&mut h, "late", vm).unwrap());
-        assert!(!h.fits(weight(1)));
-        assert!(matches!(put(&mut h, "mine10", host), Err(Fail::Changed(_))));
+        assert!(matches!(put(&mut h, "more", host), Err(Fail::Changed(_))));
         // counted anew it is the same
         let size = h.size();
         drop(h);
         let mut h = History::open(&d.join("h")).unwrap();
-        assert_eq!((h.size(), size), (10 * weight(1), size));
+        assert_eq!(h.size(), size);
         h.max = size;
         assert!(put(
             &mut h,
-            "mine10",
+            "more",
             Keep {
-                by: By::Host,
-                force: true
+                force: true,
+                ..host
             }
         )
         .unwrap());
@@ -365,10 +393,11 @@ mod tests {
         // larger than all of it
         assert!(!h
             .room(
+                "large",
                 1 << 30,
                 Keep {
-                    by: By::Host,
-                    force: true
+                    force: true,
+                    ..host
                 }
             )
             .unwrap());

@@ -83,6 +83,9 @@ struct Hashed {
     late: bool,
 }
 
+/// Notes which path has which temporary name, durably.
+pub type Ahead<'a> = dyn FnMut(&[(&str, &str)]) -> io::Result<()> + 'a;
+
 /// A complete file under a temporary name, next to where it will go.
 pub struct Staged {
     dir: Arc<Dir>,
@@ -129,6 +132,8 @@ pub struct Tree {
     /// The last scan is not to be built on.
     stale: bool,
     parent: Option<(String, Arc<Dir>)>,
+    /// Received files that did not get their name.
+    failed: Vec<Staged>,
     unsynced: HashMap<String, Arc<Dir>>,
 }
 
@@ -156,6 +161,11 @@ fn old_name() -> String {
     format!("{TMP_PREFIX}old-{}", unique())
 }
 
+/// What a received file is called while it changes places with the old one.
+fn swap_name(tmp: &str) -> String {
+    format!("{TMP_PREFIX}old-{}", &tmp[TMP_PREFIX.len()..])
+}
+
 impl Tree {
     pub fn open(folder: &Path, history: &Path) -> io::Result<Tree> {
         Ok(Tree {
@@ -174,6 +184,7 @@ impl Tree {
             again: BTreeSet::new(),
             stale: true,
             parent: None,
+            failed: Vec::new(),
             unsynced: HashMap::new(),
         })
     }
@@ -633,8 +644,9 @@ impl Tree {
             let k = Keep {
                 by: self.leftovers,
                 force: self.leftovers == By::Vm,
+                apart: false,
             };
-            if let Ok(fits) = self.history.room(m.size, k) {
+            if let Ok(fits) = self.history.room(path, m.size, k) {
                 let _ = self.history.take(dir, name, path, k.by, fits);
             }
         } else {
@@ -728,8 +740,18 @@ impl Tree {
         Ok(s)
     }
 
-    /// Puts staged files under their names, after their contents are on the disk.
-    pub fn commit(&mut self, staged: Vec<Staged>, keep: &[Keep]) -> Vec<Result<(), Fail>> {
+    /// Puts staged files under their names, after their contents are on the disk, and after
+    /// `ahead` has noted the temporary name of each path. See [`Tree::placed`].
+    pub fn commit(
+        &mut self,
+        staged: Vec<Staged>,
+        keep: &[Keep],
+        ahead: &mut Ahead<'_>,
+    ) -> Vec<Result<(), Fail>> {
+        let all = |e: String| -> Vec<Result<(), Fail>> {
+            let one = |_| Err(Fail::Io(io::Error::other(e.clone())));
+            (0..staged.len()).map(one).collect()
+        };
         let flushed: Vec<io::Result<()>> = std::thread::scope(|t| {
             // a drive takes many flushes at once far faster than one by one
             let n = staged.len().div_ceil(8).max(1);
@@ -749,25 +771,71 @@ impl Tree {
         });
         if let Some(f) = staged.iter().find_map(|s| s.file.as_ref()) {
             if let Err(e) = os::sync_disk(f) {
-                let e = Fail::Io(e).to_string();
-                return staged
-                    .iter()
-                    .map(|_| Err(Fail::Io(io::Error::other(e.clone()))))
-                    .collect();
+                return all(e.to_string());
             }
+        }
+        let names: Vec<(&str, &str)> = staged.iter().map(|s| (&*s.path, &*s.tmp)).collect();
+        if let Err(e) = ahead(&names) {
+            return all(e.to_string());
         }
         staged
             .into_iter()
             .zip(flushed)
             .enumerate()
-            .map(|(i, (s, f))| {
+            .map(|(i, (mut s, f))| {
                 let k = keep.get(i).copied().unwrap_or_default();
-                f.map_err(Fail::Io).and_then(|()| self.install(s, k))
+                let r = f.map_err(Fail::Io).and_then(|()| self.install(&mut s, k));
+                if r.is_err() {
+                    s.file = None;
+                    self.failed.push(s);
+                }
+                r
             })
             .collect()
     }
 
-    fn install(&mut self, mut s: Staged, keep: Keep) -> Result<(), Fail> {
+    pub fn has_failed(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    /// Removes the received files that did not get their name: once that is noted, where
+    /// [`Tree::placed`] is used.
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
+    }
+
+    /// Whether a file got its name before the process ended: then its temporary name is gone, or
+    /// holds the version it took the place of. What the name holds would not tell, once somebody
+    /// has edited it. To be asked before the next scan clears up; a file that did not get there
+    /// is removed.
+    pub fn placed(&mut self, path: &str, tmp: &str, key: Key) -> bool {
+        let Key::File(sha, _) = key else { return false };
+        if !tmp.starts_with(TMP_PREFIX) || tmp.contains(['/', '\\']) {
+            return false;
+        }
+        self.parent = None;
+        let Ok(dir) = self.parent(path, false) else {
+            return false;
+        };
+        for n in [tmp, &swap_name(tmp)] {
+            let is = match dir.stat(n) {
+                Ok(None) => continue,
+                Ok(Some(m)) if m.kind == Kind::File => hash(&dir, n, &m, &mut || Ok(())),
+                _ => return false,
+            };
+            match is {
+                Ok(Some(s)) if s != sha => {}
+                Ok(Some(_)) => {
+                    let _ = dir.remove_file(n);
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn install(&mut self, s: &mut Staged, keep: Keep) -> Result<(), Fail> {
         let name = split(&s.path).1.to_owned();
         let Some(file) = s.file.take() else {
             return Err(Fail::Changed("not staged"));
@@ -779,10 +847,19 @@ impl Tree {
                 s.dir.rename_new(&s.tmp, &s.dir, &name).map_err(taken)?;
                 s.tmp.clear();
             }
+            Some(k) if keep.apart => {
+                let apart = self.set_apart(&s.path, k)?;
+                if let Err(e) = s.dir.rename_new(&s.tmp, &s.dir, &name) {
+                    // the person's gets its name back, unless a newer one has it
+                    let _ = s.dir.rename_new(split(&apart).1, &s.dir, &name);
+                    return Err(taken(e));
+                }
+                s.tmp.clear();
+            }
             Some(k) => {
                 let was = self.expected(&s.dir, &s.path, k)?;
-                let fits = self.history.room(was.size, keep)?;
-                let old = old_name();
+                let fits = self.history.room(&s.path, was.size, keep)?;
+                let old = swap_name(&s.tmp);
                 s.dir.rename_new(&s.tmp, &s.dir, &old)?;
                 s.tmp = old;
                 if s.dir.exchange(&s.tmp, &name)? {
@@ -845,7 +922,7 @@ impl Tree {
         if was.kind != Kind::File {
             return Err(Fail::Changed("not a file"));
         }
-        let fits = self.history.room(was.size, keep)?;
+        let fits = self.history.room(path, was.size, keep)?;
         let old = self.set_aside(&dir, split(path).1, &was)?;
         let _ = self.history.take(&dir, &old, path, keep.by, fits);
         self.unsynced.insert(split(path).0.to_owned(), dir);
@@ -927,9 +1004,9 @@ impl Tree {
             }
             for e in &left {
                 if let (Ok(n), Some(m)) = (&e.name, e.meta) {
-                    let fits = self.history.room(m.size, Keep::default())?;
-                    self.history
-                        .take(&d, n, &format!("{path}/{n}"), By::Host, fits)?;
+                    let at = format!("{path}/{n}");
+                    let fits = self.history.room(&at, m.size, Keep::default())?;
+                    self.history.take(&d, n, &at, By::Host, fits)?;
                 }
             }
             drop(d);
@@ -997,6 +1074,27 @@ pub(crate) fn stamp(t: SystemTime) -> String {
         s / 60 % 60,
         s % 60
     )
+}
+
+/// The time of a [`stamp`], or of a name that begins with one.
+pub(crate) fn unstamp(s: &str) -> Option<SystemTime> {
+    let b = s.as_bytes();
+    if b.len() < 15 || b[8] != b'-' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| {
+        b[r].iter().try_fold(0i64, |n, c| {
+            c.is_ascii_digit().then(|| n * 10 + i64::from(c - b'0'))
+        })
+    };
+    let (y, m, d) = (n(0..4)?, n(4..6)?, n(6..8)?);
+    let y = y - i64::from(m <= 2);
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + d - 1;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86400 + n(9..11)? * 3600 + n(11..13)? * 60 + n(13..15)?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(secs).ok()?))
 }
 
 /// Whether something changed in none of the named places.
@@ -1084,7 +1182,18 @@ mod tests {
             (4_107_542_400, "21000301-000000"),
             (1_798_645_501, "20261230-154501"),
         ] {
-            assert_eq!(stamp(UNIX_EPOCH + Duration::from_secs(s)), want);
+            let t = UNIX_EPOCH + Duration::from_secs(s);
+            assert_eq!(stamp(t), want);
+            assert_eq!(unstamp(&format!("{want}-1")), Some(t));
+        }
+        for bad in [
+            "",
+            "20261230",
+            "2026123x-154501",
+            "ä0261230-154501",
+            "19691231-235959",
+        ] {
+            assert_eq!(unstamp(bad), None, "{bad}");
         }
     }
 }
