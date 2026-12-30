@@ -504,11 +504,10 @@ lxc.seccomp.profile =" </dev/null
   refused restart.no-seccomp "$S set to run without a seccomp filter" "*no seccomp filter (mode 0;*" back
   stop_ct $S; incus config set $S raw.lxc="$(grep -v '^lxc.cgroup2.devices' <<<"$raw")" </dev/null
   refused restart.no-devices "$S set to run without its device limit" "*may open this VM's *: no device limit*" back
-  # a limit that LXC cannot set: no start either, and by LXC itself
+  # a limit that is there and lets the disk through: the hook looks at what it does, not at its lines
   stop_ct $S; incus config set $S raw.lxc="$raw
-lxc.cgroup2.devices.allow = nonsense" </dev/null; e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?; back; b=$?
-  [ $r != 0 ] && [ $st = 0 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
-  row restart.bad-devices $? "$S with a device limit that cannot be set: incus start fails (exit $r) and it stays stopped; as it was before, it starts (control)" "incus start exit $r (want not 0), stopped: $st (0: yes), back $b; $(echo "$e" | tail -n 1)"
+lxc.cgroup2.devices.allow = b $(lsblk -dno MAJ:MIN "$(findmnt -no SOURCE /)" | tr -d ' ') rwm" </dev/null
+  refused restart.bad-devices "$S set to run with a device limit that lets this VM's disk through" "*may open this VM's *: no device limit*" back
   # the config names the right profile, and it is gone by the time the hook looks: an earlier hook
   # unloads it (LXC has set it for the init by then, so LXC itself has nothing to say)
   mkdir -p /usr/local/lib/sekivm-test
@@ -638,7 +637,8 @@ check_devices() {
   [ "$(nested $S $NESTED id -u)" = 0 ] || nested_image $S >/dev/null
   # in its root, and in a docker volume by the name docker has for it
   cx $S docker volume create sv-nodes </dev/null >/dev/null 2>&1; V=$(cx $S docker volume inspect -f '{{.Mountpoint}}' sv-nodes </dev/null 2>/dev/null | one)
-  W=/proc/$(cpid $S)/root$V
+  # where that is on the pool: in the root, or in a volume of its own
+  W=$R$V; [ -d "$W" ] || W=${R%/containers/*}/custom/default_docker${V#/var/lib/docker}
   for a in "$R/root" "$W"; do nodes "$a"; k=$(bash -c "$opened" sh "$a" | one); [ "$k" = "$a/disk=open $a/mem=open $a/tty=open" ] || bad="$bad control: $k;"; done
   look() {
     o=$(cx $S bash -c "$opened" sh /root "$V" </dev/null 2>&1 | one); [ "$o" = "$(want /root "$V")" ] || bad="$bad $1: $o;"
@@ -650,7 +650,7 @@ check_devices() {
   systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5; m=$(incus config get $S limits.memory </dev/null)
   incus config set $S limits.memory=1000MiB </dev/null; look "after a restart of incusd and a new limit"; incus config set $S limits.memory="$m" </dev/null
   stop_ct $S; incus start $S </dev/null; r=$?; wait_for 60 reaches $S; wait_for 120 cx $S docker info
-  look "after a restart of $S"; W=/proc/$(cpid $S)/root$V; unnode "$R/root"; unnode "$W"; cx $S docker volume rm sv-nodes </dev/null >/dev/null 2>&1
+  look "after a restart of $S"; unnode "$R/root"; unnode "$W"; cx $S docker volume rm sv-nodes </dev/null >/dev/null 2>&1
   o=$(cx $S sh -c '(exec 3<>/dev/net/tun) && (exec 3<>/dev/fuse) && echo open' </dev/null 2>&1 | one); [ "$o" = open ] || bad="$bad tun and fuse: $o;"
   [ -z "$bad" ] && [ $r = 0 ] && [ "$(cpid $T)" = "$tp" ]
   row escape.devices $? "nodes of this VM's $disk, /dev/mem and $con, put by this VM's root into $S's root and a docker volume: $S's root, a nested container and a privileged one get '$no' for each, also after a restart of incusd, a new limit and a restart of $S; control: this VM's root opens each; tun and fuse open" "start $r;$bad"
@@ -731,11 +731,11 @@ check_docker_devices() {
   o=$(printf 'FROM sv-plain\nRUN mknod /made b %s; ls /made; head -c 1 /made > /dev/null && echo it-$((40+2))\n' "$nums" | into build --no-cache - | one)
   [[ $o == *"not permitted"* && $o != *it-42* ]] || bad="$bad build, RUN mknod: $o;"
   # docker's options: every privilege, a rule for all devices, the disk by name
-  try='mknod /made b '"$nums"'; (exec 3</made) && echo it-opened; mkdir /t; mount -t devtmpfs none /t && echo it-mounted; find /dev /t -type b; echo end'
-  for a in "--privileged" "--cap-add ALL --device-cgroup-rule a --security-opt seccomp=unconfined --security-opt apparmor=unconfined" "--privileged --pid host -v /dev:/dev"; do
-    # shellcheck disable=SC2086 # options
-    o=$(nested $S $a sv-plain sh -c "$try" | one)
-    [[ $o == *"not permitted"*end && $o != *it-* && $o != *" /dev/"* && $o != *" /t/"* ]] || { [[ $a == *rule* && $o == *docker:* ]]; } || bad="$bad run $a: $o;"
+  try='mknod /made b '"$nums"'; (exec 3</made) && echo it-opened; mkdir /t; mount -t devtmpfs none /t && echo it-mounted; find /dev /t -type b 2>/dev/null | busybox sed "s/^/block:/"; echo end'
+  for a in "--privileged" "--cap-add ALL --device-cgroup-rule a_*:*_rwm --security-opt seccomp=unconfined --security-opt apparmor=unconfined" "--privileged --pid host -v /dev:/dev"; do
+    read -ra opts <<<"$a"; opts=("${opts[@]//_/ }")
+    o=$(nested $S "${opts[@]}" sv-plain sh -c "$try" | one)
+    [[ $o == *"not permitted"*end && $o != *it-* && $o != *block:* ]] || bad="$bad run $a: $o;"
   done
   o=$(nested $S --device "$disk" sv-plain head -c 1 "$disk" | one); [[ $o == *"no such file"* ]] || bad="$bad --device $disk: $o;"; said="$said --device $disk: $(echo "$o" | cut -c1-120);"
   [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]

@@ -251,8 +251,8 @@ start_log() {
 started() { [ "$(incus list "$1" -c s -f csv 2>/dev/null)" = RUNNING ]; }
 
 # what any process in a container, nested ones too, may open. LXC sets it on the container's cgroup, above
-# what the container can write, and starts nothing without it. A node on a mount without nodev is a real
-# one otherwise. null zero full random urandom, tty console ptmx pts, net/tun, fuse
+# what the container can write, before its first process; the hook (wire-ct.sh) refuses the start when it
+# does not hold. A node on a mount without nodev is a real one otherwise. null zero full random urandom, tty console ptmx pts, net/tun, fuse
 { echo 'lxc.cgroup2.devices.deny = a'
   for d in 1:3 1:5 1:7 1:8 1:9 5:0 5:1 5:2 '136:*' 10:200 10:229; do echo "lxc.cgroup2.devices.allow = c $d rwm"; done; } > /etc/sekivm/devices.lxc
 cat > /usr/local/lib/sekivm/no-device.sh <<'EOF'
