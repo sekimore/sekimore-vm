@@ -109,6 +109,11 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
 
   A boot of the zone VM takes it too; `incus start` and `incus restart` do not.
+- With `ct-make.sh --layer sandbox <image>` the image can be another Linux, without systemd and docker. The app layer (`image/zone/layer.sh`) is mounted read-only at `/opt/sekimore`; its init runs instead of the image's `ENTRYPOINT`, `CMD` or systemd. By hand, on other images, in docker only:
+
+  ```
+  bash test/image/layer.sh ubuntu:22.04=1000:1000 alpine:3.20=1000
+  ```
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
 - The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
@@ -163,6 +168,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
 | `zones.container.new` | a new sandbox is made while the one in use works on, and taken at its next start: `/home`, `/work` and docker's images are there, a file elsewhere in the old root is not; confined and on its wire, trusted untouched |
 | `zones.container.back` | a new sandbox whose init ends at once, and one without an init: the one before runs again with all its files, and the reason is given |
+| `zones.container.layer` | a new sandbox from an image that holds one static program and no libc: init and docker come from the app layer (`/opt/sekimore`); confined; nested containers with a limit, an AppArmor profile and the wire's network; a killed dockerd is started again; then sandbox is ours again |
 | `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
 | `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on |
 | `gw.kernel` | INFO, when the image is built: its kernel, and the base image's |

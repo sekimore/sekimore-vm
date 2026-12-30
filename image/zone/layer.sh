@@ -30,6 +30,7 @@ for d in "$root"/var/cache/apt/archives/*.deb; do
   [ -f "$d" ] || fail "mmdebstrap kept no packages"
   p=$(dpkg-deb -f "$d" Package)
   dpkg-deb --fsys-tarfile "$d" | tar -t | sed -n "s,^\./\(.*[^/]\)\$,$p \1,p" >> "$work/files"
+  # shellcheck disable=SC2016 # dpkg's own fields
   dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}\n' "$d" >> "$work/versions"
 done
 
