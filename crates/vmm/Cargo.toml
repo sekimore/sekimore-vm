@@ -1,6 +1,6 @@
 [package]
 name = "sekimore-vm-vmm"
-description = "The VMM adapter of sekimore-vm: a trait, OpenVMM on Windows, a stub elsewhere"
+description = "The VMM adapter of sekimore-vm: a trait, OpenVMM on Windows, vfkit on macOS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,9 @@ repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

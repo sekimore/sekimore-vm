@@ -1,5 +1,6 @@
 //! The service's side effects behind one trait, so its logic runs against a fake in tests.
-//! [`RealHost`] starts OpenVMM and the relays (in-process) and talks to the guests over vsock.
+//! [`RealHost`] starts the VMM (OpenVMM, vfkit) and the relays (in-process) and talks to the
+//! guests over vsock.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use sekimore_vm_cable::{Config as CableConfig, Stats, Wire};
 use sekimore_vm_vmm::{Verified, VmProcess, VmSpec, Vmm};
 
-use crate::config::{Paths, WireDef, CTL_PORT, VMS};
+use crate::config::{Paths, WireDef, CTL_PORT, VMS, WIRES};
 use crate::sock;
 
 pub type Proc = Box<dyn VmProcess>;
@@ -38,6 +39,14 @@ impl Relay for Wire {
 pub trait Host: Send + Sync {
     /// The pinned VMM commit, for the status.
     fn vmm_commit(&self) -> String;
+    /// The VMM's name and pinned version, for the status.
+    fn vmm_describe(&self) -> String {
+        format!("openvmm {}", self.vmm_commit())
+    }
+    /// The VMM's name, for messages.
+    fn vmm_name(&self) -> &'static str {
+        "openvmm"
+    }
     fn verify(&self) -> Result<Verified, String>;
     fn spec(&self, vm: &str) -> VmSpec;
     fn start_vm(&self, verified: &Verified, spec: &VmSpec) -> Result<Proc, String>;
@@ -47,6 +56,10 @@ pub trait Host: Send + Sync {
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String>;
     /// Removes the sockets a previous run left (also after a crash).
     fn clean(&self) -> io::Result<()>;
+    /// Waits until no VMM process from an earlier run uses the VM (see [`Vmm::wait_free`]).
+    fn wait_free(&self, _spec: &VmSpec) -> Result<(), String> {
+        Ok(())
+    }
     /// Where to look when a VM failed.
     fn vm_logs(&self, vm: &str) -> String;
 }
@@ -62,26 +75,64 @@ impl Host for RealHost {
         self.commit.clone()
     }
 
+    fn vmm_describe(&self) -> String {
+        self.vmm.describe()
+    }
+
+    fn vmm_name(&self) -> &'static str {
+        self.vmm.name()
+    }
+
     fn verify(&self) -> Result<Verified, String> {
-        self.vmm.verify().map_err(|e| e.to_string())
+        let v = self.vmm.verify().map_err(|e| e.to_string())?;
+        // not eprintln!, which panics when stderr is gone
+        let mut e = io::stderr();
+        for (role, x) in std::iter::once(("vmm", &v)).chain(v.helpers.iter().map(|(r, x)| (*r, x)))
+        {
+            let by = if x.pinned_by.is_empty() {
+                String::new()
+            } else {
+                format!(" (want from {})", x.pinned_by)
+            };
+            let _ = writeln!(
+                e,
+                "verified {role} {} sha256 {}{by}",
+                x.path.display(),
+                x.sha256
+            );
+        }
+        Ok(v)
     }
 
     fn spec(&self, vm: &str) -> VmSpec {
         let def = VMS.iter().find(|d| d.name == vm).copied().unwrap_or(VMS[1]);
+        let p = &self.paths;
         VmSpec {
             name: vm.into(),
-            firmware: self.paths.firmware.clone(),
-            disks: vec![self.paths.disk(vm)],
+            // vfkit boots the disk's own EFI loader and keeps a variable store per VM
+            firmware: if self.vmm.hybrid_vsock() {
+                p.firmware.clone()
+            } else {
+                p.efi_vars(vm)
+            },
+            disks: vec![p.disk(vm)],
             mem: def.mem.into(),
             cpus: def.cpus,
-            vsock: self.paths.vsock(vm),
+            vsock: p.vsock(vm),
+            ctl_port: CTL_PORT,
+            vsock_listen: WIRES
+                .iter()
+                .map(|w| (w.port, p.vsock_port(vm, w.port)))
+                .collect(),
             nic_mac: def.nic_mac.map(String::from),
-            console: self.paths.console(vm),
+            nat_dir: p.nat_dir(),
+            api: p.vmm_api(vm),
+            console: p.console(vm),
         }
     }
 
     fn start_vm(&self, verified: &Verified, spec: &VmSpec) -> Result<Proc, String> {
-        if !self.paths.firmware.is_file() {
+        if self.vmm.hybrid_vsock() && !self.paths.firmware.is_file() {
             return Err(format!("no firmware at {}", self.paths.firmware.display()));
         }
         self.vmm
@@ -108,7 +159,7 @@ impl Host for RealHost {
     }
 
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String> {
-        exec(&self.paths.vsock(vm), cmd, timeout)
+        exec(&self.paths.vsock(vm), self.vmm.hybrid_vsock(), cmd, timeout)
     }
 
     fn clean(&self) -> io::Result<()> {
@@ -120,7 +171,30 @@ impl Host for RealHost {
                 }
             }
         }
+        // the NAT's sockets: gvproxy's and vfkit's end of it (macOS)
+        let nat = self.paths.nat_dir();
+        if let Ok(rd) = std::fs::read_dir(&nat) {
+            for e in rd.flatten() {
+                let ours = e.file_name().to_str().is_some_and(|n| {
+                    sekimore_vm_vmm::gvproxy::is_vfkit_end(n)
+                        || VMS.iter().any(|vm| {
+                            n == sekimore_vm_vmm::gvproxy::files(&nat, vm.name)
+                                .socket
+                                .file_name()
+                                .and_then(|f| f.to_str())
+                                .unwrap_or_default()
+                        })
+                });
+                if ours {
+                    remove(&e.path())?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn wait_free(&self, spec: &VmSpec) -> Result<(), String> {
+        self.vmm.wait_free(spec).map_err(|e| e.to_string())
     }
 
     fn vm_logs(&self, vm: &str) -> String {
@@ -208,9 +282,15 @@ impl io::Write for Capped {
     }
 }
 
-/// Runs `cmd` in the guest behind OpenVMM's vsock socket `base`. The whole exchange ends within
+/// Runs `cmd` in the guest behind the control socket `base`: OpenVMM's vsock socket with its
+/// handshake (`hybrid`), or vfkit's socket for the control port. The whole exchange ends within
 /// `timeout` plus 5 s, whatever the guest sends.
-pub fn exec(base: &Path, cmd: &str, timeout: Duration) -> Result<(String, i32), String> {
+pub fn exec(
+    base: &Path,
+    hybrid: bool,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<(String, i32), String> {
     let mut s = sock::Stream::connect(base).map_err(|e| format!("{}: {e}", base.display()))?;
     let mut d = Deadline {
         s: &mut s,
@@ -218,8 +298,12 @@ pub fn exec(base: &Path, cmd: &str, timeout: Duration) -> Result<(String, i32), 
     };
     let mut out = Capped(Vec::new());
     let secs = timeout.as_secs().clamp(1, u32::MAX as u64) as u32;
-    let code = sekimore_vm_proto::ctl::exec(&mut d, CTL_PORT, cmd, secs, &mut out)
-        .map_err(|e| e.to_string())?;
+    let code = if hybrid {
+        sekimore_vm_proto::ctl::exec(&mut d, CTL_PORT, cmd, secs, &mut out)
+    } else {
+        sekimore_vm_proto::ctl::exec_stream(&mut d, cmd, secs, &mut out)
+    }
+    .map_err(|e| e.to_string())?;
     Ok((String::from_utf8_lossy(&out.0).into_owned(), code))
 }
 
@@ -278,7 +362,7 @@ mod tests {
             c.write_all(&ctl::output_record(&cmd)).unwrap();
             c.write_all(&ctl::exit_record(0)).unwrap();
         });
-        let (out, code) = exec(&base, "uname -r", Duration::from_secs(2)).unwrap();
+        let (out, code) = exec(&base, true, "uname -r", Duration::from_secs(2)).unwrap();
         assert_eq!((out.as_str(), code), ("uname -r", 0));
         t.join().unwrap();
         // a guest that answers the handshake, then trickles output for ever: cut at the deadline
@@ -297,12 +381,70 @@ mod tests {
             }
         });
         let t0 = Instant::now();
-        assert!(exec(&base, "true", Duration::from_millis(100)).is_err());
+        assert!(exec(&base, true, "true", Duration::from_millis(100)).is_err());
         assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
         t.join().unwrap();
         // nothing listening: an error, not a hang
         std::fs::remove_file(&base).unwrap();
-        assert!(exec(&base, "true", Duration::from_secs(1)).is_err());
+        assert!(exec(&base, true, "true", Duration::from_secs(1)).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// vfkit's socket for the control port: the guest's stream from the first byte.
+    #[test]
+    fn exec_without_the_handshake_on_vfkits_socket() {
+        let d = std::env::temp_dir().join(format!("svm-exec-vf-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let base = d.join("gw.sock");
+        let _ = std::fs::remove_file(&base);
+        let l = sock::Listener::bind(&base).unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let (_, cmd) = ctl::read_request(&mut c).unwrap();
+            c.write_all(&ctl::output_record(&cmd)).unwrap();
+            c.write_all(&ctl::exit_record(7)).unwrap();
+        });
+        let (out, code) = exec(&base, false, "hostname", Duration::from_secs(2)).unwrap();
+        assert_eq!((out.as_str(), code), ("hostname", 7));
+        t.join().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// clean() removes the VMs' sockets and the NAT's, nothing else.
+    #[test]
+    fn clean_removes_only_our_sockets() {
+        let d = std::env::temp_dir().join(format!("svm-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let paths = Paths::from_lookup(|k| (k == "SEKIMORE_VM_HOME").then(|| d.clone())).unwrap();
+        for dir in paths.private_dirs() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let ours = [
+            paths.vsock("gw"),
+            paths.vsock_port("zone", 1026),
+            paths.vmm_api("zone"),
+            paths.nat_dir().join("gw-wan.sock"),
+            paths.nat_dir().join("vfkit-1a2b-3c4d.sock"),
+        ];
+        let theirs = [
+            paths.run_dir().join("other.sock"),
+            paths.nat_dir().join("gw-gvproxy.json"),
+        ];
+        for p in ours.iter().chain(theirs.iter()) {
+            std::fs::write(p, b"").unwrap();
+        }
+        let host = RealHost {
+            paths: paths.clone(),
+            vmm: Box::new(sekimore_vm_vmm::stub::Stub),
+            commit: String::new(),
+        };
+        host.clean().unwrap();
+        for p in &ours {
+            assert!(!p.exists(), "{} left", p.display());
+        }
+        for p in &theirs {
+            assert!(p.exists(), "{} removed", p.display());
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

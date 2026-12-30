@@ -1,4 +1,4 @@
-//! The VMM on systems without an adapter yet (macOS until vfkit's lands): refuses to start.
+//! A VMM that refuses to start, for tests of what surrounds one.
 
 use std::path::Path;
 
@@ -11,6 +11,18 @@ fn unsupported() -> VmmError {
 }
 
 impl Vmm for Stub {
+    fn name(&self) -> &'static str {
+        "stub"
+    }
+
+    fn describe(&self) -> String {
+        "stub".into()
+    }
+
+    fn hybrid_vsock(&self) -> bool {
+        true
+    }
+
     fn verify(&self) -> Result<Verified, VmmError> {
         Err(unsupported())
     }

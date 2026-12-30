@@ -1,0 +1,784 @@
+//! vfkit, the macOS adapter (Virtualization.framework). One vfkit process per VM, started as the
+//! user (vfkit carries the virtualization entitlement), each under a [`crate::guard`].
+//!
+//! - UEFI from the disk (`--bootloader efi`), the variable store next to the disk.
+//! - One virtio-vsock device. The control port is `connect`: vfkit binds a socket and each
+//!   connection to it is a stream to that guest port, with no handshake. Each port a guest may
+//!   connect to is `listen`: vfkit dials the host socket the host listens on (a wire's relay). No
+//!   other host port is reachable from the guest.
+//! - The NIC, when there is one: `virtio-net` on gvproxy's unixgram socket ([`crate::gvproxy`]),
+//!   gvproxy started with the VM and ended with it.
+//! - The REST endpoint only on a unix socket ([`VmSpec::api`]); [`crate::VmProcess::quit`] asks it to
+//!   stop the VM (`HardStop`), vfkit then exits.
+//!
+//! The binary is checked against `third_party/vfkit/pin.json`. Until a built vfkit is pinned
+//! there, the expected sha256 may be given at start (`SEKIMORE_VM_VFKIT_SHA256` in the daemon); it
+//! is honoured only while the pin has no build for the target. gvproxy is always checked against
+//! its pin.
+
+use std::path::{Path, PathBuf};
+
+use crate::{pin, Verified, VmSpec, VmmError};
+
+/// A path in a vfkit option. vfkit splits its option values at `,`, so a path with a comma would
+/// be misread: refuse it.
+fn arg_path<'a>(p: &'a Path, what: &str) -> Result<&'a str, VmmError> {
+    let s = p.to_str().ok_or_else(|| {
+        VmmError::Spec(format!(
+            "the {what} path is not valid Unicode: {}",
+            p.display()
+        ))
+    })?;
+    if s.contains(',') {
+        return Err(VmmError::Spec(format!(
+            "the {what} path has a comma, which vfkit cannot take: {s}"
+        )));
+    }
+    Ok(s)
+}
+
+fn valid_mac(m: &str) -> bool {
+    let parts: Vec<&str> = m.split(':').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Memory in MiB from `<n>G`, `<n>M` or a plain number of MiB.
+pub fn mem_mib(mem: &str) -> Option<u64> {
+    let m = mem.trim();
+    let (num, mul) = match m.as_bytes().last()? {
+        b'G' | b'g' => (&m[..m.len() - 1], 1024),
+        b'M' | b'm' => (&m[..m.len() - 1], 1),
+        _ => (m, 1),
+    };
+    num.parse::<u64>()
+        .ok()
+        .filter(|n| *n > 0)
+        .and_then(|n| n.checked_mul(mul))
+}
+
+/// The command line for `spec`. `nat`: gvproxy's socket for the NIC (required when the spec has
+/// one). `create_vars`: the EFI variable store does not exist yet.
+pub fn args(spec: &VmSpec, nat: Option<&Path>, create_vars: bool) -> Result<Vec<String>, VmmError> {
+    if spec.disks.is_empty() {
+        return Err(VmmError::Spec(format!("{}: no disk", spec.name)));
+    }
+    let mib = mem_mib(&spec.mem)
+        .ok_or_else(|| VmmError::Spec(format!("{}: not a memory size: {}", spec.name, spec.mem)))?;
+    let mut a: Vec<String> = vec![
+        "--cpus".into(),
+        spec.cpus.max(1).to_string(),
+        "--memory".into(),
+        mib.to_string(),
+        "--bootloader".into(),
+        format!(
+            "efi,variable-store={}{}",
+            arg_path(&spec.firmware, "EFI variable store")?,
+            if create_vars { ",create" } else { "" }
+        ),
+    ];
+    for d in &spec.disks {
+        let p = arg_path(d, "disk")?;
+        let ro = if p.to_ascii_lowercase().ends_with(".iso") {
+            ",readonly"
+        } else {
+            ""
+        };
+        a.extend(["--device".into(), format!("virtio-blk,path={p}{ro}")]);
+    }
+    if let Some(mac) = &spec.nic_mac {
+        if !valid_mac(mac) {
+            return Err(VmmError::Spec(format!("{}: not a MAC: {mac}", spec.name)));
+        }
+        let sock = nat.ok_or_else(|| {
+            VmmError::Spec(format!("{}: a NIC needs the NAT's socket", spec.name))
+        })?;
+        a.extend([
+            "--device".into(),
+            format!(
+                "virtio-net,unixSocketPath={},mac={mac}",
+                arg_path(sock, "NAT socket")?
+            ),
+        ]);
+    }
+    a.extend([
+        "--device".into(),
+        "virtio-rng".into(),
+        "--device".into(),
+        format!(
+            "virtio-serial,logFilePath={}",
+            arg_path(&spec.console, "console")?
+        ),
+        "--device".into(),
+        format!(
+            "virtio-vsock,port={},socketURL={},connect",
+            spec.ctl_port,
+            arg_path(&spec.vsock, "vsock")?
+        ),
+    ]);
+    for (port, sock) in &spec.vsock_listen {
+        if *port == spec.ctl_port {
+            return Err(VmmError::Spec(format!(
+                "{}: vsock port {port} is the control port",
+                spec.name
+            )));
+        }
+        a.extend([
+            "--device".into(),
+            format!(
+                "virtio-vsock,port={port},socketURL={},listen",
+                arg_path(sock, "vsock")?
+            ),
+        ]);
+    }
+    let api = arg_path(&spec.api, "REST socket")?;
+    // vfkit parses the endpoint as a URL: these would end or escape its path
+    if api.contains(['#', '?', '%']) {
+        return Err(VmmError::Spec(format!(
+            "the REST socket path has '#', '?' or '%', which vfkit's URL would misread: {api}"
+        )));
+    }
+    a.extend(["--restful-uri".into(), format!("unix://{api}")]);
+    Ok(a)
+}
+
+/// The lock that keeps a second vfkit off a VM's disk: next to its first disk.
+pub fn lock_path(spec: &VmSpec) -> PathBuf {
+    let d = &spec.disks[0];
+    d.with_file_name(format!(
+        "{}.lock",
+        d.file_name().and_then(|n| n.to_str()).unwrap_or("disk")
+    ))
+}
+
+/// The lock that keeps a second gvproxy off a VM's NAT.
+pub fn gvproxy_lock(spec: &VmSpec) -> PathBuf {
+    spec.nat_dir.join(format!("{}-gvproxy.lock", spec.name))
+}
+
+/// The vfkit adapter.
+pub struct Vfkit {
+    exe: PathBuf,
+    gvproxy: PathBuf,
+    /// The binary that runs [`crate::guard`] (the daemon's own).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    guard: PathBuf,
+    /// A folder open to the user only: the checked copies of vfkit and gvproxy, which run.
+    exec_dir: PathBuf,
+    pin: pin::Pin,
+    gvproxy_pin: pin::Pin,
+    target: String,
+    /// The expected sha256 of vfkit while the pin has no build for the target.
+    dev_sha256: Option<String>,
+}
+
+impl Vfkit {
+    pub fn new(
+        exe: PathBuf,
+        gvproxy: PathBuf,
+        guard: PathBuf,
+        exec_dir: PathBuf,
+        dev_sha256: Option<String>,
+    ) -> Vfkit {
+        Vfkit {
+            exe,
+            gvproxy,
+            guard,
+            exec_dir,
+            pin: pin::vfkit(),
+            gvproxy_pin: pin::gvproxy(),
+            target: pin::host_target(),
+            dev_sha256: dev_sha256.map(|s| s.trim().to_ascii_lowercase()),
+        }
+    }
+
+    /// Another gvproxy pin, for tests that start a stand-in.
+    #[doc(hidden)]
+    pub fn with_gvproxy_pin_for_tests(mut self, sha256: &str) -> Vfkit {
+        self.gvproxy_pin.artifacts = vec![pin::Artifact {
+            target: self.target.clone(),
+            ci_artifact: String::new(),
+            file: "gvproxy".into(),
+            sha256: sha256.into(),
+        }];
+        self
+    }
+
+    /// The sha256 vfkit must have: the pin's for the target, else the one given at start.
+    fn want(&self) -> Result<(String, bool), VmmError> {
+        match self.pin.artifact(&self.target) {
+            Ok(a) => Ok((a.sha256.clone(), true)),
+            Err(e) => match &self.dev_sha256 {
+                Some(s) if pin::is_sha256(s) => Ok((s.clone(), false)),
+                Some(s) => Err(VmmError::Spec(format!(
+                    "SEKIMORE_VM_VFKIT_SHA256 is not a sha256 (64 lowercase hex digits): {s:?}"
+                ))),
+                None => Err(VmmError::Spec(format!(
+                    "{e}; until one is, set SEKIMORE_VM_VFKIT_SHA256 to the sha256 of the vfkit to start"
+                ))),
+            },
+        }
+    }
+
+    fn check(&self) -> Result<Verified, VmmError> {
+        let (want, pinned) = self.want()?;
+        let mut v = self
+            .pin
+            .verify_sha256_copy(&want, &self.exe, &self.exec_dir)?;
+        v.pinned_by = if pinned {
+            format!("third_party/vfkit/pin.json ({})", self.pin.version())
+        } else {
+            "SEKIMORE_VM_VFKIT_SHA256 (no pinned vfkit build)".into()
+        };
+        let gv_want = self.gvproxy_pin.artifact(&self.target)?.sha256.clone();
+        let mut gv =
+            self.gvproxy_pin
+                .verify_sha256_copy(&gv_want, &self.gvproxy, &self.exec_dir)?;
+        gv.pinned_by = format!(
+            "third_party/gvproxy/pin.json ({})",
+            self.gvproxy_pin.version()
+        );
+        v.helpers.push(("gvproxy", gv));
+        Ok(v)
+    }
+}
+
+#[cfg(unix)]
+mod run {
+    use std::fs::File;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use super::{args, gvproxy_lock, lock_path, Vfkit};
+    use crate::guard::{self, Guarded};
+    use crate::{gvproxy, Verified, VmProcess, VmSpec, Vmm, VmmError};
+
+    fn io_err(p: &Path, e: io::Error) -> VmmError {
+        VmmError::Io(p.to_path_buf(), e)
+    }
+
+    fn remove_stale(p: &Path) -> Result<(), VmmError> {
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_err(p, e)),
+            _ => Ok(()),
+        }
+    }
+
+    fn write_private(p: &Path, content: &[u8]) -> Result<(), VmmError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        remove_stale(p)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(p)
+            .and_then(|mut f| f.write_all(content))
+            .map_err(|e| io_err(p, e))
+    }
+
+    fn random32() -> io::Result<[u8; 32]> {
+        let mut b = [0u8; 32];
+        File::open("/dev/urandom")?.read_exact(&mut b)?;
+        Ok(b)
+    }
+
+    /// The last lines of a log, for an error message.
+    fn tail(p: &Path) -> String {
+        std::fs::read_to_string(p)
+            .map(|s| {
+                let l: Vec<&str> = s.lines().rev().take(3).collect();
+                l.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            })
+            .unwrap_or_default()
+    }
+
+    /// Starts gvproxy for the NIC of `spec` and waits for its socket.
+    fn start_nat(
+        guard_exe: &Path,
+        gvproxy_exe: &Path,
+        spec: &VmSpec,
+        mac: &str,
+        log: &Path,
+    ) -> Result<(Guarded, gvproxy::Files), VmmError> {
+        let f = gvproxy::files(&spec.nat_dir, &spec.name);
+        remove_stale(&f.socket)?;
+        if let Ok(rd) = std::fs::read_dir(&spec.nat_dir) {
+            for e in rd.flatten() {
+                if e.file_name().to_str().is_some_and(gvproxy::is_vfkit_end) {
+                    remove_stale(&e.path())?;
+                }
+            }
+        }
+        let tok = random32().map_err(|e| io_err(Path::new("/dev/urandom"), e))?;
+        write_private(&f.token, gvproxy::token(&tok).as_bytes())?;
+        let glog = log.with_file_name(format!("{}-gvproxy.log", spec.name));
+        let cfg = gvproxy::config(&f, mac, &glog);
+        write_private(&f.config, cfg.to_string().as_bytes())?;
+        let (out, err) = (glog.with_extension("out"), glog.with_extension("err"));
+        let lock = gvproxy_lock(spec);
+        let mut g = guard::spawn(
+            guard_exe,
+            &out,
+            &err,
+            Some(&lock),
+            gvproxy_exe,
+            &gvproxy::args(&f),
+        )
+        .map_err(|e| io_err(gvproxy_exe, e))?;
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f.socket.exists() {
+            if let Ok(Some(code)) = g.try_wait() {
+                return Err(VmmError::Spec(format!(
+                    "gvproxy exited with {code}: {}",
+                    tail(&err)
+                )));
+            }
+            if Instant::now() >= end {
+                let _ = g.kill();
+                return Err(VmmError::Spec(format!(
+                    "gvproxy made no socket at {} within 10s: {}",
+                    f.socket.display(),
+                    tail(&err)
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok((g, f))
+    }
+
+    impl Vmm for Vfkit {
+        fn name(&self) -> &'static str {
+            "vfkit"
+        }
+
+        fn describe(&self) -> String {
+            match self.want() {
+                Ok((_, true)) => format!("vfkit {}", self.pin.version()),
+                Ok((s, false)) => format!(
+                    "vfkit sha256 {} (SEKIMORE_VM_VFKIT_SHA256; no pinned build yet)",
+                    &s[..12]
+                ),
+                Err(_) => "vfkit (no pinned build)".into(),
+            }
+        }
+
+        fn hybrid_vsock(&self) -> bool {
+            false
+        }
+
+        fn verify(&self) -> Result<Verified, VmmError> {
+            self.check()
+        }
+
+        /// A vfkit or gvproxy left by a daemon that was killed is still ending (its guard gives
+        /// it GRACE): wait for their locks. The guards then take them for good; only this daemon
+        /// starts VMs, so nothing comes between.
+        fn wait_free(&self, spec: &VmSpec) -> Result<(), VmmError> {
+            let mut locks = vec![lock_path(spec)];
+            if spec.nic_mac.is_some() {
+                locks.push(gvproxy_lock(spec));
+            }
+            // no folder, no disk: nothing ran there, and start says what is missing
+            for l in locks
+                .iter()
+                .filter(|l| l.parent().is_some_and(Path::is_dir))
+            {
+                guard::lock(&l.display().to_string(), guard::LOCK_WAIT, false)
+                    .map_err(|e| VmmError::Spec(format!("{}: {e}", spec.name)))?;
+            }
+            Ok(())
+        }
+
+        fn start(
+            &self,
+            verified: &Verified,
+            spec: &VmSpec,
+            log: &Path,
+        ) -> Result<Box<dyn VmProcess>, VmmError> {
+            for d in &spec.disks {
+                if !d.is_file() {
+                    return Err(VmmError::Spec(format!(
+                        "{}: no disk at {}",
+                        spec.name,
+                        d.display()
+                    )));
+                }
+            }
+            self.wait_free(spec)?;
+            let create_vars = !spec.firmware.exists();
+            let nat_sock = spec
+                .nic_mac
+                .as_ref()
+                .map(|_| gvproxy::files(&spec.nat_dir, &spec.name).socket);
+            let argv = args(spec, nat_sock.as_deref(), create_vars)?;
+            // a vfkit that was killed leaves the sockets it bound, and binding again would fail
+            remove_stale(&spec.vsock)?;
+            remove_stale(&spec.api)?;
+            let nat = match &spec.nic_mac {
+                Some(mac) => {
+                    let gv = verified.helper("gvproxy").ok_or_else(|| {
+                        VmmError::Spec(format!("{}: the NIC needs a checked gvproxy", spec.name))
+                    })?;
+                    Some(start_nat(&self.guard, &gv.path, spec, mac, log)?.0)
+                }
+                None => None,
+            };
+            let (out, err) = (log.with_extension("out"), log.with_extension("err"));
+            // one vfkit per disk: the guard locks this for as long as vfkit lives
+            let vm = guard::spawn(
+                &self.guard,
+                &out,
+                &err,
+                Some(&lock_path(spec)),
+                &verified.path,
+                &argv,
+            )
+            .map_err(|e| VmmError::Spec(format!("{}: {e}", spec.name)))?;
+            Ok(Box::new(VfkitProcess {
+                vm,
+                nat,
+                api: spec.api.clone(),
+            }))
+        }
+    }
+
+    struct VfkitProcess {
+        vm: Guarded,
+        /// gvproxy, for a VM with a NIC; ended with the VM.
+        nat: Option<Guarded>,
+        api: std::path::PathBuf,
+    }
+
+    /// `POST /vm/state` on vfkit's REST socket.
+    fn rest_state(api: &Path, state: &str) -> io::Result<()> {
+        let mut s = UnixStream::connect(api)?;
+        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        s.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let body = format!(r#"{{"state":"{state}"}}"#);
+        write!(
+            s,
+            "POST /vm/state HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut line = String::new();
+        BufReader::new(s.take(4096)).read_line(&mut line)?;
+        let code = line.split_whitespace().nth(1).unwrap_or("");
+        if code.starts_with('2') {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "vfkit's REST answered {:?}",
+                line.trim()
+            )))
+        }
+    }
+
+    impl VmProcess for VfkitProcess {
+        fn pid(&self) -> u32 {
+            self.vm.pid()
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<i32>> {
+            let r = self.vm.try_wait()?;
+            if r.is_some() {
+                if let Some(mut n) = self.nat.take() {
+                    n.end(Duration::from_secs(2));
+                }
+            }
+            Ok(r)
+        }
+
+        fn quit(&mut self) -> io::Result<()> {
+            match rest_state(&self.api, "HardStop") {
+                Ok(()) => Ok(()),
+                // no REST answer: vfkit's own signal handler stops the VM and exits
+                Err(_) => self.vm.terminate(),
+            }
+        }
+
+        fn kill(&mut self) -> io::Result<()> {
+            let r = self.vm.kill();
+            if let Some(mut n) = self.nat.take() {
+                let _ = n.kill();
+            }
+            r
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl crate::Vmm for Vfkit {
+    fn name(&self) -> &'static str {
+        "vfkit"
+    }
+    fn describe(&self) -> String {
+        "vfkit".into()
+    }
+    fn hybrid_vsock(&self) -> bool {
+        false
+    }
+    fn verify(&self) -> Result<Verified, VmmError> {
+        self.check()
+    }
+    fn start(
+        &self,
+        _: &Verified,
+        _: &VmSpec,
+        _: &Path,
+    ) -> Result<Box<dyn crate::VmProcess>, VmmError> {
+        Err(VmmError::Unsupported("vfkit runs on macOS".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> VmSpec {
+        VmSpec {
+            name: "gw".into(),
+            firmware: PathBuf::from("/h/vm/gw/efi-vars"),
+            disks: vec![
+                PathBuf::from("/h/vm/gw/disk.raw"),
+                PathBuf::from("/h/vm/gw/seed.ISO"),
+            ],
+            mem: "2G".into(),
+            cpus: 2,
+            vsock: PathBuf::from("/h/run/gw.sock"),
+            ctl_port: 1025,
+            vsock_listen: vec![
+                (1024, PathBuf::from("/h/run/gw.sock_1024")),
+                (1026, PathBuf::from("/h/run/gw.sock_1026")),
+            ],
+            nic_mac: Some("02:5e:c0:00:00:01".into()),
+            nat_dir: PathBuf::from("/h/net"),
+            api: PathBuf::from("/h/run/gw-vfkit.sock"),
+            console: PathBuf::from("/h/log/gw-com1.log"),
+        }
+    }
+
+    // spike/vz-wiring's kit.py vfkit_argv with CABLE=vsock and gvproxy, ported
+    #[test]
+    fn the_command_line_is_the_one_the_spike_ran() {
+        let got = args(&spec(), Some(Path::new("/h/net/gw-wan.sock")), true)
+            .unwrap()
+            .join(" ");
+        for want in [
+            "--cpus 2 --memory 2048 --bootloader efi,variable-store=/h/vm/gw/efi-vars,create",
+            "--device virtio-blk,path=/h/vm/gw/disk.raw --device virtio-blk,path=/h/vm/gw/seed.ISO,readonly",
+            "--device virtio-net,unixSocketPath=/h/net/gw-wan.sock,mac=02:5e:c0:00:00:01",
+            "--device virtio-serial,logFilePath=/h/log/gw-com1.log",
+            "--device virtio-vsock,port=1025,socketURL=/h/run/gw.sock,connect",
+            "--device virtio-vsock,port=1024,socketURL=/h/run/gw.sock_1024,listen",
+            "--device virtio-vsock,port=1026,socketURL=/h/run/gw.sock_1026,listen",
+            "--restful-uri unix:///h/run/gw-vfkit.sock",
+        ] {
+            assert!(got.contains(want), "args lack {want:?}:\n{got}");
+        }
+        // the REST endpoint is never on TCP
+        assert!(!got.contains("tcp://"), "{got}");
+    }
+
+    #[test]
+    fn an_existing_variable_store_is_kept_and_no_nic_unless_asked() {
+        let mut s = spec();
+        s.nic_mac = None;
+        let got = args(&s, None, false).unwrap().join(" ");
+        assert!(
+            got.contains("variable-store=/h/vm/gw/efi-vars --device"),
+            "{got}"
+        );
+        assert!(
+            !got.contains(",create") && !got.contains("virtio-net"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn bad_specs_are_refused() {
+        let mut s = spec();
+        s.disks[0] = PathBuf::from("/a,b/disk.raw");
+        assert!(matches!(
+            args(&s, Some(Path::new("/n")), true),
+            Err(VmmError::Spec(_))
+        ));
+        for bad in [
+            "/r,un/gw-vfkit.sock",
+            "/r#un/gw.sock",
+            "/r?un/gw.sock",
+            "/r%2fun/gw.sock",
+        ] {
+            let mut s = spec();
+            s.api = PathBuf::from(bad);
+            assert!(
+                matches!(
+                    args(&s, Some(Path::new("/n")), true),
+                    Err(VmmError::Spec(_))
+                ),
+                "{bad}"
+            );
+        }
+        let mut s = spec();
+        s.nic_mac = Some("02:5e:c0:00:00".into());
+        assert!(matches!(
+            args(&s, Some(Path::new("/n")), true),
+            Err(VmmError::Spec(_))
+        ));
+        // a NIC without the NAT's socket
+        assert!(matches!(args(&spec(), None, true), Err(VmmError::Spec(_))));
+        let mut s = spec();
+        s.disks.clear();
+        assert!(matches!(
+            args(&s, Some(Path::new("/n")), true),
+            Err(VmmError::Spec(_))
+        ));
+        let mut s = spec();
+        s.mem = "lots".into();
+        assert!(matches!(
+            args(&s, Some(Path::new("/n")), true),
+            Err(VmmError::Spec(_))
+        ));
+        let mut s = spec();
+        s.vsock_listen
+            .push((1025, PathBuf::from("/h/run/gw.sock_1025")));
+        assert!(matches!(
+            args(&s, Some(Path::new("/n")), true),
+            Err(VmmError::Spec(_))
+        ));
+    }
+
+    #[test]
+    fn memory_sizes() {
+        assert_eq!(mem_mib("2G"), Some(2048));
+        assert_eq!(mem_mib("512M"), Some(512));
+        assert_eq!(mem_mib("1536"), Some(1536));
+        assert_eq!(mem_mib("0G"), None);
+        assert_eq!(mem_mib("G"), None);
+        assert_eq!(mem_mib(""), None);
+    }
+
+    fn temp_file(name: &str, content: &[u8]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sekimore-vm-vfkit-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(name);
+        std::fs::write(&p, content).unwrap();
+        p
+    }
+
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn vfkit_with(exe: &Path, gvproxy: &Path, dev: Option<&str>) -> Vfkit {
+        let exec = exec_dir(exe);
+        std::fs::create_dir_all(&exec).unwrap();
+        Vfkit::new(
+            exe.to_path_buf(),
+            gvproxy.to_path_buf(),
+            PathBuf::from("guard"),
+            exec,
+            dev.map(String::from),
+        )
+        .with_gvproxy_pin_for_tests(ABC)
+    }
+
+    #[test]
+    fn without_a_pinned_build_vfkit_needs_an_explicit_sha256() {
+        let vf = temp_file("vfkit", b"abc");
+        let gv = temp_file("gvproxy-v0.9.1", b"abc");
+        // no pinned build and nothing given: refused, and the message says what to do
+        let e = vfkit_with(&vf, &gv, None).check().unwrap_err().to_string();
+        assert!(
+            e.contains("no pinned vfkit build") && e.contains("SEKIMORE_VM_VFKIT_SHA256"),
+            "{e}"
+        );
+        // the right sha256: checked and held, gvproxy with it
+        let v = vfkit_with(&vf, &gv, Some(&ABC.to_uppercase()))
+            .check()
+            .unwrap();
+        assert_eq!(v.sha256, ABC);
+        // what runs are the checked copies in the private folder, not the files named
+        let exec = exec_dir(&vf);
+        assert_eq!(v.path, exec.join("vfkit"));
+        assert_eq!(v.helper("gvproxy").unwrap().path, exec.join("gvproxy"));
+        assert!(
+            v.pinned_by.contains("SEKIMORE_VM_VFKIT_SHA256"),
+            "{}",
+            v.pinned_by
+        );
+        assert!(v
+            .helper("gvproxy")
+            .unwrap()
+            .pinned_by
+            .contains("gvproxy/pin.json"));
+        drop(v);
+        // a modified vfkit is refused
+        let bad = temp_file("vfkit-modified", b"abcd");
+        let e = vfkit_with(&bad, &gv, Some(ABC))
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not the pinned vfkit build"), "{e}");
+        // not a sha256 at all
+        assert!(vfkit_with(&vf, &gv, Some("abc")).check().is_err());
+    }
+
+    /// One per test: tests run at once, and one copy would replace another.
+    fn exec_dir(exe: &Path) -> PathBuf {
+        let n = exe.file_name().unwrap().to_str().unwrap();
+        exe.parent().unwrap().join(format!("exec-{n}"))
+    }
+
+    #[test]
+    fn a_pinned_build_wins_over_the_given_sha256() {
+        let vf = temp_file("vfkit-pinned", b"abc");
+        let gv = temp_file("gvproxy-ok", b"abc");
+        let mut v = vfkit_with(&vf, &gv, Some(&"0".repeat(64)));
+        v.pin.artifacts = vec![pin::Artifact {
+            target: v.target.clone(),
+            ci_artifact: String::new(),
+            file: "vfkit".into(),
+            sha256: ABC.into(),
+        }];
+        assert!(v.check().is_ok());
+    }
+
+    #[test]
+    fn a_gvproxy_that_is_not_the_pinned_one_is_refused() {
+        let vf = temp_file("vfkit-2", b"abc");
+        let gv = temp_file("gvproxy-bad", b"abd");
+        let e = vfkit_with(&vf, &gv, Some(ABC))
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not the pinned gvproxy build"), "{e}");
+    }
+
+    /// Without the disks' folder there is no lock to wait for: the start's own message says
+    /// what is missing, not the lock file's.
+    #[cfg(unix)]
+    #[test]
+    fn without_a_disk_folder_wait_free_waits_for_nothing_and_start_names_the_disk() {
+        use crate::Vmm;
+        let vf = Vfkit::new(
+            PathBuf::from("/nonexistent/vfkit"),
+            PathBuf::from("/nonexistent/gvproxy"),
+            PathBuf::from("guard"),
+            PathBuf::from("/nonexistent/exe"),
+            None,
+        );
+        let s = spec();
+        assert!(vf.wait_free(&s).is_ok());
+        let v = crate::Verified::unchecked_for_tests(
+            PathBuf::from("/nonexistent/vfkit"),
+            std::fs::File::open("/dev/null").unwrap(),
+        );
+        let e = vf
+            .start(&v, &s, Path::new("/nonexistent/log"))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("no disk at"), "{e}");
+    }
+}

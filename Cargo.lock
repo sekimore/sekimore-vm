@@ -183,6 +183,7 @@ version = "0.1.0"
 dependencies = [
  "sekimore-vm-api",
  "sekimore-vm-service",
+ "sekimore-vm-vmm",
  "serde_json",
 ]
 
@@ -226,6 +227,7 @@ dependencies = [
 name = "sekimore-vm-vmm"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "sha2",

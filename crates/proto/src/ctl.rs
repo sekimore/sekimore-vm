@@ -1,8 +1,10 @@
 //! The control channel: the host runs a command in a guest over vsock, with no NIC and no sshd.
 //!
-//! The guest listens on a vsock port (1025). The host connects to OpenVMM's socket `<base>` and
-//! asks for that port with OpenVMM's hybrid-vsock handshake: `CONNECT <port>\n`, answered by
-//! `OK <port>\n`. Only the host reaches a guest's vsock listener; the other VM cannot.
+//! The guest listens on a vsock port (1025). On Windows the host connects to OpenVMM's socket
+//! `<base>` and asks for that port with OpenVMM's hybrid-vsock handshake: `CONNECT <port>\n`,
+//! answered by `OK <port>\n` ([`exec`]). On macOS vfkit binds a socket for that one port, and a
+//! connection to it is the guest port's stream from the first byte ([`exec_stream`]). Only the
+//! host reaches a guest's vsock listener; the other VM cannot.
 //!
 //! ```text
 //! request:  u32 timeout (s) | u32 len | command (run with sh -c)
@@ -189,6 +191,19 @@ pub fn exec<S: Read + Write, W: Write>(
     read_response(s, out)
 }
 
+/// The exchange on a stream that is already the guest port's (vfkit's socket for it): request,
+/// response.
+pub fn exec_stream<S: Read + Write, W: Write>(
+    s: &mut S,
+    cmd: &str,
+    timeout_s: u32,
+    out: &mut W,
+) -> Result<i32, CtlError> {
+    let req = encode_request(timeout_s, cmd)?;
+    s.write_all(&req)?;
+    read_response(s, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +262,15 @@ mod tests {
         assert_eq!(line, "CONNECT 1025\n");
         let (tmo, cmd) = read_request(&mut w).unwrap();
         assert_eq!((tmo, cmd.as_slice()), (7, &b"echo hello world; exit 3"[..]));
+    }
+
+    #[test]
+    fn exec_stream_sends_only_the_request() {
+        let mut s = guest_answer("", &[output_record(b"hi"), exit_record(0).to_vec()]);
+        let mut out = Vec::new();
+        assert_eq!(exec_stream(&mut s, "echo hi", 5, &mut out).unwrap(), 0);
+        assert_eq!(out, b"hi");
+        assert_eq!(s.written, encode_request(5, "echo hi").unwrap());
     }
 
     #[test]

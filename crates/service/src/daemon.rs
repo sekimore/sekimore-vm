@@ -1,6 +1,7 @@
 //! The daemon: one per user. It takes `api/daemon.lock`, joins a kill-on-close job (Windows),
 //! listens on `api/api.sock` and serves one request per connection, a thread each. After
-//! `down` it answers, removes its socket and exits.
+//! `down` it answers, removes its socket and exits. On Unix each VMM process runs under a guard
+//! (`sekimore_vm_vmm::guard`) that ends it when the daemon dies.
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -20,7 +21,7 @@ fn ctx(what: &str, e: impl std::fmt::Display) -> io::Error {
 
 /// Runs the daemon until `down`. Returns an error when it cannot start.
 pub fn run(paths: Paths) -> io::Result<()> {
-    for d in [paths.api_dir(), paths.run_dir(), paths.log_dir()] {
+    for d in paths.private_dirs() {
         sys::private_dir(&d).map_err(|e| ctx(&d.display().to_string(), e))?;
     }
     for p in paths.socket_paths() {
@@ -45,9 +46,9 @@ pub fn run(paths: Paths) -> io::Result<()> {
         _ => {}
     }
     let listener = Listener::bind(&api).map_err(|e| ctx(&api.display().to_string(), e))?;
-    let vmm = sekimore_vm_vmm::host_vmm(paths.openvmm.clone());
+    let (vmm, commit) = host_vmm(&paths)?;
     let host = RealHost {
-        commit: sekimore_vm_vmm::pin::openvmm().commit,
+        commit,
         paths: paths.clone(),
         vmm,
     };
@@ -75,6 +76,33 @@ pub fn run(paths: Paths) -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+/// The VMM of this system and its pinned commit: vfkit on macOS, OpenVMM elsewhere.
+fn host_vmm(paths: &Paths) -> io::Result<(Box<dyn sekimore_vm_vmm::Vmm>, String)> {
+    if cfg!(target_os = "macos") {
+        // the guard is this binary (sekimore-vm __guard)
+        let me = std::env::current_exe().map_err(|e| ctx("own path", e))?;
+        // honoured only while third_party/vfkit/pin.json pins no built vfkit for this target
+        let dev = std::env::var("SEKIMORE_VM_VFKIT_SHA256")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let vf = sekimore_vm_vmm::vfkit::Vfkit::new(
+            paths.vfkit.clone(),
+            paths.gvproxy.clone(),
+            me,
+            paths.exec_dir(),
+            dev,
+        );
+        Ok((Box::new(vf), sekimore_vm_vmm::pin::vfkit().commit))
+    } else {
+        Ok((
+            Box::new(sekimore_vm_vmm::openvmm::OpenVmm::new(
+                paths.openvmm.clone(),
+            )),
+            sekimore_vm_vmm::pin::openvmm().commit,
+        ))
+    }
 }
 
 /// Serves one request; returns whether it was a successful `down`.

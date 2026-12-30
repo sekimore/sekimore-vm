@@ -143,7 +143,11 @@ impl Host for Fake {
             mem: "2G".into(),
             cpus: 2,
             vsock: format!("{vm}.sock").into(),
+            ctl_port: 1025,
+            vsock_listen: vec![],
             nic_mac: None,
+            nat_dir: "net".into(),
+            api: format!("{vm}-vmm.sock").into(),
             console: format!("{vm}.log").into(),
         }
     }
@@ -196,6 +200,10 @@ impl Host for Fake {
         self.w().calls.push("clean".into());
         Ok(())
     }
+    fn wait_free(&self, spec: &VmSpec) -> Result<(), String> {
+        self.w().calls.push(format!("wait {}", spec.name));
+        Ok(())
+    }
     fn vm_logs(&self, vm: &str) -> String {
         format!("{vm}.err")
     }
@@ -228,9 +236,10 @@ fn up_checks_the_pin_clears_starts_relays_then_vms_and_waits_for_ctl() {
     assert!(st.vms.iter().all(|v| v.ctl && v.pid.is_some()));
     assert!(st.wires.iter().all(|w| w.linked()));
     assert_eq!(st.daemon.as_ref().unwrap().openvmm_commit, "c0ffee");
+    assert_eq!(st.daemon.as_ref().unwrap().vmm, "openvmm c0ffee");
     let c = f.calls();
     let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
-    assert!(pos("verify") < pos("clean"));
+    assert!(pos("verify") < pos("wait gw") && pos("wait zone") < pos("clean"));
     assert!(pos("clean") < pos("relay a") && pos("relay b") < pos("start gw"));
     assert!(pos("start gw") < pos("start zone"));
     assert!(!svc.exit_requested());
