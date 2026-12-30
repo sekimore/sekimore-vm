@@ -179,5 +179,5 @@ bash "$(dirname "$0")/boot.sh" || fail "boot.sh"
 t_kernel=$(date +%s)
 sync
 ver=$(dpkg-query -W -f '${Version}' sekimore-gw)
-echo "ok sekimore-gw $ver ($COMMIT) built in $((t_build - t_apt))s with Debian's rustc, apt $((t_apt - t0))s ($fetched), kernel and boot $((t_kernel - t_boot))s, total $(($(date +%s) - t0))s; $chk" > "$out"
+echo "ok sekimore-gw $ver ($COMMIT) built in $((t_build - t_apt))s with Debian's rustc, apt $((t_apt - t0))s ($fetched, $(grep -c '^Ign:' /var/log/sekivm-gw-image.log) tried again), kernel and boot $((t_kernel - t_boot))s, total $(($(date +%s) - t0))s; $chk" > "$out"
 log "$(cat "$out")"
