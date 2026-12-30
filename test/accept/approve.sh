@@ -181,6 +181,14 @@ row rules.withdraw "$(verdict_of $?)" "withdrawn: $_r; the gateway: $_t; status:
 _f=$(ap_files); [ "$_f" = 'sandbox none, trusted none' ]
 row files.withdraw "$(verdict_of $?)" "after a withdrawal the containers have none and trust no gateway: $_f"
 
+# sandbox's own command for certificates does nothing and says that all is well: no success before the
+# trust itself is right, also for the next command
+_b=$(zn ca-breaks 30); _r=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c=$?; _m=$(zn ca-mends 30); _r2=$(svm up); _c2=$?; _f=$(ap_files)
+_b2=$(zn ca-breaks 30); _r3=$(svm approve accept --withdraw); _c3=$?; _r4=$(svm up); _c4=$?; _m2=$(zn ca-mends 30); _o=$(svm up); _c5=$?; _f2=$(ap_files)
+[ "$_b$_m$_b2$_m2" = okokokok ] && [ $_c = 1 ] && ap_has "$_r" 'sandbox: .*certificate is not in' && [ $_c2 = 0 ] && ap_fine "$_f" \
+  && [ $_c3 = 1 ] && ap_has "$_r3" 'sandbox: .*certificate of before is still in' && [ $_c4 = 1 ] && ap_has "$_r4" 'certificate of before is still in' && [ $_c5 = 0 ] && [ "$_f2" = 'sandbox none, trusted none' ]
+row files.trust-is-seen "$(verdict_of $?)" "sandbox's update-ca-certificates does nothing: approved, exit $_c: $_r; mended, up: exit $_c2, $_f; again so, withdrawn: exit $_c3: $_r3; up: exit $_c4; mended, up: exit $_c5, $_f2"
+
 # withdrawn while nothing runs: the container still trusts the certificate from before, on its own disk
 _o=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c0=$?; _f0=$(ap_files)
 _o=$(svm down); _r=$(svm approve accept --withdraw); _c=$?; _r2=$(svm up); _c2=$?; _f=$(ap_files)

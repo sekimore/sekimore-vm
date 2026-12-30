@@ -213,8 +213,29 @@ Options=nosuid,nodev,mode=0755,size=72m
 [Install]
 WantedBy=local-fs.target
 EOF
+# and the same again, read-only: what the containers get. Not by readonly=true: Incus then mounts it
+# without nosuid and nodev
+cat > /etc/systemd/system/run-sekivm-given.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the gateway's files as the containers get them, read-only
+RequiresMountsFor=/run/sekivm/gateway
+Before=incus.service sekivm-agent.service
+
+[Mount]
+What=/run/sekivm/gateway
+Where=/run/sekivm/given
+Type=none
+Options=bind,ro,nosuid,nodev
+
+[Install]
+WantedBy=local-fs.target
+EOF
 systemctl daemon-reload
-systemctl enable --now run-sekivm-gateway.mount >/dev/null 2>&1 || fail "run-sekivm-gateway.mount: $(systemctl status run-sekivm-gateway.mount --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+for m in gateway given; do
+  systemctl enable --now "run-sekivm-$m.mount" >/dev/null 2>&1 || fail "run-sekivm-$m.mount: $(systemctl status "run-sekivm-$m.mount" --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+done
+o=,$(findmnt -no OPTIONS /run/sekivm/given),
+for m in ro nosuid nodev; do case $o in *",$m,"*) ;; *) fail "/run/sekivm/given is not $m: $o" ;; esac; done
 cat > /usr/local/lib/sekivm/gateway-in.sh <<'EOF'
 #!/bin/bash
 # gateway-in.sh <container>: has the container use what is in its /opt/sekimore/gateway now: the
@@ -234,7 +255,7 @@ bb=/opt/sekimore/libexec/busybox; [ -x $bb ] || bb=busybox
 if [ $bb = busybox ]; then systemctl is-system-running --wait >/dev/null 2>&1
 else n=0; until [ -e /run/sekimore/ca.crt ] || [ $n -ge 30 ]; do n=$((n + 1)); $bb sleep 1; done; fi
 r=0
-$bb sh -c "$1" ca.sh || { echo "the certificate is not trusted"; r=1; }
+$bb sh -c "$1" ca.sh || { echo "the certificates it trusts are not as they should be"; r=1; }
 # git passes over a file that is not there, so the line can stay
 if command -v git >/dev/null; then
   git config --system --get-all include.path 2>/dev/null | $bb grep -qxF $g/gitconfig || git config --system --add include.path $g/gitconfig
@@ -247,7 +268,10 @@ there() { [ -e $1 ] || [ -L $1 ]; }
 if [ -e $g/sekimore ]; then
   [ "$is" = $g/sekimore ] || { $bb mkdir -p ${to%/*} && { ! there $to || { ! there $to.own && $bb mv $to $to.own; }; } && $bb ln -s $g/sekimore $to; }
 else
-  [ "$is" != $g/sekimore ] || { $bb rm -f $to && { ! there $to.own || $bb mv $to.own $to; }; }
+  # in one step, so that it is not lost on the way. The second for a folder, which cannot take the place of a link
+  if [ "$is" = $g/sekimore ] || ! there $to; then
+    if there $to.own; then $bb mv $to.own $to 2>/dev/null || { $bb rm -f $to && $bb mv $to.own $to; }; else $bb rm -f $to; fi
+  fi
 fi || { echo "$to is not the program of the gateway"; r=1; }
 # services that start from now on get the variables of today (env, by a generator of the image)
 [ $bb != busybox ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }
@@ -476,7 +500,7 @@ if [ -n "$layer" ]; then
   init='lxc.init.cmd = /opt/sekimore/init'
 fi
 mkdir -p "/run/sekivm/gateway/$c"
-quiet incus config device add "$new" gateway disk source="/run/sekivm/gateway/$c" path=/opt/sekimore/gateway readonly=true
+quiet incus config device add "$new" gateway disk source="/run/sekivm/given/$c" path=/opt/sekimore/gateway
 vols=$(incus storage volume list "$c" type=custom -c n -f csv </dev/null) || fail "Incus does not list the volumes of $c"
 for v in home:/home docker:/var/lib/docker; do
   if ! grep -qx "${v%%:*}" <<<"$vols"; then

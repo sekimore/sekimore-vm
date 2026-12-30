@@ -43,6 +43,8 @@
 #   zone.sh files                       of each container: "<name> <id of its gateway's certificate> <pid
 #                                       of its init> ok" when it uses its gateway's files, and only its
 #                                       own; "<name> none" without any; else "<name> not: <what is wrong>"
+#   zone.sh ca-breaks                   sandbox's update-ca-certificates does nothing and says that all
+#   zone.sh ca-mends                    is well; and it is the real one again
 #   zone.sh wire <src>                  what a restart must keep: the forwarder's PID and connects,
 #                                       eth0's ifindex, MAC, MTU, address and default route
 #   zone.sh diag                        for the notes when the containers do not run (many lines)
@@ -244,6 +246,14 @@ while True: b.append(b"x" * (16 << 20))' </dev/null > "/run/sekivm-full-$c" 2>&1
         *) echo "$c not: ${l:-no answer} (the VM has '$id' for it)" ;;
       esac
     done
+    ;;
+  ca-breaks)
+    # shellcheck disable=SC2016 # expanded in the container
+    incus exec sandbox -- sh -c 'u=/usr/sbin/update-ca-certificates; [ -e $u.real ] || mv $u $u.real; printf "#!/bin/sh\nexit 0\n" > $u; chmod 755 $u && echo ok' </dev/null 2>&1 | one
+    ;;
+  ca-mends)
+    # shellcheck disable=SC2016 # expanded in the container
+    incus exec sandbox -- sh -c 'u=/usr/sbin/update-ca-certificates; [ ! -e $u.real ] || mv $u.real $u; echo ok' </dev/null 2>&1 | one
     ;;
   wire)
     c=$(ct "$2"); w=$(wire_of "$c")

@@ -204,6 +204,23 @@ try {
   $f = Ap-Files
   Row 'files.withdraw' $(if ($f -eq 'sandbox none, trusted none') { 'PASS' } else { 'FAIL' }) "after a withdrawal the containers have none and trust no gateway: $f"
 
+  # sandbox's own command for certificates does nothing and says that all is well: no success before the
+  # trust itself is right, also for the next command
+  $b = "$(Zn 'ca-breaks' 30)"
+  $r = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
+  $b += "$(Zn 'ca-mends' 30)"
+  $r2 = Svm @('up')
+  $f = Ap-Files
+  $b += "$(Zn 'ca-breaks' 30)"
+  $r3 = Svm @('approve', 'accept', '--withdraw')
+  $r4 = Svm @('up')
+  $b += "$(Zn 'ca-mends' 30)"
+  $r5 = Svm @('up')
+  $f2 = Ap-Files
+  $ok = $b -eq 'okokokok' -and $r.Code -eq 1 -and $r.Out -match 'sandbox: .*certificate is not in' -and $r2.Code -eq 0 -and (Ap-Fine $f)
+  $ok = $ok -and $r3.Code -eq 1 -and $r3.Out -match 'sandbox: .*certificate of before is still in' -and $r4.Code -eq 1 -and $r4.Out -match 'certificate of before is still in' -and $r5.Code -eq 0 -and $f2 -eq 'sandbox none, trusted none'
+  Row 'files.trust-is-seen' $(if ($ok) { 'PASS' } else { 'FAIL' }) "sandbox's update-ca-certificates does nothing: approved, exit $($r.Code): $($r.Out); mended, up: exit $($r2.Code), $f; again so, withdrawn: exit $($r3.Code): $($r3.Out); up: exit $($r4.Code); mended, up: exit $($r5.Code), $f2"
+
   # withdrawn while nothing runs: the container still trusts the certificate from before, on its own disk
   $r0 = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
   $f0 = Ap-Files
@@ -215,6 +232,7 @@ try {
   Row 'files.withdraw-down' $(if ($ok) { 'PASS' } else { 'FAIL' }) "approved (exit $($r0.Code): $f0), down, withdrawn (exit $($r.Code): $($r.Out)), up (exit $($r2.Code)): $f"
 } finally {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'
+  $null = Zn 'ca-mends' 30
   $null = Svm @('approve', '--withdraw')
   $own = Gw 'own-rules' 60
   # settings.toml stays until the end of the run: the daemon that runs now was started with it
