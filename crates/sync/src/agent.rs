@@ -58,7 +58,9 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
             return conn.drain();
         }
     }
+    crate::mark("guest: hello");
     let opened = open(folder, private);
+    crate::mark("guest: folder open");
     let (tree, id, _lock) = match opened {
         Ok(r) => r,
         Err(e) => {

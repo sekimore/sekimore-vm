@@ -769,17 +769,20 @@ impl Tree {
                 })
                 .collect()
         });
+        crate::mark("      files flushed");
         if let Some(f) = staged.iter().find_map(|s| s.file.as_ref()) {
             if let Err(e) = os::sync_disk(f) {
                 return all(e.to_string());
             }
         }
+        crate::mark("      disk flushed");
         let names: Vec<(&str, &str)> = staged.iter().map(|s| (&*s.path, &*s.tmp)).collect();
         if let Err(e) = ahead(&names) {
             let r = all(e.to_string());
             self.failed.extend(staged); // it may have been noted all the same
             return r;
         }
+        crate::mark("      noted");
         staged
             .into_iter()
             .zip(flushed)

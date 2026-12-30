@@ -22,6 +22,22 @@
 //!
 //! Ported from spike/vz-wiring (`folders.py`, `guest/sync/sync.py`), whose rules and tests it keeps.
 
+/// Milliseconds since the parent started this process.
+pub fn mark(what: &str) {
+    use std::io::Write;
+    let Some(t0) = std::env::var("SEKIMORE_T0")
+        .ok()
+        .and_then(|t| t.parse::<u128>().ok())
+    else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let _ = std::io::stderr().write_all(format!("MARK {:>5} {what}\n", now - t0).as_bytes());
+}
+
 pub mod agent;
 mod base;
 pub mod history;

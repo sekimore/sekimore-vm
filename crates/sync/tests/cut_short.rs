@@ -17,7 +17,9 @@ fn child() {
     let Some(d) = std::env::var_os(CHILD).map(PathBuf::from) else {
         return;
     };
+    sekimore_vm_sync::mark("the program runs");
     let mut f = Folder::open(&d.join("host"), &d.join("state"), opts()).unwrap();
+    sekimore_vm_sync::mark("host: folder open");
     f.run(&mut || {
         let (a, b) = common::tcp_pair();
         let (vm, private) = (d.join("vm"), d.join("private"));
@@ -309,4 +311,53 @@ fn a_full_disk_on_either_side() {
         p.stop();
         std::fs::remove_dir_all(&disk).unwrap();
     }
+}
+
+#[test]
+fn measure() {
+    let mut p = Pair::new(opts());
+    for i in 0..100 {
+        p.write("host", &format!("h/{i}"), "0");
+        p.write("vm", &format!("v/{i}"), "0");
+    }
+    p.start();
+    p.settle();
+    p.stop();
+    for round in 1..=4 {
+        for i in 0..60 {
+            p.write("host", &format!("h/{i}"), &format!("{round}:{i}"));
+            p.write("vm", &format!("v/{i}"), &format!("{round}:{i}"));
+        }
+        let t0 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        std::env::set_var("SEKIMORE_T0", t0.to_string());
+        sekimore_vm_sync::mark(&format!("-- run {round}"));
+        let mut c = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child"])
+            .env(CHILD, p.dir.to_path_buf())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let there = |s: &str, d: &str| {
+            std::fs::read_to_string(p.path(s, &format!("{d}/5")))
+                .is_ok_and(|c| c == format!("{round}:5"))
+        };
+        let (mut a, mut b) = (false, false);
+        while !(a && b) {
+            if !a && there("vm", "h") {
+                a = true;
+                sekimore_vm_sync::mark("FIRST on the VM");
+            }
+            if !b && there("host", "v") {
+                b = true;
+                sekimore_vm_sync::mark("FIRST on the host");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    std::env::remove_var("SEKIMORE_T0");
 }

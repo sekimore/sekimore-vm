@@ -663,6 +663,7 @@ impl Folder {
             entries: self.opts.max_entries,
             file: self.opts.max_file,
         };
+        crate::mark(&format!("round begins, full {full}"));
         conn.send(&Msg::Scan {
             exclude: self.opts.exclude.clone(),
             entries: limits.entries,
@@ -711,6 +712,7 @@ impl Folder {
         }
         let heard = heard?;
         let worked = began.elapsed();
+        crate::mark("  both sides scanned");
         self.missed = heard.missed || self.tree.missed;
         match (host, &heard.failed) {
             (Ok(_), None) => {}
@@ -1015,7 +1017,14 @@ impl Folder {
             .collect();
         self.done.clear();
         let decided = began.elapsed();
+        crate::mark(&format!(
+            "  {} to do, {} ready, {} changing",
+            acts.len(),
+            ready.len(),
+            changing.len()
+        ));
         let r = self.apply(conn, &ready);
+        crate::mark("  applied");
         self.note_lately(&ready);
         if self.base.fresh && self.all_known() {
             self.base.settled();
@@ -1608,6 +1617,7 @@ impl Folder {
             })?;
             for (group, acts) in files.chunks(STAGE_FILES).zip(ready.chunks(STAGE_FILES)) {
                 let keep: Vec<Keep> = acts.iter().map(|a| self.keep(a)).collect();
+                crate::mark("    fetch: a group");
                 let base = &mut self.base;
                 let r = receive(conn, &mut self.tree, group, &keep, &mut |names| {
                     names.iter().for_each(|(p, tmp)| base.staged(p, tmp));
@@ -1666,7 +1676,9 @@ impl Folder {
                 })?;
             }
             conn.flush()?;
+            crate::mark("    put: sent");
             let r = self.results(conn, files.len())?;
+            crate::mark("    put: confirmed");
             for ((a, _), o) in batch.iter().zip(r) {
                 self.vm_result(a, o);
             }
