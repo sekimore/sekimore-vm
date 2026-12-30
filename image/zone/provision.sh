@@ -217,7 +217,7 @@ for _ in 1 2 3 4 5 6; do
   fi
   sleep 5
 done
-echo "$c still needs the $SPARE_MIB MiB, delete files in it first: $(echo "$o" | tail -n 1)" >&2
+echo "$c still needs the $SPARE_MIB MiB, delete files in it first: $(echo "$o" | grep -m 1 ERROR)" >&2
 exit 1
 EOF
 chmod 0755 /usr/local/lib/sekivm/disk-room.sh /usr/local/lib/sekivm/work-grow.sh /usr/local/lib/sekivm/pool-spare.sh

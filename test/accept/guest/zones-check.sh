@@ -473,13 +473,15 @@ check_unconfined() {
   # refused <step> <what> <pattern of the reason> <back>: the start must fail, for that reason, at once
   refused() {
     t0=$(date +%s); sleep 1
-    e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?; l=$(hook_said "$t0")
+    e=$(incus start $S </dev/null 2>&1); r=$?; at=$(incus list "^$S\$" -c s -f csv </dev/null 2>&1)
+    # Incus cleans up behind a failed start for a moment and may say something else meanwhile
+    wait_for 15 is_stopped $S; st=$?; l=$(hook_said "$t0")
     j=0
     # shellcheck disable=SC2053 # a pattern
     [ $r != 0 ] && [ $st = 0 ] && [[ $l == $3 ]] && j=1
     $4; b=$?
     [ $j = 1 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
-    row "$1" $? "$2: incus start fails (exit $r) and $S stays stopped: $l; as it was before, it starts and is on its wire (control)${tries:+; right after it, refused:$tries}" "$2: incus start exit $r (want not 0), stopped: $st (0: yes), the hook: '${l:-nothing}' (want $3); $(echo "$e" | tail -n 1 | cut -c1-160); as before: $b (0: runs on its wire), refused on the way:${tries:- nothing}, eth0 '$(eth0_is $S)'; $T init $tp -> $(cpid $T)"
+    row "$1" $? "$2: incus start fails (exit $r) and $S stays stopped: $l; as it was before, it starts and is on its wire (control)${tries:+; right after it, refused:$tries}" "$2: incus start exit $r (want not 0), stopped: $st (0: yes; right after the start: $at), the hook: '${l:-nothing}' (want $3); $(echo "$e" | tail -n 1 | cut -c1-160); as before: $b (0: runs on its wire), refused on the way:${tries:- nothing}, eth0 '$(eth0_is $S)'; $T init $tp -> $(cpid $T)"
   }
   # LXC's own "unconfined", after Incus's profile
   stop_ct $S; incus config set $S raw.lxc="$raw
