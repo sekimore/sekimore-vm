@@ -34,9 +34,13 @@ sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout
 Both run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
 environment goes in except the terminal's kind.
 
-- What a container writes on your terminal is cleaned: no clipboard, no window title, no queries
-  that type an answer for you. `exec` on a terminal keeps text and colours only; `exec --raw` and a
-  pipe or file get the exact bytes.
+- What a container writes on your terminal is cleaned: no clipboard, no window title, no links.
+  `exec` on a terminal keeps text and colours only.
+- `exec --raw`, a pipe and a file get the exact bytes. So does what comes after the pipe:
+  `exec ... | less -R`, and `exec` over an `ssh` without a terminal, put them on your terminal
+  uncleaned.
+- A container can make its prompt look like your own. `shell` says on a line of its own which zone it
+  enters, and when it ended.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
 - A command ends with its client: close the window and it is gone.
 

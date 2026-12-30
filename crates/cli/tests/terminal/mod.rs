@@ -209,9 +209,10 @@ mod sys {
             let (out_r, out_w) = pipe();
             // inherited; a test that comes here is the only one in its process
             std::env::set_var("SEKIMORE_VM_HOME", home);
-            // the tests' arguments have no quotes and no spaces
+            // quoted as the C runtime reads it; the tests' arguments have no double quotes and none
+            // ends with a backslash
             let line = std::iter::once(format!("\"{}\"", super::program()))
-                .chain(args.iter().map(|a| a.to_string()))
+                .chain(args.iter().map(|a| format!("\"{a}\"")))
                 .collect::<Vec<_>>()
                 .join(" ");
             let mut line: Vec<u16> = line.encode_utf16().chain(Some(0)).collect();

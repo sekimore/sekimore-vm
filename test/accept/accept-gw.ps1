@@ -657,9 +657,11 @@ try {
   Row 'zones.reboot' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up: containers $rd, sandbox $h, trusted $h2, ${secs}s after up began; eth0 $(if ($e1 -eq $e2) { "the same: $e2" } else { "$e1 -> $e2" })"
 
   # --- down ------------------------------------------------------------------------------------------------
+  Enter-Open
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
   $r = Svm @('down')
   $left = @(Wait-Gone $before 30)
+  Enter-Closed
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
 } catch {
   $exitCode = 1

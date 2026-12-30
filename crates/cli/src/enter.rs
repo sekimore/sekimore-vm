@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use sekimore_vm_api::enter::{exec_path, ExecRequest, Raw, TtyRequest, UPGRADE};
 use sekimore_vm_api::ErrorBody;
-use sekimore_vm_proto::enter::{ToGuest, ToHost, Zone, RECORD_MAX, WINDOW};
+use sekimore_vm_proto::enter::{EnterError, ToGuest, ToHost, Zone, RECORD_MAX, START_MAX, WINDOW};
 use sekimore_vm_service::config::Paths;
 use sekimore_vm_service::sock::Stream;
 
@@ -103,6 +103,13 @@ fn run(paths: &Paths, shell: bool, a: Args) -> Result<ExitCode, String> {
         tty,
     };
     let conn = connect(paths, a.zone.as_str(), &req)?;
+    let zone = a.zone.as_str();
+    if shell {
+        // a container can make its prompt look like the host's
+        eprintln!("sekimore-vm: a shell in {zone}");
+    }
+    // for exec's colours on a Windows console
+    let _colours = tty::Colours::on();
     let raw_mode = match shell {
         true => Some(tty::RawMode::enter().map_err(|e| format!("the terminal: {e}"))?),
         false => None,
@@ -111,12 +118,18 @@ fn run(paths: &Paths, shell: bool, a: Args) -> Result<ExitCode, String> {
     if let Some(m) = raw_mode {
         // cut off, the daemon did not put the terminal back
         m.leave(end.is_err());
+        eprintln!("sekimore-vm: the shell in {zone} ended");
     }
     end.map(ExitCode::from)
 }
 
 /// Asks the daemon for the session; the connection carries records from here on.
 fn connect(paths: &Paths, zone: &str, req: &ExecRequest) -> Result<Stream, String> {
+    // said here: a request too long for the daemon to read would only break the connection
+    let len: usize = req.command.iter().map(|a| a.len() + 4).sum();
+    if len > START_MAX {
+        return Err(EnterError::Command(len).to_string());
+    }
     let mut s = Stream::connect(paths.api_socket()).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             "the VMs do not run: sekimore-vm up starts them".to_string()

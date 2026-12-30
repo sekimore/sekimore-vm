@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -164,6 +164,10 @@ fn pump(mut from: File, wrap: Wrap, to: &Mutex<&UnixStream>) {
             Ok(0) => return,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                sys::wait_readable(&from);
+                continue;
+            }
             Err(_) => return,
         };
         if wrap(b[..n].to_vec()).write(&mut *lock(to)).is_err() {
@@ -172,12 +176,32 @@ fn pump(mut from: File, wrap: Wrap, to: &Mutex<&UnixStream>) {
     }
 }
 
+/// Writes all of it, unless the command closed its stdin or the session is over. A program that
+/// does not read would block a plain write for good, also after its own end.
+fn write_unless(to: &mut File, mut b: &[u8], over: &AtomicBool) -> io::Result<()> {
+    while !b.is_empty() {
+        match to.write(b) {
+            Ok(n) => b = &b[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if over.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Gives the command its stdin and tells the host how much of it is gone.
 fn feed(
     from: mpsc::Receiver<Input>,
     stdin: File,
     tty: bool,
     waiting: &AtomicUsize,
+    over: &AtomicBool,
     to: &Mutex<&UnixStream>,
 ) {
     let mut stdin = Some(stdin);
@@ -185,7 +209,10 @@ fn feed(
         match m {
             Input::Bytes(b) => {
                 // a command that closed its stdin: the rest is taken and dropped
-                if stdin.as_mut().is_some_and(|s| s.write_all(&b).is_err()) {
+                if stdin
+                    .as_mut()
+                    .is_some_and(|s| write_unless(s, &b, over).is_err())
+                {
                     stdin = None;
                 }
                 waiting.fetch_sub(b.len(), Ordering::SeqCst);
@@ -193,7 +220,7 @@ fn feed(
             }
             Input::End => {
                 if let (true, Some(s)) = (tty, stdin.as_mut()) {
-                    let _ = s.write_all(b"\x04");
+                    let _ = write_unless(s, b"\x04", over);
                 }
                 stdin = None;
             }
@@ -238,6 +265,9 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
         }
     };
     let _ = ToHost::Started.write(&mut *lock(&out));
+    // the terminal's reading end is the same open file; the pipes' stay blocking
+    let _ = sys::nonblocking(&ends.stdin);
+    let over = AtomicBool::new(false);
     let kid = Kid(Mutex::new(Some(child)));
     let waiting = AtomicUsize::new(0);
     let is_tty = ends.tty.is_some();
@@ -245,8 +275,10 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
         let (tx, rx) = mpsc::channel();
         let (gone, host_gone) = mpsc::channel::<()>();
         let (out, kid, waiting, tty) = (&out, &kid, &waiting, ends.tty.as_ref());
+        let over = &over;
         s.spawn(move || {
             listen(conn, tx, tty, waiting);
+            over.store(true, Ordering::SeqCst);
             drop(gone);
             // the host is gone, or the command is (then this does nothing)
             kid.signal(sys::SIGHUP);
@@ -258,7 +290,7 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
             }
             kid.signal(sys::SIGKILL);
         });
-        s.spawn(move || feed(rx, ends.stdin, is_tty, waiting, out));
+        s.spawn(move || feed(rx, ends.stdin, is_tty, waiting, over, out));
         let pumps: Vec<_> = ends
             .out
             .into_iter()
@@ -267,7 +299,9 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
         for p in pumps {
             let _ = p.join();
         }
-        let last = match kid.wait() {
+        let ended = kid.wait();
+        over.store(true, Ordering::SeqCst);
+        let last = match ended {
             Ok(code) => ToHost::Exit(code),
             Err(e) => ToHost::Failed(format!("incus exec: {e}")),
         };
