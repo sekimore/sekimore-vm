@@ -14,8 +14,10 @@ for _i in $(seq 150); do
   sleep 5
 done
 [ "$_o" = active ] && [[ $_t =~ ^[0-9]{10}$ && $_l == *:*:* ]]
-row gw.kernel.checked "$(verdict_of $?)" "the gw VM looked for a newer kernel when its image was made (Unix time ${_t:-never}), and its timer is $_o; it fired by itself: ${_l:-never} (the VM is up for ${_up}s)"
+row gw.kernel.checked "$(verdict_of $?)" "the gw VM looked for a newer kernel when its image was made (Unix time ${_t:-never}), and its timer is $_o; it fired by itself: ${_l:-never} (the VM is up for ${_up}s; this shows the timer only: within 12 hours of the last look its script ends at once)"
 
+# the look that the timer started may still run, and would write over the line below
+ex gw "while [ \$(systemctl show -P ActiveState sekivm-newest-kernel.service) = activating ]; do sleep 1; done" 420 >/dev/null
 # a newer one, as the guest would tell it; then text that is no kernel's release
 _new=$(echo "$_k" | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+/99.0.0/')
 ex gw "echo '$_new 1767000000' > $_f" 10 >/dev/null

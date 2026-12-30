@@ -13,8 +13,10 @@ for ($i = 0; $i -lt 150; $i++) {
   Start-Sleep -Seconds 5
 }
 $checked = if ($v.PSObject.Properties['kernel_checked']) { $v.kernel_checked } else { 'never' }
-Row 'gw.kernel.checked' $(if ($timer -eq 'active' -and "$checked" -match '^\d{10}$' -and $fired -match ':\d\d:') { 'PASS' } else { 'FAIL' }) "the gw VM looked for a newer kernel when its image was made (Unix time $checked), and its timer is $timer; it fired by itself: $(if ($fired) { $fired } else { 'never' }) (the VM is up for ${up}s)"
+Row 'gw.kernel.checked' $(if ($timer -eq 'active' -and "$checked" -match '^\d{10}$' -and $fired -match ':\d\d:') { 'PASS' } else { 'FAIL' }) "the gw VM looked for a newer kernel when its image was made (Unix time $checked), and its timer is $timer; it fired by itself: $(if ($fired) { $fired } else { 'never' }) (the VM is up for ${up}s; this shows the timer only: within 12 hours of the last look its script ends at once)"
 
+# the look that the timer started may still run, and would write over the line below
+$null = Ex 'gw' 'while [ $(systemctl show -P ActiveState sekivm-newest-kernel.service) = activating ]; do sleep 1; done' 420
 # a newer one, as the guest would tell it; then text that is no kernel's release
 $fakeRel = $v.kernel -replace '^\d+\.\d+\.\d+', '99.0.0'
 $null = Ex 'gw' "echo '$fakeRel 1767000000' > $hintFile" 10
