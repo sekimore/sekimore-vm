@@ -60,7 +60,7 @@ container() {
       sed -i "s/^${kv%%=*}=.*/$kv/" "/etc/sekivm/ct-$c.env"
     done
   fi
-  for i in "$c" "$c-next"; do
+  for i in "$c" "$c-next" "$c-old"; do
     j=$(incus query "/1.0/instances/$i" 2>/dev/null </dev/null) || { [ "$i" != "$c" ] || { echo "no container $c"; r=1; }; continue; }
     is=$(echo "$j" | jq -r '[.config["limits.memory"], .config["limits.cpu"], .config["limits.processes"]] | join(" ")')
     if [ "$is" != "${mem}MiB $cpus $procs" ]; then
