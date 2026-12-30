@@ -1,34 +1,43 @@
 #!/opt/sekimore/libexec/busybox sh
-# The certificate hook, run by init at each start: what is in /opt/sekimore/etc/ca (*.crt, PEM) becomes
-# trusted in the container, and what was taken out there no more. By the image's own command for it;
-# an image without one gets a marked part at the end of the usual file.
+# The certificate hook: the certificate of this zone's gateway (gateway/ca.crt, PEM) becomes trusted in
+# the container, instead of the one before; without the file, none of ours is. By the image's own
+# command for it; an image without one gets a marked part at the end of the usual file.
+# init runs it at each start; run it again when the file has come or changed, at any time. A dockerd
+# that runs does not take a new one from this, only after a restart. What it reads at each pull is
+# /etc/docker/certs.d/<registry>/ca.crt: the way for a gateway that ends TLS for registries; today's does not.
+# Also for our own image, which has no layer but its own busybox: sh ca.sh
 P=/opt/sekimore
-bb=$P/libexec/busybox
+bb=$P/libexec/busybox; [ -x $bb ] || bb=busybox
+cert=$P/gateway/ca.crt
 bundle=/etc/ssl/certs/ca-certificates.crt
+run=/run/sekimore
 r=0
 
-$bb mkdir -p /run/sekimore
-certs=$($bb ls $P/etc/ca/*.crt 2>/dev/null)
+$bb mkdir -p $run
+# one at a time. /run is new at each start; a lock that is still there after a minute is of one that was killed
+n=0
+until $bb mkdir $run/ca.lock 2>/dev/null; do n=$((n + 1)); [ $n -lt 60 ] || break; $bb sleep 1; done
+trap '$bb rmdir $run/ca.lock' EXIT
+[ -s $cert ] || cert=''
 if command -v update-ca-trust >/dev/null; then to=/etc/pki/ca-trust/source/anchors update=update-ca-trust
 elif command -v update-ca-certificates >/dev/null; then to=/usr/local/share/ca-certificates update=update-ca-certificates
 else to='' update=''; fi
 if [ -n "$update" ]; then
-  old=$($bb ls $to/sekimore-*.crt 2>/dev/null)
-  if [ -n "$certs$old" ]; then
-    # shellcheck disable=SC2086 # a list of files, whose names are ours
-    [ -z "$old" ] || $bb rm -f $old
-    $bb mkdir -p $to
-    for c in $certs; do $bb cp "$c" "$to/sekimore-${c##*/}"; done
+  # named by content: update-ca-certificates does not see a new certificate under an old name
+  ours='' was=''
+  [ -z "$cert" ] || ours=$to/sekimore-gw-$($bb md5sum $cert | $bb cut -c1-8).crt
+  for f in $to/sekimore-gw*.crt; do if [ -e "$f" ] && [ "$f" != "$ours" ]; then was=1; $bb rm -f "$f" || r=1; fi; done
+  if [ -n "$cert$was" ]; then
+    [ -z "$cert" ] || { $bb mkdir -p $to && $bb cp $cert $ours; } || r=1
     $update >/dev/null 2>&1 || { echo "ca.sh: $update failed" >&2; r=1; }
   fi
-elif [ -n "$certs" ] || $bb grep -qs '^# sekimore: begin' $bundle; then
-  new=/run/sekimore/bundle
+elif [ -n "$cert" ] || $bb grep -qs '^# sekimore: begin' $bundle; then
+  new=$run/bundle
   $bb sed '/^# sekimore: begin/,/^# sekimore: end/d' $bundle 2>/dev/null > $new
-  if [ -n "$certs" ]; then
+  if [ -n "$cert" ]; then
     # where the image has no authorities at all: Debian's too, or the file would hold ours alone
     { [ -s $new ] && own=1 || own=''; echo '# sekimore: begin'; [ -n "$own" ] || $bb cat $P/etc/ca-certificates.crt
-      # shellcheck disable=SC2086
-      $bb cat $certs; echo '# sekimore: end'; } > $new.part
+      $bb cat $cert; echo; echo '# sekimore: end'; } > $new.part
     $bb cat $new.part >> $new
   fi
   if [ -s $new ]; then $bb mkdir -p ${bundle%/*} && $bb cat $new > $bundle || r=1; else $bb rm -f $bundle; fi
@@ -36,6 +45,6 @@ elif [ -n "$certs" ] || $bb grep -qs '^# sekimore: begin' $bundle; then
 fi
 # for dockerd: the image's authorities, or Debian's when it has none, and ours
 [ -s $bundle ] || bundle=$P/etc/ca-certificates.crt
-# shellcheck disable=SC2086
-$bb cat $bundle $certs > /run/sekimore/ca.crt
+# shellcheck disable=SC2086 # nothing when there is none
+$bb cat $bundle $cert > $run/ca.new && $bb mv $run/ca.new $run/ca.crt || r=1
 exit $r

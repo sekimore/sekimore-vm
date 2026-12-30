@@ -509,7 +509,7 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
 zones_rows restarts "$ALLOW $TRUSTED_ONLY $DENIED" 2700 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
-  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.build.fails container.build \
+  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.build.fails container.build \
   restart.unconfined restart.no-seccomp restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
 
