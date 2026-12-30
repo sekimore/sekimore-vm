@@ -113,6 +113,10 @@ fn zones(key: &str) -> &'static str {
     }
 }
 
+/// What a person says yes to with `git_signing: true`.
+const CAN_SIGN: &str =
+    "can sign any commit or tag, for any repository and with any author's name, unseen, with";
+
 /// `.example` is every name under it, and it.
 fn is_wildcard(entry: &str) -> bool {
     entry.starts_with(['.', '*'])
@@ -134,7 +138,7 @@ fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool, key: Opt
             " and everything under it".into()
         } else if c.key == SIGNING {
             format!(
-                ": it can sign any commit or tag, for any repository and with any author's name, unseen, with your key {}",
+                ": it {CAN_SIGN} your key {}",
                 safe(key.unwrap_or("(none in your settings)"))
             )
         } else {
@@ -143,13 +147,27 @@ fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool, key: Opt
     );
 }
 
-fn cut(out: &mut String, c: &Cut) {
+/// `zone`: the one that does not get it.
+fn cut(out: &mut String, c: &Cut, zone: &str) {
     let mut by = c.by.iter().map(|b| safe(b)).collect::<Vec<_>>().join(", ");
     if c.by_count > c.by.len() {
         let _ = write!(by, " and {} more", c.by_count - c.by.len());
     }
     let how = if c.whole { "stays closed" } else { "in part" };
-    let _ = writeln!(out, "  {} {}: {how}, by {by}", safe(&c.key), safe(&c.entry));
+    let _ = write!(
+        out,
+        "  {zone:<10}  {} {}: {how}, by {by}",
+        safe(&c.key),
+        safe(&c.entry)
+    );
+    if c.key == SIGNING {
+        // the yes now is the only one there will be
+        let _ = write!(
+            out,
+            ". Once your settings name a key, the next up opens it without a question: git there {CAN_SIGN} that key"
+        );
+    }
+    out.push('\n');
 }
 
 /// What a person is shown.
@@ -238,16 +256,26 @@ pub fn review(
             let _ = writeln!(out, "  {} {}  ({how})", safe(&c.key), safe(&c.entry));
         }
     }
-    for (title, v) in [
-        ("cut off by your ceiling:", &c.over_ceiling),
+    // before the question, as nothing asks again when it opens
+    let signing = |c: &Cut| c.key == SIGNING;
+    if c.held_back.iter().flatten().any(signing) {
+        count += "; git_signing opens later, without a question: see above";
+    }
+    for (title, v, held) in [
+        ("cut off by your ceiling:", &c.over_ceiling, false),
         (
             "held back by your settings (opens when you change them):",
             &c.held_back,
+            true,
         ),
     ] {
         if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
             let _ = writeln!(out, "{title}");
-            v.iter().for_each(|c| cut(&mut out, c));
+            for c in v {
+                // `remove` in the settings is for trusted alone, whichever key the entry is of
+                let trusted = held && !signing(c);
+                cut(&mut out, c, if trusted { "trusted" } else { zones(&c.key) });
+            }
         }
     }
     if ch.added.is_empty() && ch.removed.is_empty() {
@@ -395,7 +423,47 @@ mod tests {
             by_count: 1,
         };
         let r = review(file, &checked("none", vec![held]), &[], None).unwrap();
-        assert!(r.text.contains("no git_signing.key in the settings"));
+        let line = r
+            .text
+            .lines()
+            .find(|l| l.contains("git_signing true: "))
+            .unwrap();
+        for want in [
+            "  sandbox     git_signing true: stays closed, by no git_signing.key in the settings. ",
+            "the next up opens it without a question",
+            "any commit or tag, for any repository and with any author's name, unseen",
+        ] {
+            assert!(line.contains(want), "{want}: {line}");
+        }
         assert!(r.text.contains("held back by your settings"));
+        assert!(r.count.contains("git_signing opens later"), "{}", r.count);
+    }
+
+    #[test]
+    fn what_stays_closed_names_its_zone() {
+        let cut = |by: &str| Cut {
+            key: "allow_domains".into(),
+            entry: "pypi.org".into(),
+            whole: true,
+            by: vec![by.into()],
+            by_count: 1,
+        };
+        let c = Checked {
+            ok: true,
+            errors: vec![],
+            others_keys: None,
+            changes: Some(crate::Changes::default()),
+            over_ceiling: Some(vec![cut(".org")]),
+            held_back: Some(vec![cut("pypi.org")]),
+            approved_error: None,
+        };
+        let r = review(b"allow_domains: [pypi.org]\n", &c, &[], None).unwrap();
+        for want in [
+            "\n  both zones  allow_domains pypi.org: stays closed, by .org\n",
+            "\n  trusted     allow_domains pypi.org: stays closed, by pypi.org\n",
+        ] {
+            assert!(r.text.contains(want), "{want}: {}", r.text);
+        }
+        assert!(!r.count.contains("git_signing"));
     }
 }

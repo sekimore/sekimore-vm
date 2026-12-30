@@ -131,7 +131,23 @@ fn main() -> ExitCode {
     }
 }
 
+/// The approved rules again. What they newly let git sign is said at once, not after a wait that a
+/// person may interrupt; and not into the JSON.
+fn rules_again(paths: &Paths, o: &Opts) -> Result<(), String> {
+    match approve::again(paths)? {
+        Some(l) if o.json => eprintln!("{l}"),
+        Some(l) => println!("{l}"),
+        None => {}
+    }
+    Ok(())
+}
+
 fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
+    let mut st = st.clone();
+    if let Some(r) = rules {
+        approve::signing(&mut st, r);
+    }
+    let st = &st;
     if o.json {
         let mut v = serde_json::to_value(st).unwrap_or_default();
         if let Some(r) = rules {
@@ -149,7 +165,7 @@ fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
 /// The gateway has just started or was running: the approved rules again, then the status. The
 /// VMs run also when the rules do not get there; the exit code says so.
 fn with_rules(cmd: &str, paths: &Paths, st: &Status, o: &Opts) -> ExitCode {
-    let r = approve::again(paths);
+    let r = rules_again(paths, o);
     print(st, Some(&approve::look(paths, Some(st))), o);
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -272,7 +288,7 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
         Ok(Some(st)) => {
             // the rules first: nobody in a container can delay them, and an interrupted wait
             // leaves them in force
-            let rules = approve::again(paths);
+            let rules = rules_again(paths, o);
             let (st, late) = match call(paths, "POST", PATH_READY, Duration::from_secs(200)) {
                 Ok(Some(st)) => (st, None),
                 Ok(None) => (st, Some("the daemon went away".to_string())),

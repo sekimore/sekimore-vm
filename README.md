@@ -159,10 +159,14 @@ until both of these are there:
   key = "SHA256:..."
   ```
 
-A change of the key counts at once for the host, and for the gateway from the next `up`.
+`approve` says what this gives, also while no key is there. Your yes counts for a key you write later,
+too: the next `up` takes it without a question and says that signing with it is now on. A change of the
+key counts at once for the host, and for the gateway from the next `up`; between the two nothing is signed.
 
 - Your agent is the one at `SSH_AUTH_SOCK`; on Windows the pipe of its OpenSSH agent.
 - Only signatures of git with this one key: no login, no other key, no list of them.
+- Only the gateway keeps the trusted zone out. The host cannot tell which zone a request is from: it
+  signs what the gw VM sends.
 - Nobody sees what is signed, only its hash. Code in the zone can have any commit or tag signed in
   your name. Best use a key for this alone.
 - `sekimore-vm status` says whether it is on and, if no signature can be given now, why.

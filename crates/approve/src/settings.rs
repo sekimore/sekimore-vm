@@ -95,14 +95,18 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The ceiling in a few words; that there is none is said, too.
+    /// The ceiling and the key for signatures in a few words; that there is no ceiling is said, too.
     pub fn describe(&self, file: &Path) -> String {
         let f = crate::review::safe(&file.display().to_string());
-        match (self.ceiling.len(), self.there) {
+        let mut s = match (self.ceiling.len(), self.there) {
             (0, true) => format!("no ceiling in {f}"),
             (0, false) => format!("no ceiling: {f} is not there"),
             (n, _) => format!("ceiling: {n} entries of {f}"),
+        };
+        if let Some(k) = &self.signing_key {
+            s += &format!("; git_signing: key {k}");
         }
+        s
     }
 
     /// Everything here that keeps something of `project` closed.
