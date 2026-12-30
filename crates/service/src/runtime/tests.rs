@@ -103,14 +103,11 @@ struct World {
     /// what sizes.sh in the zone VM prints, and its exit code
     sizes_out: (String, i32),
     remembered: Option<ZoneSizes>,
-<<<<<<< HEAD
+    disk_note: Option<String>,
     /// looks until the gw VM's end of a wire is connected
     late: Arc<StdMutex<usize>>,
     /// the zone VM's end is not connected
     zone_off: Arc<StdMutex<bool>>,
-=======
-    disk_note: Option<String>,
->>>>>>> e6129ce7a5595af14a9401dd6e354b3df024b666
     /// what ready.sh in the zone VM prints
     ready: Option<Result<(String, i32), String>>,
     space: Option<String>,
