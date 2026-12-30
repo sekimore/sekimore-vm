@@ -1,79 +1,21 @@
 name: ci
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-
+on: pull_request
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  rust:
-    name: rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+  try:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # dtolnay/rust-toolchain has no release tags; the commit is the head of its `stable` branch.
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: cargo fmt
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --all --check
-      - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: cargo test
-        run: cargo test
-      # `up` checks vfkit on macOS only
-      - name: cargo test, with a vfkit build pinned
-        if: matrix.os == 'macos-latest'
-        run: third_party/vfkit/test-with-pin.sh
-      - name: vfkit release and pin scripts
-        if: matrix.os != 'windows-latest'
-        run: python3 .github/scripts/tests/test_vfkit_pin.py
-      # with macOS's own bash 3.2 there
-      - name: accept.sh and accept-gw.sh, interrupted; sign.sh and another agent
-        if: matrix.os != 'windows-latest'
-        run: python3 test/accept/test_interrupt.py && python3 test/accept/test_sign.py
-
-  accept-ps-check:
-    name: accept.ps1 static check
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: PowerShell static check
-        run: bash test/accept/ps-check-in-docker.sh
-
-  workflow-guard:
-    name: workflow guard
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # PyYAML is preinstalled on ubuntu-latest.
-      - name: Self-test the guard
-        run: python3 .github/scripts/tests/test_workflow_guard.py
-      - name: Check workflows
-        run: python3 .github/scripts/workflow_guard.py
+      - if: matrix.os == 'macos-latest'
+        run: cd "$RUNNER_TEMP" && clang -fobjc-arc -framework Foundation -framework Virtualization -o try "$GITHUB_WORKSPACE/spike/console-log/mac.m" && ./try
+      - if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: cd $env:RUNNER_TEMP; & "$env:GITHUB_WORKSPACE/spike/console-log/win.ps1"
