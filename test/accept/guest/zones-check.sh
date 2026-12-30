@@ -609,6 +609,12 @@ check_build() {
   grep -q ' this-step-fails$' /var/lib/sekivm/build/$S/log; seen=$?
   o2=$(printf 'FROM %s\nADD https://%s/ /page\n' $NESTED "$DENIED" | $build $S 2>&1); r2=$?; left=$(incus list "^$S-" -c n -f csv </dev/null)
   o3=$(printf 'FROM %s\n' $NESTED | $build $T 2>&1); r3=$?
+  # cancelled while a step runs in a container of sandbox's docker: that ends too
+  printf 'FROM %s\nRUN echo begun; sleep 612\n' $NESTED | $build $S >/dev/null 2>&1 & bp=$!
+  for _ in $(seq 60); do grep -q ' begun$' /var/lib/sekivm/build/$S/log 2>/dev/null && break; sleep 1; done
+  k1=$(pgrep -fc '^sleep 612$'); o4=$($build --cancel $S 2>&1); r4=$?; wait $bp; r5=$?; sleep 1; k2=$(pgrep -fc '^sleep 612$'); left2=$(incus list "^$S-" -c n -f csv </dev/null)
+  [ "$k1" -ge 1 ] && [ $r4 = 0 ] && [[ $o4 == *"cancelled after"* ]] && [ $r5 = 1 ] && [ "$k2" = 0 ] && [ -z "$left2" ] && [ "$(cpid $S)" = "$p0" ]
+  row container.build.cancel $? "$build --cancel ends the build and the step that ran ($o4); $S works on and no new one waits" "steps running before: $k1, after: $k2; cancel $r4, $o4; build $r5; left '$left2'; init $p0 -> $(cpid $S)"
   [ $r = 1 ] && [[ $o == *"[3/3] RUN echo this-step-fails"*"exit code: 7"* ]] && [ $seen = 0 ] && [ $r2 = 1 ] && [[ $o2 == *"$DENIED"* ]] && [ $r3 = 2 ] && [ -z "$left" ] && [ "$(cpid $S)" = "$p0" ]
   row container.build.fails $? "a step that fails is named ($o); a download from $DENIED fails, as in $S itself ($o2); $T is not built; $S works on and no new one waits" "step: $r, $o, its output in the log: $seen (0: yes); $DENIED: $r2, $o2; $T: $r3, $o3; left '$left'; init $p0 -> $(cpid $S)"
   # one that works, with the layer's init and docker
