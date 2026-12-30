@@ -449,6 +449,47 @@ mtu_gw() {
   hres "cable.mtu.$1.gw" $_r "sandbox (MTU $1) through gw-a: GET $_u $_g; POST 64 KiB: ${_p:-no answer}; sandbox's TCP to :443: ${_ss:-not seen}"
 }
 
+# gwa_snmp: gw-a's IP and ICMP counters that large UDP moves: "unreach=N frag_ok=N frag_creates=N
+# frag_fails=N forwarded=N" (/proc/net/snmp follows the netns nsenter -n entered)
+gwa_snmp() {
+  gwa_ns "cat /proc/net/snmp" 2>/dev/null | awk '
+    $1 == "Ip:" || $1 == "Icmp:" { if (!($1 in h)) { h[$1] = $0; next } n = split(h[$1], k); split($0, v)
+      for (i = 2; i <= n; i++) c[$1 k[i]] = v[i] }
+    END { printf "unreach=%s frag_ok=%s frag_creates=%s frag_fails=%s forwarded=%s\n", c["Icmp:OutDestUnreachs"],
+      c["Ip:FragOKs"], c["Ip:FragCreates"], c["Ip:FragFails"], c["Ip:ForwDatagrams"] }'
+}
+# snmp_delta <before> <after>: the counters that changed, "name +N, ..." ("none")
+snmp_delta() {
+  printf '%s\n%s\n' "$1" "$2" | awk '
+    NR == 1 { for (i = 1; i <= NF; i++) { split($i, p, "="); a[p[1]] = p[2]; o[i] = p[1] } n = NF; next }
+    { for (i = 1; i <= NF; i++) { split($i, p, "="); b[p[1]] = p[2] } }
+    END { for (i = 1; i <= n; i++) { k = o[i]; if (b[k] != a[k]) s = s (s == "" ? "" : ", ") k " +" (b[k] - a[k]) }
+      print (s == "" ? "none" : s) }'
+}
+
+# mtu_udp <mtu>: large UDP from sandbox through gw-a, whose WAN stays at 1500: a DNS answer larger
+# than 1500 bytes from gw-a's resolver; an 8000-byte datagram to the allowed domain's UDP 443 with
+# DF (gw-a should answer "fragmentation needed", and sandbox's kernel lower the path MTU) and
+# without (gw-a should fragment it); a QUIC GET when sandbox's curl has HTTP/3. Sandbox's route
+# cache is flushed first, so each MTU starts with no learned path MTU.
+mtu_udp() {
+  _h=${WIRE_ALLOWED:-pypi.org}
+  _p=/opt/wire/udp-probe.py
+  sbx_ns "ip route flush cache" >/dev/null 2>&1
+  _dns=$(in_sandbox "python3 $_p dns 10.100.1.1 github.com TXT" 2>&1 | tail -n 1 | tr -d '\r')
+  _c0=$(gwa_snmp)
+  _df=$(in_sandbox "python3 $_p send $_h 443 8000 df" 2>&1 | tail -n 1 | tr -d '\r')
+  _c1=$(gwa_snmp)
+  sbx_ns "ip route flush cache" >/dev/null 2>&1
+  _nd=$(in_sandbox "python3 $_p send $_h 443 8000 nodf" 2>&1 | tail -n 1 | tr -d '\r')
+  _c2=$(gwa_snmp)
+  _q=$(in_sandbox "if curl -V 2>/dev/null | grep -q HTTP3; then curl --http3-only -s -m 15 -o /dev/null -w 'HTTP/%{http_version} %{http_code}' https://$_h/; else echo 'not tried: no HTTP/3 in curl'; fi" 2>&1 | tail -n 1 | tr -d '\r')
+  sbx_ns "ip route flush cache" >/dev/null 2>&1
+  _r=INFO
+  case $_dns in bytes=*) ;; *) _r=FAIL ;; esac
+  hres "cable.mtu.$1.udp" $_r "sandbox (MTU $1) through gw-a (WAN 1500): DNS github.com TXT from gw-a's resolver (EDNS 65000, UDP only): $_dns; 8000 B to $_h:443 with DF: $_df, gw-a $(snmp_delta "$_c0" "$_c1"); without DF: $_nd, gw-a $(snmp_delta "$_c1" "$_c2"); QUIC GET: $_q"
+}
+
 # mtu_gw_rules: how gw-a's ruleset treats sandbox's TCP (MSS clamping, redirects to a proxy) and
 # the MTU of its other links
 mtu_gw_rules() {
@@ -466,6 +507,8 @@ cable_mtu_sweep() {
   [ -n "$CABLE_MTUS" ] || return 0
   if [ "$CABLE" != vsock ]; then hres cable.mtu INFO "not measured: CABLE_MTUS needs CABLE=vsock"; return 0; fi
   note "   wire a at MTU $CABLE_MTUS"
+  rsh spike-zone "sudo incus file push --create-dirs --mode 0755 /opt/spike/wire/udp-probe.py sandbox/opt/wire/udp-probe.py" \
+    || hres cable.mtu.push FAIL "incus file push udp-probe.py into sandbox failed"
   mtu_gw_rules
   _tab=
   for _m in $CABLE_MTUS; do
@@ -490,6 +533,7 @@ cable_mtu_sweep() {
     fi
     in_gw "bash /opt/spike/gw-iperf.sh stop a" >/dev/null 2>&1
     mtu_gw "$_m"
+    mtu_udp "$_m"
     _tab="$_tab | $_m: up $_up Mbit/s (retr $_rt, cpu $_upg%/Gbit/s), down $_dn, cpu ${_c5}% at ${_r5} Mbit/s"
   done
   mtu_set "$CABLE_MTU"; set -- $MTU_GOT
