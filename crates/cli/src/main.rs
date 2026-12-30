@@ -9,6 +9,9 @@
 //!                                  a terminal in the zone's container
 //! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
 //!                                  a command in it: stdin, stdout, stderr and the exit code
+//! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
+//!                                  the SSH configuration for editors, for ~/.ssh/config to include
+//! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
 //! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
@@ -35,6 +38,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 mod approve;
 mod enter;
 mod render;
+mod ssh;
 mod tty;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
@@ -75,6 +79,12 @@ fn main() -> ExitCode {
     if matches!(cmd, "shell" | "exec") {
         return enter::main(cmd, &args[1..]);
     }
+    if cmd == "ssh-config" {
+        return ssh::ssh_config(&args[1..]);
+    }
+    if cmd == "ssh-proxy" {
+        return ssh::ssh_proxy(&args[1..]);
+    }
     if cmd == "approve" {
         return match Paths::from_env() {
             Some(p) => approve::main(&p, &args[1..]),
@@ -109,7 +119,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("{USAGE}\n{}", enter::USAGE);
+        println!("{USAGE}\n{}\n{}", enter::USAGE, ssh::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {

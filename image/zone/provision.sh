@@ -110,7 +110,9 @@ done
 t_incus=$(date +%s)
 
 # the containers' image: Debian with systemd, docker, git, python3 and busybox-static (the rows'
-# probes and nested container), built here from Debian's archive for this VM's architecture. With
+# probes and nested container), sshd (never listening: sekimore-vm ssh-proxy starts one per
+# connection, with a host key of its own; no ban on logins while the container starts, so that an
+# editor is back at once), built here from Debian's archive for this VM's architecture. With
 # trixie-security and trixie-updates, for the build and in the container: mmdebstrap adds neither
 # when it is given a mirror
 img=/var/lib/sekivm-image
@@ -118,11 +120,12 @@ rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
-  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static \
+  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static,openssh-server \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
+  --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; mkdir -p "$1/etc/systemd/system-generators"; ln -s /dev/null "$1/etc/systemd/system-generators/systemd-ssh-generator"; ln -s /dev/null "$1/etc/tmpfiles.d/systemd-nologin.conf"; rm -f "$1"/etc/ssh/ssh_host_*' \
   --customize-hook='for n in trixie trixie-security trixie-updates; do chroot "$1" apt-cache policy | grep -q ",n=$n," || { echo "no $n among the package sources"; exit 1; }; done' \
   trixie "$img/rootfs.tar" \
   'deb http://deb.debian.org/debian trixie main' \

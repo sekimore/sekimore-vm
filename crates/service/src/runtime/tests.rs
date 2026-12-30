@@ -573,6 +573,23 @@ fn restart_boots_the_gw_vm_again_and_leaves_the_zone_and_the_relays() {
 }
 
 #[test]
+fn a_restart_tells_once_that_the_vm_was_stopped_by_force() {
+    let f = Fake::new(|w| w.poweroff_works = false);
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let error = |st: &Status, vm: &str| {
+        let v = st.vms.iter().find(|v| v.name == vm).unwrap();
+        (v.state, v.error.clone().unwrap_or_default())
+    };
+    let st = svc.restart("gw").unwrap();
+    let (state, e) = error(&st, "gw");
+    assert_eq!(state, VmState::Running);
+    assert!(e.contains("stopped by force"), "{e}");
+    assert_eq!(error(&st, "zone").1, "");
+    assert_eq!(error(&svc.status(), "gw").1, "", "not in the next status");
+}
+
+#[test]
 fn restart_brings_back_a_gw_vm_that_powered_off() {
     let f = Fake::new(|_| {});
     let svc = Service::new(f.clone(), fast());

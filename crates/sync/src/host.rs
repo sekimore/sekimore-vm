@@ -294,7 +294,7 @@ pub struct Folder {
     tree: Tree,
     base: Base,
     handle: Handle,
-    _lock: File,
+    _lock: Locked,
 
     vm: BTreeMap<String, Rec>,
     vm_odd: Vec<(String, String)>,
@@ -339,6 +339,16 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// Unlocks by itself, for whoever opens the folder next: closing the file is not enough while a
+/// program that this process starts has a copy of it, which every one has until it runs.
+struct Locked(File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 fn inside(a: &Path, b: &Path) -> bool {
     let f = |p: &Path| crate::names::fold(&p.to_string_lossy());
     Path::new(&f(a)).starts_with(f(b))
@@ -357,6 +367,7 @@ impl Folder {
                 "another process syncs this folder",
             ));
         }
+        let lock = Locked(lock);
         let (base, base_lost) = Base::open(&state.join("base"))?;
         if !folder.exists() {
             // only a folder that never held anything is made: a missing one may be a disk that is
