@@ -37,10 +37,16 @@ impl Api for Vm {
             }),
             vms: vec![],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         }
     }
     fn secrets(&self) -> Option<&Secrets> {
         Some(&self.1)
+    }
+    fn ready(&self) -> Status {
+        unimplemented!()
     }
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()

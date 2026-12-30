@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/sekimore/sekimore-gw",
-  "commit": "749575c7c94349c27b43da3efd69d5c7fd838e5c",
-  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/749575c7c94349c27b43da3efd69d5c7fd838e5c.tar.gz",
-  "tarball_sha256": "f14f13ca912b8aaf9a9b7a6d63fc87783cebb1a3506eeb7da8c33ccda884e57d",
-  "note": "sekimore-gw main after PR #31: tenants and signed rules over the API, the check of requests, records (builds with Debian 13's rustc 1.85)"
+  "commit": "7374520f254659b0c4794be6c4c26e3863f296ae",
+  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/7374520f254659b0c4794be6c4c26e3863f296ae.tar.gz",
+  "tarball_sha256": "59869db34853933b239f1e2219cf7d431da006aa919635478511fabbfc8849d2",
+  "note": "sekimore-gw PR #64 before its merge: secrets asked of the host. To be moved to main. Cargo.toml has the filter of signatures and the reader of rules from the same commit"
 }

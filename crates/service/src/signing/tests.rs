@@ -588,6 +588,9 @@ struct Vm {
 }
 
 impl Api for Vm {
+    fn ready(&self) -> Status {
+        unimplemented!()
+    }
     fn status(&self) -> Status {
         unimplemented!()
     }

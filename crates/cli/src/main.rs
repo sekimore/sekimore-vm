@@ -26,11 +26,12 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_RESTART_GW, PATH_STATUS, PATH_UP,
+    ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_READY, PATH_RESTART_GW, PATH_STATUS,
+    PATH_UP,
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
-use sekimore_vm_service::{daemon, relay, sys};
+use sekimore_vm_service::{daemon, relay, sizes, sys};
 use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
@@ -167,6 +168,18 @@ fn with_rules(cmd: &str, paths: &Paths, st: &Status, o: &Opts) -> ExitCode {
 
 /// What `status` shows when no daemon runs: everything stopped.
 fn stopped(paths: &Paths) -> Status {
+    let (sizes, mut notes) = match sizes::wanted(paths) {
+        Ok(s) => (Some(s), vec![]),
+        Err(e) => (
+            None,
+            vec![format!("the next up will refuse the settings: {e}")],
+        ),
+    };
+    notes.extend(
+        sizes
+            .as_ref()
+            .and_then(|s| sizes::host_note(paths, s.disk_mib)),
+    );
     Status {
         daemon: None,
         vms: VMS
@@ -189,6 +202,9 @@ fn stopped(paths: &Paths) -> Status {
             .iter()
             .map(|w| relay::wire_status(w.name, w.port, false, None))
             .collect(),
+        sizes,
+        notes,
+        not_ready: vec![],
     }
 }
 
@@ -259,9 +275,37 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
             return fail("up", e);
         }
     }
-    // the boot waits up to 300s for the control channels, a failed one adds the shutdown
-    match call(paths, "POST", PATH_UP, Duration::from_secs(480)) {
-        Ok(Some(st)) => with_rules("up", paths, &st, o),
+    // the boot waits up to 300s for the control channels, 240s for the sizes; a failed one adds the
+    // shutdown
+    match call(paths, "POST", PATH_UP, Duration::from_secs(660)) {
+        Ok(Some(st)) => {
+            // the rules first: nobody in a container can delay them, and an interrupted wait
+            // leaves them in force
+            let rules = approve::again(paths);
+            let (st, late) = match call(paths, "POST", PATH_READY, Duration::from_secs(200)) {
+                Ok(Some(st)) => (st, None),
+                Ok(None) => (st, Some("the daemon went away".to_string())),
+                Err(e) => (st, Some(e)),
+            };
+            print(&st, Some(&approve::look(paths, Some(&st))), o);
+            let code = match rules {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail("up", e),
+            };
+            if let Some(e) = late {
+                return fail("up", format!("the containers were not asked: {e}"));
+            }
+            if st.not_ready.is_empty() {
+                return code;
+            }
+            fail(
+                "up",
+                format!(
+                    "the VMs run, but not all in them does: {}. Run up again to wait longer, or down and up",
+                    st.not_ready.join("; ")
+                ),
+            )
+        }
         Ok(None) => fail("up", "the daemon went away"),
         Err(e) => fail("up", e),
     }

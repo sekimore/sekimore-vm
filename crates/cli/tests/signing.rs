@@ -20,6 +20,9 @@ use sekimore_vm_service::signing::Signing;
 struct Vm(PathBuf);
 
 impl Api for Vm {
+    fn ready(&self) -> Status {
+        unimplemented!()
+    }
     fn status(&self) -> Status {
         unimplemented!()
     }

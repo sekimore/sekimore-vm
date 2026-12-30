@@ -13,6 +13,7 @@ pub mod relay;
 pub mod runtime;
 pub mod secrets;
 pub mod signing;
+pub mod sizes;
 pub mod sock;
 pub mod state;
 pub mod sys;

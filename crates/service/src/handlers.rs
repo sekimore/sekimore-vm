@@ -2,8 +2,8 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, PATH_DOWN, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_RESTART_GW,
-    PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
+    ErrorBody, PATH_DOWN, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_READY,
+    PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
 };
 use serde::Serialize;
 
@@ -43,6 +43,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
     let want = match path {
         PATH_STATUS => "GET",
         PATH_UP
+        | PATH_READY
         | PATH_DOWN
         | PATH_RESTART_GW
         | PATH_GATEWAY
@@ -57,6 +58,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
     match path {
         PATH_STATUS => answer(Ok(api.status())),
         PATH_UP => answer(api.up()),
+        PATH_READY => answer(Ok(api.ready())),
         PATH_RESTART_GW => answer(api.restart("gw")),
         PATH_GATEWAY => with_body(body, |c| api.gateway(&c)),
         PATH_GATEWAY_KEYS => with_body(body, |k| api.gateway_keys(&k)),
@@ -100,6 +102,9 @@ mod tests {
                 console: String::new(),
             }],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         }
     }
 
@@ -111,6 +116,10 @@ mod tests {
         fn up(&self) -> Result<Status, ApiError> {
             self.calls.lock().unwrap().push("up");
             self.up.clone().map(|_| st(VmState::Running))
+        }
+        fn ready(&self) -> Status {
+            self.calls.lock().unwrap().push("ready");
+            st(VmState::Running)
         }
         fn down(&self) -> Result<Status, ApiError> {
             self.calls.lock().unwrap().push("down");

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# exec and shell (enter.*) on macOS, as enter.ps1 on Windows: the guest agent's source for the zone
-# VM's image (image/zone/agent.sh builds it there), and the rows. For accept-gw.sh, which sources
-# this after lib.sh and calls: agent_hash in the zone's recipe, push_agent before the image stage,
+# exec and shell (enter.*) on macOS, as enter.ps1 on Windows: the guest agent's source for the
+# images of both VMs (image/zone/agent.sh builds it there), and the rows. For accept-gw.sh, which sources
+# this after lib.sh and calls: agent_hash in the images' recipes, push_agent before the image stage,
 # enter_rows once both containers run, enter_open and enter_closed around the last down. macOS bash 3.2.
 # shellcheck disable=SC2154 # REPO, R, SVM, CARGO: lib.sh
 

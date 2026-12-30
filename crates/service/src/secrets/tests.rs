@@ -31,6 +31,9 @@ impl Api for Gw {
     fn status(&self) -> Status {
         unimplemented!()
     }
+    fn ready(&self) -> Status {
+        unimplemented!()
+    }
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }

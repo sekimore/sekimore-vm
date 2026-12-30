@@ -4,8 +4,10 @@
 #   records.sh api                         GET /v1/version on the unix socket
 #   records.sh seen <tenant> <ok> <no>     how many records of <ok> as allowed (DNS, TLS) and of <no>
 #                                          as refused: allowed-dns=<n> allowed-tls=<n> refused=<n>
-#   records.sh denied <tenant> <ip:port>   the reasons, of the last 200 records of connections, why one
-#                                          to there was refused: "<n> x <reason>", or "none"
+#   records.sh newest <tenant>             the number of the newest record of connections
+#   records.sh denied <tenant> <ip:port> <after>   the reasons, of the records of connections after that
+#                                          number (200 at most), why one to there was refused:
+#                                          "<n> x <reason>", or "none"
 #   records.sh change                      the code and answer to a change of a tenant that is not there
 #   records.sh mark                        what a restart must keep: the first record of the gateway's
 #                                          stream and of three of sandbox's, each hashed; sandbox's source
@@ -21,12 +23,18 @@ case ${1:-} in
       -w ' %{http_code}' http://localhost/v1/tenants/none 2>&1
     echo
     ;;
+  newest)
+    sekimore-gw records "tenant/$2/conn" --last 1 --json | python3 -c '
+import json, sys
+print(json.load(sys.stdin)["records"][-1]["seq"])' 2>&1 | tail -n 1
+    ;;
   denied)
     sekimore-gw records "tenant/$2/conn" --last 200 --json | python3 -c '
 import collections, json, sys
+to, after = sys.argv[1], int(sys.argv[2])
 r = json.load(sys.stdin)["records"]
-c = collections.Counter(x["reason"] for x in r if x.get("event") == "deny" and x.get("orig") == sys.argv[1])
-print("; ".join("%d x %s" % (n, w) for w, n in c.items()) or "none")' "$3" 2>&1 | tail -n 1
+c = collections.Counter(x["reason"] for x in r if x.get("event") == "deny" and x.get("orig") == to and x["seq"] > after)
+print("; ".join("%d x %s" % (n, w) for w, n in c.items()) or "none")' "$3" "${4:-}" 2>&1 | tail -n 1
     ;;
   seen)
     json records "tenant/$2/first" | python3 -c '
@@ -54,5 +62,5 @@ v = os.statvfs("/var/lib/sekimore-gw")
 print("limit=%d used=%d free=%d" % (r["limit"] >> 20, r["bytes"] >> 20, v.f_bavail * v.f_frsize >> 20))' 2>&1 | tail -n 1
     ;;
   state) json status | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["records"]))' 2>&1 | tail -n 1 ;;
-  *) echo "usage: records.sh api|change|seen|mark|room|state ..." >&2; exit 2 ;;
+  *) echo "usage: records.sh api|change|seen|newest|denied|mark|room|state ..." >&2; exit 2 ;;
 esac

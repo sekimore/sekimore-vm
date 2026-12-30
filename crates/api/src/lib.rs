@@ -24,6 +24,8 @@ pub mod enter;
 
 pub const PATH_STATUS: &str = "/v1/status";
 pub const PATH_UP: &str = "/v1/up";
+/// Waits until the containers can be used, or its time limit is over.
+pub const PATH_READY: &str = "/v1/ready";
 pub const PATH_DOWN: &str = "/v1/down";
 pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
 pub const PATH_GATEWAY: &str = "/v1/vms/gw/gateway";
@@ -231,6 +233,39 @@ pub struct Status {
     pub daemon: Option<DaemonInfo>,
     pub vms: Vec<VmStatus>,
     pub wires: Vec<WireStatus>,
+    /// The zone VM's sizes: of the running one, or for its next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<ZoneSizes>,
+    /// What a person has to know, a sentence each (little space on the host, a size that was not
+    /// reached). Some are from inside the zone VM.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// In the answer to [`PATH_READY`] only: the containers that could not be used within its time limit,
+    /// each with why. The VMs run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_ready: Vec<String>,
+}
+
+/// The zone VM's sizes and what of them each container gets (its limits). MiB.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneSizes {
+    pub memory_mib: u64,
+    pub cpus: u32,
+    /// What the disk may grow to. It is a sparse file.
+    pub disk_mib: u64,
+    /// `/work`, which both containers have.
+    pub work_mib: u64,
+    pub sandbox: ContainerSizes,
+    pub trusted: ContainerSizes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerSizes {
+    pub memory_mib: u64,
+    pub cpus: u32,
+    pub processes: u32,
+    /// Its root, its home and its nested containers.
+    pub disk_mib: u64,
 }
 
 /// A request to sekimore-gw in the gw VM. The runtime does not read it: what rules are, and who
@@ -297,6 +332,9 @@ mod tests {
                 console: "c".into(),
             }],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         let j = serde_json::to_string(&st).unwrap();
         assert!(
