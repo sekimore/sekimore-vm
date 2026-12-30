@@ -34,6 +34,8 @@ UNIT
 Description=sekimore-vm: the guest agent (vsock 1025)
 Wants=sekivm-serve.service
 After=local-fs.target sekivm-serve.service
+# the host reaches this VM through it alone: it never stays down
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/sekivm-agent --port 1025 --control /run/sekivm-control/ctl.sock
