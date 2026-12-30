@@ -81,14 +81,22 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   incus start sandbox                                 # then delete files in it
   /usr/local/lib/sekivm/pool-spare.sh sandbox close   # takes them back; fails while they are needed
   ```
-- The two provisioning boots run together. The zone VM's takes 2 to 5 minutes. The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
-- A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size. The first gw provisioning takes about 10 minutes more than slice 1's (the build).
+- The two provisioning boots run together, each with half the host's CPUs (8 at most). `provision.time` says how long both took and each one's parts. When one fails, the other is stopped at once and reported as stopped, not finished; a disk already finished is kept.
+- Debian's packages (about 0.3 GB for both images) are kept in `apt-cache\` in the work folder and used again; `-NoAptCache` provisions without. `provision.apt-cache` says what came from where.
+  - The cache is a proxy on the host (`sekivm-cable aptcache`), reached over the vsock of the provisioning boots only: no other VM, and nothing on the network, gets to it.
+  - Only the host writes it, with packages it fetched itself over HTTPS from Debian. A guest can ask for one, not supply one.
+  - apt fetches through it as from any mirror and checks every package's hash against Debian's signed index. The indexes are never kept, so a security update is installed as soon as Debian has it.
+  - If it fails, the image script goes to Debian without it. A package no build asked for in 45 days is removed.
+  - Release builds have no such cache, and the image scripts use none unless the host offers one (`image\apt-cache.sh`).
+- The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
+- A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size. The gw VM builds sekimore-gw from source each time.
 - The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
 
 | Row | PASS when |
 |---|---|
 | `gw.config` | `gw-config` writes one tenant per wire with every wire MAC of the seeds |
 | `*.provision`, `*.image` | both disks provisioned; the image stage done (the gw VM's build time in the detail) |
+| `provision.time`, `provision.apt-cache` | INFO: the time until both disks were done, with each VM's parts; what the package cache served |
 | `zone.containers` | both containers run after `up`, started at boot |
 | `gw.wires`, `relay.*.link`, `zone.cable.*` | each wire is `lan0` in its tenant's namespace and up, none in the gw VM's own namespace; the forwarders connected |
 | `gw.no-docker` | no docker, dockerd, containerd or podman, and no toolchain left in the gw VM |
@@ -126,6 +134,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
 gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
+gh workflow run win-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true -f reprovision=true -f no_apt_cache=true
 ```
 
 It runs `accept.ps1 -FetchOpenVmm` (`accept-gw.ps1` with `gw_image`) and prints `summary.md` in the job log; only `summary.md` is uploaded. The console (unmasked addresses and paths) stays on the machine, in `test\accept\results\console.log` of the workspace, until the next run's checkout cleans it.
@@ -144,7 +153,7 @@ What the job writes, all under the `sekimore-runner` profile:
 |---|---|
 | `actions-runner\_work\` | the checkout, cargo's `target\`, and `test\accept\results\` (results and console log) |
 | `actions-runner\_work\_temp\` | the picked `summary.md` (emptied after the job) |
-| `%LOCALAPPDATA%\sekimore-vm-accept\` | the work folder: tools, Go, the OpenVMM zip, disks (about 25 GB, with slice 2 up to 55 GB) |
+| `%LOCALAPPDATA%\sekimore-vm-accept\` | the work folder: tools, Go, the OpenVMM zip, the package cache (4 GB at most), disks (about 25 GB, with slice 2 up to 55 GB) |
 | `%USERPROFILE%\.cargo\`, `%USERPROFILE%\.rustup\`, `%LOCALAPPDATA%\go-build\` | the toolchains' caches |
 
 To check on the machine before the first run: that the service session is not elevated (medium integrity), and that Windows Hypervisor Platform works from it.

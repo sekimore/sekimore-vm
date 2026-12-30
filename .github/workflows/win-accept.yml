@@ -18,6 +18,10 @@ on:
         description: "Slice 2 instead: the gw VM image with sekimore-gw and its rows (accept-gw.ps1, Issue #62)"
         type: boolean
         default: false
+      no_apt_cache:
+        description: "With gw_image: provision without the machine's package cache (accept-gw.ps1 -NoAptCache, Issue #86)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,6 +39,7 @@ jobs:
       REPROVISION: ${{ inputs.reprovision }}
       MTU_SWEEP: ${{ inputs.mtu_sweep }}
       GW_IMAGE: ${{ inputs.gw_image }}
+      NO_APT_CACHE: ${{ inputs.no_apt_cache }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,6 +61,7 @@ jobs:
           $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $file, '-FetchOpenVmm')
           if ($env:REPROVISION -eq 'true') { $argv += '-Reprovision' }
           if ($env:MTU_SWEEP -eq 'true' -and $env:GW_IMAGE -ne 'true') { $argv += '-MtuSweep' }
+          if ($env:NO_APT_CACHE -eq 'true' -and $env:GW_IMAGE -eq 'true') { $argv += '-NoAptCache' }
           # no -Wait: it would also wait for any daemon or openvmm.exe left behind, until the timeout
           $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -NoNewWindow -PassThru `
             -RedirectStandardOutput (Join-Path $results 'console.log') `

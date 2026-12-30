@@ -64,18 +64,21 @@ for c in $CONTAINERS; do
   echo "CT=${c%%:*}" >> "/etc/sekivm/wire-$w.env"
 done
 
+# shellcheck source=SCRIPTDIR/../apt-cache.sh
+. /opt/sekivm/image/apt-cache.sh || fail "no /opt/sekivm/image/apt-cache.sh"
+apt_cache_on
 pkgs="incus-base mmdebstrap btrfs-progs apparmor jq curl ca-certificates"
 ok=
 for i in 1 2 3 4 5; do
   # shellcheck disable=SC2086 # a list of packages
-  if apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $pkgs; then
+  if apt-get -q -o APT::Update::Error-Mode=any update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $pkgs; then
     ok=1; break
   fi
-  log "apt attempt $i failed"; sleep 5
+  log "apt attempt $i failed"; apt_cache_off; sleep 5
 done
 [ -n "$ok" ] || fail "apt-get install $pkgs"
 t_apt=$(date +%s)
-# what of that was the downloads: "<lists>, <packages>", as apt says it
+# what of that was the download, as apt says it
 fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-zone-image.log | paste -sd, - | sed 's/,/, /g')
 
 # what Incus and the containers' dockerd need from the kernel (the containers cannot load modules)
@@ -113,7 +116,7 @@ img=/var/lib/sekivm-image
 rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
-mmdebstrap --variant=minbase \
+rootfs() { mmdebstrap --variant=minbase \
   --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,apparmor,python3,busybox-static \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
@@ -123,10 +126,12 @@ mmdebstrap --variant=minbase \
   trixie "$img/rootfs.tar" \
   'deb http://deb.debian.org/debian trixie main' \
   'deb http://deb.debian.org/debian trixie-updates main' \
-  'deb http://security.debian.org/debian-security trixie-security main' > /var/log/sekivm-mmdebstrap.log 2>&1 \
+  'deb http://security.debian.org/debian-security trixie-security main' > /var/log/sekivm-mmdebstrap.log 2>&1; }
+rootfs || { apt_cache_off && log "mmdebstrap failed with the cache, again without" && rm -f "$img/rootfs.tar" && rootfs; } \
   || fail "mmdebstrap: $(grep -E '^(E:|no trixie)' /var/log/sekivm-mmdebstrap.log | head -n 2 | tr '\n' ' ' | cut -c1-200)"
 printf 'architecture: %s\ncreation_date: %s\nproperties:\n  os: debian\n  release: trixie\n  description: sekimore-vm zone container\n' \
   "$(uname -m)" "$(date +%s)" > "$img/meta/metadata.yaml"
+apt_cache_off
 tar -C "$img/meta" -czf "$img/meta.tar.gz" metadata.yaml
 size=$(du -m "$img/rootfs.tar" | cut -f1)
 incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias "$IMG" >/dev/null || fail "incus image import"

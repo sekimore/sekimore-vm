@@ -22,6 +22,8 @@ param(
   [int]$ProvisionTimeout = 2400,
   [switch]$Reprovision,
   [switch]$FetchOpenVmm,
+  # provision without the package cache (apt-cache\ in the work folder), everything from Debian
+  [switch]$NoAptCache,
   [int]$WireMtu = 65520,
   [int]$RestartRounds = 3,
   # allowed on both wires; the trusted-only name on wire b only; the denied name on neither
@@ -65,6 +67,8 @@ $VmHome = Join-Path $Work 'home'
 $Disks = Join-Path $Work 'vm-gw'
 $ProvRun = Join-Path $Work 'prov'
 $Tool = Join-Path $Work 'bin\sekivm-cable.exe'
+$AptCache = Join-Path $Work 'apt-cache'
+$AptPort = 1030   # vsock, in the provisioning boots only
 # where the rows' helpers go in the guests
 $Guest = '/opt/sekivm/accept'
 $WA = "python3 $Guest/wire-attack.py"   # in the gw VM; the zone's side is zone.sh attack
@@ -214,7 +218,7 @@ try {
     $d = Join-Path $Disks $vm.Name
     New-Item -ItemType Directory -Force -Path $d | Out-Null
     # the guest provisioning (the forwarder units the image builds on) and the image stage
-    $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
+    $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo 'image\apt-cache.sh'))) + " $($vm.Wires) mtu $WireMtu"
     if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256)" }
     if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk)" }
     $vm.Recipe = $recipe
@@ -234,8 +238,15 @@ try {
     # one, and a VM left behind would hold its disk against the next run.
     $procs = @{}; $stage = @{}; $parts = @{}
     $failed = ''
+    $cache = $null; $stats = Join-Path $ResDir 'apt-cache.txt'
     $t = Get-Date
     try {
+      if (-not $NoAptCache) {
+        $argv = @('aptcache', '-dir', $AptCache, '-stats', $stats, '-listen', (($todo | ForEach-Object { "unix:$(Join-Path $ProvRun "$($_.Name).sock_$AptPort")" }) -join ','))
+        $cache = Start-Process -FilePath $Tool -ArgumentList (($argv | ForEach-Object { Quote-Arg $_ }) -join ' ') -NoNewWindow -PassThru `
+          -RedirectStandardOutput (Join-Path $ResDir 'apt-cache.out') -RedirectStandardError (Join-Path $ResDir 'apt-cache.err')
+        $null = $cache.Handle
+      }
       foreach ($vm in $todo) {
         $d = Join-Path $Disks $vm.Name
         Remove-Item -Force -ErrorAction SilentlyContinue "$d\openvmm-provision.pid"
@@ -265,6 +276,8 @@ try {
             Row "$n.provision" 'PASS' "${secs}s: $($g.Out)"
             $stage[$n] = 'image'; $vm.ImageStart = Get-Date; $parts[$n] = "$n ${secs}s"
             $e = Push-File $sock (Join-Path $Repo $vm.Image) '/opt/sekivm/image/provision.sh' '0755'
+            if (-not $e) { $e = Push-File $sock (Join-Path $Repo 'image\apt-cache.sh') '/opt/sekivm/image/apt-cache.sh' }
+            if (-not $e -and $cache) { $e = Push-Bytes $sock $Utf8.GetBytes("$AptPort`n") '/opt/sekivm/image/apt-cache.port' }
             if (-not $e -and $n -eq 'gw') {
               $e = Push-Bytes $sock $Utf8.GetBytes($GwYml) '/opt/sekivm/image/gateway.yml'
               if (-not $e) { $e = Push-Bytes $sock $Utf8.GetBytes($PinEnv) '/opt/sekivm/image/pin.env' }
@@ -304,7 +317,9 @@ try {
         [IO.File]::WriteAllText("$d\recipe.txt", $vm.Recipe, $Utf8)
       }
       if (-not $failed -and $pending.Count -eq 0) { Row 'provision.time' 'INFO' "$([int]((Get-Date) - $t).TotalSeconds)s until both VMs were off, side by side (base + image): $(($todo | ForEach-Object { $parts[$_.Name] }) -join ', ')" }
+      Row 'provision.apt-cache' 'INFO' $(if (-not $cache) { 'not used (-NoAptCache): every package from Debian' } elseif (Test-Path $stats) { ([IO.File]::ReadAllText($stats)).Trim() } else { "offered, not used: $(Tail (Join-Path $ResDir 'apt-cache.err'))" })
     } finally {
+      if ($cache -and -not $cache.HasExited) { Stop-Process -Force -ErrorAction SilentlyContinue -Id $cache.Id }
       foreach ($vm in $todo) {
         if ($procs.ContainsKey($vm.Name)) { Stop-Prov $vm $procs[$vm.Name] }
         Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $Disks "$($vm.Name)\com1-provision.log") (Join-Path $ResDir "$($vm.Name)-com1-provision.log")
