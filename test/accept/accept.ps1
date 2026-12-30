@@ -137,7 +137,7 @@ function Wait-Gone([int[]]$ids, [int]$secs) {
   return $left
 }
 # Cpu-Snap: CPU seconds (user + kernel) of this run's processes by role: openvmm-gw, openvmm-zone
-# (the VM processes from status), openvmm-other (workers), daemon (the relays are its threads)
+# (the VM processes from status and their workers), openvmm-other, daemon (the relays are its threads)
 function Cpu-Snap {
   $st = Get-Status
   $roles = @{}
@@ -148,7 +148,9 @@ function Cpu-Snap {
   $snap = @{}
   foreach ($p in @(Ours)) {
     $id = [int]$p.ProcessId
-    $role = if ($roles.ContainsKey($id)) { $roles[$id] } else { 'openvmm-other' }
+    # openvmm runs each VM in a worker process of its own: the worker counts for its parent's VM
+    $parent = [int]$p.ParentProcessId
+    $role = if ($roles.ContainsKey($id)) { $roles[$id] } elseif ($roles.ContainsKey($parent)) { $roles[$parent] } else { 'openvmm-other' }
     $gp = Get-Process -Id $id -ErrorAction SilentlyContinue
     if (-not $gp) { continue }
     if (-not $snap.ContainsKey($role)) { $snap[$role] = 0.0 }

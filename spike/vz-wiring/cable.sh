@@ -467,27 +467,30 @@ snmp_delta() {
       print (s == "" ? "none" : s) }'
 }
 
-# mtu_udp <mtu>: large UDP from sandbox through gw-a, whose WAN stays at 1500: a DNS answer larger
-# than 1500 bytes from gw-a's resolver; an 8000-byte datagram to the allowed domain's UDP 443 with
+# mtu_udp <mtu>: large UDP from sandbox through gw-a, whose WAN stays at 1500: DNS answers from
+# gw-a's resolver (A, and TXT / ANY, which can exceed 1500 bytes); an 8000-byte datagram to the allowed domain's UDP 443 with
 # DF (gw-a should answer "fragmentation needed", and sandbox's kernel lower the path MTU) and
 # without (gw-a should fragment it); a QUIC GET when sandbox's curl has HTTP/3. Sandbox's route
 # cache is flushed first, so each MTU starts with no learned path MTU.
 mtu_udp() {
-  _h=${WIRE_ALLOWED:-pypi.org}
+  _uh=${WIRE_ALLOWED:-pypi.org}
   _p=/opt/wire/udp-probe.py
   sbx_ns "ip route flush cache" >/dev/null 2>&1
-  _dns=$(in_sandbox "python3 $_p dns 10.100.1.1 github.com TXT" 2>&1 | tail -n 1 | tr -d '\r')
+  _dns=
+  for _t in A TXT ANY; do
+    _dns="$_dns github.com $_t: $(in_sandbox "python3 $_p dns 10.100.1.1 github.com $_t" 2>&1 | tail -n 1 | tr -d '\r');"
+  done
   _c0=$(gwa_snmp)
-  _df=$(in_sandbox "python3 $_p send $_h 443 8000 df" 2>&1 | tail -n 1 | tr -d '\r')
+  _df=$(in_sandbox "python3 $_p send $_uh 443 8000 df" 2>&1 | tail -n 1 | tr -d '\r')
   _c1=$(gwa_snmp)
   sbx_ns "ip route flush cache" >/dev/null 2>&1
-  _nd=$(in_sandbox "python3 $_p send $_h 443 8000 nodf" 2>&1 | tail -n 1 | tr -d '\r')
+  _nd=$(in_sandbox "python3 $_p send $_uh 443 8000 nodf" 2>&1 | tail -n 1 | tr -d '\r')
   _c2=$(gwa_snmp)
-  _q=$(in_sandbox "if curl -V 2>/dev/null | grep -q HTTP3; then curl --http3-only -s -m 15 -o /dev/null -w 'HTTP/%{http_version} %{http_code}' https://$_h/; else echo 'not tried: no HTTP/3 in curl'; fi" 2>&1 | tail -n 1 | tr -d '\r')
+  _q=$(in_sandbox "if curl -V 2>/dev/null | grep -q HTTP3; then curl --http3-only -s -m 15 -o /dev/null -w 'HTTP/%{http_version} %{http_code} %{errormsg}' https://$_uh/; else echo 'not tried: no HTTP/3 in curl'; fi" 2>&1 | tail -n 1 | tr -d '\r')
   sbx_ns "ip route flush cache" >/dev/null 2>&1
   _r=INFO
-  case $_dns in bytes=*) ;; *) _r=FAIL ;; esac
-  hres "cable.mtu.$1.udp" $_r "sandbox (MTU $1) through gw-a (WAN 1500): DNS github.com TXT from gw-a's resolver (EDNS 65000, UDP only): $_dns; 8000 B to $_h:443 with DF: $_df, gw-a $(snmp_delta "$_c0" "$_c1"); without DF: $_nd, gw-a $(snmp_delta "$_c1" "$_c2"); QUIC GET: $_q"
+  case $_dns in *" A: bytes="*) ;; *) _r=FAIL ;; esac
+  hres "cable.mtu.$1.udp" $_r "sandbox (MTU $1) through gw-a (WAN 1500): DNS from gw-a's resolver (EDNS 65000, UDP only):$_dns 8000 B to $_uh:443 with DF: $_df, gw-a $(snmp_delta "$_c0" "$_c1"); without DF: $_nd, gw-a $(snmp_delta "$_c1" "$_c2"); QUIC GET: $_q"
 }
 
 # mtu_gw_rules: how gw-a's ruleset treats sandbox's TCP (MSS clamping, redirects to a proxy) and
