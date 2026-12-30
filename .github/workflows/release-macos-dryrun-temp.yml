@@ -33,7 +33,9 @@ jobs:
         run: |
           name="sekimore-vm-dryrun-${GITHUB_SHA::7}-macos-arm64"
           mkdir -p "$RUNNER_TEMP/out"
-          ditto -c -k --keepParent "$RUNNER_TEMP/dist" "$RUNNER_TEMP/out/$name.zip"
+          # the zip unpacks into a folder named like the zip
+          ditto "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$name"
+          ditto -c -k --keepParent "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out/$name.zip"
           (cd "$RUNNER_TEMP/out" && shasum -a 256 "$name.zip" | tee SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

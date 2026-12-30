@@ -31,9 +31,14 @@ while IFS= read -r p; do
   patch_ids="$patch_ids$(shasum -a 256 "$root/$p" | cut -c1-8)"
 done < <(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["patches"]))' "$pin")
 
-# go.mod needs a newer Go than the runner may have: the go command fetches the pinned toolchain
-# (checked against the Go checksum database).
-command -v go >/dev/null || { echo "no go on PATH" >&2; exit 1; }
+# Any Go 1.21+ starts the build; the go command then fetches the pinned toolchain and checks it
+# against the Go checksum database (actions/setup-go is not on the org's allow list). GitHub's
+# macOS images keep Go in the tool cache, not on PATH.
+if ! command -v go >/dev/null; then
+  cached=$(printf '%s\n' "${RUNNER_TOOL_CACHE:-/nonexistent}"/go/*/arm64/bin | sort -V | tail -n 1)
+  [ -x "$cached/go" ] || { echo "no go on PATH or in the runner's tool cache" >&2; exit 1; }
+  PATH="$cached:$PATH"
+fi
 export GOTOOLCHAIN
 GOTOOLCHAIN=$(pinval go_toolchain)
 (cd "$work/src" && go version)
