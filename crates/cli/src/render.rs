@@ -13,7 +13,7 @@ fn vm_line(v: &VmStatus) -> String {
     if matches!(v.state, VmState::Running | VmState::Starting) {
         s.push_str(if v.ctl { "  ctl ok" } else { "  ctl -" });
     }
-    if let (VmState::Failed, Some(e)) = (v.state, &v.error) {
+    if let (VmState::Failed | VmState::Stopped, Some(e)) = (v.state, &v.error) {
         let _ = write!(s, "  {e}");
     }
     s.trim_end().to_string()
@@ -110,6 +110,15 @@ fn container(c: &ContainerSizes) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vm_stopped_by_force_says_so() {
+        let why = "did not power off within 60 s: stopped by force";
+        let v = vm("zone", VmState::Stopped, None, false, Some(why));
+        assert_eq!(vm_line(&v), format!("zone  stopped   {why}"));
+        let v = vm("zone", VmState::Stopped, None, false, None);
+        assert_eq!(vm_line(&v), "zone  stopped");
+    }
 
     #[test]
     fn how_a_vm_was_booted_shows_with_v_only() {

@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod daemon;
+pub mod enter;
 pub mod gwconf;
 pub mod handlers;
 pub mod host;
@@ -14,3 +15,4 @@ pub mod sizes;
 pub mod sock;
 pub mod state;
 pub mod sys;
+pub mod term;
