@@ -823,6 +823,13 @@ fn a_key_that_comes_or_changes_after_the_approval_is_told() {
         "{out}"
     );
     h.world.lock().unwrap().silent_after = None;
+    // off for a while: then the same key is news again
+    h.world.lock().unwrap().signing = None;
+    let (_, out, _) = h.run(&["up"]);
+    assert!(!out.contains("signing with key"), "{out}");
+    gateway_takes(A);
+    let (_, out, _) = h.run(&["up"]);
+    assert!(out.contains(&on), "{out}");
 
     settings(B);
     let out = status();
