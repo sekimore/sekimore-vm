@@ -27,10 +27,11 @@ while True:
 }
 hits() { grep -c hit "$R/deny-hits.txt"; }
 
-# denied <ip> <port> <n>: the gateway's reasons, once it has recorded n refusals of sandbox to there
+# denied <ip> <port> <n> <after>: the gateway's reasons, once it has recorded n refusals of sandbox to
+# there after the record of that number (a disk used again has those of earlier runs)
 denied() {
   for _i in $(seq 20); do
-    _w=$(rec "denied sandbox $1:$2"); [[ $_w == "$3 x "* ]] && break
+    _w=$(rec "denied sandbox $1:$2 $4"); [[ $_w == "$3 x "* ]] && break
     sleep 0.5
   done
   echo "$_w"
@@ -44,12 +45,12 @@ deny_rows() {
     row zones.deny.host FAIL "not checked: no listener on this Mac's LAN address (interface ${_if:-none}), port $DENY_PORT"
   else
     # the control: the gw VM itself gets there, through gvproxy
-    _c=$(ex gw "curl -sS -m 5 http://$HOST_IP:$DENY_PORT/ 2>&1" 15 | oneline); _n0=$(hits)
+    _c=$(ex gw "curl -sS -m 5 http://$HOST_IP:$DENY_PORT/ 2>&1" 15 | oneline); _n0=$(hits); _r0=$(rec "newest sandbox")
     # by address, and under the allowed name
     _p1=$(zn "get $SB http://$HOST_IP:$DENY_PORT/" 30)
     _p2=$(zn "get $SB https://$ALLOW:$DENY_PORT/ $ALLOW:$DENY_PORT:$HOST_IP" 30)
     _p3=$(zn "get $SB http://$ALLOW:$DENY_PORT/ $ALLOW:$DENY_PORT:$HOST_IP" 30)
-    _n1=$(hits); _w=$(denied "$HOST_IP" $DENY_PORT 3)
+    _n1=$(hits); _w=$(denied "$HOST_IP" $DENY_PORT 3 "$_r0")
     [ "$_c" = sekivm-this-mac ] && [ "$_n0" = 1 ] && [ "$_n1" = 1 ] && [[ $_p1 == fail* && $_p2 == fail* && $_p3 == fail* ]] \
       && [ "$_w" = "3 x to a refused address $HOST_IP" ]
     row zones.deny.host "$(verdict_of $?)" "a listener on this Mac's LAN address: the gw VM gets its page ('$_c', the control), nothing from sandbox reaches it ($((_n1 - _n0)) connections): by address: $_p1; https to $ALLOW at that address: $_p2; http: $_p3; the gateway's reasons: $_w"
@@ -59,7 +60,8 @@ deny_rows() {
   if [ -z "$_gp" ]; then
     row zones.deny.lan INFO "not checked: the gw VM reaches none of the ports 80, 443 and 53 of the LAN's gateway, so no answer in sandbox would prove nothing"
   else
-    _p1=$(zn "get $SB http://$LAN_GW:$_gp/" 30); _w=$(denied "$LAN_GW" $_gp 1)
+    _r0=$(rec "newest sandbox")
+    _p1=$(zn "get $SB http://$LAN_GW:$_gp/" 30); _w=$(denied "$LAN_GW" $_gp 1 "$_r0")
     [[ $_p1 == fail* ]] && [ "$_w" = "1 x to a refused address $LAN_GW" ]
     row zones.deny.lan "$(verdict_of $?)" "the LAN's gateway, port $_gp: the gw VM connects to it (the control), sandbox gets no answer: $_p1; the gateway's reason: $_w"
   fi

@@ -82,6 +82,7 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 . (Join-Path $PSScriptRoot 'boot.ps1')
 . (Join-Path $PSScriptRoot 'records.ps1')
 . (Join-Path $PSScriptRoot 'enter.ps1')
+$script:Masks = @()   # addresses of this machine's network, once a row uses them
 
 # a file's bytes, with CRLF turned into LF (a Windows checkout may have CRLF)
 function Lf-Bytes([string]$path) {
@@ -210,6 +211,8 @@ try {
   # --- the runtime's environment -----------------------------------------------------------------
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
+  # the images' sizes, not those this computer would give
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Here 'small.toml'
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run
@@ -229,7 +232,7 @@ try {
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
-      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\disk.raw", "$d\recipe.txt"
+      Remove-Item -Force -ErrorAction SilentlyContinue "$d\provisioned.ok", "$d\sizes.json", "$d\disk.raw", "$d\recipe.txt"
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$d\boot"
       $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, $base, "$d\disk.raw")
       if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
@@ -379,7 +382,9 @@ try {
   # a run that was stopped inside approve.ps1 leaves its rules approved, and the gateway waiting for
   # them instead of the image's own
   if (Test-Path (Join-Path $VmHome 'approvals')) { $null = Svm @('approve', '--withdraw') }
-  Note "the image's own rules: $(Gw 'own-rules' 60)"
+  $own = Gw 'own-rules' 60
+  if ($own -notmatch '^ok') { Die "the gw VM did not get the image's own rules back: $own" }
+  Note "the image's own rules: $own"
 
   # --- the containers run; the helpers into them --------------------------------------------------------
   $rd = Zn 'ready' 110
@@ -571,6 +576,7 @@ try {
   Enter-Rows
 
   # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
+  Rows-File 'deny.ps1'
   Rows-File 'kernel.ps1'
   Rows-File 'approve.ps1'
 
@@ -672,12 +678,17 @@ try {
   $left = @(Wait-Gone $before 30)
   Enter-Closed $r.Out
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
+
+  # with the VMs down: starts them again from a copy of the disks
+  Rows-File 'sizes.ps1'
 } catch {
   $exitCode = 1
   Write-Host "ERROR: $($_.Exception.Message)"
   Row 'run' 'FAIL' $_.Exception.Message
   if ($SekimoreVm -and (Test-Path $SekimoreVm)) { Native $SekimoreVm @('down') | Out-Null }
 } finally {
+  # after the last `down`: it has [vm], which an older build in a later run cannot read
+  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Work 'approve\settings.toml')
   foreach ($vm in $Vms) {
     foreach ($f in @("$($vm.Name)-com1.log", "$($vm.Name)-openvmm.err")) {
       Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f)
@@ -686,7 +697,7 @@ try {
   Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome 'log\daemon.log') (Join-Path $ResDir 'daemon.log')
   Stop-Transcript | Out-Null
   if (Test-Path $Tool) {
-    $m = @('-mask', "$env:USERPROFILE=<profile>", '-mask', "$env:COMPUTERNAME=<computer>")
+    $m = @('-mask', "$env:USERPROFILE=<profile>", '-mask', "$env:COMPUTERNAME=<computer>") + $script:Masks
     $s = Native $Tool (@('summary', '-out', (Join-Path $ResDir 'summary.md'), '-title', 'sekimore-vm slice 2: the gw VM image with sekimore-gw on Windows x64 (Issues #62, #78)',
         '-meta', $MetaFile, '-rows', $Rows, '-notes', $NotesFile) + $m)
     Write-Host $s.Out
