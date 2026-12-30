@@ -4,7 +4,7 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{opts, tree, Pair};
 use sekimore_vm_sync::host::Folder;
@@ -88,6 +88,83 @@ fn killed_at_any_moment() {
         let i = round * 3;
         assert_eq!(p.read("vm", &format!("h/{i}")), text(i, round));
         assert_eq!(p.read("host", &format!("v/{i}")), text(i, round));
+    }
+}
+
+/// One person edits the same files again and again, each file on one side only, while the process
+/// is killed again and again. That is never a conflict, and the newest version keeps the name.
+#[test]
+fn edits_on_one_side_never_conflict() {
+    let mut p = Pair::new(opts());
+    let (files, edited) = (100, 60);
+    for i in 0..files {
+        p.write("host", &format!("h/{i}"), "0");
+        p.write("vm", &format!("v/{i}"), "0");
+    }
+    p.start();
+    p.settle();
+    p.stop();
+    let dir = p.dir.to_path_buf();
+    let kills = 60;
+    // where the kills hit: files that arrived on the other side
+    let mut arrived = 0;
+    for round in 1..=kills {
+        let edit = || {
+            for i in 0..edited {
+                p.write("host", &format!("h/{i}"), &format!("{round}:{i}"));
+                p.write("vm", &format!("v/{i}"), &format!("{round}:{i}"));
+            }
+        };
+        // before the start, or while it runs
+        if round % 2 == 0 {
+            edit();
+        }
+        let mut c = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child"])
+            .env(CHILD, &dir)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        if round % 2 == 1 {
+            std::thread::sleep(Duration::from_millis(100));
+            edit();
+        }
+        let there = || {
+            (0..edited)
+                .filter(|i| {
+                    // on Windows the name is away for a moment while its file is replaced
+                    std::fs::read_to_string(p.path("vm", &format!("h/{i}")))
+                        .is_ok_and(|c| c == format!("{round}:{i}"))
+                })
+                .count()
+        };
+        // every fourth kill comes at any time, the others in the work, however slow the machine is
+        if round % 4 != 0 {
+            let end = Instant::now() + Duration::from_secs(30);
+            while there() == 0 {
+                assert!(Instant::now() < end, "round {round}: nothing arrives");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(round * 7 % 60));
+        c.kill().unwrap();
+        c.wait().unwrap();
+        arrived += there();
+    }
+    assert!(arrived > 0, "every kill came too early to show anything");
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!(
+        (s.question, s.conflict_count),
+        (None, 0),
+        "{:?}",
+        s.conflicts
+    );
+    for i in 0..edited {
+        for f in [format!("h/{i}"), format!("v/{i}")] {
+            assert_eq!(p.read("host", &f), format!("{kills}:{i}"), "{f}");
+        }
     }
 }
 

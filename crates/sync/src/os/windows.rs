@@ -12,7 +12,9 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem as nt;
-use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
+use windows_sys::Wdk::System::SystemServices::{
+    FILE_FS_DEVICE_INFORMATION, FILE_FS_FULL_SIZE_INFORMATION,
+};
 use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_NO_MORE_FILES, HANDLE, UNICODE_STRING,
 };
@@ -383,6 +385,24 @@ impl Dir {
             nt::FILE_DIRECTORY_FILE,
         )?
         .sync_all()
+    }
+
+    /// Not a drive of another computer.
+    pub fn is_local(&self) -> bool {
+        const REMOTE: u32 = 0x10; // FILE_REMOTE_DEVICE
+                                  // SAFETY: a valid handle and a struct of the class to fill.
+        unsafe {
+            let mut v: FILE_FS_DEVICE_INFORMATION = zeroed();
+            let mut io: IO_STATUS_BLOCK = zeroed();
+            nt_result(nt::NtQueryVolumeInformationFile(
+                self.0.as_raw_handle() as HANDLE,
+                &mut io,
+                (&raw mut v).cast(),
+                size_of::<FILE_FS_DEVICE_INFORMATION>() as u32,
+                nt::FileFsDeviceInformation,
+            ))
+            .is_ok_and(|()| v.Characteristics & REMOTE == 0)
+        }
     }
 
     pub fn free_space(&self) -> io::Result<u64> {

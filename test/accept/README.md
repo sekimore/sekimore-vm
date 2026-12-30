@@ -160,6 +160,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
 | `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |
 | `gw.boot.no-modules` | a disk without the kernel's modules: `restart gw` fails at once, the console says why; it boots again with the modules back |
+| `gw.kernel.checked`, `gw.kernel.newer` | the gw VM has looked which kernel Debian has now, and its timer runs; `status` and its JSON name one that is newer than the image's, with what to do, and pass on nothing malformed. It is the VM's word, so a hint |
 | `gw.restart.<n>`, `gw.restart.time` | INFO: from the gw VM's poweroff until sandbox reaches the allowed host again, with the parts (openvmm exit, boot until the control channel, the rest); the median over `-RestartRounds` (3). Target about 5 s |
 | `relay.bad-frames`, `down` | no malformed frame; after `down` nothing is left |
 

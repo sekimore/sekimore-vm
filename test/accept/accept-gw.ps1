@@ -569,6 +569,7 @@ try {
 
   # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
   Rows-File 'deny.ps1'
+  Rows-File 'kernel.ps1'
   Rows-File 'approve.ps1'
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
