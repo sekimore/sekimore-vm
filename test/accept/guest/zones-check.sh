@@ -453,10 +453,11 @@ except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null
   po=$($ps $S open 2>&1); r2=$?
   for _ in 1 2 3 4 5; do [ $r = 0 ] && break; e2=$(incus start $S </dev/null 2>&1); r=$?; [ $r = 0 ] || sleep 2; done
   wait_for 60 reaches $S; b=$?
-  # what was lent, full as well: it is not taken back under the container
-  o2=$(fill $S /var/tmp/sv/fill2 9216); g2=$(mib $S /var/tmp/sv/fill2); pn=$($ps $S close 2>&1); rn=$?; pid=$(cpid $S)
-  [ $r2 = 0 ] && [ $b = 0 ] && [ "$g2" -gt 0 ] && [ -n "$o2" ] && [ $rn = 1 ] && [[ $pn == *"still needs"* ]] && [ "${pid:-0}" -gt 0 ]
-  row "$step.close-in-use" $? "$S wrote $g2 MiB of what was lent, then: $o2; close is refused, and $S runs on: $pn" "open $r2, https $b, wrote $g2 MiB: '$o2'; close: exit $rn (want 1), $pn; init $pid"
+  # what was lent, full as well: it is not taken back under the container. With small files too: when
+  # these had filled the pool, btrfs takes the new space for more of them and leaves none for data
+  o2=$(fill $S /var/tmp/sv/fill2 9216); g2=$(mib $S /var/tmp/sv/fill2); n2=$(small t); pn=$($ps $S close 2>&1); rn=$?; pid=$(cpid $S)
+  [ $r2 = 0 ] && [ $b = 0 ] && [ $((g2 * 1000 + ${n2%% *})) -ge 1000 ] && [ -n "$o2" ] && [[ $n2 == *"$err"* ]] && [ $rn = 1 ] && [[ $pn == *"still needs"* ]] && [ "${pid:-0}" -gt 0 ]
+  row "$step.close-in-use" $? "$S wrote $g2 MiB and $n2, in what was lent; close is refused, and $S runs on: $pn" "open $r2, https $b, wrote $g2 MiB: '$o2'; '$n2' (want $err); close: exit $rn (want 1), $pn; init $pid"
   # the files first: at a quota btrfs does not remove a subvolume
   cx $S sh -c 'rm -rf /var/tmp/sv/*; rm -rf /var/tmp/sv' </dev/null; d=$?; pc=$($ps $S close 2>&1); r3=$?; v=$(writes $S); k=$(cx $S cat /root/kept </dev/null 2>&1)
   incus restart $S --timeout 30 </dev/null >/dev/null 2>&1; r4=$?; wait_for 60 reaches $S; b2=$?
