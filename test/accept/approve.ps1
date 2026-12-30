@@ -7,7 +7,12 @@ New-Item -ItemType Directory -Force $ApDir | Out-Null
 $ApFile = Join-Path $ApDir 'config.yml'
 # settings of its own, with the sizes the disks have
 $ApOldConfig = $env:SEKIMORE_VM_CONFIG
-$env:SEKIMORE_VM_CONFIG = Join-Path $ApDir 'settings.toml'
+$ApSettings = [IO.Path]::GetFullPath((Join-Path $ApDir 'settings.toml'))
+# these rows write and delete it: only ever in the acceptance's own folder
+$ApRoot = [IO.Path]::GetFullPath($Work).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+if (-not $ApSettings.StartsWith($ApRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "approve.ps1: $ApSettings is not below $ApRoot" }
+$env:SEKIMORE_VM_CONFIG = $ApSettings
+[IO.File]::Delete($ApSettings)   # what an earlier run, perhaps of another version, left
 $ApSmall = [IO.File]::ReadAllText((Join-Path $Here 'small.toml'))
 [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, $ApSmall, $Utf8)
 
