@@ -159,19 +159,25 @@ fn paste(home: &std::path::Path) -> Result<String, String> {
     t.see(&sum[..64], 60)?;
     t.send("exit\r");
     let code = t.exit_code(20);
-    let mut t = Terminal::start(home, &["shell", "sandbox"]);
-    t.see("$ ", 30)?;
-    t.send("stty raw -echo; echo go-$((40+2)); sleep 4274\r");
-    t.see("go-42", 20)?;
-    t.send(&text);
-    std::thread::sleep(Duration::from_secs(1));
-    let started = running("sandbox", "sleep 4274") == 1;
-    t.close();
-    let gone = until(20, || running("sandbox", "sleep 4274") == 0);
+    let (started, gone) = unread(home, &text)?;
     check(
         code == Some(0) && started && gone,
         format!("200000 bytes arrived unchanged; unread by sleep, the window closed: it ran {started}, ended {gone}"),
     )
+}
+
+/// Closes the window while its program has not read what was typed: did it run, and end?
+fn unread(home: &std::path::Path, text: &str) -> Result<(bool, bool), String> {
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send("stty raw -echo; echo go-$((40+2)); sleep 4274\r");
+    t.see("go-42", 20)?;
+    t.send(text);
+    std::thread::sleep(Duration::from_secs(1));
+    let started = running("sandbox", "sleep 4274") == 1;
+    t.close();
+    let gone = until(20, || running("sandbox", "sleep 4274") == 0);
+    Ok((started, gone))
 }
 
 fn root() -> Result<String, String> {
@@ -477,6 +483,17 @@ fn ssh_refused(home: &std::path::Path) -> Result<String, String> {
             root.all()
         ),
     )
+}
+
+/// For `enter.down`: Incus keeps the operation of such a session until the VM stops (Issue #128).
+#[test]
+#[ignore = "needs running VMs"]
+fn leftover() {
+    let home = PathBuf::from(std::env::var_os("SEKIMORE_VM_HOME").expect("SEKIMORE_VM_HOME"));
+    assert_eq!(
+        unread(&home, &"0123456789".repeat(20_000)),
+        Ok((true, true))
+    );
 }
 
 #[test]

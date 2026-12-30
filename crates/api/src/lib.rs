@@ -65,7 +65,8 @@ pub struct VmStatus {
     /// The kernel of a direct boot (`uname -r`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
-    /// Why the VM failed, when it did; or, stopped, that it did not power off by itself.
+    /// Why the VM failed, when it did; or, stopped or just restarted, that it did not
+    /// power off by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub disk: String,

@@ -25,7 +25,7 @@ enter_rows() {
     # the control of enter.way-in: the VM's own sockets and processes of it
     _sees=$(ex zone "grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'")
     # a debug build: the daemon runs from target/release
-    (cd "$REPO" && SEKIMORE_VM_EXE=$SVM SVM_VM_SEES=$_sees "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture) > "$_out" 2>&1
+    (cd "$REPO" && SEKIMORE_VM_EXE=$SVM SVM_VM_SEES=$_sees "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture rows) > "$_out" 2>&1
   else
     echo 'no cargo to build the test with' > "$_out"
   fi
@@ -38,8 +38,12 @@ enter_rows() {
 }
 
 # enter_open, enter_closed: a session that runs while 'down' does, of a command that ignores the hang-up
-# and the TERM. enter_closed <what down printed>. 'down' gives the VMs 60 s, then stops them by force
+# and the TERM. enter_closed <what down printed>. 'down' gives the VMs 60 s, then stops them by force.
+# With it an operation that Incus keeps from a closed window: its shutdown would wait for that
 enter_open() {
+  _kept=0
+  [ -n "${CARGO:-}" ] && (cd "$REPO" && SEKIMORE_VM_EXE=$SVM "$CARGO" test --locked -p sekimore-vm --test live -- --ignored leftover) > "$R/enter-leftover.txt" 2>&1
+  _kept=$(ex zone "incus operation list -f csv | grep -c ,RUNNING,")
   "$SVM" exec sandbox -- sh -c 'trap "" HUP INT TERM; echo in; while :; do sleep 1; done' < /dev/null > "$R/enter-down.out" 2> "$R/enter-down.err" &
   _session=$!
   sleep 5
@@ -52,7 +56,7 @@ enter_closed() {
   kill "$_session" 2>/dev/null
   wait "$_session"; _code=$?
   _says=$(tail_of "$R/enter-down.err"); _v=FAIL
-  [ "$_ran" = yes ] && [ "$_code" = 125 ] && [ -n "$_says" ] && [ "$_took" -lt 60 ] \
+  [ "$_ran" = yes ] && [ "$_code" = 125 ] && [ -n "$_says" ] && [ "$_took" -lt 60 ] && [ "${_kept:-0}" -ge 1 ] \
     && ! printf '%s\n' "$1" | grep -q 'by force' && _v=PASS
-  row enter.down "$_v" "exec ran in sandbox before down: $_ran; it ended with $_code (want 125) and says: $_says; the VMs were off after $_took s (want under 60), down: $(printf '%s' "$1" | tr '\n' ' ')"
+  row enter.down "$_v" "operations left in Incus before: $_kept (want some); exec ran in sandbox before down: $_ran; it ended with $_code (want 125) and says: $_says; the VMs were off after $_took s (want under 60), down: $(printf '%s' "$1" | tr '\n' ' ')"
 }

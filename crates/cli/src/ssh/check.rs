@@ -54,9 +54,10 @@ const HARMLESS: &[&str] = &[
     "xauthlocation",
 ];
 
-/// macOS and Debian send these for every host. They say which language the person uses.
-fn locale(line: &str) -> bool {
-    line == "sendenv LANG" || line.starts_with("sendenv LC_")
+/// The configurations of macOS and Debian send these to every host: language and colours.
+fn everywhere(line: &str) -> bool {
+    line.strip_prefix("sendenv ")
+        .is_some_and(|v| ["LANG", "COLORTERM", "NO_COLOR"].contains(&v) || v.starts_with("LC_"))
 }
 
 /// The option and its value; of a variable its name only.
@@ -76,7 +77,7 @@ fn differences(ours: &str, all: &str) -> Option<Vec<String>> {
     for l in all.lines().map(str::trim_end) {
         ours_is_there |= l == *proxy;
         let key = l.split(' ').next().unwrap_or_default();
-        if !ours.contains(&l) && !HARMLESS.contains(&key) && !locale(l) {
+        if !ours.contains(&l) && !HARMLESS.contains(&key) && !everywhere(l) {
             d.push(shown(l).to_string());
         }
     }
@@ -175,7 +176,7 @@ mod tests {
         let none: Vec<String> = vec![];
         assert_eq!(d(""), Some(none.clone()));
         assert_eq!(
-            d("sendenv LANG\nsendenv LC_*\nloglevel DEBUG\ncompression yes\n"),
+            d("sendenv LANG\nsendenv LC_*\nsendenv COLORTERM\nsendenv NO_COLOR\nloglevel DEBUG\ncompression yes\n"),
             Some(none)
         );
         for bad in [

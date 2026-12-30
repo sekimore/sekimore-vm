@@ -48,6 +48,9 @@ environment goes in except the terminal's kind.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
 - A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
   `docker run`) goes on until `down`.
+- `down` gives each container 25 s for a clean stop, then kills it: what was not written by then can be
+  lost. Docker's own limit is 10 s per container. A database that needs longer wants
+  `docker run --stop-timeout 20`, not much more.
 
 ## Rules
 

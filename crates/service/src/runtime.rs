@@ -356,10 +356,7 @@ impl<H: Host> Service<H> {
                 VmState::Stopped
             };
             if mark_stopped && forced.contains(&vm.name) {
-                vm.error = Some(format!(
-                    "did not power off within {} s: stopped by force",
-                    self.timing.poweroff.as_secs()
-                ));
+                vm.error = Some(self.by_force());
             }
         }
         for r in g.relays.iter_mut() {
@@ -372,13 +369,21 @@ impl<H: Host> Service<H> {
         let _ = self.host.clean();
     }
 
+    fn by_force(&self) -> String {
+        format!(
+            "did not power off within {} s: stopped by force; what it had not written may be lost",
+            self.timing.poweroff.as_secs()
+        )
+    }
+
     /// Powers the VM at `i` off (poweroff, then quit, then kill), as `tear_down` does for all.
-    fn stop_one(&self, i: usize) {
+    /// `true`: it did not power off by itself.
+    fn stop_one(&self, i: usize) -> bool {
         let name = {
             let mut g = self.lock();
             let vm = &mut g.vms[i];
             if vm.proc.is_none() {
-                return;
+                return false;
             }
             vm.on(Event::Stop);
             vm.name
@@ -392,11 +397,11 @@ impl<H: Host> Service<H> {
                 let mut g = self.lock();
                 let vm = &mut g.vms[i];
                 match vm.proc.as_mut().map(|p| p.try_wait()) {
-                    None => return,
+                    None => return step > 0,
                     Some(Ok(Some(_))) => {
                         vm.proc = None;
                         vm.on(Event::Exited);
-                        return;
+                        return step > 0;
                     }
                     _ => {}
                 }
@@ -418,11 +423,12 @@ impl<H: Host> Service<H> {
             let _ = p.kill();
             vm.on(Event::Exited);
         }
+        true
     }
 
     /// `Err((false, why))`: refused, nothing was touched; `Err((true, why))`: the VM did not
-    /// come back.
-    fn restart_vm(&self, vm: &str) -> Result<(), (bool, String)> {
+    /// come back. `Ok(true)`: it runs again, but had to be stopped by force before.
+    fn restart_vm(&self, vm: &str) -> Result<bool, (bool, String)> {
         let i = {
             let mut g = self.lock();
             for v in g.vms.iter_mut() {
@@ -454,7 +460,7 @@ impl<H: Host> Service<H> {
         let spec = self.lock().vms[i].spec.clone();
         // a VM whose next boot cannot be prepared is left running
         let direct = self.host.prepare_boot(&spec).map_err(|e| (false, e))?;
-        self.stop_one(i);
+        let forced = self.stop_one(i);
         // the VMM that just exited may still hold the VM (vfkit's disk lock)
         self.host.wait_free(&spec).map_err(|e| (true, e))?;
         self.host
@@ -480,7 +486,8 @@ impl<H: Host> Service<H> {
             v.proc = Some(p);
         }
         let name = self.lock().vms[i].name;
-        self.wait_ctl(Some(name)).map_err(|e| (true, e))
+        self.wait_ctl(Some(name)).map_err(|e| (true, e))?;
+        Ok(forced)
     }
 
     /// Waits until every VMM has exited, or `d`.
@@ -632,8 +639,13 @@ impl<H: Host> Api for Service<H> {
             }
         }
         drop(release);
-        r.map(|_| self.status())
-            .map_err(|(_, e)| ApiError::Failed(e))
+        let forced = r.map_err(|(_, e)| ApiError::Failed(e))?;
+        let mut st = self.status();
+        // in this answer only: the VM that runs now has no fault
+        if let Some(v) = st.vms.iter_mut().find(|v| forced && v.name == vm) {
+            v.error = Some(format!("before the restart it {}", self.by_force()));
+        }
+        Ok(st)
     }
 
     fn open_zone(&self) -> Result<Stream, ApiError> {
