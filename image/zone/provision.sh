@@ -221,28 +221,36 @@ pool_use() {
   btrfs filesystem usage -b "$pool" | tr ',' ' ' | awk '/Device size:/ { s = $3 } /Device unallocated:/ { u = $3 } /Free \(estimated\):/ { f = $3 }
     /Global reserve:/ { g = $3 } /^Metadata/ { sub("Size:", "", $3); sub("Used:", "", $4); m += $3 - $4 } END { printf "%d %d %d %d\n", s, f, m - g, u }'
 }
+short_data() { echo "ERROR: delete $(((room - $1 + 1048575) / 1048576)) MiB more: its pool would have $(($1 > 0 ? $1 / 1048576 : 0)) MiB free, and needs $((room / 1048576))"; }
+short_meta() { echo "ERROR: delete more small files: its pool would have $((meta / 1048576)) MiB free for them, and needs $((mroom / 1048576))"; }
 # deleted files give their space back a little later
 for _ in 1 2 3 4 5 6; do
+  if findmnt -rno OPTIONS "$pool" | grep -qE '^ro,|,ro,'; then
+    echo "ERROR: $c's pool is read-only: btrfs stopped writing to it after an error (dmesg has it), so nothing can be deleted or taken back. Start the VM again first" >&2; exit 1
+  fi
   btrfs filesystem sync "$pool" >/dev/null
   # btrfs would take a limit below what is used, and the container could write nothing at all
   used=$(btrfs qgroup show --sync -f --raw "$root" | awk '$1 ~ /^[0-9]+\// { print $2; exit }')
-  # how much of the pool would be free at its size without the spare
+  # how much of the pool would be free at its size without the spare. gives: the room of deleted small
+  # files, which btrfs keeps for new ones for a while and gives back when it has to shrink
   read -r now free meta rest <<<"$(pool_use)"
+  if [ "$now" -le $((size - SPARE_MIB * 1048576)) ] && [ "$(btrfs qgroup show -r -f --raw "$root" | awk '$1 ~ /^[0-9]+\// { print $4; exit }')" = "$limit" ]; then
+    echo "$c's pool: $((now / 1048576)) MiB, nothing is lent; its root up to $((limit / 1048576)) MiB"; exit
+  fi
   less=$((now - size + SPARE_MIB * 1048576)); free=$((free - less)); [ "$rest" -le "$less" ] || meta=$((meta + (rest - less) / 2))
+  gives=$(((meta - mroom) * 2)); [ "$gives" -gt 0 ] || gives=0
   if [ $((${used:-$limit} + room)) -gt "$limit" ]; then
     o="ERROR: delete $(((${used:-$limit} + room - limit + 1048575) / 1048576)) MiB more: its root holds $((${used:-$limit} / 1048576)) MiB, and may hold $(((limit - room) / 1048576))"
-  elif [ "$free" -lt $room ]; then
-    o="ERROR: delete $(((room - free + 1048575) / 1048576)) MiB more: its pool would have $((free / 1048576)) MiB free, and needs $((room / 1048576))"
+  elif [ $((free + gives)) -lt $room ]; then
+    o=$(short_data $((free + gives)))
   elif [ "$meta" -lt $mroom ]; then
     # not even tried: btrfs would shrink it and leave no room for a new file, nor for what Incus writes at a start
-    o="ERROR: delete more small files: its pool would have $((meta / 1048576)) MiB free for them, and needs $((mroom / 1048576))"
+    o=$(short_meta)
   elif o=$(btrfs filesystem resize "$((size - SPARE_MIB * 1048576))" "$pool" 2>&1); then
-    read -r _ _ meta rest <<<"$(pool_use)"; meta=$((meta + rest / 2))
-    if [ "$meta" -lt $mroom ]; then
-      btrfs filesystem resize "$now" "$pool" >/dev/null 2>&1 || true
-      o="ERROR: delete more small files: its pool would have $((meta / 1048576)) MiB free for them, and needs $((mroom / 1048576))"
-      sleep 5; continue
-    fi
+    # what it really is now; not enough: as it was
+    read -r _ free meta rest <<<"$(pool_use)"; meta=$((meta + rest / 2)) o=
+    if [ "$free" -lt $room ]; then o=$(short_data "$free"); elif [ "$meta" -lt $mroom ]; then o=$(short_meta); fi
+    if [ -n "$o" ]; then btrfs filesystem resize "$now" "$pool" >/dev/null 2>&1 || true; sleep 5; continue; fi
     btrfs qgroup limit "$limit" "$root"
     echo "$c's pool: $((size / 1048576 - SPARE_MIB)) MiB, $SPARE_MIB MiB kept back; its root up to $((limit / 1048576)) MiB"
     exit

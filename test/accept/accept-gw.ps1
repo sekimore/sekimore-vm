@@ -152,7 +152,10 @@ function Zones-Rows([string]$what, [string]$argv, [string[]]$expect, [int]$timeo
 function Rows-File([string]$rowsFileName) {
   $rowsFileStep = "$($rowsFileName -replace '\.ps1$', '').rows"
   $rowsFileBefore = (Get-Item $Rows).Length
-  try { & (Join-Path $PSScriptRoot $rowsFileName) } catch { Row $rowsFileStep 'FAIL' "$rowsFileName ended early: $($_.Exception.Message)" }
+  try {
+    & (Join-Path $PSScriptRoot $rowsFileName)
+    if (-not $?) { Row $rowsFileStep 'FAIL' "$rowsFileName ended with an exit code, not at its end" }
+  } catch { Row $rowsFileStep 'FAIL' "$rowsFileName ended early: $($_.Exception.Message)" }
   if ((Get-Item $Rows).Length -eq $rowsFileBefore) { Row $rowsFileStep 'FAIL' "$rowsFileName reported no row" }
 }
 # Verdict: an attack row is FAIL when its frames did not reach the tenant's lan0 (no guard counter
@@ -560,14 +563,16 @@ try {
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'work.grow.interrupted', 'vm.disk') 2400
   Zones-Rows 'restarts' $AllowHost @('work.size', 'restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.reboot', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec',
     'restart.unconfined', 'restart.no-seccomp', 'restart.no-profile', 'restart.unconfined.forwarder', 'restart.unconfined.boot', 'restart.profile-gone',
-    'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.pool-full.close-room',
+    'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.pool-full.close-room', 'restart.pool-full.close-given-back',
     'restart.root-full', 'restart.root-full.close-in-use', 'restart.root-full.close-room') 3300
 
   Boot-Rows
 
   # --- rows in files of their own: every rows-*.ps1 here, by name; no list, so that two branches with
   # a new file each merge. Both VMs and both containers run, and must again after each file ---
-  foreach ($f in @(Get-ChildItem -Path $PSScriptRoot -Filter 'rows-*.ps1' | Sort-Object Name)) { Rows-File $f.Name }
+  $rowsFiles = @(Get-ChildItem -Path $PSScriptRoot -Filter 'rows-*.ps1' | Sort-Object Name | ForEach-Object { $_.Name })
+  foreach ($f in $rowsFiles) { Rows-File $f }
+  Row 'rows-files' 'INFO' "$($rowsFiles.Count) run: $($rowsFiles -join ', '); PowerShell $($PSVersionTable.PSVersion)"
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()
