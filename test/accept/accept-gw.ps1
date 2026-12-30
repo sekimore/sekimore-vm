@@ -370,9 +370,15 @@ try {
   $e += Push-File $zs (Join-Path $Here 'guest\zones-check.sh') "$Guest/zones-check.sh" '0755'
   $e += Push-File $zs (Join-Path $Repo 'spike\vz-wiring\guest\onevm\zone-lib.sh') "$Guest/zone-lib.sh" '0755'
   $e += Push-File $gs (Join-Path $Here 'guest\gw.sh') "$Guest/gw.sh" '0755'
+  $e += Push-File $gs (Join-Path $Here 'guest\probe.py') "$Guest/probe.py" '0755'
   $e += Push-File $gs (Join-Path $Repo 'spike\vz-wiring\guest\wire\wire-attack.py') "$Guest/wire-attack.py" '0755'
   $e = @($e | Where-Object { $_ })
   if ($e.Count -gt 0) { Die "could not copy the helpers into the guests: $($e -join '; ')" }
+
+  # a run that was stopped inside approve.ps1 leaves its rules approved, and the gateway waiting for
+  # them instead of the image's own
+  if (Test-Path (Join-Path $VmHome 'approvals')) { $null = Svm @('approve', '--withdraw') }
+  Note "the image's own rules: $(Gw 'own-rules' 60)"
 
   # --- the containers run; the helpers into them --------------------------------------------------------
   $rd = Zn 'ready' 110
@@ -460,7 +466,7 @@ try {
   $p = Oneline (Zn "ports $GA 22 53 80 443 8080 15001" 30)
   $l = Gw 'listeners sandbox'
   $want = '22 filtered, 53 open, 80 filtered, 443 filtered, 8080 filtered, 15001 filtered'
-  $lOk = (Kv $l 'root') -eq '' -and (Kv $l 'tenant') -eq "tcp ${GA}:15001,tcp ${GA}:53,udp ${GA}:53" -and [int](Kv $l 'api_root') -ge 1 -and (Kv $l 'api_tenant') -eq '0'
+  $lOk = (Kv $l 'root') -eq '' -and (Kv $l 'tenant') -eq "tcp ${GA}:15001,tcp ${GA}:53,udp ${GA}:53" -and [int](Kv $l 'api_root') -ge 1 -and (Kv $l 'api_tenant') -eq '0' -and $l -match 'api_mode=660 root:sekimore-gw-admin( |$)'
   Row 'gw.api.not-on-wire' $(if ($p -eq $want -and $lOk) { 'PASS' } else { 'FAIL' }) "from sandbox to $GA`: $p (want: $want); gw: $l"
 
   Records-Rows
@@ -564,6 +570,7 @@ try {
   Enter-Rows
 
   # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
+  Rows-File 'approve.ps1'
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()
@@ -657,9 +664,11 @@ try {
   Row 'zones.reboot' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up: containers $rd, sandbox $h, trusted $h2, ${secs}s after up began; eth0 $(if ($e1 -eq $e2) { "the same: $e2" } else { "$e1 -> $e2" })"
 
   # --- down ------------------------------------------------------------------------------------------------
+  Enter-Open
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
   $r = Svm @('down')
   $left = @(Wait-Gone $before 30)
+  Enter-Closed $r.Out
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
 } catch {
   $exitCode = 1

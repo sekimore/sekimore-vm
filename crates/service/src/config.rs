@@ -10,7 +10,9 @@
 //!                        <vm>.sock_<port> (a wire's relay, which vfkit dials) and
 //!                        <vm>-vfkit.sock (vfkit's REST endpoint)
 //!   net/                 macOS: the gw VM's NAT (gvproxy's socket, config, token and lock)
-//!   exe/                 macOS: the copies of vfkit and gvproxy made while checking them; these run
+//!   exe/                 macOS: the copies of vfkit and gvproxy made while checking them; these run.
+//!                        And of the kernel and initrd of each VM booted directly
+//!                        (<vm>-<n>-vmlinuz, <vm>-<n>-initrd.img), until that VM ends
 //!   log/                 the VMM's stdout and stderr, the serial consoles, the daemon's log
 //!                        (with the relays' lines; the relays run in the daemon)
 //!   vm/<vm>/disk.raw     the disks (SEKIMORE_VM_DISKS for another folder); on macOS also
@@ -21,7 +23,11 @@
 //!   bin/                 Windows: openvmm.exe and MSVM.fd unless named by SEKIMORE_VM_OPENVMM
 //!                        and SEKIMORE_VM_FIRMWARE. macOS: vfkit and gvproxy unless named by
 //!                        SEKIMORE_VM_VFKIT and SEKIMORE_VM_GVPROXY
+//!   approvals/           what the person approved, with the approval key (sekimore_vm_approve;
+//!                        SEKIMORE_VM_APPROVALS for another folder). The daemon does not use it
 //! ```
+//!
+//! The person's settings: ~/.config/sekimore-vm/config.toml (SEKIMORE_VM_CONFIG for another file).
 //!
 //! The directories `api`, `run`, `net`, `log` and `exe` are open to the user only; on Unix also
 //! the home and the disks' folder.
@@ -111,6 +117,8 @@ pub struct Paths {
     pub vfkit: PathBuf,
     pub gvproxy: PathBuf,
     pub disks: PathBuf,
+    pub approvals: PathBuf,
+    pub settings: PathBuf,
 }
 
 fn exe(name: &str) -> String {
@@ -138,12 +146,24 @@ impl Paths {
             }
         })?;
         let bin = home.join("bin");
+        let settings = get("SEKIMORE_VM_CONFIG").unwrap_or_else(|| {
+            get("XDG_CONFIG_HOME")
+                .or_else(|| {
+                    get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                        .map(|h| h.join(".config"))
+                })
+                .unwrap_or_else(|| home.clone())
+                .join("sekimore-vm")
+                .join("config.toml")
+        });
         Some(Paths {
             openvmm: get("SEKIMORE_VM_OPENVMM").unwrap_or_else(|| bin.join(exe("openvmm"))),
             firmware: get("SEKIMORE_VM_FIRMWARE").unwrap_or_else(|| bin.join("MSVM.fd")),
             vfkit: get("SEKIMORE_VM_VFKIT").unwrap_or_else(|| bin.join("vfkit")),
             gvproxy: get("SEKIMORE_VM_GVPROXY").unwrap_or_else(|| bin.join("gvproxy")),
             disks: get("SEKIMORE_VM_DISKS").unwrap_or_else(|| home.join("vm")),
+            approvals: get("SEKIMORE_VM_APPROVALS").unwrap_or_else(|| home.join("approvals")),
+            settings,
             home,
         })
     }
@@ -287,6 +307,7 @@ mod tests {
             PathBuf::from("/h/run/zone.sock_1026")
         );
         assert!(p.openvmm.starts_with("/h/bin"));
+        assert_eq!(p.approvals, PathBuf::from("/h/approvals"));
         assert_eq!(p.vfkit, PathBuf::from("/h/bin/vfkit"));
         assert_eq!(p.nat_dir(), PathBuf::from("/h/net"));
     }
@@ -322,6 +343,22 @@ mod tests {
         assert_eq!(p.efi_vars("gw"), PathBuf::from("/d/gw/efi-vars"));
         assert_eq!(p.firmware, PathBuf::from("/f/MSVM.fd"));
         assert_eq!(p.disk("zone"), PathBuf::from("/d/zone/disk.raw"));
+    }
+
+    #[test]
+    fn the_settings_are_in_the_users_config_folder() {
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let p = paths(&[("SEKIMORE_VM_HOME", "/h"), (home, "/u")]).unwrap();
+        assert_eq!(
+            p.settings,
+            PathBuf::from("/u/.config/sekimore-vm/config.toml")
+        );
+        let p = paths(&[
+            ("SEKIMORE_VM_HOME", "/h"),
+            ("SEKIMORE_VM_CONFIG", "/c.toml"),
+        ])
+        .unwrap();
+        assert_eq!(p.settings, PathBuf::from("/c.toml"));
     }
 
     #[test]

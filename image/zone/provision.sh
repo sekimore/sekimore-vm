@@ -360,7 +360,7 @@ trap 'incus delete -f "$new" </dev/null >/dev/null 2>&1' EXIT
 # unpacking need
 quiet incus init "$img" "$new" -s "$c" -c security.nesting=true \
   -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
-  -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false \
+  -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false -c boot.host_shutdown_timeout=25 \
   -c raw.apparmor="$APPARMOR" -c limits.memory="$MEM" -c limits.cpu="$CPUS" -c limits.processes="$PROCS"
 if [ -n "$policy" ]; then
   quiet incus start "$new"

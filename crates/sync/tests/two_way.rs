@@ -1,0 +1,927 @@
+//! What a person sees who works on both sides.
+
+mod common;
+
+use std::fs;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use common::{opts, Pair};
+use sekimore_vm_sync::host::{Answer, Folder, Options, State, Status};
+
+#[test]
+fn both_sides_at_first() {
+    let mut p = Pair::new(opts());
+    p.write("host", "a/b/one.txt", "1");
+    p.write("host", "same", "s");
+    p.write("host", "empty", "");
+    p.write("vm", "same", "s");
+    p.write("vm", "c/two.txt", "2");
+    fs::create_dir(p.path("vm", "nothing")).unwrap();
+    p.write("vm", "big", &"x".repeat(3 << 20));
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!(p.tree("host").len(), 9, "{:?}", p.tree("host").keys());
+    assert_eq!(
+        (s.state, s.synced, s.pending, s.error),
+        (State::Synced, 9, 0, None)
+    );
+    assert!(s.last_sync.is_some() && s.conflicts.is_empty() && s.skipped.is_empty());
+}
+
+#[test]
+fn changes_go_both_ways_and_old_versions_are_kept() {
+    let p = Pair::synced(
+        opts(),
+        &[("a", "1"), ("b", "1"), ("d/x", "1"), ("d/y", "1")],
+    );
+    p.write("vm", "a", "from the vm");
+    p.write("host", "b", "from the host");
+    fs::remove_file(p.path("vm", "d/x")).unwrap();
+    fs::remove_file(p.path("host", "d/y")).unwrap();
+    p.settle();
+    p.same();
+    assert_eq!(p.read("host", "a"), "from the vm");
+    assert_eq!(p.read("vm", "b"), "from the host");
+    assert_eq!(p.history("host"), ["1", "1"]);
+    assert_eq!(p.history("vm"), ["1", "1"]);
+    fs::remove_dir(p.path("host", "d")).unwrap();
+    p.settle();
+    assert!(!p.path("vm", "d").exists());
+}
+
+/// As another program: macOS gives no notice of what this process writes, which is right for the
+/// sync and not for a test.
+fn write_elsewhere(p: &std::path::Path, c: &str) {
+    if cfg!(unix) {
+        let mut sh = std::process::Command::new("sh");
+        let s = sh
+            .args(["-c", "printf %s \"$1\" > \"$2\"", "sh", c])
+            .arg(p)
+            .status();
+        assert!(s.unwrap().success());
+    } else {
+        fs::write(p, c).unwrap();
+    }
+}
+
+#[test]
+fn a_notice_is_faster_than_the_poll() {
+    let p = Pair::synced(
+        Options {
+            poll: Duration::from_secs(600),
+            interval: Duration::from_secs(600),
+            ..opts()
+        },
+        &[("d/a", "1")],
+    );
+    for (from, to, c) in [
+        ("vm", "host", "2"),
+        ("host", "vm", "3"),
+        ("vm", "host", "4"),
+    ] {
+        write_elsewhere(&p.path(from, "d/a"), c);
+        p.until_noticed(to, |_| {
+            fs::read_to_string(p.path(to, "d/a")).is_ok_and(|s| s == c)
+        });
+    }
+}
+
+#[test]
+fn two_edits_are_both_kept() {
+    let mut p = Pair::synced(opts(), &[("n/notes.txt", "0")]);
+    p.stop();
+    p.write("vm", "n/notes.txt", "vm");
+    p.write("host", "n/notes.txt", "host");
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!(p.read("host", "n/notes.txt"), "vm");
+    assert_eq!((s.conflict_count, s.conflicts.len()), (1, 1));
+    let c = &s.conflicts[0];
+    assert!(
+        c.starts_with("n/notes.sync-conflict-20") && c.ends_with("-host.txt"),
+        "{c}"
+    );
+    assert_eq!(p.read("vm", c), "host");
+    // gone from the list once the person has dealt with it
+    fs::remove_file(p.path("host", c)).unwrap();
+    assert_eq!(p.settle().conflict_count, 0);
+    p.same();
+}
+
+#[test]
+fn an_edit_wins_over_a_delete() {
+    let mut p = Pair::synced(opts(), &[("a", "0"), ("b", "0"), ("c", "0")]);
+    p.stop();
+    fs::remove_file(p.path("vm", "a")).unwrap();
+    p.write("host", "a", "edited");
+    fs::remove_file(p.path("host", "b")).unwrap();
+    p.write("vm", "b", "edited");
+    p.write("vm", "c", "same");
+    p.write("host", "c", "same");
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!(
+        (p.read("vm", "a"), p.read("host", "b")),
+        ("edited".into(), "edited".into())
+    );
+    assert_eq!(s.conflict_count, 0);
+}
+
+#[test]
+fn a_file_becomes_a_directory_and_back() {
+    let p = Pair::synced(
+        opts(),
+        &[("a", "0"), ("b/x", "0"), ("c", "0"), ("d/x", "0")],
+    );
+    for (side, f, d) in [("vm", "a", "b"), ("host", "c", "d")] {
+        fs::remove_file(p.path(side, f)).unwrap();
+        p.write(side, &format!("{f}/in/side"), "1");
+        fs::remove_dir_all(p.path(side, d)).unwrap();
+        p.write(side, d, "2");
+    }
+    p.settle();
+    p.same();
+    assert_eq!(
+        p.read("host", "a/in/side") + &p.read("vm", "d") + &p.read("host", "b"),
+        "122"
+    );
+}
+
+#[test]
+fn a_file_here_and_a_directory_there_stay() {
+    let mut p = Pair::new(opts());
+    p.write("host", "x", "file");
+    p.write("vm", "x/y", "dir");
+    p.start();
+    let s = p.settle();
+    assert_eq!(
+        (p.read("host", "x"), p.read("vm", "x/y")),
+        ("file".into(), "dir".into())
+    );
+    assert_eq!(s.skipped[0].0, "x");
+}
+
+#[test]
+fn left_out_names_stay() {
+    let p = Pair::synced(opts(), &[("a", "0")]);
+    p.write("vm", ".git/hooks/pre-commit", "vm");
+    p.write("vm", "sub/.GIT", "vm");
+    p.write("vm", "Node_Modules/x", "vm");
+    p.write("host", "p/.git/config", "host");
+    p.write("host", "p/file", "host");
+    p.settle();
+    assert_eq!(
+        p.tree("host")
+            .keys()
+            .filter(|k| k.to_lowercase().contains("node") || *k == ".git")
+            .count(),
+        0
+    );
+    assert!(!p.path("host", "sub/.GIT").exists());
+    assert!(p.path("vm", "p/file").exists() && !p.path("vm", "p/.git").exists());
+    // the directory goes in the VM as far as it was synced, and is not brought back
+    fs::remove_dir_all(p.path("host", "sub")).unwrap();
+    p.until("the kept one is listed", |s| {
+        s.skipped.iter().any(|(f, _)| f == "sub")
+    });
+    p.settle();
+    assert!(p.path("vm", "sub/.GIT").exists() && !p.path("host", "sub").exists());
+}
+
+#[test]
+fn a_change_of_case_is_a_rename() {
+    let p = Pair::synced(
+        opts(),
+        &[("Readme.txt", "0"), ("Dir/x", "0"), ("other.txt", "0")],
+    );
+    let list = |side: &str| p.tree(side).into_keys().collect::<Vec<_>>();
+    fs::rename(p.path("vm", "Readme.txt"), p.path("vm", "README.txt")).unwrap();
+    fs::rename(p.path("vm", "Dir"), p.path("vm", "dir")).unwrap();
+    fs::rename(p.path("host", "other.txt"), p.path("host", "Other.txt")).unwrap();
+    p.settle();
+    assert_eq!(list("host"), ["Other.txt", "README.txt", "dir", "dir/x"]);
+    assert_eq!(list("vm"), list("host"));
+}
+
+#[test]
+fn many_deletes_ask_first() {
+    let files: Vec<(String, String)> = (0..12)
+        .map(|i| (format!("d/{i:02}"), i.to_string()))
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let mut p = Pair::synced(Options { mass: 5, ..opts() }, &files);
+    p.write("host", "other", "x");
+    p.settle();
+    for side in ["vm", "host"] {
+        let far = if side == "vm" { "host" } else { "vm" };
+        fs::remove_dir_all(p.path(side, "d")).unwrap();
+        let q = p
+            .until("a question about all", |s| {
+                s.question
+                    .as_ref()
+                    .is_some_and(|q| q.on_host + q.in_vm == 12)
+            })
+            .question
+            .unwrap();
+        assert_eq!(
+            (q.on_host.max(q.in_vm), q.on_host.min(q.in_vm), q.all_gone),
+            (12, 0, false)
+        );
+        assert_eq!(
+            (q.on_host > 0, q.paths.len(), q.paths[0].as_str()),
+            (side == "vm", 12, "d/00")
+        );
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(files.iter().all(|(f, c)| p.read(far, f) == *c));
+        assert!(p
+            .handle
+            .answer("another", Answer::Apply)
+            .unwrap_err()
+            .contains(&q.id));
+        // it still asks after a restart
+        p.stop();
+        p.start();
+        assert_eq!(
+            p.until("the question again", |s| s.state == State::Paused)
+                .question
+                .unwrap()
+                .id,
+            q.id
+        );
+        p.handle.answer(&q.id, Answer::Restore).unwrap();
+        p.settle();
+        p.same();
+        assert_eq!(p.tree(side).len(), 14);
+    }
+    fs::remove_dir_all(p.path("vm", "d")).unwrap();
+    let q = p
+        .until("a question about all", |s| {
+            s.question.as_ref().is_some_and(|q| q.on_host == 12)
+        })
+        .question
+        .unwrap();
+    p.handle.answer(&q.id, Answer::Apply).unwrap();
+    p.settle();
+    p.same();
+    assert_eq!(p.tree("host").len(), 1);
+    assert_eq!(p.history("host").len(), 12);
+    assert!(p.handle.answer(&q.id, Answer::Apply).is_err());
+}
+
+#[test]
+fn an_answer_is_for_what_was_shown() {
+    let names: Vec<String> = (0..8).map(|i| format!("f{i}")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "0")).collect();
+    let p = Pair::synced(Options { mass: 3, ..opts() }, &files);
+    (0..6).for_each(|i| p.write("vm", &names[i], "rewritten"));
+    let q = p
+        .until("a question", |s| {
+            s.question.as_ref().is_some_and(|q| q.on_host == 6)
+        })
+        .question
+        .unwrap();
+    // the same paths, other contents
+    (0..6).for_each(|i| p.write("vm", &names[i], "something else"));
+    p.until("another question", |s| {
+        s.question
+            .as_ref()
+            .is_some_and(|r| r.id != q.id && r.on_host == 6)
+    });
+    assert!(p.handle.answer(&q.id, Answer::Apply).is_err());
+    assert_eq!(p.read("host", "f0"), "0");
+}
+
+#[test]
+fn few_deletes_at_a_time_add_up() {
+    let names: Vec<String> = (0..12).map(|i| format!("f{i:02}")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "0")).collect();
+    let mut p = Pair::synced(Options { mass: 5, ..opts() }, &files);
+    (0..4).for_each(|i| fs::remove_file(p.path("vm", &names[i])).unwrap());
+    p.settle();
+    assert_eq!(p.tree("host").len(), 8);
+    p.stop();
+    p.start();
+    (4..7).for_each(|i| fs::remove_file(p.path("vm", &names[i])).unwrap());
+    let q = p
+        .until("a question about three", |s| {
+            s.question.as_ref().is_some_and(|q| q.on_host == 3)
+        })
+        .question
+        .unwrap();
+    assert_eq!((q.on_host, q.lately), (3, 4));
+    assert_eq!(p.tree("host").len(), 8);
+}
+
+#[test]
+fn an_undone_delete_ends_the_question() {
+    let p = Pair::synced(
+        Options { mass: 1, ..opts() },
+        &[("a", "0"), ("b", "0"), ("c", "0"), ("d", "0")],
+    );
+    ["a", "b"]
+        .iter()
+        .for_each(|f| fs::rename(p.path("vm", f), p.dir.join(f)).unwrap());
+    p.until("a question", |s| s.state == State::Paused);
+    ["a", "b"]
+        .iter()
+        .for_each(|f| fs::rename(p.dir.join(f), p.path("vm", f)).unwrap());
+    p.settle();
+    p.same();
+    assert_eq!(p.tree("host").len(), 4);
+}
+
+#[test]
+fn a_side_that_lost_everything_asks() {
+    for side in ["vm", "host"] {
+        let p = Pair::synced(opts(), &[("a", "0"), ("d/b", "0")]);
+        fs::remove_dir_all(p.path(side, "d")).unwrap();
+        fs::remove_file(p.path(side, "a")).unwrap();
+        // the first look may still find one of them
+        let far = if side == "vm" { "host" } else { "vm" };
+        p.until("asked, or taken one by one", |s| {
+            s.state == State::Paused || p.tree(far).is_empty()
+        });
+        let s = p.handle.status();
+        assert!(s.question.is_some_and(|q| q.all_gone), "{side}");
+        assert_eq!(p.tree(far).len(), 3);
+    }
+}
+
+#[test]
+fn a_new_disk_in_the_vm_deletes_nothing() {
+    let mut p = Pair::synced(opts(), &[("a", "0"), ("d/b", "0")]);
+    p.stop();
+    fs::remove_dir_all(p.dir.join("vm")).unwrap();
+    fs::remove_dir_all(p.dir.join("private")).unwrap();
+    fs::create_dir(p.dir.join("vm")).unwrap();
+    p.start();
+    p.settle();
+    p.same();
+    assert_eq!(p.tree("vm").len(), 3);
+}
+
+/// The person made the zone's disk anew and put another version of the project on it.
+#[test]
+fn a_new_disk_with_other_contents_asks() {
+    for answer in [Answer::Apply, Answer::Restore] {
+        let mut p = Pair::synced(opts(), &[("a", "mine"), ("b", "mine"), ("same", "0")]);
+        p.stop();
+        fs::rename(p.dir.join("private"), p.dir.join("private-old")).unwrap();
+        p.write("vm", "a", "other");
+        p.write("vm", "b", "other");
+        p.write("vm", "new", "other");
+        p.start();
+        let asked = |s: &Status| s.question.is_some();
+        p.until("a question", asked);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            (p.read("host", "a"), p.tree("host").len()),
+            ("mine".into(), 3)
+        );
+        // the new disk is no less new after a restart
+        p.stop();
+        p.start();
+        let q = p.until("the question again", asked).question.unwrap();
+        assert_eq!((q.on_host, q.conflicts, q.in_vm), (2, 2, 0));
+        assert!(q.new_in_vm && !q.all_gone);
+        p.handle.answer(&q.id, answer).unwrap();
+        let s = p.settle();
+        p.same();
+        let (first, copies) = match answer {
+            Answer::Apply => ("other", 2),
+            Answer::Restore => ("mine", 0),
+        };
+        assert_eq!(
+            (p.read("host", "a").as_str(), s.conflict_count),
+            (first, copies)
+        );
+        assert_eq!(p.read("host", "new"), "other");
+        if answer == Answer::Apply {
+            assert_eq!(p.read("vm", &s.conflicts[0]), "mine");
+        } else {
+            assert_eq!(p.history("vm"), ["other", "other"]);
+        }
+        // from here on it is a folder like any other
+        p.write("host", "b", "1");
+        p.write("vm", "b", "2");
+        let s = p.settle();
+        assert_eq!((s.question, s.conflict_count), (None, copies + 1));
+    }
+}
+
+#[test]
+fn many_conflicts_ask() {
+    let mut p = Pair::new(Options { mass: 5, ..opts() });
+    for i in 0..6 {
+        p.write("host", &format!("{i}"), "mine");
+        p.write("vm", &format!("{i}"), "other");
+    }
+    p.start();
+    let q = p.until("a question", |s| s.question.is_some()).question;
+    let q = q.unwrap();
+    assert_eq!((q.on_host, q.conflicts, q.new_in_vm), (6, 6, false));
+    assert_eq!(p.tree("host").len(), 6);
+    p.handle.answer(&q.id, Answer::Apply).unwrap();
+    assert_eq!(p.settle().conflict_count, 6);
+    p.same();
+}
+
+#[test]
+fn a_host_folder_that_is_gone_is_not_an_empty_one() {
+    let mut p = Pair::synced(opts(), &[("a", "0"), ("d/b", "0")]);
+    let away = p.dir.join("away");
+    // Windows does not let go of a folder that is held open
+    if fs::rename(p.dir.join("host"), &away).is_ok() {
+        p.until("failed", |s| {
+            s.state == State::Failed && s.error.as_ref().unwrap().contains("gone")
+        });
+        // an empty one in its place is another folder
+        fs::create_dir(p.dir.join("host")).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(p.tree("vm").len(), 3);
+        assert_eq!(p.handle.status().state, State::Failed);
+        fs::remove_dir(p.dir.join("host")).unwrap();
+        p.stop();
+    } else {
+        p.stop();
+        fs::rename(p.dir.join("host"), &away).unwrap();
+    }
+    let e = Folder::open(&p.dir.join("host"), &p.dir.join("state"), opts())
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("is gone"), "{e}");
+    assert!(!p.dir.join("host").exists());
+    fs::rename(&away, p.dir.join("host")).unwrap();
+    p.start();
+    p.settle();
+    p.same();
+}
+
+#[test]
+fn a_lost_record_loses_no_file() {
+    let mut p = Pair::synced(opts(), &[("a", "0"), ("b", "0"), ("c", "0")]);
+    p.stop();
+    fs::write(p.dir.join("state/base"), "nonsense\n").unwrap();
+    p.write("host", "a", "host");
+    p.write("vm", "a", "vm");
+    fs::remove_file(p.path("vm", "b")).unwrap();
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert!(s.error.unwrap().contains("compared anew"));
+    assert_eq!(
+        (p.read("host", "a"), p.read("vm", "b"), s.conflict_count),
+        ("vm".into(), "0".into(), 1)
+    );
+}
+
+/// As after a kill between "the file is there" and "it is noted": there is no version both had, so
+/// an edit made then cannot be told from two edits.
+#[test]
+fn an_edit_before_the_first_note_keeps_both() {
+    let mut p = Pair::new(opts());
+    p.write("host", "a", "edited");
+    p.write("vm", "a", "0");
+    p.start();
+    let s = p.settle();
+    p.same();
+    assert_eq!((p.read("host", "a"), s.conflict_count), ("0".into(), 1));
+    assert_eq!(p.read("vm", &s.conflicts[0]), "edited");
+}
+
+#[test]
+fn a_flood_in_the_vm_pushes_out_no_version_of_the_persons() {
+    let mut p = Pair::new(Options {
+        history_max: 1 << 20,
+        ..opts()
+    });
+    let mine = |i: usize| format!("mine {i} ").repeat(3000);
+    (0..10).for_each(|i| p.write("host", &format!("m/{i}"), &mine(i)));
+    p.start();
+    p.settle();
+    // the zone writes over all of them, and then more and more
+    (0..10).for_each(|i| p.write("vm", &format!("m/{i}"), "zone"));
+    p.settle();
+    for round in 0..15 {
+        (0..4).for_each(|i| p.write("vm", &format!("f/{i}"), &format!("{round}").repeat(50_000)));
+        assert_eq!(p.settle().question, None);
+    }
+    let kept = p.history("host");
+    assert!((0..10).all(|i| kept.contains(&mine(i))));
+    let zones = kept
+        .iter()
+        .filter(|c| c.starts_with('1') && c.len() > 50_000)
+        .count();
+    assert!((1..30).contains(&zones), "{zones}");
+    assert!(kept.iter().map(String::len).sum::<usize>() < 1 << 20);
+    assert!((500_000..=1 << 20).contains(&p.handle.status().history));
+}
+
+#[test]
+fn a_history_full_of_the_persons_versions_asks() {
+    let mut p = Pair::new(Options {
+        history_max: 100_000,
+        ..opts()
+    });
+    for i in 0..6 {
+        p.write("host", &format!("{i}"), &format!("{i}").repeat(30_000));
+    }
+    p.write("host", "small", "s");
+    p.start();
+    p.settle();
+    (0..2).for_each(|i| p.write("vm", &format!("{i}"), "zone"));
+    assert_eq!(p.settle().question, None);
+    (2..4).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    let full = |s: &Status| {
+        s.question
+            .as_ref()
+            .is_some_and(|q| q.on_host == 2 || q.history_full)
+    };
+    let q = p.until("a question", full).question.unwrap();
+    assert!(q.history_full && !q.all_gone);
+    assert_eq!(p.read("host", "3").len(), 30_000);
+    p.stop();
+    p.start();
+    let q = p
+        .until("the question again", |s| s.question.is_some())
+        .question
+        .unwrap();
+    p.handle.answer(&q.id, Answer::Restore).unwrap();
+    p.settle();
+    p.same();
+    assert_eq!(p.read("vm", "3").len(), 30_000);
+    assert!(p.history("host").contains(&"0".repeat(30_000)));
+    // the person lets the oldest go
+    (2..4).for_each(|i| fs::remove_file(p.path("vm", &format!("{i}"))).unwrap());
+    let q = p
+        .until("a question", |s| {
+            s.question.as_ref().is_some_and(|q| q.on_host == 2)
+        })
+        .question
+        .unwrap();
+    p.handle.answer(&q.id, Answer::Apply).unwrap();
+    assert_eq!(p.settle().question, None);
+    p.same();
+    let kept = p.history("host");
+    assert!(kept.contains(&"3".repeat(30_000)));
+    assert!(kept.iter().map(String::len).sum::<usize>() <= 100_000);
+}
+
+/// While only contents change, only the changed files are compared.
+#[test]
+fn edits_between_other_changes() {
+    let p = Pair::synced(
+        opts(),
+        &[("a", "0"), ("b", "0"), ("d/c", "0"), ("d/e", "0")],
+    );
+    p.write("vm", ".git/x", "stays");
+    // elsewhere the two spellings are one file
+    let spellings = cfg!(target_os = "linux");
+    for i in 1..12 {
+        let twice = spellings && i % 4 == 2;
+        let v = i.to_string();
+        p.write("vm", "a", &v);
+        p.write("host", "d/c", &v);
+        match i % 4 {
+            0 => p.write("host", &format!("new{i}"), &v),
+            1 => p.write("vm", &format!("n/new{i}"), &v),
+            _ if !spellings => {}
+            2 => p.write("vm", "d/C", "another spelling"),
+            _ => fs::remove_file(p.path("vm", "d/C")).unwrap(),
+        }
+        if i % 3 == 0 {
+            p.write("host", "b", &format!("host {v}"));
+            p.write("vm", "b", &format!("vm {v}"));
+        }
+        let s = p.settle();
+        assert_eq!(
+            (p.read("host", "a"), p.read("vm", "d/c")),
+            (v.clone(), if twice { (i - 1).to_string() } else { v }),
+            "{i}"
+        );
+        assert_eq!(p.read("host", "b"), p.read("vm", "b"));
+        assert_eq!(s.conflict_count, i / 3, "{:?}", s.conflicts);
+        assert_eq!(
+            s.skipped_count,
+            if twice { 2 } else { 0 },
+            "{:?}",
+            s.skipped
+        );
+    }
+}
+
+#[test]
+fn two_processes_and_overlapping_folders_are_refused() {
+    let p = Pair::synced(opts(), &[("a", "0")]);
+    let open = |h: &str, s: &str| {
+        Folder::open(&p.dir.join(h), &p.dir.join(s), opts())
+            .err()
+            .map(|e| e.to_string())
+    };
+    assert!(open("host", "state").unwrap().contains("another process"));
+    assert!(open("other", "other/state").unwrap().contains("overlap"));
+    assert!(open("s2/files", "s2").unwrap().contains("overlap"));
+}
+
+#[test]
+fn a_cut_link_leaves_no_half_file() {
+    let mut p = Pair::new(Options {
+        retry: Duration::from_millis(5),
+        ..opts()
+    });
+    let text = |i: usize| format!("{i}").repeat(20_000 + i * 1000);
+    for i in 0..20 {
+        p.write("host", &format!("h/{i}"), &text(i));
+        p.write("vm", &format!("v/{i}"), &text(i));
+    }
+    p.write("host", "both", "host");
+    p.write("vm", "both", "vm");
+    // each link lives a little longer than the one before
+    p.life.store(100, Ordering::SeqCst);
+    p.start();
+    for i in 1..60 {
+        p.life.store(100 + i * i * 400, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(15));
+        for side in ["host", "vm"] {
+            for (f, c) in p.tree(side) {
+                if let Some((d, n)) = f
+                    .split_once('/')
+                    .filter(|(d, n)| d.len() == 1 && n.parse::<usize>().is_ok())
+                {
+                    // read while it may be on its way away: whole, or not there
+                    assert!(
+                        c.is_empty() || c == text(n.parse().unwrap()),
+                        "{side}/{d}/{n} has {} bytes",
+                        c.len()
+                    );
+                }
+            }
+        }
+    }
+    p.life.store(u64::MAX, Ordering::SeqCst);
+    let s = p.settle();
+    p.same();
+    assert_eq!(p.tree("host").len(), 44, "{:?}", p.tree("host").keys());
+    assert_eq!(s.conflict_count, 1);
+}
+
+#[test]
+fn what_a_killed_run_left_is_cleared_up() {
+    let mut p = Pair::synced(opts(), &[("a", "0")]);
+    p.stop();
+    for side in ["host", "vm"] {
+        p.write(side, "d/.sekimore-sync-tmp-1", "half a fi");
+        p.write(side, "d/.sekimore-sync-old-1", "an old version");
+        p.write(side, "d/x", "0");
+    }
+    p.start();
+    p.settle();
+    p.same();
+    assert_eq!(
+        p.tree("host").into_keys().collect::<Vec<_>>(),
+        ["a", "d", "d/x"]
+    );
+    assert_eq!(
+        (p.history("host"), p.history("vm")),
+        (
+            vec!["an old version".to_owned()],
+            vec!["an old version".to_owned()]
+        )
+    );
+}
+
+#[test]
+fn a_file_being_written_waits() {
+    let p = Pair::synced(
+        Options {
+            quiet: Duration::from_millis(500),
+            ..opts()
+        },
+        &[("a", "0")],
+    );
+    let mut text = String::new();
+    for i in 0..20 {
+        text += &i.to_string();
+        p.write("vm", "log", &text);
+        p.handle.wake();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!p.path("host", "log").exists(), "after {i}");
+    }
+    p.settle();
+    assert_eq!(p.read("host", "log"), text);
+}
+
+#[test]
+fn a_file_that_is_too_large_stays() {
+    let mut p = Pair::new(Options {
+        max_file: 1000,
+        ..opts()
+    });
+    p.write("vm", "big", &"x".repeat(1001));
+    p.write("host", "big2", &"x".repeat(1001));
+    p.write("vm", "fits", &"x".repeat(1000));
+    p.start();
+    let s = p.settle();
+    assert_eq!(
+        p.tree("host").into_keys().collect::<Vec<_>>(),
+        ["big2", "fits"]
+    );
+    assert_eq!(
+        s.skipped,
+        [
+            ("big".into(), "too-large".into()),
+            ("big2".into(), "too-large".into())
+        ]
+    );
+}
+
+#[test]
+fn too_many_files_stop_it() {
+    let mut p = Pair::new(Options {
+        max_entries: 10,
+        ..opts()
+    });
+    (0..11).for_each(|i| p.write("vm", &i.to_string(), "x"));
+    p.write("host", "a", "x");
+    p.start();
+    p.until("failed", |s| {
+        s.state == State::Failed && s.error.as_ref().unwrap().contains("more than 10 files")
+    });
+    assert_eq!(p.tree("host").len(), 1);
+    fs::remove_file(p.path("vm", "3")).unwrap();
+    fs::remove_file(p.path("vm", "4")).unwrap();
+    p.settle();
+    p.same();
+}
+
+#[test]
+fn a_nearly_full_host_disk_takes_nothing() {
+    let mut p = Pair::new(Options {
+        reserve: u64::MAX / 2,
+        ..opts()
+    });
+    p.write("vm", "a", "x");
+    p.write("host", "b", "x");
+    p.start();
+    let s = p.until("told", |s| s.error.is_some() && s.skipped_count == 1);
+    assert!(s.error.unwrap().contains("nearly full"));
+    assert_eq!((s.state, s.skipped[0].0.as_str()), (State::Syncing, "a"));
+    p.until("the other way", |_| p.path("vm", "b").exists());
+    assert!(!p.path("host", "a").exists());
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn mode(p: &Pair, side: &str, f: &str) -> u32 {
+        fs::metadata(p.path(side, f)).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn chmod(p: &Pair, side: &str, f: &str, m: u32) {
+        fs::set_permissions(p.path(side, f), fs::Permissions::from_mode(m)).unwrap();
+    }
+
+    #[test]
+    fn of_the_mode_only_the_executable_bit_goes_over() {
+        let p = Pair::synced(opts(), &[("a", "0"), ("secret", "0")]);
+        chmod(&p, "vm", "a", 0o4755);
+        chmod(&p, "host", "secret", 0o600);
+        p.settle();
+        assert_eq!(
+            mode(&p, "host", "a") & 0o7111,
+            0o111 & mode(&p, "host", "a") | 0o100
+        );
+        p.write("vm", "secret", "1");
+        p.settle();
+        assert_eq!(
+            (
+                p.read("host", "secret").as_str(),
+                mode(&p, "host", "secret")
+            ),
+            ("1", 0o600)
+        );
+    }
+
+    #[test]
+    fn a_host_without_the_bit_keeps_the_vms() {
+        let p = Pair::synced(
+            Options {
+                exec: false,
+                ..opts()
+            },
+            &[("a", "0")],
+        );
+        chmod(&p, "vm", "a", 0o755);
+        p.settle();
+        assert_eq!(mode(&p, "vm", "a"), 0o755);
+        p.write("vm", "a", "1");
+        p.settle();
+        assert_eq!(
+            (p.read("host", "a").as_str(), mode(&p, "vm", "a")),
+            ("1", 0o755)
+        );
+        p.write("host", "a", "1");
+        p.settle();
+        assert_eq!(mode(&p, "vm", "a"), 0o755);
+    }
+
+    #[test]
+    fn links_and_special_files_stay_and_are_listed() {
+        let mut p = Pair::new(opts());
+        let canary = p.dir.join("canary");
+        fs::create_dir(&canary).unwrap();
+        fs::write(canary.join("secret"), "s").unwrap();
+        for side in ["host", "vm"] {
+            symlink(&canary, p.path(side, &format!("{side}-dir"))).unwrap();
+            symlink(canary.join("secret"), p.path(side, &format!("{side}-file"))).unwrap();
+            symlink(".", p.path(side, &format!("{side}-loop"))).unwrap();
+            let fifo = p.path(side, &format!("{side}-fifo"));
+            assert!(std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .unwrap()
+                .success());
+            std::os::unix::net::UnixListener::bind(p.path(side, &format!("{side}-sock"))).unwrap();
+        }
+        // where the host has a link, the VM has a directory
+        p.write("vm", "host-dir/x", "through the link?");
+        p.write("vm", "host-file", "through the link?");
+        p.write("vm", "ok", "1");
+        p.start();
+        let s = p.settle();
+        assert_eq!(p.read("host", "ok"), "1");
+        assert_eq!(common::tree(&canary).len(), 1);
+        assert_eq!(fs::read_to_string(canary.join("secret")).unwrap(), "s");
+        assert!(fs::symlink_metadata(p.path("host", "host-file"))
+            .unwrap()
+            .is_symlink());
+        assert_eq!(s.skipped_count, 10, "{:?}", s.skipped);
+        assert_eq!(p.tree("host").len(), 6);
+    }
+
+    #[test]
+    fn a_synced_file_that_becomes_a_link_deletes_nothing() {
+        let p = Pair::synced(opts(), &[("a", "0"), ("d/x", "0"), ("b", "0")]);
+        fs::remove_file(p.path("vm", "a")).unwrap();
+        symlink("/etc/passwd", p.path("vm", "a")).unwrap();
+        fs::remove_dir_all(p.path("vm", "d")).unwrap();
+        symlink("/etc", p.path("vm", "d")).unwrap();
+        let s = p.until("listed", |s| s.skipped_count == 2);
+        assert_eq!(s.skipped[0], ("a".into(), "a link on the VM".into()));
+        p.settle();
+        assert_eq!(
+            (p.read("host", "a"), p.read("host", "d/x")),
+            ("0".into(), "0".into())
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_deleted() {
+        let p = Pair::synced(opts(), &[("d/x", "0"), ("a", "0"), ("b", "0")]);
+        if fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0) {
+            return; // root reads everything
+        }
+        chmod(&p, "vm", "d", 0);
+        chmod(&p, "vm", "a", 0);
+        p.until("listed", |s| s.skipped_count == 2);
+        p.settle();
+        assert_eq!(p.tree("host").len(), 4);
+        chmod(&p, "vm", "d", 0o755);
+        chmod(&p, "vm", "a", 0o644);
+        p.settle();
+        p.same();
+    }
+}
+
+/// Junctions are the links anybody may make on Windows.
+#[cfg(windows)]
+#[test]
+fn a_junction_is_a_link() {
+    let mut p = Pair::new(opts());
+    let canary = p.dir.join("canary");
+    fs::create_dir(&canary).unwrap();
+    fs::write(canary.join("secret"), "s").unwrap();
+    common::junction(&canary, &p.path("host", "j"));
+    common::junction(&canary, &p.path("vm", "k"));
+    p.write("vm", "j/x", "through the link?");
+    p.write("host", "k/x", "through the link?");
+    p.write("vm", "ok", "1");
+    p.start();
+    let s = p.settle();
+    assert_eq!(p.read("host", "ok"), "1");
+    assert_eq!(
+        common::tree(&canary).into_iter().collect::<Vec<_>>(),
+        [("secret".into(), "s".into())]
+    );
+    assert!(!p.path("vm", "j/secret").exists() && !p.path("host", "k/secret").exists());
+    assert_eq!(s.skipped_count, 2, "{:?}", s.skipped);
+}

@@ -258,6 +258,13 @@ fn a_shell_has_its_size_ctrl_c_the_exit_code_and_a_harmless_output() {
     assert!(!t.at_rest());
     t.send("exit 9\r");
     assert_eq!(t.exit_code(10), Some(9));
+    // whose shell it was is said by the host
+    let seen = t.seen();
+    assert!(
+        seen.contains("sekimore-vm: a shell in sandbox\r\n"),
+        "{seen:?}"
+    );
+    see(&t, "sekimore-vm: the shell in sandbox ended");
     see(&t, "\x1b[?1003l");
     assert!(!t.seen().contains("\x1b]"), "{:?}", t.seen());
     assert!(t.at_rest());
@@ -369,6 +376,54 @@ fn a_shell_cut_off_leaves_the_terminal_as_it_was() {
     assert!(t.seen().contains("\x1b[?1049l"));
     assert_eq!(t.exit_code(10), Some(125));
     assert!(t.at_rest());
+}
+
+/// One byte a second is not an answer: the end comes after 15 s in all, not 15 s after each byte.
+#[test]
+fn a_zone_that_answers_slowly_does_not_hold_the_daemon() {
+    let h = Home::with("slow", |mut c: UnixStream| {
+        let _ = c.write_all(b"f\0\0\x01\0");
+        while c.write_all(b"a").is_ok() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let t = Instant::now();
+    let o = h.run(&["exec", "sandbox", "--", "true"], b"");
+    assert_eq!(o.status.code(), Some(125));
+    assert!(
+        text(&o.stderr).contains("does not answer"),
+        "{}",
+        text(&o.stderr)
+    );
+    let s = t.elapsed().as_secs();
+    assert!((14..20).contains(&s), "{s} s");
+}
+
+#[test]
+fn arguments_arrive_as_given_up_to_a_length_that_is_named() {
+    let h = Home::agent("args");
+    let long = "x".repeat(100_000);
+    let args = ["a\nb", "-n", "--", "", "$HOME *", "\"q\\", &long];
+    let o = h.run(
+        &[&["exec", "sandbox", "printf", "%s|"][..], &args].concat(),
+        b"",
+    );
+    assert_eq!(text(&o.stdout), args.join("|") + "|");
+    // many short ones, each a character that JSON writes as six
+    let odd = vec!["\u{1}".repeat(1000); 100];
+    let odd: Vec<&str> = odd.iter().map(String::as_str).collect();
+    let o = h.run(
+        &[&["exec", "sandbox", "printf", "%s"][..], &odd].concat(),
+        b"",
+    );
+    assert_eq!(o.stdout.len(), 100_000, "{}", text(&o.stderr));
+    let o = h.run(&["exec", "sandbox", "echo", &long, &long], b"");
+    assert_eq!(o.status.code(), Some(125));
+    let e = text(&o.stderr);
+    assert!(
+        e.contains("the command and its arguments are 200") && e.contains("131072 at most"),
+        "{e}"
+    );
 }
 
 #[test]

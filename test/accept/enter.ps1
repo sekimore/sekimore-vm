@@ -26,12 +26,14 @@ function Push-Agent([string]$sock) {
 # Enter-Rows: crates\cli\tests\live.rs runs the CLI under test against the running VMs, shell in a
 # pseudo console, and prints the rows
 function Enter-Rows {
-  $want = @('exec.sandbox', 'exec.trusted', 'exec.bytes', 'exec.arguments', 'exec.codes', 'exec.root', 'exec.killed', 'way-in', 'shell', 'shell.closed', 'time')
+  $want = @('exec.sandbox', 'exec.trusted', 'exec.bytes', 'exec.arguments', 'exec.codes', 'exec.root', 'exec.killed', 'way-in', 'shell', 'shell.closed', 'shell.paste', 'time')
   $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
   $o = 'no cargo.exe to build the test with'
   if ($cargo) {
     # a debug build: the running daemon holds target\release\sekimore-vm.exe
     $env:SEKIMORE_VM_EXE = $SekimoreVm
+    # the control of enter.way-in: the VM's own sockets and processes of it
+    $env:SVM_VM_SEES = (Ex 'zone' "grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'").Out
     Push-Location $Repo
     try { $r = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture') } finally { Pop-Location; $env:SEKIMORE_VM_EXE = $null }
     $o = $r.Out
@@ -43,4 +45,22 @@ function Enter-Rows {
   foreach ($k in @($want | Where-Object { $seen -notcontains $_ })) {
     Row "enter.$k" 'FAIL' "not checked: $(Oneline $o.Substring([Math]::Max(0, $o.Length - 400)))"
   }
+}
+# Enter-Open, Enter-Closed: a session that runs while 'down' does, of a command that ignores the hang-up
+# and the TERM. Enter-Closed <what down printed>. 'down' gives the VMs 60 s, then stops them by force
+function Enter-Open {
+  $script:DownExec = Start-Process -FilePath $SekimoreVm -ArgumentList 'exec sandbox -- sh -c "trap : HUP INT TERM; echo in; while :; do sleep 1; done"' -NoNewWindow -PassThru `
+    -RedirectStandardOutput (Join-Path $ResDir 'enter-down.out') -RedirectStandardError (Join-Path $ResDir 'enter-down.err')
+  $null = $script:DownExec.Handle  # keeps the exit code readable after the process ends
+  Start-Sleep -Seconds 5
+  $script:DownExecRan = -not $script:DownExec.HasExited -and "$(Get-Content -Raw (Join-Path $ResDir 'enter-down.out'))".Trim() -eq 'in'
+  $script:DownExecAt = Get-Date
+}
+function Enter-Closed([string]$Printed) {
+  $took = [int]((Get-Date) - $script:DownExecAt).TotalSeconds
+  $ended = $script:DownExec.WaitForExit(15000)
+  if (-not $ended) { $script:DownExec.Kill() }
+  $code = if ($ended) { $script:DownExec.ExitCode } else { 'none' }
+  $says = "$(Get-Content -Raw (Join-Path $ResDir 'enter-down.err'))".Trim()
+  Row 'enter.down' $(if ($script:DownExecRan -and $code -eq 125 -and $says -and $took -lt 60 -and $Printed -notmatch 'by force') { 'PASS' } else { 'FAIL' }) "exec ran in sandbox before down: $($script:DownExecRan); it ended with $code (want 125) and says: $says; the VMs were off after $took s (want under 60), down: $(Oneline $Printed)"
 }

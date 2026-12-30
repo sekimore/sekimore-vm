@@ -1,6 +1,6 @@
 name: mac-accept
 
-# Runs test/accept/accept.sh on the maintainer's own Mac (self-hosted runner, see
+# Runs test/accept/accept.sh (or accept-gw.sh, slice 2) on the maintainer's own Mac (self-hosted runner, see
 # test/accept/README.md). Manual only: never add pull_request, pull_request_target, push or
 # schedule here, or anyone's code could run on that machine.
 on:
@@ -8,6 +8,10 @@ on:
     inputs:
       reprovision:
         description: "Redo the two disks (accept.sh --reprovision)"
+        type: boolean
+        default: false
+      gw_image:
+        description: "Slice 2 instead: the gw and zone VM images and their rows (accept-gw.sh, Issue #79)"
         type: boolean
         default: false
 
@@ -25,6 +29,7 @@ jobs:
     timeout-minutes: 90
     env:
       REPROVISION: ${{ inputs.reprovision }}
+      GW_IMAGE: ${{ inputs.gw_image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,21 +39,23 @@ jobs:
       # The console carries the Mac's addresses and home path; only summary.md is masked. So the
       # console goes to a file next to the results, which stay in the workspace on the machine
       # until the next checkout cleans them. Only summary.md reaches the job log and the artifact.
-      - name: Run accept.sh
+      - name: Run accept.sh or accept-gw.sh
         shell: bash
         run: |
           set -u
           results=$GITHUB_WORKSPACE/test/accept/results
           mkdir -p "$results"
-          # the input arrives as an env var only and is compared with a fixed value
-          args=()
+          # the inputs arrive as env vars only and are compared with fixed values
+          file=accept.sh args=()
+          # slice 2 makes its disks anew each time and leaves none on the machine
+          if [ "$GW_IMAGE" = true ]; then file=accept-gw.sh args=(--remove-disks); fi
           if [ "$REPROVISION" = true ]; then args+=(--reprovision); fi
           # accept.sh fetches the pinned vfkit. While third_party/vfkit/pin.json has no build: the
           # runner's Homebrew vfkit, which accept.sh reports as vfkit.pin INFO.
           if ! grep -q '"artifacts"' third_party/vfkit/pin.json; then export VFKIT=/opt/homebrew/bin/vfkit; fi
           rc=0
-          bash test/accept/accept.sh ${args[@]+"${args[@]}"} </dev/null >"$results/console.log" 2>&1 || rc=$?
-          echo "accept.sh exited $rc; its console is in test/accept/results/console.log on the machine"
+          bash "test/accept/$file" ${args[@]+"${args[@]}"} </dev/null >"$results/console.log" 2>&1 || rc=$?
+          echo "$file exited $rc; its console is in test/accept/results/console.log on the machine"
           exit $rc
 
       - name: Pick summary.md

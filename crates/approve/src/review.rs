@@ -1,0 +1,340 @@
+//! What a person reads before saying yes. Text from the file is made safe: nothing in it can
+//! move the cursor, hide a line or pass for another letter.
+
+use std::fmt::Write;
+
+use crate::{Change, Checked, Cut, NOT_YET};
+
+/// Printable ASCII as it is, anything else by its number. A name that looks like another one
+/// with a letter of another alphabet shows as such.
+pub fn safe(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c == ' ' || c.is_ascii_graphic() {
+            out.push(c);
+        } else {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        }
+    }
+    out
+}
+
+/// The line of the file an entry is in, in the section its key belongs to.
+struct Lines<'a>(Vec<(usize, &'a str)>);
+
+impl<'a> Lines<'a> {
+    fn of(text: &'a str) -> Lines<'a> {
+        Lines(
+            text.lines()
+                .enumerate()
+                .map(|(i, l)| (i + 1, l.split(" #").next().unwrap_or(l)))
+                .filter(|(_, l)| !l.trim_start().starts_with('#'))
+                .collect(),
+        )
+    }
+
+    /// A word of its own: `pypi.org` is not in `x.pypi.org`, `.pypi.org` or `pypi.org:22`.
+    fn has(line: &str, word: &str) -> bool {
+        let part = |c: char| c.is_ascii_alphanumeric() || "-._:*".contains(c);
+        let line = line.to_ascii_lowercase();
+        line.match_indices(word).any(|(i, w)| {
+            !line[..i].ends_with(part) && {
+                // a colon ends a key; with more after it it is a port's
+                let after = &line[i + w.len()..];
+                match after.strip_prefix(':') {
+                    Some(port) => !port.starts_with(part),
+                    None => !after.starts_with(part),
+                }
+            }
+        })
+    }
+
+    fn find(&self, key: &str, entry: &str) -> Option<usize> {
+        let (top, sub) = key
+            .split_once('.')
+            .map_or((key, None), |(t, s)| (t, Some(s)));
+        // from the top-level key to the next one, then from the key below it
+        let is_top = |l: &str| !l.starts_with([' ', '\t', '-']) && l.contains(':');
+        let start = self
+            .0
+            .iter()
+            .position(|(_, l)| is_top(l) && Self::has(l, top))?;
+        let len = self.0[start + 1..]
+            .iter()
+            .position(|(_, l)| is_top(l))
+            .map_or(self.0.len() - start, |n| n + 1);
+        let mut part = &self.0[start..start + len];
+        if let Some(s) = sub {
+            let from = part.iter().position(|(_, l)| Self::has(l, s))?;
+            part = &part[from..];
+        }
+        let word = entry.to_ascii_lowercase();
+        part.iter()
+            .find(|(_, l)| Self::has(l, &word) || Self::has(l, &format!("*{word}")))
+            .map(|(n, _)| *n)
+    }
+}
+
+/// The gateway's message with the line of the entry it quotes, if it has none itself.
+fn error_line(text: &str, e: &str) -> String {
+    let safe_e = safe(e);
+    if e.contains("at line ") {
+        return safe_e;
+    }
+    let mut parts = e.split('"');
+    let (before, Some(entry)) = (parts.next().unwrap_or(""), parts.next()) else {
+        return safe_e;
+    };
+    let key = [
+        "trusted.add",
+        "trusted.remove",
+        "allow_domains",
+        "allow_tcp",
+    ]
+    .into_iter()
+    .find(|k| before.contains(k));
+    let lines = Lines::of(text);
+    match key.and_then(|k| lines.find(k, entry)) {
+        Some(n) => format!("line {n}: {safe_e}"),
+        None => safe_e,
+    }
+}
+
+fn zones(key: &str) -> &'static str {
+    if key.starts_with("trusted.") {
+        "trusted"
+    } else {
+        "both zones"
+    }
+}
+
+/// `.example` is every name under it, and it.
+fn is_wildcard(entry: &str) -> bool {
+    entry.starts_with(['.', '*'])
+}
+
+fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool) {
+    let at = match (added, lines.find(&c.key, &c.entry)) {
+        (true, Some(n)) => format!("line {n}"),
+        (true, None) => "new".into(),
+        (false, _) => "no longer in the file".into(),
+    };
+    let _ = writeln!(
+        out,
+        "  {:<10}  {:<14} {}{}  ({at})",
+        zones(&c.key),
+        safe(&c.key),
+        safe(&c.entry),
+        if is_wildcard(&c.entry) {
+            " and everything under it"
+        } else {
+            ""
+        }
+    );
+}
+
+fn cut(out: &mut String, c: &Cut) {
+    let mut by = c.by.iter().map(|b| safe(b)).collect::<Vec<_>>().join(", ");
+    if c.by_count > c.by.len() {
+        let _ = write!(by, " and {} more", c.by_count - c.by.len());
+    }
+    let how = if c.whole { "stays closed" } else { "in part" };
+    let _ = writeln!(out, "  {} {}: {how}, by {by}", safe(&c.key), safe(&c.entry));
+}
+
+/// What a person is shown.
+#[derive(Debug)]
+pub struct Review {
+    pub text: String,
+    /// What opens in numbers, to stand directly before the question: the text may be longer than
+    /// the screen, and one line in it may be the one that matters.
+    pub count: String,
+}
+
+/// The review: every line that opens or closes something, what is cut off, and the keys that do
+/// nothing. `Err` when the gateway refuses the file: why, line by line.
+pub fn review(config: &[u8], c: &Checked, others: &[String]) -> Result<Review, String> {
+    let text = String::from_utf8_lossy(config);
+    if !c.ok {
+        let mut e: Vec<String> = c.errors.iter().map(|e| error_line(&text, e)).collect();
+        if e.is_empty() {
+            e.push("refused without a reason".into());
+        }
+        return Err(e.join("\n"));
+    }
+    let Some(ch) = &c.changes else {
+        return Err("the gateway did not say what changes".into());
+    };
+    let lines = Lines::of(&text);
+    let mut out = String::new();
+    if let Some(e) = &c.approved_error {
+        let _ = writeln!(
+            out,
+            "the version approved before does not read any more, so all of it is new: {}",
+            safe(e)
+        );
+    }
+    for (title, effect) in [("opens", "opens"), ("closes", "closes")] {
+        let of = |v: &[Change]| -> Vec<Change> {
+            v.iter().filter(|c| c.effect == effect).cloned().collect()
+        };
+        let (added, removed) = (of(&ch.added), of(&ch.removed));
+        if added.is_empty() && removed.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "{title}:");
+        added.iter().for_each(|c| change(&mut out, &lines, c, true));
+        removed
+            .iter()
+            .for_each(|c| change(&mut out, &lines, c, false));
+    }
+    let opening = |v: &[Change]| v.iter().filter(|c| c.effect == "opens").count();
+    let (new, gone) = (opening(&ch.added), opening(&ch.removed));
+    let wild = ch
+        .added
+        .iter()
+        .chain(&ch.removed)
+        .filter(|c| c.effect == "opens" && is_wildcard(&c.entry))
+        .count();
+    let mut count = format!("opens {} (wildcards {wild})", new + gone);
+    if gone > 0 {
+        let _ = write!(count, ": {new} by new lines, {gone} by lines taken out");
+    }
+    if ch.opens && new + gone == 0 {
+        count = "opens something, and the gateway did not say by which line".into();
+    }
+    let rest: Vec<&Change> = ch
+        .added
+        .iter()
+        .chain(&ch.removed)
+        .filter(|c| c.effect != "opens" && c.effect != "closes")
+        .collect();
+    if !rest.is_empty() {
+        out.push_str("changes nothing now:\n");
+        for c in rest {
+            let how = if ch.added.iter().any(|a| std::ptr::eq(a, c)) {
+                "added"
+            } else {
+                "removed"
+            };
+            let _ = writeln!(out, "  {} {}  ({how})", safe(&c.key), safe(&c.entry));
+        }
+    }
+    for (title, v) in [
+        ("cut off by your ceiling:", &c.over_ceiling),
+        (
+            "held back in trusted by your settings (opens when you drop that):",
+            &c.held_back,
+        ),
+    ] {
+        if let Some(v) = v.as_ref().filter(|v| !v.is_empty()) {
+            let _ = writeln!(out, "{title}");
+            v.iter().for_each(|c| cut(&mut out, c));
+        }
+    }
+    if ch.added.is_empty() && ch.removed.is_empty() {
+        out.push_str("no rule changes against what was approved\n");
+    }
+    if !others.is_empty() {
+        out.push_str("not supported yet, has no effect:\n");
+        for k in others {
+            let what = NOT_YET.iter().find(|(n, _)| n == k).map_or("", |(_, w)| *w);
+            let _ = writeln!(
+                out,
+                "  {}{}{what}",
+                safe(k),
+                if what.is_empty() { "" } else { ": " }
+            );
+        }
+    }
+    Ok(Review { text: out, count })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_in_the_file_reaches_the_terminal_as_it_is() {
+        assert_eq!(
+            safe("a\u{1b}[2K\rb\u{202e}\u{430}\n"),
+            "a\\u{1b}[2K\\u{d}b\\u{202e}\\u{430}\\u{a}"
+        );
+    }
+
+    const FILE: &str = "# pypi.org is a comment\nallow_domains:\n  - x.pypi.org\n  - pypi.org  # here\n  - \"*.git.example\"\nallow_tcp: [\"git.example:22\"]\ntrusted:\n  add:\n    - deploy.example\n  remove: [pypi.org]\n";
+
+    #[test]
+    fn an_entry_is_found_in_the_section_of_its_key() {
+        let l = Lines::of(FILE);
+        for (k, e, n) in [
+            ("allow_domains", "pypi.org", Some(4)),
+            ("allow_domains", ".git.example", Some(5)),
+            ("allow_tcp", "git.example:22", Some(6)),
+            ("trusted.add", "deploy.example", Some(9)),
+            ("trusted.remove", "pypi.org", Some(10)),
+            ("trusted.add", "git.example", None),
+        ] {
+            assert_eq!(l.find(k, e), n, "{k} {e}");
+        }
+    }
+
+    #[test]
+    fn what_opens_is_counted_and_a_wildcard_says_what_it_is() {
+        let c = |key: &str, entry: &str, effect: &str| Change {
+            key: key.into(),
+            entry: entry.into(),
+            effect: effect.into(),
+        };
+        let r = review(
+            FILE.as_bytes(),
+            &Checked {
+                ok: true,
+                errors: vec![],
+                others_keys: None,
+                changes: Some(crate::Changes {
+                    opens: true,
+                    added: vec![
+                        c("allow_domains", ".git.example", "opens"),
+                        c("allow_domains", "pypi.org", "opens"),
+                        c("trusted.add", ".x.example", "none"),
+                    ],
+                    removed: vec![c("trusted.remove", "a.example", "opens")],
+                }),
+                over_ceiling: None,
+                held_back: None,
+                approved_error: None,
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            r.count,
+            "opens 3 (wildcards 1): 2 by new lines, 1 by lines taken out"
+        );
+        assert!(
+            r.text
+                .contains(" .git.example and everything under it  (line 5)\n"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains("pypi.org  (line 4)\n"), "{}", r.text);
+    }
+
+    #[test]
+    fn a_refusal_names_the_line() {
+        let c = Checked {
+            ok: false,
+            errors: vec!["config: allow_domains: \"pypi.org\": why\u{1b}".into()],
+            others_keys: None,
+            changes: None,
+            over_ceiling: None,
+            held_back: None,
+            approved_error: None,
+        };
+        assert_eq!(
+            review(FILE.as_bytes(), &c, &[]).unwrap_err(),
+            "line 4: config: allow_domains: \"pypi.org\": why\\u{1b}"
+        );
+    }
+}
