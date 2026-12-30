@@ -26,11 +26,17 @@ release ships those bytes and never signs vfkit again.
 
 - `sekimore-vm` has `pin.json` compiled in and starts vfkit only if its sha256 matches.
 - While `artifacts` is missing, the daemon takes the sha256 from `SEKIMORE_VM_VFKIT_SHA256`. Once
-  a build is pinned that variable has no effect.
+  a build is pinned that variable has no effect. A misspelt or empty `artifacts` fails the tests
+  and the daemon; it does not count as missing.
 - To get the pinned build: `third_party/vfkit/fetch.sh DEST` (`~/.local/state/sekimore-vm/bin/vfkit` is where
   the daemon looks). `test/accept/accept.sh` uses it too.
 
-To pin a build, see [docs/release.md](../../docs/release.md#vfkit). To move to another source or
-patch: remove `artifacts`; change `tag`, `commit`, `source_url` and `source_sha256` together, or
-`patches`; check that the patches still apply; then release and pin the new build. `fetch.sh`
-refuses a pinned build that was made from another source or other patches (`version.sh`).
+To pin a build, see [docs/release.md](../../docs/release.md#vfkit). To change what the
+build is made from: remove `artifacts`; change `pin.json` (`tag`, `commit`, `source_url` and
+`source_sha256` together), a patch or `vfkit.entitlements`; check that the patches still apply;
+then release and pin the new build.
+
+`version.sh` prints the version of the build, `<upstream tag>-sekimore-<hash>`, which is compiled
+into it. The hash covers every key of `pin.json` but `artifacts`, the patches and the
+entitlements. `fetch.sh` refuses a pinned build with another version, so an outdated one cannot
+ship. The runner's macOS and Xcode are not covered: they are not fixed here.

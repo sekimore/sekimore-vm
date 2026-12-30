@@ -134,6 +134,42 @@ class Case(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("changed after it was built", out)
 
+    def test_every_input_of_the_build_changes_the_version(self):
+        version = lambda: subprocess.check_output([self.vf / "version.sh"], text=True).strip()
+        good = self.pin.read_text()
+        self.assertRegex(self.version, r"^v0\.6\.4-sekimore-[0-9a-f]{8}$")
+        seen = {self.version}
+
+        def changed(what):
+            v = version()
+            self.assertNotIn(v, seen, what)
+            seen.add(v)
+
+        pin = json.loads(good)
+        for k, v in pin.items():
+            if isinstance(v, dict):
+                variants = [{**v, x: v[x] + "x"} for x in v]
+            elif isinstance(v, list):
+                # patches: another order (each is a real file); flags: one more
+                variants = [v[::-1]] if k == "patches" else [v + ["-x"]]
+            else:
+                variants = [v + "x"]
+            for x in variants:
+                self.pin.write_text(json.dumps({**pin, k: x}))
+                changed(f"{k}: {x}")
+        self.pin.write_text(json.dumps({**pin, "new_input": "x"}))
+        changed("a key added later")
+        self.pin.write_text(good)
+        for f in [self.repo / p for p in pin["patches"]] + [self.vf / "vfkit.entitlements"]:
+            before = f.read_bytes()
+            f.write_bytes(before + b"\n")
+            changed(f.name)
+            f.write_bytes(before)
+        # the build itself is no input
+        self.assertEqual(version(), self.version)
+        self.pin_it()
+        self.assertEqual(version(), self.version)
+
     def test_check_zip(self):
         s = self.repo / ".github/scripts/macos-check-zip.sh"
         dist = self.d / "dist"

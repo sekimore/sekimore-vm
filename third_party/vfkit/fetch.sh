@@ -27,7 +27,7 @@ fi
 version=$("$here/version.sh")
 check_version() {
   LC_ALL=C grep -aqF -- "$version" "$1" ||
-    fail "the pinned build is not $version: pin.json's source or patches changed after it was built"
+    fail "the pinned build is not $version: pin.json, a patch or the entitlements changed after it was built"
 }
 if [ -z "$notices" ] && [ -f "$dest" ] && [ "$(sha256 "$dest")" = "$want" ]; then
   check_version "$dest"

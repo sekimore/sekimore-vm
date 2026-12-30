@@ -222,11 +222,29 @@ impl Vfkit {
         self
     }
 
+    /// Said in a refusal and in the daemon's log when a sha256 was given though a build is
+    /// pinned: whoever set it expects it to work.
+    fn ignored(&self) -> &'static str {
+        if self.dev_sha256.is_some() && !self.pin.artifacts.is_empty() {
+            "; SEKIMORE_VM_VFKIT_SHA256 is ignored, a build is pinned"
+        } else {
+            ""
+        }
+    }
+
+    /// The error with that note, when there is one.
+    fn refused(&self, e: pin::PinError) -> VmmError {
+        match self.ignored() {
+            "" => VmmError::Pin(e),
+            note => VmmError::Spec(format!("{e}{note}")),
+        }
+    }
+
     /// The sha256 vfkit must have: the pin's for the target, else the one given at start.
     fn want(&self) -> Result<(String, bool), VmmError> {
         match self.pin.artifact(&self.target) {
             Ok(a) => Ok((a.sha256.clone(), true)),
-            Err(e) if !self.pin.artifacts.is_empty() => Err(e.into()),
+            Err(e) if !self.pin.artifacts.is_empty() => Err(self.refused(e)),
             Err(e) => match &self.dev_sha256 {
                 Some(s) if pin::is_sha256(s) => Ok((s.clone(), false)),
                 Some(s) => Err(VmmError::Spec(format!(
@@ -241,23 +259,15 @@ impl Vfkit {
 
     fn check(&self) -> Result<Verified, VmmError> {
         let (want, pinned) = self.want()?;
-        // said in the refusal and in the daemon's log: someone set it and expects it to work
-        let ignored = if pinned && self.dev_sha256.is_some() {
-            "; SEKIMORE_VM_VFKIT_SHA256 is ignored, a build is pinned"
-        } else {
-            ""
-        };
         let mut v = self
             .pin
             .verify_sha256_copy(&want, &self.exe, &self.exec_dir)
-            .map_err(|e| match ignored {
-                "" => VmmError::Pin(e),
-                _ => VmmError::Spec(format!("{e}{ignored}")),
-            })?;
+            .map_err(|e| self.refused(e))?;
         v.pinned_by = if pinned {
             format!(
-                "third_party/vfkit/pin.json ({}){ignored}",
-                self.pin.version()
+                "third_party/vfkit/pin.json ({}){}",
+                self.pin.version(),
+                self.ignored()
             )
         } else {
             "SEKIMORE_VM_VFKIT_SHA256 (no pinned vfkit build)".into()
@@ -796,6 +806,11 @@ mod tests {
         v.pin.artifacts[0].target = "other".into();
         let e = v.check().unwrap_err().to_string();
         assert!(e.contains("no pinned vfkit build for"), "{e}");
+        assert!(e.contains("SEKIMORE_VM_VFKIT_SHA256 is ignored"), "{e}");
+        // it must not advise setting it
+        assert!(!e.contains("until one is"), "{e}");
+        v.dev_sha256 = None;
+        let e = v.check().unwrap_err().to_string();
         assert!(!e.contains("SEKIMORE_VM_VFKIT_SHA256"), "{e}");
     }
 

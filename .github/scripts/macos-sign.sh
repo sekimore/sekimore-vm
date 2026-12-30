@@ -17,7 +17,7 @@ f=${3:?$usage}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 ent=$root/third_party/vfkit/vfkit.entitlements
 
-args=(--force --options runtime --sign "$identity")
+args=(--force --sign "$identity")
 if [ "$identity" = "-" ]; then
   args+=(--timestamp=none)
 else
@@ -26,12 +26,19 @@ else
 fi
 
 case $f in
-  vfkit) args+=(--entitlements "$ent"); want='{"com.apple.security.virtualization": true}' ;;
-  sekimore-vm) want='{}' ;;
+  vfkit)
+    # from pin.json, so that third_party/vfkit/version.sh covers them
+    signval() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["codesign"][sys.argv[2]])' "$root/third_party/vfkit/pin.json" "$1"; }
+    options=$(signval options)
+    identifier=$(signval identifier)
+    args+=(--entitlements "$ent")
+    want='{"com.apple.security.virtualization": true}'
+    ;;
+  sekimore-vm) options=runtime; identifier=io.github.sekimore.sekimore-vm; want='{}' ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
 p=$dir/$f
-codesign "${args[@]}" --identifier "io.github.sekimore.$f" "$p"
+codesign "${args[@]}" --options "$options" --identifier "$identifier" "$p"
 
 # entitlements of a signed file as JSON ({} when it has none)
 entitlements_json() {

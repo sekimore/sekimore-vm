@@ -69,7 +69,10 @@ a binary runs.
 
 ### vfkit
 
-Only when `third_party/vfkit/pin.json` has no `artifacts`, or its source or patches changed.
+Only when `third_party/vfkit/pin.json` has no `artifacts`, or when anything the build is made from
+changed: another key of `pin.json` (source, Go toolchain, build and signing options), a patch or
+`vfkit.entitlements`. Each of these changes the version that `third_party/vfkit/version.sh`
+prints, and then neither `fetch.sh` nor a `v<version>` release takes the old build.
 
 1. Tag a commit on `main`, `<n>` counting up from 1 for each upstream tag:
 

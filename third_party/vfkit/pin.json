@@ -8,5 +8,19 @@
   "patches": [
     "spike/vz-wiring/vfkit-suspend.patch",
     "spike/vz-wiring/vfkit-diskcache.patch"
-  ]
+  ],
+  "go_env": {
+    "CGO_ENABLED": "1",
+    "CGO_CFLAGS": "-mmacosx-version-min=13.0",
+    "GOOS": "darwin",
+    "GOARCH": "arm64",
+    "GOFLAGS": "-mod=readonly"
+  },
+  "go_build_flags": [
+    "-trimpath"
+  ],
+  "codesign": {
+    "identifier": "io.github.sekimore.vfkit",
+    "options": "runtime"
+  }
 }

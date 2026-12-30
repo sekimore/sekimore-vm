@@ -57,9 +57,15 @@ GOTOOLCHAIN=$(pinval go_toolchain)
 version=$("$root/third_party/vfkit/version.sh")
 (
   cd "$work/src"
-  export GOPATH="$work/go" GOMODCACHE="$work/go/mod" GOCACHE="$work/go/cache" GOFLAGS="-mod=readonly" \
-    CGO_ENABLED=1 CGO_CFLAGS=-mmacosx-version-min=13.0 GOOS=darwin GOARCH=arm64
-  go build -trimpath -ldflags "-X github.com/crc-org/vfkit/pkg/cmdline.gitArchiveVersion=$version" \
+  export GOPATH="$work/go" GOMODCACHE="$work/go/mod" GOCACHE="$work/go/cache"
+  # what changes the binary comes from pin.json, so that version.sh covers it
+  while IFS= read -r kv; do export "${kv?}"; done < <(
+    python3 -c 'import json, sys; print("\n".join(f"{k}={v}" for k, v in json.load(open(sys.argv[1]))["go_env"].items()))' "$pin")
+  flags=()
+  while IFS= read -r x; do flags+=("$x"); done < <(
+    python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["go_build_flags"]))' "$pin")
+  echo "go build ${flags[*]} (GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED CGO_CFLAGS=$CGO_CFLAGS GOFLAGS=$GOFLAGS)"
+  go build "${flags[@]}" -ldflags "-X github.com/crc-org/vfkit/pkg/cmdline.gitArchiveVersion=$version" \
     -o "$out/vfkit" ./cmd/vfkit
 
   # the licence and notice files of vfkit, of each module linked into it and of Go

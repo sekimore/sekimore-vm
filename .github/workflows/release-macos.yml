@@ -291,6 +291,10 @@ jobs:
               echo "ERROR: release $tag is already published; not changing its assets" >&2
               exit 1
             fi
+            # a draft made by hand, or by an earlier run, may not be marked
+            if [ "$WHAT" = vfkit ]; then
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --prerelease
+            fi
           else
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$tag" "${args[@]}"
           fi
