@@ -91,11 +91,12 @@ mod sys {
             }
             let seen = super::collect(m.try_clone().unwrap());
             let mut c = Command::new(super::program());
+            // not its controlling terminal: macOS would revoke it at the program's end, and
+            // `at_rest` could not look any more
             // SAFETY: only async-signal-safe calls
             unsafe {
                 c.pre_exec(|| {
                     libc::setsid();
-                    libc::ioctl(0, libc::TIOCSCTTY as _, 0);
                     Ok(())
                 });
             }
