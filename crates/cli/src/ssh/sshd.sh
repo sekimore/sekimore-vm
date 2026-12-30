@@ -26,7 +26,7 @@ E
   case $shell in ''|*/nologin|*/false) shell=/bin/sh ;; esac
   [ -x "$shell" ] || shell=/bin/sh
   [ -x "$shell" ] || shell=$P/libexec/shell/sh
-  groups=$(awk -F: -v n="$name" -v g="$g" '{ m = split($4, a, ","); for (i = 1; i <= m; i++) if (a[i] == n && $3 ~ /^[0-9]+$/) g = g "," $3 } END { print g }' /etc/group 2>/dev/null) || groups=$g
+  groups=$(awk -F: -v n="$name" -v g="$g" '{ m = split($4, a, ","); for (i = 1; i <= m; i++) if (a[i] == n && $3 ~ /^[0-9]+$/ && $3 < 65536) g = g "," $3 } END { print g }' /etc/group 2>/dev/null) || groups=$g
   as() { "$bin/setpriv" --reuid "$u" --regid "$g" --groups "$groups" -- "$@"; }
   export SEKIVM_LOGIN="$name:$u:$g:$home:$shell" LD_PRELOAD=$P/lib/sekimore-login.so
   [ -e /lib64/ld-linux-x86-64.so.2 ] || [ -e /lib/ld-linux-aarch64.so.1 ] \
