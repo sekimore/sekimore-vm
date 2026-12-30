@@ -24,6 +24,7 @@ use terminal::Terminal;
 
 /// Runs what is behind the `--` of setpriv or, for root, of incus.
 const INCUS: &str = r#"#!/bin/bash
+[ "$*" = "config get --expanded sandbox environment.GIT_CONFIG_PARAMETERS" ] && { echo "'a.b=c d'"; exit; }
 [ "$1 $2" = "exec sandbox" ] || { echo "Error: Instance is not running" >&2; exit 1; }
 root=yes
 while [ "$1" != -- ]; do
@@ -94,17 +95,25 @@ impl Home {
         h
     }
 
+    /// Where the agent looks for the gateway's variables.
+    fn env(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("svm-enter-{name}-{}/env", std::process::id()))
+    }
+
     /// A zone VM with the guest agent.
     fn agent(name: &str) -> Home {
         let incus = std::env::temp_dir().join(format!("svm-incus-{name}-{}", std::process::id()));
         std::fs::write(&incus, INCUS).unwrap();
         std::fs::set_permissions(&incus, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = Home::env(name);
+        std::fs::create_dir_all(&env).unwrap();
         Home::with(name, move |c| {
             sekimore_vm_guest_agent::serve(
                 c,
                 &Config {
                     incus: incus.clone(),
                     control: "/nonexistent".into(),
+                    env: env.clone(),
                     signing: None,
                 },
             )
@@ -251,9 +260,12 @@ fn a_shell_has_its_size_ctrl_c_the_exit_code_and_a_harmless_output() {
     std::thread::sleep(Duration::from_millis(600));
     t.send("echo size $(stty size)\r");
     see(&t, "size 40 100");
-    t.send("sleep 100\r");
-    std::thread::sleep(Duration::from_millis(300));
+    t.send("sh -c 'echo up$((1+1)); exec sleep 100'\r");
+    see(&t, "up2");
+    let before = t.seen().len();
     t.send("\x03");
+    // a shell may drop what is typed before its next prompt
+    until("the prompt", 15, || t.seen()[before..].contains("$ "));
     t.send("echo still-$((40+2))\r");
     see(&t, "still-42");
     // the clipboard, the title; and a mode that is left on
@@ -486,6 +498,7 @@ fn the_agent_passes_the_control_channel_on() {
     let cfg = Config {
         incus: "incus".into(),
         control: Path::new(&control).into(),
+        env: "/nonexistent".into(),
         signing: None,
     };
     let t = std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));
@@ -493,4 +506,48 @@ fn the_agent_passes_the_control_channel_on() {
     let code = ctl::exec_stream(&mut host, "uname -r", 5, &mut out).unwrap();
     assert_eq!((code, out.as_slice()), (3, &b"uname -r"[..]));
     t.join().unwrap();
+}
+
+#[test]
+fn the_gateways_variables_reach_the_command_and_nothing_of_them_is_run() {
+    let h = Home::agent("vars");
+    let file = Home::env("vars").join("sandbox.env");
+    let show = ["exec", "sandbox", "--", "printenv", "A", "B", "HOME"];
+    // no file: as before, without a word
+    let o = h.run(&show, b"");
+    assert_eq!(
+        (text(&o.stdout), text(&o.stderr)),
+        ("/home/dev\n".into(), String::new())
+    );
+    std::fs::write(&file, "A=$(id) `id` \"'\\ \nB=\n").unwrap();
+    let o = h.run(&show, b"");
+    assert_eq!(text(&o.stdout), "$(id) `id` \"'\\ \n\n/home/dev\n");
+    assert_eq!((o.status.code(), text(&o.stderr)), (Some(0), String::new()));
+    // the next session has the new file
+    std::fs::write(&file, "GIT_CONFIG_PARAMETERS='e.f=/g h'\n").unwrap();
+    let git = "git config a.b; git config e.f; \
+               GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=i.j GIT_CONFIG_VALUE_0=k git config i.j";
+    let o = h.run(&["exec", "sandbox", "--", "sh", "-c", git], b"");
+    assert_eq!(text(&o.stdout), "c d\n/g h\nk\n");
+    // byte for byte, also in a shell: git stops when a quote or the space between is lost
+    let whole = "'a.b=c d' 'e.f=/g h'";
+    let o = h.run(
+        &["exec", "sandbox", "--", "printenv", "GIT_CONFIG_PARAMETERS"],
+        b"",
+    );
+    assert_eq!(text(&o.stdout), format!("{whole}\n"));
+    let mut t = Terminal::start(&h.0, &["shell", "sandbox"]);
+    t.see("$ ", 20).unwrap();
+    t.send("printenv GIT_CONFIG_PARAMETERS; echo $(git config a.b)-$(git config e.f)-$?\r");
+    t.see(whole, 20).unwrap();
+    t.see("c d-/g h-0", 20).unwrap();
+    t.send("exit\r");
+    // a file that is no good: the command runs without, and it is said
+    std::fs::write(&file, "A=1\nPATH=/secret\n").unwrap();
+    let o = h.run(&show, b"");
+    assert_eq!(text(&o.stdout), "/home/dev\n");
+    assert_eq!(
+        text(&o.stderr),
+        "sekimore-vm: without the gateway's variables: line 2: PATH is not the gateway's to set\n"
+    );
 }

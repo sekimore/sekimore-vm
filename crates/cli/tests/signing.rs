@@ -37,6 +37,7 @@ impl Api for Vm {
         let cfg = Config {
             incus: "incus".into(),
             control: "/nonexistent".into(),
+            env: "/nonexistent".into(),
             signing: Some(self.0.clone()),
         };
         std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));

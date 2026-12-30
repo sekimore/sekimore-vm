@@ -202,6 +202,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.shell.paste` | 200 kB at once arrive unchanged; a program that does not read them still ends with its window |
 | `enter.down` | `down` with an operation that Incus keeps from a closed window and a command in sandbox that ignores the signals: both VMs off by themselves in under 60 s; the client ends with 125 and says why |
 | `enter.ssh.sandbox`, `enter.ssh.trusted` | the `ssh` of the host with the configuration of `ssh-config --sandbox`: no question, in the container it names as `dev`, streams and exit code |
+| `enter.variables` | the gateway's `GIT_CONFIG_PARAMETERS` arrives byte for byte through `exec`, `shell` and `ssh`, and git takes it |
 | `enter.ssh.editor` | what VS Code does: a server started over one connection lives on after it and answers over the SOCKS port (`-D`) of the next |
 | `enter.ssh.refused` | a port of the zone to the host (`-R`), and root |
 | `enter.ssh.plain` | the machine's own `ssh` with the `ssh_config` it has for everybody: the check passes and it connects; the version is in the row |
