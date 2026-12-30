@@ -260,9 +260,12 @@ fn a_shell_has_its_size_ctrl_c_the_exit_code_and_a_harmless_output() {
     std::thread::sleep(Duration::from_millis(600));
     t.send("echo size $(stty size)\r");
     see(&t, "size 40 100");
-    t.send("sleep 100\r");
-    std::thread::sleep(Duration::from_millis(300));
+    t.send("sh -c 'echo up$((1+1)); exec sleep 100'\r");
+    see(&t, "up2");
+    let before = t.seen().len();
     t.send("\x03");
+    // a shell may drop what is typed before its next prompt
+    until("the prompt", 15, || t.seen()[before..].contains("$ "));
     t.send("echo still-$((40+2))\r");
     see(&t, "still-42");
     // the clipboard, the title; and a mode that is left on
