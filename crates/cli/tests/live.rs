@@ -188,16 +188,16 @@ fn killed() -> Result<String, String> {
 }
 
 fn way_in() -> Result<String, String> {
-    let sh = "echo fds $(ls /proc/$$/fd); env | grep -c -e CANARY -e SSH -e SEKIMORE; \
+    let sh = "ls /proc/$$/fd | tr '\\n' ' '; echo; env | grep -c -e CANARY -e SSH -e SEKIMORE; \
               ls /run/sekivm-control /run/sekivm /var/lib/incus/unix.socket 2>/dev/null | wc -l; \
               ps -eo args | grep -c '[i]ncus exec'";
     let o = exec(&["sandbox", "--root", "--", "sh", "-c", sh], b"");
-    let ok = o.text().trim() == "fds 0 1 2\n0\n0\n0";
+    let ok = o.text().trim() == "0 1 2 \n0\n0\n0";
     check(
         ok,
         format!(
             "in a session in sandbox: only its three streams, nothing of the host's environment, \
-             no socket and no process of the way in (want fds 0 1 2, 0, 0, 0): {}",
+             no socket and no process of the way in (want 0 1 2, 0, 0, 0): {}",
             o.all()
         ),
     )
