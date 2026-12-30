@@ -12,6 +12,7 @@ GOOD = [
     "good_manual_selfhosted_windows",
     "good_hosted_pull_request",
     "good_matrix_hosted",
+    "good_release_hosted",
 ]
 BAD = [
     "bad_push",
@@ -21,6 +22,9 @@ BAD = [
     "bad_pull_request_target",
     "bad_matrix_selfhosted",
     "bad_schedule_windows",
+    "bad_release_selfhosted",
+    "bad_release_selfhosted_object",
+    "bad_release_expression",
 ]
 
 

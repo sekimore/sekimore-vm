@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Build the macOS release binaries (arm64) into OUT_DIR: the sekimore-vm CLI and vfkit from the
+# pin in third_party/vfkit/pin.json. Signs nothing (macos-sign.sh does).
+# Usage: macos-build.sh OUT_DIR
+set -euo pipefail
+
+out=${1:?usage: macos-build.sh OUT_DIR}
+root=$(cd "$(dirname "$0")/../.." && pwd)
+pin=$root/third_party/vfkit/pin.json
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+
+pinval() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$pin" "$1"; }
+
+echo "== sekimore-vm"
+(cd "$root" && cargo build --release --locked --target aarch64-apple-darwin -p sekimore-vm)
+cp "$root/target/aarch64-apple-darwin/release/sekimore-vm" "$out/sekimore-vm"
+
+echo "== vfkit $(pinval tag) ($(pinval commit))"
+work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vfkit.XXXXXX")
+trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
+curl -fsSL --retry 3 -o "$work/src.tar.gz" "$(pinval source_url)"
+echo "$(pinval source_sha256)  $work/src.tar.gz" | shasum -a 256 -c -
+mkdir "$work/src"
+tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components 1
+
+patch_ids=
+while IFS= read -r p; do
+  echo "patch: $p"
+  (cd "$work/src" && patch -p1 --forward --batch < "$root/$p")
+  patch_ids="$patch_ids$(shasum -a 256 "$root/$p" | cut -c1-8)"
+done < <(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["patches"]))' "$pin")
+
+# go.mod needs a newer Go than the runner may have: the go command fetches the pinned toolchain
+# (checked against the Go checksum database).
+command -v go >/dev/null || { echo "no go on PATH" >&2; exit 1; }
+export GOTOOLCHAIN
+GOTOOLCHAIN=$(pinval go_toolchain)
+(cd "$work/src" && go version)
+version="$(pinval tag)-sekimore"
+[ -z "$patch_ids" ] || version="$version-$(printf '%s' "$patch_ids" | shasum -a 256 | cut -c1-8)"
+(
+  cd "$work/src"
+  GOPATH="$work/go" GOMODCACHE="$work/go/mod" GOCACHE="$work/go/cache" GOFLAGS="-mod=readonly" \
+    CGO_ENABLED=1 CGO_CFLAGS=-mmacosx-version-min=13.0 GOOS=darwin GOARCH=arm64 \
+    go build -trimpath -ldflags "-X github.com/crc-org/vfkit/pkg/cmdline.gitVersion=$version" \
+    -o "$out/vfkit" ./cmd/vfkit
+)
+
+file "$out/sekimore-vm" "$out/vfkit"

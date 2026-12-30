@@ -5,7 +5,9 @@ Fails when:
   * any workflow uses the `pull_request_target` trigger, or
   * a workflow with a job on a self-hosted runner (runs-on contains
     `self-hosted` or a home label) can be triggered by anything other than
-    `workflow_dispatch`.
+    `workflow_dispatch`, or
+  * a job that uses the `release` environment (the signing secrets) may run on
+    a self-hosted runner, whatever triggers it.
 
 The home runners are the maintainer's own machines: manual dispatch only.
 
@@ -20,6 +22,7 @@ import yaml
 
 HOME_LABELS = {"self-hosted", "vm-mac-arm64", "vm-win-x64", "windows-build"}
 ALLOWED_EVENTS = {"workflow_dispatch"}
+SECRET_ENVIRONMENTS = {"release"}
 EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 
 
@@ -72,6 +75,13 @@ def self_hosted_reason(job):
     return "runs-on has " + ", ".join(hit) if hit else None
 
 
+def environment_name(job):
+    env = job.get("environment")
+    if isinstance(env, dict):
+        env = env.get("name")
+    return env if isinstance(env, str) else None
+
+
 def check(path):
     errors = []
     try:
@@ -90,6 +100,17 @@ def check(path):
         if not isinstance(job, dict):
             continue
         reason = self_hosted_reason(job)
+        env = environment_name(job)
+        if env is not None and EXPR.search(env):
+            errors.append(
+                f"{path}: job `{name}` sets its environment with an expression; "
+                "name it literally"
+            )
+        elif reason and env in SECRET_ENVIRONMENTS:
+            errors.append(
+                f"{path}: job `{name}` ({reason}) uses the `{env}` environment "
+                "on a self-hosted runner; it must run on a GitHub-hosted runner"
+            )
         if reason:
             extra = sorted(set(evs) - ALLOWED_EVENTS - {"pull_request_target"})
             if extra:
