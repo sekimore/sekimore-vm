@@ -80,6 +80,7 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 
 . (Join-Path $PSScriptRoot 'lib.ps1')
 . (Join-Path $PSScriptRoot 'boot.ps1')
+. (Join-Path $PSScriptRoot 'records.ps1')
 
 # a file's bytes, with CRLF turned into LF (a Windows checkout may have CRLF)
 function Lf-Bytes([string]$path) {
@@ -464,6 +465,8 @@ try {
   $lOk = (Kv $l 'root') -eq '' -and (Kv $l 'tenant') -eq "tcp ${GA}:15001,tcp ${GA}:53,udp ${GA}:53" -and [int](Kv $l 'api_root') -ge 1 -and (Kv $l 'api_tenant') -eq '0'
   Row 'gw.api.not-on-wire' $(if ($p -eq $want -and $lOk) { 'PASS' } else { 'FAIL' }) "from sandbox to $GA`: $p (want: $want); gw: $l"
 
+  Records-Rows
+
   # --- the wire guard: attacks from the zone side of wire a, judged at the sandbox tenant ---------------------
   $sys = Gw 'sysctls sandbox'
   $wantSys = 'ipv6/conf/lan0/disable_ipv6=1 ipv6/conf/lan0/accept_ra=0 ipv4/ip_forward=0 ipv4/conf/lan0/rp_filter=1 ipv4/conf/lan0/arp_ignore=1 ipv4/conf/lan0/arp_announce=2'
@@ -630,6 +633,7 @@ try {
   Systemd-Row 'gw.systemd.boot' 'after the gw VM restarts, the service again under systemd'
   $h = Zn "https $SB $AllowHost $ip" 30
   Row 'zones.a.after-restart' $(if ($h -match '^ok [23]\d\d') { 'PASS' } else { 'FAIL' }) "sandbox reaches https://$AllowHost/ after the restarts: $h"
+  Records-Kept
 
   $st = Get-Status
   $badFrames = 0
