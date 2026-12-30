@@ -82,6 +82,8 @@ pub enum EnterError {
     Io(io::Error),
     Malformed(&'static str),
     TooLong(usize),
+    /// A command that a [`Start`] cannot hold.
+    Command(usize),
 }
 
 impl fmt::Display for EnterError {
@@ -90,6 +92,10 @@ impl fmt::Display for EnterError {
             EnterError::Io(e) => e.fmt(f),
             EnterError::Malformed(s) => write!(f, "malformed session stream: {s}"),
             EnterError::TooLong(n) => write!(f, "session stream: {n} bytes are too many"),
+            EnterError::Command(n) => write!(
+                f,
+                "the command and its arguments are {n} bytes, {START_MAX} at most"
+            ),
         }
     }
 }
@@ -144,7 +150,7 @@ impl Start {
             b.extend_from_slice(a.as_bytes());
         }
         if b.len() > START_MAX {
-            return Err(EnterError::TooLong(b.len()));
+            return Err(EnterError::Command(b.len()));
         }
         let mut v = MAGIC.to_vec();
         v.extend_from_slice(&PROTOCOL.to_be_bytes());

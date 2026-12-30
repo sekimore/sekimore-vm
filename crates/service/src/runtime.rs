@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sekimore_vm_api::{DaemonInfo, Status, VmState, VmStatus};
+use sekimore_vm_api::{
+    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
+};
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::Boot;
 use sekimore_vm_vmm::{Verified, VmSpec};
@@ -37,6 +39,8 @@ impl std::fmt::Display for ApiError {
     }
 }
 
+mod gateway;
+
 /// What the REST handlers call.
 pub trait Api: Send + Sync {
     fn status(&self) -> Status;
@@ -54,6 +58,14 @@ pub trait Api: Send + Sync {
     /// The same for the gw VM, for the stream of signatures ([`crate::signing`]).
     fn open_gw(&self) -> Result<Stream, ApiError> {
         Err(ApiError::Failed("no gw VM".into()))
+    }
+    /// Passes one request on to sekimore-gw's API in the running gw VM.
+    fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        Err(ApiError::Failed("gateway: not supported".into()))
+    }
+    /// Has sekimore-gw take its rules over its API, signed by one of these keys.
+    fn gateway_keys(&self, _keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
+        Err(ApiError::Failed("gateway: not supported".into()))
     }
 }
 
@@ -647,6 +659,15 @@ impl<H: Host> Api for Service<H> {
 
     fn open_gw(&self) -> Result<Stream, ApiError> {
         self.open("gw")
+    }
+
+    fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        self.pass_on(call).map_err(ApiError::Failed)
+    }
+
+    fn gateway_keys(&self, keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
+        self.set_keys(keys).map_err(ApiError::Failed)?;
+        Ok(serde_json::json!({}))
     }
 
     fn down(&self) -> Result<Status, ApiError> {

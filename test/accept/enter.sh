@@ -2,7 +2,7 @@
 # exec and shell (enter.*) on macOS, as enter.ps1 on Windows: the guest agent's source for the zone
 # VM's image (image/zone/agent.sh builds it there), and the rows. For accept-gw.sh, which sources
 # this after lib.sh and calls: agent_hash in the zone's recipe, push_agent before the image stage,
-# enter_rows once both containers run. macOS bash 3.2.
+# enter_rows once both containers run, enter_open and enter_closed around the last down. macOS bash 3.2.
 # shellcheck disable=SC2154 # REPO, R, SVM, CARGO: lib.sh
 
 # agent_files: <file> <its place next to the image script>, one per line
@@ -22,15 +22,33 @@ push_agent() { agent_files | while read -r _f _to; do push_file "$1" "$_f" "/opt
 enter_rows() {
   _out=$R/enter.txt
   if [ -n "${CARGO:=$(command -v cargo)}" ]; then
+    # the control of enter.way-in: the VM's own sockets and processes of it
+    _sees=$(ex zone "grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'")
     # a debug build: the daemon runs from target/release
-    (cd "$REPO" && SEKIMORE_VM_EXE=$SVM "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture) > "$_out" 2>&1
+    (cd "$REPO" && SEKIMORE_VM_EXE=$SVM SVM_VM_SEES=$_sees "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture) > "$_out" 2>&1
   else
     echo 'no cargo to build the test with' > "$_out"
   fi
   while read -r _k _s _r _d; do
     [ "$_k" = ROW ] && case $_r in PASS|FAIL|INFO) row "$_s" "$_r" "$_d" ;; esac
   done < "$_out"
-  for _k in exec.sandbox exec.trusted exec.bytes exec.arguments exec.codes exec.root exec.killed way-in shell shell.closed time; do
+  for _k in exec.sandbox exec.trusted exec.bytes exec.arguments exec.codes exec.root exec.killed way-in shell shell.closed shell.paste time; do
     grep -qE "^ROW enter\.${_k//./\\.} (PASS|FAIL|INFO) " "$_out" || row "enter.$_k" FAIL "not checked: $(tail_of "$_out" 5)"
   done
+}
+
+# enter_open, enter_closed: a session that runs while 'down' does
+enter_open() {
+  "$SVM" exec sandbox -- sh -c 'echo in; sleep 4275' < /dev/null > "$R/enter-down.out" 2> "$R/enter-down.err" &
+  _session=$!
+  sleep 5
+  _ran=no; kill -0 "$_session" 2>/dev/null && [ "$(cat "$R/enter-down.out")" = in ] && _ran=yes
+}
+enter_closed() {
+  for _i in $(seq 15); do kill -0 "$_session" 2>/dev/null || break; sleep 1; done
+  kill "$_session" 2>/dev/null
+  wait "$_session"; _code=$?
+  _says=$(tail_of "$R/enter-down.err"); _v=FAIL
+  [ "$_ran" = yes ] && [ "$_code" = 125 ] && [ -n "$_says" ] && _v=PASS
+  row enter.down "$_v" "exec ran in sandbox before down: $_ran; it ended with $_code (want 125) and says: $_says"
 }

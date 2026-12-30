@@ -5,18 +5,19 @@
 
 use std::io::{self, Write};
 use std::net::Shutdown;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sekimore_vm_api::enter::{ExecRequest, UPGRADE};
 use sekimore_vm_api::ErrorBody;
 use sekimore_vm_proto::enter::{Size, Start, ToGuest, ToHost, Tty, Zone, RECORD_MAX};
 
+use crate::host::{tolerate_closed, Deadline};
 use crate::http::write_response;
 use crate::runtime::{Api, ApiError};
 use crate::sock::Stream;
 use crate::term::{one_line, Clean, Cleaner};
 
-/// For the guest agent's first answer.
+/// For the guest agent's first answer, however it comes in.
 const START: Duration = Duration::from_secs(15);
 
 /// Answers one exec request and, when it runs, carries the session until it ends.
@@ -68,16 +69,19 @@ fn begin(
     }
     .encode()
     .map_err(|e| (400, e.to_string()))?;
-    let guest = api.open_zone().map_err(|e| match e {
+    let mut guest = api.open_zone().map_err(|e| match e {
         ApiError::Busy(m) => (409, m),
         ApiError::Failed(m) => (500, m),
     })?;
     let silent = |e: String| (500, format!("the zone VM does not answer: {e}"));
-    guest
-        .set_read_timeout(Some(START))
-        .and_then(|_| (&guest).write_all(&start))
+    (&guest)
+        .write_all(&start)
         .map_err(|e| silent(e.to_string()))?;
-    match ToHost::read(&mut &guest) {
+    let mut answer = Deadline {
+        s: &mut guest,
+        end: Instant::now() + START,
+    };
+    match ToHost::read(&mut answer) {
         Ok(Some(ToHost::Started)) => {}
         Ok(Some(ToHost::Failed(m))) => return Err((500, one_line(&m))),
         // the control channel's own server takes the request for a command and answers with output
@@ -90,9 +94,7 @@ fn begin(
         Ok(None) => return Err(silent("it closed the connection".into())),
         Err(e) => return Err(silent(e.to_string())),
     }
-    guest
-        .set_read_timeout(None)
-        .map_err(|e| silent(e.to_string()))?;
+    tolerate_closed(guest.set_read_timeout(None)).map_err(|e| silent(e.to_string()))?;
     Ok((guest, req))
 }
 
@@ -170,6 +172,8 @@ fn relay(client: &Stream, guest: &Stream, req: &ExecRequest) -> io::Result<()> {
         }
     };
     out.finish(client)?;
-    err.finish(client)?;
+    if req.tty.is_none() {
+        err.finish(client)?;
+    }
     last.write(&mut &*client)
 }

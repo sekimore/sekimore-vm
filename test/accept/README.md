@@ -119,9 +119,19 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.a.dns.allow`, `zones.a.dns.deny` | the sandbox's gateway answers the allowed name and refuses (NXDOMAIN) another |
 | `zones.a.https.allow`, `zones.a.sni.deny` | https to the allowed host passes through the gateway (certificate checked); the same address with another SNI, or none, is refused (certificate not checked, so only the gateway can refuse) |
 | `zones.gw.by-wire` | a name allowed on wire b only: trusted gets it, sandbox gets neither the DNS answer nor the connection |
-| `gw.api.not-on-wire` | from the sandbox only DNS answers on the gateway's address; the service listens on IP only in the tenants' namespaces; the API is the unix socket, not in a tenant's namespace |
-| `gw.api.version` | the API answers on the unix socket in the gw VM and takes signed approvals |
+| `gw.api.not-on-wire` | from the sandbox only DNS answers on the gateway's address; the service listens on IP only in the tenants' namespaces; the API is the unix socket, for root and one group, not in a tenant's namespace |
+| `gw.api.version`, `gw.api.standalone` | the API answers on the unix socket in the gw VM and names the approval format it knows; with the image's standalone `gateway.yml` it refuses a change (that it takes signed rules, and only those: `rules.*`) |
 | `gw.records`, `gw.records.room`, `gw.records.restart` | the records name the allowed host (asked for, connected to) and the refused one; at their bound (512 MiB for both tenants) they leave the disk 512 MiB or more; after a restart of the gw VM they are still there, under the same source |
+| `rules.look` | `approve` without a terminal: shows what the project's file would open, with its lines and their number, says that the image's own rules are in force, and changes nothing |
+| `rules.whole-version` | the 12 digits that are shown approve nothing: `--id` takes the whole sha256 |
+| `rules.approve` | the version shown, given by its id, is in force in the running gw VM: sandbox gets the common host only, trusted also its own |
+| `rules.request` | a later edit of the file opens nothing; `status` says that it waits |
+| `rules.restart-gw`, `rules.gateway-crash` | after `restart gw` the approved version is in force again without a question; after a crash of the service the zones are closed, `status` says so, `up` brings it back |
+| `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
+| `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
+| `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
+| `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
+| `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
 | `zones.<c>.unprivileged`, `zones.idmap`, `zones.escape.uid-to-trusted-rootfs` | neither container's root is the VM's; their uid ranges do not overlap; sandbox's root uid outside its container cannot write trusted's root (trusted's can: the control) |
 | `zones.<c>.wire`, `zones.vm.no-wire`, `zones.vm.no-bridge`, `zones.sandbox.to-trusted-wire`, `zones.escape.nic` | each container has its wire as eth0, address and route from its config; the VM has neither wire nor a bridge; sandbox gets neither a page from trusted nor an answer from trusted's gateway (trusted gets each: the control). A TCP connection alone says nothing: the gateway takes it itself, then judges it |
@@ -143,11 +153,13 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `gw.kernel` | INFO, when the image is built: its kernel, and the base image's |
 | `gw.boot`, `gw.boot.held` | the gw VM runs the image's kernel, booted directly, by the status and by the guest itself, with its modules on the disk; the two files cannot be written, renamed or deleted while it runs |
 | `enter.exec.sandbox`, `enter.exec.trusted` | `exec` runs in the container it names, as `dev` in `/work` with the docker group; stdout and stderr apart, the exit code comes back |
-| `enter.exec.bytes`, `enter.exec.arguments`, `enter.exec.codes` | 8 MiB of every byte value through `cat` and back unchanged; arguments with spaces, quotes, `$` and `*` arrive as given; exit 0, 255, 137 (killed) and 127 (no such program) |
+| `enter.exec.bytes`, `enter.exec.arguments`, `enter.exec.codes` | 8 MiB of every byte value through `cat` and back unchanged; arguments with spaces, quotes, `$`, `*`, a newline and a leading dash arrive as given; exit 0, 255, 137 (killed) and 127 (no such program) |
 | `enter.exec.root` | `--root` is uid 0 of the container only, another uid in the zone VM |
 | `enter.exec.killed`, `enter.shell.closed` | the client killed, or its window closed: the program in the container ends too, also one that ignores the hang-up |
-| `enter.way-in` | what a session shows sandbox: three streams, nothing of the host's environment, no socket and no process of the way in |
-| `enter.shell` | in a pseudo console: a login shell with the window's size, a new size, Ctrl-C (also in a flood of output), the exit code; the title and the clipboard are dropped |
+| `enter.way-in` | what a session shows sandbox: three streams, nothing of the host's environment, no socket and no process of the way in; the same lists taken in the VM do show them (the control) |
+| `enter.shell` | in a pseudo console: a login shell with the window's size, a new size, Ctrl-C (also in a flood of output), the exit code; the title and the clipboard are dropped, and `exec --raw` shows them (the control) |
+| `enter.shell.paste` | 200 kB at once arrive unchanged; a program that does not read them still ends with its window |
+| `enter.down` | `down` while a command runs in sandbox: the client ends with 125 and says why |
 | `enter.time` | INFO: `exec sandbox -- true` from start to end |
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
 | `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |
@@ -250,21 +262,51 @@ How the runtime differs from Windows:
 | `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
 | `disk.lock` | SIGKILL to the daemon and `up` at once, while the old vfkit still runs: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |
 
+## Slice 2 on macOS (Issue #79)
+
+```
+bash test/accept/accept-gw.sh                  # --reprovision, --images-only, --remove-disks
+```
+
+Prerequisites, tools and environment variables are slice 1b's (`lib.sh` is what the two scripts share). The images are made by the scripts of slice 2, unchanged, in Debian's arm64 image; the disks (`vm-gw/` in the work folder) are made again when a recipe changes, and `--remove-disks` removes them at the end of the run.
+
+The rows are slice 2's, by the same names. What differs:
+
+- `openvmm.pin` is `vfkit.pin`; `host.smart-app-control` is Windows' only (the row `windows.only` lists what is not here).
+- `cleanup.down` is there only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks.
+- Not here yet (Issue #79): `gw.boot.held`, `.mismatch`, `.uefi`, `.no-modules`, `gw.boot.time.*`, and those after a restart of the gw VM: `gw.restart.*`, `zones.wire.gw-restart`, `gw.systemd.boot`, `zones.a.after-restart`, `gw.records.restart`.
+
+To start the two VMs by hand from those disks:
+
+```
+bash test/accept/accept-gw.sh --images-only
+W=~/.sekimore-vm-accept
+export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
+export SEKIMORE_VM_GVPROXY=$(ls $W/bin/gvproxy-v*)
+target/release/sekimore-vm up
+python3 test/accept/ctl.py $W/home/run/zone.sock 60 'incus exec sandbox -- curl -sSI https://github.com/'
+target/release/sekimore-vm down
+```
+
+The gateway lets sandbox reach github.com, and trusted also api.github.com.
+
 ### On the self-hosted runner (`mac-accept` workflow)
 
-`.github/workflows/mac-accept.yml` runs this script on a maintainer's Mac (labels `self-hosted,
+`.github/workflows/mac-accept.yml` runs these scripts on a maintainer's Mac (labels `self-hosted,
 macOS, ARM64, vm-mac-arm64`, the runner of `mac-spike`; the two share the concurrency group
 `mac-vm`). It is started by hand only:
 
 ```
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
 ```
 
 It uses the runner's Homebrew vfkit (`VFKIT=/opt/homebrew/bin/vfkit`) until a build is pinned.
 Only `summary.md` is printed in the job log and uploaded; the console (unmasked addresses and
 paths) stays in `test/accept/results/console.log` of the workspace until the next checkout
-cleans it. The disks stay in `~/.sekimore-vm-accept` between runs.
+cleans it. The disks stay in `~/.sekimore-vm-accept` between runs; those of `gw_image`
+(`accept-gw.sh`) are made anew and removed each time.
 
 ## Linux check of the scripts
 

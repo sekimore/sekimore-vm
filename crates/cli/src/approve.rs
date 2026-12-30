@@ -1,0 +1,631 @@
+//! `sekimore-vm approve`: a person decides on the host which version of a project's rules is in
+//! force, and what `up`, `restart gw` and `status` do about that version. The work is
+//! `sekimore_vm_approve`'s; the daemon only passes requests to the gateway.
+
+use std::fmt::Write as _;
+use std::io::{BufRead, IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use sekimore_vm_api::{
+    ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, PATH_GATEWAY,
+    PATH_GATEWAY_KEYS, PATH_STATUS,
+};
+use sekimore_vm_approve::key::Key;
+use sekimore_vm_approve::review::{review, safe};
+use sekimore_vm_approve::settings::Settings;
+use sekimore_vm_approve::store::{short, Approval, Request, Store};
+use sekimore_vm_approve::{apply, check, close, in_force, settings, Gateway, InForce, Zone};
+use sekimore_vm_service::config::{Paths, WIRES, WIRE_PREFIX};
+use sekimore_vm_service::{daemon, sys};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::{fail, USAGE};
+
+const PROJECT_FILE: &str = ".sekimore/config.yml";
+
+struct Rest<'a>(&'a Paths);
+
+impl Rest<'_> {
+    fn post<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, String> {
+        let b = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        // the daemon gives each of its steps in the gw VM 90s
+        let (code, b) = daemon::request(self.0, "POST", path, &b, Duration::from_secs(400))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                    "no daemon runs: run up".to_string()
+                }
+                _ => e.to_string(),
+            })?;
+        if code != 200 {
+            return Err(serde_json::from_slice::<ErrorBody>(&b)
+                .map(|b| safe(&b.error))
+                .unwrap_or_else(|_| format!("the daemon answered {code}")));
+        }
+        serde_json::from_slice(&b).map_err(|e| format!("bad answer from the daemon: {e}"))
+    }
+}
+
+impl Gateway for Rest<'_> {
+    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+        let a: GatewayAnswer = self.post(
+            PATH_GATEWAY,
+            &GatewayCall {
+                method: method.into(),
+                path: path.into(),
+                body: body.cloned(),
+            },
+        )?;
+        Ok((a.code, a.body))
+    }
+
+    fn manage(&self, keys: &[String]) -> Result<(), String> {
+        self.post::<Value>(PATH_GATEWAY_KEYS, &GatewayKeys { keys: keys.into() })
+            .map(|_| ())
+    }
+}
+
+fn zones() -> Vec<Zone> {
+    WIRES
+        .iter()
+        .map(|w| Zone {
+            name: w.tenant.into(),
+            trusted: w.tenant == "trusted",
+            mac: w.gw_mac.into(),
+            address: format!("{}/{WIRE_PREFIX}", w.gw_addr),
+            peer_mac: w.zone_mac.into(),
+            peer_address: w.zone_addr.into(),
+        })
+        .collect()
+}
+
+/// A name as the glossary has it, so it is safe wherever it is shown or sent.
+fn valid_project(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 64
+        && !p.starts_with('-')
+        && p.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn shown(p: &Path) -> String {
+    safe(&p.display().to_string())
+}
+
+#[derive(Default)]
+struct Args {
+    project: Option<String>,
+    file: Option<PathBuf>,
+    id: Option<String>,
+    withdraw: bool,
+}
+
+fn parse(args: &[String]) -> Option<Args> {
+    let mut a = Args::default();
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--file" => a.file = Some(it.next()?.into()),
+            "--id" => a.id = Some(it.next()?.clone()),
+            "--withdraw" => a.withdraw = true,
+            p if !p.starts_with('-') && a.project.is_none() => a.project = Some(p.into()),
+            _ => return None,
+        }
+    }
+    (!a.withdraw || (a.file.is_none() && a.id.is_none())).then_some(a)
+}
+
+pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
+    let Some(a) = parse(args) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let r = if a.withdraw {
+        withdraw(paths, &a)
+    } else {
+        approve(paths, &a)
+    };
+    match r {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => fail("approve", e),
+    }
+}
+
+fn open_store(paths: &Paths) -> Result<Store, String> {
+    sys::private_dir(&paths.approvals)
+        .map_err(|e| format!("{}: {e}", paths.approvals.display()))?;
+    Ok(Store::new(paths.approvals.clone()))
+}
+
+fn project_of(a: &Args, current: Option<&Approval>) -> Result<String, String> {
+    let p = match (&a.project, current) {
+        (Some(p), _) => p.clone(),
+        (None, Some(c)) => c.project.clone(),
+        (None, None) => return Err("name the project: sekimore-vm approve <project>".into()),
+    };
+    if !valid_project(&p) {
+        return Err("a project's name is a-z 0-9 -".into());
+    }
+    Ok(p)
+}
+
+/// The approval, or what to do when its record cannot be read.
+fn current(store: &Store) -> Result<Option<Approval>, String> {
+    store
+        .current()
+        .map_err(|e| format!("{e}: sekimore-vm approve --withdraw clears it and closes the zones"))
+}
+
+/// What the person's settings kept closed when `a` was approved and do not any more.
+fn limits_gone(a: &Approval, s: &Settings) -> Vec<String> {
+    let now = s.limits(&a.project);
+    a.limits
+        .iter()
+        .filter(|l| !now.contains(l))
+        .map(|l| safe(l))
+        .collect()
+}
+
+/// `Ok(false)`: not approved; what to do is on the screen.
+fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
+    let store = open_store(paths)?;
+    let current = current(&store)?;
+    let project = project_of(a, current.as_ref())?;
+    let same = current.as_ref().filter(|c| c.project == project);
+    let file = match (&a.file, same) {
+        (Some(f), _) => f.clone(),
+        (None, Some(c)) => c.file.clone(),
+        (None, None) => {
+            return Err(format!(
+                "which file: sekimore-vm approve {project} --file <folder>/{PROJECT_FILE}"
+            ))
+        }
+    };
+    let file = std::path::absolute(&file).map_err(|e| e.to_string())?;
+    // read once: from here on only these bytes
+    let req = Request::read(&file).map_err(|e| format!("{}: {e}", shown(&file)))?;
+    let version = req.version();
+    let settings = settings::load(&paths.settings)?;
+    let gw = Rest(paths);
+    // a copy that is damaged or gone is nothing to compare with: all of the file is new then
+    let before = same.map(|c| (c, store.approved(c)));
+    let damaged = match &before {
+        Some((_, Err(e))) => Some(safe(&e.to_string())),
+        _ => None,
+    };
+    let approved = match &before {
+        Some((c, Ok(b))) => Some((b.as_slice(), c.caller_keys.as_slice())),
+        _ => None,
+    };
+    let look_at = |approved| -> Result<_, String> {
+        let (c, others) = check(&gw, &req, &project, approved, &settings.document)?;
+        let r = review(&req.bytes, &c, &others)
+            .map_err(|e| format!("the gateway refuses {}:\n{e}", shown(&file)))?;
+        Ok((r, others))
+    };
+
+    let zs = zones();
+    println!("project {project}  {}", shown(&file));
+    println!(
+        "zones   {}",
+        zs.iter()
+            .map(|z| z.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!("version {}", short(&version));
+    let (now, in_force) = now_line(&gw, &store, &zs, current.as_ref())?;
+    println!("now     {now}");
+    if let Some(c) = current.as_ref().filter(|c| c.project != project) {
+        println!("        the rules of {} go", c.project);
+    }
+    if let Some(e) = damaged {
+        println!("        all of the file counts as new: {e}");
+    }
+    println!("{}", settings.describe(&paths.settings));
+    println!();
+    let (mut r, others) = look_at(approved)?;
+    // what is approved but closed opens as well: then all of it is shown, not the difference
+    let mut again = None;
+    if let (Some(c), true, false) = (same, approved.is_some(), in_force) {
+        let v = short(&c.sha256);
+        again = Some(if c.sha256 == version {
+            format!("opens the approved version {v} again: it is not in force now")
+        } else {
+            format!(
+                "not the version you approved ({v}, not in force now); against that one: {}",
+                r.count
+            )
+        });
+        r = look_at(None)?.0;
+    }
+    print!("{}", r.text);
+    println!();
+    // last, directly before the question: what a long list above may have scrolled away
+    if let Some(c) = same {
+        let gone = limits_gone(c, &settings);
+        if !gone.is_empty() {
+            println!(
+                "your settings no longer keep closed, as they did when you approved: {}",
+                gone.join(", ")
+            );
+        }
+    }
+    if let Some(l) = again {
+        println!("{l}");
+    }
+    println!("{}", r.count);
+    // the command again as it was given, for a caller without a terminal
+    let mut again = format!("sekimore-vm approve {project}");
+    if a.file.is_some() {
+        let f = shown(&file);
+        let q = if f.contains(' ') { "\"" } else { "" };
+        let _ = write!(again, " --file {q}{f}{q}");
+    }
+    if !agreed(a.id.as_deref(), &version, &again)? {
+        return Ok(false);
+    }
+
+    let _lock = store.lock().map_err(|e| e.to_string())?;
+    if store.current().map_err(|e| e.to_string())? != current {
+        return Err("another version was approved meanwhile: look again".into());
+    }
+    let key = Key::load_or_create(&store.key_file())
+        .map_err(|e| format!("{}: {e}", store.key_file().display()))?;
+    let approval = store
+        .approve(&project, &file, &req, others, settings.limits(&project))
+        .map_err(|e| format!("keeping the approval: {e}"))?;
+    apply(&gw, &zs, &key, &approval, &req.bytes, &settings.document).map_err(|e| {
+        format!(
+            "approved {}, but not in force (up tries again): {e}",
+            short(&version)
+        )
+    })?;
+    print!("{}", render(&look(paths, None)));
+    println!("withdraw it: sekimore-vm approve {project} --withdraw");
+    Ok(true)
+}
+
+/// The answer of a person at a terminal, or exactly this version, whole: the digits shown are not
+/// enough to tell two files apart.
+fn agreed(given: Option<&str>, version: &str, again: &str) -> Result<bool, String> {
+    if let Some(g) = given {
+        if g == version {
+            return Ok(true);
+        }
+        return Err(format!(
+            "the file is version {version}, not the one given (--id takes all 64 digits): look again"
+        ));
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(format!(
+            "not a terminal, nothing changed. To approve this version: {again} --id {version}"
+        ));
+    }
+    // an answer from before the question is not one
+    sys::drop_typed().map_err(|e| {
+        format!("this terminal cannot be asked ({e}), nothing changed. To approve this version: {again} --id {version}")
+    })?;
+    print!("approve? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let yes = matches!(line.trim(), "y" | "Y" | "yes");
+    if !yes {
+        println!("not approved, nothing changed");
+    }
+    Ok(yes)
+}
+
+/// Closes both zones, also when nothing is approved: a withdrawal before this one may have failed
+/// to reach the gateway.
+fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
+    let store = open_store(paths)?;
+    let _lock = store.lock().map_err(|e| e.to_string())?;
+    let done = match store.current() {
+        Ok(None) => "nothing was approved".to_string(),
+        Ok(Some(c)) => {
+            if a.project.as_ref().is_some_and(|p| *p != c.project) {
+                return Err(format!(
+                    "{} is approved, not that project: nothing changed",
+                    c.project
+                ));
+            }
+            store.withdraw(Some(&c)).map_err(|e| e.to_string())?;
+            format!("withdrawn {} {}", c.project, short(&c.sha256))
+        }
+        Err(e) => {
+            store.withdraw(None).map_err(|e| e.to_string())?;
+            format!(
+                "withdrawn what could not be read ({})",
+                safe(&e.to_string())
+            )
+        }
+    };
+    // a gateway that does not run has forgotten its rules
+    if gw_state(paths)? != VmState::Stopped {
+        close(&Rest(paths), &zones()).map_err(|e| format!("{done}, but not closed: {e}"))?;
+    }
+    println!("{done}: both zones are closed");
+    Ok(true)
+}
+
+fn gw_state(paths: &Paths) -> Result<VmState, String> {
+    let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30))?;
+    Ok(st
+        .and_then(|s| s.vms.into_iter().find(|v| v.name == "gw"))
+        .map_or(VmState::Stopped, |v| v.state))
+}
+
+/// What is in force before the question, and whether that is what is approved.
+fn now_line(
+    gw: &dyn Gateway,
+    store: &Store,
+    zs: &[Zone],
+    current: Option<&Approval>,
+) -> Result<(String, bool), String> {
+    let v = in_force(gw, zs, &public_key(store)?)?;
+    let mut s = v
+        .iter()
+        .zip(zs)
+        .map(|(f, z)| format!("{} {}", z.name, word(f)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let all = current.is_some_and(|c| v.iter().all(|f| is(f, c)));
+    if let Some(c) = current.filter(|_| !all) {
+        let _ = write!(
+            s,
+            " (approved: {} {}, not in force)",
+            c.project,
+            short(&c.sha256)
+        );
+    }
+    Ok((s, all))
+}
+
+/// Empty while there is no key: nothing in force is by it then.
+fn public_key(store: &Store) -> Result<String, String> {
+    let f = store.key_file();
+    Ok(Key::load(&f)
+        .map_err(|e| format!("{}: {e}", f.display()))?
+        .map(|k| k.public())
+        .unwrap_or_default())
+}
+
+fn word(f: &InForce) -> String {
+    match f {
+        InForce::Closed => "closed".into(),
+        InForce::OwnFile { entries } => {
+            format!("open by the image's own rules ({entries} entries)")
+        }
+        InForce::Approved {
+            project, version, ..
+        } => format!("{project} {}", short(version)),
+    }
+}
+
+fn is(f: &InForce, a: &Approval) -> bool {
+    matches!(f, InForce::Approved { project, version, ours: true, .. }
+        if *project == a.project && *version == a.sha256)
+}
+
+/// The rules as `status` shows them.
+#[derive(Debug, Default, Serialize)]
+pub struct Rules {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    /// The approved version, in force or not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approved: Option<String>,
+    /// The person's ceiling, or that there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ceiling: Option<String>,
+    zones: Vec<ZoneRules>,
+    /// Why it is not known what the gateway has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown: Option<String>,
+    /// What the person's settings kept closed at the approval and do not any more: `up` closes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    limits_gone: Vec<String>,
+    /// The version of the project's file, when it is not the approved one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ZoneRules {
+    zone: String,
+    /// What is approved is in force.
+    in_force: bool,
+    /// What the gateway has.
+    rules: String,
+    #[serde(skip)]
+    has: InForce,
+}
+
+/// What is approved, and what the gateway has: asked also when nothing is approved, as rules may
+/// be left there. `st`: the status just taken; without it the gateway is taken to run.
+pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
+    let store = Store::new(paths.approvals.clone());
+    let mut r = Rules::default();
+    let a = current(&store).unwrap_or_else(|e| {
+        r.errors.push(e);
+        None
+    });
+    if let Some(a) = &a {
+        r.project = Some(a.project.clone());
+        r.approved = Some(a.sha256.clone());
+        match Request::read(&a.file) {
+            Ok(q) if q.version() != a.sha256 => r.waiting = Some(q.version()),
+            Ok(_) => {}
+            Err(e) => r.errors.push(format!("{}: {e}", shown(&a.file))),
+        }
+        match settings::load(&paths.settings) {
+            Ok(s) => {
+                r.ceiling = Some(s.describe(&paths.settings));
+                r.limits_gone = limits_gone(a, &s);
+            }
+            Err(e) => r.errors.push(e),
+        }
+    }
+    let runs = st.is_none_or(|s| {
+        s.vms
+            .iter()
+            .any(|v| v.name == "gw" && v.state == VmState::Running)
+    });
+    if !runs {
+        return r;
+    }
+    let zs = zones();
+    match public_key(&store).and_then(|k| in_force(&Rest(paths), &zs, &k)) {
+        Ok(v) => {
+            r.zones = zs
+                .iter()
+                .zip(v)
+                .map(|(z, f)| ZoneRules {
+                    zone: z.name.clone(),
+                    in_force: a.as_ref().is_some_and(|a| is(&f, a)),
+                    rules: word(&f),
+                    has: f,
+                })
+                .collect();
+        }
+        Err(e) => r.unknown = Some(e),
+    }
+    r
+}
+
+pub fn render(r: &Rules) -> String {
+    let mut out = String::new();
+    if let (Some(p), Some(v)) = (&r.project, &r.approved) {
+        let v = short(v);
+        let next = if r.limits_gone.is_empty() {
+            "run up".to_string()
+        } else {
+            format!("sekimore-vm approve {p}")
+        };
+        if r.zones.is_empty() && r.unknown.is_none() {
+            let _ = writeln!(out, "rules  {p} {v} approved, not in force");
+        } else if r.zones.is_empty() {
+            let _ = writeln!(out, "rules  {p} {v} approved");
+        }
+        for z in &r.zones {
+            let _ = if z.in_force {
+                writeln!(out, "rules {:<8} {} in force", z.zone, z.rules)
+            } else {
+                writeln!(
+                    out,
+                    "rules {:<8} {}; {p} {v} is approved, not in force: {next}",
+                    z.zone, z.rules
+                )
+            };
+        }
+        if let Some(c) = &r.ceiling {
+            let _ = writeln!(out, "rules  {c}");
+        }
+        if !r.limits_gone.is_empty() {
+            let _ = writeln!(
+                out,
+                "rules  your settings no longer keep {} closed, as when you approved: sekimore-vm approve {p}",
+                r.limits_gone.join(", ")
+            );
+        }
+        if let Some(w) = &r.waiting {
+            let _ = writeln!(
+                out,
+                "rules  {p} {} waits for you: sekimore-vm approve {p}",
+                short(w)
+            );
+        }
+    } else {
+        out.push_str("rules  nothing approved\n");
+        for z in &r.zones {
+            let _ = match z.has {
+                InForce::Closed => Ok(()),
+                InForce::OwnFile { .. } => writeln!(out, "rules {:<8} {}", z.zone, z.rules),
+                InForce::Approved { .. } => writeln!(
+                    out,
+                    "rules {:<8} {} is still in force, and not approved: sekimore-vm approve --withdraw",
+                    z.zone, z.rules
+                ),
+            };
+        }
+    }
+    if let Some(e) = &r.unknown {
+        let _ = writeln!(out, "rules  what is in force is not known: {e}");
+    }
+    for e in &r.errors {
+        let _ = writeln!(out, "rules  {e}");
+    }
+    out
+}
+
+/// After the gw VM started: the approved version again, and nothing else. The person is not
+/// asked, the key signs.
+pub fn again(paths: &Paths) -> Result<(), String> {
+    let store = open_store(paths)?;
+    let _lock = store.lock().map_err(|e| e.to_string())?;
+    let Some(a) = current(&store)? else {
+        return close_leftovers(paths, &store);
+    };
+    let not = |e: String| format!("the approved rules were not put in force: {e}");
+    let config = store
+        .approved(&a)
+        .map_err(|e| not(format!("{e}: approve again")))?;
+    let key = Key::load(&store.key_file())
+        .map_err(|e| not(format!("{}: {e}", store.key_file().display())))?
+        .ok_or_else(|| not("the approval key is gone: approve again".into()))?;
+    let settings = settings::load(&paths.settings).map_err(not)?;
+    let gone = limits_gone(&a, &settings);
+    if !gone.is_empty() {
+        // the gateway may still have them from before, with the settings of then
+        let why = format!(
+            "{} no longer keeps {} closed, as it did when you approved. Put it back and run up, or: sekimore-vm approve {}",
+            shown(&paths.settings),
+            gone.join(", "),
+            a.project
+        );
+        return Err(match close(&Rest(paths), &zones()) {
+            Ok(()) => format!("closed both zones: {why}"),
+            Err(e) => format!("the zones are to be closed, and may not be ({e}): {why}"),
+        });
+    }
+    apply(
+        &Rest(paths),
+        &zones(),
+        &key,
+        &a,
+        &config,
+        &settings.document,
+    )
+    .map_err(not)
+}
+
+/// Nothing is approved: rules that a failed withdrawal left in the gateway go.
+fn close_leftovers(paths: &Paths, store: &Store) -> Result<(), String> {
+    let (gw, zs) = (Rest(paths), zones());
+    let left = |e: String| format!("nothing is approved, but the zones may be open: {e}");
+    let v = match in_force(&gw, &zs, "") {
+        Ok(v) => v,
+        // no gateway in this VM, or one without the API: `status` says so. It has no rules from
+        // here when nothing was ever approved
+        Err(_) if !store.used() => return Ok(()),
+        Err(e) => return Err(left(e)),
+    };
+    if v.iter().any(|f| matches!(f, InForce::Approved { .. })) {
+        close(&gw, &zs).map_err(left)?;
+    }
+    Ok(())
+}

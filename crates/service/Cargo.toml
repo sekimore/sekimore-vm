@@ -23,6 +23,9 @@ ring.workspace = true
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_IO", "Win32_System_Pipes"] }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 uds_windows.workspace = true
 windows-sys = { workspace = true, features = [
