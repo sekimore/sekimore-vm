@@ -9,12 +9,15 @@
 //! | POST | `/v1/up` | [`Status`] once both VMs answer on their control channel |
 //! | POST | `/v1/down` | [`Status`]; the daemon exits after answering |
 //! | POST | `/v1/vms/gw/restart` | [`Status`] once the gw VM answers again; the zone VM and the relays keep running |
+//! | POST | `/v1/zones/{zone}/exec` | a session in the zone's container, see [`enter`] |
 //! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is |
 //! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
 //!
 //! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
 
 use serde::{Deserialize, Serialize};
+
+pub mod enter;
 
 pub const PATH_STATUS: &str = "/v1/status";
 pub const PATH_UP: &str = "/v1/up";
@@ -71,7 +74,8 @@ pub struct VmStatus {
     /// When the guest last looked (Unix time, by the guest); absent: never, as far as it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_checked: Option<u64>,
-    /// Why the VM failed, when it did.
+    /// Why the VM failed, when it did; or, stopped or just restarted, that it did not
+    /// power off by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub disk: String,
@@ -117,6 +121,17 @@ pub struct DaemonInfo {
     /// The VMM and its pinned version, e.g. `openvmm <commit>` or `vfkit v0.6.4 <commit>`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vmm: String,
+    /// Signatures of git with the person's ssh-agent.
+    #[serde(default)]
+    pub signing: Signing,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signing {
+    pub on: bool,
+    /// Why it is off or, while it is on, why no signature is given now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
