@@ -351,34 +351,29 @@ fn contents_that_are_not_what_was_listed() {
 fn everything_deleted_at_once() {
     let h = Host::new();
     (0..300).for_each(|i| fs::write(h.folder.join(format!("f{i}")), "x").unwrap());
-    let mut round = 0;
+    // takes all of it, says so for a while, and then has nothing
+    let (mut has, mut scans) = (Vec::new(), 0);
     let mut honest = guest(vec![]);
     let s = h.run(
         opts(),
         Duration::from_secs(3),
         Box::new(move |c, m| {
-            if matches!(m, Msg::Scan { .. }) {
-                round += 1;
-                // takes all of it, says so for a while, and then has nothing
-                let all = (0..300)
-                    .map(|i| (format!("f{i}"), file(b"x")))
-                    .chain([("mine".to_owned(), file(b"mine"))]);
-                let set = if round == 5 { all.collect() } else { vec![] };
-                let gone = if round == 12 {
-                    (0..300)
-                        .map(|i| format!("f{i}"))
-                        .chain(["mine".into()])
-                        .collect()
-                } else {
-                    vec![]
-                };
-                return c.send(&Msg::Listing {
-                    now: 0,
-                    set,
-                    gone,
-                    odd: vec![],
-                    more: false,
-                });
+            match &m {
+                Msg::Put { files } => has.extend(files.iter().map(|f| f.path.clone())),
+                // counted from when it has everything: one file alone may go without a question
+                Msg::Scan { .. } if has.len() == 301 => {
+                    scans += 1;
+                    if scans > 7 {
+                        return c.send(&Msg::Listing {
+                            now: 0,
+                            set: vec![],
+                            gone: if scans == 8 { has.clone() } else { vec![] },
+                            odd: vec![],
+                            more: false,
+                        });
+                    }
+                }
+                _ => {}
             }
             honest(c, m)
         }),
