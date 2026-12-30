@@ -151,7 +151,7 @@ while True: b.append(b"x" * (16 << 20))' </dev/null > "/run/sekivm-full-$c" 2>&1
     wait "$ps"; a=$?; wait "$pt"; b=$?
     n=$(($(ooms) - n0)) f=$(cat /run/sekivm-full-sandbox /run/sekivm-full-trusted | grep -c '^full')
     d="both were full: $f of 2, ended with $a and $b (137: killed), least available to the VM $low MiB, out of memory in the VM as a whole: $n"
-    if [ "$f/$a/$b/$n" = 2/137/137/0 ]; then echo "ok $d"; else echo "fail $d"; fi
+    if [ "$f/$a/$b/$n" = 2/137/137/0 ]; then echo "ok $d"; else echo "fail $d; $(for c in sandbox trusted; do echo "$c: $(tail -n 2 "/run/sekivm-full-$c" | one | cut -c1-160)"; done | one)"; fi
     ;;
   get)
     extra=(); [ -n "${4:-}" ] && extra=(--resolve "$4")
