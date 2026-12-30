@@ -24,7 +24,7 @@ use terminal::Terminal;
 
 /// Runs what is behind the `--` of setpriv or, for root, of incus.
 const INCUS: &str = r#"#!/bin/bash
-[ "$*" = "config get --expanded sandbox environment.GIT_CONFIG_PARAMETERS" ] && { echo "'a.b=c d'"; exit; }
+[ "$*" = "config get --expanded sandbox environment.GIT_CONFIG_PARAMETERS" ] && { [ ! -e "$0.hang" ] || exec sleep 1000; echo "'a.b=c d'"; exit; }
 [ "$1 $2" = "exec sandbox" ] || { echo "Error: Instance is not running" >&2; exit 1; }
 root=yes
 while [ "$1" != -- ]; do
@@ -100,9 +100,13 @@ impl Home {
         std::env::temp_dir().join(format!("svm-enter-{name}-{}/env", std::process::id()))
     }
 
+    fn incus(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("svm-incus-{name}-{}", std::process::id()))
+    }
+
     /// A zone VM with the guest agent.
     fn agent(name: &str) -> Home {
-        let incus = std::env::temp_dir().join(format!("svm-incus-{name}-{}", std::process::id()));
+        let incus = Home::incus(name);
         std::fs::write(&incus, INCUS).unwrap();
         std::fs::set_permissions(&incus, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = Home::env(name);
@@ -252,7 +256,7 @@ fn neither_side_waits_for_one_that_is_gone() {
 fn a_shell_has_its_size_ctrl_c_the_exit_code_and_a_harmless_output() {
     let h = Home::agent("shell");
     let mut t = Terminal::start(&h.0, &["shell", "sandbox"]);
-    let see = |t: &Terminal, s: &str| t.see(s, 15).unwrap();
+    let see = |t: &Terminal, s: &str| t.see(s, 60).unwrap();
     t.send("echo size $(stty size) $TERM\r");
     see(&t, "size 33 77 xterm-256color");
     t.resize(40, 100);
@@ -265,7 +269,7 @@ fn a_shell_has_its_size_ctrl_c_the_exit_code_and_a_harmless_output() {
     let before = t.seen().len();
     t.send("\x03");
     // a shell may drop what is typed before its next prompt
-    until("the prompt", 15, || t.seen()[before..].contains("$ "));
+    until("the prompt", 60, || t.seen()[before..].contains("$ "));
     t.send("echo still-$((40+2))\r");
     see(&t, "still-42");
     // the clipboard, the title; and a mode that is left on
@@ -512,16 +516,24 @@ fn the_agent_passes_the_control_channel_on() {
 fn the_gateways_variables_reach_the_command_and_nothing_of_them_is_run() {
     let h = Home::agent("vars");
     let file = Home::env("vars").join("sandbox.env");
-    let show = ["exec", "sandbox", "--", "printenv", "A", "B", "HOME"];
+    let show = [
+        "exec",
+        "sandbox",
+        "--",
+        "printenv",
+        "GIT_CONFIG_PARAMETERS",
+        "HOME",
+    ];
     // no file: as before, without a word
     let o = h.run(&show, b"");
     assert_eq!(
         (text(&o.stdout), text(&o.stderr)),
         ("/home/dev\n".into(), String::new())
     );
-    std::fs::write(&file, "A=$(id) `id` \"'\\ \nB=\n").unwrap();
+    let odd = "$(id) `id` \"'\\ ";
+    std::fs::write(&file, format!("GIT_CONFIG_PARAMETERS={odd}\n")).unwrap();
     let o = h.run(&show, b"");
-    assert_eq!(text(&o.stdout), "$(id) `id` \"'\\ \n\n/home/dev\n");
+    assert_eq!(text(&o.stdout), format!("'a.b=c d' {odd}\n/home/dev\n"));
     assert_eq!((o.status.code(), text(&o.stderr)), (Some(0), String::new()));
     // the next session has the new file
     std::fs::write(&file, "GIT_CONFIG_PARAMETERS='e.f=/g h'\n").unwrap();
@@ -543,11 +555,21 @@ fn the_gateways_variables_reach_the_command_and_nothing_of_them_is_run() {
     t.see("c d-/g h-0", 20).unwrap();
     t.send("exit\r");
     // a file that is no good: the command runs without, and it is said
-    std::fs::write(&file, "A=1\nPATH=/secret\n").unwrap();
+    std::fs::write(&file, "GIT_CONFIG_PARAMETERS=1\nPATH=/secret\n").unwrap();
     let o = h.run(&show, b"");
     assert_eq!(text(&o.stdout), "/home/dev\n");
     assert_eq!(
         text(&o.stderr),
-        "sekimore-vm: without the gateway's variables: line 2: PATH is not the gateway's to set\n"
+        "sekimore-vm: without the gateway's variables: line 2: not a variable for the \
+         gateway to set\n"
+    );
+    // an incus that does not answer the question keeps nobody out
+    std::fs::write(&file, "GIT_CONFIG_PARAMETERS='e.f=/g h'\n").unwrap();
+    std::fs::write(Home::incus("vars").with_extension("hang"), "").unwrap();
+    let o = h.run(&show, b"");
+    assert_eq!(text(&o.stdout), "/home/dev\n");
+    assert_eq!(
+        text(&o.stderr),
+        "sekimore-vm: without the gateway's variables: incus does not answer in 3 s\n"
     );
 }

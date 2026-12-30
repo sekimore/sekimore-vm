@@ -121,15 +121,23 @@ incus image delete "$IMG" >/dev/null 2>&1
 # is quoted. No file, as after each boot of the VM until the host hands it over: no variables
 cat > "$img/gateway-env" <<'EOF'
 #!/bin/sh
+# As the guest agent does it for exec, shell and ssh (crates/guest-agent/src/env.rs): these names and
+# no others, and one wrong line leaves out all
+names="GIT_CONFIG_PARAMETERS"
 f=/opt/sekimore/gateway/env
 [ -r "$f" ] || exit 0
-exec awk '{
+no() { echo "sekimore: without the gateway's variables: $1" >&2; exit 0; }
+[ "$(wc -c < "$f")" -le 16384 ] || no "too large"
+[ "$(tr -d '\000' < "$f" | wc -c)" = "$(wc -c < "$f")" ] || no "a NUL"
+LC_ALL=C awk -v names="$names" 'BEGIN { split(names, a, " "); for (i in a) ok[a[i]] = 1 }
+{
   i = index($0, "="); name = substr($0, 1, i - 1); value = substr($0, i + 1)
-  if (name !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || value ~ /[[:cntrl:]]/) next
-  if (name ~ /^(BASHOPTS|BASH_ENV|ENV|HOME|IFS|LANG|LOGNAME|PATH|PWD|SHELL|SHELLOPTS|TERM|USER|LD_.*)$/) next
+  if (!(name in ok) || (name in seen) || length(value) > 4096 || value ~ /[[:cntrl:]]/) exit bad = 1
+  seen[name] = 1
   gsub(/[\\"`$]/, "\\\\&", value)
-  print name "=\"" value "\""
-}' "$f"
+  out = out name "=\"" value "\"\n"
+}
+END { if (bad) exit 1; printf "%s", out }' "$f" || no "a line that is not for it to set"
 EOF
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
