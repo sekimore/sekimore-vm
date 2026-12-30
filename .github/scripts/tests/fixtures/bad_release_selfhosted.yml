@@ -1,0 +1,9 @@
+name: t
+on:
+  workflow_dispatch:
+jobs:
+  j:
+    runs-on: [self-hosted, vm-mac-arm64]
+    environment: release
+    steps:
+      - run: echo hi
