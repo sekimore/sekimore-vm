@@ -109,6 +109,16 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
 
   A boot of the zone VM takes it too; `incus start` and `incus restart` do not.
+- `sandbox` can be made from a Dockerfile, built in its own dockerd: what the file runs has the wire, the rules and the limits of `sandbox`. In the zone VM:
+
+  ```
+  /usr/local/lib/sekivm/ct-build.sh sandbox VERSION=3 < Dockerfile    # VERSION=3: a build argument
+  /usr/local/lib/sekivm/ct-build.sh --cancel sandbox
+  ```
+
+  - A good build is taken like any other new container, with the image's ENV and USER. A failed one names the step; the container in use stays. The log is in `/var/lib/sekivm/build/sandbox/log`.
+  - Nothing is sent along with the Dockerfile, so COPY and ADD of local files fail. ENTRYPOINT and CMD do not run.
+  - It ends after an hour, or when less than 512 MiB are free in the pool. An image is in the pool up to three times: allow 16 GiB for one of 4 GiB.
 - With `ct-make.sh --layer sandbox <image>` the image can be another Linux, without systemd and docker. The app layer (`image/zone/layer.sh`) is mounted read-only at `/opt/sekimore`; its init runs instead of the image's `ENTRYPOINT`, `CMD` or systemd. By hand, on other images, in docker only:
 
   ```
@@ -176,6 +186,8 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
 | `zones.container.new` | a new sandbox is made while the one in use works on, and taken at its next start: `/home`, `/work` and docker's images are there, a file elsewhere in the old root is not; confined and on its wire, trusted untouched |
 | `zones.container.back` | a new sandbox whose init ends at once, and one without an init: the one before runs again with all its files, and the reason is given |
+| `zones.container.build.fails` | a Dockerfile with a step that fails: the step is named and its output is in the log; a download from a name that is not allowed fails; trusted is not built. sandbox works on |
+| `zones.container.build` | sandbox from a Dockerfile: the file's sha256, a build argument, ENV, USER and a home of the image are there; confined, limited and on its wire as before, and docker runs a nested container |
 | `zones.container.layer` | a new sandbox from an image that holds one static program and no libc: init and docker come from the app layer (`/opt/sekimore`); confined; nested containers with a limit, an AppArmor profile and the wire's network; a killed dockerd is started again; then sandbox is ours again |
 | `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
 | `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on |
