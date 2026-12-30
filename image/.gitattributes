@@ -1,0 +1,2 @@
+# Guest scripts: LF on a Windows checkout too (bash in the guest reads them as they are).
+* text=auto eol=lf

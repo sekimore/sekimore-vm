@@ -77,6 +77,8 @@ struct World {
     poweroff_works: bool,
     quit_works: bool,
     never_ctl: bool,
+    /// starting this VM kills the other one's process (it dies during a restart)
+    kills_other_on_start: Option<String>,
 }
 
 #[derive(Clone)]
@@ -153,6 +155,10 @@ impl Host for Fake {
     }
     fn start_vm(&self, _: &Verified, spec: &VmSpec) -> Result<Proc, String> {
         self.w().calls.push(format!("start {}", spec.name));
+        if self.w().kills_other_on_start.as_deref() == Some(spec.name.as_str()) {
+            let other = if spec.name == "gw" { "zone" } else { "gw" };
+            self.proc(other).lock().unwrap().exited = Some(1);
+        }
         Ok(self.add_proc(&spec.name))
     }
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {
@@ -198,6 +204,10 @@ impl Host for Fake {
     }
     fn clean(&self) -> io::Result<()> {
         self.w().calls.push("clean".into());
+        Ok(())
+    }
+    fn clean_vm(&self, vm: &str) -> io::Result<()> {
+        self.w().calls.push(format!("clean {vm}"));
         Ok(())
     }
     fn wait_free(&self, spec: &VmSpec) -> Result<(), String> {
@@ -446,4 +456,110 @@ fn up_rebuilds_when_a_relay_died() {
     let st = svc.up().unwrap();
     assert!(st.wires.iter().all(|w| w.relay), "{:?}", st.wires);
     assert!(f.proc("relay-b").lock().unwrap().exited.is_none());
+}
+
+#[test]
+fn restart_boots_the_gw_vm_again_and_leaves_the_zone_and_the_relays() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let zone = f.proc("zone");
+    let gw_before = f.proc("gw");
+    let n = f.calls().len();
+    let st = svc.restart("gw").unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    // the old gw was powered off, a new one started; nothing else was touched
+    assert_eq!(gw_before.lock().unwrap().exited, Some(0));
+    assert!(f.proc("gw").lock().unwrap().exited.is_none());
+    assert!(zone.lock().unwrap().exited.is_none());
+    assert!(f.proc("relay-a").lock().unwrap().exited.is_none());
+    let c = &f.calls()[n..];
+    let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
+    assert!(pos("exec gw systemctl poweroff") < pos("clean gw"));
+    assert!(pos("clean gw") < pos("start gw"));
+    assert!(
+        !c.iter()
+            .any(|x| x == "clean" || x == "start zone" || x.starts_with("relay") || x == "verify"),
+        "{c:?}"
+    );
+}
+
+#[test]
+fn restart_brings_back_a_gw_vm_that_powered_off() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("gw").lock().unwrap().exited = Some(0);
+    assert_eq!(
+        svc.status()
+            .vms
+            .iter()
+            .find(|v| v.name == "gw")
+            .unwrap()
+            .state,
+        VmState::Failed
+    );
+    let n = f.calls().len();
+    let st = svc.restart("gw").unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    let c = &f.calls()[n..];
+    assert!(!c.iter().any(|x| x.contains("poweroff")), "{c:?}");
+    assert_eq!(
+        c.iter().filter(|x| x.starts_with("start")).count(),
+        1,
+        "{c:?}"
+    );
+    assert!(st.vms.iter().all(|v| v.error.is_none()));
+}
+
+#[test]
+fn restart_is_refused_unless_the_rest_is_up_and_touches_nothing() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    // nothing up yet
+    assert!(matches!(svc.restart("gw"), Err(ApiError::Failed(m)) if m.contains("run up")));
+    svc.up().unwrap();
+    f.proc("zone").lock().unwrap().exited = Some(1);
+    let gw = f.proc("gw");
+    assert!(matches!(svc.restart("gw"), Err(ApiError::Failed(m)) if m.contains("run up")));
+    assert!(
+        gw.lock().unwrap().exited.is_none(),
+        "the running gw was left alone"
+    );
+    assert!(matches!(svc.restart("nope"), Err(ApiError::Failed(m)) if m.contains("no VM")));
+}
+
+#[test]
+fn a_restart_that_does_not_come_back_shows_the_vm_failed() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.w().crash_on_boot = Some("gw".into());
+    let e = svc.restart("gw").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("gw")),
+        "{e:?}"
+    );
+    let st = svc.status();
+    let gw = st.vms.iter().find(|v| v.name == "gw").unwrap();
+    assert_eq!(gw.state, VmState::Failed);
+    assert!(gw.error.is_some());
+    assert!(f.proc("zone").lock().unwrap().exited.is_none());
+    // up rebuilds it
+    f.w().crash_on_boot = None;
+    assert!(all(&svc.up().unwrap(), VmState::Running));
+}
+
+#[test]
+fn a_zone_that_dies_while_the_gw_restarts_does_not_take_the_new_gw_down() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.w().kills_other_on_start = Some("gw".into());
+    let st = svc.restart("gw").unwrap_or_else(|e| panic!("{e:?}"));
+    let gw = st.vms.iter().find(|v| v.name == "gw").unwrap();
+    assert_eq!(gw.state, VmState::Running);
+    assert!(f.proc("gw").lock().unwrap().exited.is_none());
+    let z = st.vms.iter().find(|v| v.name == "zone").unwrap();
+    assert_eq!(z.state, VmState::Failed);
 }

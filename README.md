@@ -15,6 +15,8 @@ Work in progress.
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
 | `crates/proto` | wire formats: the cable's frames, the control channel |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
+| `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
+| `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
 | `test/accept` | acceptance on a real machine ([README](test/accept/README.md)) |
 | `spike/` | frozen evidence; its Go code is the specification the crates port |
 
@@ -22,6 +24,8 @@ Work in progress.
 sekimore-vm up        # start the daemon if needed, boot the gw VM and the zone VM, link wires a and b
 sekimore-vm status    # one line per VM and per wire (-v for details, --json)
 sekimore-vm down      # power off, stop the relays, remove the sockets; disks stay
+sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
+sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 ```
 
 Checks on Linux:

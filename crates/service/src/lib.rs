@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod daemon;
+pub mod gwconf;
 pub mod handlers;
 pub mod host;
 pub mod http;

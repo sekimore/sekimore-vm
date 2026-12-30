@@ -1,7 +1,7 @@
 name: win-accept
 
-# Runs test/accept/accept.ps1 on the maintainer's own Windows x64 machine (self-hosted runner,
-# see test/accept/README.md). Manual only: never add pull_request, pull_request_target, push or
+# Runs test/accept/accept.ps1 (or accept-gw.ps1, slice 2) on the maintainer's own Windows x64
+# machine (self-hosted runner, see test/accept/README.md). Manual only: never add pull_request, pull_request_target, push or
 # schedule here, or anyone's code could run on that machine.
 on:
   workflow_dispatch:
@@ -12,6 +12,10 @@ on:
         default: false
       mtu_sweep:
         description: "Also measure wire a at MTU 1500, 9000, 16384 and 65520 (accept.ps1 -MtuSweep, Issue #67)"
+        type: boolean
+        default: false
+      gw_image:
+        description: "Slice 2 instead: the gw VM image with sekimore-gw and its rows (accept-gw.ps1, Issue #62)"
         type: boolean
         default: false
 
@@ -30,6 +34,7 @@ jobs:
     env:
       REPROVISION: ${{ inputs.reprovision }}
       MTU_SWEEP: ${{ inputs.mtu_sweep }}
+      GW_IMAGE: ${{ inputs.gw_image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,23 +45,24 @@ jobs:
       # masked by the kit. So the console goes to a file next to the results, which stay in the
       # workspace on the machine (the next checkout's clean removes them; runner.temp would be
       # emptied as soon as the job ends). Only summary.md reaches the job log and the artifact.
-      - name: Run accept.ps1
+      - name: Run accept.ps1 or accept-gw.ps1
         # Windows PowerShell 5.1 without depending on the runner user's execution policy
         shell: powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
         run: |
           $results = Join-Path $env:GITHUB_WORKSPACE 'test\accept\results'
           New-Item -ItemType Directory -Force -Path $results | Out-Null
-          $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'test\accept\accept.ps1', '-FetchOpenVmm')
           # the inputs arrive as env vars only and are compared with a fixed value
+          $file = if ($env:GW_IMAGE -eq 'true') { 'test\accept\accept-gw.ps1' } else { 'test\accept\accept.ps1' }
+          $argv = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $file, '-FetchOpenVmm')
           if ($env:REPROVISION -eq 'true') { $argv += '-Reprovision' }
-          if ($env:MTU_SWEEP -eq 'true') { $argv += '-MtuSweep' }
+          if ($env:MTU_SWEEP -eq 'true' -and $env:GW_IMAGE -ne 'true') { $argv += '-MtuSweep' }
           # no -Wait: it would also wait for any daemon or openvmm.exe left behind, until the timeout
           $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argv -NoNewWindow -PassThru `
             -RedirectStandardOutput (Join-Path $results 'console.log') `
             -RedirectStandardError (Join-Path $results 'console.err')
           $null = $p.Handle  # keeps the exit code readable after the process ends
           $p.WaitForExit()
-          "accept.ps1 exited $($p.ExitCode); its console is in test\accept\results\console.log on the machine"
+          "$file exited $($p.ExitCode); its console is in test\accept\results\console.log on the machine"
           exit $p.ExitCode
 
       - name: Pick summary.md

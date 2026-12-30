@@ -3,7 +3,8 @@
 //! `up` checks the pinned VMM, clears what an earlier run left, starts one relay per wire, starts
 //! both VMs and waits for both control channels. `down` powers the guests off over the control
 //! channel, waits for the VMM to exit (then asks the VMM itself to quit, then kills it), stops
-//! the relays and removes the sockets. Disks stay.
+//! the relays and removes the sockets. Disks stay. `restart` boots one VM again (the gw VM
+//! after a poweroff or a crash) while the other VM and the relays keep running.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -38,6 +39,11 @@ pub trait Api: Send + Sync {
     fn status(&self) -> Status;
     fn up(&self) -> Result<Status, ApiError>;
     fn down(&self) -> Result<Status, ApiError>;
+    /// Powers `vm` off when it runs and boots it again. The other VM and the relays keep
+    /// running, so it needs them up.
+    fn restart(&self, vm: &str) -> Result<Status, ApiError> {
+        Err(ApiError::Failed(format!("restart {vm}: not supported")))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,11 +214,26 @@ impl<H: Host> Service<H> {
             }
             g.verified = Some(verified);
         }
+        self.wait_ctl(None)
+    }
+
+    /// Waits until every starting VM (`only`: that one) answers on its control channel; an error
+    /// when one of them fails or the time is up. With `only`, another VM failing meanwhile is
+    /// not this wait's business (it shows in the status).
+    fn wait_ctl(&self, only: Option<&'static str>) -> Result<(), String> {
         let end = Instant::now() + self.timing.ctl;
+        // one VM restarting: look more often, the others are not waited for
+        let poll = match only {
+            Some(_) => self.timing.poll.min(Duration::from_millis(250)),
+            None => self.timing.poll,
+        };
         loop {
             let pending: Vec<&'static str> = {
                 let mut g = self.lock();
                 for vm in g.vms.iter_mut() {
+                    if only.is_some_and(|n| n != vm.name) {
+                        continue;
+                    }
                     let name = vm.name;
                     vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
                     if vm.state == VmState::Failed {
@@ -225,7 +246,7 @@ impl<H: Host> Service<H> {
                 }
                 g.vms
                     .iter()
-                    .filter(|v| v.state == VmState::Starting)
+                    .filter(|v| v.state == VmState::Starting && only.is_none_or(|n| n == v.name))
                     .map(|v| v.name)
                     .collect()
             };
@@ -246,7 +267,7 @@ impl<H: Host> Service<H> {
                     self.timing.ctl.as_secs()
                 ));
             }
-            std::thread::sleep(self.timing.poll);
+            std::thread::sleep(poll);
         }
     }
 
@@ -308,6 +329,115 @@ impl<H: Host> Service<H> {
         g.verified = None;
         drop(g);
         let _ = self.host.clean();
+    }
+
+    /// Powers the VM at `i` off (poweroff, then quit, then kill), as `tear_down` does for all.
+    fn stop_one(&self, i: usize) {
+        let name = {
+            let mut g = self.lock();
+            let vm = &mut g.vms[i];
+            if vm.proc.is_none() {
+                return;
+            }
+            vm.on(Event::Stop);
+            vm.name
+        };
+        let _ = self
+            .host
+            .exec(name, "systemctl poweroff", Duration::from_secs(10));
+        for (d, step) in [(self.timing.poweroff, 0), (self.timing.quit, 1)] {
+            let end = Instant::now() + d;
+            loop {
+                let mut g = self.lock();
+                let vm = &mut g.vms[i];
+                match vm.proc.as_mut().map(|p| p.try_wait()) {
+                    None => return,
+                    Some(Ok(Some(_))) => {
+                        vm.proc = None;
+                        vm.on(Event::Exited);
+                        return;
+                    }
+                    _ => {}
+                }
+                if Instant::now() >= end {
+                    if step == 0 {
+                        if let Some(p) = vm.proc.as_mut() {
+                            let _ = p.quit();
+                        }
+                    }
+                    break;
+                }
+                drop(g);
+                std::thread::sleep(self.timing.poll.min(Duration::from_millis(100)));
+            }
+        }
+        let mut g = self.lock();
+        let vm = &mut g.vms[i];
+        if let Some(mut p) = vm.proc.take() {
+            let _ = p.kill();
+            vm.on(Event::Exited);
+        }
+    }
+
+    /// `Err((false, why))`: refused, nothing was touched; `Err((true, why))`: the VM did not
+    /// come back.
+    fn restart_vm(&self, vm: &str) -> Result<(), (bool, String)> {
+        let i = {
+            let mut g = self.lock();
+            for v in g.vms.iter_mut() {
+                let name = v.name;
+                v.reap(self.host.vmm_name(), || self.host.vm_logs(name));
+            }
+            let Some(i) = g.vms.iter().position(|v| v.name == vm) else {
+                return Err((false, format!("no VM named {vm}")));
+            };
+            let relays_up = g
+                .relays
+                .iter()
+                .all(|r| r.as_ref().is_some_and(|r| r.running()));
+            let others_up = g
+                .vms
+                .iter()
+                .enumerate()
+                .all(|(j, v)| j == i || v.state == VmState::Running);
+            if !relays_up || !others_up || g.verified.is_none() {
+                return Err((
+                    false,
+                    format!(
+                        "restart {vm} keeps the other VMs and the relays running, and they are not all up: run up"
+                    ),
+                ));
+            }
+            i
+        };
+        self.stop_one(i);
+        // the VMM that just exited may still hold the VM (vfkit's disk lock)
+        let spec = self.lock().vms[i].spec.clone();
+        self.host.wait_free(&spec).map_err(|e| (true, e))?;
+        self.host
+            .clean_vm(vm)
+            .map_err(|e| (true, format!("clearing {vm}'s socket: {e}")))?;
+        {
+            let mut g = self.lock();
+            let g = &mut *g;
+            let v = &mut g.vms[i];
+            v.error = None;
+            // Stopped (asked) or Failed (it had died): both start again
+            if v.state == VmState::Stopping {
+                v.state = VmState::Stopped;
+            }
+            v.on(Event::Start);
+            let Some(verified) = g.verified.as_ref() else {
+                return Err((true, "the VMM is not verified: run up".into()));
+            };
+            let p = self
+                .host
+                .start_vm(verified, &v.spec)
+                .map_err(|e| (true, e))?;
+            v.proc = Some(p);
+        }
+        let name = self.lock().vms[i].name;
+        self.wait_ctl(Some(name)).map_err(|e| (true, e))
     }
 
     /// Waits until every VMM has exited, or `d`.
@@ -434,6 +564,25 @@ impl<H: Host> Api for Service<H> {
         }
         drop(_release);
         r.map(|_| self.status()).map_err(ApiError::Failed)
+    }
+
+    fn restart(&self, vm: &str) -> Result<Status, ApiError> {
+        drop(self.claim()?);
+        let release = self.release_on_drop();
+        let r = self.restart_vm(vm);
+        if let Err((true, e)) = &r {
+            let mut g = self.lock();
+            if let Some(v) = g.vms.iter_mut().find(|v| v.name == vm) {
+                if let Some(mut p) = v.proc.take() {
+                    let _ = p.kill();
+                }
+                v.state = VmState::Failed;
+                v.error.get_or_insert_with(|| e.clone());
+            }
+        }
+        drop(release);
+        r.map(|_| self.status())
+            .map_err(|(_, e)| ApiError::Failed(e))
     }
 
     fn down(&self) -> Result<Status, ApiError> {

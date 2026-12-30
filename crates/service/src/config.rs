@@ -59,17 +59,38 @@ pub struct WireDef {
     pub name: &'static str,
     /// The vsock port both guests' forwarders connect to (the disks' provisioning sets it).
     pub port: u32,
+    /// The zone's container on this wire, and the gateway's tenant for it.
+    pub tenant: &'static str,
+    /// The wire's TAP in the gw VM and in the zone VM (the provisioning sets them).
+    pub gw_mac: &'static str,
+    pub zone_mac: &'static str,
+    /// Addresses on the wire's /24: the gateway's and the zone side's.
+    pub gw_addr: &'static str,
+    pub zone_addr: &'static str,
 }
+
+/// The prefix length of every wire's subnet.
+pub const WIRE_PREFIX: u8 = 24;
 
 /// Wire a (sandbox) and wire b (trusted), each with a relay of its own.
 pub const WIRES: [WireDef; 2] = [
     WireDef {
         name: "a",
         port: 1024,
+        tenant: "sandbox",
+        gw_mac: "02:5e:c0:00:01:01",
+        zone_mac: "02:5e:c0:00:01:02",
+        gw_addr: "10.100.1.1",
+        zone_addr: "10.100.1.2",
     },
     WireDef {
         name: "b",
         port: 1026,
+        tenant: "trusted",
+        gw_mac: "02:5e:c0:00:02:01",
+        zone_mac: "02:5e:c0:00:02:02",
+        gw_addr: "10.100.2.1",
+        zone_addr: "10.100.2.2",
     },
 ];
 
