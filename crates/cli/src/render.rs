@@ -38,6 +38,9 @@ fn wire_line(w: &WireStatus) -> String {
 }
 
 fn ago(now: u64, t: u64) -> String {
+    if t > now + 3600 {
+        return "at a time still to come, by its clock".into();
+    }
     match now.saturating_sub(t) / 3600 {
         0 => "within the last hour".into(),
         h @ 1..=47 => format!("{h} h ago"),
@@ -152,6 +155,7 @@ mod tests {
     fn how_long_ago() {
         let t = 1_767_000_000;
         assert_eq!(ago(t, t + 5), "within the last hour");
+        assert_eq!(ago(t, t + 7200), "at a time still to come, by its clock");
         assert_eq!(ago(t + 3599, t), "within the last hour");
         assert_eq!(ago(t + 3600, t), "1 h ago");
         assert_eq!(ago(t + 47 * 3600, t), "47 h ago");
