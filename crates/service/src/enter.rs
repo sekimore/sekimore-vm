@@ -141,7 +141,9 @@ fn relay(client: &Stream, guest: &Stream, req: &ExecRequest) -> io::Result<()> {
     std::thread::spawn(move || {
         while let Ok(Some(m)) = ToGuest::read(&mut from) {
             if m.write(&mut to).is_err() {
-                break;
+                // the guest is gone, which the other side reads after what came before it: closing
+                // here would lose an exit code that waits to be read (macOS discards it)
+                return;
             }
         }
         let _ = to.shutdown(Shutdown::Both);
