@@ -475,21 +475,30 @@ lxc.apparmor.profile = unconfined" </dev/null 2>&1; incus start $S </dev/null 2>
     row "restart.tainted.$1" $? "$1's root set on its eth0: $k, MTU 1400, and powered off: $2 restarts and has its wire ($n2); $1 starts with none of it ($n1)" "set: '$k'; $1 off: $off; $2 restart $r2, https $b2, eth0 '$n2' (before '$w2'); $1 then https $b1, eth0 '$n1' (before '$w1'), left: '${left:-nothing}'; $(echo "$e" | one)"
   done
 
-  # incusd restarted, several times: "incus exec" into a running container must go on working too
-  a=$(cpid $S) b=$(cpid $T); bad=
+  # incusd restarted while both containers work: each makes and removes a device file all the time,
+  # one of the calls Incus answers for them (security.syscalls.intercept). "incus exec" has to work
+  # again too: LXC loses its connection to incusd when such a call comes while incusd is away, takes
+  # a new one at the next such call, and an exec in between fails ("Failed to retrieve PID")
+  a=$(cpid $S) b=$(cpid $T); bad=; slow=0
+  for c in $S $T; do cx "$c" systemd-run --quiet --collect --unit=sekivm-mknod sh -c 'while :; do mknod /run/sekivm-null c 1 3; rm -f /run/sekivm-null; sleep 0.2; done' </dev/null; done
   for i in 1 2 3 4 5 6 7 8; do
     systemctl reset-failed incus.service; systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5
     for c in $S $T; do
-      e=$(incus exec "$c" -- true </dev/null 2>&1) && continue
-      bad="$bad restart $i: incus exec $c: $e;"
-      { echo "== $c after restart $i of incusd: $e"; ls -l "/var/log/incus/$c" "/run/incus/$c"; tail -n 15 "/var/log/incus/$c/forkexec.log"; echo "-- lxc.log"; tail -n 8 "/var/log/incus/$c/lxc.log"
-        echo "-- its monitor"; for p in $(pgrep -f "lxc monitor.*$c"); do cat "/proc/$p/wchan" "/proc/$p/stack"; ls -l "/proc/$p/fd" | grep -c socket; done
-        sleep 5; echo "-- 5 s later: $(incus exec "$c" -- true </dev/null 2>&1; echo $?)"; systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5; echo "-- after another restart: $(incus exec "$c" -- true </dev/null 2>&1; echo $?)"; } >> /run/sekivm-diag 2>&1
+      incus exec "$c" -- true >/dev/null 2>&1 </dev/null && continue
+      slow=$((slow + 1)); wait_for 15 incus exec "$c" -- true || bad="$bad restart $i: incus exec $c: $(incus exec "$c" -- true </dev/null 2>&1);"
     done
-    [ -z "$bad" ] || break
   done
+  for c in $S $T; do cx "$c" systemctl stop sekivm-mknod </dev/null; done
   [ -n "$a" ] && [ -n "$b" ] && [ -z "$bad" ] && [ "$(cpid $S)" = "$a" ] && [ "$(cpid $T)" = "$b" ] && reaches $S && reaches $T
-  row restart.incusd $? "incusd restarted 8 times: both containers kept their init ($a, $b) and their wires, and answer incus exec" "$bad $S init $a -> $(cpid $S), $T $b -> $(cpid $T); https $(https $S "$ALLOWED"), $(https $T "$ALLOWED")"
+  row restart.incusd $? "incusd restarted 8 times while both work: they kept their init ($a, $b) and their wires, and answer incus exec (not at once $slow of 16 times)" "$bad $S init $a -> $(cpid $S), $T $b -> $(cpid $T); https $(https $S "$ALLOWED"), $(https $T "$ALLOWED")"
+  # the same with such calls only while incusd is away, then none for 20 s, then one
+  cx $T systemd-run --quiet --collect --unit=sekivm-mknod sh -c 'm() { mknod /run/sekivm-null c 1 3; rm -f /run/sekivm-null; }; i=0; while [ $i -lt 30 ]; do m; i=$((i + 1)); sleep 0.2; done; sleep 20; m; sleep 5' </dev/null
+  # not incus.socket: incus-startup.service needs it, and stops the containers when it goes
+  systemctl reset-failed incus.service; systemctl stop incus.service; sleep 7; systemctl start incus.service; wait_for 60 incus admin waitready --timeout 5
+  e=$(incus exec $T -- true </dev/null 2>&1); r=$?; t0=$(date +%s)
+  wait_for 40 incus exec $T -- true; r2=$?
+  [ $r2 = 0 ] && [ "$(cpid $T)" = "$b" ]
+  row restart.incusd.exec $? "calls Incus answers for $T while incusd was away: incus exec then $([ $r = 0 ] && echo works || echo "fails ($e), and works again after $(($(date +%s) - t0)) s, at $T's next such call"); its init and wire stay" "incus exec $T: $e (exit $r), still failing 40 s later; init $b -> $(cpid $T)"
 }
 
 case $MODE in

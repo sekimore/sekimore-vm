@@ -508,9 +508,7 @@ try {
     'sandbox.work', 'trusted.work', 'work.owner', 'escape.suid-in-work', 'work.remount', 'escape.mknod', 'escape.work-mount', 'work.git', 'work.nested-root-files',
     'escape.pids', 'escape.hog', 'vm.memory', 'sandbox.apt-sources', 'trusted.apt-sources',
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'vm.disk') 2400
-  Zones-Rows 'restarts' $AllowHost @('restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.unconfined', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd') 1500
-  $dg = (Ex 'zone' 'tail -c 6000 /run/sekivm-diag 2>/dev/null' 10).Out
-  if ($dg) { Notes 'zones.restart.incusd, in the zone VM:'; Notes '```'; Notes $dg; Notes '```' }
+  Zones-Rows 'restarts' $AllowHost @('restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.unconfined', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec') 1500
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()

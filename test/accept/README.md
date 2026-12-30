@@ -64,6 +64,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   | the container, or the zone VM | ends; a new one at the start: nothing the container's root did to the old one is left | started again, on the new one |
   | the container's root deletes eth0 | gone until the container's next start: only that container is cut off | waits |
 
+- After a restart of incusd, `incus exec` into a container can fail ("Failed to retrieve PID of executing child process"): when the container made a call that Incus answers for it (`mknod`, `setxattr`) while incusd was away, LXC has no connection to incusd until its next such call. The container and its wire go on. It ends by itself, or with a restart of the container.
 - The zone VM's disk (20 GB): each part is a loop file with a size of its own, and all of them full still leave the VM its reserve (`disk-room.sh` in the VM prints it; provisioning fails when it does not fit).
 
   | Part | Size | Bounds |
@@ -101,7 +102,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.escape.pids`, `zones.escape.hog` | sandbox stops at its process and memory limits while trusted works |
 | `zones.escape.disk-full`, `zones.escape.disk-full.subvolume` | sandbox stops at its root's quota, and at its pool's size in a btrfs subvolume it made; trusted (and the VM, as an ordinary user) still write |
 | `zones.work.full`, `zones.vm.reserve`, `zones.work.grow` | sandbox fills `/work`: "no space", while the VM and both roots still write; trusted deletes the file and the space is back. Both pools and `/work` full at once: the VM still writes 1 GiB. `/work` grows while both run, and not beyond the disk |
-| `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither |
+| `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither, and `incus exec` works again (`restart.incusd.exec`: after the failure above too) |
 | `zones.restart.tainted.<c>` | the container's root names its eth0 like the other wire, sets an alias, MTU, address and queue, and powers off: the other container restarts on its wire, and this one starts with none of it |
 | `zones.restart.unconfined` | sandbox started without its AppArmor profile is stopped; with it, it runs again (the control) |
 | `gw.restart.<n>`, `gw.restart.time` | INFO: from the gw VM's poweroff until sandbox reaches the allowed host again, with the parts (openvmm exit, boot until the control channel, the rest); the median over `-RestartRounds` (3). Target about 5 s |
