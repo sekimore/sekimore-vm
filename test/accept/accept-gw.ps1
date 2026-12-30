@@ -80,8 +80,8 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 
 . (Join-Path $PSScriptRoot 'lib.ps1')
 . (Join-Path $PSScriptRoot 'boot.ps1')
-. (Join-Path $PSScriptRoot 'enter.ps1')
 . (Join-Path $PSScriptRoot 'records.ps1')
+. (Join-Path $PSScriptRoot 'enter.ps1')
 
 # a file's bytes, with CRLF turned into LF (a Windows checkout may have CRLF)
 function Lf-Bytes([string]$path) {
