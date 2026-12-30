@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, KEEPALIVE, RECORD_MAX, WINDOW};
 
+use crate::env::{self, Vars};
 use crate::{sys, Config};
 
 /// How long a command has after the host is gone, from the hang-up to the kill.
@@ -20,9 +21,30 @@ const GRACE: Duration = Duration::from_secs(2);
 /// How long the host has to close the connection after the command's end.
 const LINGER: Duration = Duration::from_secs(10);
 
+/// The gateway's variables for the zone of `s`, and why there are none when their file is no good.
+fn vars(s: &Start, cfg: &Config) -> (Vars, Option<String>) {
+    let zone = s.zone.as_str();
+    let mut vars = match env::read(&cfg.env.join(format!("{zone}.env"))) {
+        Ok(v) => v,
+        Err(e) => return (Vars::new(), Some(e)),
+    };
+    if vars.iter().any(|(n, _)| n == env::GIT) {
+        // the image's or the container's own, which --env would replace
+        let have = Command::new(&cfg.incus)
+            .args(["config", "get", "--expanded", zone])
+            .arg(format!("environment.{}", env::GIT))
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(o) = have {
+            env::join(&mut vars, String::from_utf8_lossy(&o.stdout).trim());
+        }
+    }
+    (vars, None)
+}
+
 /// The arguments of `incus` for a session. The command itself is behind `--` as it came: nothing
 /// here goes through a shell.
-pub fn incus_args(s: &Start) -> Vec<String> {
+pub fn incus_args(s: &Start, vars: &Vars) -> Vec<String> {
     let (user, home) = if s.root {
         ("root", "/root")
     } else {
@@ -42,7 +64,8 @@ pub fn incus_args(s: &Start) -> Vec<String> {
     if let Some(t) = &s.tty {
         env.push(format!("TERM={}", t.term));
     }
-    for e in env {
+    let vars = vars.iter().map(|(n, v)| format!("{n}={v}"));
+    for e in vars.chain(env) {
         a.extend(["--env".into(), e]);
     }
     a.push("--".into());
@@ -117,9 +140,9 @@ struct Ends {
     tty: Option<OwnedFd>,
 }
 
-fn spawn(start: &Start, cfg: &Config) -> io::Result<(Child, Ends)> {
+fn spawn(start: &Start, vars: &Vars, cfg: &Config) -> io::Result<(Child, Ends)> {
     let mut cmd = Command::new(&cfg.incus);
-    cmd.args(incus_args(start));
+    cmd.args(incus_args(start, vars));
     sys::own_session(&mut cmd, start.tty.is_some());
     if let Some(t) = &start.tty {
         let (ours, theirs) = sys::pty(t.size)?;
@@ -258,7 +281,8 @@ fn listen(
 
 pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
     let out = Mutex::new(conn);
-    let (child, ends) = match spawn(start, cfg) {
+    let (vars, without) = vars(start, cfg);
+    let (child, ends) = match spawn(start, &vars, cfg) {
         Ok(x) => x,
         Err(e) => {
             let _ = ToHost::Failed(format!("incus exec: {e}")).write(&mut *lock(&out));
@@ -266,6 +290,10 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
         }
     };
     let _ = ToHost::Started.write(&mut *lock(&out));
+    if let Some(why) = without {
+        let m = format!("sekimore-vm: without the gateway's variables: {why}\n");
+        let _ = ToHost::Stderr(m.into()).write(&mut *lock(&out));
+    }
     // the terminal's reading end is the same open file; the pipes' stay blocking
     let _ = sys::nonblocking(&ends.stdin);
     let over = AtomicBool::new(false);
@@ -335,22 +363,25 @@ mod tests {
     use sekimore_vm_proto::enter::{Size, Tty, Zone};
 
     fn args(root: bool, tty: bool, argv: &[&str]) -> String {
-        incus_args(&Start {
-            zone: Zone::Sandbox,
-            root,
-            tty: tty.then(|| Tty {
-                size: Size { rows: 1, cols: 1 },
-                term: "xterm".into(),
-            }),
-            argv: argv.iter().map(|s| s.to_string()).collect(),
-        })
+        incus_args(
+            &Start {
+                zone: Zone::Sandbox,
+                root,
+                tty: tty.then(|| Tty {
+                    size: Size { rows: 1, cols: 1 },
+                    term: "xterm".into(),
+                }),
+                argv: argv.iter().map(|s| s.to_string()).collect(),
+            },
+            &vec![("A".into(), "$x y".into())],
+        )
         .join(" ")
     }
 
     #[test]
     fn the_command_is_the_users_and_behind_the_dashes() {
         let a = args(false, false, &["--help", "a b"]);
-        assert!(a.starts_with("exec sandbox --cwd /work -T --env HOME=/home/dev "));
+        assert!(a.starts_with("exec sandbox --cwd /work -T --env A=$x y --env HOME=/home/dev "));
         assert!(a.ends_with(" -- setpriv --reuid=dev --regid=dev --init-groups -- --help a b"));
         assert!(!a.contains("TERM="));
     }

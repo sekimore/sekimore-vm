@@ -58,6 +58,7 @@ fn unread_input_does_not_keep_a_session() {
         let cfg = Config {
             incus: incus.clone(),
             control: "/nonexistent".into(),
+            env: "/nonexistent".into(),
         };
         let t = std::thread::spawn(move || serve(guest, &cfg));
         let start = Start {
