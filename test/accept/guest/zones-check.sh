@@ -485,6 +485,8 @@ except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null
   # the room of deleted small files, which btrfs keeps for new ones: close gets it back, no data has to go
   if [ "$2" = pool ]; then
     cx $S sh -c 'cd /var/tmp/sv && find . -type f -delete; sync' </dev/null; $ps $S close >/dev/null 2>&1
+    # what the files before left, packed: else this pool takes far more small files, and less data
+    btrfs balance start -musage=50 -dusage=50 /var/lib/incus/storage-pools/$S >/dev/null 2>&1
     o3=$(fill $S /var/tmp/sv/fill 9216); cx $S sh -c 'truncate -s -100M /var/tmp/sv/fill; sync' </dev/null; $ps $S open >/dev/null 2>&1
     n3=$(small u); g3=$(mib $S /var/tmp/sv/fill); pn=$($ps $S close 2>&1); rn=$?
     cx $S sh -c 'cd /var/tmp/sv && find . -name "u*" -delete; sync' </dev/null; pf=$($ps $S close 2>&1); rf=$?; again=$(restarts_and_writes); bn=$(bounds)
@@ -492,7 +494,7 @@ except OSError as e: print(n, "small files, then:", e.strerror)' "$1" </dev/null
     row "$step.close-given-back" $? "$S holds $g3 MiB of data and filled what was lent with small files ($n3): close is refused ($pn). With only these deleted it succeeds: $pf; $S restarts, is on its wire and makes 200 new files, its data whole" "data '$o3' $g3 MiB, now $(mib $S /var/tmp/sv/fill); '$n3'; close $rn (want 1), $pn; after the small files are deleted: $rf (want 0), $pf; bounds '$bn' (before '$bounds0'); '$again'"
   fi
   # the files first: at a quota btrfs does not remove a subvolume
-  cx $S sh -c 'rm -rf /var/tmp/sv/*; rm -rf /var/tmp/sv' </dev/null; d=$?; pc=$($ps $S close 2>&1); r3=$?; v=$(writes $S); k=$(cx $S cat /root/kept </dev/null 2>&1)
+  cx $S sh -c 'find /var/tmp/sv -mindepth 1 -delete; rm -rf /var/tmp/sv' </dev/null; d=$?; pc=$($ps $S close 2>&1); r3=$?; v=$(writes $S); k=$(cx $S cat /root/kept </dev/null 2>&1)
   incus restart $S --timeout 30 </dev/null >/dev/null 2>&1; r4=$?; wait_for 60 reaches $S; b2=$?
   detail="subvolume '$sv'; full: '$o'; '$n' (want $err); stop $s0; first start $first $(echo "$e" | head -n 1 | cut -c1-200), stopped: $st; open: $po ($r2); start $r $(echo "${e2:-}" | tail -n 1 | cut -c1-200), https $b; rm $d; close: $pc ($r3); writes: $v; kept: '$k'; restart $r4, https $b2; eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
   if ! { [ "$sv" = 256 ] && [[ $o == *"$err"* && $n == *"$err"* ]] && [ $s0 = 0 ] && [ $r2$r$b$d$r3$r4$b2 = 0000000 ] && [ "$v" = ok ] && [ "$k" = kept ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]; }; then
