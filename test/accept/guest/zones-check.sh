@@ -610,7 +610,7 @@ check_cut() {
   # the program is this VM's, the user is $S's root
   in_ns() { nsenter -t "$(cpid $S)" -U -S 0 -G 0 btrfs "$@"; }
   P=/proc/$(cpid $S)/root
-  for a in "$P/home" "$P/root"; do in_ns subvolume create "$a/sv-s" >/dev/null 2>&1 && echo x > "$a/sv-s/f" && in_ns subvolume snapshot -r "$a/sv-s" "$a/.sekivm-new" >/dev/null 2>&1 || bad="$bad no subvolume in $a;"; done
+  for a in /home /root; do in_ns subvolume create "$P$a/sv-s" >/dev/null 2>&1 && cx $S sh -c "echo x > $a/sv-s/f" </dev/null && in_ns subvolume snapshot -r "$P$a/sv-s" "$P$a/.sekivm-new" >/dev/null 2>&1 || bad="$bad no subvolume in $a;"; done
   [ "$(btrfs property get -ts "$H/.sekivm-new" ro 2>/dev/null)" = ro=true ] || bad="$bad control: not read-only;"
   $lib/ct-make.sh $S sekivm-home </dev/null >/dev/null 2>&1; stop_ct $S; o=$($lib/ct-start.sh $S </dev/null 2>&1); r=$?
   [ $r = 0 ] && [ "$(cat "$H/sv-one/f" 2>/dev/null)" = one ] && [ "$(incus list "^$S" -c n -f csv </dev/null | one)" = "$S" ] || bad="$bad with .sekivm-new: $r, $o, home '$(cat "$H/sv-one/f" 2>&1)';"
