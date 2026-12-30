@@ -9,6 +9,9 @@
 #   gw.sh image                    what the image holds: the package, no Docker, DNS upstream
 #   gw.sh systemd                  the unit as systemd runs it: state, restarts, seccomp, tenants
 #   gw.sh restart|reload           systemctl restart / reload, then what the service logged since
+#   gw.sh direct <name>            the gw VM itself, past the gateway: "gw VM ok" when it resolves the
+#                                  name and gets https from it
+#   gw.sh keep|kept|unkeep <name>  probe.py keep from the gw VM itself, in the background; what it printed
 set -u
 one() { tr '\t\n' '  ' | sed 's/  */ /g; s/ $//'; }
 ns() { echo "gwt-$1"; }
@@ -68,6 +71,15 @@ case ${1:-} in
     lines=$(journalctl -u sekimore-gw --since "$since" -o cat --no-pager | grep -E 'tenant .* up|ready mode=|reloaded|refused|failed' | sed 's/ready mode=[^ ]* /ready /' | one)
     echo "active=$(systemctl is-active sekimore-gw) nrestarts=$(systemctl show -P NRestarts sekimore-gw) log=[$lines]"
     ;;
+  direct)
+    o=$(curl -sS -o /dev/null --connect-timeout 4 -m 10 "https://$2/" 2>&1) && echo 'gw VM ok' || echo "gw VM: $(echo "$o" | one | cut -c1-120)"
+    ;;
+  keep)
+    rm -f /run/sekivm-keep
+    systemd-run --quiet --collect --unit=sekivm-keep -p StandardOutput=file:/run/sekivm-keep python3 "$(dirname "$0")/probe.py" keep "$2" 443 --sni "$2" 2>&1 && echo keeping
+    ;;
+  kept) one < /run/sekivm-keep 2>&1; echo ;;
+  unkeep) systemctl stop sekivm-keep >/dev/null 2>&1; echo ok ;;
   *)
-    echo "usage: gw.sh ctr|ctrs|neigh|ip4|ip6|sysctls|listeners|wires|image|systemd|restart|reload ..." >&2; exit 2 ;;
+    echo "usage: gw.sh direct|keep|kept|unkeep|ctr|ctrs|neigh|ip4|ip6|sysctls|listeners|wires|image|systemd|restart|reload ..." >&2; exit 2 ;;
 esac

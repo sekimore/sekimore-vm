@@ -306,7 +306,7 @@ _e=$(for f in "$HERE/guest/zone.sh" "$HERE/guest/probe.py" "$HERE/guest/vsock-pr
     "$REPO/spike/vz-wiring/guest/wire/wire-attack.py" "$REPO/spike/vz-wiring/guest/onevm/zone-lib.sh"; do
     push_file "$VMHOME/run/zone.sock" "$f" "$GUEST/${f##*/}" 0755
   done
-  for f in "$HERE/guest/gw.sh" "$HERE/guest/records.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
+  for f in "$HERE/guest/gw.sh" "$HERE/guest/probe.py" "$HERE/guest/records.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
 [ -z "$_e" ] || die "could not copy the helpers into the guests: $_e"
 
 # --- the containers run; the helpers into them ---------------------------------------------------
@@ -493,6 +493,8 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
   restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
+# shellcheck source=SCRIPTDIR/approve.sh
+. "$HERE/approve.sh"
 
 _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])")
 [ "$_b" = 0 ]; row relay.bad-frames "$(verdict_of $?)" "malformed frames on both wires: ${_b:-?}"
