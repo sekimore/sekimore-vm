@@ -146,9 +146,13 @@ function Zones-Rows([string]$what, [string]$argv, [string[]]$expect, [int]$timeo
   }
 }
 # Rows-File: runs the rows of a file next to this one, with all that this script and lib.ps1 define.
-# One that is missing or throws is a FAIL, and the run goes on.
-function Rows-File([string]$file) {
-  try { . (Join-Path $PSScriptRoot $file) } catch { Row "$($file -replace '\.ps1$', '').rows" 'FAIL' "$file ended early: $($_.Exception.Message)" }
+# In a scope of its own: what the file assigns changes nothing here. One that is missing, throws or
+# reports no row is a FAIL, and the run goes on.
+function Rows-File([string]$rowsFileName) {
+  $rowsFileStep = "$($rowsFileName -replace '\.ps1$', '').rows"
+  $rowsFileBefore = (Get-Item $Rows).Length
+  try { & (Join-Path $PSScriptRoot $rowsFileName) } catch { Row $rowsFileStep 'FAIL' "$rowsFileName ended early: $($_.Exception.Message)" }
+  if ((Get-Item $Rows).Length -eq $rowsFileBefore) { Row $rowsFileStep 'FAIL' "$rowsFileName reported no row" }
 }
 # Verdict: an attack row is FAIL when its frames did not reach the tenant's lan0 (no guard counter
 # moved: "nothing changed" would prove nothing) or when it changed something
@@ -557,7 +561,9 @@ try {
 
   Boot-Rows
 
-  # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
+  # --- rows in files of their own: every rows-*.ps1 here, by name; no list, so that two branches with
+  # a new file each merge. Both VMs and both containers run, and must again after each file ---
+  foreach ($f in @(Get-ChildItem -Path $PSScriptRoot -Filter 'rows-*.ps1' | Sort-Object Name)) { Rows-File $f.Name }
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()

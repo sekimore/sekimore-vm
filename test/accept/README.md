@@ -84,7 +84,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
   /usr/local/lib/sekivm/pool-spare.sh sandbox open    # lends it the 256 MiB kept back, for the pool and the root
   incus start sandbox                                 # then delete files in it
-  /usr/local/lib/sekivm/pool-spare.sh sandbox close   # takes them back; fails while they are needed
+  /usr/local/lib/sekivm/pool-spare.sh sandbox close   # takes them back; fails while they are needed, and says how much to delete
   ```
 
   If it filled those as well, the last resort is a larger pool, as far as the VM's disk allows. A pool does not shrink again:
