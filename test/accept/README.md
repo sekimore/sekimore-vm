@@ -327,6 +327,16 @@ target/release/sekimore-vm down
 
 The first command makes the images and starts nothing. After a `git pull` it refuses when the zone's image has changed: a new one deletes everything in the zone (Issue #148). Take your work out, then `--reprovision`. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
 
+### A person's first day, command by command (`test/walk`)
+
+```
+bash test/walk/walk.sh
+```
+
+Runs on macOS what a person types on the first day, each command as one row `walk.NN.<name>` with its exit code and its time: make the images, `up`, approve rules on a terminal, install tools, put a repository in as a git bundle, close github.com, build, run a container, `shell` and ssh, take a commit out, `down` and `up`, a larger disk, `restart gw`, withdraw. It says nothing about a sign-in or an editor: those need a person.
+
+The disks have the Mac's default sizes. The folder is its own, `~/.sekimore-vm-walk`, and goes at the end; it refuses to run for a user with a `~/.config/sekimore-vm/config.toml`. It makes and deletes the branches `zone-base` and `zone/try` in this clone, so use a clone that has no such branches of yours.
+
 ### On the self-hosted runner (`mac-accept` workflow)
 
 `.github/workflows/mac-accept.yml` runs these scripts on a maintainer's Mac (labels `self-hosted,
@@ -337,6 +347,7 @@ macOS, ARM64, vm-mac-arm64`, the runner of `mac-spike`; the two share the concur
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f reprovision=true
 gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f gw_image=true
+gh workflow run mac-accept.yml --repo sekimore/sekimore-vm --ref main -f walk=true
 ```
 
 It uses the runner's Homebrew vfkit (`VFKIT=/opt/homebrew/bin/vfkit`) until a build is pinned.

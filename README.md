@@ -21,6 +21,7 @@ Work in progress.
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
 | `test/accept` | acceptance on a real machine ([README](test/accept/README.md)) |
+| `test/walk` | a person's first day with the zones, command by command (macOS) |
 | `spike/` | frozen evidence; its Go code is the specification the crates port |
 
 ```
