@@ -141,14 +141,27 @@ impl Paths {
     pub fn nat_dir(&self) -> PathBuf {
         self.home.join("net")
     }
-    /// The folders open to the user only.
-    pub fn private_dirs(&self) -> [PathBuf; 4] {
-        [
+    /// The checked copies of vfkit and gvproxy, which are what runs (macOS).
+    pub fn exec_dir(&self) -> PathBuf {
+        self.home.join("exe")
+    }
+    /// The folders open to the user only. On Unix also the home and the disks' folder, so no
+    /// other user reads a disk or a VM's EFI variables (on Windows those keep the folder's ACL).
+    pub fn private_dirs(&self) -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        if cfg!(unix) {
+            v.extend([self.home.clone(), self.disks.clone()]);
+        }
+        v.extend([
             self.api_dir(),
             self.run_dir(),
             self.nat_dir(),
             self.log_dir(),
-        ]
+        ]);
+        if VMM == "vfkit" {
+            v.push(self.exec_dir());
+        }
+        v
     }
     /// The socket through which the host reaches a VM's control port: OpenVMM's vsock base socket
     /// or vfkit's socket for that port (the VMM binds it).
@@ -245,6 +258,20 @@ mod tests {
         assert!(p.openvmm.starts_with("/h/bin"));
         assert_eq!(p.vfkit, PathBuf::from("/h/bin/vfkit"));
         assert_eq!(p.nat_dir(), PathBuf::from("/h/net"));
+    }
+
+    #[test]
+    fn on_unix_the_home_and_the_disks_are_private_too() {
+        let p = paths(&[("SEKIMORE_VM_HOME", "/h"), ("SEKIMORE_VM_DISKS", "/d")]).unwrap();
+        let v = p.private_dirs();
+        for d in ["/h/api", "/h/run", "/h/net", "/h/log"] {
+            assert!(v.contains(&PathBuf::from(d)), "{d}");
+        }
+        assert_eq!(
+            v.contains(&PathBuf::from("/h")) && v.contains(&PathBuf::from("/d")),
+            cfg!(unix)
+        );
+        assert_eq!(v.contains(&PathBuf::from("/h/exe")), VMM == "vfkit");
     }
 
     #[test]

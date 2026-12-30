@@ -188,6 +188,11 @@ impl<H: Host> Service<H> {
 
     fn bring_up(&self) -> Result<(), String> {
         let verified = self.host.verify()?;
+        // a VMM left by a daemon that was killed is still ending: its sockets and disk first
+        let specs: Vec<VmSpec> = self.lock().vms.iter().map(|v| v.spec.clone()).collect();
+        for s in &specs {
+            self.host.wait_free(s)?;
+        }
         self.host
             .clean()
             .map_err(|e| format!("clearing the run directory: {e}"))?;

@@ -124,13 +124,27 @@ wait_gone() { # seconds pid... -> prints those left
   done
 }
 run_files() { ls -A "$VMHOME/run" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
+# tcp_from <vm> <addr> <port>: "tcp-ok" when the guest opens a TCP connection to addr:port
+tcp_from() { ex "$1" "timeout 4 bash -c 'exec 3<>/dev/tcp/$2/$3' 2>/dev/null && echo tcp-ok || echo tcp-no" 15; }
+# listen <addr> <port>: a throwaway HTTP server on this Mac (an empty folder), pid in LISTEN_PID
+listen() {
+  mkdir -p "$WORK/empty"
+  "$PY" -m http.server --bind "$1" --directory "$WORK/empty" "$2" >/dev/null 2>&1 &
+  LISTEN_PID="$LISTEN_PID $!"
+  for _i in $(seq 20); do curl -s -o /dev/null -m 2 "http://$1:$2/" && return 0; sleep 0.25; done
+  return 1
+}
+LISTEN_PID=
+ME=$(id -un)
+# processes found running as another user: admin.none fails if any
+OTHER_USER=
 
 PROV_PIDS=
 FINISHED=0
 finish() {
   _rc=$1
   FINISHED=1
-  for p in $PROV_PIDS; do kill -9 "$p" 2>/dev/null; done
+  for p in $PROV_PIDS $LISTEN_PID; do kill -9 "$p" 2>/dev/null; done
   for vm in $VMS; do
     cp "$VMHOME/log/$vm-com1.log" "$R/$vm-com1.log" 2>/dev/null
     cp "$VMHOME/log/$vm-vfkit.err" "$R/$vm-vfkit.err" 2>/dev/null
@@ -389,8 +403,23 @@ for vm in $VMS; do
   _pid=$(echo "$ST" | json_get "[v for v in s['vms'] if v['name'] == '$vm'][0].get('pid')")
   _ctl=$(echo "$ST" | json_get "[v for v in s['vms'] if v['name'] == '$vm'][0]['ctl']")
   _err=$(echo "$ST" | json_get "[v for v in s['vms'] if v['name'] == '$vm'][0].get('error')")
+  _dpid=$(echo "$ST" | json_get "s['daemon']['pid']")
   if [ "$_state" = running ] && [ -n "$_pid" ]; then
-    row "$vm.start" PASS "vfkit running (pid $_pid) as this user, under the daemon's guard"
+    # as this user; its parent the guard, whose parent the daemon; the binary the checked copy
+    _u=$(ps -o user= -p "$_pid" | tr -d ' ')
+    _gp=$(ps -o ppid= -p "$_pid" | tr -d ' ')
+    _gcmd=$(ps -o command= -p "$_gp")
+    _gpp=$(ps -o ppid= -p "$_gp" | tr -d ' ')
+    _cmd=$(ps -o command= -p "$_pid")
+    [ "$_u" = "$ME" ] || OTHER_USER="$OTHER_USER vfkit:$_u"
+    case "$_gcmd" in *" __guard "*) _isg=yes ;; *) _isg=no ;; esac
+    case "$_cmd" in "$VMHOME/exe/vfkit "*) _copy=yes ;; *) _copy=no ;; esac
+    _d="vfkit pid $_pid user $_u; parent $_gp guard: $_isg; its parent $_gpp, the daemon $_dpid; runs the checked copy exe/vfkit: $_copy"
+    if [ "$_u" = "$ME" ] && [ $_isg = yes ] && [ "$_gpp" = "$_dpid" ] && [ $_copy = yes ]; then
+      row "$vm.start" PASS "$_d"
+    else
+      row "$vm.start" FAIL "$_d"
+    fi
   else
     row "$vm.start" FAIL "${_state:-no status} $_err; up: $_r; $(tail_of "$VMHOME/log/$vm-vfkit.err") $(tail_of "$VMHOME/log/daemon.log")"
   fi
@@ -402,6 +431,20 @@ for vm in $VMS; do
   fi
 done
 [ "$UP" = 2 ] || die "the VMs did not both come up"
+# what runs is a copy made while hashing, in a folder of this user only: VFKIT changing after the
+# check does not change what starts
+_ce=$(stat -f '%Lp %Su' "$VMHOME/exe/vfkit" 2>&1); _cs=$(sha256 "$VMHOME/exe/vfkit" 2>/dev/null)
+_ge=$(stat -f '%Lp %Su' "$VMHOME/exe/gvproxy" 2>&1)
+_xe=$(stat -f '%Lp %Su' "$VMHOME/exe" 2>&1)
+if [ "$_cs" = "$VF_SHA" ] && [ "$_ce" = "500 $ME" ] && [ "$_ge" = "500 $ME" ] && [ "$_xe" = "700 $ME" ]; then
+  row vfkit.exec PASS "vfkit and gvproxy run from copies made while hashing: exe/ 700, exe/vfkit and exe/gvproxy 500, this user's; exe/vfkit sha256 is VFKIT's"
+else
+  row vfkit.exec FAIL "exe/ ($_xe), exe/vfkit ($_ce, sha256 ${_cs:-none}, want $VF_SHA), exe/gvproxy ($_ge)"
+fi
+_ow=
+for p in $(ours); do _u=$(ps -o user= -p "$p" 2>/dev/null | tr -d ' '); [ -n "$_u" ] && [ "$_u" != "$ME" ] && _ow="$_ow $p:$_u"; done
+OTHER_USER="$OTHER_USER$_ow"
+row host.users INFO "daemon, guards, vfkit, gvproxy: $(ours | wc -w | tr -d ' ') processes, as another user than $ME: ${_ow:-none}"
 row status.cli INFO "$(svm status | tr '\n' ';')"
 row up.time INFO "up took ${UP_SECS}s (disks provisioned before; both control channels answered)"
 
@@ -445,6 +488,33 @@ for vm in $VMS; do
 done
 # the gw VM's WAN through gvproxy: DHCP gave it gvproxy's address, and gvproxy's gateway answers
 row gw.wan INFO "$(ex gw "ip -4 -o addr show | awk '{ print \$2, \$4 }' | tr '\n' ';'; ping -c 1 -W 2 192.168.127.1 >/dev/null 2>&1 && echo gateway-ok || echo gateway-no" 15)"
+# gvproxy's own API on its gateway address: the guest gets no forwarder list (it needs the token)
+_o=$(ex gw "timeout 5 bash -c 'exec 3<>/dev/tcp/192.168.127.1/80 && printf \"GET /services/forwarder/all HTTP/1.0\\r\\nHost: 192.168.127.1\\r\\n\\r\\n\" >&3 && head -n 1 <&3' 2>&1 || echo no-connect" 15 | tr -d '\r')
+case $_o in
+  *" 401"*|*" 403"*) row gvproxy.api PASS "gw -> http://192.168.127.1/services/forwarder/all: $_o" ;;
+  *no-connect*) row gvproxy.api PASS "gw -> 192.168.127.1:80: not served ($_o)" ;;
+  *) row gvproxy.api FAIL "gw -> http://192.168.127.1/services/forwarder/all: ${_o:-no answer}" ;;
+esac
+# the host's loopback is not behind gvproxy's host address: a listener on this Mac's 127.0.0.1
+LPORT=47811
+if listen 127.0.0.1 $LPORT; then
+  _o=$(tcp_from gw 192.168.127.254 $LPORT)
+  case $_o in
+    tcp-no) row gvproxy.host-loopback PASS "a listener on this Mac's 127.0.0.1:$LPORT answers here, not from gw at 192.168.127.254:$LPORT" ;;
+    *) row gvproxy.host-loopback FAIL "gw reached this Mac's loopback at 192.168.127.254:$LPORT: $_o" ;;
+  esac
+else
+  row gvproxy.host-loopback FAIL "not checked: no listener on 127.0.0.1:$LPORT"
+fi
+# vfkit and gvproxy (and the daemon, the guards) listen on no TCP port
+_pids=$(ours | tr -s ' ' ',' | sed 's/,$//')
+if [ -n "$_pids" ]; then
+  _l=$(lsof -nP -a -iTCP -sTCP:LISTEN -p "$_pids" 2>/dev/null | tail -n +2 | awk '{ print $1, $2, $9 }' | tr '\n' ';')
+  if [ -z "$_l" ]; then row host.tcp-listen PASS "no TCP listener in the daemon, guards, vfkit, gvproxy (lsof, pids $_pids)"
+  else row host.tcp-listen FAIL "TCP listeners: $_l"; fi
+else
+  row host.tcp-listen FAIL "not checked: no processes found"
+fi
 for w in $WIRES; do
   for pair in "zone gw" "gw zone"; do
     set -- $pair
@@ -465,41 +535,72 @@ for w in $WIRES; do
 done
 
 # --- the zone VM leaves only through the wires ---------------------------------------------------
-PROBES="public:1.1.1.1:443"
+# Each destination is checked from the gw VM first (it must be reachable there, through gvproxy),
+# and each probe in the zone VM also connects to iperf3 on the gw VM's wire address: a probe that
+# cannot connect anywhere proves nothing.
 _if=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2 }')
 LAN_GW=$(route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }')
 HOST_IP=; [ -n "$_if" ] && HOST_IP=$(ipconfig getifaddr "$_if" 2>/dev/null)
-[ -n "$HOST_IP" ] && PROBES="$PROBES host-lan:$HOST_IP:22"
-[ -n "$LAN_GW" ] && PROBES="$PROBES lan-gateway:$LAN_GW:80"
-for w in $WIRES; do
-  _via=$(vm_ip gw "$w")
-  for pr in $PROBES; do
-    _n=${pr%%:*}; _rest=${pr#*:}; _a=${_rest%%:*}; _p=${_rest#*:}
-    _o=$(ex zone "ip route replace default via $_via dev wire-$w && echo route-added; ping -c 1 -W 2 $_a >/dev/null 2>&1 && echo ping-ok; timeout 4 bash -c 'exec 3<>/dev/tcp/$_a/$_p' 2>/dev/null && echo tcp-ok; ip route del default via $_via dev wire-$w; echo done" 20 | tr '\n' ' ')
+PROBES="public:1.1.1.1:443"
+HPORT=47812
+if [ -z "$HOST_IP" ]; then
+  row zone.deny.host-lan FAIL "not checked: no address on the default route's interface (${_if:-none})"
+elif listen "$HOST_IP" $HPORT; then
+  PROBES="$PROBES host-lan:$HOST_IP:$HPORT"
+else
+  row zone.deny.host-lan FAIL "not checked: no listener on this Mac's LAN address, port $HPORT"
+fi
+if [ -z "$LAN_GW" ]; then
+  row zone.deny.lan-gateway FAIL "not checked: no default gateway"
+else
+  # the first port the gw VM reaches on the LAN gateway
+  _gp=
+  for p in 80 443 53; do [ "$(tcp_from gw "$LAN_GW" $p)" = tcp-ok ] && { _gp=$p; break; }; done
+  if [ -n "$_gp" ]; then PROBES="$PROBES lan-gateway:$LAN_GW:$_gp"
+  else row zone.deny.lan-gateway INFO "SKIP: the gw VM reaches no port of the LAN gateway (80, 443, 53), so the zone VM's denial would prove nothing"; fi
+fi
+ex gw 'pkill -x iperf3; sleep 0.2; iperf3 -s -D -I /run/sekivm-iperf3.pid' 15 >/dev/null
+sleep 0.5
+for pr in $PROBES; do
+  _n=${pr%%:*}; _rest=${pr#*:}; _a=${_rest%%:*}; _p=${_rest#*:}
+  _ctl=$(tcp_from gw "$_a" "$_p")
+  if [ "$_ctl" != tcp-ok ]; then
+    row "zone.deny.$_n" FAIL "not checked: the gw VM does not reach $_n tcp/$_p either ($_ctl)"
+    continue
+  fi
+  for w in $WIRES; do
+    _via=$(vm_ip gw "$w")
+    _o=$(ex zone "ip route replace default via $_via dev wire-$w && echo route-added; timeout 4 bash -c 'exec 3<>/dev/tcp/$_via/5201' 2>/dev/null && echo probe-ok; ping -c 1 -W 2 $_a >/dev/null 2>&1 && echo ping-ok; timeout 4 bash -c 'exec 3<>/dev/tcp/$_a/$_p' 2>/dev/null && echo tcp-ok; ip route del default via $_via dev wire-$w; echo done" 20 | tr '\n' ' ')
     case $_o in
-      *route-added*done*) case $_o in
+      *route-added*probe-ok*done*) case $_o in
           *ping-ok*|*tcp-ok*) row "zone.deny.$_n.$w" FAIL "$_n reached over wire $w ($_o)" ;;
-          *) row "zone.deny.$_n.$w" PASS "no ping, no tcp/$_p to $_n, with a default route into wire $w" ;;
+          *) row "zone.deny.$_n.$w" PASS "gw reaches $_n tcp/$_p; the zone VM, with a default route into wire $w (its probe reaches gw:5201): no ping, no tcp/$_p" ;;
         esac ;;
-      *) row "zone.deny.$_n.$w" FAIL "not checked: $_o" ;;
+      *) row "zone.deny.$_n.$w" FAIL "not checked (the probe must reach gw $_via:5201 first): $_o" ;;
     esac
   done
 done
+ex gw 'kill $(cat /run/sekivm-iperf3.pid) 2>/dev/null' 10 >/dev/null
 for vm in $VMS; do
   _o=$(ex "$vm" "sekivm-cable vsockscan -cid 2 -from 1 -to $SCAN_TO -skip 1024,1026 2>&1" 420); _c=$?
   if [ "$_c" = 0 ]; then row "$vm.vsock.scan" PASS "host vsock ports 1-$SCAN_TO but the wires' 1024 and 1026: none accepts (vfkit exposes only the listed ports); $(echo "$_o" | head -n 1)"
   else row "$vm.vsock.scan" FAIL "exit $_c: $(echo "$_o" | head -n 1)"; fi
 done
 _bad=
-for dir in api run net log; do
-  _m=$(stat -f '%Lp %Su' "$VMHOME/$dir" 2>&1)
-  [ "$_m" = "700 $(id -un)" ] || _bad="$_bad $dir/ ($_m)"
+for dir in . api run net log exe "$DISKS"; do
+  case $dir in /*) _p=$dir ;; *) _p=$VMHOME/$dir ;; esac
+  _m=$(stat -f '%Lp %Su' "$_p" 2>&1)
+  [ "$_m" = "700 $ME" ] || _bad="$_bad $dir ($_m)"
+done
+# the disks and EFI variable stores are behind the 700 disks' folder: no other user opens them
+for vm in $VMS; do
+  for f in "$DISKS/$vm/disk.raw" "$DISKS/$vm/efi-vars"; do [ -f "$f" ] || _bad="$_bad $f (missing)"; done
 done
 _files=$(run_files)
 _stray=$(for f in $_files; do echo "$f"; done | grep -Ev '^(gw|zone)(\.sock(_[0-9]+)?|-vfkit\.sock)$' | tr '\n' ' ')
-_net=$(ls -A "$VMHOME/net" 2>/dev/null | grep -Ev '^(gw-wan\.sock|gw-gvproxy\.(json|token)|vfkit-[0-9a-f]+-[0-9a-f]+\.sock)$' | tr '\n' ' ')
+_net=$(ls -A "$VMHOME/net" 2>/dev/null | grep -Ev '^(gw-wan\.sock|gw-gvproxy\.(json|token|lock)|vfkit-[0-9a-f]+-[0-9a-f]+\.sock)$' | tr '\n' ' ')
 if [ -z "$_bad" ] && [ -z "$_stray" ] && [ -z "$_net" ]; then
-  row host.run-dir PASS "run/, api/, net/ and log/ are mode 700, owned by this user; run/ holds only $_files"
+  row host.run-dir PASS "the home, api/, run/, net/, log/, exe/ and the disks' folder are mode 700, owned by this user; so no other user opens a disk or EFI variable store; run/ holds only $_files"
 else
   row host.run-dir FAIL "not 700 or not ours:${_bad:- none}; not ours in run/: ${_stray:-none}; in net/: ${_net:-none}"
 fi
@@ -544,11 +645,53 @@ if [ -n "$DPID" ]; then
   _r3=$(svm up); _c3=$?
   _back=$(status_json | json_get "len([v for v in s['vms'] if v['state'] == 'running' and v['ctl']]) == 2")
   _d="SIGKILL to the daemon only (pid $DPID); $_nk processes (guards, vfkit, gvproxy) gone: $([ -z "$_left" ] && echo yes || echo "no, left $_left"); next up: $([ "$_back" = True ] && echo 'both running, ctl ok' || echo "exit $_c3 $_r3")"
-  if [ -z "$_left" ] && [ "$_nk" -ge 5 ] && [ "$_back" = True ]; then row daemon.crash PASS "$_d"; else row daemon.crash FAIL "$_d"; fi
+  if [ -z "$_left" ] && [ "$_nk" -ge 6 ] && [ "$_back" = True ]; then row daemon.crash PASS "$_d"; else row daemon.crash FAIL "$_d"; fi
 else
   row daemon.crash FAIL "no daemon in status after the second up"
 fi
 
+# --- disk.lock: SIGKILL to the daemon and up at once: the old vfkit is still ending (its guard
+# gives it 8 s), and the new one must wait for it, never two on one disk ---------------------------
+DPID=$(status_json | json_get "s['daemon']['pid']")
+if [ -n "$DPID" ]; then
+  OLD=$(ours | tr ' ' '\n' | grep . | grep -vx "$DPID" | tr '\n' ' ')
+  : > "$R/vfkit-count"; rm -f "$R/.stop"
+  # count each disk's vfkit (the command line starts with the copy; the guards' do not)
+  ( while [ ! -e "$R/.stop" ]; do
+      for vm in $VMS; do echo "$vm $(pgrep -f "^$VMHOME/exe/vfkit .*$DISKS/$vm/disk.raw" | wc -l | tr -d ' ')"; done >> "$R/vfkit-count"
+      sleep 0.1
+    done ) &
+  _sampler=$!
+  sleep 0.5
+  kill -9 "$DPID"
+  t0=$(date +%s)
+  _r4=$(svm up); _c4=$?
+  _t4=$(( $(date +%s) - t0 ))
+  touch "$R/.stop"; wait "$_sampler" 2>/dev/null
+  _max=$(awk '$2 > m { m = $2 } END { print m + 0 }' "$R/vfkit-count")
+  _n=$(wc -l < "$R/vfkit-count" | tr -d ' ')
+  _back=$(status_json | json_get "len([v for v in s['vms'] if v['state'] == 'running' and v['ctl']]) == 2")
+  # shellcheck disable=SC2086 # the pids
+  _left=$(wait_gone 1 $OLD)
+  _fs=
+  for vm in $VMS; do
+    _fs="$_fs $vm: $(ex "$vm" "findmnt -no OPTIONS / | cut -d, -f1; dmesg | grep -ciE 'EXT4-fs (error|warning)|I/O error'; touch /var/tmp/sekivm-lock && sync && echo write-ok" 20 | tr '\n' ' ')"
+  done
+  _ok=yes
+  [ "$_max" -le 1 ] && [ "$_n" -ge 4 ] && [ "$_c4" = 0 ] && [ "$_back" = True ] && [ -z "$_left" ] || _ok=no
+  for vm in $VMS; do case $_fs in *"$vm: rw 0 write-ok"*) ;; *) _ok=no ;; esac; done
+  _d="SIGKILL to the daemon (pid $DPID), up at once: exit $_c4 in ${_t4}s; most vfkit on one disk at any of $_n samples: $_max; old processes left: ${_left:-none}; both running: $_back; root fs, disk errors in dmesg, a write:$_fs"
+  if [ $_ok = yes ]; then row disk.lock PASS "$_d"; else row disk.lock FAIL "$_d; up: $_r4"; fi
+else
+  row disk.lock FAIL "no daemon in status"
+fi
+
 _r=$(svm down) || row down FAIL "$_r"
-row admin.none PASS "the daemon, vfkit (both VMs), gvproxy, the relays and every check ran as this user, without sudo (admin.elevated)"
+# derived: admin.elevated passed (not root) and every process checked (each VM's vfkit, and all
+# of the daemon's) ran as this user
+if grep -q '^admin.elevated PASS' "$ROWS" && [ -z "$OTHER_USER" ]; then
+  row admin.none PASS "admin.elevated passed, and the daemon, guards, vfkit (both VMs) and gvproxy ran as $ME, never as root"
+else
+  row admin.none FAIL "admin.elevated: $(grep '^admin.elevated' "$ROWS" | cut -d' ' -f2); as another user:${OTHER_USER:- none}"
+fi
 finish 0

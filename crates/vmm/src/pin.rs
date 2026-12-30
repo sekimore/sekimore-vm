@@ -148,8 +148,20 @@ impl Pin {
 
     /// As [`Pin::verify`] against `want` instead of the pin's own hash for the target.
     pub fn verify_sha256(&self, want: &str, path: &Path) -> Result<Verified, PinError> {
+        absolute(path)?;
         let mut f = open_exclusive(path).map_err(|e| PinError::Io(path.to_path_buf(), e))?;
         let got = sha256_hex(&mut f).map_err(|e| PinError::Io(path.to_path_buf(), e))?;
+        self.check(want, path, got)?;
+        Ok(Verified {
+            path: path.to_path_buf(),
+            sha256: want.to_string(),
+            pinned_by: String::new(),
+            _file: f,
+            helpers: Vec::new(),
+        })
+    }
+
+    fn check(&self, want: &str, path: &Path, got: String) -> Result<(), PinError> {
         if got != want {
             return Err(PinError::Mismatch {
                 pinned: format!("{} build ({})", self.what, self.version()),
@@ -158,13 +170,109 @@ impl Pin {
                 want: want.to_string(),
             });
         }
+        Ok(())
+    }
+
+    /// As [`Pin::verify_sha256`], for Unix, where a file cannot be held against replacement:
+    /// copies `path` into `dir` (a folder open to the user only) while hashing the bytes it
+    /// reads, and on a match returns the copy, which is what then runs. The file at `path` may
+    /// change after the check without effect. A Mach-O's signature and entitlements are inside
+    /// the file, so the copy keeps them.
+    pub fn verify_sha256_copy(
+        &self,
+        want: &str,
+        path: &Path,
+        dir: &Path,
+    ) -> Result<Verified, PinError> {
+        absolute(path)?;
+        let io = |p: &Path| {
+            let p = p.to_path_buf();
+            move |e| PinError::Io(p, e)
+        };
+        let mut src = File::open(path).map_err(io(path))?;
+        let dst = dir.join(&self.what);
+        let part = dir.join(format!("{}.part-{}", self.what, std::process::id()));
+        let _ = std::fs::remove_file(&part);
+        let mut out = create_private(&part).map_err(io(&part))?;
+        let got = copy_hashing(&mut src, &mut out).map_err(io(path));
+        let got = match got.and_then(|g| self.check(want, path, g)) {
+            Ok(()) => want.to_string(),
+            Err(e) => {
+                drop(out);
+                let _ = std::fs::remove_file(&part);
+                return Err(e);
+            }
+        };
+        out.sync_all().map_err(io(&part))?;
+        drop(out);
+        make_executable(&part).map_err(io(&part))?;
+        std::fs::rename(&part, &dst).map_err(io(&dst))?;
+        let f = File::open(&dst).map_err(io(&dst))?;
         Ok(Verified {
-            path: path.to_path_buf(),
+            path: dst,
             sha256: got,
+            pinned_by: String::new(),
             _file: f,
             helpers: Vec::new(),
         })
     }
+}
+
+/// A relative path would be hashed from the current folder and could be run from elsewhere
+/// (a bare name from PATH): refuse it.
+fn absolute(path: &Path) -> Result<(), PinError> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(PinError::Io(
+            path.to_path_buf(),
+            io::Error::new(io::ErrorKind::InvalidInput, "not an absolute path"),
+        ))
+    }
+}
+
+/// Copies `src` to `dst` and returns the sha256 of the bytes copied.
+fn copy_hashing<R: Read, W: io::Write>(src: &mut R, dst: &mut W) -> io::Result<String> {
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(unix)]
+fn create_private(p: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)
+}
+
+#[cfg(not(unix))]
+fn create_private(p: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(p)
+}
+
+#[cfg(unix)]
+fn make_executable(p: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o500))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// The pin of the OpenVMM fork this build starts.
@@ -238,6 +346,8 @@ mod tests {
         }
     }
 
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
     fn temp_file(name: &str, content: &[u8]) -> PathBuf {
         let d = std::env::temp_dir().join(format!("sekimore-vm-pin-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -305,6 +415,42 @@ mod tests {
             pin_for(&"a".repeat(64)).verify("t", Path::new("/nonexistent/openvmm.exe")),
             Err(PinError::Io(..))
         ));
+    }
+
+    #[test]
+    fn a_verified_copy_is_what_runs_and_a_mismatch_leaves_nothing() {
+        let src = temp_file("copy-src", b"abc");
+        let dir = src.parent().unwrap().join("exec-copy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pin = pin_for("x");
+        pin.what = "vfkit".into();
+        let v = pin.verify_sha256_copy(ABC, &src, &dir).unwrap();
+        assert_eq!(v.path, dir.join("vfkit"));
+        assert_eq!(std::fs::read(&v.path).unwrap(), b"abc");
+        // the original changes after the check: the copy does not
+        std::fs::write(&src, b"evil").unwrap();
+        assert_eq!(std::fs::read(&v.path).unwrap(), b"abc");
+        drop(v);
+        // a mismatch: refused, no copy left behind
+        let e = pin.verify_sha256_copy(ABC, &src, &dir).unwrap_err();
+        assert!(matches!(e, PinError::Mismatch { .. }), "{e}");
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".part")));
+    }
+
+    #[test]
+    fn relative_paths_are_refused() {
+        let e = pin_for(ABC)
+            .verify_sha256(ABC, Path::new("vfkit"))
+            .unwrap_err();
+        assert!(e.to_string().contains("not an absolute path"), "{e}");
+        let d = std::env::temp_dir();
+        assert!(pin_for(ABC)
+            .verify_sha256_copy(ABC, Path::new("bin/vfkit"), &d)
+            .is_err());
     }
 
     #[test]

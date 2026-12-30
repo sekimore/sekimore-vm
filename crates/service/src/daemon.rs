@@ -87,8 +87,13 @@ fn host_vmm(paths: &Paths) -> io::Result<(Box<dyn sekimore_vm_vmm::Vmm>, String)
         let dev = std::env::var("SEKIMORE_VM_VFKIT_SHA256")
             .ok()
             .filter(|s| !s.is_empty());
-        let vf =
-            sekimore_vm_vmm::vfkit::Vfkit::new(paths.vfkit.clone(), paths.gvproxy.clone(), me, dev);
+        let vf = sekimore_vm_vmm::vfkit::Vfkit::new(
+            paths.vfkit.clone(),
+            paths.gvproxy.clone(),
+            me,
+            paths.exec_dir(),
+            dev,
+        );
         Ok((Box::new(vf), sekimore_vm_vmm::pin::vfkit().commit))
     } else {
         Ok((

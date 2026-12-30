@@ -44,7 +44,9 @@ pub fn files(dir: &Path, vm: &str) -> Files {
 }
 
 /// The longest name vfkit gives its own end of the socket in the NAT folder, for the length
-/// check of socket paths (`vfkit-<pid>-<n>.sock`, both in hex, n below 0xffff).
+/// check of socket paths. vfkit v0.6.4 (pkg/vf/virtionet.go) names it
+/// `fmt.Sprintf("vfkit-%x-%x.sock", os.Getpid(), rand.Int31n(0xffff))`, in the folder of
+/// `unixSocketPath`: a pid (below 2^32) and a number below 0xffff, both in hex.
 pub const VFKIT_END_MAX: &str = "vfkit-ffffffff-ffff.sock";
 
 /// Whether `name` (a file in a NAT folder) is a socket vfkit bound there.

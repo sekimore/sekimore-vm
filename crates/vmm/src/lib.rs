@@ -83,12 +83,16 @@ pub struct VmSpec {
     pub console: PathBuf,
 }
 
-/// The VMM binary checked against its pin, held open until dropped so it cannot be replaced
-/// between the check and a start. Hold it while VMs run.
+/// The VMM binary checked against its pin, so that what starts is what was checked. Windows:
+/// the file itself, held open without write or delete sharing until dropped. Unix (vfkit): a
+/// copy made while hashing, in a folder open to the user only; `path` names the copy. Hold it
+/// while VMs run.
 #[derive(Debug)]
 pub struct Verified {
     pub path: PathBuf,
     pub sha256: String,
+    /// Where the expected sha256 came from (the pin file, or an override), for the log.
+    pub pinned_by: String,
     _file: File,
     /// Other pinned binaries the VMM starts with it, by role (vfkit: `gvproxy`), checked and
     /// held alike.
@@ -124,6 +128,11 @@ pub trait Vmm: Send + Sync {
     fn hybrid_vsock(&self) -> bool;
     /// Checks the VMM binary against its pin.
     fn verify(&self) -> Result<Verified, VmmError>;
+    /// Waits until no VMM process from an earlier run (one a killed daemon left, still ending)
+    /// uses the VM's disk or NAT, so the sockets can be cleared and the VM started again.
+    fn wait_free(&self, _spec: &VmSpec) -> Result<(), VmmError> {
+        Ok(())
+    }
     /// Starts a VM from `spec` with the binary `verified` returned. The VMM's stdout and stderr
     /// go to `log` (`.out` and `.err` are appended to it).
     fn start(
@@ -141,6 +150,7 @@ impl Verified {
         Verified {
             path,
             sha256: String::new(),
+            pinned_by: String::new(),
             _file: file,
             helpers: Vec::new(),
         }

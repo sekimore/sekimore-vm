@@ -115,20 +115,26 @@ How the runtime differs from Windows:
   token are in `net/`.
 - Each vfkit and gvproxy runs under a guard (`sekimore-vm __guard`) that holds a pipe from the
   daemon: when the daemon dies, also by SIGKILL, the guard ends its process. All of them stay in
-  the daemon's process group.
+  the daemon's process group. The guard locks the VM's disk (`disk.raw.lock`, flock) before it
+  starts vfkit, and vfkit inherits the lock: a next `up` waits until a vfkit left from before has
+  ended, so two never share a disk.
+- vfkit and gvproxy are copied into `exe/` (mode 700) while their sha256 is checked; the copies
+  run, so a change to `VFKIT` after the check does not change what starts.
 
 | Row | PASS when |
 |---|---|
-| `admin.elevated`, `admin.none` | nothing runs as root or with sudo |
-| `vfkit.pin`, `vfkit.pin.mismatch` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing |
-| `gw.start`, `zone.start`, `*.ctl` | both VMs run and answer on the control channel; `up.time` says how long `up` took |
+| `admin.elevated`, `admin.none` | not root; `admin.none` from `admin.elevated` and the users of the processes checked (`host.users`) |
+| `vfkit.pin`, `vfkit.pin.mismatch`, `vfkit.exec` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing; the copies in `exe/` run |
+| `gw.start`, `zone.start`, `*.ctl` | both VMs run (vfkit as this user, its parent the guard, the guard's the daemon) and answer on the control channel; `up.time` says how long `up` took |
 | `*.cable.a`, `*.cable.b`, `relay.a.link`, `relay.b.link` | both wires connected at both ends |
 | `cable.ping.*`, `cable.tcp.*`, `cable.mtu` | ping and TCP (iperf3) cross each wire both ways; the wires' MTU is 65520 |
-| `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the Mac's LAN address, the LAN gateway nor a public address over either wire |
-| `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. `api/`, `run/`, `net/` and `log/` are mode 700 and the user's; `run/` and `net/` hold only the VMs' sockets and the NAT's files |
+| `gvproxy.api`, `gvproxy.host-loopback`, `host.tcp-listen` | the gw VM gets no answer but 401 from gvproxy's API, and cannot reach the Mac's loopback through gvproxy's host address; no process of ours listens on TCP |
+| `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the Mac's LAN address (a listener this script opens), the LAN gateway nor a public address over either wire. Each destination is first reached from the gw VM (else FAIL, or SKIP for the LAN gateway when no port answers), and each probe first reaches iperf3 on the gw VM's wire address |
+| `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. The home, `api/`, `run/`, `net/`, `log/`, `exe/` and the disks' folder are mode 700 and the user's; `run/` and `net/` hold only the VMs' sockets and the NAT's files |
 | `relay.bad-frames`, `relay.counters` | no malformed frame on either wire; the counters (INFO) |
 | `down.clean` | after `down` there are no daemon, guard, vfkit or gvproxy processes, no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
+| `disk.lock` | SIGKILL to the daemon and `up` at once: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |
 
 ### On the self-hosted runner (`mac-accept` workflow)
 

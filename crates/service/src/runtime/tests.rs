@@ -200,6 +200,10 @@ impl Host for Fake {
         self.w().calls.push("clean".into());
         Ok(())
     }
+    fn wait_free(&self, spec: &VmSpec) -> Result<(), String> {
+        self.w().calls.push(format!("wait {}", spec.name));
+        Ok(())
+    }
     fn vm_logs(&self, vm: &str) -> String {
         format!("{vm}.err")
     }
@@ -235,7 +239,7 @@ fn up_checks_the_pin_clears_starts_relays_then_vms_and_waits_for_ctl() {
     assert_eq!(st.daemon.as_ref().unwrap().vmm, "openvmm c0ffee");
     let c = f.calls();
     let pos = |s: &str| c.iter().position(|x| x == s).unwrap();
-    assert!(pos("verify") < pos("clean"));
+    assert!(pos("verify") < pos("wait gw") && pos("wait zone") < pos("clean"));
     assert!(pos("clean") < pos("relay a") && pos("relay b") < pos("start gw"));
     assert!(pos("start gw") < pos("start zone"));
     assert!(!svc.exit_requested());

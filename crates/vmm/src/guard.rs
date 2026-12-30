@@ -3,12 +3,18 @@
 //! daemon's) and macOS has no parent-death signal.
 //!
 //! ```text
-//! daemon --spawn--> sekimore-vm __guard <out> <exe> <args...> --spawn--> exe (vfkit, gvproxy)
+//! daemon --spawn--> sekimore-vm __guard <out> <lock> <exe> <args...> --spawn--> exe (vfkit, gvproxy)
 //!   stdin   the lifeline: a pipe only the daemon writes. EOF (the daemon closed it or died):
 //!           SIGTERM to the child, SIGKILL after GRACE. A byte 'k': SIGKILL now; 't': SIGTERM.
-//!   stdout  one line, the child's pid
+//!   stdout  one line: "pid <n>" once the child runs, or "error <why>"
 //!   stderr  the child's stderr too (the daemon gives the guard its log file)
 //! ```
+//!
+//! `<lock>` (`-` for none): a file the guard locks (flock, exclusive) before it starts the child,
+//! waiting up to [`LOCK_WAIT`]. The child inherits the locked descriptor, so the lock lasts while
+//! either lives: a vfkit left running by a daemon that was killed (it has up to [`GRACE`] to stop)
+//! or by a guard that was killed keeps the next vfkit off the same disk. The lock file holds the
+//! child's pid, for the message.
 //!
 //! The guard exits with the child's exit code (128 + the signal when it was killed). The guard
 //! and the child stay in the daemon's process group, so ending that group also ends them.
@@ -23,25 +29,83 @@ pub const ARG: &str = "__guard";
 /// guest to stop and waits 5 s for it before it stops the VM itself.
 pub const GRACE: Duration = Duration::from_secs(8);
 
+/// How long the guard waits for its lock: longer than a leftover vfkit takes to stop (GRACE, and
+/// vfkit's own 5 s for the guest).
+pub const LOCK_WAIT: Duration = Duration::from_secs(30);
+
 /// The guard's command line after [`ARG`].
-pub fn args(out: &Path, exe: &Path, child_args: &[String]) -> Vec<String> {
-    let mut v = vec![out.display().to_string(), exe.display().to_string()];
+pub fn args(out: &Path, lock: Option<&Path>, exe: &Path, child_args: &[String]) -> Vec<String> {
+    let mut v = vec![
+        out.display().to_string(),
+        lock.map_or_else(|| "-".into(), |l| l.display().to_string()),
+        exe.display().to_string(),
+    ];
     v.extend(child_args.iter().cloned());
     v
 }
 
 #[cfg(unix)]
-pub use unix::{main, spawn, Guarded};
+pub use unix::{lock, main, spawn, Guarded};
 
 #[cfg(unix)]
 mod unix {
-    use std::fs::OpenOptions;
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, BufRead, BufReader, Read, Seek, Write};
+    use std::os::unix::io::AsRawFd;
     use std::path::Path;
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::GRACE;
+    use super::{GRACE, LOCK_WAIT};
+
+    /// Locks `path` (flock, exclusive), waiting up to `wait`. With `inherit` the descriptor
+    /// stays open across exec, so a child started next holds the lock too (the guard's use);
+    /// without, the lock ends when the file is dropped (a caller that only waits for it).
+    pub fn lock(path: &str, wait: Duration, inherit: bool) -> Result<File, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("{path}: {e}"))?;
+        let end = Instant::now() + wait;
+        loop {
+            // SAFETY: flock on a descriptor this function owns
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break;
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(format!("{path}: {e}"));
+            }
+            if Instant::now() >= end {
+                let holder = std::fs::read_to_string(path).unwrap_or_default();
+                return Err(format!(
+                    "the disk is in use: {path} stays locked after {}s, by pid {} (a VMM left from an earlier run?)",
+                    wait.as_secs(),
+                    holder.trim()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if !inherit {
+            return Ok(f);
+        }
+        // SAFETY: fcntl on a descriptor this function owns; clears close-on-exec only
+        unsafe {
+            let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFD);
+            libc::fcntl(f.as_raw_fd(), libc::F_SETFD, fl & !libc::FD_CLOEXEC);
+        }
+        Ok(f)
+    }
+
+    fn report(line: &str) -> bool {
+        let mut so = io::stdout();
+        writeln!(so, "{line}").and_then(|_| so.flush()).is_ok()
+    }
 
     fn signal(pid: u32, sig: i32) {
         // SAFETY: kill(2) with a pid of our own child (unreaped, so the pid is still its)
@@ -52,20 +116,29 @@ mod unix {
 
     /// The guard's body: `args` is what follows [`super::ARG`]. Returns the exit code.
     pub fn main(args: &[String]) -> i32 {
-        let [out, exe, rest @ ..] = args else {
+        let [out, lock_at, exe, rest @ ..] = args else {
             eprintln!(
-                "sekimore-vm guard: usage: {} <out> <exe> [args...]",
+                "sekimore-vm guard: usage: {} <out> <lock|-> <exe> [args...]",
                 super::ARG
             );
             return 2;
         };
+        let fail = |m: String| {
+            eprintln!("sekimore-vm guard: {m}");
+            report(&format!("error {}", m.replace('\n', " ")));
+            127
+        };
         let out = match OpenOptions::new().create(true).append(true).open(out) {
             Ok(f) => f,
-            Err(e) => {
-                eprintln!("sekimore-vm guard: {out}: {e}");
-                return 127;
-            }
+            Err(e) => return fail(format!("{out}: {e}")),
         };
+        let mut lockf = None;
+        if lock_at != "-" {
+            match lock(lock_at, LOCK_WAIT, true) {
+                Ok(f) => lockf = Some(f),
+                Err(m) => return fail(m),
+            }
+        }
         let mut child = match Command::new(exe)
             .args(rest)
             .stdin(Stdio::null())
@@ -73,14 +146,16 @@ mod unix {
             .spawn()
         {
             Ok(c) => c,
-            Err(e) => {
-                eprintln!("sekimore-vm guard: {exe}: {e}");
-                return 127;
-            }
+            Err(e) => return fail(format!("{exe}: {e}")),
         };
         let pid = child.id();
-        let mut so = io::stdout();
-        if writeln!(so, "{pid}").and_then(|_| so.flush()).is_err() {
+        if let Some(f) = lockf.as_mut() {
+            let _ = f
+                .set_len(0)
+                .and_then(|_| f.rewind())
+                .and_then(|_| writeln!(f, "{pid}"));
+        }
+        if !report(&format!("pid {pid}")) {
             // nobody reads: the daemon is gone already
             signal(pid, libc::SIGKILL);
         }
@@ -137,13 +212,14 @@ mod unix {
         guard: &Path,
         out: &Path,
         err: &Path,
+        lock: Option<&Path>,
         exe: &Path,
         args: &[String],
     ) -> io::Result<Guarded> {
         let errf = OpenOptions::new().create(true).append(true).open(err)?;
         let mut cmd = Command::new(guard);
         cmd.arg(super::ARG)
-            .args(super::args(out, exe, args))
+            .args(super::args(out, lock, exe, args))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(errf);
@@ -154,18 +230,24 @@ mod unix {
             let r = BufReader::new(so).read_line(&mut l);
             r.map(|_| l)
         });
-        let pid = match line {
-            Some(Ok(l)) => l.trim().parse::<u32>().ok(),
-            _ => None,
+        let line = match line {
+            Some(Ok(l)) => l.trim().to_string(),
+            _ => String::new(),
         };
+        let pid = line
+            .strip_prefix("pid ")
+            .and_then(|p| p.parse::<u32>().ok());
         let Some(pid) = pid else {
             drop(lifeline);
             let _ = child.kill();
             let code = child.wait().ok().and_then(|s| s.code());
+            let why = line
+                .strip_prefix("error ")
+                .map(String::from)
+                .unwrap_or_else(|| format!("guard exit {code:?}; see {}", err.display()));
             return Err(io::Error::other(format!(
-                "{} did not start (guard exit {code:?}); see {}",
-                exe.display(),
-                err.display()
+                "{} did not start: {why}",
+                exe.display()
             )));
         };
         Ok(Guarded {

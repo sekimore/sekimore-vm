@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use sekimore_vm_vmm::vfkit::Vfkit;
+use sekimore_vm_vmm::guard;
+use sekimore_vm_vmm::vfkit::{lock_path, Vfkit};
 use sekimore_vm_vmm::{pin, VmSpec, Vmm};
 
 fn have_python() -> bool {
@@ -53,7 +54,7 @@ fn spec(d: &Path, vm: &str, nic: bool) -> VmSpec {
     VmSpec {
         name: vm.into(),
         firmware: d.join(format!("{vm}-efi-vars")),
-        disks: vec![d.join("disk.raw")],
+        disks: vec![d.join(format!("{vm}.raw"))],
         mem: "1G".into(),
         cpus: 1,
         vsock: d.join(format!("run/{vm}.sock")),
@@ -75,17 +76,27 @@ fn vfkit_under_the_guard_with_gvproxy() {
     // short: macOS allows 103 bytes in a socket path
     let d = std::env::temp_dir().join(format!("svf-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    for sub in ["run", "net", "log", "bin"] {
+    for sub in ["run", "net", "log", "bin", "exe"] {
         std::fs::create_dir_all(d.join(sub)).unwrap();
         std::fs::set_permissions(d.join(sub), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    std::fs::write(d.join("disk.raw"), b"").unwrap();
+    std::fs::write(d.join("gw.raw"), b"").unwrap();
+    std::fs::write(d.join("zone.raw"), b"").unwrap();
     let (vfkit, vf_sha) = install(&d.join("bin"), "vfkit.py");
     let (gvproxy, gv_sha) = install(&d.join("bin"), "gvproxy.py");
     let guard = PathBuf::from(env!("CARGO_BIN_EXE_sekimore-vm"));
-    let vmm = Vfkit::new(vfkit.clone(), gvproxy, guard, Some(vf_sha.clone()))
-        .with_gvproxy_pin_for_tests(&gv_sha);
+    let vmm = Vfkit::new(
+        vfkit.clone(),
+        gvproxy,
+        guard,
+        d.join("exe"),
+        Some(vf_sha.clone()),
+    )
+    .with_gvproxy_pin_for_tests(&gv_sha);
     let v = vmm.verify().unwrap();
+    // what starts is the checked copy: replacing the file named afterwards changes nothing
+    assert_eq!(v.path, d.join("exe/vfkit"));
+    std::fs::write(&vfkit, b"#!/bin/sh\nexit 99\n").unwrap();
     assert!(
         vmm.describe().contains("SEKIMORE_VM_VFKIT_SHA256"),
         "{}",
@@ -165,6 +176,10 @@ fn vfkit_under_the_guard_with_gvproxy() {
     let mut p = vmm.start(&v, &zone, &d.join("log/zone-vfkit.log")).unwrap();
     let pid = p.pid();
     assert!(wait_until(Duration::from_secs(10), || zone.vsock.exists()));
+    // while it runs its disk is locked, and the lock names it
+    let lock = lock_path(&zone).display().to_string();
+    let e = guard::lock(&lock, Duration::from_millis(300), false).unwrap_err();
+    assert!(e.contains("in use") && e.contains(&pid.to_string()), "{e}");
     let t0 = Instant::now();
     p.kill().unwrap();
     assert!(
@@ -184,5 +199,43 @@ fn vfkit_under_the_guard_with_gvproxy() {
         wait_until(Duration::from_secs(12), || !alive(pid)),
         "vfkit outlived its guard's lifeline"
     );
+    // the guard killed outright: the vfkit it leaves keeps the disk locked, so a next start
+    // cannot put a second vfkit on the disk; once that vfkit ends, the disk is free
+    let p = vmm.start(&v, &zone, &d.join("log/zone-vfkit.log")).unwrap();
+    let pid = p.pid();
+    let ppid = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap()
+        .stdout;
+    let guard_pid = String::from_utf8(ppid).unwrap().trim().to_string();
+    assert!(Command::new("kill")
+        .args(["-9", &guard_pid])
+        .status()
+        .unwrap()
+        .success());
+    std::mem::forget(p);
+    // the guard is this test's child: once killed it stays a zombie until reaped
+    assert!(wait_until(Duration::from_secs(5), || {
+        let st = Command::new("ps")
+            .args(["-o", "stat=", "-p", &guard_pid])
+            .output()
+            .unwrap()
+            .stdout;
+        let st = String::from_utf8_lossy(&st);
+        st.trim().is_empty() || st.contains('Z')
+    }));
+    assert!(alive(pid), "the vfkit went with its guard");
+    assert!(guard::lock(&lock, Duration::from_millis(300), false).is_err());
+    Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || guard::lock(
+        &lock,
+        Duration::ZERO,
+        false
+    )
+    .is_ok()));
     std::fs::remove_dir_all(&d).unwrap();
 }

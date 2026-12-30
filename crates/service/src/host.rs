@@ -56,6 +56,10 @@ pub trait Host: Send + Sync {
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String>;
     /// Removes the sockets a previous run left (also after a crash).
     fn clean(&self) -> io::Result<()>;
+    /// Waits until no VMM process from an earlier run uses the VM (see [`Vmm::wait_free`]).
+    fn wait_free(&self, _spec: &VmSpec) -> Result<(), String> {
+        Ok(())
+    }
     /// Where to look when a VM failed.
     fn vm_logs(&self, vm: &str) -> String;
 }
@@ -82,12 +86,21 @@ impl Host for RealHost {
     fn verify(&self) -> Result<Verified, String> {
         let v = self.vmm.verify().map_err(|e| e.to_string())?;
         // not eprintln!, which panics when stderr is gone
-        let _ = writeln!(
-            io::stderr(),
-            "verified {} sha256 {}",
-            v.path.display(),
-            v.sha256
-        );
+        let mut e = io::stderr();
+        for (role, x) in std::iter::once(("vmm", &v)).chain(v.helpers.iter().map(|(r, x)| (*r, x)))
+        {
+            let by = if x.pinned_by.is_empty() {
+                String::new()
+            } else {
+                format!(" (want from {})", x.pinned_by)
+            };
+            let _ = writeln!(
+                e,
+                "verified {role} {} sha256 {}{by}",
+                x.path.display(),
+                x.sha256
+            );
+        }
         Ok(v)
     }
 
@@ -178,6 +191,10 @@ impl Host for RealHost {
             }
         }
         Ok(())
+    }
+
+    fn wait_free(&self, spec: &VmSpec) -> Result<(), String> {
+        self.vmm.wait_free(spec).map_err(|e| e.to_string())
     }
 
     fn vm_logs(&self, vm: &str) -> String {
