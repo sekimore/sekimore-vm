@@ -4,7 +4,7 @@
 # zone VM as a unit (minutes: longer than a command on the control channel may take), after
 # "zone.sh push". Uses the spike's zone-lib.sh, copied next to it.
 #   zones-check.sh checks <allowed> <trusted-only> <denied>    the rows across both containers
-#   zones-check.sh restarts <allowed>                          /work back to its size; starts that are
+#   zones-check.sh restarts <allowed> <trusted-only> <denied>  /work back to its size; starts that are
 #                                                              refused, a full pool, restarts and reboot
 # The names are the gateway's: allowed on both wires, on wire b only, on neither.
 # Prints "ROW <step> PASS|FAIL|INFO <detail>" per row and "DONE" at the end; accept-gw.ps1 knows
@@ -568,6 +568,31 @@ check_new() {
   [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
   row container.back $? "a new $S whose init ends at once (a) and one without an init (b): the one before runs again on its wire with all its files, and the reason is given:$said" "$bad said:$said"
 }
+# sandbox from a Dockerfile, built in its own dockerd (ct-build.sh). The base is the nested image: no
+# registry is among the gateway's names
+check_build() {
+  lib=/usr/local/lib/sekivm; build=$lib/ct-build.sh; tp=$(cpid $T); was=$(eth0_is $S); p0=$(cpid $S)
+  wait_for 120 cx $S docker info; [ "$(nested $S $NESTED id -u)" = 0 ] || nested_image $S >/dev/null
+  # one that fails: the step is named, and the one in use stays
+  o=$(printf 'FROM %s\nRUN true\nRUN echo this-step-fails; exit 7\n' $NESTED | $build $S 2>&1); r=$?
+  grep -q ' this-step-fails$' /var/lib/sekivm/build/$S/log; seen=$?
+  o2=$(printf 'FROM %s\nADD https://%s/ /page\n' $NESTED "$DENIED" | $build $S 2>&1); r2=$?; left=$(incus list "^$S-" -c n -f csv </dev/null)
+  o3=$(printf 'FROM %s\n' $NESTED | $build $T 2>&1); r3=$?
+  [ $r = 1 ] && [[ $o == *"[3/3] RUN echo this-step-fails"*"exit code: 7"* ]] && [ $seen = 0 ] && [ $r2 = 1 ] && [[ $o2 == *"$DENIED"* ]] && [ $r3 = 2 ] && [ -z "$left" ] && [ "$(cpid $S)" = "$p0" ]
+  row container.build.fails $? "a step that fails is named ($o); a download from $DENIED fails, as in $S itself ($o2); $T is not built; $S works on and no new one waits" "step: $r, $o, its output in the log: $seen (0: yes); $DENIED: $r2, $o2; $T: $r3, $o3; left '$left'; init $p0 -> $(cpid $S)"
+  # one that works, with the layer's init and docker
+  file=$(printf 'FROM %s\nARG GREETING\nADD https://%s/ /page\nRUN mkdir -p /etc /home/tester && echo "tester:x:1234:1235::/home/tester:/bin/sh" > /etc/passwd && echo "$GREETING" > /home/tester/greeting\nENV COLOUR="dark blue"\nUSER tester\nCMD ["false"]\n' $NESTED "$ALLOWED"; echo .); file=${file%.}
+  o=$(printf %s "$file" | $build $S GREETING=hello 2>&1); r=$?; p1=$(cpid $S)
+  stop_ct $S; o2=$($lib/ct-start.sh $S </dev/null 2>&1); r2=$?; wait_for 120 cx $S docker info; dk=$?
+  got=$(cx $S sh -c 'cat /home/tester/greeting; echo "$COLOUR"; [ -s /page ] && echo page; ls -d /home/dev; busybox cat /proc/1/comm' </dev/null 2>&1 | one); login=$(incus config get $S user.sekivm.login </dev/null)
+  n=$(nested $S $NESTED id -u); $lib/confined.sh $S; cf=$?
+  v=$(incus config show $S --expanded </dev/null | grep -cE '^  (security.idmap.isolated: "true"|security.nesting: "true"|security.guestapi: "false"|limits.memory: |raw.apparmor: |raw.seccomp: )')
+  [ $r = 0 ] && [[ $o == *"sha256:$(printf %s "$file" | sha256sum | cut -d' ' -f1) "* ]] && [[ $o == *"image's CMD is not run"* ]] && [ "$p1" = "$p0" ] && [ $r2 = 0 ] && [ $dk = 0 ] && [[ $got == "hello dark blue page /home/dev "* ]] \
+    && [ "$login" = 1234:1235:tester:/home/tester:/bin/sh ] && [ "$n" = 0 ] && [ $cf = 0 ] && [ "$v" = 6 ] && [ "$(eth0_is $S)" = "$was" ] && nosuid "$(work_opts $S)" && [ "$(cpid $T)" = "$tp" ]
+  row container.build $? "$S from a Dockerfile: its hash, build argument, ENV, USER ($login) and new home are there, /home/dev too; docker runs a nested container; confined, limited and on its wire as before; $T untouched" "build $r ($o), init $p0 -> $p1; start $r2 ($o2), docker $dk; '$got'; login '$login'; nested '$n'; confined $cf, $v of 6 settings; eth0 '$(eth0_is $S)' (before '$was'); /work $(work_opts $S); $T init $tp -> $(cpid $T)"
+  # the zone image's own again, for the rows after this
+  $lib/ct-make.sh $S sekivm-zone </dev/null >/dev/null 2>&1; stop_ct $S; $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; wait_for 120 cx $S docker info
+}
 check_restarts() {
   was=$(eth0_is $S); f0=$(fwd_pid a); tp=$(cpid $T)
   # trusted works on meanwhile: git in a repository of its own, and its gateway's DNS
@@ -665,7 +690,7 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_new; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
-  *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
+  restarts) check_work_size; check_restarts; check_new; check_build; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
+  *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed> <trusted-only> <denied>" >&2; exit 2 ;;
 esac
 echo DONE
