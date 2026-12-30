@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sekimore_vm_api::enter::exec_zone;
+use sekimore_vm_api::enter::{build_zone, exec_zone};
 use sekimore_vm_api::Status;
 use sekimore_vm_guest_agent::Config;
 use sekimore_vm_proto::ctl;
@@ -38,6 +38,18 @@ if [ "$1" = setpriv ]; then root=no; while [ "$1" != -- ]; do shift; done; shift
 export AS_ROOT=$root
 [ "$1 $2" = "/bin/bash -l" ] && set -- /bin/bash --norc --noprofile
 exec "$@"
+"#;
+
+/// In place of the zone VM's ct-build.sh: says what it was given; a Dockerfile `wait` runs until it is
+/// cancelled.
+const BUILD: &str = r#"#!/bin/bash
+d=$0.d; mkdir -p "$d"
+if [ "$1" = --cancel ]; then echo "$2 $3" > "$d/cancel"; for _ in {1..100}; do [ -e "$d/ended" ] && exit; sleep 0.05; done; exit 1; fi
+if [ "$1" = --log ]; then echo "the log of $2"; exit; fi
+echo "arguments: $*"; sha256sum | cut -d' ' -f1 > "$d/sum"; echo "sum $(cat "$d/sum")"
+printf 'step \033]0;title\007one\n' >&2
+[ "$3" != WAIT=1 ] || { echo $$ > "$d/pid"; while [ ! -e "$d/cancel" ]; do sleep 0.05; done; echo gone > "$d/ended"; exit 1; }
+[ "$3" != FAIL=1 ] || { echo "ERROR: step [2/3] RUN false: exit code: 1" >&2; exit 1; }
 "#;
 
 type Guest = dyn Fn(UnixStream) + Send + Sync;
@@ -90,7 +102,12 @@ impl Home {
                 let (mut c, vm) = (c.unwrap(), vm.clone());
                 std::thread::spawn(move || {
                     let r = read_request(&mut c).unwrap();
-                    enter::serve(&*vm, c, &r.method, exec_zone(&r.path).unwrap(), &r.body);
+                    match build_zone(&r.path) {
+                        Some(z) => enter::serve_build(&*vm, c, &r.method, z, &r.body),
+                        None => {
+                            enter::serve(&*vm, c, &r.method, exec_zone(&r.path).unwrap(), &r.body)
+                        }
+                    }
                 });
             }
         });
@@ -106,6 +123,11 @@ impl Home {
         std::env::temp_dir().join(format!("svm-incus-{name}-{}", std::process::id()))
     }
 
+    /// The stand-in for ct-build.sh; its notes are in `<this>.d`.
+    fn build(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("svm-enter-{name}-{}/build", std::process::id()))
+    }
+
     /// A zone VM with the guest agent.
     fn agent(name: &str) -> Home {
         let incus = Home::incus(name);
@@ -113,12 +135,16 @@ impl Home {
         std::fs::set_permissions(&incus, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = Home::env(name);
         std::fs::create_dir_all(&env).unwrap();
+        let build = Home::build(name);
+        std::fs::write(&build, BUILD).unwrap();
+        std::fs::set_permissions(&build, std::fs::Permissions::from_mode(0o755)).unwrap();
         Home::with(name, move |c| {
             sekimore_vm_guest_agent::serve(
                 c,
                 &Config {
                     incus: incus.clone(),
                     control: "/nonexistent".into(),
+                    build: build.clone(),
                     env: env.clone(),
                     signing: None,
                 },
@@ -502,6 +528,7 @@ fn the_agent_passes_the_control_channel_on() {
     });
     let (mut host, vm) = UnixStream::pair().unwrap();
     let cfg = Config {
+        build: "/nonexistent".into(),
         incus: "incus".into(),
         control: Path::new(&control).into(),
         env: "/nonexistent".into(),
@@ -606,4 +633,85 @@ fn a_container_from_a_dockerfile_is_entered_as_its_images_user() {
         "{}",
         text(&o.stderr)
     );
+}
+
+#[test]
+fn a_build_gets_the_files_bytes_and_shows_its_progress() {
+    let h = Home::agent("build");
+    let file = h.0.join("Dockerfile");
+    // more than one record, more than the window, and not text
+    let bytes: Vec<u8> = (0..700_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(&file, &bytes).unwrap();
+    let f = file.to_str().unwrap();
+    let o = h.run(
+        &["build", "sandbox", "--file", f, "--build-arg", "A=b $c"],
+        b"",
+    );
+    let (out, err) = (text(&o.stdout), text(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    let sum = Command::new("sha256sum").arg(&file).output().unwrap();
+    let sum = text(&sum.stdout).split(' ').next().unwrap().to_owned();
+    assert_eq!(
+        out,
+        format!("arguments: --live sandbox A=b $c\nsum {sum}\n")
+    );
+    // what a terminal could be fooled with is taken out, also into a pipe
+    assert!(!err.contains('\x1b') && err.contains("one\n"), "{err:?}");
+    assert!(err.contains("sandbox is the new one after"), "{err}");
+    // from stdin; a failed one has no such line, and its exit code
+    let args = ["build", "sandbox", "--file", "-", "--build-arg", "FAIL=1"];
+    let o = h.run(&args, b"FROM x\n");
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("ERROR: step [2/3] RUN false") && !err.contains("the new one"));
+    let o = h.run(&["build", "sandbox", "--log"], b"");
+    assert_eq!(text(&o.stdout), "the log of sandbox\n");
+    // nothing is asked of the VM for these
+    for (args, says) in [
+        (
+            &["build", "sandbox", "--file", "/nonexistent"][..],
+            "/nonexistent: ",
+        ),
+        (&["build", "sandbox", "--file", "-"], "- is empty"),
+    ] {
+        let o = h.run(args, b"");
+        assert_eq!(o.status.code(), Some(125));
+        assert!(text(&o.stderr).contains(says), "{}", text(&o.stderr));
+    }
+    std::fs::write(&file, vec![b'#'; 1024 * 1024 + 1]).unwrap();
+    let o = h.run(&["build", "sandbox", "--file", f], b"");
+    assert!(text(&o.stderr).contains("larger than 1 MiB"));
+    std::fs::write(&file, "FROM x\n").unwrap();
+    let o = h.run(&["build", "trusted", "--file", f], b"");
+    assert_eq!(o.status.code(), Some(125));
+    assert!(text(&o.stderr).contains("only sandbox can be built"));
+}
+
+#[test]
+fn a_build_is_cancelled_when_the_client_goes() {
+    let h = Home::agent("bcancel");
+    let d = Home::build("bcancel").with_extension("d");
+    let mut c = h
+        .cli(&["build", "sandbox", "--file", "-", "--build-arg", "WAIT=1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(b"FROM x\n").unwrap();
+    let there = |f: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !d.join(f).exists() {
+            assert!(Instant::now() < end, "no {f}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::read_to_string(d.join(f)).unwrap()
+    };
+    let pid = there("pid");
+    assert!(!d.join("cancel").exists());
+    c.kill().unwrap();
+    c.wait().unwrap();
+    assert_eq!(there("cancel"), format!("sandbox {pid}"));
+    assert_eq!(there("ended"), "gone\n");
 }

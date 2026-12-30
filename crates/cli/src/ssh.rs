@@ -473,7 +473,7 @@ fn proxy(zone: Zone, home: &Path, file: Option<&Path>) -> Result<u8, String> {
         name: host(zone),
         line: Some(Vec::new()),
     };
-    enter::session(conn, false, |b| first.write(b, &mut io::stdout()))
+    enter::session(conn, false, None, |b| first.write(b, &mut io::stdout()))
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ fn main() -> std::process::ExitCode {
         port,
         Config {
             incus: "incus".into(),
+            build: "/usr/local/lib/sekivm/ct-build.sh".into(),
             control: control.into(),
             env: "/run/sekivm/gateway".into(),
             signing,

@@ -36,6 +36,7 @@ use sekimore_vm_service::{daemon, relay, sizes, sys};
 use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
+mod build;
 mod enter;
 mod render;
 mod ssh;
@@ -79,6 +80,9 @@ fn main() -> ExitCode {
     if matches!(cmd, "shell" | "exec") {
         return enter::main(cmd, &args[1..]);
     }
+    if cmd == "build" {
+        return build::main(&args[1..]);
+    }
     if cmd == "ssh-config" {
         return ssh::ssh_config(&args[1..]);
     }
@@ -119,7 +123,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("{USAGE}\n{}\n{}", enter::USAGE, ssh::USAGE);
+        println!(
+            "{USAGE}\n{}\n{}\n{}",
+            enter::USAGE,
+            build::USAGE,
+            ssh::USAGE
+        );
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {

@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, GIT_VAR, KEEPALIVE, RECORD_MAX, WINDOW};
+use sekimore_vm_proto::enter::{
+    Start, ToGuest, ToHost, Work, GIT_VAR, KEEPALIVE, RECORD_MAX, WINDOW,
+};
 
 use crate::env::{self, Vars};
 use crate::login::{self, Login};
@@ -182,14 +184,31 @@ struct Ends {
     tty: Option<OwnedFd>,
 }
 
+/// The arguments of `ct-build.sh`.
+fn build_args(s: &Start) -> Vec<String> {
+    let option = match s.work {
+        Work::BuildLog => "--log",
+        _ => "--live",
+    };
+    let mut a = vec![option.to_owned(), s.zone.as_str().to_owned()];
+    a.extend(s.argv.iter().cloned());
+    a
+}
+
 fn spawn(
     start: &Start,
     vars: &Vars,
     login: Option<&Login>,
     cfg: &Config,
 ) -> io::Result<(Child, Ends)> {
-    let mut cmd = Command::new(&cfg.incus);
-    cmd.args(incus_args(start, vars, login));
+    let mut cmd;
+    if start.work == Work::Exec {
+        cmd = Command::new(&cfg.incus);
+        cmd.args(incus_args(start, vars, login));
+    } else {
+        cmd = Command::new(&cfg.build);
+        cmd.args(build_args(start));
+    }
     sys::own_session(&mut cmd, start.tty.is_some());
     if let Some(t) = &start.tty {
         let (ours, theirs) = sys::pty(t.size)?;
@@ -328,18 +347,24 @@ fn listen(
 
 pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
     let out = Mutex::new(conn);
-    let login = match login::of(&cfg.incus, start.zone.as_str()) {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = ToHost::Failed(e).write(&mut *lock(&out));
-            return;
+    let exec = start.work == Work::Exec;
+    let (mut who, mut set) = (None, (Vars::new(), None));
+    if exec {
+        match login::of(&cfg.incus, start.zone.as_str()) {
+            Ok(l) => who = l,
+            Err(e) => {
+                let _ = ToHost::Failed(e).write(&mut *lock(&out));
+                return;
+            }
         }
-    };
-    let (vars, without) = vars(start, cfg);
+        set = vars(start, cfg);
+    }
+    let (login, (vars, without)) = (who, set);
+    let what = if exec { "incus exec" } else { "the build" };
     let (child, ends) = match spawn(start, &vars, login.as_ref(), cfg) {
         Ok(x) => x,
         Err(e) => {
-            let _ = ToHost::Failed(format!("incus exec: {e}")).write(&mut *lock(&out));
+            let _ = ToHost::Failed(format!("{what}: {e}")).write(&mut *lock(&out));
             return;
         }
     };
@@ -364,6 +389,16 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
             over.store(true, Ordering::SeqCst);
             drop(gone);
             // the host is gone, or the command is (then this does nothing)
+            let id = lock(&kid.0).as_ref().map(Child::id);
+            if let (false, Some(id)) = (exec, id) {
+                // it ends what runs in the container too, and says how it ended in its state
+                let _ = Command::new(&cfg.build)
+                    .args(["--cancel", start.zone.as_str(), &id.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             kid.signal(sys::SIGHUP);
             for _ in 0..20 {
                 if lock(&kid.0).is_none() {
@@ -399,7 +434,7 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
         let _ = beat.join();
         let last = match code {
             Ok(code) => ToHost::Exit(code),
-            Err(e) => ToHost::Failed(format!("incus exec: {e}")),
+            Err(e) => ToHost::Failed(format!("{what}: {e}")),
         };
         let _ = last.write(&mut *lock(out));
         // the host closes when it has read that. Closed first from here, with stdin still coming
@@ -423,6 +458,7 @@ mod tests {
     fn args_of(login: Option<&Login>, root: bool, tty: bool, argv: &[&str]) -> String {
         incus_args(
             &Start {
+                work: Work::Exec,
                 zone: Zone::Sandbox,
                 root,
                 tty: tty.then(|| Tty {

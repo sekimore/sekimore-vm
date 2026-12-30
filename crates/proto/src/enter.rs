@@ -26,6 +26,8 @@ pub const MAGIC: [u8; 4] = *b"SKVM";
 pub const PROTOCOL: u32 = 1;
 /// The kind of stream asked for: a command or a shell in a container.
 pub const KIND_EXEC: u8 = 1;
+/// A build of a new container; 2 is [`crate::signing::KIND_SIGNING`].
+pub const KIND_BUILD: u8 = 3;
 /// The longest record either side sends or takes.
 pub const RECORD_MAX: usize = 32 * 1024;
 /// The most stdin on its way: sent by the host, not yet taken by the command.
@@ -75,9 +77,22 @@ pub struct Tty {
     pub term: String,
 }
 
+/// What a session runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    /// A command in the zone's container, `argv`.
+    Exec,
+    /// The zone's next container from a Dockerfile, which is the session's stdin; `argv` are the
+    /// build's arguments. A host that goes away cancels it.
+    Build,
+    /// What the last build, or the one that runs, has printed.
+    BuildLog,
+}
+
 /// What to run, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Start {
+    pub work: Work,
     pub zone: Zone,
     /// As the container's root, not its ordinary user.
     pub root: bool,
@@ -125,8 +140,18 @@ pub fn valid_term(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
 }
 
+/// `NAME=value`, as docker's `--build-arg`.
+pub fn is_build_arg(a: &str) -> bool {
+    a.split_once('=').is_some_and(|(n, v)| {
+        n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !v.contains(char::is_control)
+    })
+}
+
 const ROOT: u8 = 1;
 const TTY: u8 = 2;
+const LOG: u8 = 4;
 
 impl Start {
     /// Why it cannot be asked for, if so.
@@ -140,6 +165,15 @@ impl Start {
         if self.tty.as_ref().is_some_and(|t| !valid_term(&t.term)) {
             return Err("not a terminal type");
         }
+        match self.work {
+            Work::Exec => {}
+            _ if self.root || self.tty.is_some() => return Err("a build as root or on a terminal"),
+            Work::BuildLog if !self.argv.is_empty() => return Err("a log with arguments"),
+            _ if !self.argv.iter().all(|a| is_build_arg(a)) => {
+                return Err("a build argument is NAME=value, in one line")
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -149,7 +183,12 @@ impl Start {
             Zone::Sandbox => 0,
             Zone::Trusted => 1,
         }];
-        b.push(if self.root { ROOT } else { 0 } | if self.tty.is_some() { TTY } else { 0 });
+        let flag = |on: bool, f: u8| if on { f } else { 0 };
+        b.push(
+            flag(self.root, ROOT)
+                | flag(self.tty.is_some(), TTY)
+                | flag(self.work == Work::BuildLog, LOG),
+        );
         if let Some(t) = &self.tty {
             b.extend_from_slice(&size_bytes(t.size));
             b.push(t.term.len() as u8);
@@ -164,7 +203,10 @@ impl Start {
         }
         let mut v = MAGIC.to_vec();
         v.extend_from_slice(&PROTOCOL.to_be_bytes());
-        v.push(KIND_EXEC);
+        v.push(match self.work {
+            Work::Exec => KIND_EXEC,
+            Work::Build | Work::BuildLog => KIND_BUILD,
+        });
         v.extend_from_slice(&(b.len() as u32).to_be_bytes());
         v.extend_from_slice(&b);
         Ok(v)
@@ -177,19 +219,21 @@ impl Start {
         if h[..4] != PROTOCOL.to_be_bytes() {
             return Err(EnterError::Malformed("another protocol number"));
         }
-        if h[4] != KIND_EXEC {
-            return Err(EnterError::Malformed("unknown kind"));
-        }
+        let build = match h[4] {
+            KIND_EXEC => false,
+            KIND_BUILD => true,
+            _ => return Err(EnterError::Malformed("unknown kind")),
+        };
         let n = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
         if n > START_MAX {
             return Err(EnterError::TooLong(n));
         }
         let mut b = vec![0u8; n];
         r.read_exact(&mut b)?;
-        Self::decode(&b)
+        Self::decode(build, &b)
     }
 
-    fn decode(mut b: &[u8]) -> Result<Start, EnterError> {
+    fn decode(build: bool, mut b: &[u8]) -> Result<Start, EnterError> {
         const SHORT: EnterError = EnterError::Malformed("the start is cut short");
         fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8], EnterError> {
             let (a, rest) = b.split_at_checked(n).ok_or(SHORT)?;
@@ -205,7 +249,13 @@ impl Start {
             _ => return Err(EnterError::Malformed("unknown zone")),
         };
         let flags = take(&mut b, 1)?[0];
-        if flags & !(ROOT | TTY) != 0 {
+        let work = match (build, flags & LOG != 0) {
+            (false, false) => Work::Exec,
+            (true, false) => Work::Build,
+            (true, true) => Work::BuildLog,
+            (false, true) => return Err(EnterError::Malformed("unknown flags")),
+        };
+        if flags & !(ROOT | TTY | LOG) != 0 {
             return Err(EnterError::Malformed("unknown flags"));
         }
         let tty = if flags & TTY != 0 {
@@ -225,6 +275,7 @@ impl Start {
             argv.push(text(take(&mut b, n)?)?);
         }
         let s = Start {
+            work,
             zone,
             root: flags & ROOT != 0,
             tty,
@@ -376,6 +427,7 @@ mod tests {
 
     fn start() -> Start {
         Start {
+            work: Work::Exec,
             zone: Zone::Trusted,
             root: true,
             tty: Some(Tty {
@@ -403,6 +455,30 @@ mod tests {
         s.root = false;
         s.argv.clear();
         assert_eq!(read_start(&s.encode().unwrap()).unwrap(), s);
+    }
+
+    #[test]
+    fn a_build_round_trips_and_takes_only_its_arguments() {
+        let mut s = Start {
+            work: Work::Build,
+            zone: Zone::Sandbox,
+            root: false,
+            tty: None,
+            argv: vec!["VERSION=3 $x".into(), "_A=".into()],
+        };
+        assert_eq!(read_start(&s.encode().unwrap()).unwrap(), s);
+        for bad in ["--output=/x", "A", "=x", "1A=x", "A-B=x", "A=x\ny", ""] {
+            s.argv = vec![bad.into()];
+            assert!(s.encode().is_err(), "{bad:?}");
+        }
+        s.argv.clear();
+        s.root = true;
+        assert!(s.encode().is_err());
+        s.root = false;
+        s.work = Work::BuildLog;
+        assert_eq!(read_start(&s.encode().unwrap()).unwrap(), s);
+        s.argv.push("A=x".into());
+        assert!(s.encode().is_err());
     }
 
     #[test]
