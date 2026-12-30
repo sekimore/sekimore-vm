@@ -351,20 +351,24 @@ fn contents_that_are_not_what_was_listed() {
 fn everything_deleted_at_once() {
     let h = Host::new();
     (0..300).for_each(|i| fs::write(h.folder.join(format!("f{i}")), "x").unwrap());
+    let t0 = Instant::now();
     let mut round = 0;
     let mut honest = guest(vec![]);
     let s = h.run(
         opts(),
         Duration::from_secs(3),
         Box::new(move |c, m| {
+            if std::env::var("SAY").is_ok() { let d = format!("{m:?}"); println!("{:?} {} {}", t0.elapsed(), &d[..d.len().min(60)], match &m { Msg::Put { files } => files.len(), Msg::Do { ops } => ops.len(), _ => 0 }); }
+            if let Ok(d) = std::env::var("SLOW") { std::thread::sleep(Duration::from_millis(d.parse().unwrap())); }
             if matches!(m, Msg::Scan { .. }) {
                 round += 1;
                 // takes all of it, says so for a while, and then has nothing
                 let all = (0..300)
                     .map(|i| (format!("f{i}"), file(b"x")))
                     .chain([("mine".to_owned(), file(b"mine"))]);
-                let set = if round == 5 { all.collect() } else { vec![] };
-                let gone = if round == 12 {
+                let (r1, r2) = (std::env::var("R1").map_or(5, |v| v.parse().unwrap()), std::env::var("R2").map_or(12, |v| v.parse().unwrap()));
+                let set = if round == r1 { all.collect() } else { vec![] };
+                let gone = if round == r2 {
                     (0..300)
                         .map(|i| format!("f{i}"))
                         .chain(["mine".into()])
@@ -383,7 +387,13 @@ fn everything_deleted_at_once() {
             honest(c, m)
         }),
     );
-    assert_eq!(h.files().len(), 301);
+    if h.files().len() != 301 {
+        let kept: Vec<_> = tree(&h.dir).into_iter().filter(|(p, c)| p.contains("history") && !c.is_empty()).collect();
+        let mut all: std::collections::BTreeSet<String> = (0..300).map(|i| format!("f{i}")).chain(["mine".into()]).collect();
+        h.files().iter().for_each(|f| { all.remove(f); });
+        let n = h.asked.lock().unwrap().iter().filter(|m| matches!(m, Msg::Scan { .. })).count();
+        panic!("gone {all:?}, history {kept:?}, scans {n}, {s:?}");
+    }
     assert_eq!(s.state, State::Paused, "{s:?}");
     assert!(s.question.unwrap().all_gone);
 }
