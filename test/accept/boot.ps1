@@ -115,11 +115,11 @@ function Boot-Rows {
   Move-Item -Force $json $off
   $r2 = Svm @('up')
   $h = if ($r2.Code -eq 0) { Boot-How } else { "up: $(Oneline $r2.Out)" }
-  $c = Ex 'gw' 'systemctl disable sekivm-accept-modules.service; rm -f /etc/systemd/system/sekivm-accept-modules.service; ls -d /usr/lib/modules.away'
+  $c = Ex 'gw' 'systemctl disable sekivm-accept-modules.service; rm -f /etc/systemd/system/sekivm-accept-modules.service; [ -e /usr/lib/modules.away ] && echo away || echo back; sync'
   Move-Item -Force $off $json
   $r3 = Svm @('restart', 'gw')
   $h3 = if ($r3.Code -eq 0) { Boot-How } else { "restart: $(Oneline $r3.Out)" }
   $pass = $r.Code -ne 0 -and $r.Out -match 'direct boot of kernel' -and $con -and $h -match '^uefi ' -and $h3 -match '^direct '
   Row 'gw.boot.no-modules' $(if ($pass) { 'PASS' } else { 'FAIL' }) ('a disk without the kernel''s modules: restart gw fails after {0:N1}s, not at a timeout: {1}; the console: {2}; with the modules back: {3}, then {4}' -f $secs, (Oneline $r.Out), $(if ($con) { $con.Line.Trim() } else { 'nothing' }), $h, $h3)
-  if ($pass -and $c.Out -match 'modules\.away.*No such file') { [IO.File]::WriteAllText($ok, $okText, $Utf8) }
+  if ($pass -and $c.Out -match '(?m)^back\s*$') { [IO.File]::WriteAllText($ok, $okText, $Utf8) }
 }

@@ -528,10 +528,12 @@ try {
     $gv = Vm-Of (Get-Status) 'gw'
     $gwPid = if ($gv -and $gv.PSObject.Properties['pid']) { $gv.pid } else { $null }
     if (-not $gwPid) { Row "gw.restart.$round" 'FAIL' 'no pid of the gw VM in status'; break }
+    $gwProc = Get-Process -Id ([int]$gwPid); $null = $gwProc.Handle   # keeps its exit time readable
     $tA = Get-Date
     $null = Ex 'gw' 'systemctl poweroff' 10
     $gone = @(Wait-Gone @([int]$gwPid) 60).Count -eq 0
     $tB = Get-Date
+    $endS = if ($gone) { ($gwProc.ExitTime - $tA).TotalSeconds } else { [double]::NaN }
     $rr = Svm @('restart', 'gw')
     $tC = Get-Date
     $reach = ''
@@ -558,7 +560,7 @@ try {
     if ($gone -and $rr.Code -eq 0 -and $wentDown -and -not [double]::IsNaN($upAt) -and -not [double]::IsNaN($u0)) {
       $total = $upAt - $u0
       $totals += $total
-      Row "gw.restart.$round" 'INFO' ('{0:N1}s from the poweroff until sandbox reached https://{1}/ again: openvmm exited after {2:N1}s, sandbox reached it {3:N1}s after the boot started; sekimore-vm restart gw returned after {4:N1}s (it polls the control channel every 2 s); requests that failed before the outage: {5}' -f $total, $AllowHost, $exitS, ($total - $exitS), $bootS, $blips)
+      Row "gw.restart.$round" 'INFO' ('{0:N1}s from the poweroff until sandbox reached https://{1}/ again: openvmm exited after {2:N1}s (looked for every 0.5 s; its own exit time says {6:N2}s), sandbox reached it {3:N1}s after the boot started; sekimore-vm restart gw returned after {4:N1}s (it polls the control channel every 2 s); requests that failed before the outage: {5}' -f $total, $AllowHost, $exitS, ($total - $exitS), $bootS, $blips, $endS)
     } else {
       Row "gw.restart.$round" 'FAIL' "openvmm gone: $gone ($('{0:N1}' -f $exitS)s); restart exit $($rr.Code): $(Oneline $rr.Out); sandbox's watch: '$(Oneline $reach)'; the zone VM's clock at the poweroff $u0"
     }

@@ -297,8 +297,8 @@ pub fn pin_files(dir: &Path, t: &Taken, arch: &str) -> Result<(), VmmError> {
 }
 
 /// Files for tests here and of the backends: a folder with a stand-in kernel and initrd, pinned.
-#[doc(hidden)]
-pub fn pinned_for_tests(dir: &Path) {
+#[cfg(test)]
+pub(crate) fn pinned_for_tests(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
     let mut k = vec![0u8; 1024];
