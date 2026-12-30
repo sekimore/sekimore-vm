@@ -42,8 +42,9 @@ cd / && rm -rf "${d:?}"
 G
 }
 
-# what the zone's own gateway says then: a program that is not there fails too
-SI_NOT='commits are not signed in this zone'
+# why, as only the answer of the zone's own gateway brings it out: a program that is not there, or a
+# connection that ends, fails too
+SI_NOT='git_signing is not in its approved rules'
 si_rows() {
   _r=$(svm down); _r=$(svm up); _c=$?; _rd=$(zn ready 110)
   si_rules "git_signing: true

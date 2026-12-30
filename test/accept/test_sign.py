@@ -36,7 +36,7 @@ case "$1 $2 $3" in
       echo "signing: signed sha512:00 at 1" >> "$T/home/log/daemon.log"
     fi
     # the program at its fixed path is not there: git's words for that are taken for the gateway's
-    "$@" | sed "s|error: .*|sekimore: ${SAYS-commits are not signed in this zone}|" ;;
+    "$@" | sed "s|error: .*|sekimore: ${SAYS-git_signing is not in its approved rules}|" ;;
 esac
 """.replace("shift 3\n", "ZONE=$2; shift 3\n")
 
@@ -137,7 +137,7 @@ class Sign(unittest.TestCase):
         self.assertIn("ssh-ed25519", (self.d / "keys").read_text())
 
     def test_the_gateway_has_to_say_why(self):
-        os.environ["SAYS"] = "something else"
+        os.environ["SAYS"] = "the gateway ended the connection: commits are not signed in this zone"
         self.addCleanup(os.environ.pop, "SAYS")
         rows, out = self.run_rows()
         self.assertEqual([rows["sign." + k] for k in ("sandbox", "trusted", "no-rule")], ["PASS", "FAIL", "FAIL"], out)
