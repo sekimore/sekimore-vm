@@ -244,11 +244,10 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_linked_file_or_sekimore_folder_is_not_read() {
         let d = std::env::temp_dir().join(format!("sva-link-{}", std::process::id()));

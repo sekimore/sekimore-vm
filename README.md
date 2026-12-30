@@ -59,7 +59,7 @@ trusted:                      # what differs for the trusted zone
 
 What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
 (`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed
-is gone (or the whole file), `up` opens nothing and asks you to approve again:
+is gone (or the whole file), `up` closes both zones and asks you to approve again:
 
 ```toml
 [ceiling]

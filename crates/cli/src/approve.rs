@@ -204,7 +204,12 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         Some((c, Ok(b))) => Some((b.as_slice(), c.caller_keys.as_slice())),
         _ => None,
     };
-    let (checked, others) = check(&gw, &req, &project, approved, &settings.document)?;
+    let look_at = |approved| -> Result<_, String> {
+        let (c, others) = check(&gw, &req, &project, approved, &settings.document)?;
+        let r = review(&req.bytes, &c, &others)
+            .map_err(|e| format!("the gateway refuses {}:\n{e}", shown(&file)))?;
+        Ok((r, others))
+    };
 
     let zs = zones();
     println!("project {project}  {}", shown(&file));
@@ -226,8 +231,21 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     }
     println!("{}", settings.describe(&paths.settings));
     println!();
-    let r = review(&req.bytes, &checked, &others)
-        .map_err(|e| format!("the gateway refuses {}:\n{e}", shown(&file)))?;
+    let (mut r, others) = look_at(approved)?;
+    // what is approved but closed opens as well: then all of it is shown, not the difference
+    let mut again = None;
+    if let (Some(c), true, false) = (same, approved.is_some(), in_force) {
+        let v = short(&c.sha256);
+        again = Some(if c.sha256 == version {
+            format!("opens the approved version {v} again: it is not in force now")
+        } else {
+            format!(
+                "not the version you approved ({v}, not in force now); against that one: {}",
+                r.count
+            )
+        });
+        r = look_at(None)?.0;
+    }
     print!("{}", r.text);
     println!();
     // last, directly before the question: what a long list above may have scrolled away
@@ -239,12 +257,9 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
                 gone.join(", ")
             );
         }
-        if approved.is_some() && !in_force {
-            println!(
-                "opens the approved version {} again: it is not in force now",
-                short(&c.sha256)
-            );
-        }
+    }
+    if let Some(l) = again {
+        println!("{l}");
     }
     println!("{}", r.count);
     // the command again as it was given, for a caller without a terminal
@@ -416,6 +431,12 @@ pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     ceiling: Option<String>,
     zones: Vec<ZoneRules>,
+    /// Why it is not known what the gateway has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown: Option<String>,
+    /// What the person's settings kept closed at the approval and do not any more: `up` closes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    limits_gone: Vec<String>,
     /// The version of the project's file, when it is not the approved one.
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting: Option<String>,
@@ -452,7 +473,10 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
             Err(e) => r.errors.push(format!("{}: {e}", shown(&a.file))),
         }
         match settings::load(&paths.settings) {
-            Ok(s) => r.ceiling = Some(s.describe(&paths.settings)),
+            Ok(s) => {
+                r.ceiling = Some(s.describe(&paths.settings));
+                r.limits_gone = limits_gone(a, &s);
+            }
             Err(e) => r.errors.push(e),
         }
     }
@@ -478,7 +502,7 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
                 })
                 .collect();
         }
-        Err(e) => r.errors.push(format!("what is in force is not known: {e}")),
+        Err(e) => r.unknown = Some(e),
     }
     r
 }
@@ -487,8 +511,15 @@ pub fn render(r: &Rules) -> String {
     let mut out = String::new();
     if let (Some(p), Some(v)) = (&r.project, &r.approved) {
         let v = short(v);
-        if r.zones.is_empty() {
+        let next = if r.limits_gone.is_empty() {
+            "run up".to_string()
+        } else {
+            format!("sekimore-vm approve {p}")
+        };
+        if r.zones.is_empty() && r.unknown.is_none() {
             let _ = writeln!(out, "rules  {p} {v} approved, not in force");
+        } else if r.zones.is_empty() {
+            let _ = writeln!(out, "rules  {p} {v} approved");
         }
         for z in &r.zones {
             let _ = if z.in_force {
@@ -496,13 +527,20 @@ pub fn render(r: &Rules) -> String {
             } else {
                 writeln!(
                     out,
-                    "rules {:<8} {}; {p} {v} is approved, not in force: run up",
+                    "rules {:<8} {}; {p} {v} is approved, not in force: {next}",
                     z.zone, z.rules
                 )
             };
         }
         if let Some(c) = &r.ceiling {
             let _ = writeln!(out, "rules  {c}");
+        }
+        if !r.limits_gone.is_empty() {
+            let _ = writeln!(
+                out,
+                "rules  your settings no longer keep {} closed, as when you approved: sekimore-vm approve {p}",
+                r.limits_gone.join(", ")
+            );
         }
         if let Some(w) = &r.waiting {
             let _ = writeln!(
@@ -525,6 +563,9 @@ pub fn render(r: &Rules) -> String {
             };
         }
     }
+    if let Some(e) = &r.unknown {
+        let _ = writeln!(out, "rules  what is in force is not known: {e}");
+    }
     for e in &r.errors {
         let _ = writeln!(out, "rules  {e}");
     }
@@ -539,7 +580,7 @@ pub fn again(paths: &Paths) -> Result<(), String> {
     let Some(a) = current(&store)? else {
         return close_leftovers(paths, &store);
     };
-    let not = |e: String| format!("the approved rules are not in force: {e}");
+    let not = |e: String| format!("the approved rules were not put in force: {e}");
     let config = store
         .approved(&a)
         .map_err(|e| not(format!("{e}: approve again")))?;
@@ -549,12 +590,17 @@ pub fn again(paths: &Paths) -> Result<(), String> {
     let settings = settings::load(&paths.settings).map_err(not)?;
     let gone = limits_gone(&a, &settings);
     if !gone.is_empty() {
-        return Err(not(format!(
-            "{} kept {} closed when you approved, and does not any more: put it back, or approve again: sekimore-vm approve {}",
+        // the gateway may still have them from before, with the settings of then
+        let why = format!(
+            "{} no longer keeps {} closed, as it did when you approved. Put it back and run up, or: sekimore-vm approve {}",
             shown(&paths.settings),
             gone.join(", "),
             a.project
-        )));
+        );
+        return Err(match close(&Rest(paths), &zones()) {
+            Ok(()) => format!("closed both zones: {why}"),
+            Err(e) => format!("the zones are to be closed, and may not be ({e}): {why}"),
+        });
     }
     apply(
         &Rest(paths),

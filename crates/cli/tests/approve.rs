@@ -51,7 +51,11 @@ impl World {
             ("GET", ["tenants"]) => (200, json!({"tenants": self.tenants, "leftovers": []})),
             ("POST", ["requests:check"]) => {
                 self.checks.push(body.clone());
-                (200, self.check.clone())
+                let mut v = self.check.clone();
+                if body["approved_base64"] == body["config_base64"] {
+                    v["changes"] = json!({"opens": false, "added": [], "removed": []});
+                }
+                (200, v)
             }
             ("PUT", ["tenants", t]) => {
                 self.tenants.retain(|r| r["name"] != *t);
@@ -502,8 +506,35 @@ fn a_ceiling_that_went_away_opens_nothing_silently() {
         "{out}"
     );
     assert_eq!(h.applied(), 4);
+    // the gateway runs on with what it got: a new entry next to the lost one must count, too
+    std::fs::write(&f, "[ceiling]\ndeny_domains = [\".shop.example\"]\n").unwrap();
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains("in force\n") && out.contains("no longer keep gist.example"),
+        "{out}"
+    );
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("up: closed both zones: "), "{err}");
+    assert!(err.contains("sekimore-vm approve shop"), "{err}");
+    let closed = "is approved, not in force: sekimore-vm approve shop\n";
+    assert!(
+        out.contains("rules sandbox  closed; ") && out.contains(closed),
+        "{out}"
+    );
+    for t in &h.world.lock().unwrap().tenants {
+        assert_eq!(t["state"], "stopped");
+    }
+    let (_, out, _) = h.run(&["status"]);
+    assert!(out.contains(closed) && !out.contains("in force\n"), "{out}");
+    // a close that does not get there is not called one
+    h.world.lock().unwrap().broken = Some("/v1/status");
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("may not be"), "{err}");
+    h.world.lock().unwrap().broken = None;
+
     std::fs::remove_file(&f).unwrap();
-    h.world.lock().unwrap().tenants.clear();
     let (code, out, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(
@@ -514,7 +545,7 @@ fn a_ceiling_that_went_away_opens_nothing_silently() {
         "{out}"
     );
     assert!(
-        err.contains("kept gist.example, pypi.org (trusted) closed when you approved"),
+        err.contains("no longer keeps gist.example, pypi.org (trusted) closed, as it did"),
         "{err}"
     );
     assert_eq!(h.applied(), 4);
@@ -531,17 +562,26 @@ fn a_ceiling_that_went_away_opens_nothing_silently() {
 fn approving_what_is_approved_but_closed_says_that_it_opens() {
     let h = Host::new("reopen");
     let id = h.approve();
-    {
-        let mut w = h.world.lock().unwrap();
-        w.check["changes"] = json!({"opens": false, "added": [], "removed": []});
-    }
-    let says = format!("opens the approved version {id} again: it is not in force now\n");
+    let says = format!(
+        "opens the approved version {id} again: it is not in force now\nopens 2 (wildcards 0)\n"
+    );
     let (_, out, _) = h.run(&["approve", "shop"]);
     assert!(!out.contains(&says), "{out}");
     // one of the two got its rules, the other did not
     h.world.lock().unwrap().tenants.pop();
     let (_, out, _) = h.run(&["approve", "shop"]);
-    assert!(out.contains(&says), "{out}");
+    assert!(
+        out.contains(&says) && out.contains("pypi.org  (line 3)"),
+        "{out}"
+    );
+    std::fs::write(h.file(), format!("{CONFIG}# other\n")).unwrap();
+    let (_, out, _) = h.run(&["approve", "shop"]);
+    assert!(
+        out.contains(&format!(
+            "not the version you approved ({id}, not in force now); against that one: opens 2"
+        )),
+        "{out}"
+    );
 }
 
 #[test]
@@ -553,5 +593,10 @@ fn a_key_others_can_read_signs_nothing() {
     let (code, _, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(err.contains("others may know the key"), "{err}");
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains("what is in force is not known") && !out.contains("not in force"),
+        "{out}"
+    );
     assert_eq!(h.applied(), 2);
 }

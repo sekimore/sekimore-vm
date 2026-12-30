@@ -91,6 +91,19 @@ try {
   $ok = $s1.Out -match "closed; accept $short is approved, not in force: run up" -and $dns -notmatch ' yes' -and $r.Code -eq 0 -and $r.Out -match $inForce -and $dns2 -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.gateway-crash' $(if ($ok) { 'PASS' } else { 'FAIL' }) "after the gateway was killed the zones are closed and status says so: $dns; after up: $dns2"
 
+  # an entry of the person's ceiling is gone while the gateway runs on with the rules of then
+  [IO.File]::WriteAllText($ApFile, $yml, $Utf8)
+  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, "[ceiling]`ndeny_domains = [`"$DeniedHost`"]`n", $Utf8)
+  $r0 = Svm @('approve', 'accept', '--id', $id)
+  [IO.File]::Delete($env:SEKIMORE_VM_CONFIG)
+  $r = Svm @('up')
+  $t = Ap-Tenants
+  $s1 = Svm @('status')
+  $r2 = Svm @('approve', 'accept', '--id', $id)
+  $dns = Ap-Dns
+  $ok = $r0.Code -eq 0 -and $r.Code -eq 1 -and $r.Out -match 'closed both zones' -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $s1.Out -match 'not in force: sekimore-vm approve accept' -and $r2.Code -eq 0 -and $r2.Out -match "opens the approved version $short again" -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
+  Row 'rules.ceiling-gone' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the ceiling is gone: up exits $($r.Code), $t; status: $($s1.Out); approved again: exit $($r2.Code), $dns"
+
   $dir = Join-Path $VmHome 'approvals'
   $a1 = Ap-Acl $dir $true
   $a2 = Ap-Acl (Join-Path $dir 'key') $false
