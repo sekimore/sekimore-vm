@@ -66,6 +66,8 @@ container() {
     if [ "$is" != "${mem}MiB $cpus $procs" ]; then
       o=$(incus config set "$i" "limits.memory=${mem}MiB" "limits.cpu=$cpus" "limits.processes=$procs" </dev/null 2>&1) || { echo "$i's limits: $(echo "$o" | one)"; r=1; }
     fi
+    # what sets it is made with the image
+    echo "$j" | jq -r '.config["raw.lxc"] // ""' | grep -q '^lxc.cgroup2.devices.deny = a' || echo "note $i has no device limit, this zone was made before there was one: a new zone image brings it, and deletes everything in the zone"
     if [ "$(echo "$j" | jq -r '.devices.root.size // ""')" != "${root}MiB" ]; then
       o=$(incus config device set "$i" root "size=${root}MiB" </dev/null 2>&1) || echo "note $i's root: $(echo "$o" | one)"
     fi
