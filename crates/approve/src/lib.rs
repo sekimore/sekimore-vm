@@ -74,7 +74,8 @@ pub fn secrets(config: &[u8], caller_keys: &[String]) -> Result<Vec<Secret>, Str
             let mut forges = p
                 .forges
                 .iter()
-                .filter(|f| of(&f.host) || of(&f.api))
+                // only github.com may leave its API out
+                .filter(|f| of(&f.host) || of(f.api.as_deref().unwrap_or("api.github.com")))
                 .map(|f| &f.host);
             let forge = forges.next().filter(|_| forges.next().is_none());
             out.push(Secret {
