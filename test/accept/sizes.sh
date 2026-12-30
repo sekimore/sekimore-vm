@@ -44,7 +44,7 @@ sz_kept() {
   case $_f in 'kept work') echo kept ;; 'cat: /'*'No such file'*) echo "LOST: $_f" ;; *) echo "could not be read: $_f" ;; esac
 }
 # sz_notes <status JSON>: those on sizes; one on the space this Mac has left is not a fault
-sz_notes() { printf '%s' "$1" | json_get "' | '.join(n for n in s.get('notes', []) if 'has only' not in n)"; }
+sz_notes() { printf '%s' "$1" | json_get "' | '.join(n for n in s.get('notes', []) if 'has only' not in n and 'up made it' not in n)"; }
 # sz_want <disk MiB> <memory MiB>: the parts that the README promises of them: work, sandbox's and
 # trusted's disk, sandbox's and trusted's memory. Worked out here, not asked of the program
 sz_want() {
@@ -101,6 +101,7 @@ read -r _dm _dk < <(sz_defaults); _w=$(sz_want "$SZ_D" "$_dm"); _p=$(sz_parts "$
 # the free space moves while this runs: 2 GiB either way, when it is what decides
 _dok=no; [ "$SZ_M" = "$_dm" ] && [ $(( SZ_D - _dk )) -le 2048 ] && [ $(( _dk - SZ_D )) -le 2048 ] && _dok=yes
 _is=$(sz_is); _b=$(sz_bad "$SZ1" "$_is"); _k=$(sz_kept)
+[ "$SZ_D" -le 20480 ] || [[ $_r == *"up made it "*" instead of 20 GiB, for good"* ]] || _b="${_b:+$_b, }up does not say that the disk grew"
 [ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ $_dok = yes ] && [ "$_p" = "$_w" ] && [ -z "$(sz_notes "$SZ1")" ]
 row sizes.default "$(verdict_of $?)" "the disk as new, with this Mac's sizes ($(( $(sz_get "$SZ1" '["memory_mib"]') / 1024 )) GiB memory for the zone VM, disk $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 )) GiB), up in ${_s}s: $_is; files from before: $_k${_b:+; not as wanted: $_b}; wanted: memory $_dm, disk $_dk or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) $_w, got $_p; exit $_c; notes: $(printf '%s' "$SZ1" | json_get "' | '.join(s.get('notes', []))"); the disk takes $(du -m "$WORK/vm-sizes/zone/disk.raw" | cut -f1) MiB on the Mac"
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done

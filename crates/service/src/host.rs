@@ -86,7 +86,7 @@ pub trait Host: Send + Sync {
         Ok(())
     }
     /// Keeps what the zone VM's disk has now.
-    fn disk_note(&self) -> Option<String> {
+    fn disk_note(&self, _next: &ZoneSizes) -> Option<String> {
         None
     }
 
@@ -270,8 +270,8 @@ impl Host for RealHost {
         sizes::fit_disk(&self.paths, s)
     }
 
-    fn disk_note(&self) -> Option<String> {
-        sizes::disk_note(&self.paths)
+    fn disk_note(&self, next: &ZoneSizes) -> Option<String> {
+        sizes::disk_note(&self.paths, next)
     }
 
     fn remember(&self, asked: &ZoneSizes, is: &ZoneSizes) -> Result<(), String> {

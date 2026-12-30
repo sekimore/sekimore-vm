@@ -415,24 +415,33 @@ pub fn wanted(paths: &Paths) -> Result<ZoneSizes, String> {
 }
 
 /// What is to be said of a disk whose record does not tell all. Before `fit_disk`, which changes it.
-pub fn disk_note(paths: &Paths) -> Option<String> {
+pub fn disk_note(paths: &Paths, next: &ZoneSizes) -> Option<String> {
     let v = read(&paths.settings).ok()?;
-    odd_disk(&v, &have(paths), &paths.settings)
+    odd_disk(&v, &have(paths), next.disk_mib, &paths.settings)
 }
 
-fn odd_disk(v: &Vm, have: &Have, settings: &Path) -> Option<String> {
+fn odd_disk(v: &Vm, have: &Have, next: u64, settings: &Path) -> Option<String> {
     if v.disk.is_some() || have.asked.is_some() {
         return None;
     }
+    if !have.recorded && have.disk <= IMAGE_DISK {
+        return (next > have.disk).then(|| {
+            format!(
+                "the zone VM's disk was new, with no sizes recorded: up made it {} instead of {}, for good",
+                gib(next),
+                gib(have.disk)
+            )
+        });
+    }
     if !have.recorded {
-        return (have.disk > IMAGE_DISK).then(|| {
+        return Some(
             format!(
                 "nothing is recorded of the zone VM's disk, so it keeps its {}. To make it larger, for good, write into {} under [vm]: disk = \"{}G\"",
                 gib(have.disk),
                 settings.display(),
                 have.disk.div_ceil(GIB) + 40
-            )
-        });
+            ),
+        );
     }
     // an early build gave one part what was the others'
     let fair = share(
@@ -852,12 +861,17 @@ mod tests {
     #[test]
     fn a_disk_without_a_whole_record_is_said_once() {
         let f = Path::new("/c.toml");
-        let say = |t: &str, h: &Have| odd_disk(&vm(t), h, f);
+        let say = |t: &str, h: &Have| odd_disk(&vm(t), h, 160 * GIB, f);
         let mut h = Have {
             disk: 20 * GIB,
             ..Default::default()
         };
-        assert_eq!(say("", &h), None);
+        let n = say("", &h).unwrap();
+        assert!(
+            n.contains("up made it 160 GiB instead of 20 GiB, for good"),
+            "{n}"
+        );
+        assert_eq!(odd_disk(&vm(""), &h, 20 * GIB, f), None);
         h.disk = 60 * GIB;
         let n = say("", &h).unwrap();
         assert!(

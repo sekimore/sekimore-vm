@@ -262,7 +262,7 @@ impl<H: Host> Service<H> {
         for s in &specs {
             self.host.wait_free(s)?;
         }
-        let said = self.host.disk_note();
+        let said = sizes.as_ref().and_then(|s| self.host.disk_note(s));
         if let Some(s) = &sizes {
             self.host.fit_disk(s)?;
             let mut g = self.lock();
