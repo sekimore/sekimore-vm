@@ -97,6 +97,8 @@ impl Home {
         self.write_own("");
         let o = self.set_up(&["--sandbox"]);
         assert!(o.status.success(), "{}", text(&o.stderr));
+        let next = format!("ssh-config --check --file \"{}\"\n", self.own());
+        assert!(text(&o.stdout).ends_with(&next), "{}", text(&o.stdout));
         let line = include(&o);
         self.write_own(&format!("{before}\n{line}\n{after}\n"));
         o

@@ -330,7 +330,11 @@ fn write_config(paths: &Paths, zones: &[Zone], file: Option<PathBuf>) -> Result<
     if !there {
         println!("as the first line of {}, once:", check::name(file));
         println!("  {include}");
-        println!("then: sekimore-vm ssh-config --check");
+        let file = file.map(|f| format!(" --file \"{}\"", f.display()));
+        println!(
+            "then: sekimore-vm ssh-config --check{}",
+            file.unwrap_or_default()
+        );
     }
     Ok(())
 }
