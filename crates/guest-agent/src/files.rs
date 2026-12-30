@@ -18,6 +18,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
+use sekimore_vm_proto::enter::Zone;
 use sekimore_vm_proto::files::{Set, ENV_FILE};
 
 use crate::Config;
@@ -29,8 +30,9 @@ const SAID_MAX: u64 = 2048;
 
 const NOW: &str = ".now";
 
-/// One at a time: two `up` at once must not mix their sets.
-static TURN: Mutex<()> = Mutex::new(());
+/// For each zone one at a time: two `up` at once must not mix their sets, and a container that does
+/// not answer must not keep the other zone waiting.
+static TURN: [Mutex<()>; Zone::ALL.len()] = [Mutex::new(()), Mutex::new(())];
 
 /// Puts the set in place and has the container take it in.
 pub fn take(set: &Set, cfg: &Config) -> Result<(), String> {
@@ -41,7 +43,9 @@ pub fn take(set: &Set, cfg: &Config) -> Result<(), String> {
             std::env::consts::ARCH
         ));
     }
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = TURN[set.zone as usize]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     place(set, &cfg.files).map_err(|e| format!("{}: {e}", cfg.files.display()))?;
     hook(set.zone.as_str(), &cfg.hook)
 }

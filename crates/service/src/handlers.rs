@@ -54,7 +54,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         PATH_UP => answer(api.up()),
         PATH_READY => answer(Ok(api.ready())),
         PATH_RESTART_GW => answer(api.restart("gw")),
-        PATH_BUNDLES => answer(api.bundles()),
+        PATH_BUNDLES => with_body(body, |b| api.bundles(&b)),
         PATH_GATEWAY => with_body(body, |c| api.gateway(&c)),
         PATH_GATEWAY_KEYS => with_body(body, |k| api.gateway_keys(&k)),
         _ => answer(api.down()),

@@ -220,10 +220,11 @@ cat > /usr/local/lib/sekivm/gateway-in.sh <<'EOF'
 # gateway-in.sh <container>: has the container use what is in its /opt/sekimore/gateway now: the
 # certificate is trusted (ca.sh of the app layer, which also takes the one before out), git reads
 # its settings, and sekimore is a command. The guest agent runs it after each new set, ct-start.sh for
-# a container that was made since. Nothing to do for one that does not run.
+# a container that was made since. Nothing to do for one that is stopped.
 # It runs programs of the container, as the container's root: whoever calls it sets it a time.
 c=$1
-[ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ] || exit 0
+is=$(timeout 20 incus list "^$c\$" -c s -f csv </dev/null 2>/dev/null) || { echo "Incus does not say whether it runs"; exit 1; }
+case $is in RUNNING) ;; STOPPED) exit 0 ;; *) echo "it is ${is:-not there}"; exit 1 ;; esac
 if incus config device get "$c" app source </dev/null >/dev/null 2>&1; then sh='/opt/sekimore/libexec/busybox sh'; else sh=sh; fi
 # shellcheck disable=SC2016 # expanded in the container
 in='
@@ -240,11 +241,13 @@ if command -v git >/dev/null; then
 else
   $bb grep -qsF $g/gitconfig /etc/gitconfig || printf "[include]\n\tpath = %s\n" $g/gitconfig >> /etc/gitconfig
 fi || { echo "git does not have its settings"; r=1; }
+# what somebody had there is kept beside it, and comes back
 is=$($bb readlink $to)
+there() { [ -e $1 ] || [ -L $1 ]; }
 if [ -e $g/sekimore ]; then
-  [ "$is" = $g/sekimore ] || { $bb mkdir -p ${to%/*} && $bb rm -f $to && $bb ln -s $g/sekimore $to; }
+  [ "$is" = $g/sekimore ] || { $bb mkdir -p ${to%/*} && { ! there $to || { ! there $to.own && $bb mv $to $to.own; }; } && $bb ln -s $g/sekimore $to; }
 else
-  [ "$is" != $g/sekimore ] || $bb rm -f $to
+  [ "$is" != $g/sekimore ] || { $bb rm -f $to && { ! there $to.own || $bb mv $to.own $to; }; }
 fi || { echo "$to is not the program of the gateway"; r=1; }
 # services that start from now on get the variables of today (env, by a generator of the image)
 [ $bb != busybox ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }

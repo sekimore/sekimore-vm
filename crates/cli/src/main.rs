@@ -159,7 +159,7 @@ fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
 /// The gateway has just started or was running: the approved rules again, then the status. The
 /// VMs run also when the rules do not get there; the exit code says so.
 fn with_rules(cmd: &str, paths: &Paths, st: &Status, o: &Opts) -> ExitCode {
-    let r = approve::again(paths).and_then(|()| approve::files(paths));
+    let r = approve::files(paths, approve::again(paths));
     print(st, Some(&approve::look(paths, Some(st))), o);
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -288,7 +288,7 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
                 Ok(None) => (st, Some("the daemon went away".to_string())),
                 Err(e) => (st, Some(e)),
             };
-            let rules = rules.and_then(|()| approve::files(paths));
+            let rules = approve::files(paths, rules);
             print(&st, Some(&approve::look(paths, Some(&st))), o);
             let code = match rules {
                 Ok(()) => ExitCode::SUCCESS,

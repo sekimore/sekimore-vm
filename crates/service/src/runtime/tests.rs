@@ -955,7 +955,7 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
             .collect()
     };
     // nothing runs
-    let got = of(&Api::bundles(&s).unwrap());
+    let got = of(&Api::bundles(&s, &Bundles { approved: true }).unwrap());
     assert!(
         got.iter().all(|z| z.2.as_ref().unwrap().contains("run up")),
         "{got:?}"
@@ -963,7 +963,7 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
     s.up().unwrap();
     let ok = |z: &str, n| (z.to_string(), n, None);
     assert_eq!(
-        of(&Api::bundles(&s).unwrap()),
+        of(&Api::bundles(&s, &Bundles { approved: true }).unwrap()),
         [ok("sandbox", 1), ok("trusted", 1)]
     );
     {
@@ -972,6 +972,8 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
             .handed
             .iter()
             .map(|h| (h.zone.as_str(), h.files[0].bytes[0]))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_iter()
             .collect();
         assert_eq!(first, [("sandbox", 0), ("trusted", 0x04)]);
     }
@@ -981,7 +983,7 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
         .bundles
         .insert("sandbox", (200, bundle("trusted", "B")));
     f.w().bundles.insert("trusted", (404, "{}".into()));
-    let got = of(&Api::bundles(&s).unwrap());
+    let got = of(&Api::bundles(&s, &Bundles { approved: true }).unwrap());
     assert!(
         got[0].2.as_ref().unwrap().contains("another zone"),
         "{got:?}"
@@ -989,12 +991,26 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
     assert_eq!(got[1], ok("trusted", 0));
     assert_eq!(f.w().handed.len(), 1);
     assert!(f.w().handed[0].files.is_empty());
+    // nothing is approved: a gateway that has files all the same is not asked for them
+    f.w().handed.clear();
+    f.w()
+        .bundles
+        .insert("trusted", (200, bundle("trusted", "B")));
+    let got = of(&Api::bundles(&s, &Bundles { approved: false }).unwrap());
+    assert_eq!(got, [ok("sandbox", 0), ok("trusted", 0)]);
+    assert_eq!(f.w().handed.len(), 2);
+    assert!(f
+        .w()
+        .handed
+        .iter()
+        .all(|h| *h == crate::bundle::none(h.zone)));
+    f.w().bundles.insert("trusted", (404, "{}".into()));
     // what it says ends up in a terminal
     f.w()
         .bundles
         .insert("sandbox", (500, "a\u{1b}[2J\nb".into()));
     f.w().refuses = Some("no\u{1b}[2J room");
-    let got = of(&Api::bundles(&s).unwrap());
+    let got = of(&Api::bundles(&s, &Bundles { approved: true }).unwrap());
     assert_eq!(
         got[0].2.as_deref(),
         Some("the gateway answered 500: a[2J b")

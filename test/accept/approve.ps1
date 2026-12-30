@@ -198,6 +198,16 @@ try {
   Row 'rules.withdraw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "withdrawn: $($r.Out); the gateway: $t; status: $($s1.Out); $dns"
   $f = Ap-Files
   Row 'files.withdraw' $(if ($f -eq 'sandbox none, trusted none') { 'PASS' } else { 'FAIL' }) "after a withdrawal the containers have none and trust no gateway: $f"
+
+  # withdrawn while nothing runs: the container still trusts the certificate from before, on its own disk
+  $r0 = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
+  $f0 = Ap-Files
+  $null = Svm @('down')
+  $r = Svm @('approve', 'accept', '--withdraw')
+  $r2 = Svm @('up')
+  $f = Ap-Files
+  $ok = $r0.Code -eq 0 -and (Ap-Fine $f0) -and $r.Code -eq 0 -and $r2.Code -eq 0 -and $f -eq 'sandbox none, trusted none'
+  Row 'files.withdraw-down' $(if ($ok) { 'PASS' } else { 'FAIL' }) "approved (exit $($r0.Code): $f0), down, withdrawn (exit $($r.Code): $($r.Out)), up (exit $($r2.Code)): $f"
 } finally {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'
   $null = Svm @('approve', '--withdraw')

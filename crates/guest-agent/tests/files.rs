@@ -342,3 +342,21 @@ fn a_session_gets_the_variables_of_the_set_in_use() {
     vm.put(&set(Zone::Sandbox, &[], &[]));
     assert_eq!(told(Zone::Sandbox), "");
 }
+
+#[test]
+fn a_container_that_does_not_answer_does_not_keep_the_other_waiting() {
+    let vm = Vm::new(
+        "both",
+        "[ $1 = trusted ] || while [ ! -e \"${0%/*}/go\" ]; do sleep 0.1; done",
+    );
+    std::thread::scope(|s| {
+        let slow = s.spawn(|| vm.put(&set(Zone::Sandbox, &[], &[])));
+        while !vm.dir.join("gateway/sandbox/.now").is_symlink() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(vm.put(&set(Zone::Trusted, &[], &[])), ToHost::Exit(0));
+        assert!(!slow.is_finished());
+        fs::write(vm.dir.join("go"), "").unwrap();
+        assert_eq!(slow.join().unwrap(), ToHost::Exit(0));
+    });
+}

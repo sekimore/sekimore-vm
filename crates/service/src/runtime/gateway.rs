@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use sekimore_vm_api::{GatewayAnswer, GatewayCall, GatewayKeys, VmState, ZoneFiles};
 use sekimore_vm_proto::enter::Zone;
+use sekimore_vm_proto::files::Set;
 
 use super::Service;
 use crate::bundle;
@@ -93,38 +94,52 @@ impl<H: Host> Service<H> {
         Ok(GatewayAnswer { code, body })
     }
 
-    /// For each zone what its container gets from the gateway, from there to the container.
-    pub(super) fn bundles(&self) -> Vec<ZoneFiles> {
+    /// For each zone what its container gets from the gateway, from there to the container. Both at
+    /// once: one that is slow must not add its time to the other's.
+    pub(super) fn bundles(&self, approved: bool) -> Vec<ZoneFiles> {
         let one = |zone: Zone| {
-            let set = match self.ask(
-                &GatewayCall {
-                    method: "GET".into(),
-                    path: format!("/v1/tenants/{}/bundle", zone.as_str()),
-                    body: None,
-                },
-                bundle::ANSWER_MAX,
-            )? {
-                (200, b) => bundle::read(zone, b.as_bytes())
-                    .map_err(|e| format!("the gateway's files: {e}"))?,
-                // no rules for it: what it had from before goes
-                (404 | 409, _) => bundle::none(zone),
-                (code, b) => return Err(format!("the gateway answered {code}: {}", one_line(&b))),
+            let set = if approved {
+                self.bundle(zone)?
+            } else {
+                // the gateway is not asked: it could have been taken over
+                bundle::none(zone)
             };
             let guest = self.host.open("zone")?;
             bundle::hand_over(guest, &set)?;
             Ok(set.files.len())
         };
-        Zone::ALL
-            .into_iter()
-            .map(|zone| {
-                let r: Result<usize, String> = one(zone);
-                ZoneFiles {
-                    zone: zone.as_str().into(),
-                    files: *r.as_ref().unwrap_or(&0),
-                    error: r.err(),
-                }
-            })
-            .collect()
+        std::thread::scope(|s| {
+            Zone::ALL
+                .map(|zone| (zone, s.spawn(move || one(zone))))
+                .into_iter()
+                .map(|(zone, t)| {
+                    let r: Result<usize, String> = t
+                        .join()
+                        .unwrap_or_else(|_| Err("a fault of the daemon".into()));
+                    ZoneFiles {
+                        zone: zone.as_str().into(),
+                        files: *r.as_ref().unwrap_or(&0),
+                        error: r.err(),
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn bundle(&self, zone: Zone) -> Result<Set, String> {
+        let c = GatewayCall {
+            method: "GET".into(),
+            path: format!("/v1/tenants/{}/bundle", zone.as_str()),
+            body: None,
+        };
+        match self.ask(&c, bundle::ANSWER_MAX)? {
+            (200, b) => {
+                bundle::read(zone, b.as_bytes()).map_err(|e| format!("the gateway's files: {e}"))
+            }
+            // no rules for it: what it had from before goes
+            (404 | 409, _) => Ok(bundle::none(zone)),
+            (code, b) => Err(format!("the gateway answered {code}: {}", one_line(&b))),
+        }
     }
 
     /// The code and the body of the gateway's answer, which has at most `max` bytes.

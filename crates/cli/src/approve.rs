@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use sekimore_vm_api::{
-    ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, ZoneFiles, PATH_BUNDLES,
-    PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_STATUS,
+    Bundles, ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, ZoneFiles,
+    PATH_BUNDLES, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_STATUS,
 };
 use sekimore_vm_approve::key::Key;
 use sekimore_vm_approve::review::{review, safe};
@@ -35,7 +35,8 @@ impl Rest<'_> {
         body: &impl Serialize,
     ) -> Result<T, String> {
         let b = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-        // the daemon gives each of its steps in the gw VM 90s
+        // the daemon gives each of its steps in the gw VM 90s; the files take two of them and 120s for a
+        // container, for both zones at once
         let (code, b) = daemon::request(self.0, "POST", path, &b, Duration::from_secs(400))
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
@@ -290,7 +291,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     })?;
     print!("{}", render(&look(paths, None)));
     // in force, whatever comes of these
-    let files = bring(paths);
+    let files = bring(paths, true);
     println!("withdraw it: sekimore-vm approve {project} --withdraw");
     files.map(|()| true)
 }
@@ -354,21 +355,36 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
             )
         }
     };
+    let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30))?;
+    let runs = |name: &str| {
+        let mut vms = st.iter().flat_map(|s| &s.vms);
+        vms.any(|v| v.name == name && v.state != VmState::Stopped)
+    };
     // a gateway that does not run has forgotten its rules
-    if gw_state(paths)? != VmState::Stopped {
-        close(&Rest(paths), &zones()).map_err(|e| format!("{done}, but not closed: {e}"))?;
+    let closed = if runs("gw") {
+        close(&Rest(paths), &zones()).map_err(|e| format!("{done}, but not closed: {e}"))
+    } else {
+        Ok(())
+    };
+    if closed.is_ok() {
         println!("{done}: both zones are closed");
-        return bring(paths).map(|()| true);
     }
-    println!("{done}: both zones are closed");
-    Ok(true)
+    // whatever the gateway says to it, the containers no longer trust it. Those that do not run now
+    // hear of it from the next `up`
+    let files = if runs("zone") {
+        bring(paths, false)
+    } else {
+        Ok(())
+    };
+    both(closed, files).map(|()| true)
 }
 
-fn gw_state(paths: &Paths) -> Result<VmState, String> {
-    let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30))?;
-    Ok(st
-        .and_then(|s| s.vms.into_iter().find(|v| v.name == "gw"))
-        .map_or(VmState::Stopped, |v| v.state))
+/// Neither error hides the other.
+fn both(a: Result<(), String>, b: Result<(), String>) -> Result<(), String> {
+    match (a, b) {
+        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+        (a, b) => a.and(b),
+    }
 }
 
 /// What is in force before the question, and whether that is what is approved.
@@ -618,19 +634,28 @@ pub fn again(paths: &Paths) -> Result<(), String> {
     .map_err(not)
 }
 
-/// What the containers get from the gateway by the approved rules: brought there again, as each
-/// start of the gateway and each approval can change it.
-pub fn files(paths: &Paths) -> Result<(), String> {
-    match current(&open_store(paths)?)? {
-        Some(_) => bring(paths),
-        None => Ok(()),
+/// What the containers get from the gateway: brought there again, as each start of the gateway and
+/// each approval can change it. `rules`: how [`again`] ended. With nothing approved they are left
+/// with none of it, also when the gateway does not answer or a withdrawal did not reach them.
+pub fn files(paths: &Paths, rules: Result<(), String>) -> Result<(), String> {
+    match open_store(paths).and_then(|s| current(&s)) {
+        Ok(None) => both(rules, bring(paths, false)),
+        Ok(Some(_)) => rules.and_then(|()| bring(paths, true)),
+        Err(e) => rules.and(Err(e)),
     }
 }
 
-fn bring(paths: &Paths) -> Result<(), String> {
-    let not = |e: String| format!("the containers do not have the gateway's files: {e}");
+fn bring(paths: &Paths, approved: bool) -> Result<(), String> {
+    let not = |e: String| {
+        let what = if approved {
+            "not every container uses the gateway's files of now"
+        } else {
+            "nothing is approved, but the gateway's files are not out of every container"
+        };
+        format!("{what}: {e}. Run up again")
+    };
     let all: Vec<ZoneFiles> = Rest(paths)
-        .post(PATH_BUNDLES, &serde_json::json!({}))
+        .post(PATH_BUNDLES, &Bundles { approved })
         .map_err(not)?;
     let bad: Vec<String> = all
         .iter()
@@ -639,7 +664,7 @@ fn bring(paths: &Paths) -> Result<(), String> {
     if bad.is_empty() {
         Ok(())
     } else {
-        Err(not(format!("{}. Run up again", bad.join("; "))))
+        Err(not(bad.join("; ")))
     }
 }
 

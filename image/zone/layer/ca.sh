@@ -14,10 +14,14 @@ run=/run/sekimore
 r=0
 
 $bb mkdir -p $run
-# one at a time. /run is new at each start; a lock that is still there after a minute is of one that was killed
-n=0
-until $bb mkdir $run/ca.lock 2>/dev/null; do n=$((n + 1)); [ $n -lt 60 ] || break; $bb sleep 1; done
-trap '$bb rmdir $run/ca.lock' EXIT
+# one at a time (this busybox has no flock). The lock names who holds it, and one that was killed holds
+# nothing. Who holds it for long keeps only this container waiting, and not for ever
+lock=$run/ca.lock n=0
+until $bb ln -s $$ $lock 2>/dev/null; do
+  if [ ! -d "/proc/$($bb readlink $lock || echo none)" ]; then $bb rm -rf $lock; else $bb sleep 1; fi
+  n=$((n + 1)); [ $n -lt 30 ] || break
+done
+trap '[ "$($bb readlink $lock)" != $$ ] || $bb rm -f $lock' EXIT
 [ -s $cert ] || cert=''
 if command -v update-ca-trust >/dev/null; then to=/etc/pki/ca-trust/source/anchors update=update-ca-trust
 elif command -v update-ca-certificates >/dev/null; then to=/usr/local/share/ca-certificates update=update-ca-certificates

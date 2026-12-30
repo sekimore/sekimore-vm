@@ -86,6 +86,12 @@ The containers get the files of their gateway, each only its own, read-only in `
 - `approve`, `up` and `restart gw` bring them, also while the containers run; `approve --withdraw` takes them away
 - if a container does not take them, the command says why and ends with 1. The rules are in force all
   the same; run `up` again
+- with nothing approved, `up` and `restart gw` leave the containers with none of them
+- a `/usr/local/bin/sekimore` of your own is kept as `sekimore.own` while the gateway's is there
+
+> **Known risk.** The program and the settings for git come from the gw VM as they are. Somebody who takes
+> over the gw VM can run commands with them in both containers, `trusted` too. The zones do not check who
+> made them.
 
 What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
 (`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed

@@ -177,6 +177,12 @@ row rules.withdraw "$(verdict_of $?)" "withdrawn: $_r; the gateway: $_t; status:
 _f=$(ap_files); [ "$_f" = 'sandbox none, trusted none' ]
 row files.withdraw "$(verdict_of $?)" "after a withdrawal the containers have none and trust no gateway: $_f"
 
+# withdrawn while nothing runs: the container still trusts the certificate from before, on its own disk
+_o=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c0=$?; _f0=$(ap_files)
+_o=$(svm down); _r=$(svm approve accept --withdraw); _c=$?; _r2=$(svm up); _c2=$?; _f=$(ap_files)
+[ $_c0 = 0 ] && ap_fine "$_f0" && [ $_c = 0 ] && [ $_c2 = 0 ] && [ "$_f" = 'sandbox none, trusted none' ]
+row files.withdraw-down "$(verdict_of $?)" "approved (exit $_c0: $_f0), down, withdrawn (exit $_c: $_r), up (exit $_c2): $_f"
+
 _o=$(gw own-rules 60)
 # settings.toml stays until the end of the run: the daemon that runs now was started with it
 SEKIMORE_VM_CONFIG=$AP_WAS_CONFIG

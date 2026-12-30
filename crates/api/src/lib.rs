@@ -12,7 +12,7 @@
 //! | POST | `/v1/zones/{zone}/exec` | a session in the zone's container, see [`enter`] |
 //! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is |
 //! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
-//! | POST | `/v1/zones/bundles` | a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
+//! | POST | `/v1/zones/bundles` | takes [`Bundles`]; a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
 //!
 //! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
 
@@ -192,6 +192,13 @@ pub struct GatewayCall {
 pub struct GatewayAnswer {
     pub code: u16,
     pub body: serde_json::Value,
+}
+
+/// Whether a person has approved rules. Without them each container is left with none of the
+/// gateway's files, whatever the gateway says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bundles {
+    pub approved: bool,
 }
 
 /// What a zone's container has from the gateway: its certificate, settings and command.

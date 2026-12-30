@@ -31,7 +31,7 @@ struct World {
     not_ready: Vec<String>,
     applied_at_ready: usize,
     /// How many rules were in force when the containers got the gateway's files, each time.
-    brought: Vec<usize>,
+    brought: Vec<(bool, usize)>,
     /// Why sandbox did not get them.
     not_brought: Option<&'static str>,
 }
@@ -103,7 +103,9 @@ impl World {
                 json!({"vms": [vm("gw"), vm("zone")], "wires": [], "not_ready": self.not_ready})
             }
             "/v1/zones/bundles" => {
-                self.brought.push(self.applied.len());
+                let b: Value = serde_json::from_slice(body).unwrap();
+                let approved = b["approved"].as_bool().unwrap();
+                self.brought.push((approved, self.applied.len()));
                 json!([{"zone": "sandbox", "files": 4, "error": self.not_brought}, {"zone": "trusted", "files": 4}])
             }
             "/v1/vms/gw/gateway" => {
@@ -308,31 +310,45 @@ fn what_was_shown_is_in_force_until_a_person_approves_another() {
 #[test]
 fn the_containers_get_the_gateways_files_after_the_rules() {
     let h = Host::new("files");
-    // nothing approved, nothing to bring
+    // nothing approved: they are to have nothing, whatever they had before
     assert_eq!(h.run(&["up"]).0, 0);
-    assert!(h.world.lock().unwrap().brought.is_empty());
+    assert_eq!(h.world.lock().unwrap().brought, [(false, 0)]);
     h.approve();
     let (code, _, err) = h.run(&["up"]);
     assert_eq!((code, err.as_str()), (0, ""));
     assert_eq!(h.run(&["restart", "gw"]).0, 0);
     // as many as were in force then: both zones' each time
-    assert_eq!(h.world.lock().unwrap().brought, [2, 4, 6]);
+    assert_eq!(
+        h.world.lock().unwrap().brought[1..],
+        [(true, 2), (true, 4), (true, 6)]
+    );
     h.world.lock().unwrap().not_brought = Some("no\u{1b}[2J program");
     let (code, out, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(out.contains(" in force\n"), "{out}");
     assert!(
-        err.contains("the containers do not have the gateway's files: sandbox: no"),
+        err.contains("not every container uses the gateway's files of now: sandbox: no"),
         "{err}"
     );
     assert!(
         !err.contains('\u{1b}') && !err.contains("trusted:"),
         "{err:?}"
     );
+    // what they had is taken away with the rules. One that did not answer then is asked again, and
+    // nobody is told that all is well before it did
+    for cmd in [&["approve", "--withdraw"][..], &["up"], &["restart", "gw"]] {
+        let (code, _, err) = h.run(cmd);
+        assert_eq!(code, 1, "{cmd:?}");
+        assert!(
+            err.contains("nothing is approved, but the gateway's files are not out"),
+            "{err}"
+        );
+        assert!(!h.world.lock().unwrap().brought.last().unwrap().0);
+    }
     h.world.lock().unwrap().not_brought = None;
-    // what they had is taken away with the rules
-    assert_eq!(h.run(&["approve", "--withdraw"]).0, 0);
-    assert_eq!(h.world.lock().unwrap().brought.len(), 5);
+    assert_eq!(h.run(&["up"]).0, 0);
+    let w = h.world.lock().unwrap();
+    assert_eq!((w.brought.len(), w.brought[8].0), (9, false));
 }
 
 #[test]
