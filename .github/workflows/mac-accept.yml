@@ -25,9 +25,6 @@ jobs:
     timeout-minutes: 90
     env:
       REPROVISION: ${{ inputs.reprovision }}
-      # No pinned vfkit build is published yet (third_party/vfkit/pin.json has no binary hash):
-      # the runner's Homebrew vfkit, which accept.sh reports as vfkit.pin INFO.
-      VFKIT: /opt/homebrew/bin/vfkit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,6 +43,9 @@ jobs:
           # the input arrives as an env var only and is compared with a fixed value
           args=()
           if [ "$REPROVISION" = true ]; then args+=(--reprovision); fi
+          # accept.sh fetches the pinned vfkit. While third_party/vfkit/pin.json has no build: the
+          # runner's Homebrew vfkit, which accept.sh reports as vfkit.pin INFO.
+          if ! grep -q '"artifacts"' third_party/vfkit/pin.json; then export VFKIT=/opt/homebrew/bin/vfkit; fi
           rc=0
           bash test/accept/accept.sh ${args[@]+"${args[@]}"} </dev/null >"$results/console.log" 2>&1 || rc=$?
           echo "accept.sh exited $rc; its console is in test/accept/results/console.log on the machine"

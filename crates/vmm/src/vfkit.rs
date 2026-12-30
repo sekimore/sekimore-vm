@@ -12,9 +12,9 @@
 //!   stop the VM (`HardStop`), vfkit then exits.
 //!
 //! The binary is checked against `third_party/vfkit/pin.json`. Until a built vfkit is pinned
-//! there, the expected sha256 may be given at start (`SEKIMORE_VM_VFKIT_SHA256` in the daemon); it
-//! is honoured only while the pin has no build for the target. gvproxy is always checked against
-//! its pin.
+//! there, the expected sha256 may be given at start (`SEKIMORE_VM_VFKIT_SHA256` in the daemon);
+//! once the pin has a build, for whatever target, that value has no effect. gvproxy is always
+//! checked against its pin.
 
 use std::path::{Path, PathBuf};
 
@@ -170,7 +170,7 @@ pub struct Vfkit {
     pin: pin::Pin,
     gvproxy_pin: pin::Pin,
     target: String,
-    /// The expected sha256 of vfkit while the pin has no build for the target.
+    /// The expected sha256 of vfkit, used only while the pin has no build at all.
     dev_sha256: Option<String>,
 }
 
@@ -194,6 +194,22 @@ impl Vfkit {
         }
     }
 
+    /// Another vfkit pin, for tests: a build with this sha256, or none. Tests set it because what
+    /// `third_party/vfkit/pin.json` holds changes when a build is pinned.
+    #[doc(hidden)]
+    pub fn with_vfkit_pin_for_tests(mut self, sha256: Option<&str>) -> Vfkit {
+        self.pin.artifacts = sha256
+            .map(|s| pin::Artifact {
+                target: self.target.clone(),
+                ci_artifact: String::new(),
+                file: "vfkit".into(),
+                sha256: s.into(),
+            })
+            .into_iter()
+            .collect();
+        self
+    }
+
     /// Another gvproxy pin, for tests that start a stand-in.
     #[doc(hidden)]
     pub fn with_gvproxy_pin_for_tests(mut self, sha256: &str) -> Vfkit {
@@ -206,10 +222,29 @@ impl Vfkit {
         self
     }
 
+    /// Said in a refusal and in the daemon's log when a sha256 was given though a build is
+    /// pinned: whoever set it expects it to work.
+    fn ignored(&self) -> &'static str {
+        if self.dev_sha256.is_some() && !self.pin.artifacts.is_empty() {
+            "; SEKIMORE_VM_VFKIT_SHA256 is ignored, a build is pinned"
+        } else {
+            ""
+        }
+    }
+
+    /// The error with that note, when there is one.
+    fn refused(&self, e: pin::PinError) -> VmmError {
+        match self.ignored() {
+            "" => VmmError::Pin(e),
+            note => VmmError::Spec(format!("{e}{note}")),
+        }
+    }
+
     /// The sha256 vfkit must have: the pin's for the target, else the one given at start.
     fn want(&self) -> Result<(String, bool), VmmError> {
         match self.pin.artifact(&self.target) {
             Ok(a) => Ok((a.sha256.clone(), true)),
+            Err(e) if !self.pin.artifacts.is_empty() => Err(self.refused(e)),
             Err(e) => match &self.dev_sha256 {
                 Some(s) if pin::is_sha256(s) => Ok((s.clone(), false)),
                 Some(s) => Err(VmmError::Spec(format!(
@@ -226,9 +261,14 @@ impl Vfkit {
         let (want, pinned) = self.want()?;
         let mut v = self
             .pin
-            .verify_sha256_copy(&want, &self.exe, &self.exec_dir)?;
+            .verify_sha256_copy(&want, &self.exe, &self.exec_dir)
+            .map_err(|e| self.refused(e))?;
         v.pinned_by = if pinned {
-            format!("third_party/vfkit/pin.json ({})", self.pin.version())
+            format!(
+                "third_party/vfkit/pin.json ({}){}",
+                self.pin.version(),
+                self.ignored()
+            )
         } else {
             "SEKIMORE_VM_VFKIT_SHA256 (no pinned vfkit build)".into()
         };
@@ -681,6 +721,7 @@ mod tests {
             exec,
             dev.map(String::from),
         )
+        .with_vfkit_pin_for_tests(None)
         .with_gvproxy_pin_for_tests(ABC)
     }
 
@@ -735,14 +776,54 @@ mod tests {
     fn a_pinned_build_wins_over_the_given_sha256() {
         let vf = temp_file("vfkit-pinned", b"abc");
         let gv = temp_file("gvproxy-ok", b"abc");
-        let mut v = vfkit_with(&vf, &gv, Some(&"0".repeat(64)));
-        v.pin.artifacts = vec![pin::Artifact {
-            target: v.target.clone(),
-            ci_artifact: String::new(),
-            file: "vfkit".into(),
-            sha256: ABC.into(),
-        }];
-        assert!(v.check().is_ok());
+        let v = vfkit_with(&vf, &gv, Some(&"0".repeat(64)))
+            .with_vfkit_pin_for_tests(Some(ABC))
+            .check()
+            .unwrap();
+        assert!(v.pinned_by.contains("vfkit/pin.json"), "{}", v.pinned_by);
+        assert!(v.pinned_by.contains("is ignored"), "{}", v.pinned_by);
+        drop(v);
+        // the given sha256 does not let in a vfkit that is not the pinned one
+        let other = temp_file("vfkit-not-pinned", b"abd");
+        let sha = pin::sha256_hex(&mut &b"abd"[..]).unwrap();
+        let e = vfkit_with(&other, &gv, Some(&sha))
+            .with_vfkit_pin_for_tests(Some(ABC))
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("sha256 {sha}, want {ABC}")) && e.contains("is ignored"),
+            "{e}"
+        );
+    }
+
+    /// An x86_64 build under Rosetta, say: a pin without its target is not "no pin".
+    #[test]
+    fn a_pin_for_another_target_does_not_bring_the_given_sha256_back() {
+        let vf = temp_file("vfkit-other-target", b"abc");
+        let gv = temp_file("gvproxy-other-target", b"abc");
+        let mut v = vfkit_with(&vf, &gv, Some(ABC)).with_vfkit_pin_for_tests(Some(ABC));
+        v.pin.artifacts[0].target = "other".into();
+        let e = v.check().unwrap_err().to_string();
+        assert!(e.contains("no pinned vfkit build for"), "{e}");
+        assert!(e.contains("SEKIMORE_VM_VFKIT_SHA256 is ignored"), "{e}");
+        // it must not advise setting it
+        assert!(!e.contains("until one is"), "{e}");
+        v.dev_sha256 = None;
+        let e = v.check().unwrap_err().to_string();
+        assert!(!e.contains("SEKIMORE_VM_VFKIT_SHA256"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_vfkit_is_refused_and_says_what_belongs_there() {
+        let gv = temp_file("gvproxy-missing", b"abc");
+        let gone = gv.with_file_name("vfkit-missing");
+        let e = vfkit_with(&gone, &gv, None)
+            .with_vfkit_pin_for_tests(Some(ABC))
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no such file") && e.contains(ABC), "{e}");
     }
 
     #[test]

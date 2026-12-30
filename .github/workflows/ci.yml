@@ -41,6 +41,13 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo test
         run: cargo test
+      # `up` checks vfkit on macOS only
+      - name: cargo test, with a vfkit build pinned
+        if: matrix.os == 'macos-latest'
+        run: third_party/vfkit/test-with-pin.sh
+      - name: vfkit release and pin scripts
+        if: matrix.os != 'windows-latest'
+        run: python3 .github/scripts/tests/test_vfkit_pin.py
 
   accept-ps-check:
     name: accept.ps1 static check

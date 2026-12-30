@@ -2,16 +2,23 @@
 
 ## macOS: signing and notarization
 
-`.github/workflows/release-macos.yml` builds `sekimore-vm` and the pinned vfkit
-(`third_party/vfkit/`) for Apple silicon, signs both with the hardened runtime, notarizes them and
-attaches the zip to a draft release.
+`.github/workflows/release-macos.yml` builds one product for Apple silicon, signs it with the
+hardened runtime, notarizes it and attaches the zip to a draft release. The tag says which:
 
-- Push of a `v*` tag: the `build` job compiles, with no environment and no secrets. The `release`
+| Tag | Product |
+|---|---|
+| `vfkit-<upstream tag>-<n>` | vfkit (`third_party/vfkit/`), to be pinned afterwards |
+| `v<version>` | `sekimore-vm`, with the pinned vfkit byte for byte. Fails before the approval while no build is pinned |
+
+Both match `v*`, the pattern of the tag ruleset and of the environment's tag rule below, so those
+cover both. A workflow for another platform that runs on `v*` must leave `vfkit-*` out.
+
+- Push of a tag: the `build` job compiles, with no environment and no secrets. The `release`
   job (environment `release`) downloads those binaries, checks their sha256 against the build
   job's, signs, notarizes and uploads the zip. `draft-release` attaches the zip and
   `SHA256SUMS-macos-arm64` to a draft release. A person publishes the draft.
-- `workflow_dispatch`: a dry run. The same build, signed ad hoc, no secrets. The zip is a run
-  artifact only.
+- `workflow_dispatch`: a dry run of the product in the `what` input. The same build, signed ad hoc,
+  no secrets. The zip is a run artifact only.
 - Both refuse a tag whose commit is not on `main`.
 - The artifacts are kept for one day.
 
@@ -60,7 +67,33 @@ a binary runs.
 - The job that holds the secrets has a read-only token. A separate job, without the secrets,
   creates the draft release.
 
-### Release
+### vfkit
+
+Only when `third_party/vfkit/pin.json` has no `artifacts`, or when anything the build is made from
+changed: another key of `pin.json` (source, Go toolchain, build and signing options), a patch or
+`vfkit.entitlements`. Each of these changes the version that `third_party/vfkit/version.sh`
+prints, and then neither `fetch.sh` nor a `v<version>` release takes the old build.
+
+1. Tag a commit on `main`, `<n>` counting up from 1 for each upstream tag:
+
+   ```
+   git tag -s vfkit-v0.6.4-1 -m vfkit-v0.6.4-1
+   git push origin vfkit-v0.6.4-1
+   ```
+
+2. Approve the `release` deployment, then publish the draft release (it is marked as a
+   prerelease, so it does not become "Latest").
+3. Pin it, with the command that the run's `How to pin this vfkit` step printed, and open a pull
+   request with the change to `pin.json`:
+
+   ```
+   third_party/vfkit/pin-build.py vfkit-v0.6.4-1 <sha256>
+   ```
+
+   The sha256 comes from the job that signed the binary; the script refuses a release that holds
+   anything else.
+
+### sekimore-vm
 
 ```
 git tag -s vX.Y.Z -m vX.Y.Z

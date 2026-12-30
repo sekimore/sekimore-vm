@@ -1,15 +1,24 @@
 name: release-macos
 
-# Builds the macOS binaries (sekimore-vm and the pinned vfkit), signs them with the hardened
-# runtime, notarizes them and attaches them to a draft release. See docs/release.md.
-#   push of a v* tag   build -> release (Developer ID, notarization; environment `release`)
+# Builds one macOS product, signs it with the hardened runtime, notarizes it and attaches it to a
+# draft release. See docs/release.md.
+#   tag vfkit-<upstream tag>-<n>  vfkit, to be pinned in third_party/vfkit/pin.json afterwards
+#   tag v<version>                sekimore-vm, with the pinned vfkit as it was released (a new
+#                                 signature would change its sha256); fails while none is pinned
+#   push of a tag      build -> release (Developer ID, notarization; environment `release`)
 #                      -> draft-release
 #   workflow_dispatch  build -> dry-run (signed ad hoc, no secrets)
 # GitHub-hosted runners only: the self-hosted runners never get the signing secrets.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*"] # both kinds
   workflow_dispatch:
+    inputs:
+      what:
+        description: "What to build"
+        type: choice
+        options: [vfkit, sekimore-vm]
+        default: vfkit
 
 permissions:
   contents: read
@@ -31,6 +40,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       sha256: ${{ steps.hash.outputs.sha256 }}
+      what: ${{ steps.what.outputs.what }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,13 +49,27 @@ jobs:
       - name: The tag is on main
         if: github.event_name == 'push'
         run: .github/scripts/check-tag-on-main.sh
+      - name: What to build
+        id: what
+        env:
+          WHAT: ${{ inputs.what }}
+        run: |
+          what=$(.github/scripts/release-what.sh)
+          echo "$what"
+          echo "what=$what" >> "$GITHUB_OUTPUT"
+      # Before anyone is asked to approve: sekimore-vm accepts no other vfkit than the pinned one.
+      - name: The pinned vfkit can be fetched
+        if: github.event_name == 'push' && steps.what.outputs.what == 'sekimore-vm'
+        run: third_party/vfkit/fetch.sh "$RUNNER_TEMP/pinned-vfkit"
       # dtolnay/rust-toolchain has no release tags; the commit is the head of its `stable` branch.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-apple-darwin
       - name: Build
-        run: .github/scripts/macos-build.sh "$RUNNER_TEMP/dist"
+        env:
+          WHAT: ${{ steps.what.outputs.what }}
+        run: .github/scripts/macos-build.sh "$RUNNER_TEMP/dist" "$WHAT"
       - name: Hash
         id: hash
         run: |
@@ -68,6 +92,8 @@ jobs:
     permissions:
       contents: read
       actions: read # download the build artifact of this run
+    env:
+      WHAT: ${{ needs.build.outputs.what }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,16 +104,30 @@ jobs:
           WANT_SHA256: ${{ needs.build.outputs.sha256 }}
         run: .github/scripts/macos-fetch-build.sh "$RUNNER_TEMP/dist"
       - name: Sign ad hoc and verify
-        run: .github/scripts/macos-sign.sh - "$RUNNER_TEMP/dist"
+        run: .github/scripts/macos-sign.sh - "$RUNNER_TEMP/dist" "$WHAT"
+      - name: Add the pinned vfkit
+        if: needs.build.outputs.what == 'sekimore-vm'
+        run: |
+          rc=0
+          third_party/vfkit/fetch.sh "$RUNNER_TEMP/dist/vfkit" "$RUNNER_TEMP/dist/vfkit-NOTICES.txt" || rc=$?
+          # a dry run goes on without one; a release does not
+          if [ "$rc" = 3 ]; then echo "::warning::no pinned vfkit: the zip has sekimore-vm only"; exit 0; fi
+          exit "$rc"
       - name: Smoke test
-        run: .github/scripts/macos-smoke.sh "$RUNNER_TEMP/dist"
+        run: |
+          files=("$WHAT")
+          if [ "$WHAT" = sekimore-vm ] && [ -f "$RUNNER_TEMP/dist/vfkit" ]; then files+=(vfkit); fi
+          .github/scripts/macos-smoke.sh "$RUNNER_TEMP/dist" "${files[@]}"
       - name: Package
         run: |
-          name="sekimore-vm-dryrun-${GITHUB_SHA::7}-macos-arm64"
+          name="$WHAT-dryrun-${GITHUB_SHA::7}-macos-arm64"
           mkdir -p "$RUNNER_TEMP/out"
           # the zip unpacks into a folder named like the zip
           ditto "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$name"
           ditto -c -k --keepParent "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out/$name.zip"
+          if [ -f "$RUNNER_TEMP/dist/vfkit" ]; then
+            .github/scripts/macos-check-zip.sh "$RUNNER_TEMP/out/$name.zip" "$RUNNER_TEMP/dist"
+          fi
           (cd "$RUNNER_TEMP/out" && shasum -a 256 "$name.zip" | tee SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -108,6 +148,8 @@ jobs:
     permissions:
       contents: read
       actions: read # download the build artifact of this run
+    env:
+      WHAT: ${{ needs.build.outputs.what }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -148,7 +190,7 @@ jobs:
           echo "KEYCHAIN=$kc" >> "$GITHUB_ENV"
           echo "SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
       - name: Sign and verify
-        run: .github/scripts/macos-sign.sh "$SIGN_IDENTITY" "$RUNNER_TEMP/dist"
+        run: .github/scripts/macos-sign.sh "$SIGN_IDENTITY" "$RUNNER_TEMP/dist" "$WHAT"
       # The certificate leaves the machine before anything else runs.
       - name: Remove the keychain
         if: always()
@@ -156,15 +198,31 @@ jobs:
           kc="$RUNNER_TEMP/release.keychain-db"
           if [ -e "$kc" ]; then security delete-keychain "$kc" || true; fi
           rm -f "$RUNNER_TEMP/sign.p12"
+      # After signing: these bytes are what the sekimore-vm just built accepts.
+      - name: Add the pinned vfkit
+        if: needs.build.outputs.what == 'sekimore-vm'
+        run: third_party/vfkit/fetch.sh "$RUNNER_TEMP/dist/vfkit" "$RUNNER_TEMP/dist/vfkit-NOTICES.txt"
+      - name: Which binaries the zip has
+        run: |
+          if [ "$WHAT" = vfkit ]; then
+            echo "FILES=vfkit" >> "$GITHUB_ENV"
+            echo "NAME=$GITHUB_REF_NAME-macos-arm64" >> "$GITHUB_ENV"
+          else
+            echo "FILES=vfkit sekimore-vm" >> "$GITHUB_ENV"
+            echo "NAME=sekimore-vm-$GITHUB_REF_NAME-macos-arm64" >> "$GITHUB_ENV"
+          fi
       - name: Smoke test
-        run: .github/scripts/macos-smoke.sh "$RUNNER_TEMP/dist"
+        run: |
+          # shellcheck disable=SC2086
+          .github/scripts/macos-smoke.sh "$RUNNER_TEMP/dist" $FILES
       - name: Package
         run: |
-          name="sekimore-vm-${GITHUB_REF_NAME}-macos-arm64"
+          name="$NAME"
           mkdir -p "$RUNNER_TEMP/out"
           # the zip unpacks into a folder named like the zip
           ditto "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$name"
           ditto -c -k --keepParent "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out/$name.zip"
+          .github/scripts/macos-check-zip.sh "$RUNNER_TEMP/out/$name.zip" "$RUNNER_TEMP/dist"
           echo "ZIP=$RUNNER_TEMP/out/$name.zip" >> "$GITHUB_ENV"
       - name: Notarize
         env:
@@ -175,7 +233,7 @@ jobs:
       # Bare Mach-O binaries (and zips) cannot be stapled: Gatekeeper looks the ticket up online.
       - name: Check notarization
         run: |
-          for f in vfkit sekimore-vm; do
+          for f in $FILES; do
             p="$RUNNER_TEMP/dist/$f"
             echo "== $f"
             # spctl's verdict for a bare binary is informational ("does not seem to be an app"
@@ -190,6 +248,12 @@ jobs:
             echo "notarized"
           done
           (cd "$RUNNER_TEMP/out" && shasum -a 256 ./*.zip | sed 's| \./| |' | tee SHA256SUMS)
+      - name: How to pin this vfkit
+        if: needs.build.outputs.what == 'vfkit'
+        run: |
+          sha=$(shasum -a 256 "$RUNNER_TEMP/dist/vfkit" | cut -d' ' -f1)
+          echo "Publish the draft release, then: third_party/vfkit/pin-build.py $GITHUB_REF_NAME $sha" |
+            tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-arm64
@@ -200,7 +264,7 @@ jobs:
   # A job of its own so that the job holding the signing secrets never has a write token.
   draft-release:
     name: attach to a draft release
-    needs: release
+    needs: [build, release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -214,15 +278,25 @@ jobs:
       - name: Create or update the draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          WHAT: ${{ needs.build.outputs.what }}
         run: |
           tag="$GITHUB_REF_NAME"
+          # a prerelease is never "Latest": that stays with sekimore-vm
+          args=(--generate-notes)
+          if [ "$WHAT" = vfkit ]; then
+            args=(--prerelease --notes "The signed and notarized vfkit that sekimore-vm pins (third_party/vfkit). Not a release of sekimore-vm.")
+          fi
           if draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
             if [ "$draft" != "true" ]; then
               echo "ERROR: release $tag is already published; not changing its assets" >&2
               exit 1
             fi
+            # a draft made by hand, or by an earlier run, may not be marked
+            if [ "$WHAT" = vfkit ]; then
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --prerelease
+            fi
           else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$tag" --generate-notes
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$tag" "${args[@]}"
           fi
           # SHA256SUMS of the macOS assets, named so that other platforms can add theirs
           mv out/SHA256SUMS out/SHA256SUMS-macos-arm64

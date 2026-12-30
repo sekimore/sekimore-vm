@@ -109,7 +109,8 @@ To check on the machine before the first run: that the service session is not el
 One command, as a normal user (no sudo), at the repository root:
 
 ```
-VFKIT=/opt/homebrew/bin/vfkit bash test/accept/accept.sh
+VFKIT=/opt/homebrew/bin/vfkit bash test/accept/accept.sh   # while no vfkit build is pinned
+bash test/accept/accept.sh                                 # once one is
 ```
 
 Prerequisites:
@@ -117,10 +118,11 @@ Prerequisites:
 - A Mac with Apple silicon, python3 and curl. Rust and Go are used from PATH, else installed
   into the work folder (`~/.sekimore-vm-accept`; `--work DIR` for another, without spaces or
   commas).
-- vfkit. No built vfkit is pinned yet (`third_party/vfkit/pin.json` pins its source for the
-  release build), so `VFKIT=` names the one to start. The script gives its sha256 to the daemon as
-  `SEKIMORE_VM_VFKIT_SHA256`, which the daemon honours only while the pin has no build for the
-  Mac, and reports `vfkit.pin` as INFO. Once a build is pinned, `vfkit.pin` is PASS or FAIL.
+- vfkit: the build pinned in `third_party/vfkit/pin.json`, downloaded from its release and refused
+  unless its sha256 matches; or `VFKIT=` names a copy with that sha256. `vfkit.pin` is then PASS or
+  FAIL. While the pin has no build, `VFKIT=` is required: the script gives its sha256 to the daemon
+  as `SEKIMORE_VM_VFKIT_SHA256`, which has no effect once a build is pinned, and reports
+  `vfkit.pin` as INFO. `mac-accept.yml` does the same with the runner's Homebrew vfkit.
 - gvproxy: downloaded from the release in `third_party/gvproxy/pin.json` and refused unless its
   sha256 matches; or `GVPROXY=` names a copy with that sha256.
 - About 20 GB free. The first run takes 15 to 25 minutes, later runs a few minutes.

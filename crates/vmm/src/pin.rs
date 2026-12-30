@@ -27,8 +27,8 @@ pub struct Pin {
     pub commit: String,
     #[serde(default)]
     pub tag: String,
-    /// The binaries per target. None yet: nothing built is pinned (vfkit until its signed
-    /// release build is).
+    /// The binaries per target. Empty while nothing built is pinned (vfkit before its first signed
+    /// release).
     #[serde(default)]
     pub artifacts: Vec<Artifact>,
 }
@@ -58,6 +58,12 @@ pub enum PinError {
         got: String,
         want: String,
     },
+    /// No file at the path; the message says what belongs there.
+    Missing {
+        pinned: String,
+        path: PathBuf,
+        want: String,
+    },
     Io(PathBuf, io::Error),
 }
 
@@ -79,6 +85,11 @@ impl fmt::Display for PinError {
             } => write!(
                 f,
                 "{} is not the pinned {pinned}: sha256 {got}, want {want}",
+                path.display(),
+            ),
+            PinError::Missing { pinned, path, want } => write!(
+                f,
+                "{}: no such file, want the pinned {pinned}: sha256 {want}",
                 path.display(),
             ),
             PinError::Io(p, e) => write!(f, "{}: {e}", p.display()),
@@ -117,6 +128,44 @@ impl Pin {
         Ok(p)
     }
 
+    /// As [`Pin::parse`], for vfkit's pin, where a pin without a build lets the environment name
+    /// the binary: a misspelt or empty `artifacts` must not read as "none yet". Not for the other
+    /// pins, which have nothing to fall back to.
+    fn parse_vfkit(json: &str) -> Result<Pin, String> {
+        const TOP: &[&str] = &[
+            "repository",
+            "tag",
+            "commit",
+            "source_url",
+            "source_sha256",
+            "go_toolchain",
+            "patches",
+            "go_env",
+            "go_build_flags",
+            "codesign",
+            "artifacts",
+        ];
+        const ARTIFACT: &[&str] = &["target", "file", "sha256", "zip_url", "zip_sha256"];
+        let known = |v: &serde_json::Value, keys: &[&str]| match v.as_object() {
+            None => Err("vfkit: not a JSON object".to_string()),
+            Some(o) => match o.keys().find(|k| !keys.contains(&k.as_str())) {
+                Some(k) => Err(format!("vfkit: unknown key {k:?}")),
+                None => Ok(()),
+            },
+        };
+        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        known(&v, TOP)?;
+        if let Some(a) = v.get("artifacts") {
+            let a = a.as_array().filter(|a| !a.is_empty());
+            for x in
+                a.ok_or("vfkit: artifacts has no build; leave the key out until one is pinned")?
+            {
+                known(x, ARTIFACT)?;
+            }
+        }
+        Pin::parse("vfkit", json)
+    }
+
     /// The pinned version for messages: the tag and the short commit, whichever there are.
     pub fn version(&self) -> String {
         let c = &self.commit[..self.commit.len().min(9)];
@@ -149,7 +198,7 @@ impl Pin {
     /// As [`Pin::verify`] against `want` instead of the pin's own hash for the target.
     pub fn verify_sha256(&self, want: &str, path: &Path) -> Result<Verified, PinError> {
         absolute(path)?;
-        let mut f = open_exclusive(path).map_err(|e| PinError::Io(path.to_path_buf(), e))?;
+        let mut f = open_exclusive(path).map_err(|e| self.open_error(want, path, e))?;
         let got = sha256_hex(&mut f).map_err(|e| PinError::Io(path.to_path_buf(), e))?;
         self.check(want, path, got)?;
         Ok(Verified {
@@ -164,13 +213,29 @@ impl Pin {
     fn check(&self, want: &str, path: &Path, got: String) -> Result<(), PinError> {
         if got != want {
             return Err(PinError::Mismatch {
-                pinned: format!("{} build ({})", self.what, self.version()),
+                pinned: self.build(),
                 path: path.to_path_buf(),
                 got,
                 want: want.to_string(),
             });
         }
         Ok(())
+    }
+
+    fn open_error(&self, want: &str, path: &Path, e: io::Error) -> PinError {
+        if e.kind() != io::ErrorKind::NotFound {
+            return PinError::Io(path.to_path_buf(), e);
+        }
+        PinError::Missing {
+            pinned: self.build(),
+            path: path.to_path_buf(),
+            want: want.to_string(),
+        }
+    }
+
+    /// `vfkit build (v0.6.4 f02465693)`, for the messages.
+    fn build(&self) -> String {
+        format!("{} build ({})", self.what, self.version())
     }
 
     /// As [`Pin::verify_sha256`], for Unix, where a file cannot be held against replacement:
@@ -189,7 +254,7 @@ impl Pin {
             let p = p.to_path_buf();
             move |e| PinError::Io(p, e)
         };
-        let mut src = File::open(path).map_err(io(path))?;
+        let mut src = File::open(path).map_err(|e| self.open_error(want, path, e))?;
         let dst = dir.join(&self.what);
         let part = dir.join(format!("{}.part-{}", self.what, std::process::id()));
         let _ = std::fs::remove_file(&part);
@@ -281,9 +346,9 @@ pub fn openvmm() -> Pin {
         .expect("third_party/openvmm/pin.json is checked by the tests")
 }
 
-/// The pin of vfkit (macOS). Its source is pinned; no binary is yet (see [`crate::vfkit`]).
+/// The pin of vfkit (macOS): its source and, once one is released, our signed build.
 pub fn vfkit() -> Pin {
-    Pin::parse("vfkit", VFKIT_PIN).expect("third_party/vfkit/pin.json is checked by the tests")
+    Pin::parse_vfkit(VFKIT_PIN).expect("third_party/vfkit/pin.json is checked by the tests")
 }
 
 /// The pin of gvproxy (macOS: the gw VM's user-mode NAT).
@@ -411,10 +476,19 @@ mod tests {
             pin_for(&"a".repeat(64)).verify("other", &p),
             Err(PinError::NoPin { .. })
         ));
-        assert!(matches!(
-            pin_for(&"a".repeat(64)).verify("t", Path::new("/nonexistent/openvmm.exe")),
-            Err(PinError::Io(..))
-        ));
+        let gone = if cfg!(windows) {
+            Path::new(r"C:\nonexistent\openvmm.exe")
+        } else {
+            Path::new("/nonexistent/openvmm.exe")
+        };
+        let want = "a".repeat(64);
+        match pin_for(&want).verify("t", gone) {
+            Err(e @ PinError::Missing { .. }) => {
+                let s = e.to_string();
+                assert!(s.contains("no such file") && s.contains(&want), "{s}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -470,15 +544,43 @@ mod tests {
     }
 
     #[test]
-    fn the_vfkit_pin_names_its_source_and_no_binary_yet() {
+    fn the_vfkit_pin_names_its_source_and_only_a_mac_build() {
         let p = vfkit();
         assert_eq!(p.what, "vfkit");
         assert!(p.repository.ends_with("crc-org/vfkit"), "{}", p.repository);
         assert_eq!(p.commit.len(), 40);
-        assert!(matches!(
-            p.artifact("aarch64-macos"),
-            Err(PinError::NoPin { .. })
-        ));
+        // none before the first signed release, then that one (Apple silicon only)
+        assert!(p.artifacts.len() <= 1);
+        assert!(p.artifacts.iter().all(|a| a.target == "aarch64-macos"));
+    }
+
+    #[test]
+    fn a_vfkit_pin_that_is_present_but_malformed_is_not_no_pin() {
+        let with = |key: &str, value: &str| {
+            let mut v: serde_json::Value = serde_json::from_str(VFKIT_PIN).unwrap();
+            v.as_object_mut().unwrap().remove("artifacts");
+            v[key] = serde_json::from_str(value).unwrap();
+            v.to_string()
+        };
+        let good = format!(r#"[{{"target":"aarch64-macos","file":"vfkit","sha256":"{ABC}"}}]"#);
+        let p = Pin::parse_vfkit(&with("artifacts", &good)).unwrap();
+        assert_eq!(p.artifacts[0].sha256, ABC);
+        for key in ["artifact", "Artifacts", "artefacts", "artifacts "] {
+            let e = Pin::parse_vfkit(&with(key, &good)).unwrap_err();
+            assert!(e.contains("unknown key") && e.contains(key), "{e}");
+        }
+        for (value, why) in [
+            ("[]".to_string(), "no build"),
+            ("null".to_string(), "no build"),
+            ("{}".to_string(), "no build"),
+            (good.replace("sha256", "sha265"), "unknown key"),
+            (good.replace(r#","sha256""#, r#","zip_sha256""#), "sha256"),
+            (good.replace(ABC, ""), "sha256"),
+            (good.replace(ABC, &ABC.to_uppercase()), "sha256"),
+        ] {
+            let e = Pin::parse_vfkit(&with("artifacts", &value)).unwrap_err();
+            assert!(e.contains(why), "{value}: {e}");
+        }
     }
 
     #[test]

@@ -83,7 +83,7 @@ fn host_vmm(paths: &Paths) -> io::Result<(Box<dyn sekimore_vm_vmm::Vmm>, String)
     if cfg!(target_os = "macos") {
         // the guard is this binary (sekimore-vm __guard)
         let me = std::env::current_exe().map_err(|e| ctx("own path", e))?;
-        // honoured only while third_party/vfkit/pin.json pins no built vfkit for this target
+        // no effect once third_party/vfkit/pin.json pins a built vfkit
         let dev = std::env::var("SEKIMORE_VM_VFKIT_SHA256")
             .ok()
             .filter(|s| !s.is_empty());

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Build the macOS release binaries (arm64) into OUT_DIR: the sekimore-vm CLI and vfkit from the
-# pin in third_party/vfkit/pin.json. Signs nothing (macos-sign.sh does).
-# Usage: macos-build.sh OUT_DIR
+# Build one macOS release binary (arm64) into OUT_DIR: `sekimore-vm`, the CLI, or `vfkit`, from the
+# source in third_party/vfkit/pin.json, with vfkit-NOTICES.txt, the licence texts of what it is
+# built from. Signs nothing (macos-sign.sh does).
+# Usage: macos-build.sh OUT_DIR vfkit|sekimore-vm
 set -euo pipefail
 
-out=${1:?usage: macos-build.sh OUT_DIR}
+out=${1:?usage: macos-build.sh OUT_DIR vfkit|sekimore-vm}
+what=${2:?usage: macos-build.sh OUT_DIR vfkit|sekimore-vm}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 pin=$root/third_party/vfkit/pin.json
 mkdir -p "$out"
@@ -12,9 +14,17 @@ out=$(cd "$out" && pwd)
 
 pinval() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$pin" "$1"; }
 
-echo "== sekimore-vm"
-(cd "$root" && cargo build --release --locked --target aarch64-apple-darwin -p sekimore-vm)
-cp "$root/target/aarch64-apple-darwin/release/sekimore-vm" "$out/sekimore-vm"
+case $what in
+  sekimore-vm)
+    echo "== sekimore-vm"
+    (cd "$root" && cargo build --release --locked --target aarch64-apple-darwin -p sekimore-vm)
+    cp "$root/target/aarch64-apple-darwin/release/sekimore-vm" "$out/sekimore-vm"
+    file "$out/sekimore-vm"
+    exit 0
+    ;;
+  vfkit) ;;
+  *) echo "no such product: $what" >&2; exit 1 ;;
+esac
 
 echo "== vfkit $(pinval tag) ($(pinval commit))"
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/vfkit.XXXXXX")
@@ -24,11 +34,9 @@ echo "$(pinval source_sha256)  $work/src.tar.gz" | shasum -a 256 -c -
 mkdir "$work/src"
 tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components 1
 
-patch_ids=
 while IFS= read -r p; do
   echo "patch: $p"
   (cd "$work/src" && patch -p1 --forward --batch < "$root/$p")
-  patch_ids="$patch_ids$(shasum -a 256 "$root/$p" | cut -c1-8)"
 done < <(python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["patches"]))' "$pin")
 
 # Any Go 1.21+ starts the build; the go command then fetches the pinned toolchain and checks it
@@ -46,14 +54,38 @@ export GOTOOLCHAIN GOENV=off GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang
 GOTOOLCHAIN=$(pinval go_toolchain)
 (cd "$work/src" && go version)
 # a source tarball reports the tag in gitArchiveVersion, which wins over gitVersion
-version="$(pinval tag)-sekimore"
-[ -z "$patch_ids" ] || version="$version-$(printf '%s' "$patch_ids" | shasum -a 256 | cut -c1-8)"
+version=$("$root/third_party/vfkit/version.sh")
 (
   cd "$work/src"
-  GOPATH="$work/go" GOMODCACHE="$work/go/mod" GOCACHE="$work/go/cache" GOFLAGS="-mod=readonly" \
-    CGO_ENABLED=1 CGO_CFLAGS=-mmacosx-version-min=13.0 GOOS=darwin GOARCH=arm64 \
-    go build -trimpath -ldflags "-X github.com/crc-org/vfkit/pkg/cmdline.gitArchiveVersion=$version" \
+  export GOPATH="$work/go" GOMODCACHE="$work/go/mod" GOCACHE="$work/go/cache"
+  # what changes the binary comes from pin.json, so that version.sh covers it
+  while IFS= read -r kv; do export "${kv?}"; done < <(
+    python3 -c 'import json, sys; print("\n".join(f"{k}={v}" for k, v in json.load(open(sys.argv[1]))["go_env"].items()))' "$pin")
+  flags=()
+  while IFS= read -r x; do flags+=("$x"); done < <(
+    python3 -c 'import json, sys; print("\n".join(json.load(open(sys.argv[1]))["go_build_flags"]))' "$pin")
+  echo "go build ${flags[*]} (GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED CGO_CFLAGS=$CGO_CFLAGS GOFLAGS=$GOFLAGS)"
+  go build "${flags[@]}" -ldflags "-X github.com/crc-org/vfkit/pkg/cmdline.gitArchiveVersion=$version" \
     -o "$out/vfkit" ./cmd/vfkit
-)
 
-file "$out/sekimore-vm" "$out/vfkit"
+  # the licence and notice files of vfkit, of each module linked into it and of Go
+  {
+    echo "vfkit $version: https://github.com/crc-org/vfkit $(pinval tag), modified by the patches in"
+    echo "third_party/vfkit/pin.json of https://github.com/sekimore/sekimore-vm."
+    {
+      go list -deps -f '{{with .Module}}{{.Path}} {{.Version}}|{{.Dir}}{{end}}' ./cmd/vfkit | sed '/^$/d' | sort -u
+      echo "Go $(pinval go_toolchain)|$(go env GOROOT)"
+    } | while IFS='|' read -r name dir; do
+      n=0
+      for f in "$dir"/LICEN[CS]E* "$dir"/NOTICE* "$dir"/COPYING*; do
+        [ -f "$f" ] || continue
+        n=$((n + 1))
+        printf '\n==== %s: %s\n\n' "$name" "$(basename "$f")"
+        cat "$f"
+      done
+      [ "$n" -gt 0 ] || { echo "no licence file for $name in $dir" >&2; exit 1; }
+    done
+  } > "$out/vfkit-NOTICES.txt"
+)
+grep '^====' "$out/vfkit-NOTICES.txt"
+file "$out/vfkit"
