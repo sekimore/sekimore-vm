@@ -159,19 +159,25 @@ fn paste(home: &std::path::Path) -> Result<String, String> {
     t.see(&sum[..64], 60)?;
     t.send("exit\r");
     let code = t.exit_code(20);
-    let mut t = Terminal::start(home, &["shell", "sandbox"]);
-    t.see("$ ", 30)?;
-    t.send("stty raw -echo; echo go-$((40+2)); sleep 4274\r");
-    t.see("go-42", 20)?;
-    t.send(&text);
-    std::thread::sleep(Duration::from_secs(1));
-    let started = running("sandbox", "sleep 4274") == 1;
-    t.close();
-    let gone = until(20, || running("sandbox", "sleep 4274") == 0);
+    let (started, gone) = unread(home, &text)?;
     check(
         code == Some(0) && started && gone,
         format!("200000 bytes arrived unchanged; unread by sleep, the window closed: it ran {started}, ended {gone}"),
     )
+}
+
+/// Closes the window while its program has not read what was typed: did it run, and end?
+fn unread(home: &std::path::Path, text: &str) -> Result<(bool, bool), String> {
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send("stty raw -echo; echo go-$((40+2)); sleep 4274\r");
+    t.see("go-42", 20)?;
+    t.send(text);
+    std::thread::sleep(Duration::from_secs(1));
+    let started = running("sandbox", "sleep 4274") == 1;
+    t.close();
+    let gone = until(20, || running("sandbox", "sleep 4274") == 0);
+    Ok((started, gone))
 }
 
 fn root() -> Result<String, String> {
@@ -308,6 +314,260 @@ fn closed(home: &std::path::Path) -> Result<String, String> {
     )
 }
 
+/// Stands in for ~/.ssh/config, which is not touched here.
+fn own_config(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("enter-ssh-config")
+}
+
+/// Sets SSH up with a person's configuration that says `more` after the Include line.
+fn ssh_set_up(home: &std::path::Path, more: &str) -> Result<(), String> {
+    let own = own_config(home);
+    std::fs::write(&own, "").map_err(|e| e.to_string())?;
+    let o = Command::new(program())
+        .args(["ssh-config", "--sandbox", "--file"])
+        .arg(&own)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let t = String::from_utf8_lossy(&o.stdout).into_owned();
+    let Some(line) = t.lines().find(|l| l.starts_with("  Include ")) else {
+        let e = String::from_utf8_lossy(&o.stderr).into_owned();
+        return Err(format!("no Include line: {t} {e}"));
+    };
+    std::fs::write(&own, format!("{line}\n{more}\n")).map_err(|e| e.to_string())
+}
+
+/// What the check refused, for a public log: the file is of a person's computer, so nothing but the
+/// names of options is said, and how many lines there were besides.
+fn options(err: &str) -> String {
+    let (mut names, mut others, mut in_list) = (Vec::new(), 0, false);
+    for l in err.lines().map(str::trim_end) {
+        if l.starts_with("sekimore-vm: ") && l.contains(" changes the connection to ") {
+            in_list = true;
+            continue;
+        }
+        in_list &= !l.starts_with("Put the Include line");
+        let word = l.strip_prefix("  ").and_then(|l| l.split(' ').next());
+        match word {
+            Some(w)
+                if in_list
+                    && !w.is_empty()
+                    && (w == "Match" || w.bytes().all(|b| b.is_ascii_lowercase())) =>
+            {
+                names.push(w)
+            }
+            _ => others += 1,
+        }
+    }
+    format!("refused {names:?}, {others} other lines")
+}
+
+#[test]
+fn nothing_of_a_persons_files_gets_into_the_row() {
+    let refused = "sekimore-vm: ssh-proxy: the ssh configuration changes the connection to sekimore-vm.sandbox:\r\n  \
+                   sendenv ALICE_CORP\r\n  Match exec \"corp\"   (/etc/ssh/alice-corp.conf line 3)\r\n\
+                   Put the Include line first in /home/alice/c, and keep what changes it from the zones:\r\n  \
+                   Host * !sekimore-vm.*                for: Host *\r\n";
+    for (err, want) in [
+        ("", "refused [], 0 other lines"),
+        (
+            "/etc/ssh/alice-corp.conf: line 3: Bad configuration option: x\n",
+            "refused [], 1 other lines",
+        ),
+        (
+            "alice@db.corp.example is here\n  alice\n",
+            "refused [], 2 other lines",
+        ),
+        (refused, "refused [\"sendenv\", \"Match\"], 2 other lines"),
+    ] {
+        assert_eq!(options(err), want);
+    }
+}
+
+/// The configuration that this system has for everybody passes the check of its own ssh.
+fn ssh_plain(home: &std::path::Path) -> Result<String, String> {
+    let system = match std::env::var("ProgramData") {
+        Ok(d) if cfg!(windows) => format!("{}/ssh/ssh_config", d.replace('\\', "/")),
+        _ => "/etc/ssh/ssh_config".into(),
+    };
+    let there = std::path::Path::new(&system).exists();
+    ssh_set_up(home, &format!("Include \"{system}\""))?;
+    let v = Command::new("ssh").arg("-V").output();
+    let v = v.map_or_else(
+        |e| e.to_string(),
+        |o| String::from_utf8_lossy(&o.stderr).trim().into(),
+    );
+    let o = ssh(home, &[], "sekimore-vm.sandbox", "echo in");
+    ssh_set_up(home, "")?;
+    check(
+        o.text() == "in\n" && o.code == Some(0),
+        format!(
+            "{v}, {system} there: {there}, exit {:?}, {}",
+            o.code,
+            options(&o.err)
+        ),
+    )
+}
+
+/// A person's `Host *` that would open a way back: no connection, and the reason.
+fn ssh_person(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    ssh_set_up(
+        home,
+        "Host *\n  RemoteForward 18272 127.0.0.1:9\n  SendEnv SVM_SECRET",
+    )?;
+    let bad = ssh(home, &[], h, "echo in");
+    ssh_set_up(
+        home,
+        "Host * !sekimore-vm.*\n  RemoteForward 18272 127.0.0.1:9",
+    )?;
+    let good = ssh(home, &[], h, "echo in");
+    let ok = bad.out.is_empty()
+        && bad.err.contains("remoteforward 18272")
+        && bad.err.contains("sendenv SVM_SECRET")
+        && good.text() == "in\n"
+        && good.code == Some(0);
+    check(
+        ok,
+        format!(
+            "with Host *: {}; with Host * !sekimore-vm.*: {}",
+            bad.all(),
+            good.all()
+        ),
+    )
+}
+
+fn ssh(home: &std::path::Path, args: &[&str], host: &str, cmd: &str) -> Out {
+    let o = Command::new("ssh")
+        .arg("-F")
+        .arg(own_config(home))
+        .args(args)
+        .args([host, cmd])
+        .stdin(Stdio::null())
+        .output();
+    match o {
+        Ok(o) => Out {
+            code: o.status.code(),
+            out: o.stdout,
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        },
+        Err(e) => Out {
+            code: None,
+            out: vec![],
+            err: format!("ssh: {e}"),
+        },
+    }
+}
+
+fn ssh_session(home: &std::path::Path, zone: &str) -> Result<String, String> {
+    let h = format!("sekimore-vm.{zone}");
+    let t = Instant::now();
+    let o = ssh(
+        home,
+        &[],
+        &h,
+        "cat /etc/sekivm-container; id -un; id -nG; echo oops >&2; exit 7",
+    );
+    let s = t.elapsed().as_secs_f32();
+    let t = o.text();
+    let l: Vec<&str> = t.lines().collect();
+    let ok = l.len() == 3
+        && l[..2] == [zone, "dev"]
+        && l[2].split(' ').any(|g| g == "docker")
+        && o.err == "oops\n"
+        && o.code == Some(7);
+    check(ok, format!("without a question, {s:.1} s: {}", o.all()))
+}
+
+/// GET / of a port of the zone through ssh's SOCKS port, as VS Code reaches its server.
+fn through_socks(socks: u16, port: u16) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", socks))?;
+    c.set_read_timeout(Some(Duration::from_secs(20)))?;
+    c.write_all(&[5, 1, 0])?;
+    let mut b = [0u8; 2];
+    c.read_exact(&mut b)?;
+    c.write_all(&[&[5, 1, 0, 1, 127, 0, 0, 1][..], &port.to_be_bytes()].concat())?;
+    let mut b = [0u8; 10];
+    c.read_exact(&mut b)?;
+    if b[1] != 0 {
+        return Err(std::io::Error::other(format!("SOCKS answer {}", b[1])));
+    }
+    c.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+    let mut s = String::new();
+    c.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// What VS Code does: starts a server that outlives the connection, and reaches it over another.
+fn ssh_editor(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    let start = "d=$(mktemp -d); echo svm-$((40+2)) > $d/index.html; cd $d; \
+                 setsid nohup timeout 90 python3 -m http.server 18271 --bind 127.0.0.1 >/dev/null 2>&1 < /dev/null & sleep 1; echo up";
+    let o = ssh(home, &[], h, start);
+    if o.text() != "up\n" {
+        return Err(format!("the server did not start: {}", o.all()));
+    }
+    let socks = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map_err(|e| e.to_string())?
+        .port();
+    let mut c = Command::new("ssh")
+        .arg("-F")
+        .arg(own_config(home))
+        .args(["-N", "-D", &format!("127.0.0.1:{socks}"), h])
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut got = String::new();
+    let ok = until(20, || {
+        got = through_socks(socks, 18271).unwrap_or_else(|e| e.to_string());
+        got.contains("svm-42")
+    });
+    let _ = c.kill();
+    let _ = c.wait();
+    check(
+        ok,
+        format!(
+            "a server started over one connection answers over the SOCKS port of the next: {got:?}"
+        ),
+    )
+}
+
+fn ssh_refused(home: &std::path::Path) -> Result<String, String> {
+    let h = "sekimore-vm.sandbox";
+    let fail = [
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-R",
+        "127.0.0.1:18272:127.0.0.1:9",
+    ];
+    let r = ssh(home, &fail, h, "echo in");
+    let root = ssh(home, &["-l", "root"], h, "echo in");
+    let ok = r.out.is_empty()
+        && r.err.contains("forwarding failed")
+        && root.out.is_empty()
+        && root.err.contains("Permission denied");
+    check(
+        ok,
+        format!(
+            "a port of the zone to the host (-R): {}; root: {}",
+            r.all(),
+            root.all()
+        ),
+    )
+}
+
+/// For `enter.down`: Incus keeps the operation of such a session until the VM stops (Issue #128).
+#[test]
+#[ignore = "needs running VMs"]
+fn leftover() {
+    let home = PathBuf::from(std::env::var_os("SEKIMORE_VM_HOME").expect("SEKIMORE_VM_HOME"));
+    assert_eq!(
+        unread(&home, &"0123456789".repeat(20_000)),
+        Ok((true, true))
+    );
+}
+
 #[test]
 #[ignore = "needs running VMs"]
 fn rows() {
@@ -324,6 +584,25 @@ fn rows() {
     row("shell", shell(&home));
     row("shell.closed", closed(&home));
     row("shell.paste", paste(&home));
+    if let Err(e) = ssh_set_up(&home, "") {
+        println!("ssh-config: {e}");
+    }
+    row("ssh.sandbox", ssh_session(&home, "sandbox"));
+    row("ssh.trusted", ssh_session(&home, "trusted"));
+    row("ssh.editor", ssh_editor(&home));
+    row("ssh.refused", ssh_refused(&home));
+    row("ssh.plain", ssh_plain(&home));
+    row("ssh.person", ssh_person(&home));
+    let gone = Command::new(program())
+        .args(["ssh-config", "--remove"])
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(own_config(&home));
+    let left = std::fs::read_dir(home.join("ssh")).map_or(0, |d| d.count());
+    row(
+        "ssh.removed",
+        check(gone.success() && left == 0, format!("files left: {left}")),
+    );
     let mut ms: Vec<u128> = (0..7)
         .map(|_| {
             let t = Instant::now();

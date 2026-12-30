@@ -24,7 +24,7 @@ What it does:
 2. Disks: the spike's seed method. Each disk is a sparse copy of Debian 13 genericcloud, with a cloud-init seed and one provisioning boot.
    - Wire a uses vsock 1024 and wire b uses 1026.
    - The control channel uses 1025.
-   - The disks are reused; `-Reprovision` redoes them. So does a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
+   - The disks are reused; `-Reprovision` redoes them. In `accept-gw` a finished zone disk whose recipe has changed is redone only with it: without, the script refuses (Issue #148). `-RedoChanged`, for the runner only, redoes it too. Another reason to redo them: a `-WireMtu` (the wires' MTU, 65520 by default, Issue #67) other than the one the disk was provisioned with.
    - Disks provisioned before the cable keepalives (PR #64) carry a forwarder that takes the relay's keepalives for bad frames: run once with `-Reprovision`.
 3. `sekimore-vm up`, `status` and `down`, with the checks below.
 
@@ -128,6 +128,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.approve` | the version shown, given by its id, is in force in the running gw VM: sandbox gets the common host only, trusted also its own |
 | `rules.open.taken-away`, `rules.open.withdraw` | connections that are open when the rules change: an approval that takes a host away cuts the one to it within 2 s and leaves those still allowed, a withdrawal cuts both zones' (the gw VM's own to the same servers go on, and the gateway is the same process) |
 | `rules.request` | a later edit of the file opens nothing; `status` says that it waits |
+| `rules.restart-gw.first` | right after `restart gw` returned, the first DNS query of each zone is answered (Issue #138); with the times at which the gw VM's forwarders were connected |
 | `rules.restart-gw`, `rules.gateway-crash` | after `restart gw` the approved version is in force again without a question; after a crash of the service the zones are closed, `status` says so, `up` brings it back |
 | `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
 | `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
@@ -171,7 +172,13 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.way-in` | what a session shows sandbox: three streams, nothing of the host's environment, no socket and no process of the way in; the same lists taken in the VM do show them (the control) |
 | `enter.shell` | in a pseudo console: a login shell with the window's size, a new size, Ctrl-C (also in a flood of output), the exit code; the title and the clipboard are dropped, and `exec --raw` shows them (the control) |
 | `enter.shell.paste` | 200 kB at once arrive unchanged; a program that does not read them still ends with its window |
-| `enter.down` | `down` while a command runs in sandbox: the client ends with 125 and says why |
+| `enter.down` | `down` with an operation that Incus keeps from a closed window and a command in sandbox that ignores the signals: both VMs off by themselves in under 60 s; the client ends with 125 and says why |
+| `enter.ssh.sandbox`, `enter.ssh.trusted` | the `ssh` of the host with the configuration of `ssh-config --sandbox`: no question, in the container it names as `dev`, streams and exit code |
+| `enter.ssh.editor` | what VS Code does: a server started over one connection lives on after it and answers over the SOCKS port (`-D`) of the next |
+| `enter.ssh.refused` | a port of the zone to the host (`-R`), and root |
+| `enter.ssh.plain` | the machine's own `ssh` with the `ssh_config` it has for everybody: the check passes and it connects; the version is in the row |
+| `enter.ssh.person` | a person's `Host *` with `RemoteForward` and `SendEnv`: no connection, and both are named; with `Host * !sekimore-vm.*` it connects |
+| `enter.ssh.removed` | `ssh-config --remove` leaves no file |
 | `sync.refused` | the folder sync does not take the home folder, `~/.ssh` or the approvals |
 | `sync.start`, `sync.stop` | a new folder in the home folder and `/work` become the same, readable and writable in both zones; `status` has its line; after `--unset` nothing comes over |
 | `sync.both-ways` | changes, a rename and a delete arrive on the other side; the times of six changes |
@@ -322,7 +329,7 @@ python3 test/accept/ctl.py $W/home/run/zone.sock 120 'systemctl is-system-runnin
 target/release/sekimore-vm down
 ```
 
-The first command makes the images and starts nothing. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
+The first command makes the images and starts nothing. After a `git pull` it refuses when the zone's image has changed: a new one deletes everything in the zone (Issue #148). Take your work out, then `--reprovision`. Without `SEKIMORE_VM_CONFIG` the disks would grow to this Mac's defaults, and they do not shrink. `up` returns when the containers can be used. The gateway lets sandbox reach github.com, and trusted also api.github.com.
 
 ### On the self-hosted runner (`mac-accept` workflow)
 

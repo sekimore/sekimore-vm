@@ -13,7 +13,7 @@ fn vm_line(v: &VmStatus) -> String {
     if matches!(v.state, VmState::Running | VmState::Starting) {
         s.push_str(if v.ctl { "  ctl ok" } else { "  ctl -" });
     }
-    if let (VmState::Failed | VmState::Stopped, Some(e)) = (v.state, &v.error) {
+    if let Some(e) = &v.error {
         let _ = write!(s, "  {e}");
     }
     s.trim_end().to_string()
@@ -103,6 +103,16 @@ pub fn render(st: &Status, verbose: bool) -> String {
                 }
                 let _ = writeln!(out, "  /work up to {}", gib(s.work_mib));
             }
+        }
+    }
+    if let Some(s) = st.daemon.as_ref().map(|d| &d.signing) {
+        // off without a reason is how it is unless the person asks for it
+        if verbose || s.on || s.why.is_some() {
+            let _ = write!(out, "signing  {}", if s.on { "on" } else { "off" });
+            if let Some(w) = &s.why {
+                let _ = write!(out, "  {w}");
+            }
+            out.push('\n');
         }
     }
     for w in &st.wires {
@@ -300,6 +310,7 @@ mod tests {
                 version: "0.1.0".into(),
                 openvmm_commit: "22d0ffd".into(),
                 vmm: String::new(),
+                signing: Default::default(),
             }),
             vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],
@@ -311,8 +322,37 @@ mod tests {
         assert_eq!(
             out,
             "daemon pid 7  version 0.1.0  openvmm 22d0ffd\n\
-             gw    starting pid 1  ctl -\n  disk /d/gw/disk.raw\n  console /l/gw-com1.log\n\
+             gw    starting pid 1  ctl -\n  disk /d/gw/disk.raw\n  console /l/gw-com1.log\nsigning  off\n\
              wire a  waiting\n  vsock 1024  frames gw>zone 5 zone>gw 6  dropped 0 1  bad 0 0\n"
         );
+    }
+
+    #[test]
+    fn signing_shows_once_the_person_asked_for_it() {
+        let mut st = Status {
+            daemon: Some(sekimore_vm_api::DaemonInfo {
+                pid: 7,
+                version: "0.1.0".into(),
+                openvmm_commit: "22d0ffd".into(),
+                vmm: String::new(),
+                signing: Default::default(),
+            }),
+            folders: vec![],
+            vms: vec![],
+            wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
+        };
+        for (on, why, line) in [
+            (false, None, ""),
+            (false, Some("no key"), "signing  off  no key\n"),
+            (true, None, "signing  on\n"),
+            (true, Some("no agent"), "signing  on  no agent\n"),
+        ] {
+            let why = why.map(String::from);
+            st.daemon.as_mut().unwrap().signing = sekimore_vm_api::Signing { on, why };
+            assert_eq!(render(&st, false), line);
+        }
     }
 }

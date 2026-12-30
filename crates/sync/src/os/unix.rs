@@ -263,3 +263,7 @@ pub fn try_lock(f: &File) -> io::Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
+
+pub fn unlock(f: &File) -> io::Result<()> {
+    Ok(fs::flock(f, fs::FlockOperation::Unlock)?)
+}

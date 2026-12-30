@@ -29,8 +29,9 @@ pub const MAGIC: [u8; 4] = *b"SKVM";
 pub const PROTOCOL: u32 = 1;
 /// The kind of stream asked for: a command or a shell in a container.
 pub const KIND_EXEC: u8 = 1;
-/// The kind of stream asked for: the guest's half of the folder sync, for `/work`.
-pub const KIND_SYNC: u8 = 2;
+/// The kind of stream asked for: the guest's half of the folder sync, for `/work`. A number is
+/// given once; 3 is the API of the control channel, 4 is for the files of the gateway.
+pub const KIND_SYNC: u8 = 5;
 /// The whole request for it.
 pub const ASK_SYNC: [u8; 13] = [
     b'S',
@@ -552,6 +553,35 @@ mod tests {
                 "{} {n}",
                 t as char
             );
+        }
+    }
+
+    /// Read from the source: two branches that each take the next number merge without a conflict.
+    #[test]
+    fn no_two_kinds_have_the_same_number() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut kinds: Vec<(u8, String)> = Vec::new();
+        for f in std::fs::read_dir(src).unwrap() {
+            let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+            for l in text.lines() {
+                let Some((name, n)) = l.trim().strip_prefix("pub const KIND_").and_then(|l| {
+                    let (name, n) = l.split_once(": u8 = ")?;
+                    Some((name, n.strip_suffix(';')?.parse().unwrap()))
+                }) else {
+                    continue;
+                };
+                if let Some((_, other)) = kinds.iter().find(|(k, _)| *k == n) {
+                    panic!("KIND_{name} and KIND_{other} are both {n}");
+                }
+                kinds.push((n, name.to_owned()));
+            }
+        }
+        for (n, name) in [
+            (KIND_EXEC, "EXEC"),
+            (KIND_SYNC, "SYNC"),
+            (crate::signing::KIND_SIGNING, "SIGNING"),
+        ] {
+            assert!(kinds.contains(&(n, name.to_owned())), "{kinds:?}");
         }
     }
 

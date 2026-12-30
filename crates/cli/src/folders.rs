@@ -160,6 +160,14 @@ pub fn render(folders: &[FolderStatus], verbose: bool) -> String {
                 f.skipped.iter().map(|(p, w)| format!("{p}: {w}")),
                 f.skipped_count,
             );
+            let left = f.left_out.iter().map(|(name, n)| match n {
+                1 => name.clone(),
+                n => format!("{name} ({n})"),
+            });
+            let left: Vec<String> = left.collect();
+            if !left.is_empty() {
+                let _ = writeln!(out, "  never synced  {}", left.join(", "));
+            }
         }
     }
     out
@@ -452,6 +460,7 @@ mod tests {
             skipped_count: 2,
             conflicts: vec!["a.sync-conflict-1-host".into()],
             skipped: vec![("l".into(), "a link in the VM".into())],
+            left_out: vec![(".git".into(), 1), ("target".into(), 3)],
             host: "/h/shop".into(),
             history: 3 << 20,
             ..FolderStatus::default()
@@ -479,6 +488,7 @@ mod tests {
             "history 3 MiB\n",
             "  conflict  a.sync-conflict-1-host\n",
             "  not synced  l: a link in the VM\n  not synced  and 1 more\n",
+            "  never synced  .git, target (3)\n",
         ] {
             assert!(s.contains(want), "{want}: {s}");
         }

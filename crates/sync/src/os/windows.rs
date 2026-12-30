@@ -441,3 +441,8 @@ pub fn try_lock(f: &File) -> io::Result<bool> {
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
+
+#[allow(clippy::incompatible_msrv)] // as above
+pub fn unlock(f: &File) -> io::Result<()> {
+    f.unlock()
+}

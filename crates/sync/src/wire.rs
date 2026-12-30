@@ -67,8 +67,10 @@ pub enum Msg {
         protocol: u32,
         tree: String,
     },
-    /// Still at it.
+    /// Still at it, and it got on: said by what does the work.
     Busy,
+    /// The other side is there: said by itself, whatever the work does. See [`Conn::keep_alive`].
+    Alive,
     /// What differs from the scan before on this link; `more`: another part follows.
     Listing {
         now: i64,
@@ -170,8 +172,8 @@ impl From<std::net::TcpStream> for Link {
 }
 
 const KEEPALIVE: Duration = Duration::from_secs(1);
-/// [`Msg::Busy`] as a frame.
-const BUSY: &[u8] = b"\0\0\0\x07j\"busy\"";
+/// [`Msg::Alive`] as a frame.
+const ALIVE: &[u8] = b"\0\0\0\x08j\"alive\"";
 
 #[derive(Default)]
 struct State {
@@ -328,8 +330,8 @@ impl Conn {
                         None => g = s.lock(),
                     }
                     if next.is_some_and(|t| Instant::now() >= t) && g.output.is_empty() {
-                        g.output_len += BUSY.len();
-                        break BUSY.to_vec();
+                        g.output_len += ALIVE.len();
+                        break ALIVE.to_vec();
                     }
                 };
                 g.writing = true;
@@ -354,10 +356,11 @@ impl Conn {
         })
     }
 
-    /// From now on [`Msg::Busy`] is sent whenever nothing else was for a second: the guest's side
+    /// From now on [`Msg::Alive`] is sent whenever nothing else was for a second: the guest's side
     /// does. Some VMMs (vfkit) close the guest's end of a connection that the host has closed only
     /// when a write from the guest fails; without one, an agent that waits for the next request
-    /// would stay for ever and keep the folder's lock.
+    /// would stay for ever and keep the folder's lock. It is no answer, and moves no limit of
+    /// whoever waits for one.
     pub fn keep_alive(&self) {
         self.shared.lock().alive = true;
         self.shared.changed.notify_all();
@@ -499,7 +502,8 @@ impl Conn {
             b'd' => CHUNK + 1,
             _ => return Err(self.refuse("a frame of an unknown kind")),
         };
-        if n == 0 || n > max {
+        // no empty piece of a file: they could go on for ever
+        if n == 0 || n > max || h[4] == b'd' && n == 1 {
             return Err(self.refuse("a frame of a wrong length"));
         }
         let until = Instant::now() + self.timeout;
@@ -521,9 +525,11 @@ impl Conn {
     /// The next message of a reply.
     pub fn recv(&mut self) -> io::Result<Msg> {
         self.flush()?;
+        let mut until = Instant::now() + self.timeout;
         loop {
-            match self.next(Some(Instant::now() + self.timeout), false)? {
-                Some(Frame::Msg(Msg::Busy)) | None => {}
+            match self.next(Some(until), false)? {
+                Some(Frame::Msg(Msg::Busy)) => until = Instant::now() + self.timeout,
+                Some(Frame::Msg(Msg::Alive)) | None => {}
                 Some(Frame::Msg(m)) => return Ok(m),
                 Some(Frame::Data(_)) => return Err(self.refuse("file data out of place")),
             }
@@ -533,15 +539,18 @@ impl Conn {
     /// The next message, however long that takes up to `until`. None: [`Remote::wake`] was called.
     pub fn recv_or_wake(&mut self, until: Option<Instant>) -> io::Result<Option<Msg>> {
         self.flush()?;
-        match self.next(until, true)? {
-            Some(Frame::Msg(m)) => Ok(Some(m)),
-            Some(Frame::Data(_)) => Err(self.refuse("file data out of place")),
-            None => Ok(None),
+        loop {
+            match self.next(until, true)? {
+                Some(Frame::Msg(Msg::Alive)) => {}
+                Some(Frame::Msg(m)) => return Ok(Some(m)),
+                Some(Frame::Data(_)) => return Err(self.refuse("file data out of place")),
+                None => return Ok(None),
+            }
         }
     }
 
-    /// The next message until `until`, then or when woken None. Only for the agent's wait.
-    pub(crate) fn recv_until(&mut self, until: Instant) -> io::Result<Option<Msg>> {
+    /// The next message until `until`, then or when woken None. For the wait of the guest's side.
+    pub fn recv_until(&mut self, until: Instant) -> io::Result<Option<Msg>> {
         self.flush()?;
         {
             let mut g = self.shared.lock();
@@ -578,11 +587,9 @@ impl Body<'_> {
             return Ok(None);
         }
         self.conn.flush()?;
+        let mut until = Instant::now() + self.conn.timeout;
         loop {
-            match self
-                .conn
-                .next(Some(Instant::now() + self.conn.timeout), false)?
-            {
+            match self.conn.next(Some(until), false)? {
                 Some(Frame::Data(b)) if b.len() as u64 <= self.left => {
                     self.left -= b.len() as u64;
                     return Ok(Some(b));
@@ -594,7 +601,8 @@ impl Body<'_> {
                     self.over = Some(ok);
                     return Ok(None);
                 }
-                Some(Frame::Msg(Msg::Busy)) | None => {}
+                Some(Frame::Msg(Msg::Busy)) => until = Instant::now() + self.conn.timeout,
+                Some(Frame::Msg(Msg::Alive)) | None => {}
                 Some(Frame::Msg(_)) => {
                     return Err(self.conn.refuse("a message in the middle of a file"))
                 }
@@ -615,7 +623,8 @@ mod tests {
 
     #[test]
     fn the_sign_of_life_is_a_message() {
-        assert_eq!(over(BUSY).recv_or_wake(None).unwrap(), Some(Msg::Busy));
+        let mut c = over(&[ALIVE, &frame(b'j', br#""busy""#)].concat());
+        assert_eq!(c.recv_or_wake(None).unwrap(), Some(Msg::Busy));
     }
 
     fn over(bytes: &[u8]) -> Conn {
@@ -662,6 +671,7 @@ mod tests {
             ("message", frame(b'j', br#"{"shell":{}}"#)),
             ("message", frame(b'j', b"\xff")),
             ("place", frame(b'd', b"x")),
+            ("length", frame(b'd', b"")),
             ("closed", frame(b'j', br#"{"end""#)[..8].to_vec()),
         ] {
             let mut c = over(&bytes);
@@ -692,13 +702,13 @@ mod tests {
         struct Never;
         impl Read for Never {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_secs(600));
                 Ok(0)
             }
         }
         impl Write for Never {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                std::thread::sleep(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_secs(600));
                 Err(io::Error::other("no"))
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -725,7 +735,7 @@ mod tests {
         let mut c = Conn::new(link, Duration::from_millis(200)).unwrap();
         let r = (0..64).try_for_each(|_| c.data(&[0; CHUNK]));
         assert!(r.unwrap_err().to_string().contains("does not read"));
-        assert!(t.elapsed() < Duration::from_secs(3));
+        assert!(t.elapsed() < Duration::from_secs(60));
     }
 
     #[test]

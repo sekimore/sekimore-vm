@@ -554,6 +554,7 @@ impl Run {
             conflict_count: s.conflict_count,
             skipped: s.skipped,
             skipped_count: s.skipped_count,
+            left_out: s.left_out,
             history: s.history,
             last_sync: s.last_sync,
             ..at

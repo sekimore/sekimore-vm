@@ -10,8 +10,9 @@ use unicode_normalization::UnicodeNormalization;
 pub const PATH_MAX: usize = 1000;
 /// Our own files while they are being written or replaced. Never synced, on either side.
 pub const TMP_PREFIX: &str = ".sekimore-sync-";
-/// Never synced, on either side, at any depth, however it is spelled: repositories, whose settings
-/// and hooks make the host's own tools run commands, and what builds make.
+/// Never synced, on either side, at any depth, however it is spelled: repositories of the kinds
+/// whose settings and hooks make the host's own tools run commands, and what builds make. A
+/// Subversion working copy has neither and is synced.
 pub const DEFAULT_EXCLUDE: [&str; 8] = [
     ".git",
     ".hg",
