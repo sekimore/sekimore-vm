@@ -320,9 +320,9 @@ check_disk() {
   row work.grow $? "/work raised by 64 MiB while both run: $a -> $b MiB in $S and $T, still nosuid,nodev; by 1 TiB refused ($o2)" "sizes $a -> $b -> $c; $o (exit $r); by 1 TiB: $o2 (exit $r2)"
   # work-grow.sh stopped between its two halves, the file already larger: by a resize2fs that kills it
   w=/var/lib/sekivm/work.img; wm() { echo $(($(stat -c %s $w) / 1048576)); }
-  mkdir -p /run/sekivm-half; printf '#!/bin/sh\nkill -9 $PPID\n' > /run/sekivm-half/resize2fs; chmod +x /run/sekivm-half/resize2fs
-  f0=$(wm); a=$(z $S); PATH=/run/sekivm-half:$PATH $g 128 >/dev/null 2>&1; r=$?; f1=$(wm); b=$(z $S); o=$($g 64 2>&1); r2=$?; f2=$(wm); c=$(z $S)
-  rm -rf /run/sekivm-half
+  mkdir -p /var/tmp/sekivm-half; printf '#!/bin/sh\nkill -9 $PPID\n' > /var/tmp/sekivm-half/resize2fs; chmod +x /var/tmp/sekivm-half/resize2fs
+  f0=$(wm); a=$(z $S); PATH=/var/tmp/sekivm-half:$PATH $g 128 >/dev/null 2>&1; r=$?; f1=$(wm); b=$(z $S); o=$($g 64 2>&1); r2=$?; f2=$(wm); c=$(z $S)
+  rm -rf /var/tmp/sekivm-half
   [ $r = 137 ] && [ "$f1" = $((f0 + 128)) ] && [ "$b" = "$a" ] && [ $r2 = 0 ] && [ "$f2" = $((f0 + 64)) ] && [ "$c" -gt "$b" ] && [ "$c" -le $((b + 64)) ]
   row work.grow.interrupted $? "a run for 128 MiB killed half way (file $f0 -> $f1 MiB, /work still $b); the next, for 64, adds 64: file $f2 MiB, /work $c" "killed: exit $r (want 137), file $f0 -> $f1, /work $a -> $b; then 64 MiB more: exit $r2, file $f2 (want $((f0 + 64))), /work $c: $o"
   res vm.disk INFO "$(/usr/local/lib/sekivm/disk-room.sh 2>&1 | one); $(df -h / | awk 'NR == 2 { print $3 " used of " $2 }')"
@@ -462,17 +462,24 @@ except OSError as e: print(n, "small files, then:", e.strerror)' </dev/null 2>&1
 # io_uring from AF_VSOCK. Each case takes a mistake by the VM's root, made here on purpose
 check_unconfined() {
   raw=$(incus config get $S raw.lxc); was=$(eth0_is $S); tp=$(cpid $T)
-  # back: with the configuration as it was the same container starts: the control
-  back() { incus config set $S raw.lxc="$raw" </dev/null; is_stopped $S || stop_ct $S; incus start $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S && [ "$(eth0_is $S)" = "$was" ]; }
+  # back: with the configuration as it was the same container starts: the control. After a start that
+  # failed, Incus still cleans up behind it for a moment, and refuses changes and starts: again then
+  again() {
+    tries=
+    for _ in 1 2 3 4 5; do be=$(incus config set $S raw.lxc="$raw" </dev/null 2>&1 && incus start $S </dev/null 2>&1) && break; tries="$tries $(echo "$be" | head -n 1 | cut -c1-160);"; sleep 2; done
+    wait_for 60 reaches $S && [ "$(eth0_is $S)" = "$was" ]
+  }
+  back() { is_stopped $S || stop_ct $S; again; }
   # refused <step> <what> <pattern of the reason> <back>: the start must fail, for that reason, at once
   refused() {
     t0=$(date +%s); sleep 1
     e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?; l=$(hook_said "$t0")
+    j=0
     # shellcheck disable=SC2053 # a pattern
-    j=0; [ $r != 0 ] && [ $st = 0 ] && [[ $l == $3 ]] && j=1
+    [ $r != 0 ] && [ $st = 0 ] && [[ $l == $3 ]] && j=1
     $4; b=$?
     [ $j = 1 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
-    row "$1" $? "$2: incus start fails (exit $r) and $S stays stopped: $l; as it was before, it starts and is on its wire (control)" "$2: incus start exit $r (want not 0), stopped: $st (0: yes), the hook: '${l:-nothing}' (want $3); $(echo "$e" | tail -n 1 | cut -c1-160); as before: $b (0: runs on its wire), eth0 '$(eth0_is $S)'; $T init $tp -> $(cpid $T)"
+    row "$1" $? "$2: incus start fails (exit $r) and $S stays stopped: $l; as it was before, it starts and is on its wire (control)${tries:+; right after it, refused:$tries}" "$2: incus start exit $r (want not 0), stopped: $st (0: yes), the hook: '${l:-nothing}' (want $3); $(echo "$e" | tail -n 1 | cut -c1-160); as before: $b (0: runs on its wire), refused on the way:${tries:- nothing}, eth0 '$(eth0_is $S)'; $T init $tp -> $(cpid $T)"
   }
   # LXC's own "unconfined", after Incus's profile
   stop_ct $S; incus config set $S raw.lxc="$raw
@@ -486,7 +493,7 @@ lxc.seccomp.profile =" </dev/null
   printf '[Service]\nEnvironment=INCUS_SECURITY_APPARMOR=false\n' > /run/systemd/system/incus.service.d/sekivm-test.conf
   inc() { systemctl daemon-reload; systemctl reset-failed incus.service; systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5; }
   inc
-  back_aa() { rm -f /run/systemd/system/incus.service.d/sekivm-test.conf; inc; incus start $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S && [ "$(eth0_is $S)" = "$was" ]; }
+  back_aa() { rm -f /run/systemd/system/incus.service.d/sekivm-test.conf; inc; again; }
   n=$(grep -c "^incus-${S}_<" /sys/kernel/security/apparmor/profiles)
   refused restart.no-profile "incusd without AppArmor, $n profiles of $S loaded" "*AppArmor profile is 'unconfined'*" back_aa
 
