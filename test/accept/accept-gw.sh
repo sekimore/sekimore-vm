@@ -67,6 +67,8 @@ WA="python3 $GUEST/wire-attack.py"   # in the gw VM; the zone's side is zone.sh 
 . "$HERE/boot.sh"
 # shellcheck source=SCRIPTDIR/deny.sh
 . "$HERE/deny.sh"
+# shellcheck source=SCRIPTDIR/by-hand.sh
+. "$HERE/by-hand.sh"
 
 now() { "$PY" -c 'import time; print("%.3f" % time.time())'; }
 calc() { awk "BEGIN { printf \"%.${2:-1}f\", $1 }"; }
@@ -587,4 +589,5 @@ _l=$(wait_gone 30 $_b)
 row down "$(verdict_of $?)" "down exit $_c; $_n processes before (daemon, guards, vfkit, gvproxy), left: ${_l:-none}"
 _l=$(boot_copies)
 [ -z "$_l" ]; row gw.boot.copies.gone "$(verdict_of $?)" "after down no copy of a kernel or initrd is left in exe/: ${_l:-none}"
+by_hand_rows
 finish 0

@@ -263,6 +263,7 @@ The rows are slice 2's, by the same names. What differs:
 | `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
 | `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
 | `zones.deny.host`, `zones.deny.lan` | not on Windows yet. From sandbox through the gateway, by address and under the allowed name: nothing arrives at a listener on this Mac's LAN address, and the LAN's gateway does not answer; the gw VM itself reaches both (the control) |
+| `by-hand.images-only`, `by-hand.readme` | the commands below, taken from this file and run in a new shell: `--images-only` and each other one exits 0, sandbox reaches github.com, and nothing is left running |
 | `cleanup.down` | only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks |
 
 To start the two VMs by hand from those disks:
@@ -271,13 +272,13 @@ To start the two VMs by hand from those disks:
 bash test/accept/accept-gw.sh --images-only
 W=~/.sekimore-vm-accept
 export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
-export SEKIMORE_VM_GVPROXY=$(ls $W/bin/gvproxy-v*)
+export SEKIMORE_VM_GVPROXY=$(ls -t $W/bin/gvproxy-v* | head -n 1)
 target/release/sekimore-vm up
-python3 test/accept/ctl.py $W/home/run/zone.sock 60 'incus exec sandbox -- curl -sSI https://github.com/'
+python3 test/accept/ctl.py $W/home/run/zone.sock 120 'systemctl is-system-running --wait; incus exec sandbox -- curl -sSI --retry 20 --retry-delay 1 --retry-all-errors https://github.com/'
 target/release/sekimore-vm down
 ```
 
-The gateway lets sandbox reach github.com, and trusted also api.github.com.
+The first command makes the images and starts nothing. `up` returns when both VMs answer; the containers start a little later, which the wait in the next command is for. The gateway lets sandbox reach github.com, and trusted also api.github.com.
 
 ### On the self-hosted runner (`mac-accept` workflow)
 
