@@ -101,6 +101,8 @@ cpus = 6
 disk = "150G"         # its root, home and nested containers
 ```
 
+- `up` returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
+  VMs keep running.
 - They count from the zone VM's next start (`down`, then `up`). An existing disk grows, nothing in it is lost.
 - A disk does not shrink: `up` refuses a smaller one and starts nothing.
 - The disk is a sparse file and takes space only as it fills. When the computer itself has little left,

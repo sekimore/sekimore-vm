@@ -69,7 +69,7 @@ for vm in $VMS; do
   mkdir -p "$d"
   _was=1500; [ -f "$d/wire-mtu.txt" ] && _was=$(cat "$d/wire-mtu.txt")
   if [ "$REPROVISION" = 1 ] || [ "$_was" != "$WIRE_MTU" ] || [ ! -f "$d/provisioned.ok" ] || [ ! -f "$d/disk.raw" ]; then
-    rm -f "$d/provisioned.ok" "$d/disk.raw" "$d/efi-vars" "$d/seed.iso"
+    rm -f "$d/provisioned.ok" "$d/disk.raw" "$d/efi-vars" "$d/seed.iso" "$d/sizes.json"
     echo "$WIRE_MTU" > "$d/wire-mtu.txt"
     new_disk "$vm" "$DISK_GB" "$(vm_wires "$vm")"
     TODO="$TODO $vm"

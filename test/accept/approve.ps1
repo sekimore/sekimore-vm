@@ -5,9 +5,11 @@
 $ApDir = Join-Path $Work 'approve'
 New-Item -ItemType Directory -Force $ApDir | Out-Null
 $ApFile = Join-Path $ApDir 'config.yml'
-# not the settings of the person whose machine this is
+# settings of its own, with the sizes the disks have
 $ApOldConfig = $env:SEKIMORE_VM_CONFIG
 $env:SEKIMORE_VM_CONFIG = Join-Path $ApDir 'settings.toml'
+$ApSmall = [IO.File]::ReadAllText((Join-Path $Here 'small.toml'))
+[IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, $ApSmall, $Utf8)
 
 # the whole version, as the command that is printed has it; status shows its first 12 digits
 function Ap-Id([string]$out) { if ($out -match '--id ([0-9a-f]{64})(\s|$)') { return $Matches[1] }; return 'none' }
@@ -31,29 +33,32 @@ function Ap-Acl([string]$path, [bool]$own) {
   if ($rules.Count -gt 0 -and $others.Count -eq 0 -and (-not $own -or $acl.AreAccessRulesProtected)) { return 'ok' }
   return "$path`: $(($rules | ForEach-Object { "$($_.IdentityReference) $($_.FileSystemRights)" }) -join ', '); protected $($acl.AreAccessRulesProtected)"
 }
-# what each zone gets: the allowed host, the host of trusted only, the denied one
-function Ap-Dns {
-  $s = @()
-  foreach ($zone in @(@('sandbox', $GA), @('trusted', $GB))) {
-    foreach ($name in @($AllowHost, $TrustedOnlyHost, $DeniedHost)) {
-      $a = Zn "dns $($zone[1]) $name" 30
-      $s += "$($zone[0]) $name $(if ($a -match '^ok rcode=0 answers=\d') { 'yes' } elseif ($a -match '^ok rcode=3') { 'no' } else { 'closed' })"
-    }
-  }
-  return $s -join ', '
+# what each zone gets of the allowed host, the host of trusted only and the denied one, by DNS and by
+# https; at the same moment the wires and the gw VM itself work, or "closed" would prove nothing
+function Ap-Net {
+  return "$(Zn "net $AllowHost $TrustedOnlyHost $DeniedHost $ip $ip2" 60), $((Ex 'gw' "bash $Guest/gw.sh direct $AllowHost" 30).Out)"
 }
 function Ap-Want([string]$allow, [string]$only, [string]$onlyTrusted, [string]$denied) {
-  return "sandbox $AllowHost $allow, sandbox $TrustedOnlyHost $only, sandbox $DeniedHost $denied, trusted $AllowHost $allow, trusted $TrustedOnlyHost $onlyTrusted, trusted $DeniedHost $denied"
+  return "sandbox $AllowHost $allow, sandbox $TrustedOnlyHost $only, sandbox $DeniedHost $denied, trusted $AllowHost $allow, trusted $TrustedOnlyHost $onlyTrusted, trusted $DeniedHost $denied, wires ok, gw VM ok"
 }
+$ApNone = Ap-Want 'closed' 'closed' 'closed' 'closed'
+function Zone-Now { return [double]::Parse((Ex 'zone' 'date +%s.%N' 10).Out.Trim(), [Globalization.CultureInfo]::InvariantCulture) }
+# seconds from $t0 (the zone VM's clock) until the connection was cut, or -1 and why not
+function Ap-Cut([string]$kept, [double]$t0) {
+  if ($kept -match '^open .* cut ([0-9.]+) ') { return [Math]::Round([double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) - $t0, 1) }
+  if ($kept -match '^open ') { return 'open' }
+  return "never open: $kept"
+}
+function Ap-Soon($cut, [double]$took) { return $cut -is [double] -and $cut -ge 0 -and $cut -le $took + 2 }
 
 $null = Ex 'gw' 'cp -p /etc/sekimore-gw/gateway.yml /etc/sekimore-gw/gateway.yml.accept'
 try {
   $yml = "name: accept`nallow_domains:`n  - $AllowHost`ntrusted:`n  add: [$TrustedOnlyHost]`n"
   [IO.File]::WriteAllText($ApFile, $yml, $Utf8)
-  $was = Ap-Dns
+  $was = Ap-Net
   $r = Svm @('approve', 'accept', '--file', $ApFile)
   $id = Ap-Id $r.Out
-  $dns = Ap-Dns
+  $dns = Ap-Net
   $ok = $r.Code -eq 1 -and $r.Out -match 'both zones +allow_domains +\S+ +\(line 3\)' -and $r.Out -match 'trusted +trusted\.add' -and $r.Out -match 'not supported yet' -and $r.Out -match 'now +sandbox open by the image' -and $r.Out -match '\nopens \d+ \(wildcards 0\)' -and $id -ne 'none' -and $dns -eq $was
   Row 'rules.look' $(if ($ok) { 'PASS' } else { 'FAIL' }) "without a terminal: exit $($r.Code), the changes and the version ($id) are shown, the zones get what they got before: $dns; $($r.Out)"
 
@@ -66,41 +71,63 @@ try {
   $t0 = Get-Date
   $r = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
   $secs = ((Get-Date) - $t0).TotalSeconds
-  $dns = Ap-Dns
-  $h = Zn "https $SB $AllowHost $ip" 30
+  $dns = Ap-Net
   $inForce = Ap-Force $short
-  $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no') -and $h -match '^ok [23]\d\d'
-  Row 'rules.approve' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("in force {0:N1}s later: {1}; sandbox https {2}; exit {3}" -f $secs, $dns, $h, $r.Code)
+  $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
+  Row 'rules.approve' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("in force {0:N1}s later: {1}; exit {2}" -f $secs, $dns, $r.Code)
+
+  # connections that are open when the rules change: one per zone, trusted's own host, and one from
+  # the gw VM itself to the same server, which nobody closes
+  $null = Ex 'gw' "bash $Guest/gw.sh keep $AllowHost" 20
+  $null = Zn "keep $SB s $AllowHost $ip"; $null = Zn "keep $TR t $AllowHost $ip"; $null = Zn "keep $TR own $TrustedOnlyHost $ip2"
+  Start-Sleep -Seconds 4
+  [IO.File]::WriteAllText($ApFile, "name: accept`nallow_domains:`n  - $AllowHost`n", $Utf8)
+  $id2 = Ap-Id (Svm @('approve', 'accept', '--file', $ApFile)).Out
+  $t0 = Zone-Now; $r = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id2); $took = (Zone-Now) - $t0
+  Start-Sleep -Seconds 4
+  $k1 = Ap-Cut (Zn "kept $TR own") $t0; $k2 = Ap-Cut (Zn "kept $SB s") $t0; $k3 = Ap-Cut (Zn "kept $TR t") $t0
+  $ok = $r.Code -eq 0 -and (Ap-Soon $k1 $took) -and $k2 -eq 'open' -and $k3 -eq 'open'
+  Row 'rules.open.taken-away' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("an approval takes $TrustedOnlyHost away while trusted has a connection to it: cut after {0}s (approve took {1:N1}s, exit {2}); those to $AllowHost, still allowed: sandbox {3}, trusted {4}" -f $k1, $took, $r.Code, $k2, $k3)
+  $t0 = Zone-Now; $r = Svm @('approve', 'accept', '--withdraw'); $took = (Zone-Now) - $t0
+  Start-Sleep -Seconds 4
+  $s1 = Zn "kept $SB s"
+  $k2 = Ap-Cut $s1 $t0; $k3 = Ap-Cut (Zn "kept $TR t") $t0; $kg = Ap-Cut (Ex 'gw' "bash $Guest/gw.sh kept -" 20).Out 0
+  $ok = $r.Code -eq 0 -and (Ap-Soon $k2 $took) -and (Ap-Soon $k3 $took) -and $kg -eq 'open'
+  Row 'rules.open.withdraw' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("a withdrawal while both zones have a connection to $AllowHost`: sandbox cut after {0}s, trusted after {1}s (withdraw took {2:N1}s, exit {3}); the gw VM's own to the same host: {4}; sandbox's: {5}" -f $k2, $k3, $took, $r.Code, $kg, $s1)
+  $null = Ex 'gw' "bash $Guest/gw.sh unkeep -" 20
+  foreach ($x in "$SB s", "$TR t", "$TR own") { $null = Zn "unkeep $x" }
+  [IO.File]::WriteAllText($ApFile, $yml, $Utf8)
+  $null = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
 
   [IO.File]::WriteAllText($ApFile, $yml.Replace("  - $AllowHost", "  - $AllowHost`n  - $DeniedHost"), $Utf8)
   $r = Svm @('status')
-  $dns = Ap-Dns
+  $dns = Ap-Net
   $ok = $r.Out -match $inForce -and $r.Out -match 'waits for you: sekimore-vm approve accept' -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.request' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the project's file now asks for $DeniedHost, nobody approved it: $dns; status: $($r.Out)"
 
   $r = Svm @('restart', 'gw')
-  $dns = Ap-Dns
+  $dns = Ap-Net
   $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.restart-gw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "after restart gw the approved version is in force again, nobody asked: exit $($r.Code), $dns"
 
   $null = Ex 'gw' 'systemctl kill -s KILL sekimore-gw; sleep 3; systemctl start sekimore-gw' 40
   $s1 = Svm @('status')
-  $dns = Ap-Dns
+  $dns = Ap-Net
   $r = Svm @('up')
-  $dns2 = Ap-Dns
-  $ok = $s1.Out -match "closed; accept $short is approved, not in force: run up" -and $dns -notmatch ' yes' -and $r.Code -eq 0 -and $r.Out -match $inForce -and $dns2 -eq (Ap-Want 'yes' 'no' 'yes' 'no')
+  $dns2 = Ap-Net
+  $ok = $s1.Out -match "closed; accept $short is approved, not in force: run up" -and $dns -eq $ApNone -and $r.Code -eq 0 -and $r.Out -match $inForce -and $dns2 -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.gateway-crash' $(if ($ok) { 'PASS' } else { 'FAIL' }) "after the gateway was killed the zones are closed and status says so: $dns; after up: $dns2"
 
   # an entry of the person's ceiling is gone while the gateway runs on with the rules of then
   [IO.File]::WriteAllText($ApFile, $yml, $Utf8)
-  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, "[ceiling]`ndeny_domains = [`"$DeniedHost`"]`n", $Utf8)
+  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, "$ApSmall`n[ceiling]`ndeny_domains = [`"$DeniedHost`"]`n", $Utf8)
   $r0 = Svm @('approve', 'accept', '--id', $id)
-  [IO.File]::Delete($env:SEKIMORE_VM_CONFIG)
+  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, $ApSmall, $Utf8)
   $r = Svm @('up')
   $t = Ap-Tenants
   $s1 = Svm @('status')
   $r2 = Svm @('approve', 'accept', '--id', $id)
-  $dns = Ap-Dns
+  $dns = Ap-Net
   $ok = $r0.Code -eq 0 -and $r.Code -eq 1 -and $r.Out -match 'closed both zones' -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $s1.Out -match 'not in force: sekimore-vm approve accept' -and $r2.Code -eq 0 -and $r2.Out -match "opens the approved version $short again" -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.ceiling-gone' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the ceiling is gone: up exits $($r.Code), $t; status: $($s1.Out); approved again: exit $($r2.Code), $dns"
 
@@ -113,12 +140,12 @@ try {
   $null = Ex 'gw' 'mv /run/sekimore-gw/api.sock /run/sekimore-gw/api.sock.away'
   $r = Svm @('approve', 'accept', '--withdraw')
   $null = Ex 'gw' 'mv /run/sekimore-gw/api.sock.away /run/sekimore-gw/api.sock'
-  $dns = Ap-Dns
+  $dns = Ap-Net
   $s1 = Svm @('status')
   $u = Svm @('up')
   $t = Ap-Tenants
-  $dns2 = Ap-Dns
-  $ok = $r.Code -eq 1 -and $r.Out -match 'but not closed' -and $dns -match ' yes' -and $s1.Out -match "sandbox +accept $short is still in force, and not approved" -and $u.Code -eq 0 -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns2 -notmatch ' yes'
+  $dns2 = Ap-Net
+  $ok = $r.Code -eq 1 -and $r.Out -match 'but not closed' -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no') -and $s1.Out -match "sandbox +accept $short is still in force, and not approved" -and $u.Code -eq 0 -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns2 -eq $ApNone
   Row 'rules.withdraw-failed' $(if ($ok) { 'PASS' } else { 'FAIL' }) "a withdrawal that does not reach the gateway: exit $($r.Code), $($r.Out); status: $($s1.Out); up closes: exit $($u.Code), $t, $dns2"
 
   # over 200 KB: many commands of the control channel. The last line counts, so all of it got there
@@ -131,15 +158,15 @@ try {
   $t0 = Get-Date
   $r2 = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
   $secs = ((Get-Date) - $t0).TotalSeconds
-  $dns = Ap-Dns
+  $dns = Ap-Net
   $ok = $r.Out -match '\(line 2103\)' -and $r2.Code -eq 0 -and $r2.Out -match (Ap-Force $short) -and $dns -eq (Ap-Want 'yes' 'no' 'no' 'yes')
   Row 'rules.large' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("a file of {0} bytes in force {1:N1}s later: exit {2}, {3}; {4}" -f $big.Length, $secs, $r2.Code, $dns, $r2.Out)
 
   $r = Svm @('approve', 'accept', '--withdraw')
   $s1 = Svm @('status')
   $t = Ap-Tenants
-  $dns = Ap-Dns
-  $ok = $r.Code -eq 0 -and $r.Out -match 'both zones are closed' -and $s1.Out -match 'rules  nothing approved$' -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns -notmatch ' yes'
+  $dns = Ap-Net
+  $ok = $r.Code -eq 0 -and $r.Out -match 'both zones are closed' -and $s1.Out -match 'rules  nothing approved$' -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns -eq $ApNone
   Row 'rules.withdraw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "withdrawn: $($r.Out); the gateway: $t; status: $($s1.Out); $dns"
 } finally {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'

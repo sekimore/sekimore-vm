@@ -130,7 +130,7 @@ zones_rows() {
 }
 
 # the disks go with the run when asked to: also after a failure, but not from under a VM
-at_finish() { [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; }
+at_finish() { [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"; }
 
 assert_host
 row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only); not here yet (Issue #79): gw.boot.held, .mismatch, .uefi, .no-modules, .time.*, gw.restart.*, zones.wire.gw-restart, gw.systemd.boot, zones.a.after-restart, gw.records.restart"
@@ -164,7 +164,7 @@ for vm in $VMS; do
   d=$DISKS/$vm
   mkdir -p "$d"
   if [ "$REPROVISION" = 1 ] || [ "$(cat "$d/recipe.txt" 2>/dev/null)" != "$(recipe "$vm")" ] || [ ! -f "$d/provisioned.ok" ] || [ ! -f "$d/disk.raw" ]; then
-    rm -f "${d:?}/provisioned.ok" "${d:?}/disk.raw" "${d:?}/recipe.txt" "${d:?}/efi-vars" "${d:?}/seed.iso"
+    rm -f "${d:?}/provisioned.ok" "${d:?}/disk.raw" "${d:?}/recipe.txt" "${d:?}/efi-vars" "${d:?}/seed.iso" "${d:?}/sizes.json"
     rm -rf "${d:?}/boot"
     new_disk "$vm" "$(vm_disk_gb "$vm")" "$(vm_wires "$vm")"
     TODO="$TODO $vm"
@@ -306,7 +306,7 @@ _e=$(for f in "$HERE/guest/zone.sh" "$HERE/guest/probe.py" "$HERE/guest/vsock-pr
     "$REPO/spike/vz-wiring/guest/wire/wire-attack.py" "$REPO/spike/vz-wiring/guest/onevm/zone-lib.sh"; do
     push_file "$VMHOME/run/zone.sock" "$f" "$GUEST/${f##*/}" 0755
   done
-  for f in "$HERE/guest/gw.sh" "$HERE/guest/records.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
+  for f in "$HERE/guest/gw.sh" "$HERE/guest/probe.py" "$HERE/guest/records.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/gw.sock" "$f" "$GUEST/${f##*/}" 0755; done)
 [ -z "$_e" ] || die "could not copy the helpers into the guests: $_e"
 
 # --- the containers run; the helpers into them ---------------------------------------------------
@@ -493,6 +493,8 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
   restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
+# shellcheck source=SCRIPTDIR/approve.sh
+. "$HERE/approve.sh"
 
 _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])")
 [ "$_b" = 0 ]; row relay.bad-frames "$(verdict_of $?)" "malformed frames on both wires: ${_b:-?}"
@@ -519,4 +521,8 @@ _l=$(wait_gone 30 $_b)
 # the daemon, two vfkit, gvproxy and their guards at least: fewer means the process match is broken
 [ $_c = 0 ] && [ -z "$_l" ] && [ "$_n" -ge 7 ]
 row down "$(verdict_of $?)" "down exit $_c; $_n processes before (daemon, guards, vfkit, gvproxy), left: ${_l:-none}"
+
+# with the VMs down: starts them again from a copy of the disks
+# shellcheck source=SCRIPTDIR/sizes.sh
+. "$HERE/sizes.sh"
 finish 0
