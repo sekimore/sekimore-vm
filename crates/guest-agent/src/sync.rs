@@ -70,7 +70,7 @@ pub fn run(conn: &UnixStream, command: &[String]) {
             .spawn()
     });
     match child {
-        // it says nothing before the host has, and the host waits for this
+        // it writes nothing before the host has, and the host waits for this
         Some(Ok(mut c)) => {
             let _ = ToHost::Started.write(&mut &*conn);
             match c.wait() {

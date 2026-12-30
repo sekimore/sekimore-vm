@@ -266,6 +266,9 @@ init_kit() {
 
   # --- the runtime's environment ------------------------------------------------------------------
   export SEKIMORE_VM_HOME=$VMHOME SEKIMORE_VM_DISKS=$DISKS SEKIMORE_VM_VFKIT=$VFKIT SEKIMORE_VM_GVPROXY=$GVPROXY
+  # not the settings of the person whose Mac this is: their folders would be synced with this VM
+  export SEKIMORE_VM_CONFIG=$WORK/settings.toml
+  : > "$SEKIMORE_VM_CONFIG"
   "$SVM" down >/dev/null 2>&1   # a daemon left by an earlier run of this script
 }
 

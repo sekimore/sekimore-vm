@@ -82,6 +82,7 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 . (Join-Path $PSScriptRoot 'boot.ps1')
 . (Join-Path $PSScriptRoot 'records.ps1')
 . (Join-Path $PSScriptRoot 'enter.ps1')
+. (Join-Path $PSScriptRoot 'sync.ps1')
 
 # a file's bytes, with CRLF turned into LF (a Windows checkout may have CRLF)
 function Lf-Bytes([string]$path) {
@@ -212,6 +213,9 @@ try {
   $env:SEKIMORE_VM_DISKS = $Disks
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
+  # not the settings of the person whose machine this is: their folders would be synced with this VM
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Work 'settings.toml'
+  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, '')
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run
 
   # --- disks: the seed method, then each image's second stage in the same provisioning boot -------
@@ -224,7 +228,7 @@ try {
     # the guest provisioning (the forwarder units the image builds on) and the image stage
     $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
     if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256) $(Sha256-Hex (Lf-Bytes (Join-Path $Repo 'image\gw\boot.sh')))" }
-    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk) $(Agent-Hash)" }
+    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk) $(Agent-Hash) $(Sync-Hash)" }
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
@@ -280,6 +284,7 @@ try {
               if (-not $e) { $e = Push-File $sock (Join-Path $Repo 'image\gw\boot.sh') '/opt/sekivm/image/boot.sh' '0755' }
             }
             if (-not $e -and $n -eq 'zone') { $e = Push-Agent $sock }
+            if (-not $e -and $n -eq 'zone') { $e = Push-Sync $sock }
             $s = if (-not $e) { Exec-Guest $sock 'systemd-run --quiet --collect --unit=sekivm-image bash /opt/sekivm/image/provision.sh' 20 } else { $null }
             if ($e -or $s.Code -ne 0) { Row "$n.image" 'FAIL' "could not start the image stage: $e $(if ($s) { $s.Out })"; $failed = $n; break }
           } else {
@@ -568,6 +573,7 @@ try {
 
   Boot-Rows
   Enter-Rows
+  Sync-Rows
 
   # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
   Rows-File 'kernel.ps1'

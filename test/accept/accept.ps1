@@ -87,6 +87,9 @@ try {
   $env:SEKIMORE_VM_DISKS = $Disks
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
+  # not the settings of the person whose machine this is: their folders would be synced with this VM
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Work 'settings.toml'
+  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, '')
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run of this script
 
   # --- disks: the spike's seed method (sparse copy, cloud-init seed, one provisioning boot) -------

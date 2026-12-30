@@ -164,6 +164,13 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.shell` | in a pseudo console: a login shell with the window's size, a new size, Ctrl-C (also in a flood of output), the exit code; the title and the clipboard are dropped, and `exec --raw` shows them (the control) |
 | `enter.shell.paste` | 200 kB at once arrive unchanged; a program that does not read them still ends with its window |
 | `enter.down` | `down` while a command runs in sandbox: the client ends with 125 and says why |
+| `sync.refused` | the folder sync does not take the home folder, `~/.ssh` or the approvals |
+| `sync.start`, `sync.stop` | a new folder in the home folder and `/work` become the same, readable and writable in both zones; `status` has its line; after `--unset` nothing comes over |
+| `sync.both-ways` | changes, a rename and a delete arrive on the other side; the times of six changes |
+| `sync.conflict` | changed on both sides: the zone's version has the name, the person's is next to it, and `status` counts and names it |
+| `sync.hostile` | links to a folder outside, a directory swapped for one, a pipe, `.git`, device, stream and short names: none is on the host, nothing outside changed, and `status` counts them |
+| `sync.question` | the zone deletes 300 files: none goes before an answer; `restore` brings them back, `sync` deletes them; both only with the number of the question that is open |
+| `sync.many` | 5000 small files each way at once (`SVM_SYNC_FILES` for another number), and how long they took |
 | `enter.time` | INFO: `exec sandbox -- true` from start to end |
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
 | `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |

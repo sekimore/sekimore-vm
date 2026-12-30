@@ -16,7 +16,8 @@
 #     its wire's eth0 with address and default route (raw.lxc), and /etc/resolv.conf in its root
 #     before its first start, so its dockerd starts with the gateway as DNS
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
-# port and runs what the host asks for in the containers.
+# port and runs what the host asks for in the containers. It starts the guest's half of the folder
+# sync (sync.sh, its source in sync/).
 # Disk: the pools and /work are loop files whose sizes, with a reserve for the VM, fit on the disk
 # (disk-room.sh). So none of them can take the space of another, or the VM's. A container that filled
 # its pool may not start again (Incus writes there at each start): pool-spare.sh lends it the rest.
@@ -408,6 +409,9 @@ EOF
   [ -z "$(ip -o link show type tun)" ] || fail "a TAP in the VM after $name stopped: $(ip -o link show type tun | head -n 1)"
   checks="$checks $name: eth0 $a$m, /work nosuid,nodev, vsock refused, dockerd up;"
 done
+
+# the guest's half of the folder sync; it needs the compiler, which the guest agent's part removes
+bash "$(dirname "$0")/sync.sh" || fail "building the folder sync"
 
 # the guest agent, from the next boot on; the compiler was for it alone
 agent=$(dirname "$0")/agent.sh

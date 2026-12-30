@@ -310,3 +310,59 @@ fn an_image_without_the_sync_says_so() {
     );
     assert!(!s.contains('\u{1b}'));
 }
+
+/// The acceptance rows themselves (live_sync.rs), so that a mistake in them shows before a real VM
+/// is up: `exec` is a shell in the folder that stands for /work.
+#[test]
+fn the_acceptance_rows_pass_here() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Home::new();
+    // the settings lie next to the state, as in the acceptance
+    let env = [
+        ("HOME", h.d.join("u")),
+        ("SEKIMORE_VM_HOME", h.d.join("accept/state")),
+        ("SEKIMORE_VM_CONFIG", h.d.join("accept/settings.toml")),
+    ];
+    std::fs::create_dir_all(h.d.join("accept/state/api")).unwrap();
+    h.paths =
+        Paths::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())).unwrap();
+    h.up();
+    let exe = h.d.join("sekimore-vm");
+    let text = format!(
+        "#!/bin/sh\n[ \"$1\" = exec ] || exec {} \"$@\"\nshift 3; cd {} && exec \"$@\"\n",
+        env!("CARGO_BIN_EXE_sekimore-vm"),
+        h.d.join("zone").display()
+    );
+    std::fs::write(&exe, text).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // this program's neighbour, built by the same `cargo test`
+    let me = std::env::current_exe().unwrap();
+    let rows = std::fs::read_dir(me.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_none())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("live_sync-")
+        })
+        .max_by_key(|p| p.metadata().unwrap().modified().unwrap())
+        .expect("live_sync is not built: cargo test -p sekimore-vm");
+    let o = Command::new(rows)
+        .args(["--ignored", "--nocapture"])
+        .envs(env)
+        .env("SEKIMORE_VM_EXE", &exe)
+        .env("SVM_SYNC_FILES", "500")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    println!("{out}");
+    let rows: Vec<_> = out.lines().filter(|l| l.starts_with("ROW ")).collect();
+    assert_eq!(rows.len(), 8);
+    let bad = rows.iter().filter(|l| !l.contains(" PASS "));
+    assert_eq!(bad.count(), 0);
+    // nothing is left behind
+    assert_eq!(std::fs::read_dir(h.d.join("u")).unwrap().count(), 2);
+}

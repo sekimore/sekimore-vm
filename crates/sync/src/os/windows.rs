@@ -431,3 +431,13 @@ pub fn sync_file(f: &File) -> io::Result<()> {
 pub fn sync_disk(_: &File) -> io::Result<()> {
     Ok(())
 }
+
+/// Whether nobody else has it. Until the file is closed.
+#[allow(clippy::incompatible_msrv)] // the crate's older Rust version is Debian's, for the guest
+pub fn try_lock(f: &File) -> io::Result<bool> {
+    match f.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}

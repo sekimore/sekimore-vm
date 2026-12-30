@@ -16,7 +16,7 @@ use crate::model::{adopt_exec, decide, Key, Rec, RecKind, Sha, Verdict};
 use crate::names::{
     collision_kind, collisions, path_problem, printable, split, Exclude, DEFAULT_EXCLUDE,
 };
-use crate::os::HAS_EXEC;
+use crate::os::{self, HAS_EXEC};
 use crate::tree::{Fail, Limits, Tree, CHUNK, CONFLICT};
 use crate::watch::Watch;
 use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, Remote, PROTOCOL};
@@ -366,7 +366,7 @@ impl Folder {
         private_dir(state)?;
         let state = state.canonicalize()?;
         let lock = File::create(state.join("lock"))?;
-        if lock.try_lock().is_err() {
+        if !os::try_lock(&lock)? {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "another process syncs this folder",

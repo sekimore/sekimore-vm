@@ -4,7 +4,8 @@ description = "Two-way sync of a host folder with a zone's /work, over any byte 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+# Debian 13 has this one: the zone VM's image builds the agent there (image/zone/sync.sh)
+rust-version = "1.85"
 repository.workspace = true
 
 [dependencies]
