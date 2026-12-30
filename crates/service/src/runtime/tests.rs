@@ -85,6 +85,8 @@ struct World {
     never_ctl: bool,
     /// the gw VM boots this kernel directly
     gw_kernel: Option<String>,
+    /// what the gw VM's guest says about Debian's newest kernel
+    kernel_hint: String,
     /// the boot files are not the pinned ones, or could not be copied
     boot_error: Option<String>,
     /// starting this VM kills the other one's process (it dies during a restart)
@@ -254,7 +256,15 @@ impl Host for Fake {
         let n = w.probes.entry(vm.into()).or_default();
         *n += 1;
         if *n > after {
-            Ok((String::new(), 0))
+            let hint = cmd == READ_KERNEL_HINT;
+            Ok((
+                if hint {
+                    w.kernel_hint.clone()
+                } else {
+                    String::new()
+                },
+                0,
+            ))
         } else {
             Err("no answer yet".into())
         }
@@ -798,4 +808,39 @@ fn ready_waits_for_the_containers_and_keeps_the_vms_when_one_is_late() {
     let st = svc.ready();
     assert_eq!(st.not_ready, ["the containers were not asked: timed out"]);
     assert!(all(&svc.status(), VmState::Running));
+}
+
+#[test]
+fn the_status_names_a_newer_kernel_when_the_guest_knows_one() {
+    let f = Fake::new(|w| w.gw_kernel = Some("6.12.1+deb13-cloud-arm64".into()));
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let new = "6.12.9+deb13-cloud-arm64";
+    for (says, newer, checked) in [
+        (format!("{new} 1767000000\n"), Some(new), Some(1767000000)),
+        // the one that runs, or an older one
+        ("6.12.1+deb13-cloud-arm64 5\n".into(), None, Some(5)),
+        ("6.11.9+deb13-cloud-arm64 5\n".into(), None, Some(5)),
+        // no file; and what no honest guest writes
+        (String::new(), None, None),
+        (format!("{new}\n"), None, None),
+        (format!("{new} soon\n"), None, None),
+        (format!("{new} 5 run this\n"), None, None),
+        ("6.12.9\u{1b}[2J-cloud-arm64 5\n".into(), None, Some(5)),
+    ] {
+        f.w().kernel_hint = says.clone();
+        let st = svc.status();
+        let gw = &st.vms[0];
+        assert!(gw.ctl);
+        assert_eq!(
+            (gw.newer_kernel.as_deref(), gw.kernel_checked),
+            (newer, checked),
+            "{says:?}"
+        );
+        // the zone VM boots with UEFI: it is not asked
+        assert_eq!(
+            (&st.vms[1].newer_kernel, st.vms[1].kernel_checked),
+            (&None, None)
+        );
+    }
 }
