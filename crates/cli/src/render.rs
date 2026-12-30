@@ -2,7 +2,8 @@
 
 use std::fmt::Write;
 
-use sekimore_vm_api::{Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_api::{ContainerSizes, Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_service::sizes::{gib, summary};
 
 fn vm_line(v: &VmStatus) -> String {
     let mut s = format!("{:<5} {:<8}", v.name, v.state.as_str());
@@ -37,7 +38,21 @@ fn wire_line(w: &WireStatus) -> String {
     s
 }
 
+fn ago(now: u64, t: u64) -> String {
+    if t > now + 3600 {
+        return "at a time still to come, by its clock".into();
+    }
+    match now.saturating_sub(t) / 3600 {
+        0 => "within the last hour".into(),
+        h @ 1..=47 => format!("{h} h ago"),
+        h => format!("{} days ago", h / 24),
+    }
+}
+
 pub fn render(st: &Status, verbose: bool) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let mut out = String::new();
     if verbose {
         match &st.daemon {
@@ -54,12 +69,27 @@ pub fn render(st: &Status, verbose: bool) -> String {
     }
     for v in &st.vms {
         out.push_str(&vm_line(v));
+        let sizes = st.sizes.as_ref().filter(|_| v.name == "zone");
+        if let Some(s) = sizes {
+            let _ = write!(out, "  {}", summary(s));
+        }
         out.push('\n');
+        if let (Some(new), Some(k)) = (&v.newer_kernel, &v.kernel) {
+            let _ = writeln!(
+                out,
+                "  Debian has a newer kernel, {new} (this VM: {k}): build the {} image again",
+                v.name
+            );
+        }
         if verbose {
             let _ = writeln!(out, "  disk {}", v.disk);
             match (&v.boot, &v.kernel) {
                 (Some(b), Some(k)) => {
-                    let _ = writeln!(out, "  boot {b}  kernel {k}");
+                    let looked = match v.kernel_checked {
+                        Some(t) => format!("looked for a newer one {}", ago(now, t)),
+                        None => "no word from the VM about newer ones".into(),
+                    };
+                    let _ = writeln!(out, "  boot {b}  kernel {k}  {looked}");
                 }
                 (Some(b), None) => {
                     let _ = writeln!(out, "  boot {b}");
@@ -67,6 +97,12 @@ pub fn render(st: &Status, verbose: bool) -> String {
                 (None, _) => {}
             }
             let _ = writeln!(out, "  console {}", v.console);
+            if let Some(s) = sizes {
+                for (n, c) in [("sandbox", &s.sandbox), ("trusted", &s.trusted)] {
+                    let _ = writeln!(out, "  {n} up to {}", container(c));
+                }
+                let _ = writeln!(out, "  /work up to {}", gib(s.work_mib));
+            }
         }
     }
     for w in &st.wires {
@@ -80,7 +116,20 @@ pub fn render(st: &Status, verbose: bool) -> String {
             );
         }
     }
+    for n in &st.notes {
+        let _ = writeln!(out, "note  {n}");
+    }
     out
+}
+
+fn container(c: &ContainerSizes) -> String {
+    format!(
+        "{}, {} CPUs, {} processes, disk {}",
+        gib(c.memory_mib),
+        c.cpus,
+        c.processes,
+        gib(c.disk_mib)
+    )
 }
 
 #[cfg(test)]
@@ -107,12 +156,49 @@ mod tests {
             daemon: None,
             vms: vec![v, z, vm("off", VmState::Stopped, None, false, None)],
             wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         let out = render(&st, true);
-        assert!(out.contains("  boot direct  kernel 6.12.1\n"), "{out}");
+        assert!(
+            out.contains("  boot direct  kernel 6.12.1  no word from the VM about newer ones\n"),
+            "{out}"
+        );
         assert!(out.contains("  boot uefi\n"), "{out}");
         assert_eq!(out.matches("  boot ").count(), 2, "{out}");
         assert!(!render(&st, false).contains("boot"));
+    }
+
+    #[test]
+    fn a_newer_kernel_shows_with_what_to_do_also_without_v() {
+        let mut v = vm("gw", VmState::Running, Some(1), true, None);
+        v.kernel = Some("6.12.1-cloud-arm64".into());
+        v.boot = Some("direct".into());
+        let mut st = Status {
+            daemon: None,
+            vms: vec![v],
+            wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
+        };
+        assert_eq!(render(&st, false).lines().count(), 1);
+        st.vms[0].newer_kernel = Some("6.12.9-cloud-arm64".into());
+        let line = "  Debian has a newer kernel, 6.12.9-cloud-arm64 (this VM: 6.12.1-cloud-arm64): build the gw image again\n";
+        assert!(render(&st, false).ends_with(line));
+        assert!(render(&st, true).contains(line));
+    }
+
+    #[test]
+    fn how_long_ago() {
+        let t = 1_767_000_000;
+        assert_eq!(ago(t, t + 5), "within the last hour");
+        assert_eq!(ago(t, t + 7200), "at a time still to come, by its clock");
+        assert_eq!(ago(t + 3599, t), "within the last hour");
+        assert_eq!(ago(t + 3600, t), "1 h ago");
+        assert_eq!(ago(t + 47 * 3600, t), "47 h ago");
+        assert_eq!(ago(t + 48 * 3600, t), "2 days ago");
     }
 
     fn vm(
@@ -129,6 +215,8 @@ mod tests {
             ctl,
             boot: None,
             kernel: None,
+            newer_kernel: None,
+            kernel_checked: None,
             error: error.map(String::from),
             disk: format!("/d/{name}/disk.raw"),
             console: format!("/l/{name}-com1.log"),
@@ -160,6 +248,9 @@ mod tests {
                 wire("a", 1024, true, true, true, [0, 0]),
                 wire("b", 1026, true, false, true, [0, 2]),
             ],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(
             render(&st, false),
@@ -185,6 +276,9 @@ mod tests {
                 ),
             ],
             wires: vec![wire("a", 1024, false, true, true, [0, 0])],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         assert_eq!(
             render(&st, false),
@@ -203,6 +297,9 @@ mod tests {
             }),
             vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
         };
         let out = render(&st, true);
         assert_eq!(

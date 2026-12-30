@@ -4,7 +4,7 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{opts, tree, Pair};
 use sekimore_vm_sync::host::Folder;
@@ -129,12 +129,27 @@ fn edits_on_one_side_never_conflict() {
             std::thread::sleep(Duration::from_millis(100));
             edit();
         }
-        std::thread::sleep(Duration::from_millis(150 + round * 5));
+        let there = || {
+            (0..edited)
+                .filter(|i| {
+                    // on Windows the name is away for a moment while its file is replaced
+                    std::fs::read_to_string(p.path("vm", &format!("h/{i}")))
+                        .is_ok_and(|c| c == format!("{round}:{i}"))
+                })
+                .count()
+        };
+        // every fourth kill comes at any time, the others in the work, however slow the machine is
+        if round % 4 != 0 {
+            let end = Instant::now() + Duration::from_secs(30);
+            while there() == 0 {
+                assert!(Instant::now() < end, "round {round}: nothing arrives");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(round * 7 % 60));
         c.kill().unwrap();
         c.wait().unwrap();
-        arrived += (0..edited)
-            .filter(|i| p.read("vm", &format!("h/{i}")) == format!("{round}:{i}"))
-            .count();
+        arrived += there();
     }
     assert!(arrived > 0, "every kill came too early to show anything");
     p.start();
