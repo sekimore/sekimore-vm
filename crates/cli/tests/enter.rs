@@ -657,13 +657,21 @@ fn a_build_gets_the_files_bytes_and_shows_its_progress() {
     );
     // what a terminal could be fooled with is taken out, also into a pipe
     assert!(!err.contains('\x1b') && err.contains("one\n"), "{err:?}");
-    assert!(err.contains("sandbox is the new one after"), "{err}");
+    let end = err.split_once(
+        "the new sandbox is ready. It is taken at the next `sekimore-vm down` and `sekimore-vm up`",
+    );
+    let end = end.expect(&err).1;
+    assert!(end.contains("kept: /work, /home,") && end.contains("lost: everything else"));
     // from stdin; a failed one has no such line, and its exit code
     let args = ["build", "sandbox", "--file", "-", "--build-arg", "FAIL=1"];
     let o = h.run(&args, b"FROM x\n");
     let err = text(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "{err}");
-    assert!(err.contains("ERROR: step [2/3] RUN false") && !err.contains("the new one"));
+    assert!(err.contains("ERROR: step [2/3] RUN false") && !err.contains("the new sandbox"));
+    assert!(
+        err.ends_with("sekimore-vm: sandbox stays as it is\n"),
+        "{err}"
+    );
     let o = h.run(&["build", "sandbox", "--log"], b"");
     assert_eq!(text(&o.stdout), "the log of sandbox\n");
     // nothing is asked of the VM for these

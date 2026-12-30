@@ -80,19 +80,30 @@ pub fn main(args: &[String]) -> ExitCode {
     match r {
         Ok(0) => {
             if !a.req.log {
-                eprintln!(
-                    "sekimore-vm: {} is the new one after sekimore-vm down and sekimore-vm up",
-                    a.zone.as_str()
-                );
+                eprintln!("{}", taken(a.zone.as_str()));
             }
             ExitCode::SUCCESS
         }
-        Ok(c) => ExitCode::from(c),
+        Ok(c) => {
+            if !a.req.log {
+                eprintln!("sekimore-vm: {} stays as it is", a.zone.as_str());
+            }
+            ExitCode::from(c)
+        }
         Err(e) => {
             eprintln!("sekimore-vm: build: {e}");
             ExitCode::from(enter::FAILED)
         }
     }
+}
+
+fn taken(zone: &str) -> String {
+    format!(
+        "sekimore-vm: the new {zone} is ready. It is taken at the next `sekimore-vm down` and `sekimore-vm up`,
+which end what runs in both zones.
+  kept: /work, /home, docker's images and volumes
+  lost: everything else that was written in the old {zone}"
+    )
 }
 
 fn run(paths: &Paths, a: &Args) -> Result<u8, String> {
