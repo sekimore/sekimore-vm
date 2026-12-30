@@ -11,6 +11,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sekimore_vm_service::http::{read_request, write_response};
 use serde_json::{json, Value};
@@ -29,6 +30,8 @@ struct World {
     secrets: Value,
     /// One that knows nothing of secrets.
     old_daemon: bool,
+    /// It answers of the secrets only once the zones are closed, or after 20 s.
+    waits_for_closed: bool,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
     /// What `up` answers of the containers.
@@ -41,6 +44,10 @@ struct World {
 }
 
 impl World {
+    fn still_open(&self) -> bool {
+        self.waits_for_closed && self.tenants.iter().any(|t| t["state"] != "stopped")
+    }
+
     fn gateway(&mut self, c: &Value) -> (u16, Value) {
         let path: Vec<&str> = c["path"].as_str().unwrap().split('/').skip(2).collect();
         let body = &c["body"];
@@ -161,27 +168,37 @@ impl Host {
             checks: vec![],
             secrets: Value::Null,
             old_daemon: false,
+            waits_for_closed: false,
             broken: None,
         }));
         let l = UnixListener::bind(dir.join("api/api.sock")).unwrap();
         let w = world.clone();
         std::thread::spawn(move || {
             for c in l.incoming() {
-                let mut c = c.unwrap();
-                // `up` looks whether a daemon is there and says nothing
-                let Ok(r) = read_request(&mut c) else {
-                    continue;
-                };
-                let mut w = w.lock().unwrap();
-                let (code, b) = if w.old && r.path == "/v1/wires" {
-                    (404, json!({"error": "no such path: /v1/wires"}))
-                } else if w.old_daemon && r.path == "/v1/secrets/approved" {
-                    (404, json!({"error": "not found"}))
-                } else {
-                    (200, w.daemon(&r.path, &r.body))
-                };
-                drop(w);
-                write_response(&mut c, code, b.to_string().as_bytes()).unwrap();
+                let (mut c, w) = (c.unwrap(), w.clone());
+                // side by side, as the daemon does it
+                std::thread::spawn(move || {
+                    // `up` looks whether a daemon is there and says nothing
+                    let Ok(r) = read_request(&mut c) else {
+                        return;
+                    };
+                    if r.path == "/v1/secrets/approved" {
+                        let end = Instant::now() + Duration::from_secs(20);
+                        while Instant::now() < end && w.lock().unwrap().still_open() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    let mut w = w.lock().unwrap();
+                    let (code, b) = if w.old && r.path == "/v1/wires" {
+                        (404, json!({"error": "no such path: /v1/wires"}))
+                    } else if w.old_daemon && r.path == "/v1/secrets/approved" {
+                        (404, json!({"error": "not found"}))
+                    } else {
+                        (200, w.daemon(&r.path, &r.body))
+                    };
+                    drop(w);
+                    write_response(&mut c, code, b.to_string().as_bytes()).unwrap();
+                });
             }
         });
         Host { dir, world }
@@ -416,6 +433,24 @@ fn the_daemon_learns_which_secrets_are_approved() {
     h.run(&["up"]);
     assert_eq!(h.world.lock().unwrap().secrets, both);
     h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
+}
+
+/// The daemon waits for a value that is on its way to the gw VM.
+#[test]
+fn a_withdrawal_closes_the_zones_before_the_daemon_answers_of_secrets() {
+    let h = Host::new("secretslate");
+    h.approve();
+    h.world.lock().unwrap().waits_for_closed = true;
+    let began = Instant::now();
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.ends_with("both zones are closed\n"), "{out}");
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        began.elapsed()
+    );
     assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
 }
 

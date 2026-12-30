@@ -360,14 +360,14 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
             )
         }
     };
-    let named = match daemon::running(paths) {
-        true => send_secrets(paths, &ApprovedSecrets::default()),
-        false => Ok(()),
-    };
-    // whatever came of that. A gateway that does not run has forgotten its rules
-    if gw_state(paths)? != VmState::Stopped {
-        close(&Rest(paths), &zones()).map_err(|e| format!("{done}, but not closed: {e}"))?;
-    }
+    let (named, closed) = no_secrets_and(paths, || {
+        // a gateway that does not run has forgotten its rules
+        match gw_state(paths)? {
+            VmState::Stopped => Ok(()),
+            _ => close(&Rest(paths), &zones()),
+        }
+    });
+    closed.map_err(|e| format!("{done}, but not closed: {e}"))?;
     named.map_err(|e| {
         format!("{done} and closed, but the daemon was not told that it may give no secrets ({e}): sekimore-vm down ends it")
     })?;
@@ -402,6 +402,26 @@ fn name_secrets(paths: &Paths, a: &Approval, config: &[u8]) -> Result<(), String
             secrets: secrets.collect(),
         },
     )
+}
+
+/// Closes the zones while the daemon is told to give no secrets any more: neither waits for the
+/// other, as the daemon's answer can depend on the gw VM. First what came of the secrets.
+fn no_secrets_and(
+    paths: &Paths,
+    close: impl FnOnce() -> Result<(), String>,
+) -> (Result<(), String>, Result<(), String>) {
+    std::thread::scope(|t| {
+        let named = t.spawn(|| match daemon::running(paths) {
+            true => send_secrets(paths, &ApprovedSecrets::default()),
+            false => Ok(()),
+        });
+        let closed = close();
+        let named = named.join();
+        (
+            named.unwrap_or_else(|_| Err("secrets: failed".into())),
+            closed,
+        )
+    })
 }
 
 fn send_secrets(paths: &Paths, s: &ApprovedSecrets) -> Result<(), String> {
@@ -644,8 +664,8 @@ pub fn again(paths: &Paths) -> Result<(), String> {
             gone.join(", "),
             a.project
         );
-        let named = send_secrets(paths, &ApprovedSecrets::default());
-        return Err(match close(&Rest(paths), &zones()).and(named) {
+        let (named, closed) = no_secrets_and(paths, || close(&Rest(paths), &zones()));
+        return Err(match closed.and(named) {
             Ok(()) => format!("closed both zones: {why}"),
             Err(e) => format!("the zones are to be closed, and may not be ({e}): {why}"),
         });

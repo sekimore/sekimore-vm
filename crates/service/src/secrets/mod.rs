@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
 
+use crate::host::Deadline;
 use crate::http::{ask, roundtrip};
 use crate::runtime::Api;
 use crate::signing::open_kind;
@@ -37,8 +38,11 @@ use store::{Store, Value};
 pub mod login;
 pub mod store;
 
-/// For the gw VM to take a connection, and for its answer to a short request.
+/// For the gw VM to take a connection.
 const START: Duration = Duration::from_secs(15);
+/// For a short request to the gateway from its start to the end of the answer, however the gw VM
+/// spreads it: a logout and a withdrawal wait for a value that is on its way.
+const CALL: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 /// The gateway writes a line every 15 s: after this the stream is dead.
 const SILENT: Duration = Duration::from_secs(50);
 const RETRY_MAX: Duration = Duration::from_secs(30);
@@ -327,9 +331,10 @@ impl Secrets {
 
     /// Asks the gateway something short, on a connection of its own.
     fn call(&self, api: &dyn Api, path: &str, body: &[u8]) -> Result<u16, String> {
-        let mut s = open(api)?;
-        s.set_read_timeout(Some(START)).map_err(|e| e.to_string())?;
-        let r = roundtrip(&mut s, "POST", path, body).map_err(|e| one_line(&e.to_string()));
+        let end = Instant::now() + CALL;
+        let mut s = open(api, CALL)?;
+        let mut d = Deadline { s: &mut s, end };
+        let r = roundtrip(&mut d, "POST", path, body).map_err(|e| one_line(&e.to_string()));
         let _ = s.shutdown(Shutdown::Both);
         r.map(|(code, _)| code)
     }
@@ -409,9 +414,10 @@ impl Secrets {
             }
             kept
         };
+        // what is in the gw VM comes last: it can take its time
+        let store = self.store.remove(&key(id)).err().map(|e| one_line(&e));
         self.given();
         let gateway = self.forget(api, &id.name).err();
-        let store = self.store.remove(&key(id)).err().map(|e| one_line(&e));
         let end = store
             .as_ref()
             .map_or(String::new(), |e| format!(", but {e}"));
@@ -461,7 +467,7 @@ impl Secrets {
     }
 
     fn listen(self: &Arc<Self>, api: &Arc<dyn Api>) -> Result<(), String> {
-        let mut s = open(&**api)?;
+        let mut s = open(&**api, START)?;
         let text = |e: io::Error| one_line(&e.to_string());
         s.set_read_timeout(Some(SILENT)).map_err(text)?;
         let (code, _, rest) =
@@ -547,8 +553,8 @@ fn is_hex(id: &str) -> bool {
 }
 
 /// A connection to sekimore-gw's API in the gw VM.
-fn open(api: &dyn Api) -> Result<Stream, String> {
-    open_kind(api, START, KIND_API).map_err(|e| e.unwrap_or_else(|| NOT_RUNNING.into()))
+fn open(api: &dyn Api, limit: Duration) -> Result<Stream, String> {
+    open_kind(api, limit, KIND_API).map_err(|e| e.unwrap_or_else(|| NOT_RUNNING.into()))
 }
 
 /// Lines of a VM: none is longer than [`LINE_MAX`]. They may have a value.

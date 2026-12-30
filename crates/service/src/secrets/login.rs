@@ -13,7 +13,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 use super::store::{Value, MAX};
-use super::{is_id, key, open, Kept, Lines, Secrets, SILENT};
+use super::{is_id, key, open, Kept, Lines, Secrets, SILENT, START};
 use crate::http::ask;
 use crate::runtime::Api;
 use crate::term::one_line;
@@ -133,7 +133,7 @@ impl Secrets {
         self.try_store()
             .map_err(|e| (500, format!("no token could be kept: {}", one_line(&e))))?;
         let failed = |e: String| (500, one_line(&e));
-        let mut gw = open(api).map_err(failed)?;
+        let mut gw = open(api, START).map_err(failed)?;
         gw.set_read_timeout(Some(SILENT))
             .map_err(|e| failed(e.to_string()))?;
         let body = serde_json::to_vec(l).unwrap_or_default();

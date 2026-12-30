@@ -2,6 +2,7 @@
 //! touches the key store of the system or a real forge.
 
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 
 use sekimore_vm_api::{ApprovedSecret, Login, Status};
 use sekimore_vm_proto::enter::{ToHost, MAGIC};
@@ -25,6 +26,16 @@ struct Gw {
     got: Arc<Mutex<Vec<(String, Json)>>>,
     /// The stream of questions.
     events: Arc<Mutex<Option<Stream>>>,
+    /// While it is set, a value that came is not answered.
+    holds: Arc<AtomicBool>,
+    /// From where on a short request gets one byte in 100 ms and never an end.
+    trickles: Mutex<Option<&'static str>>,
+}
+
+fn trickle(vm: &mut Stream) {
+    while vm.write_all(b"x").is_ok() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 impl Api for Gw {
@@ -47,14 +58,24 @@ impl Api for Gw {
         let (host, mut vm) = connection();
         let (got, events) = (self.got.clone(), self.events.clone());
         let (code, lines) = self.login.lock().unwrap().clone();
+        let holds = self.holds.clone();
+        let slow = *self.trickles.lock().unwrap();
         std::thread::spawn(move || {
             let mut start = [0; 4 + HEADER];
             vm.read_exact(&mut start).unwrap();
             assert_eq!(start[..4], MAGIC);
             assert_eq!(asked(start[4..].try_into().unwrap()), Some(KIND_API));
+            if slow == Some("the start") {
+                // a message for the person, longer than it ever gets
+                let mut m = Vec::new();
+                ToHost::Failed("x".repeat(200)).write(&mut m).unwrap();
+                let _ = vm.write_all(&m[..8]);
+                return trickle(&mut vm);
+            }
             ToHost::Started.write(&mut vm).unwrap();
             let r = read_request(&mut vm).unwrap();
-            let body = serde_json::from_slice(&r.body).unwrap_or_default();
+            let body: Json = serde_json::from_slice(&r.body).unwrap_or_default();
+            let given = body["value_base64"].is_string();
             got.lock().unwrap().push((r.path.clone(), body));
             let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n";
             match r.path.as_str() {
@@ -68,7 +89,20 @@ impl Api for Gw {
                     let _ = vm.write_all(lines.as_bytes());
                 }
                 "/v1/logins" => write_response(&mut vm, code, lines.as_bytes()).unwrap(),
-                _ => write_response(&mut vm, 200, b"{}").unwrap(),
+                _ if slow == Some("the head") => {
+                    let _ = vm.write_all(b"HTTP/1.1 200 OK\r\nX: ");
+                    trickle(&mut vm);
+                }
+                _ if slow == Some("the body") => {
+                    let _ = vm.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n");
+                    trickle(&mut vm);
+                }
+                _ => {
+                    while given && holds.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = write_response(&mut vm, 200, b"{}");
+                }
             }
         });
         Ok(host)
@@ -641,4 +675,102 @@ fn two_sign_ins_try_the_store_side_by_side() {
             t.spawn(|| (0..200).for_each(|_| s.s.try_store().unwrap()));
         }
     });
+}
+
+/// Runs `f` beside the test; what it gives comes over the channel.
+fn beside<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx
+}
+
+#[test]
+fn a_logout_and_a_withdrawal_end_after_the_value_that_is_on_its_way() {
+    for what in ["logout", "withdraw"] {
+        let (s, _, open) = Stage::with_asking(Asking::default());
+        open.store(true, Ordering::SeqCst);
+        s.gw.holds.store(true, Ordering::SeqCst);
+        s.ask("sandbox");
+        let v = s.wait("value", || s.answers().pop());
+        assert!(v["value_base64"].is_string(), "{v}");
+        let (secrets, gw) = (s.s.clone(), s.gw.clone());
+        let done = beside(move || match what {
+            "logout" => secrets.logout(&*gw, &id()).map(|_| ()),
+            _ => secrets.approve(ApprovedSecrets::default()),
+        });
+        let early = done.recv_timeout(Duration::from_millis(500));
+        assert!(early.is_err(), "{what} did not wait");
+        s.gw.holds.store(false, Ordering::SeqCst);
+        done.recv_timeout(CALL * 2).expect(what).unwrap();
+    }
+}
+
+#[test]
+fn a_gateway_that_trickles_holds_up_no_logout_and_no_withdrawal() {
+    std::thread::scope(|t| {
+        for from in ["the start", "the head", "the body"] {
+            for what in ["logout", "withdraw"] {
+                t.spawn(move || trickled(from, what));
+            }
+        }
+    });
+}
+
+fn trickled(from: &'static str, what: &'static str) {
+    let (s, asked, open) = Stage::with_asking(Asking::default());
+    open.store(true, Ordering::SeqCst);
+    *s.gw.trickles.lock().unwrap() = Some(from);
+    s.ask("sandbox");
+    s.wait("question", || {
+        (asked.load(Ordering::SeqCst) == 1).then_some(())
+    });
+    s.wait("value on its way", || {
+        s.s.giving.try_lock().is_err().then_some(())
+    });
+    let began = Instant::now();
+    let (secrets, gw) = (s.s.clone(), s.gw.clone());
+    let done = beside(move || match what {
+        "logout" => secrets.logout(&*gw, &id()).map(|r| r.gateway.is_some()),
+        _ => secrets.approve(ApprovedSecrets::default()).map(|()| true),
+    });
+    if what == "logout" {
+        s.wait("empty store", || {
+            let v = s.s.store.get("github@github.com").unwrap();
+            v.is_none().then_some(())
+        });
+        assert!(done.try_recv().is_err(), "the store waited for the VM");
+    }
+    // for the value on its way, and for the gateway to forget it
+    let said = done.recv_timeout(CALL * 2 + Duration::from_secs(5));
+    let said = said.unwrap_or_else(|_| panic!("{what} hangs, {from}"));
+    assert!(said.unwrap(), "{what}, {from}: {:?}", began.elapsed());
+}
+
+#[test]
+fn an_error_of_the_store_is_not_put_on_a_newer_token() {
+    let (s, asked, open) = Stage::with_asking(Asking {
+        says_no: true,
+        ..Asking::default()
+    });
+    s.ask("sandbox");
+    s.wait("question", || {
+        (asked.load(Ordering::SeqCst) == 1).then_some(())
+    });
+    s.login(200, &(device() + &value() + WHO)).0.unwrap();
+    open.store(true, Ordering::SeqCst);
+    s.wait("answer", || s.answers().pop());
+    assert_eq!(s.answers()[0]["hint"], CANNOT_READ);
+    assert_eq!(s.s.status()[0].why, None);
+}
+
+#[test]
+fn a_code_is_shown_as_good_for_15_minutes_at_most() {
+    for (said, shown) in [(86400, 900), (600, 600)] {
+        let s = stage();
+        let page = device().replace("900", &said.to_string());
+        let (_, out) = s.login(200, &(page + &value() + WHO));
+        let (_, lines) = out.split_once("\r\n\r\n").unwrap();
+        let first: Json = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
+        assert_eq!(first["expires_secs"], shown);
+    }
 }

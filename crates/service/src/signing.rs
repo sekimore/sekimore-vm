@@ -34,6 +34,7 @@ use sekimore_gw_signing::{
 };
 use sekimore_vm_proto::signing;
 
+use crate::host::{tolerate_closed, Deadline};
 use crate::runtime::{Api, ApiError};
 use crate::term::one_line;
 
@@ -256,7 +257,8 @@ fn open(api: &dyn Api, start: Duration) -> Result<crate::sock::Stream, Option<St
     open_kind(api, start, signing::KIND_SIGNING)
 }
 
-/// `start` is for the gw VM to take the stream; an open one may be silent as long as it likes.
+/// `start` is all the time the gw VM has to take the stream; an open one may be silent as long as it
+/// likes.
 /// `Err(None)`: the VM does not run.
 pub(crate) fn open_kind(
     api: &dyn Api,
@@ -268,12 +270,15 @@ pub(crate) fn open_kind(
         ApiError::Failed(m) => Some(one_line(&m)),
     })?;
     let failed = |e: String| Some(one_line(&e));
-    s.set_read_timeout(Some(start))
-        .map_err(|e| failed(e.to_string()))?;
-    signing::start(&mut s, kind)
+    let mut d = Deadline {
+        s: &mut s,
+        end: Instant::now() + start,
+    };
+    signing::start(&mut d, kind)
         .map_err(|e| failed(e.to_string()))?
         .map_err(failed)?;
-    s.set_read_timeout(None)
+    tolerate_closed(s.set_read_timeout(None))
+        .and_then(|()| tolerate_closed(s.set_write_timeout(None)))
         .map_err(|e| failed(e.to_string()))?;
     Ok(s)
 }
