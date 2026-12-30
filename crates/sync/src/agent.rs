@@ -4,6 +4,7 @@
 //! the folder's open directory ([`crate::os::Dir`]) and is to run as the folder's owner, not as
 //! root. The host believes nothing it says.
 
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,6 +19,8 @@ use crate::{BATCH_FILES, HISTORY_DAYS, STAGE_FILES};
 
 /// How long a stalled host is waited for in the middle of something.
 const TIMEOUT: Duration = Duration::from_secs(600);
+/// How long the program of the last link has to end.
+const LAST_ONE: Duration = Duration::from_secs(10);
 /// A listing is cut into messages of about this many bytes.
 const PART: usize = 256 * 1024;
 /// The history on this side. Only what the host does fills it, so the oldest simply goes.
@@ -54,7 +57,7 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
         }
     }
     let opened = open(folder, private);
-    let (tree, id) = match opened {
+    let (tree, id, _lock) = match opened {
         Ok(r) => r,
         Err(e) => {
             conn.send(&Msg::Failed {
@@ -80,7 +83,8 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
     }
 }
 
-fn open(folder: &Path, private: &Path) -> io::Result<(Tree, String)> {
+fn open(folder: &Path, private: &Path) -> io::Result<(Tree, String, File)> {
+    let lock = alone(private)?;
     let mut tree = Tree::open(folder, &private.join("history"))?;
     tree.history.max = HISTORY_MAX;
     tree.history.prune(HISTORY_DAYS);
@@ -100,7 +104,28 @@ fn open(folder: &Path, private: &Path) -> io::Result<(Tree, String)> {
             id
         }
     };
-    Ok((tree, id))
+    Ok((tree, id, lock))
+}
+
+/// The one before may still write what it had received when its link ended. Nothing is looked at
+/// until it is done.
+fn alone(private: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(private)?;
+    let lock = File::create(private.join("lock"))?;
+    let until = Instant::now() + LAST_ONE;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(_) if Instant::now() > until => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    "another one still works in it",
+                ))
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 fn outcome(r: Result<(), Fail>) -> Outcome {
