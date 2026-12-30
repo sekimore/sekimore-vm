@@ -585,7 +585,7 @@ check_build() {
   o=$(printf %s "$file" | $build $S GREETING=hello 2>&1); r=$?; p1=$(cpid $S)
   stop_ct $S; o2=$($lib/ct-start.sh $S </dev/null 2>&1); r2=$?; wait_for 120 cx $S docker info; dk=$?
   got=$(cx $S sh -c 'cat /home/tester/greeting; echo "$COLOUR"; [ -s /page ] && echo page; ls -d /home/dev; busybox cat /proc/1/comm' </dev/null 2>&1 | one); login=$(incus config get $S user.sekivm.login </dev/null)
-  n=$(nested $S $NESTED id -u); $lib/confined.sh $S; cf=$?
+  n=$(timeout 90 incus exec $S -- docker run --rm $NESTED id -u </dev/null 2>&1); $lib/confined.sh $S; cf=$?
   v=$(incus config show $S --expanded </dev/null | grep -cE '^  (security.idmap.isolated: "true"|security.nesting: "true"|security.guestapi: "false"|limits.memory: |raw.apparmor: |raw.seccomp: )')
   [ $r = 0 ] && [[ $o == *"sha256:$(printf %s "$file" | sha256sum | cut -d' ' -f1) "* ]] && [[ $o == *"image's CMD is not run"* ]] && [ "$p1" = "$p0" ] && [ $r2 = 0 ] && [ $dk = 0 ] && [[ $got == "hello dark blue page /home/dev "* ]] \
     && [ "$login" = 1234:1235:tester:/home/tester:/bin/sh ] && [ "$n" = 0 ] && [ $cf = 0 ] && [ "$v" = 6 ] && [ "$(eth0_is $S)" = "$was" ] && nosuid "$(work_opts $S)" && [ "$(cpid $T)" = "$tp" ]
