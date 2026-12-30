@@ -493,6 +493,8 @@ zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.othe
   restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
+# shellcheck source=SCRIPTDIR/kernel.sh
+. "$HERE/kernel.sh"
 
 _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])")
 [ "$_b" = 0 ]; row relay.bad-frames "$(verdict_of $?)" "malformed frames on both wires: ${_b:-?}"
