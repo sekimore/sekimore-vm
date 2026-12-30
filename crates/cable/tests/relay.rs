@@ -491,8 +491,22 @@ fn an_idle_end_is_sent_keepalives_and_is_never_dropped() {
     let (r, _) = relay(fast_keepalive());
     let a = guest(&r, A);
     // alone and quiet: the relay keeps writing keepalives and keeps the connection
+    // TEMPORARY: the machine's own timer next to the relay's
+    let ctl = std::thread::spawn(|| {
+        let (m, c) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+        let end = Instant::now() + Duration::from_millis(600);
+        let mut v = Vec::new();
+        while Instant::now() < end {
+            let t = Instant::now();
+            let _ = c.wait_timeout(m.lock().unwrap(), Duration::from_millis(50)).unwrap();
+            v.push(t.elapsed().as_millis());
+        }
+        v
+    });
     let t = keepalives_for(&a, Duration::from_millis(600));
-    assert!(t.len() >= 5, "{} keepalives in 600 ms", t.len());
+    let gaps: Vec<u128> = t.windows(2).map(|w| (w[1] - w[0]).as_millis()).collect();
+    panic!("MEASURE relay gaps {gaps:?}; a bare 50 ms condvar wait took {:?}", ctl.join().unwrap());
+    #[allow(unreachable_code)]
     let s = r.stats();
     assert!(s.ends[A].connected && s.ends[A].connects == 1);
     assert_eq!(
