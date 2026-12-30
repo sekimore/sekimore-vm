@@ -10,6 +10,7 @@
 #   init          the container's PID 1                 bin/      what its user calls
 #   libexec/      dockerd and its helpers              lib/      the loader and the libraries
 #   etc/ca/       certificates for the container to trust (*.crt), put there from the VM at any time
+#   gateway/      empty: where the files of the gateway's bundle are mounted, as this tree is read-only
 #   VERSIONS      the packages it came from             doc/      their licences
 set -euo pipefail
 src=${1:?usage: layer.sh <layer/> [<tree>]} dest=${2:-/opt/sekimore}
@@ -34,7 +35,7 @@ for d in "$root"/var/cache/apt/archives/*.deb; do
   dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}\n' "$d" >> "$work/versions"
 done
 
-mkdir -p "$new"/{bin,libexec/cli-plugins,lib/xtables,etc/ca,doc}
+mkdir -p "$new"/{bin,libexec/cli-plugins,lib/xtables,etc/ca,gateway,doc}
 used=
 # take <file in the packages> <file in the layer>
 take() {
