@@ -591,8 +591,9 @@ check_cut() {
     if [ -n "${3:-}" ]; then SV_AT=$3 PATH=$t/bin:$PATH bash -c 'export SV_PID=$$; exec /usr/local/lib/sekivm/ct-start.sh "$1"' sh $S </dev/null >/dev/null 2>&1; echo $?
     else $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; echo $?; fi
   }
+  # old, new: which of the two is the last good one after that
   bad=; n=0; r=$(swap sekivm-zone g0); [ "$r" = 0 ] && [ "$(gen)" = g0 ] || bad=" at first: $r, $(gen);"
-  for at in "rename $S $S-old:old" "rename $S-next $S:old" "start $S:new" "config set $S user.sekivm.good=true:new" "delete -f $S-old:new"; do
+  for at in "rename $S $S-old:old" "rename $S-next $S:new" "start $S:new" "config set $S user.sekivm.good=true:new" "delete -f $S-old:new"; do
     n=$((n + 1)); was=$(gen); x=$(swap sekivm-zone "n$n" "${at%:*}"); left=$(incus list "^$S" -c n -f csv </dev/null | one)
     if [ "${at##*:}" = old ]; then use=$was; else use=n$n; fi
     y=$(swap sekivm-bad b$n); g=$(gen); z=$(swap sekivm-zone "g$n"); h=$(gen); after=$(incus list "^$S" -c n -f csv </dev/null | one)
