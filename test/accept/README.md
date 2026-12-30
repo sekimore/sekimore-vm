@@ -53,19 +53,27 @@ powershell -ExecutionPolicy Bypass -File test\accept\accept-gw.ps1
 Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so slice 1's stay.
 
 - The gw VM: Debian 13 genericcloud, the guest provisioning of slice 1, then `image\gw\provision.sh` in the same boot. It builds the sekimore-gw `.deb` from `third_party\sekimore-gw\pin.json` with Debian's cargo, installs it and `gateway.yml` (`sekimore-vm gw-config`: one tenant per wire, found by MAC), and removes the toolchain. At boot each wire's TAP is created down; the gateway moves it into its tenant's namespace, and the wire's forwarder attaches to it there. No Docker.
-- The zone VM: the guest provisioning of slice 1, then `image\zone\provision.sh`: Incus with two unprivileged containers, sandbox (wire a) and trusted (wire b), each with its own uid range, dockerd, limits and a root quota (btrfs), `/work` shared by both, no AF_VSOCK (AppArmor and seccomp). eth0's address and `/work`'s `nosuid,nodev` are in the containers' config. A probe runs in the container (`guest\zone.sh`).
-- The wires in the zone VM: each TAP is persistent and is the container's eth0 (`nictype=physical`); its forwarder attaches to it inside the container's network namespace. What a restart does to it:
+- The zone VM: the guest provisioning of slice 1, then `image\zone\provision.sh`: Incus with two unprivileged containers, sandbox (wire a) and trusted (wire b), each with its own uid range, dockerd, limits and disk space, `/work` shared by both, no AF_VSOCK (AppArmor and seccomp). A container whose init is not under its AppArmor profile and a seccomp filter is stopped. A probe runs in the container (`guest\zone.sh`).
+- The zone VM's image holds Incus's seccomp policy as it was when the image was made (`raw.seccomp` replaces Incus's own). Make the image again (`-Reprovision`) when Incus is upgraded.
+- The wires in the zone VM: eth0 is a TAP that the container's start hook makes inside its network namespace, with address and route; it is never in the VM's own. Its forwarder attaches to it there. What a restart does to it:
 
   | What restarts | eth0 | The forwarder |
   |---|---|---|
   | the gw VM | stays | the same process, still connected: the relay on the host keeps its side |
   | the forwarder | stays, with its address and routes | a new process attaches to it again |
-  | the container | leaves for the VM (down), comes back at the start, configured from the config | keeps running, on the same TAP |
-  | the zone VM | created again at boot, before the containers start | started after the containers |
-  | the container's root deletes eth0 | gone: only that container is cut off | ends; makes a new TAP about 11 s later, which the container's next restart takes (a restart before that fails: no parent device) |
+  | the container, or the zone VM | ends; a new one at the start: nothing the container's root did to the old one is left | started again, on the new one |
+  | the container's root deletes eth0 | gone until the container's next start: only that container is cut off | waits |
 
-- Not bounded yet: `/work` is on the zone VM's root disk, outside the containers' quotas, so a container can fill that disk through it.
-- The two provisioning boots run together. The zone VM's takes 2 to 5 minutes. Its disk is a 16 GB sparse file, the gw VM's 8 GB.
+- The zone VM's disk (20 GB): each part is a loop file with a size of its own, and all of them full still leave the VM its reserve (`disk-room.sh` in the VM prints it; provisioning fails when it does not fit).
+
+  | Part | Size | Bounds |
+  |---|---|---|
+  | sandbox's btrfs pool, trusted's btrfs pool | 4 GiB each | a container's root (quota 3 GiB) with the image, and the subvolumes it makes, which the quota does not count |
+  | `/work` (ext4, `nosuid,nodev`) | 4 GiB | what the two containers share: one can fill it for both, the other can delete |
+  | the VM | the rest, at least 2 GiB | Incus, logs, the guest agent |
+
+  `/usr/local/lib/sekivm/work-grow.sh <MiB>` in the VM makes `/work` larger while the containers run, as far as the reserve allows. It cannot shrink. Each run of the rows adds 64 MiB.
+- The two provisioning boots run together. The zone VM's takes 2 to 5 minutes. The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size. The first gw provisioning takes about 10 minutes more than slice 1's (the build).
 - The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
 
@@ -89,8 +97,13 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.<c>.vsock`, `zones.sandbox.vsock.*` | no AF_VSOCK socket for root, for dev, or in a nested container (`--privileged`, `seccomp=unconfined`, the host's namespaces), by `socket`, io_uring or the 32-bit calls; the zone VM's root gets one by the same probe (the control) |
 | `zones.<c>.confined`, `zones.<c>.incus-api`, `zones.escape.kernel`, `zones.escape.paths`, `zones.sandbox.sees-trusted` | AppArmor and seccomp; no Incus API; none of the VM's kernel settings, disk or files; nothing of trusted's processes, environment or files. The VM's root, or trusted, gets each (the control) |
 | `zones.<c>.work`, `zones.work.*`, `zones.escape.suid-in-work`, `zones.escape.mknod`, `zones.escape.work-mount` | `/work` is dev's (1000) in both and in the VM, `nosuid,nodev`, which sandbox's root cannot take off; a setuid-root file there runs as dev; no usable device; git works on the other's repository |
-| `zones.escape.pids`, `zones.escape.hog`, `zones.escape.disk-full` | sandbox stops at its process, memory and disk limits while trusted works |
+| `zones.<c>.apt-sources` | trixie, trixie-security and trixie-updates (provisioning fails without them) |
+| `zones.escape.pids`, `zones.escape.hog` | sandbox stops at its process and memory limits while trusted works |
+| `zones.escape.disk-full`, `zones.escape.disk-full.subvolume` | sandbox stops at its root's quota, and at its pool's size in a btrfs subvolume it made; trusted (and the VM, as an ordinary user) still write |
+| `zones.work.full`, `zones.vm.reserve`, `zones.work.grow` | sandbox fills `/work`: "no space", while the VM and both roots still write; trusted deletes the file and the space is back. Both pools and `/work` full at once: the VM still writes 1 GiB. `/work` grows while both run, and not beyond the disk |
 | `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither |
+| `zones.restart.tainted.<c>` | the container's root names its eth0 like the other wire, sets an alias, MTU, address and queue, and powers off: the other container restarts on its wire, and this one starts with none of it |
+| `zones.restart.unconfined` | sandbox started without its AppArmor profile is stopped; with it, it runs again (the control) |
 | `gw.restart.<n>`, `gw.restart.time` | INFO: from the gw VM's poweroff until sandbox reaches the allowed host again, with the parts (openvmm exit, boot until the control channel, the rest); the median over `-RestartRounds` (3). Target about 5 s |
 | `relay.bad-frames`, `down` | no malformed frame; after `down` nothing is left |
 
@@ -120,7 +133,7 @@ What the job writes, all under the `sekimore-runner` profile:
 |---|---|
 | `actions-runner\_work\` | the checkout, cargo's `target\`, and `test\accept\results\` (results and console log) |
 | `actions-runner\_work\_temp\` | the picked `summary.md` (emptied after the job) |
-| `%LOCALAPPDATA%\sekimore-vm-accept\` | the work folder: tools, Go, the OpenVMM zip, disks (about 25 GB) |
+| `%LOCALAPPDATA%\sekimore-vm-accept\` | the work folder: tools, Go, the OpenVMM zip, disks (about 25 GB, with slice 2 up to 55 GB) |
 | `%USERPROFILE%\.cargo\`, `%USERPROFILE%\.rustup\`, `%LOCALAPPDATA%\go-build\` | the toolchains' caches |
 
 To check on the machine before the first run: that the service session is not elevated (medium integrity), and that Windows Hypervisor Platform works from it.

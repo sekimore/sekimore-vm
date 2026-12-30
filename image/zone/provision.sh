@@ -5,21 +5,24 @@
 #
 # Incus with two unprivileged system containers, sandbox (wire a) and trusted (wire b):
 #   - each with its own uid range (security.idmap.isolated), nesting for its own dockerd (DinD),
-#     no guest API, limits on memory, CPU, processes and its root's size (a btrfs pool's quota)
-#   - /srv/work at /work in both, idmapped (shift), from a nosuid,nodev mount of the VM: the flags
-#     come with the bind mount
+#     no guest API, limits on memory, CPU and processes
+#   - each in a btrfs pool of its own: a root quota alone does not hold, a container can make
+#     subvolumes, and those are outside its root's quota
+#   - /srv/work at /work in both, idmapped (shift): a filesystem of its own, mounted nosuid,nodev in
+#     the VM; the flags come with the bind mount
 #   - AF_VSOCK denied: by AppArmor (raw.apparmor), whichever call asks for the socket, and by one
 #     more rule in Incus's generated seccomp policy (raw.seccomp); nested containers inherit both
-#   - everything a container needs at start is its config, not set at run time: its wire's TAP as
-#     eth0 (nictype=physical), eth0's address and default route (raw.lxc lxc.net.0.ipv4.*), and
-#     /etc/resolv.conf in its root before its first start, so its dockerd starts with the gateway
-#     as DNS
-# The wires' TAPs are persistent: sekivm-wire-taps.service creates them at boot, down, and
-# sekivm-zones.service then starts the containers, which take them (boot.autostart=false: not
-# Incus). A wire's forwarder attaches to its TAP inside the container's network namespace, never
-# in the VM's. So a forwarder that ends leaves eth0, its address and its routes in place, and the
-# next one attaches again; a container restart moves the TAP to the VM (down) and back while the
-# forwarder holds it. A gw VM restart does not reach this side: the relay on the host keeps the
+#   - everything a container needs at start is its config, not set at run time: the hooks that make
+#     its wire's eth0 with address and default route (raw.lxc), and /etc/resolv.conf in its root
+#     before its first start, so its dockerd starts with the gateway as DNS
+# Disk: the pools and /work are loop files whose sizes, with a reserve for the VM, fit on the disk
+# (disk-room.sh). So none of them can take the space of another, or the VM's.
+# eth0 is a persistent TAP made inside the container's network namespace at each start,
+# before its init runs, and it ends with that namespace. It is never in the VM's: nothing the
+# container's root did to it (a name, a qdisc, an address) comes back to the VM or to the next
+# start. Not nictype=physical: that hands the same device back and forth. A wire's forwarder attaches
+# to the TAP in there, so one that ends leaves eth0, its address and its routes in place, and the
+# next one attaches again. A gw VM restart does not reach this side: the relay on the host keeps the
 # forwarder's connection.
 # The wires: /etc/sekivm/wire-<name>.env (PORT, MAC, MTU) from the guest provisioning; this adds
 # CT, the wire's container. The zone side gets no address in the VM.
@@ -35,9 +38,11 @@ log() { echo "zone-image: $*"; }
 fail() { log "FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
 t0=$(date +%s)
 
-# the containers: name, wire, n (10.100.n.0/24), memory, CPUs, processes, root size
+# the containers: name, wire, n (10.100.n.0/24); memory, CPUs, processes, root size
 CONTAINERS="sandbox:a:1 trusted:b:2"
-CT_MEM=768MiB CT_CPUS=2 CT_PROCS=2000 CT_DISK=3GiB POOL_SIZE=8GiB
+CT_MEM=768MiB CT_CPUS=2 CT_PROCS=2000 CT_DISK=3GiB
+# a pool: the root, the image it starts from and btrfs's own; /work; what stays free for the VM
+POOL_MIB=4096 WORK_MIB=4096 RESERVE_MIB=2048
 # AF_VSOCK, by which a container could reach the other wire's relay on the host. AppArmor judges
 # where the kernel makes the socket. seccomp alone is not enough: it does not see io_uring's
 # IORING_OP_SOCKET, and LXC drops the rule for x86's 32-bit calls without a word (libseccomp has
@@ -48,6 +53,7 @@ VSOCK_AA='deny network vsock,'
 VSOCK_DENY='socket errno 97 [0,40,SCMP_CMP_EQ]'
 IMG=sekivm-zone
 
+install -d /usr/local/lib/sekivm
 for c in $CONTAINERS; do
   w=$(echo "$c" | cut -d: -f2)
   [ -f "/etc/sekivm/wire-$w.env" ] || fail "no /etc/sekivm/wire-$w.env: the guest provisioning did not run with wire $w"
@@ -85,17 +91,18 @@ systemctl restart incus.service >/dev/null 2>&1
 ok=
 for _ in $(seq 60); do incus admin waitready --timeout 5 >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
 [ -n "$ok" ] || fail "incusd did not answer: $(journalctl -u incus -n 3 --no-pager | tr '\n' ' ' | cut -c1-200)"
-# a btrfs pool in a sparse loop file: its quotas bound each container's root
-if ! incus storage show default >/dev/null 2>&1; then
-  incus storage create default btrfs size="$POOL_SIZE" >/dev/null 2>/tmp/sekivm-pool.err \
-    || fail "incus storage create default btrfs: $(tail -n 1 /tmp/sekivm-pool.err | cut -c1-160)"
-fi
-incus profile device get default root pool >/dev/null 2>&1 || incus profile device add default root disk path=/ pool=default >/dev/null \
-  || fail "adding the root disk to the default profile"
+# a btrfs pool per container, each in a loop file
+for c in $CONTAINERS; do
+  name=${c%%:*}
+  incus storage show "$name" >/dev/null 2>&1 || incus storage create "$name" btrfs size="${POOL_MIB}MiB" >/dev/null 2>/tmp/sekivm-pool.err \
+    || fail "incus storage create $name btrfs: $(tail -n 1 /tmp/sekivm-pool.err | cut -c1-160)"
+done
 t_incus=$(date +%s)
 
 # the containers' image: Debian with systemd, docker, git, python3 and busybox-static (the rows'
-# probes and nested container), built here from deb.debian.org for this VM's architecture
+# probes and nested container), built here from Debian's archive for this VM's architecture. With
+# trixie-security and trixie-updates, for the build and in the container: mmdebstrap adds neither
+# when it is given a mirror
 img=/var/lib/sekivm-image
 rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
@@ -105,8 +112,12 @@ mmdebstrap --variant=minbase \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
-  trixie "$img/rootfs.tar" http://deb.debian.org/debian > /var/log/sekivm-mmdebstrap.log 2>&1 \
-  || fail "mmdebstrap: $(tail -n 1 /var/log/sekivm-mmdebstrap.log | cut -c1-200)"
+  --customize-hook='for n in trixie trixie-security trixie-updates; do chroot "$1" apt-cache policy | grep -q ",n=$n," || { echo "no $n among the package sources"; exit 1; }; done' \
+  trixie "$img/rootfs.tar" \
+  'deb http://deb.debian.org/debian trixie main' \
+  'deb http://deb.debian.org/debian trixie-updates main' \
+  'deb http://security.debian.org/debian-security trixie-security main' > /var/log/sekivm-mmdebstrap.log 2>&1 \
+  || fail "mmdebstrap: $(grep -E '^(E:|no trixie)' /var/log/sekivm-mmdebstrap.log | head -n 2 | tr '\n' ' ' | cut -c1-200)"
 printf 'architecture: %s\ncreation_date: %s\nproperties:\n  os: debian\n  release: trixie\n  description: sekimore-vm zone container\n' \
   "$(uname -m)" "$(date +%s)" > "$img/meta/metadata.yaml"
 tar -C "$img/meta" -czf "$img/meta.tar.gz" metadata.yaml
@@ -115,19 +126,20 @@ incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias "$IMG" >/dev/nul
 rm -rf "$img"
 t_image=$(date +%s)
 
-# /work: a folder of the VM disk, a mount of its own with nosuid,nodev
+# /work: an ext4 in a loop file. -m 0: no blocks set aside for uid 0
 mkdir -p /srv/work /var/lib/sekivm-vm-canary
-chown 1000:1000 /srv/work
-cat > /etc/systemd/system/srv-work.mount <<'EOF'
+work=/var/lib/sekivm/work.img
+[ -s "$work" ] || { truncate -s "${WORK_MIB}M" "$work" && mkfs.ext4 -q -m 0 "$work"; } || fail "making $work"
+cat > /etc/systemd/system/srv-work.mount <<EOF
 [Unit]
 Description=sekimore-vm: /srv/work without setuid or device files (the containers' /work)
 Before=incus.service
 
 [Mount]
-What=/srv/work
+What=$work
 Where=/srv/work
-Type=none
-Options=bind,nosuid,nodev
+Type=ext4
+Options=loop,nosuid,nodev
 
 [Install]
 WantedBy=local-fs.target
@@ -135,12 +147,46 @@ EOF
 systemctl daemon-reload
 systemctl enable --now srv-work.mount >/dev/null 2>&1 || fail "srv-work.mount: $(systemctl status srv-work.mount --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
 case ,$(findmnt -no OPTIONS /srv/work), in *,nosuid,*nodev,*|*,nodev,*nosuid,*) ;; *) fail "/srv/work is not nosuid,nodev: $(findmnt -no OPTIONS /srv/work)" ;; esac
+rmdir /srv/work/lost+found 2>/dev/null
+chown 1000:1000 /srv/work
+
+echo "RESERVE_MIB=$RESERVE_MIB" > /etc/sekivm/disk.env
+cat > /usr/local/lib/sekivm/disk-room.sh <<'EOF'
+#!/bin/bash
+# disk-room.sh [<MiB>]: what stays free on the VM's disk when each pool and /work is full to its
+# size (and one of them <MiB> larger). Fails when that is less than the VM's reserve. The files are
+# sparse and a discard makes holes again, so it is the sizes that count, not what is allocated.
+set -u
+. /etc/sekivm/disk.env
+left=$(($(df -BM --output=avail / | tail -n 1 | tr -dc 0-9) - ${1:-0})) sizes=
+for f in /var/lib/incus/disks/*.img /var/lib/sekivm/work.img; do
+  size=$(($(stat -c %s "$f") / 1048576)); used=$(($(stat -c %b "$f") / 2048))
+  left=$((left - size + used)); n=${f##*/}; sizes="$sizes ${n%.img} $size MiB,"
+done
+echo "$sizes $left MiB left for the VM when all are full (at least $RESERVE_MIB)"
+[ "$left" -ge "$RESERVE_MIB" ]
+EOF
+cat > /usr/local/lib/sekivm/work-grow.sh <<'EOF'
+#!/bin/bash
+# work-grow.sh <MiB>: /work larger by that much, while the containers use it. It does not shrink.
+set -eu
+case ${1:-} in ''|*[!0-9]*) echo "usage: work-grow.sh <MiB to add>" >&2; exit 2 ;; esac
+f=/var/lib/sekivm/work.img
+exec 9< "$f"; flock 9
+room=$(/usr/local/lib/sekivm/disk-room.sh "$1") || { echo "not enough disk to add $1 MiB:$room" >&2; exit 1; }
+dev=$(findmnt -no SOURCE /srv/work)
+truncate -s "+$1M" "$f"
+losetup -c "$dev"
+resize2fs "$dev" >/dev/null 2>&1 || { echo "resize2fs $dev failed; /work keeps its size" >&2; exit 1; }
+echo "/work: $(df -BM --output=size /srv/work | tail -n 1 | tr -d ' '); $room"
+EOF
+chmod 0755 /usr/local/lib/sekivm/disk-room.sh /usr/local/lib/sekivm/work-grow.sh
 
 # start_log <c>: why it did not start, into the log
 start_log() {
   { echo "== incus start $1"; cat /tmp/sekivm-start.err; echo "== incus info --show-log $1"
     incus info --show-log "$1" 2>&1 | tail -n 30
-    echo "== /run/incus/$1/lxc.conf"; grep -E '^lxc\.(net|seccomp|idmap|mount\.entry)' "/run/incus/$1/lxc.conf" 2>&1
+    echo "== /run/incus/$1/lxc.conf"; grep -E '^lxc\.(net|hook|apparmor|seccomp|idmap|mount\.entry)' "/run/incus/$1/lxc.conf" 2>&1
   } >> /var/log/sekivm-zone-image.log
 }
 started() { [ "$(incus list "$1" -c s -f csv 2>/dev/null)" = RUNNING ]; }
@@ -152,12 +198,12 @@ EOF
   incus delete -f "$name" >/dev/null 2>&1
   # nesting: docker inside; the mknod / setxattr interception: what docker's overlay2 and image
   # unpacking need
-  incus init "$IMG" "$name" -c security.nesting=true \
+  incus init "$IMG" "$name" -s "$name" -c security.nesting=true \
     -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
     -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false \
     -c raw.apparmor="$VSOCK_AA" -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
     >/tmp/sekivm-init.err 2>&1 || fail "incus init $name: $(tail -n 1 /tmp/sekivm-init.err | cut -c1-160)"
-  incus config device override "$name" root size="$CT_DISK" >/dev/null 2>/tmp/sekivm-quota.err \
+  incus config device set "$name" root size="$CT_DISK" >/dev/null 2>/tmp/sekivm-quota.err \
     || fail "root size $CT_DISK for $name: $(tail -n 1 /tmp/sekivm-quota.err | cut -c1-160)"
   incus config device add "$name" work disk source=/srv/work path=/work shift=true >/dev/null || fail "adding /work to $name"
   # its DNS, before anything in it starts: the gateway on its wire
@@ -168,8 +214,9 @@ EOF
   incus file push --mode 0644 /tmp/sekivm-name "$name/etc/hostname" >/dev/null || fail "/etc/hostname into $name"
 done
 
-# Incus's seccomp policy for these containers, from a first start of one without its NIC (no TAP
-# yet in this boot) and without raw.seccomp; then the vsock rule on both
+# Incus's seccomp policy for these containers, from a first start of one without raw.seccomp (and
+# without its wire); then the vsock rule on both. Fixed from here on: a later Incus with another
+# policy needs a new image
 first=sandbox
 incus start "$first" </dev/null 2>/tmp/sekivm-start.err || { start_log "$first"; fail "first start of $first: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
 head -n 1 "/var/lib/incus/security/seccomp/$first" 2>/dev/null | grep -qx 2 || fail "no generated seccomp policy of $first (/var/lib/incus/security/seccomp/$first)"
@@ -177,68 +224,73 @@ head -n 1 "/var/lib/incus/security/seccomp/$first" 2>/dev/null | grep -qx 2 || f
 incus stop -f "$first" </dev/null
 for c in $CONTAINERS; do incus config set "${c%%:*}" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)" </dev/null || fail "raw.seccomp on ${c%%:*}"; done
 
-# the wires' TAPs: persistent, down, without an address, before the containers start
-# udev must not give the TAPs a MAC of its own (MACAddressPolicy=persistent) after ours
-{ echo '# sekimore-vm: the wires keep the MAC wire-tap.sh gives them'; echo '[Match]'; echo 'OriginalName=wire-*'; echo; echo '[Link]'; echo 'MACAddressPolicy=none'; } \
-  > /etc/systemd/network/10-sekivm-wire.link
-install -d /usr/local/lib/sekivm
-cat > /usr/local/lib/sekivm/wire-tap.sh <<'EOF'
+cat > /usr/local/lib/sekivm/confined.sh <<'EOF'
 #!/bin/sh
-# wire-tap.sh <wire>: creates the wire's TAP in the VM's namespace unless it is there
+# confined.sh <container> [<pid of its init>]: stops the container unless its init runs under Incus's
+# AppArmor profile, enforced, and a seccomp filter. Without AppArmor Incus only warns, and AppArmor
+# is all that keeps 32-bit calls and io_uring from AF_VSOCK. Waits for LXC to become the init (10 s).
+i=0
+while [ $i -lt 50 ]; do
+  pid=${2:-$(incus list "^$1\$" -c p -f csv </dev/null)}
+  aa=$(tr -d '\0' 2>/dev/null < "/proc/$pid/attr/current"); sc=$(sed -n 's/^Seccomp:[^0-9]*//p' "/proc/$pid/status" 2>/dev/null)
+  case $aa in "incus-$1_<"*"(enforce)") [ "$sc" = 2 ] && exit 0 ;; esac
+  sleep 0.2; i=$((i + 1))
+done
+echo "$1 is not confined, stopping it: AppArmor '${aa:-none}', seccomp mode '${sc:-none}'" >&2
+incus stop -f "$1" </dev/null
+exit 1
+EOF
+cat > /usr/local/lib/sekivm/wire-ct.sh <<'EOF'
+#!/bin/sh
+# wire-ct.sh up <wire> <address/prefix> <gateway>   LXC's start-host hook of the wire's container
+# wire-ct.sh down <wire>                            its stop hook
+# up: a new TAP as eth0 in the container's network namespace (of LXC_PID), configured, before its
+# init runs; a failure here fails the start. Both let go of the forwarder's old namespace.
 set -eu
-MAC=$(sed -n 's/^MAC=//p' "/etc/sekivm/wire-$1.env"); MTU=$(sed -n 's/^MTU=//p' "/etc/sekivm/wire-$1.env")
-[ ! -e "/sys/class/net/wire-$1" ] || exit 0
-ip tuntap add dev "wire-$1" mode tap
-ip link set dev "wire-$1" address "$MAC" mtu "$MTU"
+w=$2
+. "/etc/sekivm/wire-$w.env"
+mkdir -p /run/sekivm
+rm -f "/run/sekivm/ct-$w"
+if [ "$1" = up ]; then
+  # no start at all without AppArmor (confined.sh judges the profile once the init runs)
+  grep -q "^incus-${CT}_<.*(enforce)" /sys/kernel/security/apparmor/profiles || { echo "wire-ct: no enforced AppArmor profile for $CT" >&2; exit 1; }
+  [ "$(readlink "/proc/$LXC_PID/ns/net")" != "$(readlink /proc/self/ns/net)" ] || { echo "wire-ct: $CT has no network namespace of its own" >&2; exit 1; }
+  # shellcheck disable=SC2016 # expanded inside
+  nsenter -t "$LXC_PID" -n sh -ec 'ip tuntap add dev eth0 mode tap
+    ip link set dev eth0 address "$1" mtu "$2" up
+    ip addr add "$3" dev eth0
+    ip route add default via "$4"' sh "$MAC" "$MTU" "$3" "$4"
+  # the pid and its start time (field 22, counted after the name, which may hold spaces): a pid
+  # alone may be another process by the time it is read
+  echo "$LXC_PID $(sed 's/.*) //' "/proc/$LXC_PID/stat" | cut -d' ' -f20)" > "/run/sekivm/ct-$w.new"
+  mv "/run/sekivm/ct-$w.new" "/run/sekivm/ct-$w"
+fi
+systemctl try-restart --no-block "sekivm-fwd@$w.service"
 EOF
 cat > /usr/local/lib/sekivm/wire-fwd.sh <<'EOF'
 #!/bin/sh
-# wire-fwd.sh <wire>: the wire's forwarder, on eth0 in the wire's container. The container is the
-# one Incus names, never one found by a MAC: a container's root can set any MAC. When the TAP is
-# gone (the container's root can delete eth0), makes a new one for the container's next start.
+# wire-fwd.sh <wire>: the wire's forwarder, on eth0 in the wire's container: the one whose hook
+# (wire-ct.sh) left its init's pid, never one found by a MAC (a container's root can set any). Waits
+# while the container is down or has no eth0 (its root can delete it; the next start makes one).
 set -u
 w=$1
 . "/etc/sekivm/wire-$w.env"
-gone=0 i=0
-while [ $i -lt 60 ]; do
-  pid=$(incus list "^$CT\$" -c p -f csv 2>/dev/null)
-  case $pid in ''|0|*[!0-9]*) pid= ;; esac
-  if [ -n "$pid" ] && [ -n "$(nsenter -t "$pid" -n ip -o link show dev eth0 type tun 2>/dev/null)" ]; then
-    exec nsenter -t "$pid" -n /usr/local/bin/sekivm-cable fwd -connect "vsock:2:$PORT" -dev eth0 -mac "$MAC" -mtu "$MTU" -state "/run/sekivm/fwd-$w.state"
-  fi
-  if [ -e "/sys/class/net/wire-$w" ]; then gone=0; else gone=$((gone + 1)); fi
-  # not at once: while a container starts, the TAP is in neither place that can be seen here
-  if [ $gone -ge 10 ]; then
-    echo "wire-$w is neither in the VM nor eth0 in $CT: a new one; restart $CT to take it" >&2
-    /usr/local/lib/sekivm/wire-tap.sh "$w"
-    gone=0
+while :; do
+  if read -r pid start 2>/dev/null < "/run/sekivm/ct-$w" && [ "$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20)" = "$start" ]; then
+    /usr/local/lib/sekivm/confined.sh "$CT" "$pid" || exit 1
+    if [ -n "$(nsenter -t "$pid" -n ip -o link show dev eth0 type tun 2>/dev/null)" ]; then
+      exec nsenter -t "$pid" -n /usr/local/bin/sekivm-cable fwd -connect "vsock:2:$PORT" -dev eth0 -mac "$MAC" -mtu "$MTU" -state "/run/sekivm/fwd-$w.state"
+    fi
   fi
   echo disconnected > "/run/sekivm/fwd-$w.state"
-  sleep 1; i=$((i + 1))
+  sleep 1
 done
-echo "$CT does not run with its wire as eth0" >&2
-exit 1
 EOF
-chmod 0755 /usr/local/lib/sekivm/wire-tap.sh /usr/local/lib/sekivm/wire-fwd.sh
-cat > /etc/systemd/system/sekivm-wire-taps.service <<'EOF'
-[Unit]
-Description=sekimore-vm: the wires' TAP devices for the containers (down, no address)
-After=systemd-modules-load.service
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/lib/sekivm/wire-tap.sh a
-ExecStart=/usr/local/lib/sekivm/wire-tap.sh b
-
-[Install]
-WantedBy=multi-user.target
-EOF
+chmod 0755 /usr/local/lib/sekivm/confined.sh /usr/local/lib/sekivm/wire-ct.sh /usr/local/lib/sekivm/wire-fwd.sh
 install -d /etc/systemd/system/sekivm-fwd@.service.d
 cat > /etc/systemd/system/sekivm-fwd@.service.d/sekivm-zone.conf <<'EOF'
 # sekimore-vm zone VM: wire %i's TAP is eth0 in its container
 [Unit]
-After=incus.service sekivm-zones.service
 # retried until the container runs, without giving up
 StartLimitIntervalSec=0
 
@@ -248,21 +300,16 @@ ExecStart=/usr/local/lib/sekivm/wire-fwd.sh %i
 EOF
 
 # each container once with everything but the cable (no forwarder in this boot): the image proves
-# here that the container starts with the vsock rules and the idmapped /work, takes its NIC, gets
-# its address and route from its config, and runs dockerd
+# here that the container starts with the vsock rules and the idmapped /work, gets its
+# wire with address and route from its config, and runs dockerd
 checks=
 for c in $CONTAINERS; do
   IFS=: read -r name w n <<EOF
 $c
 EOF
   mac=$(sed -n 's/^MAC=//p' "/etc/sekivm/wire-$w.env"); mtu=$(sed -n 's/^MTU=//p' "/etc/sekivm/wire-$w.env")
-  /usr/local/lib/sekivm/wire-tap.sh "$w" || fail "creating the TAP wire-$w"
-  incus config device add "$name" eth0 nic nictype=physical parent="wire-$w" name=eth0 >/tmp/sekivm-nic.err 2>&1 \
-    || fail "passing wire-$w ($mac) to $name: $(tail -n 1 /tmp/sekivm-nic.err | cut -c1-160)"
-  # eth0's address and default route: LXC's own config of the NIC (its only one, index 0), applied
-  # before the container's init runs
-  incus config set "$name" raw.lxc="$(printf 'lxc.net.0.ipv4.address = 10.100.%s.2/24\nlxc.net.0.ipv4.gateway = 10.100.%s.1\n' "$n" "$n")" \
-    >/tmp/sekivm-nic.err 2>&1 || fail "raw.lxc (eth0's address) on $name: $(tail -n 1 /tmp/sekivm-nic.err | cut -c1-160)"
+  incus config set "$name" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s 10.100.%s.2/24 10.100.%s.1\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n' "$w" "$n" "$n" "$w")" \
+    >/tmp/sekivm-nic.err 2>&1 || fail "raw.lxc (the wire's hooks) on $name: $(tail -n 1 /tmp/sekivm-nic.err | cut -c1-160)"
   incus start "$name" </dev/null 2>/tmp/sekivm-start.err || { start_log "$name"; fail "$name did not start with the vsock rules: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
   ok=
   for _ in $(seq 60); do incus exec "$name" -- true >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
@@ -273,7 +320,13 @@ EOF
   wk=$(incus exec "$name" -- findmnt -no OPTIONS /work 2>&1)
   # shellcheck disable=SC2016 # perl's variables
   v=$(incus exec "$name" -- perl -e 'use Socket; socket(my $s, 40, SOCK_STREAM, 0) or die "$!\n"; print "open\n"' 2>&1)
-  aa=$(cat "/proc/$(incus list "^$name\$" -c p -f csv)/attr/current" 2>&1 | tr -d '\0')
+  pid=$(incus list "^$name\$" -c p -f csv)
+  aa=$(/usr/local/lib/sekivm/confined.sh "$name" "$pid" 2>&1) && aa=
+  # the AppArmor rule by itself: the same call under the container's profile without its seccomp
+  # filter, and (the control) under neither
+  # shellcheck disable=SC2016 # perl's variables
+  sock='use Socket; socket(my $s, 40, SOCK_STREAM, 0) or die "$!\n"; print "open\n"'
+  va=$(aa-exec -p "$(cut -d' ' -f1 "/proc/$pid/attr/current" | tr -d '\0' | sed 's,//&:.*,,')" -- perl -e "$sock" 2>&1); vc=$(perl -e "$sock" 2>&1)
   ok=
   for _ in $(seq 120); do incus exec "$name" -- docker info >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
   if [ "$a" != "10.100.$n.2/24 " ] || ! echo "$r" | grep -q "default via 10.100.$n.1 dev eth0" || [ "$m" != "$mac $mtu " ]; then
@@ -281,21 +334,24 @@ EOF
   fi
   case ,$wk, in *,nosuid,*nodev,*|*,nodev,*nosuid,*) ;; *) fail "/work in $name: $wk (want nosuid,nodev)" ;; esac
   case $v in *'Address family not supported'*) ;; *) fail "socket(AF_VSOCK) in $name: '$v' (want EAFNOSUPPORT)" ;; esac
-  case $aa in *'(enforce)'*) ;; *) fail "no enforced AppArmor profile on $name: '$aa'" ;; esac
+  [ -z "$aa" ] || fail "$aa"
+  [ "$va" = 'Permission denied' ] && [ "$vc" = open ] || fail "socket(AF_VSOCK) under $name's AppArmor profile: '$va' (want Permission denied), without: '$vc' (want open)"
   [ -n "$ok" ] || fail "dockerd in $name did not answer: $(incus exec "$name" -- docker info 2>&1 | tail -n 1 | cut -c1-120); $(incus exec "$name" -- journalctl -u docker -n 3 --no-pager 2>&1 | tr '\n' ' ' | cut -c1-200)"
   incus stop "$name" --timeout 30 </dev/null >/dev/null 2>&1 || incus stop -f "$name" </dev/null
-  # stopped: the TAP is back in the VM, down
-  ip -o link show dev "wire-$w" 2>/dev/null | grep -q 'state DOWN' || fail "wire-$w after $name stopped: '$(ip -o link show dev "wire-$w" 2>&1)'"
+  # stopped: its TAP ended with it
+  [ -z "$(ip -o link show type tun)" ] || fail "a TAP in the VM after $name stopped: $(ip -o link show type tun | head -n 1)"
   checks="$checks $name: eth0 $a$m, /work nosuid,nodev, vsock refused, dockerd up;"
 done
 
-# at boot: the TAPs, the containers, then the forwarders
+room=$(/usr/local/lib/sekivm/disk-room.sh) || fail "the disk is too small:$room"
+
+# at boot
 cat > /etc/systemd/system/sekivm-zones.service <<'EOF'
 [Unit]
-Description=sekimore-vm: the zone's containers, each on its wire's TAP
+Description=sekimore-vm: the zone's containers
 Wants=incus.service
-Requires=srv-work.mount sekivm-wire-taps.service
-After=incus.service srv-work.mount sekivm-wire-taps.service
+Requires=srv-work.mount
+After=incus.service srv-work.mount
 
 [Service]
 Type=oneshot
@@ -303,18 +359,18 @@ RemainAfterExit=yes
 ExecStart=/usr/bin/incus admin waitready --timeout 60
 ExecStart=-/usr/bin/incus start sandbox
 ExecStart=-/usr/bin/incus start trusted
-# fails when one does not run
-ExecStart=/bin/sh -c '[ "$(incus list -c s -f csv | grep -cx RUNNING)" = 2 ]'
+# fails when one does not run, or not confined (that one is stopped)
+ExecStart=/bin/sh -c 'r=0; for c in sandbox trusted; do /usr/local/lib/sekivm/confined.sh $$c || r=1; done; exit $$r'
 
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable sekivm-wire-taps.service sekivm-zones.service >/dev/null 2>&1 || fail "systemctl enable"
+systemctl enable sekivm-zones.service >/dev/null 2>&1 || fail "systemctl enable"
 v=$(systemd-analyze verify sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep -v '^$' | head -n 3)
 [ -z "$v" ] || log "systemd-analyze verify: $v"
 
 apt-get -q clean
 sync
-echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), btrfs pool $POOL_SIZE; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s, incus $((t_incus - t_apt))s, image $((t_image - t_incus))s, total $(($(date +%s) - t0))s;$checks" > "$out"
+echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s, incus $((t_incus - t_apt))s, image $((t_image - t_incus))s, total $(($(date +%s) - t0))s;$checks" > "$out"
 log "$(cat "$out")"

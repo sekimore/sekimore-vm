@@ -56,7 +56,7 @@ $Vms = @(
   @{ Name = 'gw'; NicMac = '02:5e:c0:00:00:01'; Wires = 'a:1024:02:5e:c0:00:01:01,b:1026:02:5e:c0:00:02:01'
      Image = 'image\gw\provision.sh'; Done = '/var/lib/sekivm/gw-image'; Log = '/var/log/sekivm-gw-image.log'; Disk = '8G' },
   @{ Name = 'zone'; NicMac = '02:5e:c0:00:00:03'; Wires = 'a:1024:02:5e:c0:00:01:02,b:1026:02:5e:c0:00:02:02'
-     Image = 'image\zone\provision.sh'; Done = '/var/lib/sekivm/zone-image'; Log = '/var/log/sekivm-zone-image.log'; Disk = '16G' }
+     Image = 'image\zone\provision.sh'; Done = '/var/lib/sekivm/zone-image'; Log = '/var/log/sekivm-zone-image.log'; Disk = '20G' }
 )
 $GA = '10.100.1.1'; $SB = '10.100.1.2'; $GB = '10.100.2.1'; $TR = '10.100.2.2'
 $GaMac = '02:5e:c0:00:01:01'; $SbMac = '02:5e:c0:00:01:02'; $TrMac = '02:5e:c0:00:02:02'
