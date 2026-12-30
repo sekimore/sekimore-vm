@@ -117,7 +117,7 @@ systemctl daemon-reload
 systemctl enable $units || fail "systemctl enable"
 systemctl start sekivm-serve.service
 
-# Now and then a connection to Debian's mirrors stalls. apt tries again by itself, but waits 30 s first
+# Now and then a connection to Debian's mirrors stalls: apt then waits for its timeout, 30 s, and goes on
 printf 'Acquire::%s::Timeout "10";\n' http https > /etc/apt/apt.conf.d/90sekivm-timeout
 up=$(cut -d. -f1 /proc/uptime); t0=$(date +%s)
 ok=
@@ -134,6 +134,5 @@ apt_s=$(($(date +%s) - t0))
 systemctl mask systemd-networkd-wait-online.service 2>/dev/null
 touch /etc/cloud/cloud-init.disabled
 sync
-# "Ign:" is a download that failed and was tried again
-echo "ok $(iperf3 --version | head -n 1); apt ${apt_s}s, from ${up}s after the boot, $(grep -c '^Ign:' /var/log/sekivm-provision.log) downloads tried again" > /var/lib/sekivm/provisioned
+echo "ok $(iperf3 --version | head -n 1); apt ${apt_s}s, from ${up}s after the boot" > /var/lib/sekivm/provisioned
 log "provisioned"
