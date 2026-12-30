@@ -332,7 +332,7 @@ try {
   function Systemd-Row([string]$step, [string]$what) {
     $l = Gw 'systemd'
     $tn = Kv $l 'tenants'
-    $ok = (Kv $l 'active') -eq 'active' -and $l -match 'Seccomp: 2' -and $l -match 'NoNewPrivs: 1' -and `
+    $ok = (Kv $l 'active') -eq 'active' -and $l -match 'Seccomp:\s+2 ' -and $l -match 'NoNewPrivs:\s+1 ' -and `
       [int](Kv $l 'syscallfilter_entries') -gt 0 -and (Kv $l 'ready') -match '^ready tenants=2/2 ' -and `
       (Kv $l 'nrestarts') -eq '0' -and (Kv $l 'eperm_lines') -eq '0' -and $tn -match '(^|;)sandbox up ' -and $tn -match '(^|;)trusted up '
     Row $step $(if ($ok) { 'PASS' } else { 'FAIL' }) "$what`: $l"
@@ -478,7 +478,7 @@ try {
     if ($gone -and $rr.Code -eq 0 -and $wentDown -and -not [double]::IsNaN($upAt) -and -not [double]::IsNaN($u0)) {
       $total = $upAt - $u0
       $totals += $total
-      Row "gw.restart.$round" 'INFO' ('{0:N1}s from the poweroff until sandbox reached https://{1}/ again: openvmm exited after {2:N1}s, sekimore-vm restart gw (boot until the control channel answers) {3:N1}s, then {4:N1}s more ({5})' -f $total, $AllowHost, $exitS, $bootS, ($total - $exitS - $bootS), $w)
+      Row "gw.restart.$round" 'INFO' ('{0:N1}s from the poweroff until sandbox reached https://{1}/ again: openvmm exited after {2:N1}s, sandbox reached it {3:N1}s after the boot started; sekimore-vm restart gw returned after {4:N1}s (it polls the control channel every 2 s)' -f $total, $AllowHost, $exitS, ($total - $exitS), $bootS)
     } else {
       Row "gw.restart.$round" 'FAIL' "openvmm gone: $gone ($('{0:N1}' -f $exitS)s); restart exit $($rr.Code): $(Oneline $rr.Out); sandbox's watch: '$(Oneline $reach)'; zone uptime at the poweroff $u0"
     }

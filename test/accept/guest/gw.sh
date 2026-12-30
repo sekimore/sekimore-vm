@@ -10,7 +10,7 @@
 #   gw.sh systemd                  the unit as systemd runs it: state, restarts, seccomp, tenants
 #   gw.sh restart|reload           systemctl restart / reload, then what the service logged since
 set -u
-one() { tr '\n' ' ' | sed 's/  */ /g; s/ $//'; }
+one() { tr '\t\n' '  ' | sed 's/  */ /g; s/ $//'; }
 ns() { echo "gwt-$1"; }
 case ${1:-} in
   ctr)
