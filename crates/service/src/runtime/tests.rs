@@ -444,6 +444,7 @@ fn down_powers_off_the_guests_stops_relays_and_cleans() {
     let st = svc.down().unwrap();
     assert!(all(&st, VmState::Stopped), "{:?}", states(&st));
     assert!(st.daemon.is_none());
+    assert!(st.vms.iter().all(|v| v.error.is_none()));
     for vm in ["gw", "zone"] {
         let p = f.proc(vm);
         let p = p.lock().unwrap();
@@ -463,7 +464,12 @@ fn down_quits_the_repl_then_kills_when_the_guest_does_not_power_off() {
     let f = Fake::new(|w| w.poweroff_works = false);
     let svc = Service::new(f.clone(), fast());
     svc.up().unwrap();
-    svc.down().unwrap();
+    let st = svc.down().unwrap();
+    assert!(all(&st, VmState::Stopped));
+    for v in &st.vms {
+        let e = v.error.as_deref().unwrap_or_default();
+        assert!(e.starts_with("did not power off within"), "{e}");
+    }
     let p = f.proc("gw");
     let p = p.lock().unwrap();
     assert!(p.quit && !p.killed);

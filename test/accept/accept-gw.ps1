@@ -81,6 +81,7 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 . (Join-Path $PSScriptRoot 'lib.ps1')
 . (Join-Path $PSScriptRoot 'boot.ps1')
 . (Join-Path $PSScriptRoot 'records.ps1')
+. (Join-Path $PSScriptRoot 'enter.ps1')
 $script:Masks = @()   # addresses of this machine's network, once a row uses them
 
 # a file's bytes, with CRLF turned into LF (a Windows checkout may have CRLF)
@@ -226,7 +227,7 @@ try {
     # the guest provisioning (the forwarder units the image builds on) and the image stage
     $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
     if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256) $(Sha256-Hex (Lf-Bytes (Join-Path $Repo 'image\gw\boot.sh')))" }
-    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk)" }
+    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk) $(Agent-Hash)" }
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($Reprovision -or $was -ne $recipe -or -not (Test-Path "$d\provisioned.ok") -or -not (Test-Path "$d\disk.raw")) {
@@ -281,6 +282,7 @@ try {
               if (-not $e) { $e = Push-Bytes $sock $Utf8.GetBytes($PinEnv) '/opt/sekivm/image/pin.env' }
               if (-not $e) { $e = Push-File $sock (Join-Path $Repo 'image\gw\boot.sh') '/opt/sekivm/image/boot.sh' '0755' }
             }
+            if (-not $e -and $n -eq 'zone') { $e = Push-Agent $sock }
             $s = if (-not $e) { Exec-Guest $sock 'systemd-run --quiet --collect --unit=sekivm-image bash /opt/sekivm/image/provision.sh' 20 } else { $null }
             if ($e -or $s.Code -ne 0) { Row "$n.image" 'FAIL' "could not start the image stage: $e $(if ($s) { $s.Out })"; $failed = $n; break }
           } else {
@@ -570,6 +572,7 @@ try {
     'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.root-full', 'restart.root-full.close-in-use') 2700
 
   Boot-Rows
+  Enter-Rows
 
   # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
   Rows-File 'deny.ps1'
@@ -668,9 +671,11 @@ try {
   Row 'zones.reboot' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up: containers $rd, sandbox $h, trusted $h2, ${secs}s after up began; eth0 $(if ($e1 -eq $e2) { "the same: $e2" } else { "$e1 -> $e2" })"
 
   # --- down ------------------------------------------------------------------------------------------------
+  Enter-Open
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
   $r = Svm @('down')
   $left = @(Wait-Gone $before 30)
+  Enter-Closed $r.Out
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
 
   # with the VMs down: starts them again from a copy of the disks
