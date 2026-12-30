@@ -52,7 +52,6 @@ for f in sbin/dockerd sbin/docker-proxy sbin/runc bin/containerd bin/containerd-
 done
 take usr/bin/docker bin/docker
 for f in docker-buildx docker-compose; do take usr/libexec/docker/cli-plugins/$f libexec/cli-plugins/$f; done
-ln -s tini-static "$new/libexec/docker-init"
 ln -s xz "$new/libexec/unxz"
 # by itself: dockerd has libexec/ in its PATH
 mkdir "$new/libexec/shell"; ln -s ../busybox "$new/libexec/shell/sh"
@@ -103,6 +102,7 @@ done < <(find "$new" -type f)
 # the authorities of Debian's ca-certificates, for a dockerd in an image that has none
 cat "$root"/usr/share/ca-certificates/mozilla/*.crt > "$new/etc/ca-certificates.crt"; used="$used ca-certificates"
 mkdir "$new/etc/apparmor.d"; cp -r "$root"/etc/apparmor.d/{abi,abstractions,tunables} "$new/etc/apparmor.d/"
+mkdir "$new/etc/apparmor"; echo '# nothing: the features of the running kernel' > "$new/etc/apparmor/parser.conf"
 install -m 0755 "$src/init" "$src/ca.sh" "$new/"
 install -m 0644 "$src/daemon.json" "$new/etc/"
 install -m 0644 "$src/profile.sh" "$new/"
@@ -112,6 +112,8 @@ for p in $(tr ' ' '\n' <<<"$used" | sort -u); do
 done > "$new/VERSIONS"
 cp -rL "$root/usr/share/common-licenses" "$new/doc/" 2>/dev/null || fail "no common-licenses"
 chown -R 0:0 "$new"; chmod -R u=rwX,go=rX "$new"
+odd=$(find "$new" \( ! -type f ! -type d ! -type l \) -o -perm /6000 | head -n 3)
+[ -z "$odd" ] || fail "neither file, folder nor link, or setuid: $odd"
 
 mkdir -p "${dest%/*}"; [ ! -e "$dest" ] || mv "$dest" "$work/old"
 mv "$new" "$dest"
@@ -119,7 +121,7 @@ if [ "$dest" = "$P" ]; then
   # each once, with its own loader and libraries
   for f in "bin/docker --version" "libexec/dockerd --version" "libexec/containerd --version" "libexec/containerd-shim-runc-v2 -v" "libexec/runc --version" \
     "libexec/docker-proxy --help" "libexec/xz --version" "libexec/ps --version" "libexec/apparmor_parser --version" "libexec/iptables --version" \
-    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/docker-init --version" "libexec/setpriv --version" "libexec/flock --version" "libexec/sshd -V" "libexec/ssh-keygen -q -t ed25519 -N x -f $work/key"; do
+    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/tini-static --version" "libexec/setpriv --version" "libexec/flock --version" "libexec/sshd -V" "libexec/ssh-keygen -q -t ed25519 -N x -f $work/key"; do
     # shellcheck disable=SC2086 # a program and its argument
     "$P"/$f >/dev/null 2>"$work/err" </dev/null || fail "$f: exit $? $(head -n 1 "$work/err")"
   done

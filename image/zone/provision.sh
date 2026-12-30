@@ -18,7 +18,7 @@
 #   - /home and /var/lib/docker are volumes of their own: a new container in its place (ct-make.sh, from
 #     any image; used from the next start, ct-start.sh) has them again
 #   - a container made from another Linux gets an init and docker of ours from the app layer
-#     (layer.sh next to this, with its files in layer/), mounted read-only at /opt/sekimore
+#     (layer.sh next to this, with its files in layer/), mounted at /opt/sekimore: ro,nosuid,nodev
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
 # port and runs what the host asks for in the containers.
 # Disk: the pools and /work are loop files whose sizes, with a reserve for the VM, fit on the disk
@@ -169,6 +169,26 @@ t_image=$(date +%s)
 
 layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
 log "$layer"
+# the containers get it from /srv/layer, whose options they keep: Incus takes no nodev for a folder, and a
+# device file on the VM's disk would open in them. Not mounted, it is empty and such a container does not start
+mkdir -p /srv/layer
+cat > /etc/systemd/system/srv-layer.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the app layer without setuid or device files (the containers' /opt/sekimore)
+Before=incus.service
+
+[Mount]
+What=/opt/sekimore
+Where=/srv/layer
+Type=none
+Options=bind,ro,nosuid,nodev
+
+[Install]
+WantedBy=local-fs.target
+EOF
+systemctl daemon-reload
+systemctl enable --now srv-layer.mount >/dev/null 2>&1 || fail "srv-layer.mount: $(systemctl status srv-layer.mount --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+case ,$(findmnt -no OPTIONS /srv/layer), in *,ro,*nosuid,*nodev,*) ;; *) fail "/srv/layer is not ro,nosuid,nodev: $(findmnt -no OPTIONS /srv/layer)" ;; esac
 t_layer=$(date +%s)
 
 # /work: an ext4 in a loop file. -m 0: no blocks set aside for uid 0
@@ -410,7 +430,8 @@ quiet incus config device set "$new" root size="$DISK"
 quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
 init=
 if [ -n "$layer" ]; then
-  quiet incus config device add "$new" app disk source=/opt/sekimore path=/opt/sekimore readonly=true
+  # no readonly=true: Incus would mount it again with that alone, without nosuid,nodev
+  quiet incus config device add "$new" app disk source=/srv/layer path=/opt/sekimore
   init='lxc.init.cmd = /opt/sekimore/init'
 fi
 vols=$(incus storage volume list "$c" type=custom -c n -f csv </dev/null) || fail "Incus does not list the volumes of $c"
@@ -579,7 +600,7 @@ cat > /etc/systemd/system/sekivm-zones.service <<'EOF'
 Description=sekimore-vm: the zone's containers
 Wants=incus.service
 Requires=srv-work.mount
-After=incus.service srv-work.mount
+After=incus.service srv-work.mount srv-layer.mount
 
 [Service]
 Type=oneshot
