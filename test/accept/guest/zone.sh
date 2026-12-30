@@ -12,6 +12,16 @@
 #   zone.sh httpsk <src> <name> <ip>    the same without checking the certificate: only the gateway
 #                                       can make it fail (a deny row's control)
 #   zone.sh nosni <src> <ip>            curl https://<ip>/ (no SNI): the same
+#   zone.sh net <allowed> <trusted's own> <denied> <ip of allowed> <ip of trusted's own>
+#                                       what each container gets of these names, asked at the same time:
+#                                       yes (name and https), no (the gateway says no to the name, no
+#                                       https), closed (DNS timed out, no https), else what was seen; last
+#                                       "wires ok" when both forwarders are connected to the gw VM
+#   zone.sh keep <src> <tag> <name> <ip>    probe.py keep in the container, in the background
+#   zone.sh kept <src> <tag>            what it printed
+#   zone.sh unkeep <src> <tag>          ends it
+#   zone.sh get <src> <url> [<name>:<port>:<ip>]   curl <url>, that name at that address, no
+#                                       certificate check: "ok <code> <start of the page>" or "fail <why>"
 #   zone.sh attack <args...>            wire-attack.py <args...> as root in sandbox (its eth0 is wire a)
 #   zone.sh attack-v6 on                sandbox's eth0 for the IPv6 attacks: IPv6 on, no RA, no DAD
 #   zone.sh mac-ping <mac> <own mac> <gw>   sandbox's eth0 at another MAC, ping, and back: ping's exit
@@ -76,6 +86,37 @@ case ${1:-} in
     esac
     o=$(incus exec "$(ct "$2")" -- curl -sS -o /dev/null -m 10 "${extra[@]}" -w '%{http_code}' "$url" 2>&1); rc=$?
     if [ "$rc" = 0 ]; then echo "ok $o"; else echo "fail curl exit $rc: $(echo "$o" | tr '\n' ' ' | cut -c1-160)"; fi
+    ;;
+  net)
+    see() { # <gateway> <name> <ip> [-k]
+      c=$(ct "$1")
+      d=$(incus exec "$c" -- python3 "$IN/probe.py" dns "$1" "$2" --timeout 3 </dev/null 2>&1)
+      h=$(incus exec "$c" -- curl -sS -o /dev/null --connect-timeout 4 -m 10 ${4:+"$4"} --resolve "$2:443:$3" -w '%{http_code}' "https://$2/" </dev/null 2>&1) && h="ok $h"
+      case $d in 'ok rcode=0 answers='[0-9]*) r=yes ;; 'ok rcode=3'*) r=no ;; 'fail no answer: timed out'*) r=closed ;; *) r=odd ;; esac
+      case $r/$h in yes/ok*) ;; */ok* | yes/* | odd/*) r="odd (dns: $d; https: $(echo "$h" | one | cut -c1-80))" ;; esac
+      echo "$c $2 $r"
+    }
+    # -k: no certificate decides over the denied name, only the gateway
+    exec 11< <(see 10.100.1.1 "$2" "$5") 12< <(see 10.100.1.1 "$3" "$6") 13< <(see 10.100.1.1 "$4" "$5" -k) \
+      14< <(see 10.100.2.1 "$2" "$5") 15< <(see 10.100.2.1 "$3" "$6") 16< <(see 10.100.2.1 "$4" "$5" -k)
+    for i in 11 12 13 14 15 16; do IFS= read -r l <&$i; printf '%s, ' "$l"; done
+    # a closed tenant answers no ping either
+    a=$(head -c 60 /run/sekivm/fwd-a.state 2>&1 | one); b=$(head -c 60 /run/sekivm/fwd-b.state 2>&1 | one)
+    case $a/$b in connected*/connected*) echo 'wires ok' ;; *) echo "wires a: $a, b: $b" ;; esac
+    ;;
+  keep)
+    incus exec "$(ct "$2")" -- sh -c 'rm -f "/run/sekivm-keep-$1"; systemd-run --quiet --collect --unit="sekivm-keep-$1" -p "StandardOutput=file:/run/sekivm-keep-$1" python3 "$2/probe.py" keep "$4" 443 --sni "$3"' sh "$3" "$IN" "$4" "$5" 2>&1 && echo keeping
+    ;;
+  kept)
+    incus exec "$(ct "$2")" -- cat "/run/sekivm-keep-$3" 2>&1 | one; echo
+    ;;
+  unkeep)
+    incus exec "$(ct "$2")" -- systemctl stop "sekivm-keep-$3" >/dev/null 2>&1; echo ok
+    ;;
+  get)
+    extra=(); [ -n "${4:-}" ] && extra=(--resolve "$4")
+    o=$(incus exec "$(ct "$2")" -- curl -sSk -m 10 "${extra[@]}" -w '\n%{http_code}' "$3" 2>&1 | tr -d '\0'; exit "${PIPESTATUS[0]}"); rc=$?
+    if [ "$rc" = 0 ]; then echo "ok $(echo "$o" | tail -n 1) $(echo "$o" | sed '$d' | one | cut -c1-60)"; else echo "fail curl exit $rc: $(echo "$o" | one | cut -c1-160)"; fi
     ;;
   attack)
     shift

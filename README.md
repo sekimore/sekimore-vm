@@ -12,9 +12,11 @@ Work in progress.
 | `crates/cli` | `sekimore-vm`: the CLI and the daemon (`sekimore-vm daemon`), one binary |
 | `crates/service` | the daemon: owns the VMs and the relays, REST API on a per-user AF_UNIX socket |
 | `crates/api` | REST types (serde), shared with other clients |
+| `crates/approve` | the person's approval of a project's rules: key, approved copies, review. The CLI links it, the daemon does not; an orchestrator takes it over |
 | `crates/vmm` | the VMM trait, the OpenVMM adapter (Windows), a stub elsewhere, the pin check |
 | `crates/proto` | wire formats: the cable's frames, the control channel, sessions in the containers |
 | `crates/guest-agent` | in the zone VM: runs `exec` and `shell` in the containers; built there with Debian's `rustc` |
+| `crates/sync` | two-way sync of a host folder with a folder in the VM: the host's half and the guest's (`sekimore-sync-agent`), over any byte stream; not joined to the daemon yet |
 | `third_party/openvmm` | the pinned OpenVMM fork build (commit and sha256) |
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
@@ -26,6 +28,8 @@ sekimore-vm up        # start the daemon if needed, boot the gw VM and the zone 
 sekimore-vm status    # one line per VM and per wire (-v for details, --json)
 sekimore-vm down      # power off, stop the relays, remove the sockets; disks stay
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
+sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
+sekimore-vm approve <project> --withdraw    # close both zones
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
@@ -34,11 +38,58 @@ sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout
 Both run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
 environment goes in except the terminal's kind.
 
-- What a container writes on your terminal is cleaned: no clipboard, no window title, no queries
-  that type an answer for you. `exec` on a terminal keeps text and colours only; `exec --raw` and a
-  pipe or file get the exact bytes.
+- What a container writes on your terminal is cleaned: no clipboard, no window title, no links.
+  `exec` on a terminal keeps text and colours only.
+- `exec --raw`, a pipe and a file get the exact bytes. So does what comes after the pipe:
+  `exec ... | less -R`, and `exec` over an `ssh` without a terminal, put them on your terminal
+  uncleaned.
+- A container can make its prompt look like your own. `shell` says on a line of its own which zone it
+  enters, and when it ended.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
-- A command ends with its client: close the window and it is gone.
+- A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
+  `docker run`) goes on until `down`.
+
+## Rules
+
+Which hosts the zones reach comes from the project's `.sekimore/config.yml`, in sekimore-gw's format:
+
+```yaml
+allow_domains: [pypi.org, .pythonhosted.org]
+trusted:                      # what differs for the trusted zone
+  add: [deploy.example]
+  remove: [pypi.org]
+```
+
+- The file is a request. What runs in the sandbox may write it, so nothing in it counts until a
+  person approves it on the host. A later edit waits for the next `approve`; `status` says so.
+- `approve` shows what opens and what closes, and the file's line, and how many entries open directly
+  before the question. It puts in force exactly the bytes it read.
+- Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
+  sha256; the 12 digits elsewhere are only for reading.
+- Every start of the gateway begins closed. `up` and `restart gw` put the approved version in force
+  again without a question. If the gateway's service alone crashed, `status` says so: run `up`.
+- `approve --withdraw` says "closed" only when the gateway confirms it. If it does not get there, `status`
+  shows what is still in force, and `up` or another `--withdraw` closes it. While nothing was ever
+  approved, the image's own rules are in force; `status` says that, too.
+- One project at a time: approving another one replaces it.
+- Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
+  them are **not enforced**.
+
+What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
+(`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed
+is gone (or the whole file), `up` closes both zones and asks you to approve again:
+
+```toml
+[ceiling]
+deny_domains = ["gist.example"]
+
+[projects.shop]
+trusted.add = ["status.example"]
+```
+
+The approval key, the approved copies and their history are in `approvals/` of sekimore-vm's state folder
+(`SEKIMORE_VM_APPROVALS` for another one). No VM reaches it; any program of the same user does.
+Do not put it in a folder a zone can write to. On macOS and Linux a key that others can read is refused.
 
 Checks on Linux:
 

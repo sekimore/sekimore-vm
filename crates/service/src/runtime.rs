@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sekimore_vm_api::{DaemonInfo, Status, VmState, VmStatus};
+use sekimore_vm_api::{
+    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
+};
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::Boot;
 use sekimore_vm_vmm::{Verified, VmSpec};
@@ -37,6 +39,8 @@ impl std::fmt::Display for ApiError {
     }
 }
 
+mod gateway;
+
 /// What the REST handlers call.
 pub trait Api: Send + Sync {
     fn status(&self) -> Status;
@@ -54,6 +58,14 @@ pub trait Api: Send + Sync {
     /// The same for the gw VM, for the stream of signatures ([`crate::signing`]).
     fn open_gw(&self) -> Result<Stream, ApiError> {
         Err(ApiError::Failed("no gw VM".into()))
+    }
+    /// Passes one request on to sekimore-gw's API in the running gw VM.
+    fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        Err(ApiError::Failed("gateway: not supported".into()))
+    }
+    /// Has sekimore-gw take its rules over its API, signed by one of these keys.
+    fn gateway_keys(&self, _keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
+        Err(ApiError::Failed("gateway: not supported".into()))
     }
 }
 
@@ -241,7 +253,9 @@ impl<H: Host> Service<H> {
         {
             let mut g = self.lock();
             for i in 0..g.vms.len() {
-                let p = self.host.start_vm(&verified, &g.vms[i].spec)?;
+                let spec = &g.vms[i].spec;
+                let direct = self.host.prepare_boot(spec)?;
+                let p = self.host.start_vm(&verified, spec, direct)?;
                 g.vms[i].proc = Some(p);
             }
             g.verified = Some(verified);
@@ -327,12 +341,14 @@ impl<H: Host> Service<H> {
                 .host
                 .exec(name, "systemctl poweroff", Duration::from_secs(10));
         }
+        let mut forced = Vec::new();
         if !running.is_empty() {
             self.wait_exit(self.timing.poweroff);
             {
                 let mut g = self.lock();
                 for vm in g.vms.iter_mut() {
                     if let Some(p) = vm.proc.as_mut() {
+                        forced.push(vm.name);
                         let _ = p.quit();
                     }
                 }
@@ -353,6 +369,12 @@ impl<H: Host> Service<H> {
             } else {
                 VmState::Stopped
             };
+            if mark_stopped && forced.contains(&vm.name) {
+                vm.error = Some(format!(
+                    "did not power off within {} s: stopped by force",
+                    self.timing.poweroff.as_secs()
+                ));
+            }
         }
         for r in g.relays.iter_mut() {
             if let Some(mut r) = r.take() {
@@ -444,8 +466,8 @@ impl<H: Host> Service<H> {
             i
         };
         let spec = self.lock().vms[i].spec.clone();
-        // a VM that could not boot again is left running
-        self.host.check_boot(&spec).map_err(|e| (false, e))?;
+        // a VM whose next boot cannot be prepared is left running
+        let direct = self.host.prepare_boot(&spec).map_err(|e| (false, e))?;
         self.stop_one(i);
         // the VMM that just exited may still hold the VM (vfkit's disk lock)
         self.host.wait_free(&spec).map_err(|e| (true, e))?;
@@ -467,7 +489,7 @@ impl<H: Host> Service<H> {
             };
             let p = self
                 .host
-                .start_vm(verified, &v.spec)
+                .start_vm(verified, &v.spec, direct)
                 .map_err(|e| (true, e))?;
             v.proc = Some(p);
         }
@@ -647,6 +669,15 @@ impl<H: Host> Api for Service<H> {
 
     fn open_gw(&self) -> Result<Stream, ApiError> {
         self.open("gw")
+    }
+
+    fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        self.pass_on(call).map_err(ApiError::Failed)
+    }
+
+    fn gateway_keys(&self, keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
+        self.set_keys(keys).map_err(ApiError::Failed)?;
+        Ok(serde_json::json!({}))
     }
 
     fn down(&self) -> Result<Status, ApiError> {

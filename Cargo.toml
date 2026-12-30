@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/api", "crates/cable", "crates/cli", "crates/guest-agent", "crates/proto", "crates/service", "crates/vmm"]
+members = ["crates/api", "crates/approve", "crates/cable", "crates/cli", "crates/guest-agent", "crates/proto", "crates/service", "crates/sync", "crates/vmm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ repository = "https://github.com/sekimore/sekimore-vm"
 
 [workspace.dependencies]
 sekimore-vm-api = { path = "crates/api" }
+sekimore-vm-approve = { path = "crates/approve" }
 sekimore-vm-cable = { path = "crates/cable" }
 sekimore-vm-guest-agent = { path = "crates/guest-agent" }
 sekimore-vm-proto = { path = "crates/proto" }
@@ -18,12 +19,18 @@ sekimore-vm-service = { path = "crates/service" }
 sekimore-vm-vmm = { path = "crates/vmm" }
 # the same filter as in the gateway, from the same source: move both together
 sekimore-gw-signing = { git = "https://github.com/sekimore/sekimore-gw", rev = "1f3044d9aa2e2c44cab0b743a7ac99ec4b078715" }
+base64 = "0.22"
+ed25519-dalek = "2.2"
+getrandom = "0.3"
 httparse = "1.10"
 libc = "0.2"
 ring = "0.17"
+rustix = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+unicode-normalization = "0.1"
 uds_windows = "1.2"
 windows-sys = "0.61"
 
