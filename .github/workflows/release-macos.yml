@@ -125,6 +125,9 @@ jobs:
           # the zip unpacks into a folder named like the zip
           ditto "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$name"
           ditto -c -k --keepParent "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out/$name.zip"
+          if [ -f "$RUNNER_TEMP/dist/vfkit" ]; then
+            .github/scripts/macos-check-zip.sh "$RUNNER_TEMP/out/$name.zip" "$RUNNER_TEMP/dist"
+          fi
           (cd "$RUNNER_TEMP/out" && shasum -a 256 "$name.zip" | tee SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -219,6 +222,7 @@ jobs:
           # the zip unpacks into a folder named like the zip
           ditto "$RUNNER_TEMP/dist" "$RUNNER_TEMP/$name"
           ditto -c -k --keepParent "$RUNNER_TEMP/$name" "$RUNNER_TEMP/out/$name.zip"
+          .github/scripts/macos-check-zip.sh "$RUNNER_TEMP/out/$name.zip" "$RUNNER_TEMP/dist"
           echo "ZIP=$RUNNER_TEMP/out/$name.zip" >> "$GITHUB_ENV"
       - name: Notarize
         env:

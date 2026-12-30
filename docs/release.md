@@ -10,8 +10,8 @@ hardened runtime, notarizes it and attaches the zip to a draft release. The tag 
 | `vfkit-<upstream tag>-<n>` | vfkit (`third_party/vfkit/`), to be pinned afterwards |
 | `v<version>` | `sekimore-vm`, with the pinned vfkit byte for byte. Fails before the approval while no build is pinned |
 
-Both match `v*`, so the tag ruleset and the environment's tag rule below cover both. A workflow for
-another platform that runs on `v*` must leave `vfkit-*` out.
+Both match `v*`, the pattern of the tag ruleset and of the environment's tag rule below, so those
+cover both. A workflow for another platform that runs on `v*` must leave `vfkit-*` out.
 
 - Push of a tag: the `build` job compiles, with no environment and no secrets. The `release`
   job (environment `release`) downloads those binaries, checks their sha256 against the build

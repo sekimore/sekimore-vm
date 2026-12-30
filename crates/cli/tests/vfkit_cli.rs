@@ -128,6 +128,14 @@ fn no_pin_and_the_wrong_sha256_given() {
     assert!(e.contains(&format!("sha256 {got}, want {want}")), "{e}");
 }
 
+/// The cases below return early when their pin is not there: this fails when CI meant it to be.
+#[test]
+fn the_stand_in_is_pinned_when_the_run_says_so() {
+    if std::env::var_os("VFKIT_TEST_EXPECT_PIN").is_some() {
+        assert_eq!(pinned(), Some(sha(&fake())));
+    }
+}
+
 /// Only when the stand-in is what is pinned: the released vfkit is not in the repository.
 #[test]
 fn pinned_and_the_right_binary() {

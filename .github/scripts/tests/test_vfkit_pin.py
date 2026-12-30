@@ -122,12 +122,33 @@ class Case(unittest.TestCase):
 
     def test_a_patch_changed_after_the_build_was_pinned(self):
         self.pin_it()
+        cached = self.d / "new/folder/vfkit"
+        self.assertEqual(self.run_(self.vf / "fetch.sh", cached)[0], 0)
         with open(self.repo / json.loads(self.pin.read_text())["patches"][0], "a") as f:
             f.write("\n")
         rc, out = self.run_(self.vf / "fetch.sh", self.dest)
         self.assertEqual(rc, 1, out)
         self.assertIn("changed after it was built", out)
         self.assertFalse(self.dest.exists())
+        rc, out = self.run_(self.vf / "fetch.sh", cached)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed after it was built", out)
+
+    def test_check_zip(self):
+        s = self.repo / ".github/scripts/macos-check-zip.sh"
+        dist = self.d / "dist"
+        dist.mkdir()
+        (dist / "vfkit").write_bytes(self.bin)
+        self.assertEqual(self.run_(s, self.d / "zip", dist)[0], 0)
+        for files, msg in [
+            ({"vfkit": b"other", "vfkit-NOTICES.txt": b"x"}, "want " + sha(self.bin)),
+            ({"vfkit": self.bin, "a/vfkit": self.bin, "vfkit-NOTICES.txt": b"x"}, "2 entries"),
+            ({"vfkit": self.bin}, "no vfkit-NOTICES.txt"),
+        ]:
+            self.serve(make_zip(files))
+            rc, out = self.run_(s, self.d / "zip", dist)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(msg, out)
 
     def test_pin_build_refuses(self):
         before = self.pin.read_text()

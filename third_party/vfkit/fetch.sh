@@ -24,13 +24,20 @@ if [ -z "$want" ]; then
   echo "fetch.sh: no pinned vfkit build in third_party/vfkit/pin.json" >&2
   exit 3
 fi
+version=$("$here/version.sh")
+check_version() {
+  LC_ALL=C grep -aqF -- "$version" "$1" ||
+    fail "the pinned build is not $version: pin.json's source or patches changed after it was built"
+}
 if [ -z "$notices" ] && [ -f "$dest" ] && [ "$(sha256 "$dest")" = "$want" ]; then
+  check_version "$dest"
   chmod 755 "$dest"
   exit 0
 fi
 url=$(pinval zip_url)
 zip_want=$(pinval zip_sha256)
 
+mkdir -p "$(dirname "$dest")"
 work=$(mktemp -d "${TMPDIR:-/tmp}/vfkit-fetch.XXXXXX")
 part=$dest.part.$$
 trap 'rm -rf "$work" "$part"' EXIT
@@ -40,9 +47,7 @@ got=$(sha256 "$work/vfkit.zip")
 unzip -p "$work/vfkit.zip" '*/vfkit' > "$part" || fail "$url: no vfkit in the zip"
 got=$(sha256 "$part")
 [ "$got" = "$want" ] || fail "vfkit in $url: sha256 $got, want $want"
-version=$("$here/version.sh")
-LC_ALL=C grep -aqF -- "$version" "$part" ||
-  fail "the pinned build is not $version: pin.json's source or patches changed after it was built"
+check_version "$part"
 if [ -n "$notices" ]; then
   unzip -p "$work/vfkit.zip" '*/vfkit-NOTICES.txt' > "$notices" || fail "$url: no vfkit-NOTICES.txt in the zip"
 fi

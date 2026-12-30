@@ -18,4 +18,6 @@ pin["artifacts"] = [{"target": "aarch64-macos", "file": "vfkit", "sha256": sha}]
 json.dump(pin, open(sys.argv[1], "w"), indent=2)
 PY
 cd "$root"
+# without this a pin that did not reach the build would only skip the pinned cases
+export VFKIT_TEST_EXPECT_PIN=1
 cargo test "$@"
