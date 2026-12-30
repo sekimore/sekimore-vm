@@ -1,0 +1,1027 @@
+//! One side's folder: listed, read and changed only through its open top directory.
+//!
+//! A change is made only when what is there is still what the decision was made on, and what it
+//! replaces or removes is moved into the history, never deleted. A file appears under its name
+//! only once it is complete and on the disk.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::ops::Bound;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+
+use crate::history::{By, History, Keep};
+use crate::model::{Key, Rec, RecKind, Sha};
+use crate::names::{fold, path_problem, split, Exclude, TMP_PREFIX};
+use crate::os::{self, Dir, Kind, Meta};
+use crate::watch::{Dirty, Watch};
+
+/// Directories a walk keeps open; deeper ones are opened again from the top.
+const OPEN_DIRS: usize = 32;
+pub(crate) const CHUNK: usize = 256 * 1024;
+
+#[derive(Debug)]
+pub enum Fail {
+    /// What is there is not what the decision was made on. Looked at again in the next round.
+    Changed(&'static str),
+    Io(io::Error),
+}
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Fail {
+        Fail::Io(e)
+    }
+}
+
+impl std::fmt::Display for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fail::Changed(s) => f.write_str(s),
+            Fail::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub entries: usize,
+    pub file: u64,
+}
+
+/// What a scan found changed since the one before.
+#[derive(Debug, Default)]
+pub struct Delta {
+    pub set: Vec<(String, Rec)>,
+    pub gone: Vec<String>,
+}
+
+/// What a walk of the folder, or of a part of it, found.
+#[derive(Default)]
+struct Found {
+    entries: BTreeMap<String, Rec>,
+    odd: Vec<(String, String)>,
+    hashes: HashMap<String, (Meta, Sha)>,
+    /// Which directory each one is.
+    dirs: HashMap<String, (u64, u64)>,
+}
+
+/// A complete file under a temporary name, next to where it will go.
+pub struct Staged {
+    dir: Arc<Dir>,
+    tmp: String,
+    file: Option<File>,
+    path: String,
+    key: Key,
+    expect: Option<Key>,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        self.file = None;
+        if !self.tmp.is_empty() {
+            let _ = self.dir.remove_file(&self.tmp);
+        }
+    }
+}
+
+pub struct Tree {
+    /// Files have an executable bit here. Without one any bit is the expected one.
+    pub exec: bool,
+    top: Dir,
+    pub history: History,
+    /// Whose version a file is that a cut run left on its way into the history.
+    pub leftovers: By,
+    pruned: Instant,
+    /// The last scan: every name, and those that cannot be on a host, as they may be shown, with
+    /// why. The latter are not looked into.
+    entries: BTreeMap<String, Rec>,
+    odd: Vec<(String, String)>,
+    /// The sha256 of every file of it, for as long as the file stays the same version.
+    hashes: HashMap<String, (Meta, Sha)>,
+    dirs: HashMap<String, (u64, u64)>,
+    /// Directories to look at again whether or not there is a notice: changed by this side, or
+    /// with something in them that could not be read.
+    again: BTreeSet<String>,
+    /// The last scan is not to be built on.
+    stale: bool,
+    parent: Option<(String, Arc<Dir>)>,
+    unsynced: HashMap<String, Arc<Dir>>,
+}
+
+fn unique() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    format!(
+        "{:x}-{:x}-{:x}",
+        std::process::id(),
+        t,
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Being received: worthless after a crash.
+fn tmp_name() -> String {
+    format!("{TMP_PREFIX}tmp-{}", unique())
+}
+
+/// On its way into the history: after a crash the next scan moves it there.
+fn old_name() -> String {
+    format!("{TMP_PREFIX}old-{}", unique())
+}
+
+impl Tree {
+    pub fn open(folder: &Path, history: &Path) -> io::Result<Tree> {
+        Ok(Tree {
+            exec: os::HAS_EXEC,
+            top: Dir::open_path(folder)?,
+            history: History::open(history)?,
+            leftovers: By::Host,
+            pruned: Instant::now(),
+            entries: BTreeMap::new(),
+            odd: Vec::new(),
+            hashes: HashMap::new(),
+            dirs: HashMap::new(),
+            again: BTreeSet::new(),
+            stale: true,
+            parent: None,
+            unsynced: HashMap::new(),
+        })
+    }
+
+    /// Whether `folder` still names the directory that is open.
+    pub fn is_at(&self, folder: &Path) -> bool {
+        let same = || -> io::Result<bool> {
+            let (a, b) = (Dir::open_path(folder)?.meta()?, self.top.meta()?);
+            Ok((a.id, a.dev) == (b.id, b.dev))
+        };
+        same().unwrap_or(false)
+    }
+
+    pub fn free_space(&self) -> io::Result<u64> {
+        self.top.free_space()
+    }
+
+    fn walk(&self, path: &str, create: bool) -> io::Result<Dir> {
+        let mut d = self.top.try_clone()?;
+        for c in path.split('/').filter(|c| !c.is_empty()) {
+            d = match d.open_dir(c) {
+                Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                    match d.create_dir(c) {
+                        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                        _ => {}
+                    }
+                    d.open_dir(c)?
+                }
+                r => r?,
+            };
+        }
+        Ok(d)
+    }
+
+    /// The directory a path is in. The last one is kept: a batch is mostly one directory's files.
+    fn parent(&mut self, path: &str, create: bool) -> io::Result<Arc<Dir>> {
+        let (p, _) = split(path);
+        if let Some((q, d)) = &self.parent {
+            if q == p {
+                return Ok(d.clone());
+            }
+        }
+        let d = Arc::new(self.walk(p, create)?);
+        self.parent = Some((p.to_owned(), d.clone()));
+        Ok(d)
+    }
+
+    /// Ends a batch: the names made since the last call are durable, and no directory stays open
+    /// (it may be moved or removed before the next batch).
+    pub fn flush_dirs(&mut self) -> io::Result<()> {
+        self.parent = None;
+        let mut r = Ok(());
+        for (_, d) in self.unsynced.drain() {
+            r = r.and(d.sync());
+        }
+        r
+    }
+
+    // ---- reading
+
+    pub fn entries(&self) -> &BTreeMap<String, Rec> {
+        &self.entries
+    }
+
+    pub fn odd(&self) -> &[(String, String)] {
+        &self.odd
+    }
+
+    /// Brings [`Tree::entries`] up to date: of the whole folder when `full`, or when the notices
+    /// of `watch` do not say enough, and else of the directories they name. `tick` is called
+    /// often; an error from it ends the scan.
+    pub fn scan(
+        &mut self,
+        exclude: &Exclude,
+        limits: Limits,
+        watch: &mut Watch,
+        full: bool,
+        tick: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Delta> {
+        if full && self.pruned.elapsed() > Duration::from_secs(24 * 3600) {
+            self.history.prune(crate::HISTORY_DAYS);
+            self.pruned = Instant::now();
+        }
+        self.parent = None;
+        // taken before anything is looked at: what changes from here on is noted for the next one
+        let dirty = watch.take();
+        let r = if full || self.stale || dirty.all || !watch.ok() {
+            self.stale = true;
+            self.scan_all(exclude, limits, watch, tick)
+        } else {
+            self.stale = true;
+            self.scan_some(exclude, limits, watch, dirty, tick)
+        };
+        self.stale = r.is_err();
+        r
+    }
+
+    fn scan_all(
+        &mut self,
+        exclude: &Exclude,
+        limits: Limits,
+        watch: &mut Watch,
+        tick: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Delta> {
+        let mut out = Found {
+            hashes: HashMap::with_capacity(self.hashes.len()),
+            ..Found::default()
+        };
+        watch.begin();
+        let top = self.top.try_clone()?;
+        let r = self.descend(String::new(), top, exclude, limits, watch, &mut out, tick);
+        watch.end();
+        r?;
+        self.again = troubled(&out, limits);
+        let mut d = Delta::default();
+        for (p, r) in &out.entries {
+            if self.entries.get(p) != Some(r) {
+                d.set.push((p.clone(), *r));
+            }
+        }
+        let gone = |p: &&String| !out.entries.contains_key(*p);
+        d.gone.extend(self.entries.keys().filter(gone).cloned());
+        (self.entries, self.odd, self.hashes, self.dirs) =
+            (out.entries, out.odd, out.hashes, out.dirs);
+        Ok(d)
+    }
+
+    fn scan_some(
+        &mut self,
+        exclude: &Exclude,
+        limits: Limits,
+        watch: &mut Watch,
+        dirty: Dirty,
+        tick: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Delta> {
+        let mut out = Found::default();
+        let mut places = std::mem::take(&mut self.again);
+        places.extend(dirty.dirs);
+        places.extend(dirty.deep.iter().map(|p| split(p).0.to_owned()));
+        // of a directory that is not known yet, the nearest one that is: it is found from there
+        let places: BTreeSet<String> = places
+            .into_iter()
+            .map(|p| {
+                let mut p = p.as_str();
+                while !p.is_empty() && !self.dirs.contains_key(p) {
+                    p = split(p).0;
+                }
+                p.to_owned()
+            })
+            .collect();
+        let mut listed: HashSet<String> = HashSet::new();
+        // looked through with all that is in them
+        let mut whole: HashSet<String> = HashSet::new();
+        for at in places {
+            tick()?;
+            if above(&at, &whole) {
+                continue;
+            }
+            let looked = self.walk(&at, false).and_then(|dir| {
+                watch.directory(&at, &dir);
+                self.list(&at, &dir, exclude, limits, &mut out, tick)
+                    .map(|todo| (dir, todo))
+            });
+            let (dir, todo) = match looked {
+                Ok(r) => r,
+                Err(e) if at.is_empty() || e.kind() == io::ErrorKind::QuotaExceeded => {
+                    return Err(e)
+                }
+                // no directory any more: its parent has changed as well, and is looked at now or next
+                Err(_) if !self.is_dir(&at) => {
+                    self.again.insert(split(&at).0.to_owned());
+                    continue;
+                }
+                Err(_) => {
+                    tick()?;
+                    out.entries
+                        .insert(at.clone(), Rec::plain(RecKind::Unreadable));
+                    out.dirs.remove(&at);
+                    whole.insert(at);
+                    continue;
+                }
+            };
+            for name in todo {
+                let path = join(&at, &name);
+                let known = self
+                    .dirs
+                    .get(&path)
+                    .is_some_and(|d| out.dirs.get(&path) == Some(d));
+                if known && !dirty.deep.contains(&path) {
+                    continue;
+                }
+                match dir.open_dir(&name) {
+                    Ok(d) => {
+                        self.descend(path.clone(), d, exclude, limits, watch, &mut out, tick)?
+                    }
+                    Err(e) => unopened(&path, &e, &mut out),
+                }
+                whole.insert(path);
+            }
+            listed.insert(at);
+        }
+        self.again.extend(troubled(&out, limits));
+
+        // what was there before in the places that were looked at
+        let mut gone = Vec::new();
+        for at in &listed {
+            let start = if at.is_empty() {
+                String::new()
+            } else {
+                format!("{at}/")
+            };
+            let mut from = Bound::Excluded(start.clone());
+            while let Some((p, _)) = self
+                .entries
+                .range::<str, _>((as_str(&from), Bound::Unbounded))
+                .next()
+            {
+                let Some(rest) = p.strip_prefix(&start) else {
+                    break;
+                };
+                if let Some((sub, _)) = rest.split_once('/') {
+                    // '0' follows '/': past everything in there
+                    from = Bound::Included(format!("{start}{sub}0"));
+                    continue;
+                }
+                let stays = out.entries.get(p);
+                if stays.is_none() {
+                    gone.push(p.clone());
+                }
+                if self.dirs.contains_key(p) && stays.is_none_or(|r| r.kind != RecKind::Dir) {
+                    whole.insert(p.clone());
+                }
+                from = Bound::Excluded(p.clone());
+            }
+        }
+        for at in &whole {
+            let (from, to) = (format!("{at}/"), format!("{at}0"));
+            let inside = self
+                .entries
+                .range::<str, _>((Bound::Excluded(from.as_str()), Bound::Excluded(to.as_str())));
+            let left = |p: &&String| !out.entries.contains_key(*p);
+            gone.extend(inside.map(|(p, _)| p).filter(left).cloned());
+        }
+        gone.sort_unstable();
+        gone.dedup();
+
+        let new = |p: &&String| !self.entries.contains_key(*p);
+        let count = self.entries.len() + out.entries.keys().filter(new).count() - gone.len();
+        if count + self.odd.len() > limits.entries {
+            return Err(too_many(limits));
+        }
+        for p in &gone {
+            self.entries.remove(p);
+        }
+        for p in gone.iter().chain(out.entries.keys()) {
+            self.hashes.remove(p);
+            self.dirs.remove(p);
+        }
+        self.odd
+            .retain(|(p, _)| !listed.contains(split(p).0) && !above(p, &whole));
+        self.odd.append(&mut out.odd);
+        self.hashes.extend(out.hashes);
+        self.dirs.extend(out.dirs);
+        let mut d = Delta {
+            set: Vec::new(),
+            gone,
+        };
+        for (p, r) in out.entries {
+            if self.entries.get(&p) != Some(&r) {
+                self.entries.insert(p.clone(), r);
+                d.set.push((p, r));
+            }
+        }
+        Ok(d)
+    }
+
+    fn is_dir(&self, path: &str) -> bool {
+        let (parent, name) = split(path);
+        let m = self.walk(parent, false).and_then(|d| d.stat(name));
+        matches!(m, Ok(Some(m)) if m.kind == Kind::Dir)
+    }
+
+    /// Everything in `dir`, whose path is `path`.
+    #[allow(clippy::too_many_arguments)] // the parts of one scan
+    fn descend(
+        &mut self,
+        path: String,
+        dir: Dir,
+        exclude: &Exclude,
+        limits: Limits,
+        watch: &mut Watch,
+        out: &mut Found,
+        tick: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
+        struct Level {
+            path: String,
+            dir: Option<Dir>,
+            todo: Vec<String>,
+        }
+        let mut stack: Vec<Level> = Vec::new();
+        let mut next = Some((path, dir));
+        loop {
+            if let Some((path, dir)) = next.take() {
+                watch.directory(&path, &dir);
+                match self.list(&path, &dir, exclude, limits, out, tick) {
+                    Ok(todo) => stack.push(Level {
+                        path,
+                        dir: Some(dir),
+                        todo,
+                    }),
+                    // not "empty": that would delete its files on the other side
+                    Err(e)
+                        if !path.is_empty()
+                            && e.kind() != io::ErrorKind::QuotaExceeded
+                            && tick().is_ok() =>
+                    {
+                        out.dirs.remove(&path);
+                        out.entries.insert(path, Rec::plain(RecKind::Unreadable));
+                    }
+                    Err(e) => return Err(e),
+                }
+                if stack.len() > OPEN_DIRS {
+                    let i = stack.len() - 1 - OPEN_DIRS;
+                    stack[i].dir = None;
+                }
+            }
+            let Some(l) = stack.last_mut() else {
+                return Ok(());
+            };
+            let Some(name) = l.todo.pop() else {
+                stack.pop();
+                continue;
+            };
+            let path = join(&l.path, &name);
+            let opened = match &l.dir {
+                Some(d) => d.open_dir(&name),
+                None => self.walk(&path, false),
+            };
+            match opened {
+                Ok(d) => next = Some((path, d)),
+                Err(e) => unopened(&path, &e, out),
+            }
+        }
+    }
+
+    /// Lists one directory into `out`, and returns the names of those in it.
+    fn list(
+        &mut self,
+        at: &str,
+        dir: &Dir,
+        exclude: &Exclude,
+        limits: Limits,
+        out: &mut Found,
+        tick: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<Vec<String>> {
+        let full = |name: &str| join(at, name);
+        let mut todo = Vec::new();
+        for e in dir.list()? {
+            tick()?;
+            let name = match e.name {
+                Ok(n) => n,
+                Err(shown) => {
+                    if out.odd.len() < limits.entries {
+                        out.odd.push((full(&shown), "not-unicode".into()));
+                    }
+                    continue;
+                }
+            };
+            let Some(m) = e.meta else { continue };
+            if name.starts_with(TMP_PREFIX) {
+                self.leftover(dir, &name, &full(&name), m);
+                continue;
+            }
+            if exclude.name(&name) {
+                continue;
+            }
+            let path = full(&name);
+            if out.entries.len() + out.odd.len() >= limits.entries {
+                return Err(too_many(limits));
+            }
+            if let Some(why) = path_problem(&path) {
+                out.odd.push((path, why.into()));
+                continue;
+            }
+            let rec = match m.kind {
+                Kind::Dir => {
+                    todo.push(name);
+                    out.dirs.insert(path.clone(), (m.dev, m.id));
+                    Rec::plain(RecKind::Dir)
+                }
+                Kind::Link => Rec::plain(RecKind::Link),
+                Kind::Other => Rec::plain(RecKind::Other),
+                Kind::File => {
+                    let known = self
+                        .hashes
+                        .get(&path)
+                        .filter(|(v, _)| *v == m)
+                        .map(|(_, s)| *s);
+                    let sha = match known {
+                        Some(s) => Ok(Some(s)),
+                        None if m.size > limits.file => Ok(None),
+                        None => hash(dir, &name, &m, tick),
+                    };
+                    match sha {
+                        Ok(sha) => {
+                            if let Some(s) = sha {
+                                out.hashes.insert(path.clone(), (m, s));
+                            }
+                            Rec {
+                                kind: RecKind::File,
+                                size: m.size,
+                                exec: m.mode & 0o100 != 0,
+                                sha,
+                                ctime: m.ctime,
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(_) => {
+                            tick()?;
+                            Rec::plain(RecKind::Unreadable)
+                        }
+                    }
+                }
+            };
+            out.entries.insert(path, rec);
+        }
+        Ok(todo)
+    }
+
+    /// Only a run that was cut leaves one: no write is under way during a scan.
+    fn leftover(&mut self, dir: &Dir, name: &str, path: &str, m: Meta) {
+        if m.kind != Kind::File || path_problem(path).is_some() {
+            return;
+        }
+        if name[TMP_PREFIX.len()..].starts_with("old-") {
+            let k = Keep {
+                by: self.leftovers,
+                force: self.leftovers == By::Vm,
+            };
+            if let Ok(fits) = self.history.room(m.size, k) {
+                let _ = self.history.take(dir, name, path, k.by, fits);
+            }
+        } else {
+            let _ = dir.remove_file(name);
+        }
+    }
+
+    /// A regular file of the folder, for reading.
+    pub fn read(&mut self, path: &str) -> io::Result<(File, u64)> {
+        let (f, m) = self.parent(path, false)?.open_file(split(path).1)?;
+        Ok((f, m.size))
+    }
+
+    /// What is at a name now.
+    fn now(&self, dir: &Dir, path: &str) -> Result<Option<(Key, Meta)>, Fail> {
+        let name = split(path).1;
+        let Some(m) = dir.stat(name)? else {
+            return Ok(None);
+        };
+        match m.kind {
+            Kind::Dir => Ok(Some((Key::Dir, m))),
+            Kind::File => {
+                let sha = match self.hashes.get(path) {
+                    Some((v, s)) if *v == m => *s,
+                    _ => hash(dir, name, &m, &mut || Ok(()))?
+                        .ok_or(Fail::Changed("it is being written"))?,
+                };
+                Ok(Some((Key::File(sha, m.mode & 0o100 != 0), m)))
+            }
+            _ => Err(Fail::Changed("a link or a special file is there now")),
+        }
+    }
+
+    /// The version at a path, when it is the expected one.
+    fn expected(&self, dir: &Dir, path: &str, expect: Key) -> Result<Meta, Fail> {
+        match self.now(dir, path)? {
+            Some((k, m)) if k == expect => Ok(m),
+            Some((Key::File(a, _), m))
+                if !self.exec && matches!(expect, Key::File(b, _) if a == b) =>
+            {
+                Ok(m)
+            }
+            _ => Err(Fail::Changed("it changed since the scan")),
+        }
+    }
+
+    // ---- writing
+
+    /// Not left to the notices: some systems give none of what this process does.
+    fn touched(&mut self, path: &str) {
+        self.again.insert(split(path).0.to_owned());
+    }
+
+    /// Receives a file under a temporary name. `body` gives its bytes piece by piece, then None.
+    pub fn stage(
+        &mut self,
+        path: &str,
+        key: Key,
+        expect: Option<Key>,
+        body: &mut dyn FnMut() -> io::Result<Option<Vec<u8>>>,
+    ) -> Result<Staged, Fail> {
+        let Key::File(sha, exec) = key else {
+            return Err(Fail::Changed("not a file"));
+        };
+        self.touched(path);
+        let dir = self.parent(path, true)?;
+        let like = match expect {
+            Some(_) => dir.stat(split(path).1)?.map(|m| m.mode),
+            None => None,
+        };
+        let tmp = tmp_name();
+        let file = dir.create_file(&tmp, exec, like)?;
+        let mut s = Staged {
+            dir,
+            tmp,
+            file: Some(file),
+            path: path.to_owned(),
+            key,
+            expect,
+        };
+        let mut h = Sha256::new();
+        while let Some(b) = body()? {
+            h.update(&b);
+            if let Some(f) = &mut s.file {
+                f.write_all(&b)?;
+            }
+        }
+        if Sha::finish(h) != sha {
+            return Err(Fail::Changed("its contents are not what the scan saw"));
+        }
+        Ok(s)
+    }
+
+    /// Puts staged files under their names, after their contents are on the disk.
+    pub fn commit(&mut self, staged: Vec<Staged>, keep: &[Keep]) -> Vec<Result<(), Fail>> {
+        let flushed: Vec<io::Result<()>> = std::thread::scope(|t| {
+            // a drive takes many flushes at once far faster than one by one
+            let n = staged.len().div_ceil(8).max(1);
+            let each = |s: &Staged| s.file.as_ref().map_or(Ok(()), os::sync_file);
+            let jobs: Vec<_> = staged
+                .chunks(n)
+                .map(|c| t.spawn(move || c.iter().map(each).collect::<Vec<_>>()))
+                .collect();
+            jobs.into_iter()
+                .zip(staged.chunks(n))
+                .flat_map(|(j, c)| {
+                    j.join().unwrap_or_else(|_| {
+                        c.iter().map(|_| Err(io::Error::other("flush"))).collect()
+                    })
+                })
+                .collect()
+        });
+        if let Some(f) = staged.iter().find_map(|s| s.file.as_ref()) {
+            if let Err(e) = os::sync_disk(f) {
+                let e = Fail::Io(e).to_string();
+                return staged
+                    .iter()
+                    .map(|_| Err(Fail::Io(io::Error::other(e.clone()))))
+                    .collect();
+            }
+        }
+        staged
+            .into_iter()
+            .zip(flushed)
+            .enumerate()
+            .map(|(i, (s, f))| {
+                let k = keep.get(i).copied().unwrap_or_default();
+                f.map_err(Fail::Io).and_then(|()| self.install(s, k))
+            })
+            .collect()
+    }
+
+    fn install(&mut self, mut s: Staged, keep: Keep) -> Result<(), Fail> {
+        let name = split(&s.path).1.to_owned();
+        let Some(file) = s.file.take() else {
+            return Err(Fail::Changed("not staged"));
+        };
+        let written = s.dir.file_meta(&file)?;
+        drop(file); // Windows renames no file that is open for writing
+        match s.expect {
+            None => {
+                s.dir.rename_new(&s.tmp, &s.dir, &name).map_err(taken)?;
+                s.tmp.clear();
+            }
+            Some(k) => {
+                let was = self.expected(&s.dir, &s.path, k)?;
+                let fits = self.history.room(was.size, keep)?;
+                let old = old_name();
+                s.dir.rename_new(&s.tmp, &s.dir, &old)?;
+                s.tmp = old;
+                if s.dir.exchange(&s.tmp, &name)? {
+                    // now the replaced file is under our name: is it the one that was looked at?
+                    if !self.is(&s.dir, &s.tmp, &was) {
+                        let back = s.dir.exchange(&s.tmp, &name);
+                        if back.is_err() || !self.is(&s.dir, &s.tmp, &written) {
+                            s.tmp.clear(); // not ours: left for the next scan to keep
+                        }
+                        return Err(Fail::Changed("it was written meanwhile"));
+                    }
+                } else {
+                    let aside = self.set_aside(&s.dir, &name, &was)?;
+                    let put = s.dir.rename_new(&s.tmp, &s.dir, &name);
+                    if put.is_err() {
+                        // a file saved there meanwhile stays, and the old one goes to the history
+                        let _ = s.dir.rename_new(&aside, &s.dir, &name);
+                    }
+                    put.map_err(taken)?;
+                    s.tmp = aside;
+                }
+                // when this fails it stays where it is, and the next scan tries again
+                let _ = self.history.take(&s.dir, &s.tmp, &s.path, keep.by, fits);
+                s.tmp.clear();
+            }
+        }
+        if let (Ok(Some(m)), Key::File(sha, _)) = (s.dir.stat(&name), s.key) {
+            if m.same_but_name(&written) {
+                self.hashes.insert(s.path.clone(), (m, sha));
+            }
+        }
+        self.unsynced
+            .insert(split(&s.path).0.to_owned(), s.dir.clone());
+        Ok(())
+    }
+
+    fn is(&self, dir: &Dir, name: &str, was: &Meta) -> bool {
+        matches!(dir.stat(name), Ok(Some(m)) if m.same_but_name(was))
+    }
+
+    /// Takes the file `was` away from its name; when another one was there by then, puts it back.
+    fn set_aside(&self, dir: &Dir, name: &str, was: &Meta) -> Result<String, Fail> {
+        let old = old_name();
+        dir.rename_new(name, dir, &old)?;
+        if self.is(dir, &old, was) {
+            return Ok(old);
+        }
+        // if the name is taken again, the next scan moves this one to the history
+        let _ = dir.rename_new(&old, dir, name);
+        Err(Fail::Changed("it was written meanwhile"))
+    }
+
+    /// Moves a file into the history.
+    pub fn delete(&mut self, path: &str, expect: Key, keep: Keep) -> Result<(), Fail> {
+        self.touched(path);
+        let dir = self.parent(path, false)?;
+        let was = self.expected(&dir, path, expect)?;
+        if was.kind != Kind::File {
+            return Err(Fail::Changed("not a file"));
+        }
+        let fits = self.history.room(was.size, keep)?;
+        let old = self.set_aside(&dir, split(path).1, &was)?;
+        let _ = self.history.take(&dir, &old, path, keep.by, fits);
+        self.unsynced.insert(split(path).0.to_owned(), dir);
+        Ok(())
+    }
+
+    /// Gives a file a name of its own, `<stem>.sync-conflict-<time>-host<ext>`, and returns its path.
+    pub fn set_apart(&mut self, path: &str, expect: Key) -> Result<String, Fail> {
+        self.touched(path);
+        let dir = self.parent(path, false)?;
+        self.expected(&dir, path, expect)?;
+        let (parent, name) = split(path);
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 && name.len() - i <= 32 => name.split_at(i),
+            _ => (name, ""),
+        };
+        let mut stem = stem;
+        while stem.len() > 180 {
+            let mut c = stem.chars();
+            c.next_back();
+            stem = c.as_str();
+        }
+        for i in 1..1000 {
+            let n = if i == 1 {
+                String::new()
+            } else {
+                format!("-{i}")
+            };
+            let new = format!("{stem}{CONFLICT}{}-host{n}{ext}", stamp(SystemTime::now()));
+            match dir.rename_new(name, &dir, &new) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                r => {
+                    r?;
+                    self.unsynced.insert(parent.to_owned(), dir);
+                    return Ok(if parent.is_empty() {
+                        new
+                    } else {
+                        format!("{parent}/{new}")
+                    });
+                }
+            }
+        }
+        Err(Fail::Changed("no free name for the conflict copy"))
+    }
+
+    pub fn mkdir(&mut self, path: &str) -> Result<(), Fail> {
+        self.touched(path);
+        self.parent = None;
+        self.walk(path, true)?;
+        let dir = self.parent(path, false)?;
+        self.unsynced.insert(split(path).0.to_owned(), dir);
+        Ok(())
+    }
+
+    /// False: it is not empty. What the Finder leaves in every directory does not count.
+    pub fn rmdir(&mut self, path: &str) -> Result<bool, Fail> {
+        self.touched(path);
+        let dir = match self.parent(path, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            r => r?,
+        };
+        let name = split(path).1;
+        let gone = |r: io::Result<()>| match r {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            r => r.map(|()| true),
+        };
+        let mut done = gone(dir.remove_dir(name))?;
+        if !done {
+            let d = dir.open_dir(name)?;
+            let junk = |e: &os::Entry| {
+                let f = e.name.as_deref().map(fold).unwrap_or_default();
+                (f == ".ds_store" || f.starts_with("._"))
+                    && e.meta.is_some_and(|m| m.kind == Kind::File)
+            };
+            let left = d.list()?;
+            if !left.iter().all(junk) {
+                return Ok(false);
+            }
+            for e in &left {
+                if let (Ok(n), Some(m)) = (&e.name, e.meta) {
+                    let fits = self.history.room(m.size, Keep::default())?;
+                    self.history
+                        .take(&d, n, &format!("{path}/{n}"), By::Host, fits)?;
+                }
+            }
+            drop(d);
+            done = gone(dir.remove_dir(name))?;
+        }
+        self.unsynced.insert(split(path).0.to_owned(), dir);
+        Ok(done)
+    }
+}
+
+/// What marks a conflict copy's name.
+pub const CONFLICT: &str = ".sync-conflict-";
+
+fn taken(e: io::Error) -> Fail {
+    match e.kind() {
+        io::ErrorKind::AlreadyExists => Fail::Changed("another file took its name"),
+        _ => Fail::Io(e),
+    }
+}
+
+/// None when the file is not, or does not stay, the version `m`.
+fn hash(
+    dir: &Dir,
+    name: &str,
+    m: &Meta,
+    tick: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<Option<Sha>> {
+    let (mut f, now) = dir.open_file(name)?;
+    if now != *m {
+        return Ok(None);
+    }
+    let mut h = Sha256::new();
+    let mut left = m.size + 1; // a file that grows for ever ends here
+    let mut buf = vec![0; CHUNK.min(left as usize)];
+    while left > 0 {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        left = left.saturating_sub(n as u64);
+        tick()?;
+    }
+    Ok((dir.file_meta(&f)? == *m).then(|| Sha::finish(h)))
+}
+
+/// `20261230-154501`, in UTC.
+pub(crate) fn stamp(t: SystemTime) -> String {
+    let s = t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let (days, s) = ((s / 86400) as i64, s % 86400);
+    // days to a date of the Gregorian calendar, counted in 400 year eras from 0000-03-01
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        s / 3600,
+        s / 60 % 60,
+        s % 60
+    )
+}
+
+fn join(at: &str, name: &str) -> String {
+    if at.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{at}/{name}")
+    }
+}
+
+fn as_str(b: &Bound<String>) -> Bound<&str> {
+    b.as_ref().map(String::as_str)
+}
+
+/// Whether `path` or a directory it is in is one of these.
+fn above(path: &str, of: &HashSet<String>) -> bool {
+    let mut p = path;
+    while !p.is_empty() {
+        if of.contains(p) {
+            return true;
+        }
+        p = split(p).0;
+    }
+    false
+}
+
+fn too_many(limits: Limits) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::QuotaExceeded,
+        format!("more than {} files", limits.entries),
+    )
+}
+
+fn unopened(path: &str, e: &io::Error, out: &mut Found) {
+    out.dirs.remove(path);
+    if e.kind() == io::ErrorKind::NotFound {
+        out.entries.remove(path);
+    } else {
+        out.entries
+            .insert(path.to_owned(), Rec::plain(RecKind::Unreadable));
+    }
+}
+
+/// The directories of what could not be read, or was being written.
+fn troubled(f: &Found, limits: Limits) -> BTreeSet<String> {
+    f.entries
+        .iter()
+        .filter(|(_, r)| match r.kind {
+            RecKind::Unreadable => true,
+            RecKind::File => r.sha.is_none() && r.size <= limits.file,
+            _ => false,
+        })
+        .map(|(p, _)| split(p).0.to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        for (s, want) in [
+            (0, "19700101-000000"),
+            (951_782_399, "20000228-235959"),
+            (951_782_400, "20000229-000000"),
+            (4_107_542_400, "21000301-000000"),
+            (1_798_645_501, "20261230-154501"),
+        ] {
+            assert_eq!(stamp(UNIX_EPOCH + Duration::from_secs(s)), want);
+        }
+    }
+}
