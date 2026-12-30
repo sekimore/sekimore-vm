@@ -22,5 +22,14 @@
   "codesign": {
     "identifier": "io.github.sekimore.vfkit",
     "options": "runtime"
-  }
+  },
+  "artifacts": [
+    {
+      "target": "aarch64-macos",
+      "file": "vfkit",
+      "sha256": "9ac11fbcffc13247e61a6c8841f291550b9ffe07f0bc8ce2ab35c37ec47f4267",
+      "zip_url": "https://github.com/sekimore/sekimore-vm/releases/download/vfkit-v0.6.4-1/vfkit-v0.6.4-1-macos-arm64.zip",
+      "zip_sha256": "97a2a21a33dba52668903b3deb1d7e5f71a74d4c66d2148e0e3487edd75b2c3f"
+    }
+  ]
 }
