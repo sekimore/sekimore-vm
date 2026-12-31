@@ -1407,6 +1407,24 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
         .handed
         .iter()
         .all(|h| *h == crate::bundle::none(h.zone)));
+    // a zone VM whose image cannot take files (slice 1's) has none to lose: nothing approved is
+    // no failure there, but files to bring are
+    f.w().refuses = Some("unknown kind");
+    f.w()
+        .bundles
+        .insert("sandbox", (200, bundle("sandbox", "A")));
+    let got = of(&Api::bundles(&s, &Bundles { approved: false }).unwrap());
+    assert_eq!(got, [ok("sandbox", 0), ok("trusted", 0)]);
+    let got = of(&Api::bundles(&s, &Bundles { approved: true }).unwrap());
+    let old = Some("the zone VM's image is too old for this: build it again".to_string());
+    assert_eq!(
+        got,
+        [
+            ("sandbox".into(), 0, old.clone()),
+            ("trusted".into(), 0, old)
+        ]
+    );
+    f.w().refuses = None;
     f.w().bundles.insert("trusted", (404, "{}".into()));
     // what it says ends up in a terminal
     f.w()

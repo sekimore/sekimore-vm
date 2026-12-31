@@ -134,7 +134,7 @@ pub fn hand_over(mut guest: Stream, set: &Set) -> Result<(), String> {
     said
 }
 
-const OLD: &str = "the zone VM's image is too old for this: build it again";
+pub(crate) const OLD: &str = "the zone VM's image is too old for this: build it again";
 
 #[cfg(test)]
 mod tests {
