@@ -108,6 +108,7 @@ finish() {
   FINISHED=1
   trap '' INT TERM HUP PIPE   # a second Ctrl-C does not cut this short
   for p in $PROV_PIDS $WAN_PIDS $LISTEN_PID ${SIGN_PID:-}; do kill -9 "$p" 2>/dev/null; done
+  wan_logs
   rm -f "${PROV:?}"/*   # sockets, and gvproxy's configs and tokens
   # a run that stopped half-way leaves no VM either. Only this script's daemon, not the user's own
   if [ -n "${SVM:-}" ] && [ "${SEKIMORE_VM_HOME:-}" = "$VMHOME" ]; then
@@ -282,6 +283,9 @@ init_kit() {
 # this user, so the VM's connections go where this Mac's own go, through a VPN too; vmnet's NAT
 # (virtio-net,nat) may not (Issue #174). It forwards no port of this Mac.
 wan_start() {
+  # left by a run that was killed with -9: only our two programs, as started here with these paths
+  _old=$(pgrep -f -- "$GVPROXY -config $PROV/$1-gvproxy\.json|$VFKIT --cpus .*$PROV/$1\.sock,")
+  for p in $_old; do kill -9 "$p" 2>/dev/null; done
   _s=$PROV/$1-wan.sock
   rm -f "$_s" "$PROV/$1-gvproxy.log"
   "$PY" -c 'import json, os, secrets, sys
@@ -310,13 +314,15 @@ json.dump({
   done
   die "gvproxy for $1 made no socket within 10 s: $(tail_of "$PROV/$1-gvproxy.log")"
 }
-# wan_stop: ends them, after their VMs
+# wan_stop: ends them, after their VMs; their logs go into the results
 wan_stop() {
+  wan_logs
   for p in $WAN_PIDS; do kill "$p" 2>/dev/null; done
   _left=$(wait_gone 5 $WAN_PIDS)
   for p in $_left; do kill -9 "$p" 2>/dev/null; done
   WAN_PIDS=
 }
+wan_logs() { for _v in $VMS; do cp "$PROV/$_v-gvproxy.log" "$R/$_v-provision-gvproxy.log" 2>/dev/null; done; }
 # net_check <vm>: once, as soon as the control channel answers, so before apt has tried for long.
 # 1 with a row when the VM cannot fetch from Debian's mirror
 net_check() {
@@ -331,13 +337,13 @@ net_check() {
   esac
   _u=https://deb.debian.org/debian/dists/trixie/InRelease
   if curl -fsS -o /dev/null -m 15 "$_u" 2>/dev/null; then _h="this Mac itself reaches $_u"; else _h="this Mac itself does not reach $_u either (curl: exit $?)"; fi
+  [ -z "${https_proxy:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ] || _h="$_h, by the proxy that your environment names; the VM has none and connects directly"
   row "$1.network" FAIL "the $1 VM does not get to the network: ${_g#FAIL }. $_h. The VM's connections are made by a program on this Mac, $GVPROXY. Look at a VPN and at a firewall or security software on this Mac: does it block this program, or ask about it? Then run this again"
   return 1
 }
-# prov_log <vm>: of a boot that failed, its whole log and gvproxy's into the results; prints what
-# apt complained of. On the Mac the guest's /dev/console is not the console the host records
+# prov_log <vm>: of a boot that failed, its whole log into the results; prints what apt complained of.
+# wan_stop has gvproxy's. On the Mac the guest's /dev/console is not the console the host records
 prov_log() {
-  cp "$PROV/$1-gvproxy.log" "$R/$1-provision-gvproxy.log" 2>/dev/null
   prov_ex "$1" 'cat /var/log/sekivm-provision.log' 20 > "$R/$1-provision.log" || { echo "no log from the VM"; return; }
   _e=$(grep -aE '^(Err:|E: |W: |  )|FAIL' "$R/$1-provision.log" | tail -n 6 | tr -d '\r' | tr '\n' '|' | sed 's/|$//; s/|/ | /g')
   echo "$1-provision.log in the results: ${_e:-no error in it}"

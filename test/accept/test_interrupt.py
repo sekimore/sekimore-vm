@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -105,7 +106,7 @@ class Provisioning(Stubbed):
         (work / "bin/sekivm-cable").write_text("#!/bin/sh\n")
         (work / "bin/sekivm-cable").chmod(0o755)
         env.update(ANSWERS=json.dumps(answers))
-        self.d, self.prov = d, work / "prov"
+        self.d, self.prov, self.env = d, work / "prov", env
         args = ["--images-only"] if script == "accept-gw.sh" else []
         p = subprocess.Popen(["/bin/bash", str(HERE / script), "--results", str(d / "results"), *args], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -159,14 +160,50 @@ class Provisioning(Stubbed):
                 self.assertNotIn("Get:1 fine", out)
                 self.nothing_is_left()
 
+    def test_a_failed_image_has_the_logs_too(self):
+        p = self.start("accept-gw.sh", {"sha256sum": pinned("gvproxy") + "  x", "python3 -": "ok fetched", "provisioned": "ok",
+                                        "sekivm-provision.log": "the whole log", "gw-image": "FAIL the build"})
+        out = p.communicate(timeout=60)[0].decode()
+        self.assertRegex(out, r"FAIL +gw\.image .*FAIL the build")
+        self.assertEqual(self.result("gw-provision.log"), "the whole log")
+        for vm in "gw", "zone":
+            self.assertEqual(self.result(vm + "-provision-gvproxy.log"), "stub gvproxy\n")
+        self.nothing_is_left()
+
+    def test_a_proxy_that_only_the_mac_has_is_named(self):
+        for proxy in "", "http://proxy.example:3128":
+            with self.subTest(proxy), unittest.mock.patch.dict(os.environ, https_proxy=proxy):
+                p = self.start("accept-gw.sh", {"base64 -d": "FAIL connection: x"})
+                out = p.communicate(timeout=60)[0].decode()
+                self.assertEqual("by the proxy that your environment names" in out, bool(proxy), out)
+                self.assertNotIn("proxy.example", out)
+
+    def test_what_a_killed_run_left_is_ended_by_the_next(self):
+        p = self.start("accept-gw.sh", {"base64 -d": "ok fetched"})
+        self.wait_for_both()
+        p.kill()
+        p.wait(10)
+        old = self.pids("gvproxy") + self.pids("vfkit")
+        for x in old:
+            os.kill(x, 0)   # they are there
+        env = dict(self.env, ANSWERS=json.dumps({"base64 -d": "FAIL connection: x"}))
+        q = subprocess.run(p.args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        self.assertIn("gw.network", q.stdout.decode())
+        for x in old:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(x, 0)
+
+    def wait_for_both(self):
+        end = time.monotonic() + 30
+        while len(self.pids("vfkit")) < 2 and time.monotonic() < end:
+            time.sleep(0.05)
+
     def test_stopped_in_the_middle(self):
         for script in "accept-gw.sh", "accept.sh":
             for sig in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
                 with self.subTest(script=script, sig=sig.name):
                     p = self.start(script, {"base64 -d": "ok fetched"})
-                    end = time.monotonic() + 30
-                    while len(self.pids("vfkit")) < 2 and time.monotonic() < end:
-                        time.sleep(0.05)
+                    self.wait_for_both()
                     # each has the lease for its own VM's MAC, and no port of the host is forwarded
                     cs = [json.loads(x) for x in (self.d / "gvproxy.json").read_text().splitlines()]
                     self.assertEqual([c["stack"]["dhcpStaticLeases"] for c in cs],
