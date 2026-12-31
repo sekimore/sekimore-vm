@@ -170,7 +170,7 @@ try {
   Row 'rules.withdraw-failed' $(if ($ok) { 'PASS' } else { 'FAIL' }) "a withdrawal that does not reach the gateway: exit $($r.Code), $($r.Out); status: $($s1.Out); up closes: exit $($u.Code), $t, $dns2"
 
   # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
-  # so, and nothing goes to the forge. No token is anywhere here
+  # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
   $forge = "name: accept`nallow_domains: [$AllowHost, github.com, api.github.com]`nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}`nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}]}]`n"
   [IO.File]::WriteAllText($ApFile, $forge, $Utf8)
   $r = Svm @('approve', 'accept', '--file', $ApFile)
@@ -182,7 +182,7 @@ try {
     if ($l -match 'on the host, run sekimore-vm login github') { break }
     Start-Sleep -Seconds 5
   }
-  $ok = $r2.Code -eq 0 -and $s1.Out -match 'secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' -and $g -match 'sekimore-gw: ' -and $g -match 'exit 128' -and $l -match 'on the host, run sekimore-vm login github'
+  $ok = $r2.Code -eq 0 -and $s1.Out -match 'secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' -and $g -match 'sekimore-gw: .*on the host, run sekimore-vm login github' -and $g -match 'exit 128' -and $l -match 'on the host, run sekimore-vm login github'
   Row 'secrets.not-signed-in' $(if ($ok) { 'PASS' } else { 'FAIL' }) "rules with a forge and a secret nobody signed in for: approve exits $($r2.Code); status: $($s1.Out); git in sandbox: $g; the gateway's log, attempt ${i}: $l"
 
   # over 200 KB: many commands of the control channel. The last line counts, so all of it got there
