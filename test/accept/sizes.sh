@@ -150,9 +150,10 @@ _h=$(zn full 300); _h2=$(https $SB)
 # two more starts: the same sizes, no note. A failed one is told, and the next is made all the same
 _same=yes _p0=$_p _each=
 for _i in $(seq "$SZ_ROUNDS"); do
-  svm down >/dev/null; sz_up; _s1=$(status_json); _p=$(sz_parts "$_s1"); _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); _n=$(sz_notes "$_s1")
-  if [ $_c = 0 ] && [ "$_p" = "$_p0" ] && [ -z "$_n$_b" ]; then _each="$_each; round $_i: exit 0 after ${SZ_SECS}s"
-  else _same=no; _each="$_each; round $_i: $SZ_SAID; sizes $_p; notes: $_n; not as wanted: $_b"; fi
+  _dp=$(status_json | json_get "s['daemon']['pid']"); _vz="$(ours) $(vz_pids "$WORK/vm-sizes")"
+  svm down >/dev/null; _now=$(left_now "$_dp" $_vz); sz_up; _s1=$(status_json); _p=$(sz_parts "$_s1"); _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); _n=$(sz_notes "$_s1")
+  if [ $_c = 0 ] && [ "$_p" = "$_p0" ] && [ -z "$_n$_b$_now" ]; then _each="$_each; round $_i: exit 0 after ${SZ_SECS}s"
+  else _same=no; _each="$_each; round $_i: $SZ_SAID; sizes $_p; notes: $_n; not as wanted: $_b; still there as down returned: ${_now:-none}"; fi
 done
 [ $_same = yes ]; row sizes.again "$(verdict_of $?)" "down and up $SZ_ROUNDS times: the same sizes: $_p0$_each"
 svm down >/dev/null
