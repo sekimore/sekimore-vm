@@ -1,0 +1,55 @@
+--- crates/cli/tests/folders.rs
++++ crates/cli/tests/folders.rs
+@@ -91,6 +91,9 @@
+         let (vm, private) = (self.d.join("zone"), self.d.join("private"));
+         let old = self.old.clone();
+         let open = move || {
++            if std::env::var_os("SVM_LAB").is_some() {
++                return vsock();
++            }
+             let (host, mut guest) = UnixStream::pair().map_err(|e| e.to_string())?;
+             let (vm, private) = (vm.clone(), private.clone());
+             let old = old.load(Ordering::SeqCst);
+@@ -335,9 +338,9 @@
+     h.up();
+     let exe = h.d.join("sekimore-vm");
+     let text = format!(
+-        "#!/bin/sh\n[ \"$1\" = exec ] || exec {} \"$@\"\nshift 3; cd {} && exec \"$@\"\n",
++        "#!/bin/sh\n[ \"$1\" = exec ] || exec {} \"$@\"\nshift 3; cd {} && exec setpriv --reuid 1000 --regid 1000 --clear-groups \"$@\"\n",
+         env!("CARGO_BIN_EXE_sekimore-vm"),
+-        h.d.join("zone").display()
++        "/srv/work"
+     );
+     std::fs::write(&exe, text).unwrap();
+     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+@@ -360,7 +363,7 @@
+         .args(["--ignored", "--nocapture"])
+         .envs(env)
+         .env("SEKIMORE_VM_EXE", &exe)
+-        .env("SVM_SYNC_FILES", "500")
++        .env("SVM_SYNC_FILES", std::env::var("SVM_LAB").unwrap_or("500".into()))
+         .output()
+         .unwrap();
+     let out = String::from_utf8_lossy(&o.stdout);
+@@ -372,3 +375,21 @@
+     // nothing is left behind
+     assert_eq!(std::fs::read_dir(h.d.join("u")).unwrap().count(), 2);
+ }
++
++extern "C" {
++    fn socket(a: i32, b: i32, c: i32) -> i32;
++    fn connect(fd: i32, a: *const u32, n: u32) -> i32;
++}
++fn vsock() -> Result<UnixStream, String> {
++    use std::os::fd::FromRawFd;
++    // sockaddr_vm: family and zero, port, cid, flags
++    let a = [40u32, 1025, 1, 0];
++    unsafe {
++        let fd = socket(40, 1, 0);
++        let s = UnixStream::from_raw_fd(fd);
++        if connect(fd, a.as_ptr(), 16) != 0 {
++            return Err(format!("vsock: {}", std::io::Error::last_os_error()));
++        }
++        Ok(s)
++    }
++}
