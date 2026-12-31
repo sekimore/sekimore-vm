@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::history::{By, Keep};
 use crate::model::Key;
 use crate::names::{path_problem, Exclude};
-use crate::tree::{Fail, Limits, Tree, CHUNK};
+use crate::tree::{Ahead, Fail, Limits, Tree, CHUNK};
 use crate::watch::Watch;
 use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, PROTOCOL};
 use crate::{BATCH_FILES, HISTORY_DAYS, STAGE_FILES};
@@ -30,6 +30,7 @@ const WAIT_MAX: Duration = Duration::from_secs(300);
 const OLDEST_GOES: Keep = Keep {
     by: By::Host,
     force: true,
+    apart: false,
 };
 
 struct Agent {
@@ -44,6 +45,7 @@ struct Agent {
 /// folder: the history, and the folder's id.
 pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
     let mut conn = Conn::new(link, TIMEOUT)?;
+    conn.keep_alive();
     match conn.recv_or_wake(None)? {
         Some(Msg::Hello {
             protocol: PROTOCOL,
@@ -215,6 +217,7 @@ impl Agent {
                     set: std::mem::take(&mut set),
                     gone: std::mem::take(&mut gone),
                     odd: std::mem::take(&mut odds),
+                    missed: self.tree.missed,
                     more: $more,
                 })?
             };
@@ -295,18 +298,21 @@ impl Agent {
         }
         let mut out = Vec::with_capacity(files.len());
         for group in files.chunks(STAGE_FILES) {
+            self.tree.clear_failed();
             out.extend(
                 receive(
                     &mut self.conn,
                     &mut self.tree,
                     group,
                     &[OLDEST_GOES; STAGE_FILES],
+                    &mut |_| Ok(()),
                 )?
                 .into_iter()
                 .map(outcome),
             );
             self.conn.send(&Msg::Busy)?;
         }
+        self.tree.clear_failed();
         self.results(out)
     }
 
@@ -349,6 +355,7 @@ pub(crate) fn receive(
     tree: &mut Tree,
     group: &[PutFile],
     keep: &[Keep],
+    ahead: &mut Ahead<'_>,
 ) -> io::Result<Vec<Result<(), Fail>>> {
     let mut out: Vec<Result<(), Fail>> = Vec::with_capacity(group.len());
     let (mut staged, mut at, mut kept) = (Vec::new(), Vec::new(), Vec::new());
@@ -371,7 +378,7 @@ pub(crate) fn receive(
             Err(e) => out.push(Err(e)),
         }
     }
-    for (i, r) in at.into_iter().zip(tree.commit(staged, &kept)) {
+    for (i, r) in at.into_iter().zip(tree.commit(staged, &kept, ahead)) {
         out[i] = r;
     }
     Ok(out)
