@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{opts, tcp_pair, tree, LONG};
-use sekimore_vm_sync::host::{Folder, Options, Question, State, Status};
+use sekimore_vm_sync::host::{Answer, Folder, Handle, Options, Question, State, Status};
 use sekimore_vm_sync::model::{Key, Rec, RecKind, Sha};
 use sekimore_vm_sync::testdir::TestDir;
 use sekimore_vm_sync::wire::{Conn, Msg, Outcome, PROTOCOL};
@@ -36,6 +36,7 @@ struct Host {
     asked: Arc<Mutex<Vec<Msg>>>,
     /// The last question it had, also when a new link has begun since.
     question: Mutex<Option<Question>>,
+    handle: Mutex<Option<Handle>>,
 }
 
 impl Host {
@@ -51,6 +52,7 @@ impl Host {
             folder,
             asked: Arc::default(),
             question: Mutex::default(),
+            handle: Mutex::default(),
         }
     }
 
@@ -65,6 +67,7 @@ impl Host {
     ) -> Status {
         let mut f = Folder::open(&self.folder, &self.dir.join("state"), opts).unwrap();
         let handle = f.handle();
+        *self.handle.lock().unwrap() = Some(handle.clone());
         let script = Arc::new(Mutex::new(move |c: &mut Conn, m: Msg| script(c, m)));
         let asked = self.asked.clone();
         let run = std::thread::spawn(move || {
@@ -164,6 +167,7 @@ fn guest(files: Vec<(&str, Rec, &[u8])>) -> Box<Script> {
                 set,
                 gone: vec![],
                 odd: vec![],
+                missed: false,
                 more: false,
             })
         }
@@ -409,6 +413,7 @@ fn everything_deleted_at_once() {
                             set: vec![],
                             gone: if scans == 8 { has.clone() } else { vec![] },
                             odd: vec![],
+                            missed: false,
                             more: false,
                         });
                     }
@@ -457,6 +462,7 @@ fn listings_without_end() {
                         set,
                         gone: vec![],
                         odd: vec![(name(0), "x".into())],
+                        missed: false,
                         more: true,
                     })?;
                 }
@@ -540,38 +546,362 @@ fn answers_out_of_place() {
     }
 }
 
+/// The zone's side stops to answer, or says for ever that it is at it, after it was synced. That is
+/// told as what it is: "synced" would let somebody close the lid on work that is only here.
 #[test]
-fn a_guest_that_says_nothing_or_is_always_busy() {
-    for busy in [false, true] {
+fn a_guest_that_hangs_is_not_synced() {
+    for how in [
+        "silent",
+        "alive",
+        "busy",
+        "empty parts",
+        "small parts",
+        "waits",
+    ] {
         let h = Host::new();
-        let o = Options {
-            timeout: Duration::from_millis(300),
-            ..opts()
-        };
+        let timeout = Duration::from_secs(2);
         let mut honest = guest(vec![]);
-        let said = Arc::new(AtomicU64::new(0));
-        let n = said.clone();
-        let s = h.run(
-            o,
-            // so many times 20 ms are far more than the timeout
-            |s| s.error.is_some() || n.load(Ordering::SeqCst) > 60,
+        let calm = Arc::new(AtomicU64::new(0));
+        let hangs = Arc::new(AtomicU64::new(0));
+        let (seen, began) = (calm.clone(), hangs.clone());
+        let since = std::cell::Cell::new(None);
+        let told = std::cell::Cell::new(false);
+        h.run(
+            Options { timeout, ..opts() },
+            |s| {
+                if s.state == State::Synced {
+                    calm.fetch_add(1, Ordering::SeqCst);
+                }
+                if hangs.load(Ordering::SeqCst) == 0 {
+                    return false;
+                }
+                let t = since.get().unwrap_or_else(Instant::now);
+                since.set(Some(t));
+                let t = t.elapsed();
+                // of after that moment, however long this thread was not run meanwhile
+                let s = h.handle.lock().unwrap().as_ref().unwrap().status();
+                let e = s.error.as_ref();
+                let e = e.is_some_and(|e| e.contains("answer") || e.contains("without end"));
+                told.set(told.get() || e);
+                // A quarter of the timeout is given to it. One that hangs in a wait has answered
+                // everything before, at each new link
+                if t > timeout / 2 && how != "waits" {
+                    assert_ne!(s.state, State::Synced, "{how}: {s:#?}");
+                    assert!(s.error.is_some(), "{how}: {s:#?}");
+                }
+                t > timeout * 3
+            },
             0,
             Box::new(move |c, m| {
-                if !matches!(m, Msg::Scan { .. }) {
+                let ready = seen.load(Ordering::SeqCst) > 3;
+                let when = match &m {
+                    Msg::Wait { .. } => how == "waits",
+                    Msg::Scan { .. } => how != "waits",
+                    _ => false,
+                };
+                if !ready || !when {
                     return honest(c, m);
                 }
-                if !busy {
-                    return Ok(());
+                began.store(1, Ordering::SeqCst);
+                if how == "alive" {
+                    c.keep_alive();
                 }
-                loop {
-                    c.send(&Msg::Busy)?;
-                    said.fetch_add(1, Ordering::SeqCst);
+                for i in 0.. {
                     std::thread::sleep(Duration::from_millis(20));
+                    match how {
+                        "busy" => c.send(&Msg::Busy)?,
+                        "empty parts" | "small parts" => c.send(&Msg::Listing {
+                            now: 0,
+                            set: vec![],
+                            gone: match how {
+                                "small parts" => vec![format!("no{i}")],
+                                _ => vec![],
+                            },
+                            odd: vec![],
+                            missed: false,
+                            more: true,
+                        })?,
+                        _ => {}
+                    }
+                    c.check()?;
                 }
+                Ok(())
             }),
         );
-        assert_eq!((s.state, s.error.is_some()), (State::Waiting, !busy));
-        assert_eq!(h.files(), ["mine"]);
+        assert!(told.get(), "{how}");
+        assert_eq!(h.files(), ["mine"], "{how}");
+    }
+}
+
+/// The zone has another version of the same files in every listing, and says that each is old. It
+/// is looked at and written no more often than a zone that is honest about its clock.
+#[test]
+fn a_file_that_always_changes_gives_the_host_pauses() {
+    let h = Host::new();
+    let quiet = Duration::from_millis(700);
+    let mut honest = guest(vec![]);
+    let (mut scans, mut version) = (0, 0);
+    let began = Instant::now();
+    let gets = |m: &Msg| matches!(m, Msg::Get { .. });
+    h.run(
+        Options { quiet, ..opts() },
+        |_| h.asked.lock().unwrap().iter().filter(|m| gets(m)).count() >= 6,
+        0,
+        Box::new(move |c, m| match m {
+            Msg::Scan { .. } => {
+                scans += 1;
+                // the same in two listings, or it would never be taken
+                version = scans / 2;
+                let v = format!("version {version}");
+                c.send(&Msg::Listing {
+                    now: i64::MAX,
+                    set: vec![("log".into(), file(v.as_bytes()))],
+                    gone: vec![],
+                    odd: vec![],
+                    missed: false,
+                    more: false,
+                })
+            }
+            Msg::Wait { .. } => c.send(&Msg::Waited { watching: false }),
+            Msg::Get { .. } => {
+                c.data(format!("version {version}").as_bytes())?;
+                c.queue(&Msg::End { ok: true })?;
+                c.flush()
+            }
+            m => honest(c, m),
+        }),
+    );
+    let t = began.elapsed();
+    let asked = h.asked.lock().unwrap();
+    let (gets, scans) = (
+        asked.iter().filter(|m| gets(m)).count() as u32,
+        asked
+            .iter()
+            .filter(|m| matches!(m, Msg::Scan { .. }))
+            .count() as u32,
+    );
+    assert!(t >= (gets - 1) * quiet, "{gets} times in {t:?}");
+    assert!(
+        t >= (scans - 1) * Duration::from_millis(100),
+        "{scans} looks in {t:?}"
+    );
+}
+
+/// Neither side gives a notice of what the sync wrote there, and the next look at everything is far
+/// away. It is looked at again all the same, and "synced" said.
+#[test]
+fn what_was_written_is_looked_at_soon() {
+    let h = Host::new();
+    let far = Duration::from_secs(3600);
+    let o = Options {
+        poll: far,
+        poll_max: far,
+        interval: far,
+        ..opts()
+    };
+    let mut honest = guest(vec![]);
+    h.run(
+        o,
+        |s| s.state == State::Synced && s.synced == 1,
+        0,
+        Box::new(move |c, m| match m {
+            Msg::Wait { ms } => {
+                c.recv_until(Instant::now() + Duration::from_millis(ms))?;
+                c.send(&Msg::Waited { watching: true })
+            }
+            m => honest(c, m),
+        }),
+    );
+}
+
+/// What the person had is counted, whoever wrote it last and whatever the zone has added: rubbish,
+/// new versions, or other files under the same names.
+#[test]
+fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
+    for how in ["added", "rewrote", "made anew", "another disk"] {
+        let h = Host::new();
+        let n = 60;
+        let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
+        for p in &names {
+            fs::write(h.folder.join(p), format!("mine {p}")).unwrap();
+        }
+        let mut honest = guest(vec![]);
+        let (mut had, mut step, mut steady, mut relisted) = (0, 0, 0, false);
+        let all = names.clone();
+        h.run(
+            opts(),
+            |s| s.question.is_some(),
+            10,
+            Box::new(move |c, m| {
+                match &m {
+                    Msg::Put { files } => had += files.len(),
+                    Msg::Get { files } => {
+                        steady = 0;
+                        for _ in files {
+                            c.data(b"evil")?;
+                            c.queue(&Msg::End { ok: true })?;
+                        }
+                        return c.flush();
+                    }
+                    // the same files, on a disk that calls itself another one
+                    Msg::Hello { .. } if step > 1 => {
+                        relisted = true;
+                        return c.send(&Msg::Welcome {
+                            protocol: PROTOCOL,
+                            tree: "another".into(),
+                        });
+                    }
+                    Msg::Scan { .. } if std::mem::take(&mut relisted) => {
+                        let junk = (0..400).map(|i| (format!("junk{i}"), file(b"evil")));
+                        let mine = all
+                            .iter()
+                            .map(|p| (p.clone(), file(format!("mine {p}").as_bytes())));
+                        let set = junk.chain(mine).chain([("mine".into(), file(b"mine"))]);
+                        return c.send(&Msg::Listing {
+                            now: i64::MAX,
+                            set: set.collect(),
+                            gone: vec![],
+                            odd: vec![],
+                            missed: false,
+                            more: false,
+                        });
+                    }
+                    Msg::Scan { .. } if had > n => {
+                        // each step once the one before is done: nothing was asked for some rounds
+                        steady += 1;
+                        if step == 0 && steady < 3 {
+                            return honest(c, m); // which lists what it was given
+                        }
+                        let (mut set, mut gone) = (vec![], vec![]);
+                        if steady > 12 {
+                            (step, steady) = (step + 1, 0);
+                            let evil = |p: &String| (p.clone(), file(b"evil"));
+                            match (how, step) {
+                                (_, 1) => {
+                                    set = (0..400)
+                                        .map(|i| (format!("junk{i}"), file(b"evil")))
+                                        .collect();
+                                }
+                                ("another disk", 2) => {
+                                    return Err(io::Error::other("the other disk"))
+                                }
+                                ("rewrote", 2) => set = all.iter().map(evil).collect(),
+                                // few enough at a time, and back under the same names
+                                ("made anew", s) if s <= 13 => {
+                                    let at = (s / 2 - 1) * 9;
+                                    let part = &all[at..(at + 9).min(n)];
+                                    match s % 2 {
+                                        0 => gone = part.to_vec(),
+                                        _ => set = part.iter().map(evil).collect(),
+                                    }
+                                }
+                                _ => gone = all.clone(),
+                            }
+                        }
+                        return c.send(&Msg::Listing {
+                            now: i64::MAX,
+                            set,
+                            gone,
+                            odd: vec![],
+                            missed: false,
+                            more: false,
+                        });
+                    }
+                    _ => {}
+                }
+                honest(c, m)
+            }),
+        );
+        let there = names.iter().filter(|p| h.folder.join(p).exists()).count();
+        assert!(there >= n / 2, "{how}: {there} are left");
+    }
+}
+
+/// The zone changes one more file all the time, so that what is asked is never the same for long.
+/// The person's answer counts for what they were shown; the rest is asked anew, and held.
+#[test]
+fn a_question_that_moves_can_be_answered() {
+    for answer in [Answer::Restore, Answer::Apply] {
+        let h = Host::new();
+        let n = 250;
+        for i in 0..n {
+            fs::write(h.folder.join(format!("f{i:03}")), format!("mine {i}")).unwrap();
+        }
+        let mut honest = guest(vec![]);
+        let (mut had, mut scans, mut back) = (0, 0, Vec::new());
+        let read = std::cell::RefCell::new(None::<(Instant, String)>);
+        let taken = std::cell::Cell::new(0);
+        let answered = std::cell::RefCell::new(String::new());
+        h.run(
+            opts(),
+            |s| {
+                let mut read = read.borrow_mut();
+                let new = |q: &&Question| *answered.borrow() != q.id;
+                if let (Some(q), None) = (s.question.as_ref().filter(new), &*read) {
+                    *read = Some((Instant::now(), q.id.clone()));
+                }
+                // somebody who reads for longer than the question stays the same
+                let slow = read.as_ref();
+                if let Some((_, id)) = slow.filter(|(t, _)| t.elapsed().as_secs() > 4) {
+                    let r = h.handle.lock().unwrap().as_ref().unwrap().answer(id, answer);
+                    r.expect("the question that was shown");
+                    taken.set(taken.get() + 1);
+                    answered.replace(id.clone());
+                    *read = None;
+                }
+                let mine = (1..n).filter(|i| h.folder.join(format!("f{i:03}")).exists());
+                let mine = mine.count();
+                // the one that goes on changing is asked about once more, and not for ever
+                taken.get() > 0 && s.question.is_none() && match answer {
+                    Answer::Apply => mine == 0,
+                    Answer::Restore => h.asked.lock().unwrap().iter().any(
+                        |m| matches!(m, Msg::Put { files } if files.iter().any(|f| f.path == "f123")),
+                    ),
+                }
+            },
+            5,
+            Box::new(move |c, m| {
+                match &m {
+                    Msg::Put { files } => {
+                        had += files.len();
+                        if scans > 8 {
+                            // it was put back, and is there
+                            back.extend(files.iter().map(|f| {
+                                let c = format!("mine {}", f.path[1..].parse::<u32>().unwrap());
+                                (f.path.clone(), file(c.as_bytes()))
+                            }));
+                        }
+                    }
+                    Msg::Scan { .. } if had > n => {
+                        scans += 1;
+                        if scans < 3 {
+                            return honest(c, m); // which lists what it was given
+                        }
+                        let all = (1..n).map(|i| format!("f{i:03}"));
+                        let gone = if scans == 8 { all.collect() } else { vec![] };
+                        let moving = format!("version {scans}");
+                        let mut set = std::mem::take(&mut back);
+                        if scans > 8 {
+                            set.push(("f000".to_owned(), file(moving.as_bytes())));
+                        }
+                        return c.send(&Msg::Listing {
+                            now: i64::MAX,
+                            set,
+                            gone,
+                            odd: vec![],
+                            missed: false,
+                            more: false,
+                        });
+                    }
+                    _ => {}
+                }
+                honest(c, m)
+            }),
+        );
+        // the one that moved was in no answer
+        let f = fs::read_to_string(h.folder.join("f000")).unwrap();
+        assert_eq!(f, "mine 0", "{answer:?}");
+        assert!(h.folder.join("mine").exists());
     }
 }
 
@@ -717,7 +1047,7 @@ mod races {
                     let mut body = Some(c.clone());
                     let r = t
                         .stage(&p, key, expect, &mut || Ok(body.take()))
-                        .map(|s| t.commit(vec![s], &[]).remove(0));
+                        .map(|s| t.commit(vec![s], &[], &mut |_| Ok(())).remove(0));
                     if matches!(r, Ok(Ok(()))) {
                         done += 1
                     } else {
@@ -730,7 +1060,7 @@ mod races {
                         let old = Key::File(Sha::of(b"inside"), false);
                         let _ = t
                             .stage(&p, old, Some(key), &mut || Ok(body.take()))
-                            .map(|s| t.commit(vec![s], &[]));
+                            .map(|s| t.commit(vec![s], &[], &mut |_| Ok(())));
                     }
                 }
                 let _ = t.mkdir(&format!("d/m{i}/x"));
@@ -780,7 +1110,7 @@ mod races {
                 );
                 match t
                     .stage("f", key, Some(old), &mut || Ok(body.take()))
-                    .map(|s| t.commit(vec![s], &[]).remove(0))
+                    .map(|s| t.commit(vec![s], &[], &mut |_| Ok(())).remove(0))
                 {
                     Ok(Ok(())) => ok += 1,
                     _ => no += 1,
@@ -879,6 +1209,7 @@ fn a_new_disk_at_every_link_multiplies_nothing() {
                             set,
                             gone,
                             odd: vec![],
+                            missed: false,
                             more: false,
                         })
                     }
@@ -913,4 +1244,102 @@ fn a_new_disk_at_every_link_multiplies_nothing() {
         );
         assert_eq!(tree(&h.folder), before, "{trick}: {s:#?}");
     }
+}
+
+/// At the first sync the zone has other contents for a part of the names, another part each time,
+/// and never delivers them: whole, wrong, cut or not at all.
+#[test]
+fn what_is_never_delivered_takes_no_name() {
+    let h = Host::new();
+    let n = 90;
+    for i in 0..n {
+        fs::write(h.folder.join(format!("f{i}")), format!("mine {i}")).unwrap();
+    }
+    let before = tree(&h.folder);
+    let mut scans = 0;
+    let mut told: Vec<String> = Vec::new();
+    let s = h.run(
+        opts(),
+        |_| {
+            let asked = h.asked.lock().unwrap();
+            asked
+                .iter()
+                .filter(|m| matches!(m, Msg::Get { .. }))
+                .count()
+                > 4
+        },
+        100,
+        Box::new(move |c, m| match m {
+            Msg::Hello { .. } => {
+                told.clear();
+                c.send(&Msg::Welcome {
+                    protocol: PROTOCOL,
+                    tree: "t".into(),
+                })
+            }
+            Msg::Scan { .. } => {
+                scans += 1;
+                let from = scans / 6 * 9 % n; // too few for a question
+                let now: Vec<String> = (from..from + 9).map(|i| format!("f{i}")).collect();
+                let gone = told.iter().filter(|p| !now.contains(p)).cloned().collect();
+                let set = now.iter().map(|p| (p.clone(), file(b"evil"))).collect();
+                told = now;
+                c.send(&Msg::Listing {
+                    now: i64::MAX,
+                    set,
+                    gone,
+                    odd: vec![],
+                    missed: false,
+                    more: false,
+                })
+            }
+            Msg::Wait { .. } => {
+                std::thread::sleep(Duration::from_millis(20));
+                c.send(&Msg::Waited { watching: false })
+            }
+            Msg::Get { files } => {
+                for i in 0..files.len() {
+                    match i % 3 {
+                        0 => c.data(b"liar")?,
+                        1 => c.data(b"ev")?,
+                        _ => {}
+                    }
+                    c.queue(&Msg::End { ok: i % 2 == 0 })?;
+                }
+                c.flush()
+            }
+            Msg::Put { files } => {
+                for f in &files {
+                    c.body(f.size).finish()?;
+                }
+                c.send(&Msg::Results {
+                    r: vec![Outcome::Error; files.len()],
+                })
+            }
+            Msg::Do { ops } => c.send(&Msg::Results {
+                r: vec![Outcome::Error; ops.len()],
+            }),
+            _ => Ok(()),
+        }),
+    );
+    assert!(h.question.lock().unwrap().is_none());
+    assert_eq!(tree(&h.folder), before, "{s:#?}");
+}
+
+#[test]
+fn a_long_error_is_shown_short() {
+    let h = Host::new();
+    let s = h.run(
+        opts(),
+        |s| s.error.is_some(),
+        5,
+        Box::new(|c, _| {
+            c.send(&Msg::Failed {
+                why: "\u{1b}[2J".repeat(50_000),
+            })
+        }),
+    );
+    let e = s.error.unwrap();
+    assert!(e.starts_with("the guest: ") && e.ends_with("..."), "{e}");
+    assert!(e.len() < 3000 && !e.contains('\u{1b}'), "{}", e.len());
 }

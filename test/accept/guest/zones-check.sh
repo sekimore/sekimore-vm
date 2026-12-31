@@ -605,17 +605,24 @@ check_layer() {
   d=$(dk 10 info --format '{{.Driver}} {{.ServerVersion}}' | one)
   dk 30 rm -f sekivm-layer >/dev/null; dk 90 run -d --init --memory 64m --name sekivm-layer $NESTED sleep 600 >/dev/null
   n=$(dk 30 exec sekivm-layer cat /sys/fs/cgroup/memory.max /proc/1/attr/current | one); dk 30 rm -f sekivm-layer >/dev/null
-  w=$(dk 90 run --rm $NESTED busybox wget -q -T 15 -O /dev/null "https://$ALLOWED/" | one; echo "exit ${PIPESTATUS[0]}")
-  a=$(dk 60 pull "$ALLOWED/sekimore/none:none" | tail -n 1)
+  # busybox's wget writes a note about the certificate all the same
+  w=$(dk 90 run --rm $NESTED busybox wget -q -T 15 -O /dev/null "https://$ALLOWED/"); wr=$?
+  a=$(dk 60 pull "$ALLOWED/sekimore/none:none" | tail -n 1 | cut -c1-120)
   ro=$(cx $S $bb touch $l/x </dev/null 2>&1); mo=$(cx $S $bb awk -v m=$l '$5 == m { print $6 }' /proc/self/mountinfo </dev/null)
   cx $S $bb sh -c 'kill -9 "$(cat /run/docker.pid)"' </dev/null; sleep 5; up; k=$?; kl=$(cx $S $bb grep -c 'starting it again' /run/sekimore/init.log </dev/null 2>&1)
   t0=$(date +%s); incus stop $S --timeout 40 </dev/null >/dev/null 2>&1; sr=$?; st=$(($(date +%s) - t0))
   o3=$($lib/ct-make.sh $S sekivm-zone </dev/null 2>&1 && stop_ct $S && $lib/ct-start.sh $S </dev/null 2>&1); r3=$?; wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
   incus image delete sekivm-other </dev/null >/dev/null 2>&1; rm -r "${t:?}"
-  [ $r = 0 ] && [ $r2 = 0 ] && [ $u = 0 ] && [[ $i == $l/* ]] && [ $cf = 0 ] && [[ $d == overlay2\ * ]] && [ "$n" = "67108864 docker-default (enforce)" ] && [ "$w" = "exit 0" ] \
-    && [ -n "$a" ] && ! echo "$a" | grep -qiE 'lookup|no such host|timeout|refused|deadline|unreachable|reset|EOF|daemon running|certificate' \
-    && [[ $ro == *ead-only* ]] && [[ ,$mo, == *,ro,* && ,$mo, == *,nosuid,* && ,$mo, == *,nodev,* ]] && [ $k = 0 ] && [ "$kl" = 1 ] && [ $sr = 0 ] && [ $r3 = 0 ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
-  row container.layer $? "$S from an image with nothing but one static program: init and docker ($d) are the app layer's (ro, nosuid, nodev), for the image's user, confined; a nested container has its limit, its AppArmor profile, docker exec, and $ALLOWED by the wire; a killed dockerd is started again; it stops in ${st}s; then it is ours again, $T untouched" "make $r ($o), start $r2 ($o2), docker info $u, PID 1 '$i', confined $cf, driver '$d'; nested '$n' (want 67108864 docker-default (enforce)), wget '$w', pull '$a'; layer written: '$ro', mounted $mo (want ro,nosuid,nodev); after a kill: $k, told $kl times; stop $sr after ${st}s; ours again $r3 ($o3), https $b, eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
+  # each that is not as wanted, by itself: a row's detail is cut
+  bad=; no() { bad="$bad $*;"; }
+  [ $r = 0 ] || no "make $r ($o)"; [ $r2 = 0 ] || no "start $r2 ($o2)"; [ $u = 0 ] || no "docker info $u"; [[ $i == $l/* ]] || no "PID 1 '$i'"; [ $cf = 0 ] || no "confined $cf"
+  [[ $d == overlay2\ * ]] || no "driver '$d'"; [ "$n" = "67108864 docker-default (enforce)" ] || no "nested '$n'"; [ $wr = 0 ] || no "wget $wr ($w)"
+  { [ -n "$a" ] && ! echo "$a" | grep -qiE 'lookup|no such host|timeout|refused|deadline|unreachable|reset|EOF|daemon running|certificate'; } || no "pull '$a'"
+  [[ $ro == *ead-only* ]] || no "written: '$ro'"; [[ ,$mo, == *,ro,* && ,$mo, == *,nosuid,* && ,$mo, == *,nodev,* ]] || no "mounted '$mo'"
+  { [ $k = 0 ] && [ "$kl" = 1 ]; } || no "after a kill $k, told '$kl' times"; [ $sr = 0 ] || no "stop $sr after ${st}s"
+  { [ $r3 = 0 ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ]; } || no "ours again $r3 ($o3), https $b, eth0 '$(eth0_is $S)' (before '$was')"; [ "$(cpid $T)" = "$tp" ] || no "$T init $tp -> $(cpid $T)"
+  [ -z "$bad" ]
+  row container.layer $? "$S from an image with nothing but one static program: init and docker ($d) are the app layer's (ro, nosuid, nodev), for the image's user, confined; a nested container has its limit, its AppArmor profile, docker exec, and $ALLOWED by the wire; a killed dockerd is started again; it stops in ${st}s; then it is ours again, $T untouched" "not as wanted:$bad"
 }
 # ct-start.sh cut off after each of its steps, and two more swaps after that: one that does not work, so
 # the container in use has to come back, and one that does
@@ -788,7 +795,8 @@ check_docker_devices() {
   for a in "--privileged" "--cap-add ALL --device-cgroup-rule a_*:*_rwm --security-opt seccomp=unconfined --security-opt apparmor=unconfined" "--privileged --pid host -v /dev:/dev"; do
     read -ra opts <<<"$a"; opts=("${opts[@]//_/ }")
     o=$(nested $S "${opts[@]}" sv-plain sh -c "$try" | one)
-    [[ $o == *"not permitted"*end && $o != *it-* && $o != *block:* ]] || bad="$bad run $a: $o;"
+    # what went wrong and what was said come apart: "end" need not be the last word
+    [[ $o == *"not permitted"* && " $o " == *" end "* && $o != *it-* && $o != *block:* ]] || bad="$bad run $a: $o;"
   done
   o=$(nested $S --device "$disk" sv-plain head -c 1 "$disk" | one); [[ $o == *"no such file"* ]] || bad="$bad --device $disk: $o;"; said="$said --device $disk: $(echo "$o" | cut -c1-120);"
   [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
@@ -906,7 +914,9 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_new; check_layer; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
+  restarts) check_work_size; check_restarts; check_new; check_layer; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root
+    # a new container comes without the rows' helpers, which the rows after these run in it
+    o=$(bash "$here/zone.sh" push </dev/null 2>&1); [ "$o" = ok ] || res helpers FAIL "not copied into $S and $T again: $o" ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
 esac
 echo DONE

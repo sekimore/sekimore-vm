@@ -21,6 +21,12 @@ use crate::names::{fold, path_problem, split, Exclude, TMP_PREFIX};
 use crate::os::{self, Dir, Kind, Meta};
 use crate::watch::{Dirty, Watch};
 
+/// A program that has a file mapped into its memory changes the times with its first write only,
+/// and gives no notice of those that follow until the system has written the pages back (Linux: 30
+/// seconds, and up to 5 more). Contents read before that are read once more after it.
+const MAPPED: Duration = Duration::from_secs(60);
+/// So many paths that are left out are counted.
+const LEFT_OUT: usize = 100_000;
 /// Directories a walk keeps open; deeper ones are opened again from the top.
 const OPEN_DIRS: usize = 32;
 pub(crate) const CHUNK: usize = 256 * 1024;
@@ -65,10 +71,23 @@ pub struct Delta {
 struct Found {
     entries: BTreeMap<String, Rec>,
     odd: Vec<(String, String)>,
-    hashes: HashMap<String, (Meta, Sha)>,
+    hashes: HashMap<String, Hashed>,
     /// Which directory each one is.
     dirs: HashMap<String, (u64, u64)>,
+    left_out: Vec<String>,
 }
+
+/// The contents of one version of a file.
+#[derive(Clone, Copy)]
+struct Hashed {
+    meta: Meta,
+    sha: Sha,
+    /// Read when no write through memory to that version could still come.
+    late: bool,
+}
+
+/// Notes which path has which temporary name, durably.
+pub type Ahead<'a> = dyn FnMut(&[(&str, &str)]) -> io::Result<()> + 'a;
 
 /// A complete file under a temporary name, next to where it will go.
 pub struct Staged {
@@ -78,6 +97,23 @@ pub struct Staged {
     path: String,
     key: Key,
     expect: Option<Key>,
+}
+
+/// One that did not get its name. It is not removed by itself: as long as the note says that it was
+/// about to get there, its absence would mean that it did.
+struct Unnamed {
+    dir: Arc<Dir>,
+    tmp: String,
+}
+
+impl Staged {
+    fn unnamed(mut self) -> Unnamed {
+        self.file = None;
+        Unnamed {
+            dir: self.dir.clone(),
+            tmp: std::mem::take(&mut self.tmp),
+        }
+    }
 }
 
 impl Drop for Staged {
@@ -96,13 +132,21 @@ pub struct Tree {
     pub history: History,
     /// Whose version a file is that a cut run left on its way into the history.
     pub leftovers: By,
+    /// After this a file's times are believed: [`MAPPED`].
+    pub mapped: Duration,
+    /// The last scan found a change that no notice had named. Where there are no notices: any.
+    pub missed: bool,
+    /// The scan under way is one of everything.
+    full: bool,
     pruned: Instant,
     /// The last scan: every name, and those that cannot be on a host, as they may be shown, with
     /// why. The latter are not looked into.
     entries: BTreeMap<String, Rec>,
     odd: Vec<(String, String)>,
+    /// What the rules leave out, but for what no person made by hand.
+    left_out: Vec<String>,
     /// The sha256 of every file of it, for as long as the file stays the same version.
-    hashes: HashMap<String, (Meta, Sha)>,
+    hashes: HashMap<String, Hashed>,
     dirs: HashMap<String, (u64, u64)>,
     /// Directories to look at again whether or not there is a notice: changed by this side, or
     /// with something in them that could not be read.
@@ -110,6 +154,8 @@ pub struct Tree {
     /// The last scan is not to be built on.
     stale: bool,
     parent: Option<(String, Arc<Dir>)>,
+    /// Received files that did not get their name.
+    failed: Vec<Unnamed>,
     unsynced: HashMap<String, Arc<Dir>>,
 }
 
@@ -137,6 +183,11 @@ fn old_name() -> String {
     format!("{TMP_PREFIX}old-{}", unique())
 }
 
+/// What a received file is called while it changes places with the old one.
+fn swap_name(tmp: &str) -> String {
+    format!("{TMP_PREFIX}old-{}", &tmp[TMP_PREFIX.len()..])
+}
+
 impl Tree {
     pub fn open(folder: &Path, history: &Path) -> io::Result<Tree> {
         Ok(Tree {
@@ -144,16 +195,30 @@ impl Tree {
             top: Dir::open_path(folder)?,
             history: History::open(history)?,
             leftovers: By::Host,
+            mapped: MAPPED,
+            missed: false,
+            full: false,
             pruned: Instant::now(),
             entries: BTreeMap::new(),
             odd: Vec::new(),
+            left_out: Vec::new(),
             hashes: HashMap::new(),
             dirs: HashMap::new(),
             again: BTreeSet::new(),
             stale: true,
             parent: None,
+            failed: Vec::new(),
             unsynced: HashMap::new(),
         })
+    }
+
+    /// The names that the rules left out in the last scan, and how often each was there.
+    pub fn left_out(&self) -> BTreeMap<String, usize> {
+        let mut n = BTreeMap::new();
+        for p in &self.left_out {
+            *n.entry(split(p).1.to_owned()).or_default() += 1;
+        }
+        n
     }
 
     /// Whether `folder` still names the directory that is open.
@@ -238,9 +303,21 @@ impl Tree {
         self.parent = None;
         // taken before anything is looked at: what changes from here on is noted for the next one
         let dirty = watch.take();
+        self.full = full;
+        self.missed = false;
         let r = if full || self.stale || dirty.all || !watch.ok() {
+            let named = (!self.stale && !dirty.all && watch.ok()).then(|| {
+                let mut places = self.again.clone();
+                places.extend(dirty.dirs);
+                (places, dirty.deep)
+            });
+            let first = self.stale;
             self.stale = true;
-            self.scan_all(exclude, limits, watch, tick)
+            let r = self.scan_all(exclude, limits, watch, tick);
+            if let Ok(d) = &r {
+                self.missed = !first && missed(d, named.as_ref());
+            }
+            r
         } else {
             self.stale = true;
             self.scan_some(exclude, limits, watch, dirty, tick)
@@ -276,6 +353,7 @@ impl Tree {
         d.gone.extend(self.entries.keys().filter(gone).cloned());
         (self.entries, self.odd, self.hashes, self.dirs) =
             (out.entries, out.odd, out.hashes, out.dirs);
+        self.left_out = out.left_out;
         Ok(d)
     }
 
@@ -413,6 +491,9 @@ impl Tree {
         self.odd
             .retain(|(p, _)| !listed.contains(split(p).0) && !above(p, &whole));
         self.odd.append(&mut out.odd);
+        self.left_out
+            .retain(|p| !listed.contains(split(p).0) && !above(p, &whole));
+        self.left_out.append(&mut out.left_out);
         self.hashes.extend(out.hashes);
         self.dirs.extend(out.dirs);
         let mut d = Delta {
@@ -526,6 +607,10 @@ impl Tree {
                 continue;
             }
             if exclude.name(&name) {
+                let told = !name.starts_with("._") && name != ".DS_Store";
+                if told && out.left_out.len() < LEFT_OUT {
+                    out.left_out.push(full(&name));
+                }
                 continue;
             }
             let path = full(&name);
@@ -545,20 +630,23 @@ impl Tree {
                 Kind::Link => Rec::plain(RecKind::Link),
                 Kind::Other => Rec::plain(RecKind::Other),
                 Kind::File => {
+                    let late = self.is_old(&m);
                     let known = self
                         .hashes
                         .get(&path)
-                        .filter(|(v, _)| *v == m)
-                        .map(|(_, s)| *s);
+                        .filter(|h| h.meta == m && (h.late || !late || !self.full))
+                        .copied();
+                    let late = known.map_or(late, |h| h.late);
                     let sha = match known {
-                        Some(s) => Ok(Some(s)),
+                        Some(h) => Ok(Some(h.sha)),
                         None if m.size > limits.file => Ok(None),
                         None => hash(dir, &name, &m, tick),
                     };
                     match sha {
                         Ok(sha) => {
-                            if let Some(s) = sha {
-                                out.hashes.insert(path.clone(), (m, s));
+                            if let Some(sha) = sha {
+                                out.hashes
+                                    .insert(path.clone(), Hashed { meta: m, sha, late });
                             }
                             Rec {
                                 kind: RecKind::File,
@@ -581,6 +669,12 @@ impl Tree {
         Ok(todo)
     }
 
+    fn is_old(&self, m: &Meta) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.unwrap_or_default().as_nanos() as i64;
+        now.saturating_sub(m.mtime.max(m.ctime)) > self.mapped.as_nanos() as i64
+    }
+
     /// Only a run that was cut leaves one: no write is under way during a scan.
     fn leftover(&mut self, dir: &Dir, name: &str, path: &str, m: Meta) {
         if m.kind != Kind::File || path_problem(path).is_some() {
@@ -590,8 +684,9 @@ impl Tree {
             let k = Keep {
                 by: self.leftovers,
                 force: self.leftovers == By::Vm,
+                apart: false,
             };
-            if let Ok(fits) = self.history.room(m.size, k) {
+            if let Ok(fits) = self.history.room(path, m.size, k) {
                 let _ = self.history.take(dir, name, path, k.by, fits);
             }
         } else {
@@ -615,7 +710,7 @@ impl Tree {
             Kind::Dir => Ok(Some((Key::Dir, m))),
             Kind::File => {
                 let sha = match self.hashes.get(path) {
-                    Some((v, s)) if *v == m => *s,
+                    Some(h) if h.meta == m => h.sha,
                     _ => hash(dir, name, &m, &mut || Ok(()))?
                         .ok_or(Fail::Changed("it is being written"))?,
                 };
@@ -685,8 +780,18 @@ impl Tree {
         Ok(s)
     }
 
-    /// Puts staged files under their names, after their contents are on the disk.
-    pub fn commit(&mut self, staged: Vec<Staged>, keep: &[Keep]) -> Vec<Result<(), Fail>> {
+    /// Puts staged files under their names, after their contents are on the disk, and after
+    /// `ahead` has noted the temporary name of each path. See [`Tree::placed`].
+    pub fn commit(
+        &mut self,
+        staged: Vec<Staged>,
+        keep: &[Keep],
+        ahead: &mut Ahead<'_>,
+    ) -> Vec<Result<(), Fail>> {
+        let all = |e: String| -> Vec<Result<(), Fail>> {
+            let one = |_| Err(Fail::Io(io::Error::other(e.clone())));
+            (0..staged.len()).map(one).collect()
+        };
         let flushed: Vec<io::Result<()>> = std::thread::scope(|t| {
             // a drive takes many flushes at once far faster than one by one
             let n = staged.len().div_ceil(8).max(1);
@@ -706,25 +811,85 @@ impl Tree {
         });
         if let Some(f) = staged.iter().find_map(|s| s.file.as_ref()) {
             if let Err(e) = os::sync_disk(f) {
-                let e = Fail::Io(e).to_string();
-                return staged
-                    .iter()
-                    .map(|_| Err(Fail::Io(io::Error::other(e.clone()))))
-                    .collect();
+                return all(e.to_string());
             }
+        }
+        let names: Vec<(&str, &str)> = staged.iter().map(|s| (&*s.path, &*s.tmp)).collect();
+        if let Err(e) = ahead(&names) {
+            let r = all(e.to_string());
+            // it may have been noted all the same
+            self.failed.extend(staged.into_iter().map(Staged::unnamed));
+            return r;
         }
         staged
             .into_iter()
             .zip(flushed)
             .enumerate()
-            .map(|(i, (s, f))| {
+            .map(|(i, (mut s, f))| {
                 let k = keep.get(i).copied().unwrap_or_default();
-                f.map_err(Fail::Io).and_then(|()| self.install(s, k))
+                let r = f.map_err(Fail::Io).and_then(|()| self.install(&mut s, k));
+                if r.is_err() {
+                    self.failed.push(s.unnamed());
+                }
+                r
             })
             .collect()
     }
 
-    fn install(&mut self, mut s: Staged, keep: Keep) -> Result<(), Fail> {
+    pub fn has_failed(&self) -> bool {
+        !self.failed.is_empty()
+    }
+
+    /// Removes the received files that did not get their name: once that is noted, where
+    /// [`Tree::placed`] is used. Without this they stay, also when the process ends.
+    pub fn clear_failed(&mut self) {
+        self.failed
+            .drain(..)
+            .for_each(|s| drop(s.dir.remove_file(&s.tmp)));
+    }
+
+    /// Whether a file got its name before the process ended: then its temporary name is gone, or
+    /// holds the version it took the place of. What the name holds would not tell, once somebody
+    /// has edited it. To be asked before the next scan clears up. A file that did not get there
+    /// is one more for [`Tree::clear_failed`]; but where nothing has the name, it gets it now: without an exchange (Windows)
+    /// the process may have ended between "the old one is away" and "the new one is there".
+    pub fn placed(&mut self, path: &str, tmp: &str, key: Key) -> bool {
+        let Key::File(sha, _) = key else { return false };
+        if !tmp.starts_with(TMP_PREFIX) || tmp.contains(['/', '\\']) {
+            return false;
+        }
+        self.parent = None;
+        let Ok(dir) = self.parent(path, false) else {
+            return false;
+        };
+        for n in [tmp, &swap_name(tmp)] {
+            let is = match dir.stat(n) {
+                Ok(None) => continue,
+                Ok(Some(m)) if m.kind == Kind::File => hash(&dir, n, &m, &mut || Ok(())),
+                _ => return false,
+            };
+            match is {
+                Ok(Some(s)) if s != sha => {}
+                Ok(Some(_)) => {
+                    let name = split(path).1;
+                    if matches!(dir.stat(name), Ok(None)) && dir.rename_new(n, &dir, name).is_ok() {
+                        self.touched(path);
+                        self.unsynced.insert(split(path).0.to_owned(), dir);
+                        return true;
+                    }
+                    self.failed.push(Unnamed {
+                        dir,
+                        tmp: n.to_owned(),
+                    });
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn install(&mut self, s: &mut Staged, keep: Keep) -> Result<(), Fail> {
         let name = split(&s.path).1.to_owned();
         let Some(file) = s.file.take() else {
             return Err(Fail::Changed("not staged"));
@@ -736,10 +901,19 @@ impl Tree {
                 s.dir.rename_new(&s.tmp, &s.dir, &name).map_err(taken)?;
                 s.tmp.clear();
             }
+            Some(k) if keep.apart => {
+                let apart = self.set_apart(&s.path, k)?;
+                if let Err(e) = s.dir.rename_new(&s.tmp, &s.dir, &name) {
+                    // the person's gets its name back, unless a newer one has it
+                    let _ = s.dir.rename_new(split(&apart).1, &s.dir, &name);
+                    return Err(taken(e));
+                }
+                s.tmp.clear();
+            }
             Some(k) => {
                 let was = self.expected(&s.dir, &s.path, k)?;
-                let fits = self.history.room(was.size, keep)?;
-                let old = old_name();
+                let fits = self.history.room(&s.path, was.size, keep)?;
+                let old = swap_name(&s.tmp);
                 s.dir.rename_new(&s.tmp, &s.dir, &old)?;
                 s.tmp = old;
                 if s.dir.exchange(&s.tmp, &name)? {
@@ -768,7 +942,9 @@ impl Tree {
         }
         if let (Ok(Some(m)), Key::File(sha, _)) = (s.dir.stat(&name), s.key) {
             if m.same_but_name(&written) {
-                self.hashes.insert(s.path.clone(), (m, sha));
+                let late = false;
+                self.hashes
+                    .insert(s.path.clone(), Hashed { meta: m, sha, late });
             }
         }
         self.unsynced
@@ -800,7 +976,7 @@ impl Tree {
         if was.kind != Kind::File {
             return Err(Fail::Changed("not a file"));
         }
-        let fits = self.history.room(was.size, keep)?;
+        let fits = self.history.room(path, was.size, keep)?;
         let old = self.set_aside(&dir, split(path).1, &was)?;
         let _ = self.history.take(&dir, &old, path, keep.by, fits);
         self.unsynced.insert(split(path).0.to_owned(), dir);
@@ -882,9 +1058,9 @@ impl Tree {
             }
             for e in &left {
                 if let (Ok(n), Some(m)) = (&e.name, e.meta) {
-                    let fits = self.history.room(m.size, Keep::default())?;
-                    self.history
-                        .take(&d, n, &format!("{path}/{n}"), By::Host, fits)?;
+                    let at = format!("{path}/{n}");
+                    let fits = self.history.room(&at, m.size, Keep::default())?;
+                    self.history.take(&d, n, &at, By::Host, fits)?;
                 }
             }
             drop(d);
@@ -954,6 +1130,45 @@ pub(crate) fn stamp(t: SystemTime) -> String {
     )
 }
 
+/// The time of a [`stamp`], or of a name that begins with one.
+pub(crate) fn unstamp(s: &str) -> Option<SystemTime> {
+    let b = s.as_bytes();
+    if b.len() < 15 || b[8] != b'-' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| {
+        b[r].iter().try_fold(0i64, |n, c| {
+            c.is_ascii_digit().then(|| n * 10 + i64::from(c - b'0'))
+        })
+    };
+    let (y, m, d) = (n(0..4)?, n(4..6)?, n(6..8)?);
+    let y = y - i64::from(m <= 2);
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + d - 1;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86400 + n(9..11)? * 3600 + n(11..13)? * 60 + n(13..15)?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(secs).ok()?))
+}
+
+/// Whether something changed in none of the named places.
+fn missed(d: &Delta, named: Option<&(BTreeSet<String>, BTreeSet<String>)>) -> bool {
+    let all: HashSet<&str> = d
+        .gone
+        .iter()
+        .chain(d.set.iter().map(|(p, _)| p))
+        .map(String::as_str)
+        .collect();
+    let Some((places, deep)) = named else {
+        return !all.is_empty();
+    };
+    all.iter().any(|p| {
+        let at = split(p).0;
+        // what is in a directory that came or went has no notice of its own
+        !(places.contains(at) || deep.contains(*p) || deep.contains(at) || all.contains(at))
+    })
+}
+
 fn join(at: &str, name: &str) -> String {
     if at.is_empty() {
         name.to_owned()
@@ -1011,6 +1226,73 @@ fn troubled(f: &Found, limits: Limits) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testdir::TestDir;
+
+    /// A process that ended after the note, at each point where the names can stand then.
+    #[test]
+    fn what_a_kill_left_gets_its_name_or_goes() {
+        let key = |c: &str| Key::File(Sha::of(c.as_bytes()), false);
+        for (name_is, want) in [(Some("old"), false), (Some("edited"), false), (None, true)] {
+            let d = TestDir::new();
+            std::fs::create_dir(d.join("w")).unwrap();
+            std::fs::write(d.join("w/f"), "old").unwrap();
+            let mut t = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+            let mut body = Some(b"new".to_vec());
+            let s = t.stage("f", key("new"), Some(key("old")), &mut || Ok(body.take()));
+            let mut tmp = String::new();
+            let r = t.commit(vec![s.unwrap()], &[], &mut |names| {
+                tmp = names[0].1.to_owned();
+                Err(io::Error::other("the end"))
+            });
+            assert!(r[0].is_err() && t.has_failed());
+            // the kill: nothing is cleared up. The file is closed by then
+            std::mem::forget(t);
+            match name_is {
+                Some(c) => std::fs::write(d.join("w/f"), c).unwrap(),
+                None => std::fs::remove_file(d.join("w/f")).unwrap(),
+            }
+            let mut t = Tree::open(&d.join("w"), &d.join("h2")).unwrap();
+            // asked again, as after one more kill, it says the same until it is cleared up
+            for _ in 0..2 {
+                assert_eq!(t.placed("f", &tmp, key("new")), want, "{name_is:?}");
+            }
+            t.clear_failed();
+            let now = std::fs::read_to_string(d.join("w/f")).unwrap();
+            assert_eq!(now, name_is.unwrap_or("new"));
+            assert_eq!(std::fs::read_dir(d.join("w")).unwrap().count(), 1);
+            // and nothing under the temporary name: it had arrived
+            assert!(t.placed("f", &tmp, key("new")));
+        }
+    }
+
+    /// The person's version was set apart, and then the new one does not get the name.
+    #[test]
+    fn a_conflict_that_fails_gives_the_name_back() {
+        let key = |c: &str| Key::File(Sha::of(c.as_bytes()), false);
+        let d = TestDir::new();
+        std::fs::create_dir(d.join("w")).unwrap();
+        std::fs::write(d.join("w/f"), "mine").unwrap();
+        let mut t = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+        let mut body = Some(b"new".to_vec());
+        let s = t.stage("f", key("new"), Some(key("mine")), &mut || Ok(body.take()));
+        let s = s.unwrap_or_else(|e| panic!("{e}"));
+        let keep = Keep {
+            apart: true,
+            ..Keep::default()
+        };
+        let r = t.commit(vec![s], &[keep], &mut |names| {
+            // away for a moment: it is still open here
+            std::fs::rename(d.join("w").join(names[0].1), d.join("away"))
+        });
+        assert!(r[0].is_err());
+        t.clear_failed();
+        let all: Vec<_> = std::fs::read_dir(d.join("w"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(all, ["f"]);
+        assert_eq!(std::fs::read_to_string(d.join("w/f")).unwrap(), "mine");
+    }
 
     #[test]
     fn dates() {
@@ -1021,7 +1303,18 @@ mod tests {
             (4_107_542_400, "21000301-000000"),
             (1_798_645_501, "20261230-154501"),
         ] {
-            assert_eq!(stamp(UNIX_EPOCH + Duration::from_secs(s)), want);
+            let t = UNIX_EPOCH + Duration::from_secs(s);
+            assert_eq!(stamp(t), want);
+            assert_eq!(unstamp(&format!("{want}-1")), Some(t));
+        }
+        for bad in [
+            "",
+            "20261230",
+            "2026123x-154501",
+            "ä0261230-154501",
+            "19691231-235959",
+        ] {
+            assert_eq!(unstamp(bad), None, "{bad}");
         }
     }
 }
