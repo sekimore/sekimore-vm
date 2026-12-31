@@ -17,6 +17,8 @@
 #     before its first start, so its dockerd starts with the gateway as DNS
 #   - /home and /var/lib/docker are volumes of their own: a new container in its place (ct-make.sh, from
 #     any image; used from the next start, ct-start.sh) has them again
+#   - a container made from another Linux gets an init and docker of ours from the app layer
+#     (layer.sh next to this, with its files in layer/), mounted at /opt/sekimore: ro,nosuid,nodev
 #   - no device of this VM: a container's cgroup may open the standard ones only (raw.lxc), whatever node
 #     gets into its root or a mount; without that limit it does not start (wire-ct.sh)
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
@@ -70,7 +72,7 @@ for c in $CONTAINERS; do
   echo "CT=${c%%:*}" >> "/etc/sekivm/wire-$w.env"
 done
 
-pkgs="incus-base mmdebstrap btrfs-progs apparmor jq curl ca-certificates rustc"
+pkgs="incus-base mmdebstrap patchelf btrfs-progs apparmor jq curl ca-certificates rustc"
 ok=
 for i in 1 2 3 4 5; do
   # shellcheck disable=SC2086 # a list of packages
@@ -142,6 +144,30 @@ size=$(du -m "$img/rootfs.tar" | cut -f1)
 incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias "$IMG" >/dev/null || fail "incus image import"
 rm -rf "$img"
 t_image=$(date +%s)
+
+layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
+log "$layer"
+# the containers get it from /srv/layer, whose options they keep: Incus takes no nodev for a folder, and a
+# device file on the VM's disk would open in them. Not mounted, it is empty and such a container does not start
+mkdir -p /srv/layer
+cat > /etc/systemd/system/srv-layer.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the app layer without setuid or device files (the containers' /opt/sekimore)
+Before=incus.service
+
+[Mount]
+What=/opt/sekimore
+Where=/srv/layer
+Type=none
+Options=bind,ro,nosuid,nodev
+
+[Install]
+WantedBy=local-fs.target
+EOF
+systemctl daemon-reload
+systemctl enable --now srv-layer.mount >/dev/null 2>&1 || fail "srv-layer.mount: $(systemctl status srv-layer.mount --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+case ,$(findmnt -no OPTIONS /srv/layer), in *,ro,*nosuid,*nodev,*) ;; *) fail "/srv/layer is not ro,nosuid,nodev: $(findmnt -no OPTIONS /srv/layer)" ;; esac
+t_layer=$(date +%s)
 
 # the VM's console is a file on the host, and a container can make the kernel print as much as it likes
 # (failed mounts, out of memory). Only what is worse than an error goes there; the journal has it all
@@ -419,6 +445,8 @@ cat > /usr/local/lib/sekivm/ct-make.sh <<'EOF'
 #!/bin/bash
 # ct-make.sh <container> <image>: makes the container from an Incus image of this VM, as
 # <container>-next. The one in use runs on: ct-start.sh takes the new one at the container's next start.
+# ct-make.sh --layer <container> <image>: for an image that is not ours: with the app layer
+# (/opt/sekimore, layer.sh), whose init runs instead of the image's.
 # ct-make.sh --policy <container> <image>: prints the seccomp policy Incus makes for such a container.
 # What confines a container is its config, set here and never taken from the image: whatever the
 # image holds, the restrictions are the same.
@@ -426,7 +454,8 @@ cat > /usr/local/lib/sekivm/ct-make.sh <<'EOF'
 # in the next container; what was put elsewhere in its root is not. On disk they hold the ids as the
 # container sees them (security.shifted), as /work does: each container has its own uid range.
 set -eu
-policy=; [ "$1" != --policy ] || { policy=1; shift; }
+policy= layer=
+case $1 in --policy) policy=1; shift ;; --layer) layer=1; shift ;; esac
 c=$1 img=$2 new=$1-next
 . "/etc/sekivm/ct-$c.env"
 fail() { echo "ERROR: $*" >&2; exit 1; }
@@ -458,6 +487,12 @@ root=/var/lib/incus/storage-pools/$c/containers/$new/rootfs
 [ -d "$root" ] && [ ! -L "$root" ] || fail "no root for $new"
 quiet find "$root" '(' -type b -o -type c ')' -delete
 quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
+init=
+if [ -n "$layer" ]; then
+  # no readonly=true: Incus would mount it again with that alone, without nosuid,nodev
+  quiet incus config device add "$new" app disk source=/srv/layer path=/opt/sekimore
+  init='lxc.init.cmd = /opt/sekimore/init'
+fi
 vols=$(incus storage volume list "$c" type=custom -c n -f csv </dev/null) || fail "Incus does not list the volumes of $c"
 for v in home:/home docker:/var/lib/docker; do
   if ! grep -qx "${v%%:*}" <<<"$vols"; then
@@ -475,7 +510,7 @@ for f in resolv.conf:/etc/resolv.conf hostname:/etc/hostname hostname:/etc/sekiv
   quiet incus file push -p --mode 0644 "$t/${f%%:*}" "$new${f#*:}"
 done
 quiet incus config set "$new" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)"
-quiet incus config set "$new" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s %s %s\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n%s\n' "$WIRE" "$ADDR" "$GW" "$WIRE" "$(cat /etc/sekivm/devices.lxc)")"
+quiet incus config set "$new" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s %s %s\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n%s\n%s\n' "$WIRE" "$ADDR" "$GW" "$WIRE" "$(cat /etc/sekivm/devices.lxc)" "$init")"
 # last: one that was only half made is never taken
 quiet incus config set "$new" user.sekivm.made=true
 trap 'rm -r "${t:?}"' EXIT
@@ -654,7 +689,7 @@ cat > /etc/systemd/system/sekivm-zones.service <<'EOF'
 Description=sekimore-vm: the zone's containers
 Wants=incus.service
 Requires=srv-work.mount
-After=incus.service srv-work.mount
+After=incus.service srv-work.mount srv-layer.mount
 
 [Service]
 Type=oneshot
@@ -676,5 +711,5 @@ v=$(systemd-analyze verify sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep
 
 apt-get -q clean
 sync
-echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s ($fetched), incus $((t_incus - t_apt))s, image $((t_image - t_incus))s ($(head -n 1 /tmp/sekivm-debs) MB of packages, installed after $(($(tail -n 1 /tmp/sekivm-debs) - t_incus))s), total $(($(date +%s) - t0))s;$checks" > "$out"
+echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s ($fetched), incus $((t_incus - t_apt))s, layer $((t_layer - t_image))s, image $((t_image - t_incus))s ($(head -n 1 /tmp/sekivm-debs) MB of packages, installed after $(($(tail -n 1 /tmp/sekivm-debs) - t_incus))s), total $(($(date +%s) - t0))s;$checks" > "$out"
 log "$(cat "$out")"

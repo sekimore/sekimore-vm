@@ -109,6 +109,11 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
 
   A boot of the zone VM takes it too; `incus start` and `incus restart` do not.
+- With `ct-make.sh --layer sandbox <image>` the image can be another Linux, without systemd and docker. The app layer (`image/zone/layer.sh`) is mounted read-only at `/opt/sekimore`; its init runs instead of the image's `ENTRYPOINT`, `CMD` or systemd. By hand, on other images, in docker only:
+
+  ```
+  bash test/image/layer.sh ubuntu:22.04=1000:1000 alpine:3.20=1000
+  ```
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
 - Rows in a file of their own: every `rows-<name>.ps1` in this folder runs after the direct boot's rows, with all helpers of `accept-gw.ps1` and `lib.ps1`. It must leave both VMs and both containers running. A file that throws, exits with a code or reports no row is a FAIL. `rows-files` (INFO) names those that ran.
@@ -188,6 +193,8 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
 | `zones.container.new` | a new sandbox is made while the one in use works on, and taken at its next start: `/home`, `/work` and docker's images are there, a file elsewhere in the old root is not; confined and on its wire, trusted untouched |
 | `zones.container.back` | a new sandbox whose init ends at once, and one without an init: the one before runs again with all its files, and the reason is given |
+| `zones.container.layer` | a new sandbox from an image that holds one static program and no libc, a link for `/run` and an `apparmor_parser` that does nothing: init and docker come from the app layer (`/opt/sekimore`, ro,nosuid,nodev); confined; nested containers with a limit, an AppArmor profile, `docker exec` and the wire's network; a killed dockerd is started again; then sandbox is ours again |
+| `zones.container.layer.link` | an image whose `/opt` is a link: the new sandbox does not start, and the one before runs again |
 | `zones.container.cut` | the change to a new sandbox killed after each of its steps, then two more: one that does not start brings the sandbox in use back, never an older one, and a good one is taken; no other is left |
 | `zones.container.home-blocked` | read-only btrfs subvolumes that sandbox's root left in `/home` and in its root, and all of `/home` read-only: the new sandbox is taken all the same, and a home that cannot be copied is told |
 | `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
