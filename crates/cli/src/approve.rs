@@ -672,7 +672,12 @@ pub fn proxy(st: &mut Status, r: &Rules) {
         Some(p) if state == "proxy" => {
             p.why = match way["url"] == p.url.as_str() && way["user"].as_str() == p.user.as_deref()
             {
-                true => text(&way["error"]["why"]),
+                true => {
+                    text(&way["error"]["why"]).map(|w| match way["error"]["kind"] == "password" {
+                        true => format!("{w}: sekimore-vm proxy password"),
+                        false => w,
+                    })
+                }
                 false => Some(format!(
                     "counts after the next up, the gateway has {}",
                     text(&way["url"]).unwrap_or_default()

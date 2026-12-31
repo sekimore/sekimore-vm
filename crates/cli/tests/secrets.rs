@@ -36,7 +36,11 @@ impl Api for Vm {
                 secrets: self.1.status(),
                 proxy: self.1.proxy_status(),
             }),
-            vms: vec![],
+            // as it says what the gateway has, too
+            vms: vec![serde_json::from_value(serde_json::json!({
+                "name": "gw", "state": "running", "ctl": true, "disk": "", "console": ""
+            }))
+            .unwrap()],
             wires: vec![],
             sizes: None,
             notes: vec![],

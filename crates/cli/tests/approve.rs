@@ -1419,6 +1419,13 @@ fn the_gateway_knows_the_way_out_before_it_has_rules() {
         "{out}"
     );
     assert!(!out.contains('\u{1b}'));
+    h.world.lock().unwrap().way.as_mut().unwrap()["error"] =
+        json!({"kind": "password", "why": "refused"});
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains("as gateway  refused: sekimore-vm proxy password\n"),
+        "{out}"
+    );
     // taken out of the settings
     h.world.lock().unwrap().proxy = Value::Null;
     let (_, out, _) = h.run(&["status"]);
