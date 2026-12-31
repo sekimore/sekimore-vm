@@ -152,9 +152,10 @@ LC_ALL=C awk -v names="$names" 'BEGIN { split(names, a, " "); for (i in a) ok[a[
 }
 END { if (bad) exit 1; printf "%s", out }' "$f" || no "a line that is not for it to set"
 EOF
-# the log is of the last try alone
+# each try has a log of its own; why one failed goes into this script's log
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
-rootfs() { mmdebstrap --variant=minbase \
+rootfs() {
+  mmdebstrap --variant=minbase \
   --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,openssh-client,docker.io,docker-cli,apparmor,python3,busybox-static,openssh-server \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
@@ -168,7 +169,8 @@ rootfs() { mmdebstrap --variant=minbase \
   trixie "$img/rootfs.tar" \
   'deb http://deb.debian.org/debian trixie main' \
   'deb http://deb.debian.org/debian trixie-updates main' \
-  'deb http://security.debian.org/debian-security trixie-security main' > /var/log/sekivm-mmdebstrap.log 2>&1
+  'deb http://security.debian.org/debian-security trixie-security main' > /var/log/sekivm-mmdebstrap.log 2>&1 \
+    || { grep -E '^(E:|no trixie)' /var/log/sekivm-mmdebstrap.log | head -n 6; return 1; }
 }
 again 2 rootfs || fail "mmdebstrap: $(grep -E '^(E:|no trixie)' /var/log/sekivm-mmdebstrap.log | head -n 2 | tr '\n' ' ' | cut -c1-200)"
 printf 'architecture: %s\ncreation_date: %s\nproperties:\n  os: debian\n  release: trixie\n  description: sekimore-vm zone container\n' \
