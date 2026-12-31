@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# A person's approval of a project's rules (Issue #97), sourced by accept-gw.sh: approve.ps1's rows on
+# A person's approval of a project's rules (Issue #97), sourced by accept-gw.sh: rows-rules.ps1's rows on
 # macOS, and those that need a terminal. The gateway takes the image's own rules again at the end.
 # shellcheck disable=SC2154,SC2016,SC2086,SC2319,SC2012
 

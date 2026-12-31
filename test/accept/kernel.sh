@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The gw VM tells which kernel Debian has now, and the status says when it is newer (Issue #92),
-# for accept-gw.sh, which sources this while both VMs run. The rows are kernel.ps1's.
+# for accept-gw.sh, which sources this while both VMs run. The rows are rows-kernel.ps1's.
 # shellcheck disable=SC2154,SC2319
 
 _f=/var/lib/sekivm/newest-kernel
