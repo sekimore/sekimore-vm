@@ -679,7 +679,8 @@ check_hostile_git() {
     a=$(begin 'printf "sv-\033[31mred\007\r\302\233sv-end\n"; exit 1'); wait_for 60 reaches $S; ab=$?
     [[ $a == *"not with its gateway's files: sv-"*sv-end*"$S runs"*" exit 0" ]] && [ $ab = 0 ] || bad="$bad control characters: https $ab, said '$(echo "$a" | tr -c '\n -~' '?')';"
     [ "$(printf %s "$a" | LC_ALL=C tr -d '\n -~' | wc -c)" = 0 ] || bad="$bad control characters came through: $(printf %s "$a" | od -An -c | one | cut -c1-200);"
-    e=$(begin 'exec yes "sv-$(printf "\033")[31m-without-end"'); wait_for 60 reaches $S; eb=$?
+    # at --add: what it says to --get-all goes to a grep in the container
+    e=$(begin 'case "$*" in *--add*) exec yes "sv-$(printf "\033")[31m-without-end" ;; esac; exit 1'); wait_for 60 reaches $S; eb=$?
     [ "${#e}" -lt 1000 ] && [[ $e == *"not with its gateway's files: not done after 90 s"*"$S runs"*" exit 0" ]] && [ $eb = 0 ] || bad="$bad without end: https $eb, ${#e} bytes: '$(echo "$e" | cut -c1-200 | tr -c '\n -~' '?')';"
   fi
   o=$(begin ''); wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
