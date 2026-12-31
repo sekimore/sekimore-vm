@@ -8,6 +8,8 @@
 # agent_files: <file> <its place next to the image script>, one per line
 agent_files() {
   echo "$REPO/image/zone/agent.sh agent.sh"
+  echo "$REPO/image/zone/layer.sh layer.sh"
+  for _f in "$REPO/image/zone/layer"/*; do echo "$_f layer/${_f##*/}"; done
   for _c in proto guest-agent; do
     for _f in "$REPO/crates/$_c/src"/*.rs; do echo "$_f agent/$_c/${_f##*/}"; done
   done

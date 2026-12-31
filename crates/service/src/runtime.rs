@@ -22,6 +22,7 @@ use crate::config::{VMS, WIRES};
 use crate::folders::Folders;
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
+use crate::secrets::Secrets;
 use crate::signing::Signing;
 use crate::sizes;
 use crate::sock::Stream;
@@ -80,7 +81,12 @@ pub trait Api: Send + Sync {
     fn answer_folder(&self, _a: &FolderAnswer) -> Result<serde_json::Value, ApiError> {
         Err(ApiError::Failed("folders: not supported".into()))
     }
-    /// The same for the gw VM, for the stream of signatures ([`crate::signing`]).
+    /// The tokens of the person ([`crate::secrets`]).
+    fn secrets(&self) -> Option<&Secrets> {
+        None
+    }
+    /// The same for the gw VM, for the stream of signatures ([`crate::signing`]) and the API of
+    /// sekimore-gw ([`crate::secrets`]).
     fn open_gw(&self) -> Result<Stream, ApiError> {
         Err(ApiError::Failed("no gw VM".into()))
     }
@@ -253,6 +259,7 @@ pub struct Service<H: Host> {
     /// Synced while the zone VM runs.
     folders: Option<Folders>,
     signing: Arc<Signing>,
+    secrets: Option<Arc<Secrets>>,
 }
 
 impl<H: Host> Service<H> {
@@ -274,6 +281,7 @@ impl<H: Host> Service<H> {
             openvmm_commit: host.vmm_commit(),
             vmm: host.vmm_describe(),
             signing: Default::default(),
+            secrets: vec![],
         };
         Service {
             host,
@@ -290,6 +298,7 @@ impl<H: Host> Service<H> {
             info,
             folders: None,
             signing: Arc::default(),
+            secrets: None,
         }
     }
 
@@ -303,6 +312,11 @@ impl<H: Host> Service<H> {
     /// What `status` says of signatures.
     pub fn with_signing(mut self, signing: Arc<Signing>) -> Self {
         self.signing = signing;
+        self
+    }
+
+    pub fn with_secrets(mut self, secrets: Arc<Secrets>) -> Self {
+        self.secrets = Some(secrets);
         self
     }
 
@@ -900,6 +914,11 @@ impl<H: Host> Api for Service<H> {
         Status {
             daemon: Some(DaemonInfo {
                 signing: self.signing.status(),
+                secrets: self
+                    .secrets
+                    .as_ref()
+                    .map(|s| s.status())
+                    .unwrap_or_default(),
                 ..self.info.clone()
             }),
             vms,
@@ -1017,6 +1036,10 @@ impl<H: Host> Api for Service<H> {
 
     fn open_zone(&self) -> Result<Stream, ApiError> {
         self.open("zone")
+    }
+
+    fn secrets(&self) -> Option<&Secrets> {
+        self.secrets.as_deref()
     }
 
     fn open_gw(&self) -> Result<Stream, ApiError> {

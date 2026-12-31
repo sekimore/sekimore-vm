@@ -15,6 +15,8 @@
 //!                        (<vm>-<n>-vmlinuz, <vm>-<n>-initrd.img), until that VM ends
 //!   log/                 the VMM's stdout and stderr, the serial consoles, the daemon's log
 //!                        (with the relays' lines; the relays run in the daemon)
+//!   secrets.json         which tokens are kept and whose they are, not the tokens
+//!                        ([`crate::secrets`]); macOS and Windows
 //!   vm/<vm>/disk.raw     the disks (SEKIMORE_VM_DISKS for another folder); on macOS also
 //!                        vm/<vm>/efi-vars, the VM's EFI variable store, and
 //!                        vm/<vm>/disk.raw.lock, held by the vfkit using the disk

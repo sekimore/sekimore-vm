@@ -84,6 +84,7 @@ if [ -n "$TODO" ]; then
   note "provisioning boot:$TODO (up to ${PROVISION_TIMEOUT}s)"
   for vm in $TODO; do
     rm -f "$PROV/$vm.sock" "$DISKS/$vm/com1-provision.log"
+    wan_start "$vm"
     notes "vfkit ($vm, provision): \`vfkit $(prov_args "$vm")\`"
     # shellcheck disable=SC2046 # the arguments have no spaces (the work folder is checked)
     "$VFKIT" $(prov_args "$vm") > "$DISKS/$vm/vfkit-provision.log" 2>&1 < /dev/null &
@@ -100,13 +101,14 @@ if [ -n "$TODO" ]; then
         row "$vm.provision" FAIL "vfkit exited; $(tail_of "$DISKS/$vm/vfkit-provision.log") $(tail_of "$DISKS/$vm/com1-provision.log")"
         pending=$(echo "$pending" | tr ' ' '\n' | grep -vx "$vm" | tr '\n' ' '); continue
       fi
+      net_check "$vm" || { prov_log "$vm" >/dev/null; die "provisioning failed; see the row above"; }
       _g=$(prov_ex "$vm" 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10)
       case $_g in
         ok*|FAIL*)
           _s=$(( $(date +%s) - t0 ))
           case $_g in
             ok*) row "$vm.provision" PASS "${_s}s: $_g"; echo "$_g" > "$DISKS/$vm/provisioned.ok" ;;
-            *) row "$vm.provision" FAIL "${_s}s: $_g" ;;
+            *) row "$vm.provision" FAIL "${_s}s: $_g; $(prov_log "$vm")" ;;
           esac
           prov_ex "$vm" 'systemctl poweroff' 10 >/dev/null
           pending=$(echo "$pending" | tr ' ' '\n' | grep -vx "$vm" | tr '\n' ' ') ;;
@@ -114,13 +116,14 @@ if [ -n "$TODO" ]; then
     done
     pending=$(echo $pending)
   done
-  for vm in $pending; do row "$vm.provision" FAIL "not done in ${PROVISION_TIMEOUT}s; $(tail_of "$DISKS/$vm/com1-provision.log")"; done
+  for vm in $pending; do row "$vm.provision" FAIL "not done in ${PROVISION_TIMEOUT}s; $(prov_log "$vm")"; done
   for vm in $TODO; do
     eval "_p=\$PROV_$vm"
     wait_gone 90 "$_p" >/dev/null || { kill "$_p" 2>/dev/null; sleep 6; kill -9 "$_p" 2>/dev/null; }
     cp "$DISKS/$vm/com1-provision.log" "$R/$vm-com1-provision.log" 2>/dev/null
   done
   PROV_PIDS=
+  wan_stop
   rm -f "$PROV"/*
 fi
 _n=0; for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] && _n=$((_n + 1)); done
