@@ -5,6 +5,8 @@
 //!   port of one root complex (the layout spike/win-cable ran).
 //! - vsock: the guest's connect to host port P becomes a connect to the AF_UNIX socket
 //!   `<vsock>_<P>`; the host reaches guest port P through `<vsock>` (hybrid vsock).
+//! - The VM runs in a worker process below openvmm.exe, which holds its memory and disk and may
+//!   outlive it by some seconds. The VM has ended when both have.
 //! - Guest poweroff or reset ends the process (`--guest-*-action exit`), so the owner notices.
 //! - stdin is held open and never closed: OpenVMM's REPL reads it and quits the VM at EOF. It is
 //!   also how [`VmProcess::quit`] asks it to quit.
@@ -13,6 +15,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::boot::{Boot, Direct};
 use crate::{pin, Verified, VmProcess, VmSpec, Vmm, VmmError};
@@ -121,6 +124,13 @@ pub fn args(spec: &VmSpec, direct: Option<&Direct>) -> Result<Vec<String>, VmmEr
     Ok(a)
 }
 
+/// How long the worker may outlive openvmm.exe before it is ended.
+const LINGER: Duration = Duration::from_secs(20);
+/// How long processes that were ended may take to be gone.
+const GONE: Duration = Duration::from_secs(15);
+/// How long an earlier VMM may still hold a VM's disk, before its next start is refused.
+const FREE: Duration = Duration::from_secs(30);
+
 pub struct OpenVmm {
     exe: PathBuf,
     pin: pin::Pin,
@@ -156,6 +166,11 @@ impl Vmm for OpenVmm {
 
     fn verify(&self) -> Result<Verified, VmmError> {
         Ok(self.pin.verify(&self.target, &self.exe)?)
+    }
+
+    /// The worker of a daemon that was killed is ended with it, but not at once.
+    fn wait_free(&self, spec: &VmSpec) -> Result<(), VmmError> {
+        wait_free(&spec.disks, FREE).map_err(|e| VmmError::Spec(format!("{}: {e}", spec.name)))
     }
 
     fn start(
@@ -198,6 +213,38 @@ impl Vmm for OpenVmm {
     }
 }
 
+/// Waits until no process has one of `disks` open, up to `limit` for all.
+#[cfg(windows)]
+fn wait_free(disks: &[PathBuf], limit: Duration) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    let end = Instant::now() + limit;
+    for d in disks {
+        loop {
+            // sharing nothing: refused while anyone has it open
+            let r = std::fs::OpenOptions::new().read(true).share_mode(0).open(d);
+            // any other error is for the start to tell
+            if !r.is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)) {
+                break;
+            }
+            if Instant::now() >= end {
+                return Err(format!(
+                    "in use: another process still has {} open after {} s (openvmm.exe left from an earlier run?)",
+                    d.display(),
+                    limit.as_secs()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn wait_free(_: &[PathBuf], _: Duration) -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(windows)]
 fn no_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
@@ -214,6 +261,12 @@ struct OpenVmmProcess {
     stdin: Option<ChildStdin>,
     /// The process tree; dropping it kills what is left.
     tree: tree::Tree,
+    /// openvmm.exe's own end, and when it was seen.
+    exited: Option<(i32, Instant)>,
+    /// How long the worker may take after that ([`LINGER`]).
+    linger: Duration,
+    /// The worker took longer and was ended.
+    overdue: bool,
     /// The kernel and initrd it booted, held against replacement.
     direct: Option<Direct>,
 }
@@ -236,6 +289,9 @@ impl OpenVmmProcess {
             child,
             stdin,
             tree,
+            exited: None,
+            linger: LINGER,
+            overdue: false,
             direct,
         })
     }
@@ -251,7 +307,25 @@ impl VmProcess for OpenVmmProcess {
     }
 
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        Ok(self.child.try_wait()?.map(|s| s.code().unwrap_or(-1)))
+        // also while openvmm.exe runs: a process is known from when it was first seen
+        let left = self.tree.left()?;
+        if self.exited.is_none() {
+            let Some(s) = self.child.try_wait()? else {
+                return Ok(None);
+            };
+            self.exited = Some((s.code().unwrap_or(-1), Instant::now()));
+        }
+        let Some((code, at)) = self.exited else {
+            return Ok(None);
+        };
+        if left.is_empty() {
+            return Ok(Some(code));
+        }
+        if !self.overdue && at.elapsed() >= self.linger {
+            self.overdue = true;
+            self.tree.kill();
+        }
+        Ok(None)
     }
 
     fn quit(&mut self) -> io::Result<()> {
@@ -268,7 +342,31 @@ impl VmProcess for OpenVmmProcess {
         self.tree.kill();
         // the job may already be ending it: an error here is not one if wait() returns
         let _ = self.child.kill();
-        self.child.wait().map(|_| ())
+        self.child.wait()?;
+        let end = Instant::now() + GONE;
+        loop {
+            let left = self.tree.left()?;
+            if left.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= end {
+                return Err(io::Error::other(format!(
+                    "ended by force, but not gone after {} s, and it still has the VM's memory and disk: process {}",
+                    GONE.as_secs(),
+                    left.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn note(&self) -> Option<String> {
+        self.overdue.then(|| {
+            format!(
+                "openvmm.exe ended, but not the VM's own process within {} s: stopped by force; what it had not written may be lost",
+                self.linger.as_secs()
+            )
+        })
     }
 }
 
@@ -280,16 +378,25 @@ mod tree {
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
-    use std::ptr::null;
+    use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
 
-    pub struct Tree(HANDLE);
+    pub struct Tree {
+        job: HANDLE,
+        /// The processes seen in the job and not yet gone. The job stops counting a process while
+        /// it is still giving back its memory and files; its handle tells when that is done.
+        seen: Vec<(u32, HANDLE)>,
+    }
 
     // SAFETY: a job handle may be used and closed from any thread
     unsafe impl Send for Tree {}
@@ -302,7 +409,10 @@ mod tree {
                 if job.is_null() {
                     return Err(io::Error::last_os_error());
                 }
-                let t = Tree(job);
+                let t = Tree {
+                    job,
+                    seen: Vec::new(),
+                };
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
                 if SetInformationJobObject(
@@ -322,16 +432,82 @@ mod tree {
         pub fn kill(&self) {
             // SAFETY: the handle is open until drop
             unsafe {
-                TerminateJobObject(self.0, 1);
+                TerminateJobObject(self.job, 1);
             }
+        }
+
+        /// The processes that are not gone.
+        pub fn left(&mut self) -> io::Result<Vec<u32>> {
+            self.seen.retain(|&(_, h)| {
+                // SAFETY: a process handle this struct owns; closed as it leaves the list
+                unsafe {
+                    let gone = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
+                    if gone {
+                        CloseHandle(h);
+                    }
+                    !gone
+                }
+            });
+            let mut left: Vec<u32> = self.seen.iter().map(|s| s.0).collect();
+            for pid in self.listed()? {
+                if left.contains(&pid) {
+                    continue;
+                }
+                left.push(pid);
+                // SAFETY: the handle is owned by `seen` or closed; a pid that has become another
+                // process's since is not in the job
+                unsafe {
+                    let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+                    let h = OpenProcess(rights, 0, pid);
+                    if h.is_null() {
+                        continue;
+                    }
+                    let mut ours = 0;
+                    if IsProcessInJob(h, self.job, &mut ours) != 0 && ours != 0 {
+                        self.seen.push((pid, h));
+                    } else {
+                        CloseHandle(h);
+                    }
+                }
+            }
+            Ok(left)
+        }
+
+        /// The job's own list.
+        fn listed(&self) -> io::Result<Vec<u32>> {
+            // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts, then the ids, pointer-sized. A tree
+            // of more than 63 is told in part, which is as good: it is not empty
+            let mut b = [0usize; 64];
+            // SAFETY: the buffer is as long as said, and aligned for the struct
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.job,
+                    JobObjectBasicProcessIdList,
+                    b.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&b) as u32,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+                    return Err(e);
+                }
+            }
+            // the second u32, on a little-endian 64-bit system
+            let n = (b[0] >> 32).min(b.len() - 1);
+            Ok(b[1..=n].iter().map(|&p| p as u32).collect())
         }
     }
 
     impl Drop for Tree {
         fn drop(&mut self) {
-            // SAFETY: closed once; kill-on-close ends whatever is left in the job
+            // SAFETY: each closed once; kill-on-close ends whatever is left in the job
             unsafe {
-                CloseHandle(self.0);
+                for &(_, h) in &self.seen {
+                    CloseHandle(h);
+                }
+                CloseHandle(self.job);
             }
         }
     }
@@ -347,6 +523,9 @@ mod tree {
             Ok(Tree)
         }
         pub fn kill(&self) {}
+        pub fn left(&mut self) -> std::io::Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -525,6 +704,36 @@ mod tree_tests {
         };
         assert_eq!(code, 0);
         assert!(free(&disk), "said to have ended, and the disk is in use");
+        drop(p);
+        std::fs::remove_dir_all(disk.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_worker_that_does_not_end_is_ended_and_told() {
+        let (mut p, disk) = left_worker("overdue", 60);
+        p.linger = Duration::from_secs(1);
+        let t = Instant::now();
+        assert!(p.note().is_none());
+        while p.try_wait().unwrap().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(15), "never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(t.elapsed() >= Duration::from_secs(1));
+        assert!(free(&disk));
+        assert!(p.note().unwrap().contains("stopped by force"));
+        drop(p);
+        std::fs::remove_dir_all(disk.parent().unwrap()).unwrap();
+    }
+
+    // the worker of a daemon that was killed: nobody has its job any more
+    #[test]
+    fn a_disk_in_use_is_waited_for_and_then_refused() {
+        let (p, disk) = left_worker("free", 4);
+        let disks = [disk.clone(), disk.with_file_name("none.raw")];
+        let e = wait_free(&disks, Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("in use") && e.contains("disk.raw"), "{e}");
+        wait_free(&disks, Duration::from_secs(20)).unwrap();
+        assert!(free(&disk));
         drop(p);
         std::fs::remove_dir_all(disk.parent().unwrap()).unwrap();
     }
