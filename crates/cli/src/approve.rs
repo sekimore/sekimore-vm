@@ -733,16 +733,26 @@ pub fn again(paths: &Paths) -> Result<Option<String>, String> {
         .map_err(|e| not(format!("{}: {e}", store.key_file().display())))?
         .ok_or_else(|| not("the approval key is gone: approve again".into()))?;
     let (gw, zs) = (Rest(paths), zones());
-    let has = || in_force(&gw, &zs, &key.public()).unwrap_or_default();
-    let before = has();
+    let has = || in_force(&gw, &zs, &key.public());
+    let before = has().unwrap_or_default();
     let named = name_secrets(paths, &a, &config);
     apply(&gw, &zs, &key, &a, &config, &settings.document).map_err(not)?;
-    let after = has();
-    let signs = signing_key(&after)
-        .filter(|k| signing_key(&before) != Some(k))
-        .map(|k| {
-            format!("signing with key {k} is now on: git in the sandbox can have any commit or tag signed with it")
-        });
+    let signs = match has() {
+        Ok(after) => {
+            let k = signing_key(&after);
+            // a gateway that started has forgotten the key, a person has not. In doubt it is new
+            // to them
+            let new = store.signing_is_new(k).unwrap_or(true);
+            k.filter(|k| new || signing_key(&before) != Some(k)).map(|k| {
+                let now = if new { "now " } else { "" };
+                format!("signing with key {k} is {now}on: git in the sandbox can have any commit or tag signed with it")
+            })
+        }
+        // without a key in the settings the gateway was given none
+        Err(e) => settings
+            .signing_key
+            .map(|k| format!("cannot tell whether signing with key {k} is on: {e}")),
+    };
     match named {
         Ok(()) => Ok(signs),
         Err(e) => {

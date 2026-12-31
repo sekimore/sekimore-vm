@@ -231,6 +231,25 @@ impl Store {
         self.dir.join("history.jsonl").exists()
     }
 
+    /// The key for signatures that `up` said is on, the last time any was: whether `key` is another.
+    /// `None`: none is on.
+    pub fn signing_is_new(&self, key: Option<&str>) -> io::Result<bool> {
+        let f = self.dir.join("signing-told");
+        let told = match std::fs::read_to_string(&f) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if told.as_deref() == key {
+            return Ok(false);
+        }
+        match key {
+            Some(k) => write(&f, k.as_bytes())?,
+            None => std::fs::remove_file(&f)?,
+        }
+        Ok(key.is_some())
+    }
+
     fn record(&self, event: &str, a: Option<&Approval>) -> io::Result<()> {
         let line = serde_json::json!({
             "at_unix": now(), "event": event, "project": a.map(|a| &a.project),
