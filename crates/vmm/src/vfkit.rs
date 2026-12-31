@@ -124,10 +124,8 @@ pub fn args(
         "--device".into(),
         "virtio-rng".into(),
         "--device".into(),
-        format!(
-            "virtio-serial,logFilePath={}",
-            arg_path(&spec.console, "console")?
-        ),
+        // a pipe the guard makes and takes to spec.console
+        format!("virtio-serial,logFilePath={}", crate::guard::CONSOLE),
         "--device".into(),
         format!(
             "virtio-vsock,port={},socketURL={},connect",
@@ -384,6 +382,7 @@ mod run {
             &out,
             &err,
             Some(&lock),
+            None,
             gvproxy_exe,
             &gvproxy::args(&f),
         )
@@ -499,6 +498,7 @@ mod run {
                 &out,
                 &err,
                 Some(&lock_path(spec)),
+                Some(&spec.console),
                 &verified.path,
                 &argv,
             )
@@ -632,6 +632,7 @@ mod tests {
             nat_dir: PathBuf::from("/h/net"),
             api: PathBuf::from("/h/run/gw-vfkit.sock"),
             console: PathBuf::from("/h/log/gw-com1.log"),
+            console_sock: PathBuf::from("/h/run/gw-com1.sock"),
         }
     }
 
@@ -645,7 +646,7 @@ mod tests {
             "--cpus 2 --memory 2048 --bootloader efi,variable-store=/h/vm/gw/efi-vars,create",
             "--device virtio-blk,path=/h/vm/gw/disk.raw --device virtio-blk,path=/h/vm/gw/seed.ISO,readonly",
             "--device virtio-net,unixSocketPath=/h/net/gw-wan.sock,mac=02:5e:c0:00:00:01",
-            "--device virtio-serial,logFilePath=/h/log/gw-com1.log",
+            "--device virtio-serial,logFilePath=@console-pipe@",
             "--device virtio-vsock,port=1025,socketURL=/h/run/gw.sock,connect",
             "--device virtio-vsock,port=1024,socketURL=/h/run/gw.sock_1024,listen",
             "--device virtio-vsock,port=1026,socketURL=/h/run/gw.sock_1026,listen",

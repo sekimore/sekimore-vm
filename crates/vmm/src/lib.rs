@@ -8,6 +8,7 @@
 //! - [`boot`]: the kernel and initrd of a VM that boots without UEFI, checked at every start.
 //! - [`guard`]: the process between the daemon and each VMM process on Unix, which ends the VMM
 //!   when the daemon dies (Unix has no kill-on-close job object).
+//! - [`console`]: what a VM writes on its serial console, on the disk and bounded.
 //! - [`stub`]: refuses to start (tests).
 
 use std::fmt;
@@ -16,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub mod boot;
+pub mod console;
 pub mod guard;
 pub mod gvproxy;
 pub mod openvmm;
@@ -84,8 +86,11 @@ pub struct VmSpec {
     /// The VMM's management socket. vfkit: its REST endpoint, in a folder open to the user only.
     /// Unused by OpenVMM (its REPL is on stdin).
     pub api: PathBuf,
-    /// The serial console's file.
+    /// The serial console's first file; what comes later goes to its neighbours ([`console`]).
     pub console: PathBuf,
+    /// OpenVMM: the socket at which it gives the serial console, in a folder open to the user
+    /// only. Unused by vfkit (its console is a pipe of the guard's).
+    pub console_sock: PathBuf,
 }
 
 /// The VMM binary checked against its pin, so that what starts is what was checked. Windows:
@@ -121,11 +126,23 @@ pub trait VmProcess: Send {
     fn boot(&self) -> boot::Boot {
         boot::Boot::Uefi
     }
-    /// `Some(code)` once the process has exited (-1 when it has no code).
+    /// `Some(code)` once the VM has ended: the VMM and every process it started, so that its
+    /// memory and disk are free (-1 when it has no code). macOS's own process for a VM is not
+    /// vfkit's child, and not waited for.
     fn try_wait(&mut self) -> io::Result<Option<i32>>;
+    /// As [`VmProcess::try_wait`] last saw it: the VMM has ended, a process it started has not.
+    fn ending(&self) -> bool {
+        false
+    }
     /// Asks the VMM itself to quit (not the guest).
     fn quit(&mut self) -> io::Result<()>;
+    /// Ends it, and returns when it has ended (as in [`VmProcess::try_wait`]). An error says what
+    /// is still there: the VM must not be started again then.
     fn kill(&mut self) -> io::Result<()>;
+    /// After its end: what a person should know of how it ended, if anything.
+    fn note(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait Vmm: Send + Sync {

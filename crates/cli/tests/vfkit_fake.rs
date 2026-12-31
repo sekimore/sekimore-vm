@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use sekimore_vm_vmm::guard;
 use sekimore_vm_vmm::vfkit::{lock_path, Vfkit};
-use sekimore_vm_vmm::{boot, pin, Verified, VmSpec, Vmm};
+use sekimore_vm_vmm::{boot, console, pin, Verified, VmSpec, Vmm};
 
 fn have_python() -> bool {
     Command::new("python3")
@@ -26,6 +26,22 @@ fn alive(pid: u32) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Kills the guard of the VMM process `pid`, and only it; returns the guard's pid.
+fn kill_guard(pid: u32) -> String {
+    let ppid = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .unwrap()
+        .stdout;
+    let guard_pid = String::from_utf8(ppid).unwrap().trim().to_string();
+    assert!(Command::new("kill")
+        .args(["-9", &guard_pid])
+        .status()
+        .unwrap()
+        .success());
+    guard_pid
 }
 
 fn wait_until(d: Duration, mut f: impl FnMut() -> bool) -> bool {
@@ -65,6 +81,7 @@ fn spec(d: &Path, vm: &str, nic: bool) -> VmSpec {
         nat_dir: d.join("net"),
         api: d.join(format!("run/{vm}-vfkit.sock")),
         console: d.join(format!("log/{vm}-com1.log")),
+        console_sock: d.join(format!("run/{vm}-com1.sock")),
     }
 }
 
@@ -188,8 +205,17 @@ fn vfkit_under_the_guard_with_gvproxy() {
     // the gw VM: a NIC on gvproxy; the control channel through vfkit's socket; quit by REST
     let gw = spec(&d, "gw", true);
     let log = d.join("log/gw-vfkit.log");
+    let text = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    std::fs::write(&gw.console, "the last boot's").unwrap();
     let mut p = vmm.start(&v, &gw, None, &log).unwrap();
     let pid = p.pid();
+    // the console: this boot's alone, on the disk soon after it is said
+    let first = "[    0.000000] Booting\n";
+    assert!(
+        wait_until(Duration::from_secs(5), || text(&gw.console) == first),
+        "{:?}",
+        text(&gw.console)
+    );
     assert!(alive(pid));
     assert!(
         wait_until(Duration::from_secs(10), || gw.vsock.exists()),
@@ -236,6 +262,8 @@ fn vfkit_under_the_guard_with_gvproxy() {
         "gvproxy outlived its VM"
     );
     drop(p);
+    // what the VM said last is there once it has ended
+    assert_eq!(text(&gw.console), format!("{first}reboot: Power down\n"));
 
     // the zone VM: guest poweroff ends vfkit
     let zone = spec(&d, "zone", false);
@@ -287,23 +315,57 @@ fn vfkit_under_the_guard_with_gvproxy() {
         wait_until(Duration::from_secs(12), || !alive(pid)),
         "vfkit outlived its guard's lifeline"
     );
+    // a console written without end: the VM answers, the files stay small, and the owner's end
+    // still ends it
+    let marker = d.join("zone.raw.flood");
+    std::fs::write(&marker, b"").unwrap();
+    let p = vmm
+        .start(&v, &zone, None, &d.join("log/zone-vfkit.log"))
+        .unwrap();
+    let pid = p.pid();
+    std::thread::sleep(Duration::from_secs(3));
+    let (out, _) =
+        sekimore_vm_service::host::exec(&zone.vsock, false, "echo hi", Duration::from_secs(5))
+            .unwrap();
+    assert_eq!(out, "echo hi");
+    let size: u64 = console::files(&zone.console)
+        .iter()
+        .filter_map(|p| p.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    assert!((100 << 10..5 << 20).contains(&size), "{size}");
+    assert!(text(&zone.console).starts_with(first));
+    drop(p);
+    assert!(wait_until(Duration::from_secs(12), || !alive(pid)));
+    // the guard of such a VM killed: the owner ends the vfkit it leaves
+    let mut p = vmm
+        .start(&v, &zone, None, &d.join("log/zone-vfkit.log"))
+        .unwrap();
+    let pid = p.pid();
+    kill_guard(pid);
+    assert!(wait_until(Duration::from_secs(5), || matches!(
+        p.try_wait(),
+        Ok(Some(-1))
+    )));
+    assert!(wait_until(Duration::from_secs(12), || !alive(pid)));
+    drop(p);
+    // also when it lets go before it has seen the guard's end
+    let p = vmm
+        .start(&v, &zone, None, &d.join("log/zone-vfkit.log"))
+        .unwrap();
+    let pid = p.pid();
+    kill_guard(pid);
+    drop(p);
+    assert!(wait_until(Duration::from_secs(12), || !alive(pid)));
+    std::fs::remove_file(&marker).unwrap();
+
     // the guard killed outright: the vfkit it leaves keeps the disk locked, so a next start
     // cannot put a second vfkit on the disk; once that vfkit ends, the disk is free
     let p = vmm
         .start(&v, &zone, None, &d.join("log/zone-vfkit.log"))
         .unwrap();
     let pid = p.pid();
-    let ppid = Command::new("ps")
-        .args(["-o", "ppid=", "-p", &pid.to_string()])
-        .output()
-        .unwrap()
-        .stdout;
-    let guard_pid = String::from_utf8(ppid).unwrap().trim().to_string();
-    assert!(Command::new("kill")
-        .args(["-9", &guard_pid])
-        .status()
-        .unwrap()
-        .success());
+    let guard_pid = kill_guard(pid);
     std::mem::forget(p);
     // the guard is this test's child: once killed it stays a zombie until reaped
     assert!(wait_until(Duration::from_secs(5), || {

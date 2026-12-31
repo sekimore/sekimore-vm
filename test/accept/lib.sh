@@ -50,6 +50,17 @@ meta() { echo "$*" >> "$META"; }
 notes() { echo "$*" >> "$NOTES"; }
 die() { echo "$SELF: $*" >&2; row run FAIL "$*"; finish 1; }
 tail_of() { [ -f "$1" ] && tail -n "${2:-3}" "$1" 2>/dev/null | tr -d '\r' | tr '\n' '|' | sed 's/|$//; s/|/ | /g'; }
+# con_tail <vm> [lines]: the last lines of a VM's console; past its first MiB they are in -new.
+# The VM chooses what is in them, so printable ASCII only (an escape would act on the terminal)
+con_tail() {
+  _p=$VMHOME/log/$1-com1.log
+  [ -s "${_p%.log}-new.log" ] && _p=${_p%.log}-new.log
+  tail_of "$_p" "${2:-3}" | tail -c 600 | LC_ALL=C tr -cd '\040-\176'
+}
+now() { "$PY" -c 'import time; print("%.3f" % time.time())'; }
+calc() { awk "BEGIN { printf \"%.${2:-1}f\", $1 }"; }
+holds() { awk "BEGIN { exit !($1) }"; }
+oneline() { tr -d '\r' | tr '\n' ',' | sed 's/,$//; s/,/, /g'; }
 sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 pin_get() { # file python-expression-on-p
   "$PY" -c 'import json, sys; p = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2" 2>/dev/null
@@ -83,6 +94,21 @@ wait_gone() { # seconds pid... -> prints those left
     sleep 0.5
   done
 }
+# vz_pids <folder>: Apple's processes that run the VMs whose disks are under the folder. They are no
+# children of vfkit's, and hold the VMs' memory and disks
+vz_pids() { for _z in $(pgrep -f com.apple.Virtualization.VirtualMachine); do lsof -p "$_z" 2>/dev/null | grep -qF "$1/" && echo "$_z"; done; }
+# left_now <pid of the daemon> <pid>...: which are there at this moment, with their names, but the
+# daemon, which ends right after its answer. For the moment `down` returns: wait_gone would hide
+# what `down` did not wait for
+left_now() {
+  _dp=$1; shift
+  for _z in "$@"; do [ "$_z" = "$_dp" ] || { kill -0 "$_z" 2>/dev/null && echo "$_z $(ps -o comm= -p "$_z" | sed 's|.*/||')"; }; done | tr '\n' ',' | sed 's/,$//; s/,/, /g'
+}
+# down_left_row <left> <pids of the VMs' processes>
+down_left_row() {
+  _nv=$(echo $2 | wc -w | tr -d ' '); _res=FAIL; [ -z "$1" ] && [ "$_nv" = 2 ] && _res=PASS
+  row down.left $_res "the moment down returns, of guards, vfkit, gvproxy and Apple's $_nv VM processes still there: ${1:-none}"
+}
 run_files() { ls -A "$VMHOME/run" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
 # tcp_from <vm> <addr> <port>: "tcp-ok" when the guest opens a TCP connection to addr:port
 tcp_from() { ex "$1" "timeout 4 bash -c 'exec 3<>/dev/tcp/$2/$3' 2>/dev/null && echo tcp-ok || echo tcp-no" 15; }
@@ -114,7 +140,7 @@ finish() {
     _o=$(svm down) || { DOWN_FAILED=1; row cleanup.down FAIL "sekimore-vm down failed, so VMs may still run and the disks are kept: $_o"; }
   fi
   for vm in $VMS; do
-    cp "$VMHOME/log/$vm-com1.log" "$R/$vm-com1.log" 2>/dev/null
+    for _x in '' -old -new; do cp "$VMHOME/log/$vm-com1$_x.log" "$R/" 2>/dev/null; done
     cp "$VMHOME/log/$vm-vfkit.err" "$R/$vm-vfkit.err" 2>/dev/null
   done
   cp "$VMHOME/log/daemon.log" "$R/daemon.log" 2>/dev/null
