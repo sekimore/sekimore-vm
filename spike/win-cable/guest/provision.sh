@@ -150,13 +150,14 @@ cat > /usr/local/lib/sekivm-names.py <<'EOF'
 """Not for a merge. How long names take, here and in a VM, and which connections wait.
 
   measure-names.py watch PID OUT    on this Mac, while the gvproxy PID lives: names and its connections
-  measure-names.py guest OUT        in the VM: names through the resolver and straight to gvproxy
+  measure-names.py guest OUT        in the VM: listens to its DNS, and asks nothing itself: a question
+                                    more often than apt's would keep the answer in the Mac's cache
   measure-names.py sum FILE         one line for each kind of lookup, with the slow and failed ones
   measure-names.py public           stdin to stdout without what is not public
 """
 import ipaddress, os, re, socket, struct, subprocess, sys, threading, time
 
-NAME, GV, SLOW = "deb.debian.org", "192.168.127.1", 1.0
+NAME, SLOW = "deb.debian.org", 1.0
 QUESTIONS = [("A", 1, NAME), ("AAAA", 28, NAME), ("SRV", 33, "_http._tcp." + NAME)]
 KNOWN = (".debian.org", ".fastlydns.net", ".fastly.net", ".github.com", ".githubusercontent.com")
 lock = threading.Lock()
@@ -179,8 +180,67 @@ def ask(server, qtype, name):
         s.close()
 
 
-def system(family):
-    return "addresses%d" % len(socket.getaddrinfo(NAME, 80, family, socket.SOCK_STREAM))
+def fresh():
+    """A name nobody has asked for, so that no cache answers: it does not exist."""
+    return "x%s.debian.org" % os.urandom(5).hex()
+
+
+def system():
+    try:
+        socket.getaddrinfo(fresh(), 80, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        if e.args[0] != socket.EAI_NONAME:
+            raise
+    return "noname"
+
+
+def listen(out):
+    """Each question seen in the VM with the time to its answer: stub (a program to systemd-resolved)
+    and wire (that to gvproxy)."""
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3))
+    s.settimeout(1)
+    open_, types = {}, {1: "A", 28: "AAAA", 33: "SRV", 5: "CNAME", 65: "HTTPS", 12: "PTR", 6: "SOA"}
+
+    def say(key, t0, took, result):
+        with lock:
+            print("name %.2f %.2f %s-%s %s@%s*%d" % (t0, took, key[0], types.get(key[4], key[4]), result, key[3], open_[key][1]), file=out, flush=True)
+
+    while True:
+        now = time.time()
+        for k in [k for k, v in open_.items() if now - v[0] > 25]:
+            say(k, open_[k][0], 25, "error-noanswer")
+            del open_[k]
+        try:
+            b, who = s.recvfrom(65535)
+        except socket.timeout:
+            continue
+        now = time.time()
+        try:
+            h = (b[0] & 15) * 4
+            if b[0] >> 4 != 4 or b[9] != 17:
+                continue
+            sp, dp = struct.unpack("!HH", b[h:h + 4])
+            d = b[h + 8:]
+            if 53 not in (sp, dp):
+                continue
+            i, name = 12, []
+            while d[i]:
+                name.append(d[i + 1:i + 1 + d[i]].decode("ascii", "replace"))
+                i += 1 + d[i]
+            qtype = struct.unpack("!H", d[i + 1:i + 3])[0]
+            place = "stub" if who[0] == "lo" else "wire"
+            key = (place, dp if sp == 53 else sp, d[:2], ".".join(name) or "root", qtype)
+            opt = "edns" if struct.unpack("!H", d[10:12])[0] else "plain"
+            if d[2] & 128:
+                if key in open_:
+                    say(key, open_[key][0], now - open_[key][0], "rcode%d-answers%d-asked-%s-got-%s" % (d[3] & 15, struct.unpack("!H", d[6:8])[0], open_[key][2], opt))
+                    del open_[key]
+            elif key not in open_:
+                open_[key] = [now, 1, opt]
+            elif now - open_[key][0] > 0.2:
+                open_[key][1] += 1
+        except (IndexError, struct.error):
+            pass
 
 
 def timed(out, kind, f, *a):
@@ -196,9 +256,9 @@ def timed(out, kind, f, *a):
 
 
 def watch(out, raw, server, alive, each):
-    jobs = [("system-A", system, socket.AF_INET), ("system-any", system, socket.AF_UNSPEC)]
+    jobs = [("system", system)]
     if server:
-        jobs += [("%s-%s" % (raw, t), ask, server, n, name) for t, n, name in QUESTIONS]
+        jobs += [("%s-%s" % (raw, t), lambda n: ask(server, n, fresh()), n) for t, n, _ in QUESTIONS[:2]]
     end = time.time() + 1200
     while alive() and time.time() < end:
         for j in jobs:
@@ -285,7 +345,7 @@ def total(path):
         text = "; ".join("%s to %s: %d, up to %.1fs, %s" % (utc(a), utc(b), n, d, "/".join(sorted(r))) for a, b, n, d, r in eps[:8])
         print("%s: %d from %s to %s, median %.3fs, most %.1fs, usual %s; over %.0f s or failed: %s" % (
             k, len(v), utc(v[0][0]), utc(v[-1][0]), took[len(took) // 2], took[-1],
-            max({r for *_, r in v}, key=[r for *_, r in v].count), SLOW, text or "none"))
+            max({r.split("@")[0] for *_, r in v}, key=[r.split("@")[0] for *_, r in v].count), SLOW, text or "none"))
     if shape:
         print("lsof: %s" % "; ".join("%d times %s" % (n, k) for k, n in sorted(shape.items(), key=lambda x: -x[1])[:12]))
     waits = ["%s from %s for %.1fs" % (a, utc(t[0]), t[-1] - t[0]) for a, t in sorted(opens.items(), key=lambda x: x[1][0] - x[1][-1]) if t[-1] - t[0] > SLOW]
@@ -314,7 +374,14 @@ if __name__ == "__main__":
         both = opening(a[0]), shapes(a[0])
         watch(open(a[1], "w"), "nameserver", ns[0] if ns else None, runs(a[0]), lambda out: [f(out) for f in both])
     elif what == "guest":
-        watch(open(a[0], "w"), "gvproxy", GV, lambda: True, guest_open)
+        f = open(a[0], "w")
+
+        def opens():
+            while True:
+                guest_open(f)
+                time.sleep(0.3)
+        threading.Thread(target=opens, daemon=True).start()
+        listen(f)
     elif what == "sum":
         total(a[0])
     elif what == "public":

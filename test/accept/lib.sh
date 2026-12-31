@@ -289,7 +289,7 @@ os.umask(0o077)
 f = os.path.join(d, vm)
 open(f + "-gvproxy.token", "w").write(secrets.token_hex(32))
 json.dump({
-    "log-level": "info",
+    "log-level": "debug",
     "stack": {
         "mtu": 1500, "subnet": "192.168.127.0/24", "gatewayIP": "192.168.127.1", "deviceIP": "192.168.127.2",
         "hostIP": "192.168.127.254", "gatewayMacAddress": "5a:94:ef:e4:0c:dd",

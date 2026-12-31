@@ -221,10 +221,10 @@ measured() {
   "$PY" "$HERE/measure-names.py" sum "$PROV/$1-names.txt" | public > "$R/names-mac-$1.txt"
   prov_ex "$1" 'python3 /usr/local/lib/sekivm-names.py sum /root/names.txt' 60 | public > "$R/names-vm-$1.txt"
   for _w in vm mac; do
-    while IFS= read -r _l; do row "measure.$1.$_w.${_l%%:*}" INFO "${_l#*: }"; done < "$R/names-$_w-$1.txt"
+    while IFS= read -r _l; do row "round${_r:-}.$1.$_w.${_l%%:*}" INFO "${_l#*: }"; done < "$R/names-$_w-$1.txt"
   done
-  row "measure.$1.resolved" INFO "$(prov_ex "$1" 'journalctl -b -o short-iso --no-pager -u systemd-resolved | grep -iE "degraded|timeout|reset|grace" | cut -d" " -f1,4- | tail -n 6 | tr "\\n" ";"; echo; grep "^nameserver" /etc/resolv.conf | tr "\\n" ";"' 20 | public)"
-  row "measure.$1.gvproxy" INFO "$(grep -cE 'level=(warning|error)' "$PROV/$1-gvproxy.log") warnings and errors, the last: $(grep -E 'level=(warning|error)' "$PROV/$1-gvproxy.log" | tail -n 5 | tr '\n' ';' | public)"
+  row "round${_r:-}.$1.resolved" INFO "$(prov_ex "$1" 'journalctl -b -o short-iso --no-pager -u systemd-resolved | grep -iE "degraded|timeout|reset|grace" | cut -d" " -f1,4- | tail -n 6 | tr "\\n" ";"; echo; grep "^nameserver" /etc/resolv.conf | tr "\\n" ";"' 20 | public)"
+  row "round${_r:-}.$1.gvproxy" INFO "$(grep -cE 'level=(warning|error)|lookup' "$PROV/$1-gvproxy.log") warnings, errors and failed lookups, the last: $(grep -E 'level=(warning|error)|lookup' "$PROV/$1-gvproxy.log" | tail -n 5 | tr '\n' ';' | public)"
 }
 # prov_step <vm>: one look at a provisioning VM; sets FAILED, or DONE_VMS when its image is done
 prov_step() {
@@ -273,6 +273,46 @@ prov_step() {
   prov_ex "$_vm" 'systemctl poweroff' 10 >/dev/null
 }
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+
+# not for a merge: the first boot of both VMs again and again, up to the end of the first apt
+rounds() {
+  PROV_CPUS=4
+  for _r in 1 2 3 4 5 6 7 8; do
+    [ "$_r" = 1 ] || sleep 45   # the Mac's resolver forgets
+    MEASURED='' NET_gw='' NET_zone=''
+    for vm in gw zone; do
+      d=$DISKS/$vm
+      rm -f "${d:?}/disk.raw" "${d:?}/efi-vars" "${d:?}/seed.iso" "${PROV:?}/$vm.sock"
+      new_disk "$vm" "$(vm_disk_gb "$vm")" "$(vm_wires "$vm")"
+    done
+    for vm in gw zone; do
+      wan_start "$vm"
+      # shellcheck disable=SC2046
+      "$VFKIT" $(prov_args "$vm") > "$DISKS/$vm/vfkit-provision.log" 2>&1 < /dev/null &
+      PROV_PIDS="$PROV_PIDS $!"
+    done
+    _end=$(( $(date +%s) + 150 )) _todo="gw zone"
+    while [ -n "$_todo" ] && [ "$(date +%s)" -lt "$_end" ]; do
+      sleep 1; _next=
+      for vm in $_todo; do
+        net_check "$vm" || true
+        _g=$(prov_ex "$vm" 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10)
+        case $_g in
+          ok*|FAIL*) row "round$_r.$vm" INFO "$(echo "${_g#*; }" | public)"; measured "$vm" ;;
+          *) _next="$_next $vm" ;;
+        esac
+      done
+      _todo=${_next# }
+    done
+    for vm in $_todo; do row "round$_r.$vm" INFO "not done in 150 s"; measured "$vm"; done
+    # shellcheck disable=SC2086
+    for p in $PROV_PIDS; do kill -9 "$p" 2>/dev/null; done; wait_gone 10 $PROV_PIDS >/dev/null
+    PROV_PIDS=
+    wan_stop
+  done
+}
+rounds
+finish 0
 
 if [ -n "$TODO" ]; then
   # Building is most of what these boots do: up to 8 CPUs, and no more than half the Mac's (two boots
