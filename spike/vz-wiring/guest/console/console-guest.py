@@ -52,7 +52,7 @@ def flood(mode):
         block = line * 800
         while True:
             os.write(fd, block)
-    for p, v in (("printk_devkmsg", "on"), ("printk", "8 8 8 8")):
+    for p, v in (("printk_devkmsg", "on\n"), ("printk", "8 8 8 8\n")):
         with open("/proc/sys/kernel/" + p, "w") as f:
             f.write(v)
     fd = os.open("/dev/kmsg", os.O_WRONLY)
