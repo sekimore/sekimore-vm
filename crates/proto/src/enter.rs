@@ -580,6 +580,7 @@ mod tests {
             (KIND_EXEC, "EXEC"),
             (KIND_SYNC, "SYNC"),
             (crate::signing::KIND_SIGNING, "SIGNING"),
+            (crate::signing::KIND_API, "API"),
         ] {
             assert!(kinds.contains(&(n, name.to_owned())), "{kinds:?}");
         }
