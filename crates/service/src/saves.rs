@@ -266,8 +266,7 @@ fn sql(paths: &Paths) -> impl Fn(rusqlite::Error) -> String + '_ {
     move |e| format!("{}: {e}", paths.home.join("state.sqlite3").display())
 }
 
-/// The state to read, when it has this table: a file of an older version has none, and a read
-/// does not add it.
+/// The state to read, when it has this table.
 fn with_table(paths: &Paths) -> Result<Option<rusqlite::Connection>, String> {
     let Some(c) = crate::vms::open(paths, false).map_err(|e| e.to_string())? else {
         return Ok(None);

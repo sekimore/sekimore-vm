@@ -30,13 +30,14 @@ use sekimore_vm_api::{CreateVm, Destroyed, VmState, ZoneVm, ZoneVms, DEFAULT_VM}
 use crate::config::Paths;
 use crate::sizes;
 
-/// The schema this version makes (`PRAGMA user_version`), and the newest it reads. A change that
-/// only adds (a table, in [`ADDED`]) keeps the schema, so an older version still reads the file:
-/// the schema goes up only for a change an older version would misread.
+/// The schema this version makes (`PRAGMA user_version`), and the newest it reads. It goes up only
+/// for a change that an older version would read wrong. Tables that are only added do not raise it:
+/// they go in [`ADDED`], and an older version, which knows nothing of them, still reads the file, so
+/// going back to it (docs: upgrade) keeps working.
 const SCHEMA: i64 = 1;
-/// Tables added after schema 1, each in the module that uses it: `CREATE TABLE IF NOT EXISTS`,
-/// made by every write where missing. A reader finds out whether its table is there.
-const ADDED: &[&str] = &[crate::saves::TABLE];
+/// Tables added after the first schema, each made where it is missing (`CREATE TABLE IF NOT
+/// EXISTS`) whenever the file is opened. A later version appends, never changes one.
+const ADDED: [&str; 1] = [crate::saves::TABLE];
 /// Names nobody can create: the gw VM's and the default zone VM's.
 const RESERVED: [&str; 2] = ["gw", DEFAULT_VM];
 /// How long a write waits for another one (another CLI, the daemon) to end.
@@ -129,7 +130,7 @@ fn folder(id: i64) -> String {
 }
 
 /// Opens the state, making it (and the home) when `make`; `None` when it is not there and not to
-/// be made. A newer schema is refused, not written. A write makes the [`ADDED`] tables.
+/// be made. A newer schema is refused, not written.
 pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsError> {
     let f = file(paths);
     let io_failed = |e: io::Error| VmsError::Failed(format!("{}: {e}", f.display()));
@@ -188,12 +189,12 @@ pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsE
             f.display()
         )));
     }
+    let mut c = c;
     if v < SCHEMA {
         if !make {
             // nothing was ever written: as no file
             return Ok(None);
         }
-        let mut c = c;
         let t = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed(paths))?;
@@ -207,20 +208,13 @@ pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsE
                 .map_err(failed(paths))?;
         }
         t.commit().map_err(failed(paths))?;
-        return added(paths, c).map(Some);
     }
-    if make {
-        return added(paths, c).map(Some);
+    // a file of a version before them gets them, also from a reader; where they are this writes
+    // nothing
+    for added in ADDED {
+        c.execute_batch(added).map_err(failed(paths))?;
     }
     Ok(Some(c))
-}
-
-/// Makes the [`ADDED`] tables that are not there yet.
-fn added(paths: &Paths, c: Connection) -> Result<Connection, VmsError> {
-    for table in ADDED {
-        c.execute_batch(table).map_err(failed(paths))?;
-    }
-    Ok(c)
 }
 
 /// Every row, checked once more, and the next id. The table's checks hold for what this program
@@ -720,8 +714,8 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    /// The file of a version before the saved states: a read leaves it as it is, a write adds the
-    /// table and keeps the schema, so that version still reads it.
+    /// The file of a version before the saved states: it gets the table and keeps the schema, so
+    /// that version still reads it.
     #[test]
     fn a_table_added_later_keeps_the_schema() {
         let (_d, p) = home();
@@ -745,10 +739,10 @@ mod tests {
                 .unwrap();
             (v, n)
         };
+        assert_eq!(tables(), (1, 0));
         assert_eq!(names(&p), ["zone", "a"]);
         assert_eq!(crate::saves::read(&p, "zone").unwrap(), None);
-        crate::saves::forget(&p, "zone").unwrap();
-        assert_eq!(tables(), (1, 0));
+        assert_eq!(tables(), (1, 1));
         create(&p, &named("b")).unwrap();
         assert_eq!(names(&p), ["zone", "a", "b"]);
         assert_eq!(tables(), (1, 1));

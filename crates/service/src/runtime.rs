@@ -719,7 +719,9 @@ impl<H: Host> Service<H> {
                 }
             }
             let _ = saves::remove_any(&writing);
-            self.start_folders();
+            if !paused {
+                self.start_folders();
+            }
             return Err(failed(format!("the zone VM was not saved: {e}")));
         }
         // the VMM stops the saved VM and exits

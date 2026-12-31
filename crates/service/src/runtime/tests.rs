@@ -1862,6 +1862,16 @@ fn a_save_that_leaves_the_vm_paused_marks_it_failed() {
     assert!(z.error.as_deref().unwrap().contains("paused"), "{z:?}");
     assert_eq!(saves::read(&paths, "zone").unwrap(), None);
     assert!(!svc.exit_requested());
+    // up ends the paused VMM before it starts any, and boots the zone VM again
+    let paused = f.proc("zone");
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    assert!(paused.lock().unwrap().exited.is_some());
+    assert!(!Arc::ptr_eq(&paused, &f.proc("zone")));
+    let c = f.calls()[n..].to_vec();
+    let at = |s: &str| c.iter().position(|c| c == s).unwrap();
+    assert!(at("exec zone systemctl poweroff") < at("start gw"), "{c:?}");
     svc.down().unwrap();
 }
 
