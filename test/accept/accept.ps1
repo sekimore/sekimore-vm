@@ -350,8 +350,9 @@ try {
   Console-Rows
 
   # --- down.clean: nothing left after down, disks kept, a second up works ----------------------------
-  $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
-  $r = Svm @('down')
+  $before = @(Ours | ForEach-Object { [int]$_.ProcessId }); $dp = Daemon-Pid
+  $r = Svm @('down'); $leftNow = @(Left-Now $before $dp)
+  Down-Left-Row $leftNow ($before.Count - 1)
   $left = @(Wait-Gone $before 30)
   $files = @(Run-Files)
   $apiLeft = Test-Path (Join-Path $VmHome 'api\api.sock')

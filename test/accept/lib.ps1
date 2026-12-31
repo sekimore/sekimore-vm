@@ -86,6 +86,21 @@ function Wait-Gone([int[]]$ids, [int]$secs) {
   } while ((Get-Date) -lt $end)
   return $left
 }
+# Left-Now: which of these processes are there at this moment, but the daemon, which ends right after
+# its answer. For the moment `down` returns: Wait-Gone would hide what `down` did not wait for
+function Left-Now([int[]]$ids, [int]$daemon) {
+  return @($ids | Where-Object { $_ -ne $daemon } | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } |
+      ForEach-Object { "$($_.ProcessName) $($_.Id) ($([int]($_.WorkingSet64 / 1MB)) MiB)" })
+}
+function Daemon-Pid {
+  $st = Get-Status
+  if ($st -and $st.PSObject.Properties['daemon'] -and $st.daemon) { return [int]$st.daemon.pid }
+  return 0
+}
+# Down-Left-Row: right after `down`; $count is how many openvmm processes there were (two a VM)
+function Down-Left-Row([string[]]$leftNow, [int]$count) {
+  Row 'down.left' $(if ($leftNow.Count -eq 0 -and $count -ge 4) { 'PASS' } else { 'FAIL' }) "the moment down returns, of $count processes of the VMs (openvmm and its worker each) still there: $(if ($leftNow) { $leftNow -join ', ' } else { 'none' })"
+}
 # Cpu-Snap: CPU seconds (user + kernel) of this run's processes by role: openvmm-gw, openvmm-zone
 # (the VM processes from status and their workers), openvmm-other, daemon (the relays are its threads)
 function Cpu-Snap {

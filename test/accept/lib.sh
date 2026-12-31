@@ -94,6 +94,21 @@ wait_gone() { # seconds pid... -> prints those left
     sleep 0.5
   done
 }
+# vz_pids <folder>: Apple's processes that run the VMs whose disks are under the folder. They are no
+# children of vfkit's, and hold the VMs' memory and disks
+vz_pids() { for _z in $(pgrep -f com.apple.Virtualization.VirtualMachine); do lsof -p "$_z" 2>/dev/null | grep -qF "$1/" && echo "$_z"; done; }
+# left_now <pid of the daemon> <pid>...: which are there at this moment, with their names, but the
+# daemon, which ends right after its answer. For the moment `down` returns: wait_gone would hide
+# what `down` did not wait for
+left_now() {
+  _dp=$1; shift
+  for _z in "$@"; do [ "$_z" = "$_dp" ] || { kill -0 "$_z" 2>/dev/null && echo "$_z $(ps -o comm= -p "$_z" | sed 's|.*/||')"; }; done | tr '\n' ',' | sed 's/,$//; s/,/, /g'
+}
+# down_left_row <left> <pids of the VMs' processes>
+down_left_row() {
+  _nv=$(echo $2 | wc -w | tr -d ' '); _res=FAIL; [ -z "$1" ] && [ "$_nv" = 2 ] && _res=PASS
+  row down.left $_res "the moment down returns, of guards, vfkit, gvproxy and Apple's $_nv VM processes still there: ${1:-none}"
+}
 run_files() { ls -A "$VMHOME/run" 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
 # tcp_from <vm> <addr> <port>: "tcp-ok" when the guest opens a TCP connection to addr:port
 tcp_from() { ex "$1" "timeout 4 bash -c 'exec 3<>/dev/tcp/$2/$3' 2>/dev/null && echo tcp-ok || echo tcp-no" 15; }

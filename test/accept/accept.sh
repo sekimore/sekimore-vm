@@ -390,7 +390,10 @@ console_rows
 # the daemon by its pid too: its path may be spelled differently from $SVM
 BEFORE=$( { ours; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
 _nb=$(echo $BEFORE | wc -w | tr -d ' ')
-_r=$(svm down); _c=$?
+_dp=$(status_json | json_get "s['daemon']['pid']"); _vz=$(vz_pids "$DISKS")
+# shellcheck disable=SC2086 # the pids
+{ _r=$(svm down); _c=$?; _now=$(left_now "$_dp" $BEFORE $_vz); }
+down_left_row "$_now" "$_vz"
 # shellcheck disable=SC2086 # the pids
 _left=$(wait_gone 30 $BEFORE)
 _files=$(run_files)
