@@ -161,14 +161,14 @@ def say_way(what, host, port):
         mine = s.getsockname()[0]
         s.close()
         before, new, looks, longest = gvproxy(), set(), 0, 0.0
-        cmd = "timeout 10 bash -c 'exec 3<>/dev/tcp/%s/%d && sleep 6'" % (ip, port)
+        # as long for the connection as this Mac's own has, and 6 s to see it
+        cmd = "timeout 17 bash -c 'exec 3<>/dev/tcp/%s/%d && sleep 6'" % (ip, port)
         with subprocess.Popen(ctl(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
             while p.poll() is None:
                 time.sleep(0.3)
-                if new:
-                    continue   # the VM's own word is still to come: did it get there?
                 t = time.monotonic()
-                new = {c for c in gvproxy() - before if c[2] == "%s:%d" % (ip, port)}
+                # to the end: one of a zone's to the same host can be there before it
+                new |= {c for c in gvproxy() - before if c[2] == "%s:%d" % (ip, port)}
                 looks, longest = looks + 1, max(longest, time.monotonic() - t)
         if p.returncode == 255:
             raise Unknown("the gw VM did not answer")
@@ -177,10 +177,12 @@ def say_way(what, host, port):
         if p.returncode:
             return "%s: NOT SEEN: this Mac gets there, the gw VM does not" % what
         theirs = {c[0] for c in new}
+        if len(theirs) > 1:
+            raise Unknown("connections of gvproxy to this host start at different addresses, and which one is the gw VM's is not seen; run it again")
         if theirs == {mine}:
             return "%s: ok: the gw VM's connection leaves by %s, from the same address as this Mac's own" % (what, leaves(mine, ip))
         return "%s: DIFFERENT: this Mac's own starts at an address of %s, the gw VM's at one of %s" % (
-            what, kind(holder(mine)), " and ".join(sorted({kind(holder(a)) for a in theirs})))
+            what, kind(holder(mine)), kind(holder(theirs.pop())))
     except Unknown as e:
         return "%s: NOT KNOWN: %s" % (what, e)
 
@@ -299,7 +301,7 @@ class Held:
         else:
             said = "STILL GETS DATA (%s)" % got
         return "%s: %s; %s on this Mac; it began by %s, and this Mac's way to that host is now %s" % (
-            self.WHAT, said, "still open" if there else "not open any more", self.began, to)
+            self.WHAT, said, "still held" if there else "not held any more", self.began, to)
 
 
 def clean(line, names):

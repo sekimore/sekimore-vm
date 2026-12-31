@@ -49,6 +49,7 @@ class WayOut(unittest.TestCase):
         self.addCleanup(self.srv.close)
         self.source = "192.0.2.10"           # where gvproxy's connection starts
         self.state = "CLOSED"                # what a Mac's lsof said of connections that carried data
+        self.other = None                    # where one of a zone's to the same host starts, a second before
         self.reached = 0                     # the VM's own word, for a connection that lsof shows
         self.name = "127.0.0.1  STREAM x"    # what the gw VM finds for a name
         self.getent = 0
@@ -95,6 +96,9 @@ class WayOut(unittest.TestCase):
             if isinstance(self.source, int):   # the VM's own word, and nothing that lsof shows
                 code = self.source
             else:
+                if self.other:
+                    self.opens(lambda s: s.add("n%s:49999->127.0.0.1:%d" % (self.other, self.port)))
+                    time.sleep(1)
                 self.opened += 1
                 mine = "n%s:%d->127.0.0.1:%d" % (self.source, 50000 + self.opened, self.port)
                 self.opens(lambda s: s.add(mine))
@@ -157,6 +161,12 @@ class WayOut(unittest.TestCase):
         (self.d / "ifconfig").write_text(IFCONFIG.replace("lo0:", "en0:"))
         self.source, self.state = "127.0.0.1", "ESTABLISHED"
         self.assertIn("ok to an allowed host: ok: ", self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
+        # not taken for the gw VM's: one of a zone's that goes another way
+        for self.source, self.other in ("192.0.2.10", "127.0.0.1"), ("127.0.0.1", "192.0.2.10"):
+            self.assertIn("FAIL to an allowed host: NOT KNOWN: connections of gvproxy to this host start at different addresses",
+                          self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
+            self.opens(lambda s: s.clear())
+        self.source, self.other = "127.0.0.1", None
         # gvproxy tries, and does not get there
         self.state, self.reached = "SYN_SENT", 124
         self.assertIn("FAIL to an allowed host: NOT SEEN: this Mac gets there, the gw VM does not", self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
@@ -214,7 +224,7 @@ class WayOut(unittest.TestCase):
         return next(x for x in out.splitlines() if "from before the switch" in x)
 
     def test_a_connection_from_before_the_switch(self):
-        first, end = "%s 100 open", "; still open on this Mac; it began by the network, and this Mac's way to that host is now a tunnel (VPN)"
+        first, end = "%s 100 open", "; still held on this Mac; it began by the network, and this Mac's way to that host is now a tunnel (VPN)"
         for answers, want in (
                 (["%s 200 open", "%s 800200 open", "%s 900200 open"], "STILL GETS DATA (0.9 MB in 1 s)" + end),
                 (["%s 200 open", "%s 900200 open", "%s 900200 open"], "STANDS STILL (nothing in the last 0 s)" + end),
