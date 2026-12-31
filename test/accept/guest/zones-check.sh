@@ -688,10 +688,10 @@ check_build() {
   there=$(find "/var/lib/incus/storage-pools/$S/containers/$S-next/rootfs" '(' -type b -o -type c ')' 2>&1 | one); incus delete -f $S-next </dev/null >/dev/null 2>&1; rm -rf "${t:?}"
   [ "$k" = 6 ] && [ $r4 = 0 ] && [ -z "$there" ]
   row container.build.devices $? "a build's output with $k nodes of this VM's disk, memory and console: none is in the new $S" "nodes in the tar: $k (want 6); make $r4: $o4; nodes there: '$there'"
-  # sandbox's root may put another docker there: endless answers, without a line's end, or none at all
+  # sandbox's root may put another docker there: endless answers, without a line's end, none at all, or all of the image and an error
   # 600 MiB: an endless export took 315 MiB in 60 s and 326 in 300 s; one that is kept in memory takes GiB
   t=$(mktemp -d -p /root); bad=; real=$(cx $S sh -c 'command -v docker' </dev/null)
-  for a in "create*) yes | tr -d '\\n'" "create*) yes >&2" "create*) sleep 600" "export*) yes" "'image inspect'*) yes | tr -d '\\n'"; do
+  for a in "create*) yes | tr -d '\\n'" "create*) yes >&2" "create*) sleep 600" "export*) yes" "export*) $real \"\$@\"; exit 1" "'image inspect'*) yes | tr -d '\\n'"; do
     printf '#!/bin/sh\ncase "$*" in %s; exit ;; esac\nexec %s "$@"\n' "$a" "$real" | cx $S sh -c 'mkdir -p /usr/local/bin; cat > /usr/local/bin/docker; chmod 755 /usr/local/bin/docker'
     t0=$(date +%s); m0=$(awk '/MemAvailable/ { print int($2 / 1024) }' /proc/meminfo); low=$m0
     printf 'FROM %s\n' $NESTED | BUILD_SECS=240 $build $S > "$t/said" 2>&1 & bp=$!
@@ -707,7 +707,7 @@ check_build() {
   [ $r4 = 0 ] && [[ $o4 == *"cancelled after"* ]] && [ $r = 1 ] && [ $s -le 30 ] && [ -z "$left" ] || bad="$bad cancelled in the export: $r4 after ${s}s, $o4, build $r, left '$left';"
   cx $S rm -f /usr/local/bin/docker /tmp/asked </dev/null
   [ -z "$bad" ] && [ "$(cpid $S)" = "$p0" ]
-  row container.build.hostile $? "a docker in $S that answers without end, or never: each of 5 builds fails and says so, and takes little of this VM's memory, and --cancel ends one within ${s}s (the last: $(one < "$t/said" | cut -c1-200))" "$bad init $p0 -> $(cpid $S)"
+  row container.build.hostile $? "a docker in $S that answers without end, or never: each of 6 builds fails and says so, and takes little of this VM's memory, and --cancel ends one within ${s}s (the last: $(one < "$t/said" | cut -c1-200))" "$bad init $p0 -> $(cpid $S)"
   rm -rf "${t:?}"
   # one that works, with the layer's init and docker
   file=$(printf 'FROM %s\nARG GREETING\nADD https://%s/ /page\nRUN mkdir -p /etc /home/tester && echo "tester:x:1234:1235::/home/tester:/bin/sh" > /etc/passwd && echo "$GREETING" > /home/tester/greeting\nENV COLOUR="dark blue"\nUSER tester\nCMD ["false"]\n' $NESTED "$ALLOWED"; echo .); file=${file%.}
