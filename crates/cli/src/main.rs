@@ -33,8 +33,8 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_READY, PATH_RESTART_GW, PATH_STATUS,
-    PATH_UP, PATH_WIRES,
+    ErrorBody, Status, VmState, VmStatus, Wait, PATH_DOWN, PATH_READY, PATH_RESTART_GW,
+    PATH_STATUS, PATH_UP, PATH_WIRES,
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
@@ -210,8 +210,12 @@ fn rules_then_wait(
     o: &Opts,
 ) -> (ExitCode, Status) {
     let rules = rules_again(paths, o);
+    let wait = Wait {
+        closed: rules.is_ok() && approve::closed(paths),
+    };
+    let body = serde_json::to_vec(&wait).unwrap_or_default();
     // the daemon's limits: 20s for the wires, 180s for the containers
-    let (st, late) = match call(paths, "POST", path, Duration::from_secs(220)) {
+    let (st, late) = match call_with(paths, "POST", path, &body, Duration::from_secs(220)) {
         Ok(Some(st)) => (st, None),
         Ok(None) => (st, Some("the daemon went away".to_string())),
         Err(e) => (st, Some(e)),
@@ -289,7 +293,17 @@ fn call(
     path: &str,
     timeout: Duration,
 ) -> Result<Option<Status>, String> {
-    let (code, body) = match daemon::request(paths, method, path, b"", timeout) {
+    call_with(paths, method, path, b"", timeout)
+}
+
+fn call_with(
+    paths: &Paths,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Option<Status>, String> {
+    let (code, body) = match daemon::request(paths, method, path, body, timeout) {
         Ok(r) => r,
         Err(e)
             if matches!(

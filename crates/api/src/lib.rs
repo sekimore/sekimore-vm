@@ -31,6 +31,15 @@ pub const PATH_UP: &str = "/v1/up";
 pub const PATH_READY: &str = "/v1/ready";
 /// Waits until the wires are connected at both ends, or its time limit is over.
 pub const PATH_WIRES: &str = "/v1/wires";
+
+/// The body of [`PATH_READY`] and [`PATH_WIRES`]; without one all of it is waited for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wait {
+    /// Nothing is approved and the gateway has both zones closed. One that started so has no
+    /// network for a zone, and its end of the wires is not connected until something is approved.
+    #[serde(default)]
+    pub closed: bool,
+}
 pub const PATH_DOWN: &str = "/v1/down";
 pub const PATH_FOLDERS: &str = "/v1/folders";
 pub const PATH_FOLDER_ANSWER: &str = "/v1/folders/answer";

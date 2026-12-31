@@ -207,7 +207,15 @@ row files.trust-is-seen "$(verdict_of $?)" "sandbox's update-ca-certificates doe
 _o=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c0=$?; _f0=$(ap_files)
 _o=$(svm down); _r=$(svm approve accept --withdraw); _c=$?; _r2=$(svm up); _c2=$?; _f=$(ap_files)
 [ $_c0 = 0 ] && ap_fine "$_f0" && [ $_c = 0 ] && [ $_c2 = 0 ] && [ "$_f" = 'sandbox none, trusted none' ]
-row files.withdraw-down "$(verdict_of $?)" "approved (exit $_c0: $_f0), down, withdrawn (exit $_c: $_r), up (exit $_c2): $_f"
+row files.withdraw-down "$(verdict_of $?)" "approved (exit $_c0: $_f0), down, withdrawn (exit $_c: $_r), up (exit $_c2$([ $_c2 = 0 ] || echo ": $_r2")): $_f"
+
+# closed zones are what the person chose: a start is no failure then, and an approval alone opens them
+_o=$(svm down); _c0=$?; _r=$(svm up); _c=$?; _r2=$(svm restart gw); _c2=$?; _n=$(ap_net)
+_r3=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c3=$?
+for _i in $(seq 20); do _n2=$(ap_net); [ "$_n2" = "$(ap_want yes no no yes)" ] && break; sleep 1; done
+[ $_c0 = 0 ] && [ $_c = 0 ] && ap_has "$_r" '^rules  nothing approved$' && [ $_c2 = 0 ] && [ "${_n%, wires *}" = "${AP_NONE%, wires *}" ] && [[ $_n == *', gw VM ok' ]] && [ $_c3 = 0 ] && [ "$_n2" = "$(ap_want yes no no yes)" ]
+row rules.withdraw.start "$(verdict_of $?)" "down and up with nothing approved: exit $_c0 and $_c, $_r; restart gw: exit $_c2, $_r2; $_n; then approved, without another up: exit $_c3, $_n2"
+_r=$(svm approve accept --withdraw) || note "withdraw again: $_r"
 
 _o=$(gw own-rules 60)
 # settings.toml stays until the end of the run: the daemon that runs now was started with it

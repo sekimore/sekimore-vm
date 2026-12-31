@@ -46,7 +46,7 @@ impl Api for Vm {
     fn secrets(&self) -> Option<&Secrets> {
         Some(&self.1)
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn up(&self) -> Result<Status, ApiError> {

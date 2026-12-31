@@ -17,7 +17,9 @@ use sekimore_vm_approve::key::Key;
 use sekimore_vm_approve::review::{review, safe};
 use sekimore_vm_approve::settings::Settings;
 use sekimore_vm_approve::store::{short, Approval, Request, Store};
-use sekimore_vm_approve::{apply, check, close, in_force, settings, Gateway, InForce, Zone};
+use sekimore_vm_approve::{
+    apply, check, close, closed_by_choice, in_force, settings, Gateway, InForce, Zone,
+};
 use sekimore_vm_service::config::{Paths, WIRES, WIRE_PREFIX};
 use sekimore_vm_service::{daemon, sys};
 use serde::Serialize;
@@ -844,4 +846,11 @@ fn close_leftovers(paths: &Paths, store: &Store) -> Result<(), String> {
         close(&gw, &zs).map_err(left)?;
     }
     Ok(())
+}
+
+/// Nobody approved anything, and the gateway says that both zones are closed: then no network is
+/// what a person chose. In doubt it is not so.
+pub fn closed(paths: &Paths) -> bool {
+    let store = Store::new(paths.approvals.clone());
+    matches!(store.current(), Ok(None)) && closed_by_choice(&Rest(paths), &zones()).unwrap_or(false)
 }
