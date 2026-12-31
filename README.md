@@ -358,9 +358,10 @@ sekimore-vm proxy check                # whether the gateway reaches it
 sekimore-vm proxy password --forget
 ```
 
-- **Everything the zones, the forge relay and `login` send goes through it**, and nothing around it. If
-  the gateway does not take it, both zones are closed. While it cannot be reached nothing goes out;
-  `status` says why.
+- **What the zones, the forge relay and `login` send goes through it**, and nothing around it. If the
+  gateway does not take it, both zones are closed. While it cannot be reached nothing goes out; `status`
+  says why. The one exception: a host that an approved `allow_private` opens at a private address. The
+  gateway connects to that itself, also while the proxy cannot be reached.
 - Only you name it, on the host. No project can set or see it, and a zone is told only that there is no
   way out.
 - The password is where the tokens are: the Keychain, the Credential Manager, elsewhere the daemon's
