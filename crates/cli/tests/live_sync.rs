@@ -453,9 +453,10 @@ fn many(dir: &Path, n: usize) -> Res {
     }
     let t = Instant::now();
     svm(&["config", KEY, dir.to_str().unwrap()]);
-    let secs = 120 + n as u64 / 20;
+    let secs = 2400;
     let mut one = None;
     until(&format!("{n} files each way ({e})"), secs, || {
+        std::thread::sleep(Duration::from_secs(2)); // counting them is work for the disk, too
         let c = count(&here.join("zone-many"));
         if c == n {
             one.get_or_insert(t.elapsed().as_secs_f32());
@@ -513,7 +514,7 @@ fn rows() {
         let n = std::env::var("SVM_SYNC_FILES")
             .ok()
             .and_then(|n| n.parse().ok());
-        row("many", many(&dir, n.unwrap_or(5000)));
+        row("many", many(&dir, n.unwrap_or(100_000)));
         row("stop", stop(&dir));
     }
     drop(mine);
