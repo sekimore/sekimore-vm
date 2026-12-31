@@ -138,6 +138,47 @@ fn a_name_left_out_from_now_on_deletes_nothing() {
     assert_eq!(p.read("vm", "d/logs/2"), "0");
 }
 
+/// A folder synced by a version that left out fewer names by default: after the update, what was
+/// synced of the new ones stays on both sides, many of them too, and is no longer synced.
+#[test]
+fn names_left_out_by_an_update_delete_nothing() {
+    let before = [
+        ".git",
+        ".hg",
+        ".jj",
+        "node_modules",
+        "target",
+        "dist",
+        ".venv",
+        ".DS_Store",
+    ];
+    let mut names: Vec<String> = (0..30).map(|i| format!(".cache/{i}")).collect();
+    names.extend(["a", "sub/__pycache__/m.pyc", ".next/z", "sub/.tox/t"].map(String::from));
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "0")).collect();
+    let old = Options {
+        exclude: before.map(String::from).to_vec(),
+        ..opts()
+    };
+    let mut p = Pair::synced(old, &files);
+    p.stop();
+    p.opts.exclude = opts().exclude;
+    p.start();
+    let s = p.settle();
+    assert!(s.question.is_none(), "{:?}", s.question);
+    for side in ["host", "vm"] {
+        for n in &names {
+            assert_eq!(p.read(side, n), "0", "{side} {n}");
+        }
+    }
+    p.write("vm", ".cache/1", "new");
+    fs::remove_file(p.path("host", "sub/__pycache__/m.pyc")).unwrap();
+    p.write("host", "a", "1");
+    p.settle();
+    assert_eq!(p.read("vm", "a"), "1");
+    assert_eq!(p.read("host", ".cache/1"), "0");
+    assert_eq!(p.read("vm", "sub/__pycache__/m.pyc"), "0");
+}
+
 #[test]
 fn caches_are_left_out() {
     let p = Pair::synced(opts(), &[("a", "0")]);

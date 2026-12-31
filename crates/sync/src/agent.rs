@@ -129,6 +129,25 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
     }
 }
 
+/// A message, a notice, or the end at `until`, whichever comes first; and every `step` whether the
+/// folder `holds` still: if not, that ends it as well.
+fn wait_until(
+    conn: &mut Conn,
+    until: Instant,
+    step: Duration,
+    mut holds: impl FnMut() -> bool,
+) -> io::Result<Option<Msg>> {
+    loop {
+        let look = until.min(Instant::now() + step);
+        match conn.recv_by(look)? {
+            // a message, or a notice before its time, however late it is read
+            Some(r) => return Ok(r),
+            None if look == until || !holds() => return Ok(None),
+            None => {}
+        }
+    }
+}
+
 fn open(top: Dir, private: &Path) -> io::Result<(Tree, String, File)> {
     let lock = alone(private)?;
     let mut tree = Tree::of(top, &private.join("history"))?;
@@ -308,15 +327,8 @@ impl Agent<'_> {
     fn wait(&mut self, t: Duration) -> io::Result<()> {
         let until = Instant::now() + if self.changed { Duration::ZERO } else { t };
         // a link that ends here is an end like any other
-        let r = loop {
-            let look = until.min(Instant::now() + IN_PLACE);
-            match self.conn.recv_by(look)? {
-                // a message, or a notice before its time
-                Some(r) => break r,
-                None if look == until || !self.place.holds(&self.tree) => break None,
-                None => {}
-            }
-        };
+        let (place, tree) = (&self.place, &self.tree);
+        let r = wait_until(&mut self.conn, until, IN_PLACE, || place.holds(tree))?;
         self.conn.send(&Msg::Waited {
             watching: self.watch.ok(),
         })?;
@@ -449,5 +461,51 @@ fn stage(tree: &mut Tree, f: &PutFile, body: &mut Body<'_>) -> Result<crate::tre
     match f.key {
         Key::File(..) => tree.stage(&f.path, f.key, f.expect, body),
         Key::Dir => Err(Fail::Changed("not a file")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A notice that is read only after the look at the folder was due still ends the wait. With
+    /// no time between the looks, every notice is read after one.
+    #[test]
+    fn a_notice_read_after_a_look_was_due_ends_the_wait() {
+        use std::net::{TcpListener, TcpStream};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let _b = l.accept().unwrap().0;
+        let mut c = Conn::new(a.into(), Duration::from_secs(30)).unwrap();
+        c.remote().wake();
+        let began = Instant::now();
+        let r = wait_until(
+            &mut c,
+            began + Duration::from_secs(5),
+            Duration::ZERO,
+            || true,
+        );
+        assert_eq!(r.unwrap(), None);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        // without a notice, the end of the time
+        let began = Instant::now();
+        let r = wait_until(
+            &mut c,
+            began + Duration::from_millis(300),
+            Duration::ZERO,
+            || true,
+        );
+        assert_eq!(r.unwrap(), None);
+        assert!(began.elapsed() >= Duration::from_millis(300));
+        // a folder that no longer holds ends it at the first look
+        let began = Instant::now();
+        let step = Duration::from_millis(100);
+        let r = wait_until(&mut c, began + Duration::from_secs(5), step, || false);
+        assert_eq!(r.unwrap(), None);
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 }

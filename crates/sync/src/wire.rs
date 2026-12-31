@@ -686,7 +686,6 @@ mod tests {
         let past = Instant::now();
         assert_eq!(c.recv_by(past).unwrap(), None);
         c.remote().wake();
-        std::thread::sleep(Duration::from_millis(20));
         assert_eq!(c.recv_by(past).unwrap(), Some(None));
         assert_eq!(c.recv_by(Instant::now()).unwrap(), None);
     }
