@@ -41,6 +41,7 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 | `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the host's LAN address, the LAN gateway nor a public address over either wire |
 | `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. `run\`, `api\` and `log\` are open to the user only, and `run\` holds only the VMs' sockets |
 | `relay.bad-frames` | no malformed frame on either wire |
+| `down.left` | (slice 2 too) the moment `down` returns, none of the VMs' processes is there any more: openvmm and the worker of each VM, which holds its memory and disk |
 | `down.clean` | after `down` there are no openvmm or daemon processes (the relays run in the daemon), no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | killing the daemon takes openvmm and its workers with it (and the relays, its threads); the next `up` boots from the disks |
 
@@ -114,6 +115,8 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
   bash test/image/layer.sh ubuntu:22.04=1000:1000 alpine:3.20=1000
   ```
+
+  SSH into such containers, on eight kinds of image: `bash test/image/ssh.sh <volume>`, with the layer's tree in a docker volume.
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
 - Rows in a file of their own: every `rows-<name>.ps1` in this folder runs after the direct boot's rows, with all helpers of `accept-gw.ps1` and `lib.ps1`. It must leave both VMs and both containers running. A file that throws, exits with a code or reports no row is a FAIL. `rows-files` (INFO) names those that ran.
@@ -160,7 +163,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `sizes.default`, `sizes.default.net` | the same copy marked as new, as the image build leaves it, and without sizes in the settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
 | `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
 | `sizes.both-full` | with the defaults, sandbox and trusted at their memory limits at the same time, then over them: each is stopped by its own limit, the VM as a whole does not run out of memory, sandbox has its network after it |
-| `sizes.again` | `down` and `up` twice more: the same sizes, no note |
+| `sizes.again` | `down` and `up` twice more: the same sizes, no note, and no process of the VMs left as `down` returns |
 | `sizes.shrink` | a smaller disk in the settings: `up` refuses it and starts nothing |
 | `sizes.grow` | larger sizes in the settings are there after the next start, with the files |
 | `files.approve` | each container uses the files of its own gateway in `/opt/sekimore/gateway`: it trusts that certificate alone (in the one file and by the folder), git reads its settings, `sekimore` runs; its root cannot change them, also not after a remount |
@@ -196,12 +199,15 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.escape.devices`, `zones.escape.devices.both` | device nodes of the zone VM's disk, memory and console, put into sandbox's root and a docker volume by the zone VM's root: sandbox's root, a nested and a privileged nested container are refused each one, also after restarts of incusd and sandbox; both containers have the limit |
 | `zones.escape.devices.console` | the zone VM's console (5:1), a node that a container's root can make itself: not opened in sandbox, in trusted, in a nested or a privileged nested container |
 | `zones.escape.devices.docker` | docker in sandbox gets at none of them: images that carry such nodes (`docker load`, `import`, `ADD` in a build), a build step and `--privileged` containers that make one or mount devtmpfs, `--device` |
-| `zones.container.docker` | docker's usual work in sandbox: run, a terminal, build, a tmpfs in a `--privileged` container, compose with a volume where the image has it |
+| `zones.container.docker` | docker's usual work in sandbox: run, a terminal, build, a tmpfs in a `--privileged` container, compose with a build and a volume |
+| `zones.container.compose` | Docker Compose and buildx in sandbox are the versions of `image/zone/layer/plugins.sh`, and `docker compose config --no-env-resolution` works |
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
 | `zones.container.new` | a new sandbox is made while the one in use works on, and taken at its next start: `/home`, `/work` and docker's images are there, a file elsewhere in the old root is not; confined and on its wire, trusted untouched |
 | `zones.container.back` | a new sandbox whose init ends at once, and one without an init: the one before runs again with all its files, and the reason is given |
 | `zones.container.layer` | a new sandbox from an image that holds one static program and no libc, a link for `/run` and an `apparmor_parser` that does nothing: init and docker come from the app layer (`/opt/sekimore`, ro,nosuid,nodev); confined; nested containers with a limit, an AppArmor profile, `docker exec` and the wire's network; a killed dockerd is started again; then sandbox is ours again |
 | `zones.container.layer.link` | an image whose `/opt` is a link: the new sandbox does not start, and the one before runs again |
+| `zones.container.layer.compose` | the same as `zones.container.compose`, from the app layer in an image without docker |
+| `zones.container.layer.compose.own` | an image that brings a Compose and a buildx of its own: docker takes those before the layer's |
 | `zones.container.hostile-git` | a `git` in sandbox that prints control characters, and one that prints without end, while sandbox starts and takes the gateway's files: the program that starts it stays under 200 MiB, says what is wrong in plain characters and gives up after 90 s, and sandbox runs on its wire; control: with its own git nothing is said; trusted untouched |
 | `zones.container.cut` | the change to a new sandbox killed after each of its steps, then two more: one that does not start brings the sandbox in use back, never an older one, and a good one is taken; no other is left |
 | `zones.container.home-blocked` | read-only btrfs subvolumes that sandbox's root left in `/home` and in its root, and all of `/home` read-only: the new sandbox is taken all the same, and a home that cannot be copied is told |
@@ -340,6 +346,7 @@ How the runtime differs from Windows:
 | `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the Mac's LAN address (a listener this script opens), the LAN gateway nor a public address over either wire. Each destination is first reached from the gw VM (else FAIL, or SKIP for the LAN gateway when no port answers), and each probe first reaches iperf3 on the gw VM's wire address |
 | `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. The home, `api/`, `run/`, `net/`, `log/`, `exe/` and the disks' folder are mode 700 and the user's; `run/` and `net/` hold only the VMs' sockets and the NAT's files |
 | `relay.bad-frames`, `relay.counters` | no malformed frame on either wire; the counters (INFO) |
+| `down.left` | (slice 2 too) the moment `down` returns, none of the VMs' processes is there any more: guards, vfkit, gvproxy, and Apple's process of each VM |
 | `down.clean` | after `down` there are no daemon, guard, vfkit or gvproxy processes, no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
 | `disk.lock` | SIGKILL to the daemon and `up` at once, while the old vfkit still runs: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |

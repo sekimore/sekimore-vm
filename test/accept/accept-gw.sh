@@ -530,7 +530,7 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
 zones_rows restarts "$ALLOW" 3600 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
-  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.hostile-git container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker \
+  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.layer.compose container.layer.compose.own container.hostile-git container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker container.compose \
   restart.unconfined restart.no-seccomp restart.no-devices restart.bad-devices restart.frozen restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.pool-full.close-room restart.pool-full.close-given-back \
   restart.root-full restart.root-full.close-in-use restart.root-full.close-room
@@ -651,8 +651,10 @@ row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; new 
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
 _n=$(echo $_b | wc -w | tr -d ' ')
+_dp=$(status_json | json_get "s['daemon']['pid']"); _vz=$(vz_pids "$DISKS")
 enter_open
-_r=$(svm down); _c=$?
+{ _r=$(svm down); _c=$?; _now=$(left_now "$_dp" $_b $_vz); }
+down_left_row "$_now" "$_vz"
 _l=$(wait_gone 30 $_b)
 # the daemon, two vfkit, gvproxy and their guards at least: fewer means the process match is broken
 [ $_c = 0 ] && [ -z "$_l" ] && [ "$_n" -ge 7 ]
