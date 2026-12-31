@@ -168,9 +168,10 @@ pub struct Change {
 
 impl Change {
     /// Opens a host in the person's own network. A weight this program does not know is one to
-    /// look at.
+    /// look at, and an entry with a range (`host in range`) is one without a weight too.
     pub(crate) fn harm(&self) -> bool {
-        self.effect == "opens" && self.weight.as_ref().is_some_and(|w| w != "ordinary")
+        let weight = self.weight.as_ref().is_some_and(|w| w != "ordinary");
+        self.effect == "opens" && (weight || self.entry.contains(" in "))
     }
 }
 
