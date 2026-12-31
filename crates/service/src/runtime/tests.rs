@@ -1655,4 +1655,17 @@ fn a_note_says_which_containers_may_have_the_gateways_files() {
     assert_eq!(noted(), [false, false]);
     std::fs::write(disk.with_file_name("gateway-files.sandbox"), "made 1").unwrap();
     assert_eq!(noted(), [true, false]);
+    // both zones with files: noted at once, each in its own
+    f.w()
+        .bundles
+        .insert("trusted", (200, bundle.replace("sandbox", "trusted")));
+    for _ in 0..50 {
+        assert_eq!(errors(false), [None, None]);
+        assert_eq!(errors(true), [None, None]);
+        assert_eq!(noted(), [true, true]);
+    }
+    // a disk that cannot be told apart: noted all the same, and so taken to have them
+    std::fs::remove_file(&disk).unwrap();
+    crate::bundle::note_given(&disk, Zone::Sandbox).unwrap();
+    assert_eq!(noted(), [true, true]);
 }

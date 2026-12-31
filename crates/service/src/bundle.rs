@@ -185,11 +185,13 @@ pub fn maybe_given(disk: &Path, zone: Zone) -> bool {
     }
 }
 
-/// Puts the note in place, whole or not at all.
+/// Puts the note in place, whole or not at all. Of a disk that cannot be told apart from another
+/// (no time it was made, on some file systems) it says so, which counts as "there may be some".
 pub fn note_given(disk: &Path, zone: Zone) -> io::Result<()> {
-    let id = disk_id(disk)?;
+    let id = disk_id(disk).unwrap_or_else(|_| "of a disk not told apart\n".into());
     let at = note(disk, zone);
-    let tmp = at.with_extension("new");
+    // one for each zone: both are noted at once
+    let tmp = disk.with_file_name(format!("gateway-files.{}.new", zone.as_str()));
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(id.as_bytes())?;
     f.sync_all()?;
