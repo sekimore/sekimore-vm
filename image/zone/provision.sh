@@ -784,10 +784,13 @@ need=$(jq -r '.[0].Size | if type == "number" and . >= 0 and . < 1e15 then . / 1
 uncancelled
 ct=$(errs "$s/err" inside docker create "$tag" x </dev/null | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
 # tar reads on through what is no tar, so the time ends that too
-o=$(T=$((SECS / 4)) errs "$s/err" inside docker export "$ct" </dev/null | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
+o=$({ T=$((SECS / 4)) errs "$s/err" inside docker export "$ct" </dev/null || touch "$s/cut"; } | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
 inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :
-[ ! -e "$d/cancel" ] || incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
-uncancelled
+# cut between two files it is a good tar all the same, of half the image
+if [ -e "$d/cancel" ] || [ -e "$s/cut" ]; then
+  incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
+  fail "docker export did not end well: $(one < "$s/err")"
+fi
 # the image before this one has no name any more
 [ -z "$old" ] || [ "$old" = "$(jq -r '.[0].Id' "$s/image")" ] || inside docker image rm "$old" </dev/null >/dev/null 2>&1 || :
 trap - EXIT; rm -rf "${s:?}"
