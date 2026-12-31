@@ -31,6 +31,7 @@ sekimore-vm down      # power off, stop the relays, remove the sockets; disks st
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
+sekimore-vm login github    # sign in to a forge, for the zones' requests; logout github forgets the token
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
@@ -72,6 +73,9 @@ options = { history = "5G" }      # of replaced and removed files; this is the d
   `<name>.sync-conflict-<time>-host`.
 - It stops and asks before the zone deletes or replaces very much: more than 200 files in ten minutes,
   more than half of them (from 10 on), all of them, or anything after the zone's disk was made anew.
+- Another folder for the same project, also a new one put in the same place, begins like a first sync: what
+  either side has goes to the other, and nothing is deleted because the first folder had it. An empty one
+  in the same place is refused: it may be where a disk was mounted.
 - What it replaces or removes on the host goes to `sync/<project>/work/history` in sekimore-vm's state
   folder: for 30 days, the last version of a file longer. When it is full, the zone's versions go
   first; before yours go, it asks.
@@ -267,6 +271,57 @@ key counts at once for the host, and for the gateway from the next `up`; between
 - With `ssh-add -c` the agent asks you each time. It cannot tell which zone asks or for what, and
   after a yes the next question can come at once. While a question is open, your own programs wait
   for the agent too.
+
+## Signing in to a forge
+
+Not tried with a real forge yet, only with a stand-in for one.
+
+The gateway can add your token to the requests of a zone to GitHub, or to a GitHub Enterprise Server.
+The zones never have it. The project's rules name it (`secrets:`, see sekimore-gw), you approve them, and:
+
+```
+sekimore-vm login github     # shows a page and a code; you open the page
+sekimore-vm status           # whose token it is, or what to do
+sekimore-vm logout github    # forgets it here, and says where to revoke it
+```
+
+- **By itself the token reaches every repository and project you can reach on that server.** It is the
+  gateway that holds the zones to the approved rules. A gw VM that was taken over has the token.
+- One sign-in is enough for all projects. A project cannot start one, nor choose what it asks for.
+- The token is kept in the Keychain on macOS and in the Credential Manager on Windows (2560 bytes at
+  most). There is none on Linux: it is in the daemon's memory until `down`.
+- macOS may ask once after each new build whether sekimore-vm may read it. After a no it asks again in
+  5 minutes at the earliest. Every program of your user can read it from the Credential Manager.
+- **Before you type the code, look at the page**: the app and what it asks for have to be what `login`
+  showed. If not, stop.
+- Revoked or expired: a zone's requests are refused, with the command to run. After two refusals within
+  an hour a zone does not get that token until you sign in again, or until the hour is over.
+- `logout` does not cut a transfer that is under way: it already has the token. `sekimore-vm approve
+  --withdraw` cuts it.
+- After a withdrawal and a new approval git in the zone fails (`certificate signer not trusted`) until
+  the gateway's files are brought into it again. sekimore-vm does not do that yet.
+- `log/daemon.log` has when a token was given to which zone, at most one line a minute; never the token.
+
+The sign-in runs as an OAuth app. On github.com it is the GitHub CLI's, unless you name another one in
+`~/.config/sekimore-vm/config.toml`:
+
+```toml
+[forges."github.com"]
+oauth_client_id = "..."
+scopes = ["repo", "project", "security_events"]    # the default
+```
+
+- GitHub keeps a limited number of tokens for one user, app and set of scopes, and revokes the oldest.
+  Signing in on many machines, or with `gh` and the same scopes, can end an earlier token. An app of
+  your own has a count of its own.
+
+For administrators:
+
+- A GitHub Enterprise Server needs an OAuth app of its own: register one there with the device flow
+  switched on, and give your people its client ID for `[forges."<host>"]`. It is not a secret.
+  Without it `login` stops and says so. A GitHub App will not do: its tokens end after hours.
+- An organisation that restricts OAuth apps has to approve the app once. Until then its private
+  repositories are refused or not found, though the sign-in worked.
 
 ## Spikes
 

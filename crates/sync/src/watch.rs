@@ -325,7 +325,8 @@ mod imp {
 
     const UTF8: u32 = 0x0800_0100;
     const SINCE_NOW: u64 = u64::MAX;
-    // NoDefer | IgnoreSelf (what this process writes) | FileEvents
+    // NoDefer | IgnoreSelf (what this process writes) | FileEvents. What another program does to a file
+    // that this one has just written is told all the same, within a tenth of a second
     const FLAGS: u32 = 0x2 | 0x8 | 0x10;
 
     // MustScanSubDirs | UserDropped | KernelDropped | RootChanged | Mount | Unmount
