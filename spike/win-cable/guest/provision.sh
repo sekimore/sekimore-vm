@@ -9,6 +9,48 @@ exec > >(tee -a /var/log/sekivm-provision.log > /dev/console) 2>&1
 log() { echo "sekivm: $*"; }
 fail() { log "FAIL $*"; echo "FAIL $*" > /var/lib/sekivm/provisioned; exit 1; }
 
+# For this script and the images' (image/*/provision.sh, boot.sh): the host's way out can be gone for
+# minutes, and what needs it then fails at once, as a name can come back as not found.
+#   again <tries> <command...>   until it succeeds. While Debian's mirror cannot be reached it waits, and
+#                                that counts as no try; after 10 minutes of waiting it gives up.
+#                                It says so in AGAIN_LOG, or on stderr
+#   no_network                   for the reason of a failure: since when there is no network, or nothing
+install -d /usr/local/lib/sekivm
+cat > /usr/local/lib/sekivm/again.sh <<'EOF'
+again_says() { if [ -n "${AGAIN_LOG:-}" ]; then echo "sekivm: $*" >> "$AGAIN_LOG"; else echo "sekivm: $*" >&2; fi; }
+again() {
+  local left=$1 waited=0 since from
+  shift
+  while :; do
+    if "$@"; then return 0; fi
+    since= from=$SECONDS
+    until timeout 10 bash -c 'exec 3<>/dev/tcp/deb.debian.org/443' 2>/dev/null; do
+      if [ -z "$since" ]; then
+        since=$(date -u +%T)
+        again_says "no network since $since UTC: waiting for deb.debian.org"
+        echo "$since" > /run/sekivm-no-network
+      fi
+      [ $((waited + SECONDS - from)) -lt 600 ] || return 1
+      sleep 5
+    done
+    if [ -n "$since" ]; then
+      rm -f /run/sekivm-no-network
+      waited=$((waited + SECONDS - from))
+      again_says "the network is back at $(date -u +%T) UTC"
+    else
+      left=$((left - 1))
+    fi
+    [ $left -gt 0 ] || return 1
+    again_says "again: $1"
+    sleep 5
+  done
+}
+no_network() {
+  [ ! -s /run/sekivm-no-network ] || echo "; the VM has no network since $(cat /run/sekivm-no-network) UTC: does this computer reach https://deb.debian.org? Once it does, run the same command again: this image starts over, a finished one is kept"
+}
+EOF
+. /usr/local/lib/sekivm/again.sh
+
 # shellcheck source=/dev/null
 . /etc/sekivm/cable.env
 WIRES=${WIRES:-}
@@ -120,14 +162,8 @@ systemctl start sekivm-serve.service
 # Now and then a connection to Debian's mirrors stalls: apt then waits for its timeout, 30 s, and goes on
 printf 'Acquire::%s::Timeout "10";\n' http https > /etc/apt/apt.conf.d/90sekivm-timeout
 up=$(cut -d. -f1 /proc/uptime); t0=$(date +%s)
-ok=
-for i in 1 2 3 4 5; do
-  if apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends iperf3 iputils-ping ${WIRES:+socat python3 jq}; then
-    ok=1; break
-  fi
-  log "apt attempt $i failed"; sleep 5
-done
-[ -n "$ok" ] || fail "apt-get install iperf3 iputils-ping${WIRES:+ socat python3 jq}"
+packages() { apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends iperf3 iputils-ping ${WIRES:+socat python3 jq}; }
+again 5 packages || fail "apt-get install iperf3 iputils-ping${WIRES:+ socat python3 jq}$(no_network)"
 apt_s=$(($(date +%s) - t0))
 
 # The measured boot has no NIC: do not wait for one, and cloud-init has done its work.
