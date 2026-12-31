@@ -114,6 +114,8 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
   bash test/image/layer.sh ubuntu:22.04=1000:1000 alpine:3.20=1000
   ```
+
+  SSH into such containers, on eight kinds of image: `bash test/image/ssh.sh <volume>`, with the layer's tree in a docker volume.
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
 - Rows in a file of their own: every `rows-<name>.ps1` in this folder runs after the direct boot's rows, with all helpers of `accept-gw.ps1` and `lib.ps1`. It must leave both VMs and both containers running. A file that throws, exits with a code or reports no row is a FAIL. `rows-files` (INFO) names those that ran.

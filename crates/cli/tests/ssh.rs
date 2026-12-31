@@ -45,7 +45,8 @@ impl Drop for Home {
 }
 
 impl Home {
-    /// A home whose zone sends `says` and ends with 0; it checks what it was asked to run.
+    /// A home whose zone sends `says` and ends with 0, or has no such program
+    /// when that is nothing; it checks what it was asked to run.
     fn new(name: &str, says: Vec<Vec<u8>>) -> Home {
         let d = std::env::temp_dir().join(format!("svm-ssh-{name}-{}", std::process::id()));
         std::fs::create_dir_all(d.join("api")).unwrap();
@@ -60,13 +61,14 @@ impl Home {
                 let Ask::Exec(s) = Ask::read_after_magic(&mut c).unwrap() else {
                     panic!("not a session")
                 };
-                assert!(s.root && s.tty.is_none() && s.argv[2].contains("sshd -i"));
-                assert!(s.argv[4].starts_with("ecdsa-sha2-nistp521 ") && s.argv[4].len() == 252);
+                assert!(s.root && s.tty.is_none() && s.argv[3].contains("AuthorizedKeysFile="));
+                assert!(s.argv[5].starts_with("ecdsa-sha2-nistp521 ") && s.argv[5].len() == 252);
                 ToHost::Started.write(&mut c).unwrap();
                 for b in &says {
                     let _ = ToHost::Stdout(b.clone()).write(&mut c);
                 }
-                let _ = ToHost::Exit(0).write(&mut c);
+                let code = if says.is_empty() { 127 } else { 0 };
+                let _ = ToHost::Exit(code).write(&mut c);
             }
         });
         let l = Listener::bind(d.join("api").join("api.sock")).unwrap();
@@ -99,6 +101,8 @@ impl Home {
         self.write_own("");
         let o = self.set_up(&["--sandbox"]);
         assert!(o.status.success(), "{}", text(&o.stderr));
+        let next = format!("ssh-config --check --file \"{}\"\n", self.own());
+        assert!(text(&o.stdout).ends_with(&next), "{}", text(&o.stdout));
         let line = include(&o);
         self.write_own(&format!("{before}\n{line}\n{after}\n"));
         o
@@ -244,6 +248,16 @@ fn a_container_cannot_write_anything_else_into_known_hosts() {
         assert!(e.contains("no host key"), "{e}");
         assert!(o.stdout.is_empty() && !h.ssh("known_hosts.sandbox").exists());
     }
+    // a container without our busybox: an image of before
+    let h = Home::new("old-image", vec![]);
+    h.included("", "");
+    let o = h.proxy("sandbox");
+    assert_eq!(o.status.code(), Some(125));
+    assert!(
+        text(&o.stderr).contains("build the zone VM's image again"),
+        "{}",
+        text(&o.stderr)
+    );
     // the wrong uses
     let h = Home::new("uses", vec![]);
     for a in [

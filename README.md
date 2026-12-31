@@ -204,6 +204,13 @@ ssh sekimore-vm.sandbox               # VS Code: Remote-SSH: Connect to Host...,
 - Nothing listens: `ssh` runs `sekimore-vm ssh-proxy`, which starts an `sshd` in the container for
   this connection. The key is for this alone, the host key is checked without a question.
 - Forwarding goes from the host into the container only. No agent, no X11, no `-R`.
+- A container made from a Dockerfile of yours: same host names, nothing to install in the image. You are the
+  image's `USER`, with its home, shell and `ENV`. VS Code also needs glibc in the image, as Debian, Ubuntu and
+  Fedora have it, and a home that the user can write to. **On Alpine `ssh` works and VS Code does not.**
+  `ssh`, `shell` and `exec` have the `PATH` of the image's `ENV`, login shells too (`bash -lc`, which VS Code
+  asks for the environment): the container gets a link in `/etc/profile.d` for that. That `PATH` comes before
+  what files in `/etc/profile.d` add; `~/.profile` can still put something in front. `LD_PRELOAD` in the
+  image's `ENV` is not set over SSH.
 - After the container or the VM started again, connect again (VS Code: *Reload Window*). After a
   `down`, `sekimore-vm up` first: a connection starts no VM.
 - `sekimore-vm ssh-config --remove` deletes the key and the configuration. The `Include` line does

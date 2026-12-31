@@ -251,6 +251,8 @@ while True: b.append(b"x" * (16 << 20))' </dev/null > "/run/sekivm-full-$c" 2>&1
         openssl verify -no-CAfile -CApath /etc/ssl/certs $g/ca.crt >/dev/null 2>&1 || no "not found in /etc/ssl/certs"
         [ "$(git config --system --get-all include.path)" = $g/gitconfig ] || no "git includes $(git config --system --get-all include.path)"
         v=$(sekimore --version 2>&1) || no "sekimore: $v"
+        # what services that start now get
+        [ ! -s $g/env ] || systemctl show-environment | grep -q "^GIT_CONFIG_PARAMETERS=" || no "systemd does not have the variables"
         ! touch $g/new 2>/dev/null && ! rm $g/ca.crt 2>/dev/null || no "it can write there"
         mount -o remount,bind,rw $g 2>/dev/null; ! touch $g/new 2>/dev/null || no "it can write there after a remount"
         echo "$(md5sum < $g/ca.crt | cut -c1-8)$bad"' </dev/null 2>&1 | one)
