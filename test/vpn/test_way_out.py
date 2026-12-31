@@ -13,6 +13,9 @@ import time
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import way_out  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 IFCONFIG = """utun4: flags=8051<UP> mtu 1400
 \tinet 10.77.0.9 --> 10.77.0.1 netmask 0xffffff00
@@ -218,6 +221,38 @@ class WayOut(unittest.TestCase):
         rc, out = self.run_it("--once")
         self.assertEqual(rc, 1)
         self.assertIn("sekimore-vm up", out)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the Mac's own tools")
+class OwnTools(unittest.TestCase):
+    """What the stand-ins above assume of pgrep, lsof, ifconfig and route, with the real ones."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.home = os.path.realpath(t.name)
+        self.addCleanup(os.environ.pop, "SEKIMORE_VM_HOME", None)
+        os.environ["SEKIMORE_VM_HOME"] = self.home
+
+    def test_an_open_connection_is_seen(self):
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+        port = srv.getsockname()[1]
+        p = subprocess.Popen([self.home + "/exe/gvproxy", "127.0.0.1", str(port)], executable="/usr/bin/nc",
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(p.stdin.close)
+        srv.settimeout(10)
+        c, peer = srv.accept()
+        self.addCleanup(c.close)
+        raw = subprocess.run(["lsof", "-nP", "-p", str(p.pid), "-FnT"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode()
+        self.assertEqual(way_out.gvproxy(), {("127.0.0.1", peer[1], "127.0.0.1:%d" % port)}, raw)
+
+    def test_the_way_of_an_address(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))   # sends nothing
+            self.assertEqual(way_out.leaves(s.getsockname()[0], "192.0.2.1"), "the network")
 
 
 if __name__ == "__main__":
