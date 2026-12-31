@@ -339,6 +339,54 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_that_looks_like_another_one_shows_as_such() {
+        // a Cyrillic a, and a letter that looks like a space
+        for (text, name) in [
+            ("m\u{430}in", "o/m\u{430}in"),
+            ("main\u{3164}", "o/main\u{3164}"),
+        ] {
+            let f = Forges {
+                names: vec!["o/main".into(), name.into()],
+                lines: vec![
+                    line("harm", &format!("push {text}"), vec![0, 1]),
+                    line("ordinary", &format!("bases {text}"), vec![1]),
+                ],
+            };
+            for each in [false, true] {
+                let r = screen(f.clone(), each);
+                assert!(r.text.is_ascii(), "{}", r.text);
+                let (text, name) = (numbered(text), numbered(name));
+                for want in [format!("push {text}"), format!("bases {text}"), name] {
+                    assert!(r.text.contains(&want), "{want}: {}", r.text);
+                }
+            }
+        }
+    }
+
+    fn numbered(s: &str) -> String {
+        s.replace('\u{430}', "\\u{430}")
+            .replace('\u{3164}', "\\u{3164}")
+    }
+
+    #[test]
+    fn a_line_without_a_weight_is_harm() {
+        let v = serde_json::json!({"names": ["o/a"], "lines": [{"host": "git.example", "subject": "repository",
+            "of": [0], "text": "pr:read", "what": "pr:read", "added": true, "effect": "opens"}]});
+        let r = screen(serde_json::from_value(v).unwrap(), false);
+        assert!(
+            r.text.starts_with("opens on a forge, and can do harm:\n"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.ends_with("      - pr:read\n"), "{}", r.text);
+        assert!(
+            r.count.ends_with("; 1 on a forge can do harm"),
+            "{}",
+            r.count
+        );
+    }
+
+    #[test]
     fn a_line_about_nothing_refuses_the_answer() {
         for of in [vec![], vec![1]] {
             let f = Forges {
