@@ -1,0 +1,22 @@
+#!/opt/sekimore/libexec/busybox sh
+# docker-buildx and docker-compose of the layer, by the name this is called by. They ask a registry for
+# its token themselves, by Go's list of authorities, and an image can be without one. Then they are told
+# of dockerd's (ca.sh makes it: Debian's, and the certificate of the zone's gateway). An image that has
+# its own keeps it: ca.sh has put the gateway's in there.
+# The variable goes on to what they start: a compose file or a --build-arg that names it without a value
+# hands it to a container, where that path is not.
+P=/opt/sekimore bb=/opt/sekimore/libexec/busybox
+has() { $bb grep -qs 'BEGIN CERTIFICATE' "$@"; }
+if [ -z "${SSL_CERT_FILE:-}${SSL_CERT_DIR:-}" ]; then
+  # as Go looks: the first of these files that it can read, then every file in the two folders
+  own=''
+  for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/pki/tls/cacert.pem \
+    /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/cert.pem; do
+    [ -f "$f" ] && [ -r "$f" ] || continue
+    ! has "$f" || own=1
+    break
+  done
+  [ -n "$own" ] || ! has /etc/ssl/certs/* /etc/pki/tls/certs/* || own=1
+  [ -n "$own" ] || export SSL_CERT_FILE=/run/sekimore/ca.crt
+fi
+exec "$P/libexec/plugins/${0##*/}" "$@"
