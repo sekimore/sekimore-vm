@@ -21,6 +21,7 @@ Work in progress.
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
 | `test/accept` | acceptance on a real machine ([README](test/accept/README.md)) |
+| `test/vpn` | on a Mac with a VPN: which way the zones' traffic takes ([README](test/vpn/README.md)) |
 | `test/walk` | a person's first day with the zones, command by command (macOS) |
 | `spike/` | frozen evidence; its Go code is the specification the crates port |
 
@@ -127,6 +128,18 @@ trusted.add = ["status.example"]
 The approval key, the approved copies and their history are in `approvals/` of sekimore-vm's state folder
 (`SEKIMORE_VM_APPROVALS` for another one). No VM reaches it; any program of the same user does.
 Do not put it in a folder a zone can write to. On macOS and Linux a key that others can read is refused.
+
+### With a VPN (macOS)
+
+What the zones reach leaves the Mac as the Mac's own connections do: by the VPN when that is the Mac's way
+to the host, else not. Names come from the Mac's resolver, also from one that a VPN sets for a single
+domain. This follows from how it is built; `test/vpn` shows it on your Mac, and it has not been run with a
+VPN yet.
+
+- A proxy that is set on the Mac is not used.
+- A host whose address is private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`) stays
+  closed, also behind a VPN, and no rule opens it yet.
+- A connection that is open when the VPN comes on is not ended by sekimore-vm.
 
 ### SSH, for VS Code Remote-SSH
 

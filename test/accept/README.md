@@ -321,6 +321,7 @@ The rows are slice 2's, by the same names. What differs:
 | `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
 | `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
 | `zones.deny.host`, `zones.deny.lan` | on macOS also: nothing arrives at a listener on this Mac's LAN address, the LAN's gateway does not answer, and the gateway's records give the address as the reason each time (not the port or the name); the gw VM itself reaches both (the control) |
+| `gw.way-out` | only here: a connection of the gw VM leaves this Mac from the same address as one of this Mac's own to the same host. It does not show a VPN: for that a person runs [`test/vpn`](../vpn/README.md) |
 | `gw.panic` | only here: a kernel panic in the gw VM. vfkit boots it again by itself, under the same pid; sandbox is cut off meanwhile and gets through again |
 | `by-hand.images-only`, `by-hand.readme` | the commands below, taken from this file and run in a new shell (only `W` is this run's work folder): `--images-only` and each other one exits 0, sandbox reaches github.com, and nothing is left running |
 | `cleanup.down` | only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks |
