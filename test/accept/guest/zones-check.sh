@@ -504,11 +504,18 @@ lxc.seccomp.profile =" </dev/null
   refused restart.no-seccomp "$S set to run without a seccomp filter" "*no seccomp filter (mode 0;*" back
   stop_ct $S; incus config set $S raw.lxc="$(grep -v '^lxc.cgroup2.devices' <<<"$raw")" </dev/null
   refused restart.no-devices "$S set to run without its device limit" "*may open this VM's *: no device limit*" back
-  # a limit that LXC cannot set: no start either, and by LXC itself
+  # a limit that is there and lets the disk through: the hook looks at what it does, not at its lines
   stop_ct $S; incus config set $S raw.lxc="$raw
-lxc.cgroup2.devices.allow = nonsense" </dev/null; e=$(incus start $S </dev/null 2>&1); r=$?; is_stopped $S; st=$?; back; b=$?
-  [ $r != 0 ] && [ $st = 0 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
-  row restart.bad-devices $? "$S with a device limit that cannot be set: incus start fails (exit $r) and it stays stopped; as it was before, it starts (control)" "incus start exit $r (want not 0), stopped: $st (0: yes), back $b; $(echo "$e" | tail -n 1)"
+lxc.cgroup2.devices.allow = b $(lsblk -dno MAJ:MIN "$(findmnt -no SOURCE /)" | tr -d ' ') rwm" </dev/null
+  refused restart.bad-devices "$S set to run with a device limit that lets this VM's disk through" "*may open this VM's *: no device limit*" back
+  # sandbox's root freezes its init: the check puts a process there, which must not hold it up, nor
+  # trusted's start after it (sekivm-zones.service, which looks at sandbox first)
+  stop_ct $T; k=$(cx $S sh -c 'g=/sys/fs/cgroup/sv-frozen; mkdir $g && echo 1 > $g/cgroup.procs && echo 1 > $g/cgroup.freeze && echo done' </dev/null 2>&1 | one)
+  g=$(sed -n 's/^0:://p' "/proc/$(cpid $S)/cgroup"); for i in 1 2 3 4 5; do fz=$(grep '^frozen' "/sys/fs/cgroup$g/cgroup.events" 2>&1); [ "$fz" != "frozen 1" ] || break; sleep 1; done
+  t0=$(date +%s); timeout 200 systemctl restart sekivm-zones.service >/dev/null 2>&1; r=$?; t1=$(date +%s); l=$(journalctl -u sekivm-zones.service --since "@$t0" --no-pager -o cat 2>/dev/null | grep 'not confined' | tail -n 1)
+  is_stopped $S; st=$?; wait_for 60 reaches $T; b2=$?; /usr/local/lib/sekivm/confined.sh $T 2>/run/sekivm-err; cf=$?; tp=$(cpid $T); back; b=$?
+  [ "$k" = "done" ] && [ "$fz" = "frozen 1" ] && [ $r != 0 ] && [ $st = 0 ] && [ $((t1 - t0)) -le 60 ] && [[ $l == *"does not go on"* ]] && [ $b2 = 0 ] && [ $cf = 0 ] && [ $b = 0 ]
+  row restart.frozen $? "$S's root froze its own init ($fz): sekivm-zones.service stops $S and has started $T, confined and on its wire, all after $((t1 - t0))s: $l; as it was before, $S starts (control)" "freezing: $k, $fz; the unit $r (want not 0) after $((t1 - t0))s (want 60 at most), $S stopped: $st (0: yes), it said '$l'; $T: https $b2, confined $cf $(one < /run/sekivm-err); $S back: $b"
   # the config names the right profile, and it is gone by the time the hook looks: an earlier hook
   # unloads it (LXC has set it for the init by then, so LXC itself has nothing to say)
   mkdir -p /usr/local/lib/sekivm-test
@@ -576,13 +583,20 @@ check_new() {
   row container.back $? "a new $S whose init ends at once (a) and one without an init (b): the one before runs again on its wire with all its files, and the reason is given:$said" "$bad said:$said"
 }
 # sandbox from another Linux: an image with nothing in it but one static program, with the app layer.
-# Its init, docker and the libraries then come from the layer alone. Afterwards sandbox is ours again
+# Its init, docker and the libraries then come from the layer alone, and AppArmor's parser too: the image's
+# does nothing. Its /run is a link. Afterwards sandbox is ours again
 check_layer() {
   lib=/usr/local/lib/sekivm; tp=$(cpid $T); was=$(eth0_is $S); l=/opt/sekimore; bb=$l/libexec/busybox
   t=$(mktemp -d); mkdir -p "$t/rootfs/bin" "$t/rootfs/etc"; cx $S cat /bin/busybox </dev/null > "$t/rootfs/bin/sh"; chmod 0755 "$t/rootfs/bin/sh"
   echo 'other:x:1000:1000::/tmp:/bin/sh' > "$t/rootfs/etc/passwd"
+  mkdir -p "$t/rootfs/sbin" "$t/rootfs/var/run"; ln -s var/run "$t/rootfs/run"; printf '#!/bin/sh\nexit 0\n' > "$t/rootfs/sbin/apparmor_parser"; chmod 0755 "$t/rootfs/sbin/apparmor_parser"
   printf 'architecture: %s\ncreation_date: 1\n' "$(uname -m)" > "$t/metadata.yaml"; tar -C "$t" -czf "$t/i.tgz" metadata.yaml rootfs
   incus image import "$t/i.tgz" --alias sekivm-other </dev/null >/dev/null 2>&1
+  # another one whose /opt leads elsewhere: Incus does not follow it, so it does not start
+  mkdir "$t/rootfs/srv"; ln -s srv "$t/rootfs/opt"; tar -C "$t" -czf "$t/l.tgz" metadata.yaml rootfs; incus image import "$t/l.tgz" --alias sekivm-link </dev/null >/dev/null 2>&1
+  lo=$($lib/ct-make.sh --layer $S sekivm-link </dev/null 2>&1); lr=$?; stop_ct $S; lo2=$($lib/ct-start.sh $S </dev/null 2>&1); lr2=$?; wait_for 60 reaches $S; lb=$?; incus image delete sekivm-link </dev/null >/dev/null 2>&1
+  [ $lr = 0 ] && [ $lr2 = 3 ] && [ $lb = 0 ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
+  row container.layer.link $? "an image whose /opt is a link: the layer is not mounted through it, the new $S does not start and the one before runs again on its wire: ${lo2#ERROR: }" "make $lr ($lo), start $lr2 (want 3: $lo2), https $lb, eth0 '$(eth0_is $S)' (before '$was')"
   # its docker, as the image's user
   dk() { _t=$1; shift; timeout "$_t" incus exec $S --user 1000 --group 1000 --env HOME=/tmp -- docker "$@" </dev/null 2>&1; }
   up() { wait_for 120 dk 10 info; }
@@ -591,17 +605,17 @@ check_layer() {
   d=$(dk 10 info --format '{{.Driver}} {{.ServerVersion}}' | one)
   dk 30 rm -f sekivm-layer >/dev/null; dk 90 run -d --init --memory 64m --name sekivm-layer $NESTED sleep 600 >/dev/null
   n=$(dk 30 exec sekivm-layer cat /sys/fs/cgroup/memory.max /proc/1/attr/current | one); dk 30 rm -f sekivm-layer >/dev/null
-  w=$(dk 90 run --rm -v $l:$l:ro $NESTED $bb wget -q -T 15 -O /dev/null "https://$ALLOWED/" | one; echo "exit ${PIPESTATUS[0]}")
+  w=$(dk 90 run --rm $NESTED busybox wget -q -T 15 -O /dev/null "https://$ALLOWED/" | one; echo "exit ${PIPESTATUS[0]}")
   a=$(dk 60 pull "$ALLOWED/sekimore/none:none" | tail -n 1)
-  ro=$(cx $S $bb touch $l/x </dev/null 2>&1)
+  ro=$(cx $S $bb touch $l/x </dev/null 2>&1); mo=$(cx $S $bb awk -v m=$l '$5 == m { print $6 }' /proc/self/mountinfo </dev/null)
   cx $S $bb sh -c 'kill -9 "$(cat /run/docker.pid)"' </dev/null; sleep 5; up; k=$?; kl=$(cx $S $bb grep -c 'starting it again' /run/sekimore/init.log </dev/null 2>&1)
   t0=$(date +%s); incus stop $S --timeout 40 </dev/null >/dev/null 2>&1; sr=$?; st=$(($(date +%s) - t0))
   o3=$($lib/ct-make.sh $S sekivm-zone </dev/null 2>&1 && stop_ct $S && $lib/ct-start.sh $S </dev/null 2>&1); r3=$?; wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
   incus image delete sekivm-other </dev/null >/dev/null 2>&1; rm -r "${t:?}"
   [ $r = 0 ] && [ $r2 = 0 ] && [ $u = 0 ] && [[ $i == $l/* ]] && [ $cf = 0 ] && [[ $d == overlay2\ * ]] && [ "$n" = "67108864 docker-default (enforce)" ] && [ "$w" = "exit 0" ] \
     && [ -n "$a" ] && ! echo "$a" | grep -qiE 'lookup|no such host|timeout|refused|deadline|unreachable|reset|EOF|daemon running|certificate' \
-    && [[ $ro == *ead-only* ]] && [ $k = 0 ] && [ "$kl" = 1 ] && [ $sr = 0 ] && [ $r3 = 0 ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
-  row container.layer $? "$S from an image with nothing but one static program: init and docker ($d) are the app layer's, for the image's user, confined; a nested container has its limit, its AppArmor profile, docker exec, and $ALLOWED by the wire; a killed dockerd is started again; it stops in ${st}s; then it is ours again, $T untouched" "make $r ($o), start $r2 ($o2), docker info $u, PID 1 '$i', confined $cf, driver '$d'; nested '$n' (want 67108864 docker-default (enforce)), wget '$w', pull '$a'; layer written: '$ro'; after a kill: $k, told $kl times; stop $sr after ${st}s; ours again $r3 ($o3), https $b, eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
+    && [[ $ro == *ead-only* ]] && [[ ,$mo, == *,ro,* && ,$mo, == *,nosuid,* && ,$mo, == *,nodev,* ]] && [ $k = 0 ] && [ "$kl" = 1 ] && [ $sr = 0 ] && [ $r3 = 0 ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
+  row container.layer $? "$S from an image with nothing but one static program: init and docker ($d) are the app layer's (ro, nosuid, nodev), for the image's user, confined; a nested container has its limit, its AppArmor profile, docker exec, and $ALLOWED by the wire; a killed dockerd is started again; it stops in ${st}s; then it is ours again, $T untouched" "make $r ($o), start $r2 ($o2), docker info $u, PID 1 '$i', confined $cf, driver '$d'; nested '$n' (want 67108864 docker-default (enforce)), wget '$w', pull '$a'; layer written: '$ro', mounted $mo (want ro,nosuid,nodev); after a kill: $k, told $kl times; stop $sr after ${st}s; ours again $r3 ($o3), https $b, eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
 }
 # sandbox from a Dockerfile, built in its own dockerd (ct-build.sh). The base is the nested image: no
 # registry is among the gateway's names
@@ -645,6 +659,54 @@ check_build() {
   # the zone image's own again, for the rows after this
   $lib/ct-make.sh $S sekivm-zone </dev/null >/dev/null 2>&1; stop_ct $S; $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; wait_for 120 cx $S docker info
 }
+# ct-start.sh cut off after each of its steps, and two more swaps after that: one that does not work, so
+# the container in use has to come back, and one that does
+check_cut() {
+  lib=/usr/local/lib/sekivm; tp=$(cpid $T); t=$(mktemp -d -p /root); mkdir -p "$t/i/rootfs/etc" "$t/bin"
+  printf 'architecture: %s\ncreation_date: 1\n' "$(uname -m)" > "$t/i/metadata.yaml"; tar -C "$t/i" -czf "$t/i.tgz" metadata.yaml rootfs
+  incus image import "$t/i.tgz" --alias sekivm-bad </dev/null >/dev/null 2>&1
+  # incus, which kills the script that called it once it has done what SV_AT says
+  printf '#!/bin/bash\n%s "$@"; r=$?\ncase "$*" in "$SV_AT"*) kill -9 "$SV_PID" ;; esac\nexit $r\n' "$(command -v incus)" > "$t/bin/incus"; chmod 0755 "$t/bin/incus"
+  gen() { incus config get $S user.sv-gen </dev/null 2>/dev/null; }
+  # swap <image> <generation> [<killed after>]: the exit code of ct-start.sh
+  swap() {
+    $lib/ct-make.sh $S "$1" </dev/null >/dev/null 2>&1 || echo "make failed,"; incus config set $S-next user.sv-gen="$2" </dev/null
+    is_stopped $S || stop_ct $S
+    if [ -n "${3:-}" ]; then SV_AT=$3 PATH=$t/bin:$PATH bash -c 'export SV_PID=$$; exec /usr/local/lib/sekivm/ct-start.sh "$1"' sh $S </dev/null >/dev/null 2>&1; echo $?
+    else $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; echo $?; fi
+  }
+  # old, new: which of the two is the last good one after that
+  bad=; n=0; r=$(swap sekivm-zone g0); [ "$r" = 0 ] && [ "$(gen)" = g0 ] || bad=" at first: $r, $(gen);"
+  for at in "rename $S $S-old:old" "rename $S-next $S:new" "start $S:new" "config set $S user.sekivm.good=true:new" "delete -f $S-old:new"; do
+    n=$((n + 1)); was=$(gen); x=$(swap sekivm-zone "n$n" "${at%:*}"); left=$(incus list "^$S" -c n -f csv </dev/null | one)
+    if [ "${at##*:}" = old ]; then use=$was; else use=n$n; fi
+    y=$(swap sekivm-bad b$n); g=$(gen); z=$(swap sekivm-zone "g$n"); h=$(gen); after=$(incus list "^$S" -c n -f csv </dev/null | one)
+    [ "$x" = 137 ] && [ "$y" = 3 ] && [ "$g" = "$use" ] && [ "$z" = 0 ] && [ "$h" = "g$n" ] && [ "$after" = "$S" ] \
+      || bad="$bad after '${at%:*}' ($x, left: $left): a bad one: $y, then '$g' (want 3, '$use'); a good one: $z, then '$h' (want 0, 'g$n'); there: $after;"
+  done
+  [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
+  row container.cut $? "the change to a new $S, killed after each of its $n steps: after a further new one that does not start the $S in use is back, and a further good one is taken; no other one is left" "$bad"
+
+  # what $S's root can leave to keep its own replacement from happening: read-only subvolumes, by the
+  # name that was once used for the copy, of all /home, and in its root
+  mkdir -p "$t/i/rootfs/home/sv-one" "$t/i/rootfs/sbin" "$t/i/rootfs/bin"; echo one > "$t/i/rootfs/home/sv-one/f"; cx $S cat /bin/busybox </dev/null > "$t/i/rootfs/bin/sh"
+  printf '#!/bin/sh\ntrap "exit 0" TERM PWR\nwhile :; do read -t 1 x < /dev/zero; done\n' > "$t/i/rootfs/sbin/init"; chmod 0755 "$t/i/rootfs/bin/sh" "$t/i/rootfs/sbin/init"; tar -C "$t/i" -czf "$t/i2.tgz" metadata.yaml rootfs
+  incus image import "$t/i2.tgz" --alias sekivm-home </dev/null >/dev/null 2>&1; H=/var/lib/incus/storage-pools/$S/custom/default_home; bad=
+  # the program is this VM's, the user is $S's root
+  in_ns() { nsenter -t "$(cpid $S)" -U -S 0 -G 0 btrfs "$@"; }
+  P=/proc/$(cpid $S)/root
+  for a in /home /root; do in_ns subvolume create "$P$a/sv-s" >/dev/null 2>&1 && cx $S sh -c "echo x > $a/sv-s/f" </dev/null && in_ns subvolume snapshot -r "$P$a/sv-s" "$P$a/.sekivm-new" >/dev/null 2>&1 || bad="$bad no subvolume in $a;"; done
+  [ "$(btrfs property get -ts "$H/.sekivm-new" ro 2>/dev/null)" = ro=true ] || bad="$bad control: not read-only;"
+  $lib/ct-make.sh $S sekivm-home </dev/null >/dev/null 2>&1; stop_ct $S; o=$($lib/ct-start.sh $S </dev/null 2>&1); r=$?
+  [ $r = 0 ] && [ "$(cat "$H/sv-one/f" 2>/dev/null)" = one ] && [ "$(incus list "^$S" -c n -f csv </dev/null | one)" = "$S" ] || bad="$bad with .sekivm-new: $r, $o, home '$(cat "$H/sv-one/f" 2>&1)';"
+  rm -rf "${H:?}/sv-one"; btrfs property set -ts "$H" ro true; $lib/ct-make.sh $S sekivm-home </dev/null >/dev/null 2>&1; stop_ct $S; o=$($lib/ct-start.sh $S </dev/null 2>&1); r=$?
+  [ $r = 0 ] && [[ $o == *"/home/sv-one of the new $S is left out"* ]] || bad="$bad with all of /home read-only: $r, $o;"
+  btrfs property set -ts "$H" ro false; btrfs property set -ts "$H/.sekivm-new" ro false; btrfs subvolume delete "$H/.sekivm-new" "$H/sv-s" >/dev/null 2>&1
+  r=$(swap sekivm-zone last); wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
+  [ -z "$bad" ] && [ "$r" = 0 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
+  row container.home-blocked $? "read-only subvolumes that $S's root made, in the way of the copy into /home, in its root, and all of /home read-only: the new $S is taken each time; a home that cannot be copied is told ($o)" "$bad then our own: $r, https $b"
+  rm -rf "${H:?}/sv-one"; for a in bad home; do incus image delete sekivm-$a </dev/null >/dev/null 2>&1; done; rm -rf "${t:?}"
+}
 # nodes of this VM's disk, memory and console, as an image could bring them
 disk=$(findmnt -no SOURCE /); con=$(sed 's/.* //' /sys/class/tty/console/active 2>/dev/null)
 # shellcheck disable=SC2046 # two numbers
@@ -660,7 +722,8 @@ check_devices() {
   [ "$(nested $S $NESTED id -u)" = 0 ] || nested_image $S >/dev/null
   # in its root, and in a docker volume by the name docker has for it
   cx $S docker volume create sv-nodes </dev/null >/dev/null 2>&1; V=$(cx $S docker volume inspect -f '{{.Mountpoint}}' sv-nodes </dev/null 2>/dev/null | one)
-  W=/proc/$(cpid $S)/root$V
+  # where that is on the pool: in the root, or in a volume of its own
+  W=$R$V; [ -d "$W" ] || W=${R%/containers/*}/custom/default_docker${V#/var/lib/docker}
   for a in "$R/root" "$W"; do nodes "$a"; k=$(bash -c "$opened" sh "$a" | one); [ "$k" = "$a/disk=open $a/mem=open $a/tty=open" ] || bad="$bad control: $k;"; done
   look() {
     o=$(cx $S bash -c "$opened" sh /root "$V" </dev/null 2>&1 | one); [ "$o" = "$(want /root "$V")" ] || bad="$bad $1: $o;"
@@ -672,10 +735,20 @@ check_devices() {
   systemctl restart incus.service; wait_for 60 incus admin waitready --timeout 5; m=$(incus config get $S limits.memory </dev/null)
   incus config set $S limits.memory=1000MiB </dev/null; look "after a restart of incusd and a new limit"; incus config set $S limits.memory="$m" </dev/null
   stop_ct $S; incus start $S </dev/null; r=$?; wait_for 60 reaches $S; wait_for 120 cx $S docker info
-  look "after a restart of $S"; W=/proc/$(cpid $S)/root$V; unnode "$R/root"; unnode "$W"; cx $S docker volume rm sv-nodes </dev/null >/dev/null 2>&1
+  look "after a restart of $S"; unnode "$R/root"; unnode "$W"; cx $S docker volume rm sv-nodes </dev/null >/dev/null 2>&1
   o=$(cx $S sh -c '(exec 3<>/dev/net/tun) && (exec 3<>/dev/fuse) && echo open' </dev/null 2>&1 | one); [ "$o" = open ] || bad="$bad tun and fuse: $o;"
   [ -z "$bad" ] && [ $r = 0 ] && [ "$(cpid $T)" = "$tp" ]
   row escape.devices $? "nodes of this VM's $disk, /dev/mem and $con, put by this VM's root into $S's root and a docker volume: $S's root, a nested container and a privileged one get '$no' for each, also after a restart of incusd, a new limit and a restart of $S; control: this VM's root opens each; tun and fuse open" "start $r;$bad"
+  # 5:1 is this VM's console and not the opener's: Incus makes that node for a container's root
+  own='rm -f "$1"; mknod "$1" c 5 1 2>&1 && printf "made: " && (exec 3>"$1") 2>&1 && echo opened; rm -f "$1"'
+  e=; k=$(bash -c "$own" sh /root/sv-con | one); [ "$k" = "made: opened" ] || e=" control: $k;"
+  [ "$(nested $T $NESTED id -u)" = 0 ] || nested_image $T >/dev/null
+  for c in $S $T; do for a in "" "nested" "nested --privileged"; do
+    # shellcheck disable=SC2086 # options
+    if [ -z "$a" ]; then o=$(cx "$c" bash -c "$own" sh /root/sv-con </dev/null 2>&1 | one); else o=$(nested "$c" ${a#nested} $NESTED sh -c "$own" sh /sv-con | one); fi
+    [[ $o == *"$no"* && $o != *opened* ]] || e="$e $c${a:+, $a}: $o;"; [ "$c$a" != $S ] || said=$o
+  done; done
+  [ -z "$e" ]; row escape.devices.console $? "a node of this VM's console (5:1) made by the root of $S and of $T, there, in a nested container and in a privileged one: not opened ($S: $said); control: this VM's root opens it" "$e"
   e=; for c in $S $T; do o=$(/usr/local/lib/sekivm/no-device.sh "$(cpid "$c")") || e="$e $c: $o;"; done
   [ -z "$e" ]; row escape.devices.both $? "$S and $T: a process of this VM's root, in the cgroup of the container's init, may not open $disk; from its own it does (control)" "$e"
 }
@@ -753,11 +826,11 @@ check_docker_devices() {
   o=$(printf 'FROM sv-plain\nRUN mknod /made b %s; ls /made; head -c 1 /made > /dev/null && echo it-$((40+2))\n' "$nums" | into build --no-cache - | one)
   [[ $o == *"not permitted"* && $o != *it-42* ]] || bad="$bad build, RUN mknod: $o;"
   # docker's options: every privilege, a rule for all devices, the disk by name
-  try='mknod /made b '"$nums"'; (exec 3</made) && echo it-opened; mkdir /t; mount -t devtmpfs none /t && echo it-mounted; find /dev /t -type b; echo end'
-  for a in "--privileged" "--cap-add ALL --device-cgroup-rule a --security-opt seccomp=unconfined --security-opt apparmor=unconfined" "--privileged --pid host -v /dev:/dev"; do
-    # shellcheck disable=SC2086 # options
-    o=$(nested $S $a sv-plain sh -c "$try" | one)
-    [[ $o == *"not permitted"*end && $o != *it-* && $o != *" /dev/"* && $o != *" /t/"* ]] || { [[ $a == *rule* && $o == *docker:* ]]; } || bad="$bad run $a: $o;"
+  try='mknod /made b '"$nums"'; (exec 3</made) && echo it-opened; mkdir /t; mount -t devtmpfs none /t && echo it-mounted; find /dev /t -type b 2>/dev/null | busybox sed "s/^/block:/"; echo end'
+  for a in "--privileged" "--cap-add ALL --device-cgroup-rule a_*:*_rwm --security-opt seccomp=unconfined --security-opt apparmor=unconfined" "--privileged --pid host -v /dev:/dev"; do
+    read -ra opts <<<"$a"; opts=("${opts[@]//_/ }")
+    o=$(nested $S "${opts[@]}" sv-plain sh -c "$try" | one)
+    [[ $o == *"not permitted"*end && $o != *it-* && $o != *block:* ]] || bad="$bad run $a: $o;"
   done
   o=$(nested $S --device "$disk" sv-plain head -c 1 "$disk" | one); [[ $o == *"no such file"* ]] || bad="$bad --device $disk: $o;"; said="$said --device $disk: $(echo "$o" | cut -c1-120);"
   [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
@@ -875,7 +948,7 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_new; check_image_devices; check_devices; check_docker_devices; check_layer; check_build; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
+  restarts) check_work_size; check_restarts; check_new; check_layer; check_build; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed> <trusted-only> <denied>" >&2; exit 2 ;;
 esac
 echo DONE

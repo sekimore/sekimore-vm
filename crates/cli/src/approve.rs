@@ -192,6 +192,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     // read once: from here on only these bytes
     let req = Request::read(&file).map_err(|e| format!("{}: {e}", shown(&file)))?;
     let version = req.version();
+    paths.check_settings()?;
     let settings = settings::load(&paths.settings)?;
     let gw = Rest(paths);
     // a copy that is damaged or gone is nothing to compare with: all of the file is new then
@@ -206,7 +207,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     };
     let look_at = |approved| -> Result<_, String> {
         let (c, others) = check(&gw, &req, &project, approved, &settings.document)?;
-        let r = review(&req.bytes, &c, &others)
+        let r = review(&req.bytes, &c, &others, settings.signing_key.as_deref())
             .map_err(|e| format!("the gateway refuses {}:\n{e}", shown(&file)))?;
         Ok((r, others))
     };
@@ -442,6 +443,9 @@ pub struct Rules {
     waiting: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
+    /// The key for signatures of git that the settings name now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signing_key: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -464,6 +468,18 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
         r.errors.push(e);
         None
     });
+    match settings::load(&paths.settings) {
+        Ok(s) => {
+            if let Some(a) = &a {
+                r.ceiling = Some(s.describe(&paths.settings));
+                r.limits_gone = limits_gone(a, &s);
+            }
+            r.signing_key = s.signing_key;
+        }
+        Err(e) if a.is_some() => r.errors.push(e),
+        // nothing of it is in use; the daemon says what is wrong with the key
+        Err(_) => {}
+    }
     if let Some(a) = &a {
         r.project = Some(a.project.clone());
         r.approved = Some(a.sha256.clone());
@@ -471,13 +487,6 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
             Ok(q) if q.version() != a.sha256 => r.waiting = Some(q.version()),
             Ok(_) => {}
             Err(e) => r.errors.push(format!("{}: {e}", shown(&a.file))),
-        }
-        match settings::load(&paths.settings) {
-            Ok(s) => {
-                r.ceiling = Some(s.describe(&paths.settings));
-                r.limits_gone = limits_gone(a, &s);
-            }
-            Err(e) => r.errors.push(e),
         }
     }
     let runs = st.is_none_or(|s| {
@@ -572,13 +581,52 @@ pub fn render(r: &Rules) -> String {
     out
 }
 
+/// The key that git in a zone can sign with, as the gateway has it.
+fn signing_key(v: &[InForce]) -> Option<&str> {
+    v.iter().find_map(InForce::signing)
+}
+
+/// What the daemon says of signatures is the host's side only: here is the gateway's, too. It takes
+/// a key from the settings with the rules, at `up`.
+pub fn signing(st: &mut Status, r: &Rules) {
+    let Some(s) = st.daemon.as_mut().map(|d| &mut d.signing) else {
+        return;
+    };
+    // not known, or closed for another reason, which is said elsewhere
+    if r.zones.is_empty() || r.unknown.is_some() {
+        return;
+    }
+    let has = r.zones.iter().find_map(|z| z.has.signing());
+    let why = match (&r.signing_key, has) {
+        (Some(k), Some(h)) if k == h => return,
+        (Some(k), Some(h)) => {
+            format!("key {k} counts after the next up, the gateway still has {h}")
+        }
+        (Some(k), None) => {
+            format!("no zone has key {k}: the approved rules need git_signing: true, then run up")
+        }
+        (None, Some(h)) => {
+            format!("your settings name no key, the gateway has {h} until the next up")
+        }
+        (None, None) => return,
+    };
+    s.on = false;
+    // a mistake in the settings is the first thing to mend
+    s.why = Some(
+        s.why
+            .take()
+            .filter(|_| r.signing_key.is_none())
+            .unwrap_or(why),
+    );
+}
+
 /// After the gw VM started: the approved version again, and nothing else. The person is not
-/// asked, the key signs.
-pub fn again(paths: &Paths) -> Result<(), String> {
+/// asked, the key signs. What is to be said when this let git sign, or with another key.
+pub fn again(paths: &Paths) -> Result<Option<String>, String> {
     let store = open_store(paths)?;
     let _lock = store.lock().map_err(|e| e.to_string())?;
     let Some(a) = current(&store)? else {
-        return close_leftovers(paths, &store);
+        return close_leftovers(paths, &store).map(|()| None);
     };
     let not = |e: String| format!("the approved rules were not put in force: {e}");
     let config = store
@@ -603,15 +651,26 @@ pub fn again(paths: &Paths) -> Result<(), String> {
     let key = Key::load(&store.key_file())
         .map_err(|e| not(format!("{}: {e}", store.key_file().display())))?
         .ok_or_else(|| not("the approval key is gone: approve again".into()))?;
-    apply(
-        &Rest(paths),
-        &zones(),
-        &key,
-        &a,
-        &config,
-        &settings.document,
-    )
-    .map_err(not)
+    let (gw, zs) = (Rest(paths), zones());
+    let has = || in_force(&gw, &zs, &key.public());
+    let before = has().unwrap_or_default();
+    apply(&gw, &zs, &key, &a, &config, &settings.document).map_err(not)?;
+    let after = match has() {
+        Ok(v) => v,
+        // without a key in the settings the gateway was given none
+        Err(e) => {
+            return Ok(settings
+                .signing_key
+                .map(|k| format!("cannot tell whether signing with key {k} is on: {e}")))
+        }
+    };
+    let k = signing_key(&after);
+    // a gateway that started has forgotten the key, a person has not. In doubt it is new to them
+    let new = store.signing_is_new(k).unwrap_or(true);
+    Ok(k.filter(|k| new || signing_key(&before) != Some(k)).map(|k| {
+        let now = if new { "now " } else { "" };
+        format!("signing with key {k} is {now}on: git in the sandbox can have any commit or tag signed with it")
+    }))
 }
 
 /// Nothing is approved: rules that a failed withdrawal left in the gateway go.

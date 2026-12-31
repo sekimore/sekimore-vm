@@ -18,7 +18,7 @@
 #   - /home and /var/lib/docker are volumes of their own: a new container in its place (ct-make.sh, from
 #     any image; used from the next start, ct-start.sh) has them again
 #   - a container made from another Linux gets an init and docker of ours from the app layer
-#     (layer.sh next to this, with its files in layer/), mounted read-only at /opt/sekimore
+#     (layer.sh next to this, with its files in layer/), mounted at /opt/sekimore: ro,nosuid,nodev
 #   - no device of this VM: a container's cgroup may open the standard ones only (raw.lxc), whatever node
 #     gets into its root or a mount; without that limit it does not start (wire-ct.sh)
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
@@ -113,10 +113,11 @@ for c in $CONTAINERS; do
 done
 t_incus=$(date +%s)
 
-# the containers' image: Debian with systemd, docker, git, python3 and busybox-static (the rows'
-# probes and nested container), sshd (never listening: sekimore-vm ssh-proxy starts one per
-# connection, with a host key of its own; no ban on logins while the container starts, so that an
-# editor is back at once), built here from Debian's archive for this VM's architecture. With
+# the containers' image: Debian with systemd, docker, git, openssh-client (git signs with its
+# ssh-keygen), python3 and busybox-static (the rows' probes and nested container), sshd (never
+# listening: sekimore-vm ssh-proxy starts one per connection, with a host key of its own; no ban on
+# logins while the container starts, so that an editor is back at once), built here from Debian's
+# archive for this VM's architecture. With
 # trixie-security and trixie-updates, for the build and in the container: mmdebstrap adds neither
 # when it is given a mirror
 img=/var/lib/sekivm-image
@@ -147,7 +148,7 @@ END { if (bad) exit 1; printf "%s", out }' "$f" || no "a line that is not for it
 EOF
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
-  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,docker.io,docker-cli,docker-buildx,apparmor,python3,busybox-static,openssh-server \
+  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,openssh-client,docker.io,docker-cli,docker-buildx,apparmor,python3,busybox-static,openssh-server \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
@@ -170,7 +171,32 @@ t_image=$(date +%s)
 
 layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
 log "$layer"
+# the containers get it from /srv/layer, whose options they keep: Incus takes no nodev for a folder, and a
+# device file on the VM's disk would open in them. Not mounted, it is empty and such a container does not start
+mkdir -p /srv/layer
+cat > /etc/systemd/system/srv-layer.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the app layer without setuid or device files (the containers' /opt/sekimore)
+Before=incus.service
+
+[Mount]
+What=/opt/sekimore
+Where=/srv/layer
+Type=none
+Options=bind,ro,nosuid,nodev
+
+[Install]
+WantedBy=local-fs.target
+EOF
+systemctl daemon-reload
+systemctl enable --now srv-layer.mount >/dev/null 2>&1 || fail "srv-layer.mount: $(systemctl status srv-layer.mount --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+case ,$(findmnt -no OPTIONS /srv/layer), in *,ro,*nosuid,*nodev,*) ;; *) fail "/srv/layer is not ro,nosuid,nodev: $(findmnt -no OPTIONS /srv/layer)" ;; esac
 t_layer=$(date +%s)
+
+# the VM's console is a file on the host, and a container can make the kernel print as much as it likes
+# (failed mounts, out of memory). Only what is worse than an error goes there; the journal has it all
+echo 'kernel.printk = 3 4 1 7' > /etc/sysctl.d/99-sekivm-console.conf
+sysctl -q -p /etc/sysctl.d/99-sekivm-console.conf || fail "kernel.printk"
 
 # /work: an ext4 in a loop file. -m 0: no blocks set aside for uid 0
 mkdir -p /srv/work /var/lib/sekivm-vm-canary
@@ -281,26 +307,38 @@ start_log() {
 started() { [ "$(incus list "$1" -c s -f csv 2>/dev/null)" = RUNNING ]; }
 
 # what any process in a container, nested ones too, may open. LXC sets it on the container's cgroup, above
-# what the container can write, and starts nothing without it. A node on a mount without nodev is a real
-# one otherwise. null zero full random urandom, tty console ptmx pts, net/tun, fuse
+# what the container can write, before its first process; the hook (wire-ct.sh) refuses the start when it
+# does not hold. A node on a mount without nodev is a real one otherwise. null zero full random urandom;
+# what is the opener's own whatever node names it: tty (its terminal), ptmx and pts (its devpts), net/tun
+# (its network), fuse. Not 5:1: that is this VM's console, and a container's root can make the node (a
+# container's /dev/console is a pts)
 { echo 'lxc.cgroup2.devices.deny = a'
-  for d in 1:3 1:5 1:7 1:8 1:9 5:0 5:1 5:2 '136:*' 10:200 10:229; do echo "lxc.cgroup2.devices.allow = c $d rwm"; done; } > /etc/sekivm/devices.lxc
+  for d in 1:3 1:5 1:7 1:8 1:9 5:0 5:2 '136:*' 10:200 10:229; do echo "lxc.cgroup2.devices.allow = c $d rwm"; done; } > /etc/sekivm/devices.lxc
 cat > /usr/local/lib/sekivm/no-device.sh <<'EOF'
 #!/bin/sh
-# no-device.sh <pid>: succeeds when a process in <pid>'s cgroup may not open this VM's disk, although it
-# is root here, which opens it from its own. Otherwise prints why not
-disk=$(findmnt -no SOURCE /)
-head -c 1 "$disk" >/dev/null 2>&1 || { echo "its device limit is not checked: no $disk"; exit 1; }
+# no-device.sh <pid>: succeeds when a process in <pid>'s cgroup may open neither this VM's disk nor the
+# containers' disks nor its memory, although it is root here, which opens them from its own. Otherwise
+# prints why not: exit 1, or 2 when the try did not end. A container's root can freeze its init's cgroup,
+# and what is put there with it: hence the time, and KILL, which a frozen process takes
+opens() { timeout -s KILL 5 sh -c 'exec 3<"$1"' sh "$1" >/dev/null 2>&1; }
+disk=$(findmnt -no SOURCE /); all=$disk
+for f in /var/lib/incus/disks/*.img; do all="$all $(losetup -nO NAME -j "$f" | head -n 1)"; done
+for d in $all; do opens "$d" || { echo "its device limit is not checked: this VM's root does not open $d"; exit 1; }; done
+# a kernel may keep its memory from everybody
+! opens /dev/mem || all="$all /dev/mem"
 cg=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
 [ "${cg:-/}" != / ] || { echo "it has no cgroup of its own"; exit 1; }
-# shellcheck disable=SC2016 # expanded inside
-e=$(sh -c 'echo 0 > "$1/cgroup.procs" || exit 9; exec head -c 1 "$2" >/dev/null' sh "/sys/fs/cgroup$cg" "$disk" 2>&1)
-case $?,$e in
-  0,*) echo "its cgroup may open this VM's $disk: no device limit" ;;
-  1,*"Operation not permitted"*) exit 0 ;;
-  *) echo "its device limit is not checked: $e" ;;
-esac
-exit 1
+for d in $all; do
+  # shellcheck disable=SC2016 # expanded inside
+  e=$(timeout -s KILL 5 sh -c 'echo 0 > "$1/cgroup.procs" || exit 9; exec 3<"$2"' sh "/sys/fs/cgroup$cg" "$d" 2>&1)
+  case $?,$e in
+    0,*) echo "its cgroup may open this VM's $d: no device limit"; exit 1 ;;
+    137,*) echo "its device limit is not checked: a process in its cgroup does not go on (frozen?)"; exit 2 ;;
+    9,*) echo "its device limit is not checked: $e"; exit 1 ;;
+    *"Operation not permitted"*) ;;
+    *) echo "its device limit is not checked: $e"; exit 1 ;;
+  esac
+done
 EOF
 cat > /usr/local/lib/sekivm/confined.sh <<'EOF'
 #!/bin/sh
@@ -313,7 +351,7 @@ i=0 dev=unknown
 while [ $i -lt 50 ]; do
   pid=${2:-$(incus list "^$1\$" -c p -f csv </dev/null)}
   aa=$(tr -d '\0' 2>/dev/null < "/proc/$pid/attr/current"); sc=$(sed -n 's/^Seccomp:[^0-9]*//p' "/proc/$pid/status" 2>/dev/null)
-  case $aa in "incus-$1_<"*"(enforce)") [ "$sc" = 2 ] && dev=$(/usr/local/lib/sekivm/no-device.sh "$pid") && exit 0 ;; esac
+  case $aa in "incus-$1_<"*"(enforce)") [ "$sc" = 2 ] && { dev=$(/usr/local/lib/sekivm/no-device.sh "$pid"); d=$?; [ $d != 0 ] || exit 0; [ $d != 2 ] || break; } ;; esac
   sleep 0.2; i=$((i + 1))
 done
 echo "$1 is not confined, stopping it: AppArmor '${aa:-none}', seccomp mode '${sc:-none}', devices '${dev:-limited}'" >&2
@@ -469,7 +507,8 @@ quiet find "$root" '(' -type b -o -type c ')' -delete
 quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
 init=
 if [ -n "$layer" ]; then
-  quiet incus config device add "$new" app disk source=/opt/sekimore path=/opt/sekimore readonly=true
+  # no readonly=true: Incus would mount it again with that alone, without nosuid,nodev
+  quiet incus config device add "$new" app disk source=/srv/layer path=/opt/sekimore
   init='lxc.init.cmd = /opt/sekimore/init'
 fi
 vols=$(incus storage volume list "$c" type=custom -c n -f csv </dev/null) || fail "Incus does not list the volumes of $c"
@@ -499,61 +538,91 @@ cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
 #!/bin/bash
 # ct-start.sh <container>: starts it when it does not run; with a new one made by ct-make.sh waiting,
 # that one. The one before is kept as <container>-old until the new one has started, confined, and its
-# init has lived for 5 s. Otherwise the new one is deleted and the one before starts again: exit 3.
-# The names tell how far a run got, so one that was cut off anywhere is finished by the next:
-# <container>-old is always one that worked.
+# init has lived for 5 s; then the new one is marked good. Otherwise the new one is deleted and the one
+# before starts again: exit 3.
+# The names and the mark tell how far a run got, so one that was cut off anywhere is finished first by
+# the next: with an unmarked <container>, <container>-old is the last good one; with a marked one, a
+# leftover. So the one that is kept when a new one takes over has always passed.
 set -u
 c=$1 say=
 fail() { echo "ERROR: $*" >&2; exit 1; }
 run() { local o; o=$("$@" </dev/null 2>&1) || { say=$(echo "$o" | grep -m 1 . | cut -c1-300); return 1; }; }
 has() { grep -qx "$1" <<<"$all"; }
 look() { all=$(incus list -c n -f csv </dev/null) || fail "Incus does not answer"; }
+running() { [ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ]; }
+good() { [ "$(incus config get "$c" user.sekivm.good </dev/null 2>/dev/null)" = true ]; }
+# on_trial: there is a last good one to go back to
+on_trial() { has "$c-old" && ! good; }
+drop_old() { run incus delete -f "$c-old" || echo "$c-old is not deleted: $say" >&2; look; }
 mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock 9
 look
-[ "$(incus list "^$c\$" -c s -f csv </dev/null)" != RUNNING ] || { echo "$c runs already; a new one waits until it is stopped"; exit 0; }
-if has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; then
-  if has "$c" && has "$c-old"; then run incus delete -f "$c" || fail "$say"
-  elif has "$c"; then run incus rename "$c" "$c-old" || fail "$say"; fi
-  run incus rename "$c-next" "$c" || fail "$say"
-elif ! has "$c" && has "$c-old"; then run incus rename "$c-old" "$c" || fail "$say"
-fi
-look
-
 # homes: what the image has in /home and the volume has not. Only here, where no container uses the
-# volume: a link put there meanwhile would lead this copy out of it
+# volume: a link put there meanwhile would lead this copy out of it. What does not work leaves that home
+# out, until the next start: the volume is the container's, which could stop its replacement otherwise
 homes() {
-  local from=/var/lib/incus/storage-pools/$c/containers/$c/rootfs/home to=/var/lib/incus/storage-pools/$c/custom/default_home f n
+  local from=/var/lib/incus/storage-pools/$c/containers/$c/rootfs/home to=/var/lib/incus/storage-pools/$c/custom/default_home f n t r=0
   [ "$(incus config get "$c" user.sekivm.homes </dev/null)" != true ] || return 0
   if [ -d "$from" ] && [ ! -L "$from" ]; then
-    rm -rf "${to:?}/.sekivm-new"
+    rm -rf "${to:?}"/.sekivm-new.* 2>/dev/null
     while IFS= read -r -d '' f; do
       n=${f##*/}; { [ ! -e "$to/$n" ] && [ ! -L "$to/$n" ]; } || continue
-      { run cp -a --reflink=auto "$f" "$to/.sekivm-new" && run find "$to/.sekivm-new" '(' -type b -o -type c ')' -delete && run mv -T "$to/.sekivm-new" "$to/$n"; } || { rm -rf "${to:?}/.sekivm-new"; return 1; }
+      { t=$(mktemp -d "$to/.sekivm-new.XXXXXXXX" 2>&1) || { say=$t t=; false; }; } && run cp -a --reflink=auto "$f" "$t/new" && run find "$t/new" '(' -type b -o -type c ')' -delete && run mv -T "$t/new" "$to/$n" \
+        || { r=1; echo "/home/$n of the new $c is left out: $say" >&2; }
+      [ -z "$t" ] || rm -rf "${t:?}"
     done < <(find "$from" -mindepth 1 -maxdepth 1 -print0)
   fi
-  run incus config set "$c" user.sekivm.homes=true
+  [ $r != 0 ] || run incus config set "$c" user.sekivm.homes=true || echo "$say" >&2
 }
 pid() { incus list "^$c\$" -c p -f csv </dev/null; }
 up() {
   local p
-  homes || { say="its /home: $say"; return 1; }
-  run incus start "$c" && run /usr/local/lib/sekivm/confined.sh "$c" || return 1
-  has "$c-old" || return 0
-  p=$(pid); sleep 5
-  [ "${p:-0}" -gt 0 ] && [ "$(pid)" = "$p" ] || { say="its init ended within 5 s"; return 1; }
+  running || { homes; run incus start "$c" || return 1; }
+  run /usr/local/lib/sekivm/confined.sh "$c" || return 1
+  if on_trial; then
+    p=$(pid); sleep 5
+    [ "${p:-0}" -gt 0 ] && [ "$(pid)" = "$p" ] || { say="its init ended within 5 s"; return 1; }
+  fi
+  good || run incus config set "$c" user.sekivm.good=true || { say="it is not marked good: $say"; return 1; }
 }
-if up; then
-  if has "$c-old"; then run incus delete -f "$c-old" || echo "$c-old is not deleted: $say" >&2; echo "$c is the new one"; else echo "$c runs"; fi
-  exit 0
+next() { has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; }
+# settle: starts <container> and checks it; one on trial that fails gives way to the one before
+settle() {
+  local trial='' why
+  ! on_trial || trial=1
+  if up; then
+    if [ -n "$trial" ]; then drop_old; echo "$c is the new one"; else echo "$c runs"; fi
+    return 0
+  fi
+  [ -n "$trial" ] || fail "$c: $say"
+  # not the new one's fault: both stay, and the next start tries it again
+  [ "$(systemctl is-system-running 2>/dev/null)" != stopping ] || fail "this VM shuts down, the new $c is not tried to the end"
+  why=$say
+  { run incus delete -f "$c" && run incus rename "$c-old" "$c"; } || fail "the new $c does not start ($why), and the one before is not back: $say"
+  look
+  up || fail "the new $c does not start ($why), nor does the one before: $say"
+  echo "ERROR: the new $c does not start, the one before runs again: $why" >&2
+  return 3
+}
+
+if has "$c" && has "$c-old" && good; then drop_old; fi
+was=; ! running || was=1
+if [ -n "$was" ] && ! on_trial; then echo "$c runs already; a new one waits until it is stopped"; exit 0; fi
+if has "$c" && on_trial; then
+  settle; r=$?
+  { [ -z "$was" ] && next; } || exit $r
+  run incus stop "$c" --timeout 30 || run incus stop -f "$c" || fail "$say"
 fi
-has "$c-old" || fail "$c: $say"
-why=$say
-{ run incus delete -f "$c" && run incus rename "$c-old" "$c"; } || fail "the new $c does not start ($why), and the one before is not back: $say"
-look
-up || fail "the new $c does not start ($why), nor does the one before: $say"
-echo "ERROR: the new $c does not start, the one before runs again: $why" >&2
-exit 3
+if next; then
+  # a leftover that cannot be deleted: no name for the good one to wait under
+  if has "$c" && has "$c-old"; then echo "the new $c is not taken: $c-old is in the way" >&2
+  elif has "$c"; then run incus rename "$c" "$c-old" || echo "the new $c is not taken: $say" >&2; fi
+  look
+  has "$c" || run incus rename "$c-next" "$c" || echo "the new $c is not taken: $say" >&2
+  look
+fi
+if ! has "$c" && has "$c-old"; then run incus rename "$c-old" "$c" || fail "$say"; look; fi
+settle
 EOF
 cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 #!/bin/bash
@@ -752,7 +821,7 @@ cat > /etc/systemd/system/sekivm-zones.service <<'EOF'
 Description=sekimore-vm: the zone's containers
 Wants=incus.service
 Requires=srv-work.mount
-After=incus.service srv-work.mount
+After=incus.service srv-work.mount srv-layer.mount
 
 [Service]
 Type=oneshot

@@ -289,6 +289,7 @@ impl<H: Host> Service<H> {
         for s in &specs {
             self.host.wait_free(s)?;
         }
+        let said = self.host.disk_note();
         if let Some(s) = &sizes {
             self.host.fit_disk(s)?;
             let mut g = self.lock();
@@ -315,7 +316,11 @@ impl<H: Host> Service<H> {
             g.verified = Some(verified);
         }
         self.wait_ctl(None)?;
-        sizes.map_or(Ok(()), |s| self.apply_sizes(s))
+        if let Some(s) = sizes {
+            self.apply_sizes(s)?;
+        }
+        self.lock().notes.extend(said);
+        Ok(())
     }
 
     /// Gives the containers in the zone VM that just started their parts. An error when a limit
@@ -336,7 +341,8 @@ impl<H: Host> Service<H> {
             ));
         }
         let (is, mut notes) = sizes::applied(&want, &out);
-        if let Err(e) = self.host.remember(&is) {
+        let want = sizes::settled(&want, &is);
+        if let Err(e) = self.host.remember(&want, &is) {
             notes.push(format!("the zone VM's sizes were not kept: {e}"));
         }
         let mut g = self.lock();

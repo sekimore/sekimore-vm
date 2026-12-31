@@ -173,7 +173,7 @@ printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$GW_COMMIT" "$(pin_get 
 recipe() {
   _x="$(sha256 "$SPIKE/guest/provision.sh") $(sha256 "$REPO/image/$1/provision.sh") $(vm_wires "$1") mtu $WIRE_MTU disk $(vm_disk_gb "$1")"
   [ "$1" = gw ] && _x="$_x $(sha256 "$GW_YML") $(sha256 "$PIN_ENV") $(sha256 "$REPO/image/gw/boot.sh")"
-  [ "$1" = zone ] && _x="$_x $(agent_hash)"
+  _x="$_x $(agent_hash)"
   echo "$_x"
 }
 # A person's work is on the zone's disk (Issue #148): a finished one is not deleted unasked.
@@ -191,6 +191,8 @@ for vm in $VMS; do
   if [ "$REPROVISION" = 1 ] || [ "$(cat "$d/recipe.txt" 2>/dev/null)" != "$(recipe "$vm")" ] || [ ! -f "$d/provisioned.ok" ] || [ ! -f "$d/disk.raw" ]; then
     rm -f "${d:?}/provisioned.ok" "${d:?}/disk.raw" "${d:?}/recipe.txt" "${d:?}/efi-vars" "${d:?}/seed.iso" "${d:?}/sizes.json"
     rm -rf "${d:?}/boot"
+    # its sizes are decided at the first start; without this mark a disk keeps what it has
+    [ "$vm" != zone ] || printf '{"new": true, "disk_mib": %s}' $(($(vm_disk_gb zone) * 1024)) > "$d/sizes.json"
     new_disk "$vm" "$(vm_disk_gb "$vm")" "$(vm_wires "$vm")"
     TODO="$TODO $vm"
   else
@@ -206,7 +208,8 @@ start_image() {
       push_file "$_s" "$GW_YML" $_dir/gateway.yml 0644
       push_file "$_s" "$PIN_ENV" $_dir/pin.env 0644
       push_file "$_s" "$REPO/image/gw/boot.sh" $_dir/boot.sh 0755
-    else push_agent "$_s"; fi)
+    fi
+    push_agent "$_s")
   [ -z "$_e" ] || { echo "$_e"; return; }
   _e=$(prov_ex "$1" "systemd-run --quiet --collect --unit=sekivm-image bash $_dir/provision.sh" 20) || echo "systemd-run: $_e"
 }
@@ -520,8 +523,8 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
 zones_rows restarts "$ALLOW $TRUSTED_ONLY $DENIED" 2700 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
-  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.devices container.setuid escape.devices escape.devices.both escape.devices.docker container.docker container.layer container.build.fails container.build.cancel container.build.devices container.build \
-  restart.unconfined restart.no-seccomp restart.no-devices restart.bad-devices restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
+  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.build.fails container.build.cancel container.build.devices container.build container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker \
+  restart.unconfined restart.no-seccomp restart.no-devices restart.bad-devices restart.frozen restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
 
 enter_rows
@@ -531,6 +534,8 @@ enter_rows
 . "$HERE/kernel.sh"
 # shellcheck source=SCRIPTDIR/approve.sh
 . "$HERE/approve.sh"
+# shellcheck source=SCRIPTDIR/sign.sh
+. "$HERE/sign.sh"
 
 deny_rows
 boot_rows
@@ -621,6 +626,14 @@ _e1=$(eths "$WA1" "$WB1"); _e2=$(eths "$(zn "wire $SB")" "$(zn "wire $TR")")
 _d="$_e1 -> $_e2"; [ "$_e1" = "$_e2" ] && _d="the same: $_e2"
 [ $_c = 0 ] && [ "$_rd" = ok ] && ok23 "$_h" && ok23 "$_h2" && [[ $_e2 == *'/24 default via '*'/24 default via '* ]] && [ "$_e1" = "$_e2" ]
 row zones.reboot "$(verdict_of $?)" "down and up: containers $_rd, sandbox $_h, trusted $_h2, ${_s}s after up began; eth0 $_d"
+
+# what a container makes the kernel say stays in the VM: its console is a file here
+_f=$VMHOME/log/zone-com1.log; _n=$(wc -c < "$_f" | tr -d ' ')
+_k=$(zn 'kernel-lines 100' 60); _n1=$(wc -c < "$_f" | tr -d ' ')
+_w=sekivm-crit-$$; zn "kernel-crit $_w" >/dev/null
+_j=${_k#journal }; _j=${_j%% *}
+[ "$_n" = "$_n1" ] && [ "${_j:-0}" -ge 100 ] 2>/dev/null && grep -q "$_w" "$_f"
+row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; the zone VM's console file here $_n -> $_n1 bytes; a critical line still gets there: $(grep -c "$_w" "$_f")"
 
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
