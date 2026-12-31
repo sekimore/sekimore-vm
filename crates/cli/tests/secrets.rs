@@ -76,9 +76,9 @@ impl Api for Vm {
             control: "/nonexistent".into(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
-            sync: Vec::new(),
             signing: None,
             api: Some(self.0.clone()),
+            sync: Vec::new(),
         };
         std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));
         Ok(host)

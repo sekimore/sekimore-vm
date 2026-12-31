@@ -62,6 +62,9 @@ for d in abi abstractions tunables; do ours $P/etc/apparmor.d/$d /etc/apparmor.d
 # nosuid,nodev, and docker asks for one without (for the binds of docker run -v it keeps them)
 mkdir -p /var/lib/sekimore && cp $P/libexec/tini-static /var/lib/sekimore/docker-init || say "docker run --init will not work"
 
+# login shells keep the PATH of the image's ENV
+[ ! -e /etc/profile ] || own $P/profile.sh /etc/profile.d/zz-sekimore.sh
+
 $bb sh $P/ca.sh || say "the certificates are not all in place"
 
 user=${SEKIVM_USER:-1000}
