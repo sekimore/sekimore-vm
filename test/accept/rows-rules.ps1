@@ -18,7 +18,7 @@ $ApSmall = [IO.File]::ReadAllText((Join-Path $Here 'small.toml'))
 
 # the whole version, as the command that is printed has it; status shows its first 12 digits
 function Ap-Id([string]$out) { if ($out -match '--id ([0-9a-f]{64})(\s|$)') { return $Matches[1] }; return 'none' }
-function Ap-Force([string]$v) { return "rules sandbox +accept $v in force\nrules trusted +accept $v in force" }
+function Ap-Force([string]$v) { return "rules sandbox +accept $v in force\n(?:rules sandbox .*\n)*rules trusted +accept $v in force" }
 # what the gateway itself has, not what the CLI says: tenant, state, allowed names, approved version
 function Ap-Tenants {
   $o = (Ex 'gw' 'curl -sS -m 20 --unix-socket /run/sekimore-gw/api.sock http://localhost/v1/tenants' 30).Out
