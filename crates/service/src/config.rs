@@ -486,12 +486,17 @@ mod tests {
     fn folders_that_programs_believe_are_not_shared() {
         let (d, p) = person();
         let home = d.join("Home");
+        // Windows takes ".." out by the text, before it looks for anything
+        let dots = (!cfg!(windows)).then_some("is not there");
         for (f, why) in [
             ("", "home folder"),
             ("..", "home folder"),
             ("work/..", "home folder"),
-            ("nothing/../.ssh", "is not there"),
-            ("nothing/../state/sekimore-vm/approvals", "is not there"),
+            ("nothing/../.ssh", dots.unwrap_or("keys")),
+            (
+                "nothing/../state/sekimore-vm/approvals",
+                dots.unwrap_or("sekimore-vm"),
+            ),
             ("state", "sekimore-vm"),
             ("state/sekimore-vm", "sekimore-vm"),
             ("state/sekimore-vm/approvals", "sekimore-vm"),
