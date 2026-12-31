@@ -58,6 +58,8 @@ vm_ip() { # vm wire
 
 # shellcheck source=SCRIPTDIR/lib.sh
 . "$HERE/lib.sh"
+# shellcheck source=SCRIPTDIR/console.sh
+. "$HERE/console.sh"
 
 assert_host
 init_kit
@@ -188,7 +190,7 @@ for vm in $VMS; do
     row "$vm.ctl" PASS "control channel over vsock (vfkit's socket for port 1025); up took ${UP_SECS}s; $(ex "$vm" 'uname -rm' 10)"
     UP=$((UP + 1))
   else
-    row "$vm.ctl" FAIL "no control channel; serial: $(tail_of "$VMHOME/log/$vm-com1.log")"
+    row "$vm.ctl" FAIL "no control channel; serial: $(con_tail "$vm")"
   fi
 done
 [ "$UP" = 2 ] || die "the VMs did not both come up"
@@ -383,6 +385,9 @@ _bf=$(echo "$ST" | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])"
 if [ "$_bf" = 0 ]; then _res=PASS; else _res=FAIL; fi
 row relay.bad-frames $_res "malformed frames on both wires: ${_bf:-?}"
 row relay.counters INFO "$(echo "$ST" | json_get "'; '.join('wire %s: gw>zone %d zone>gw %d frames, dropped %d %d' % (w['name'], w['frames'][0], w['frames'][1], w['dropped'][0], w['dropped'][1]) for w in s['wires'])")"
+
+# --- a console written without end --------------------------------------------------------------
+console_rows
 
 # --- down.clean: nothing left after down, disks kept, a second up works -------------------------
 # the daemon by its pid too: its path may be spelled differently from $SVM
