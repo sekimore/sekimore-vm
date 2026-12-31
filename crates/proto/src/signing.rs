@@ -51,11 +51,12 @@ pub fn start<S: Read + Write>(s: &mut S, kind: u8) -> Result<Result<(), String>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enter::{Start, Zone};
+    use crate::enter::{Start, Work, Zone};
 
     #[test]
     fn a_session_is_not_taken_for_this_stream() {
         let session = Start {
+            work: Work::Exec,
             zone: Zone::Sandbox,
             root: false,
             tty: None,

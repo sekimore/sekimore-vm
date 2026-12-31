@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sekimore_vm_api::enter::exec_zone;
+use sekimore_vm_api::enter::{build_zone, exec_zone};
 use sekimore_vm_api::PATH_LOGIN;
 use zeroize::Zeroize;
 
@@ -145,6 +145,11 @@ fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) -> bool {
         Ok(req) if exec_zone(&req.path).is_some() => {
             let zone = exec_zone(&req.path).unwrap_or_default();
             enter::serve(svc, conn, &req.method, zone, &req.body);
+            return false;
+        }
+        Ok(req) if build_zone(&req.path).is_some() => {
+            let zone = build_zone(&req.path).unwrap_or_default();
+            enter::serve_build(svc, conn, &req.method, zone, &req.body);
             return false;
         }
         Ok(req) if req.path == PATH_LOGIN && req.method == "POST" => {

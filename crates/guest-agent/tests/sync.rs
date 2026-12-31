@@ -17,6 +17,7 @@ fn ask_on((mut host, guest): (UnixStream, UnixStream), command: &[&str]) -> Unix
         hook: "/nonexistent".into(),
         incus: "/nonexistent".into(),
         control: "/nonexistent".into(),
+        build: "/nonexistent".into(),
         sync: command.iter().map(|s| s.to_string()).collect(),
         signing: None,
         api: None,
