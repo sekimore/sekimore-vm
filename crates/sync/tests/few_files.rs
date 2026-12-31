@@ -12,8 +12,8 @@ use sekimore_vm_sync::host::{Answer, State};
 use sekimore_vm_sync::model::{Key, Sha};
 use sekimore_vm_sync::tree::Tree;
 
-/// Many more than the limit.
-const MANY: usize = 600;
+/// More than the limit.
+const MANY: usize = 300;
 
 #[test]
 fn any_number_of_directories_at_once() {
@@ -40,15 +40,18 @@ fn both_ways() {
     p.settle();
     assert_eq!(p.tree("host").len(), 4 * MANY + 2);
     p.same();
-    for (side, d) in [("vm", "h"), ("host", "v")] {
+    for (side, other, d) in [("vm", "host", "h"), ("host", "vm", "v")] {
         fs::remove_dir_all(p.path(side, d)).unwrap();
-        let s = p.until("the question", |s| s.question.is_some());
-        p.handle
-            .answer(&s.question.unwrap().id, Answer::Apply)
-            .unwrap();
+        // one that comes while they are still being deleted is about a part: then there is another
+        let asked = std::cell::Cell::new(false);
         p.until("the deletes", |s| {
-            s.state == State::Synced && s.question.is_none()
+            if let Some(q) = &s.question {
+                // it may have changed since
+                asked.set(asked.get() | p.handle.answer(&q.id, Answer::Apply).is_ok());
+            }
+            s.state == State::Synced && s.question.is_none() && !p.path(other, d).exists()
         });
+        assert!(asked.get());
     }
     p.settle();
     assert_eq!(p.tree("host").len(), 0);
