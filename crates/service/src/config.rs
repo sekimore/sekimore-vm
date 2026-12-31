@@ -34,6 +34,9 @@
 
 use std::path::{Path, PathBuf};
 
+use sekimore_vm_sync::names::fold;
+use sekimore_vm_sync::place::{under, within};
+
 /// The guest's control channel (vsock port).
 pub const CTL_PORT: u32 = sekimore_vm_proto::ctl::CTL_PORT;
 
@@ -176,7 +179,8 @@ impl Paths {
 
     /// Why `folder` cannot be shared with a zone, or None. What the zone writes would become what
     /// this program, or another one of the person's, believes or runs. Links are followed, also
-    /// where a part of the path is not there yet; letter case does not count.
+    /// where a part of the path is not there yet; letter case does not count, nor does it matter by
+    /// which path a folder is named.
     pub fn not_shareable(&self, folder: &Path) -> Option<String> {
         let f = real(folder);
         if self.user.as_ref().is_some_and(|u| within(&real(u), &f)) {
@@ -211,15 +215,9 @@ impl Paths {
             return Some("it contains the sekimore-vm program".into());
         }
         // keys, and the settings of shells and other programs
-        let user = folded(&real(self.user.as_ref()?));
-        let top = folded(&f)
-            .strip_prefix(&user)
-            .ok()?
-            .iter()
-            .next()?
-            .to_owned();
-        let top = top.to_string_lossy();
-        if top.starts_with('.') || ["library", "appdata"].contains(&&*top) {
+        let top = under(&f, &real(self.user.as_ref()?))?;
+        let top = fold(&top.first()?.to_string_lossy());
+        if top.starts_with('.') || ["library", "appdata"].contains(&top.as_str()) {
             return Some("programs keep keys and settings there".into());
         }
         None
@@ -365,15 +363,6 @@ fn real(p: &Path) -> PathBuf {
         rest.push(name);
         at = up;
     }
-}
-
-fn folded(p: &Path) -> PathBuf {
-    sekimore_vm_sync::names::fold(&p.to_string_lossy()).into()
-}
-
-/// Whether `p` is `dir` or in it.
-fn within(p: &Path, dir: &Path) -> bool {
-    folded(p).starts_with(folded(dir))
 }
 
 /// `p` relative to `home` for display, when it is inside it.
@@ -526,6 +515,32 @@ mod tests {
         // settings next to the folder do no harm
         p.settings = d.join("Home/work/config.toml");
         assert_eq!(p.not_shareable(&shop), None);
+    }
+
+    /// The person names the folder by another path than the settings and the program do.
+    #[test]
+    fn by_another_path_it_is_the_same_folder() {
+        let (d, p) = person();
+        let top = d.canonicalize().unwrap();
+        let Some(second) = sekimore_vm_sync::testdir::second_path(&top) else {
+            return;
+        };
+        std::fs::create_dir_all(&p.approvals).unwrap();
+        for (f, why) in [
+            ("", "home folder"),
+            ("Home", "home folder"),
+            ("Home/state", "sekimore-vm"),
+            ("Home/state/sekimore-vm/approvals", "sekimore-vm"),
+            ("Home/state/sekimore-vm/new", "sekimore-vm"),
+            ("Home/.ssh", "keys"),
+        ] {
+            let r = p.not_shareable(&second.join(f));
+            assert!(r.as_ref().is_some_and(|r| r.contains(why)), "{f}: {r:?}");
+        }
+        for up in second.ancestors().filter(|p| p.is_dir()) {
+            assert!(p.not_shareable(up).is_some(), "{}", up.display());
+        }
+        assert_eq!(p.not_shareable(&second.join("Home/work/shop")), None);
     }
 
     #[cfg(unix)]

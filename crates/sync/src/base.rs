@@ -314,7 +314,9 @@ impl Base {
 
     /// `host` has taken the place of the folder that this is of, which had files.
     pub fn is_replaced_by(&self, host: &str, at: &str) -> bool {
-        self.host != host && (self.at == at || self.at.is_empty()) && !self.map.is_empty()
+        // fresh: they are not compared yet, as while a question waits
+        let had = !self.map.is_empty() || self.fresh;
+        self.host != host && (self.at == at || self.at.is_empty()) && had
     }
 
     fn forget(&mut self, moved: bool) {
@@ -576,8 +578,11 @@ mod tests {
         std::fs::write(&f, format!("{{\"format\":1,\"tree\":\"t\"}}\n{line}\n")).unwrap();
         let (mut b, _) = Base::open(&f).unwrap();
         assert_eq!(b.map().len(), 1);
+        assert!(b.is_replaced_by("h", "/w"));
         b.of_host("h", "/w").unwrap();
         assert!(b.map().is_empty() && b.fresh && b.moved);
+        assert!(b.is_replaced_by("i", "/w"));
+        b.fresh = false;
         // and one that names it goes on
         b.set("a", k("1"), By::Host);
         b.save().unwrap();
@@ -586,6 +591,8 @@ mod tests {
         assert!(!b.is_replaced_by("h", "/w"));
         b.of_host("h", "/x").unwrap();
         assert_eq!((b.map().len(), b.tree.as_str()), (1, "t"));
+        let (b, _) = Base::open(&f).unwrap();
+        assert!(b.is_replaced_by("i", "/x") && !b.is_replaced_by("i", "/w"));
     }
 
     #[test]

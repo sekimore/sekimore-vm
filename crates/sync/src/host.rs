@@ -17,6 +17,7 @@ use crate::names::{
     collision_kind, collisions, path_problem, printable, split, Exclude, DEFAULT_EXCLUDE,
 };
 use crate::os::HAS_EXEC;
+use crate::place::within;
 use crate::tree::{Fail, Limits, Tree, CHUNK, CONFLICT};
 use crate::watch::Watch;
 use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, Remote, PROTOCOL};
@@ -468,11 +469,6 @@ fn is_empty(folder: &Path, exclude: &Exclude) -> io::Result<bool> {
     Ok(true)
 }
 
-fn inside(a: &Path, b: &Path) -> bool {
-    let f = |p: &Path| crate::names::fold(&p.to_string_lossy());
-    Path::new(&f(a)).starts_with(f(b))
-}
-
 impl Folder {
     /// `folder`: the person's. `state`: a directory of ours, for this pair alone.
     pub fn open(folder: &Path, state: &Path, opts: Options) -> io::Result<Folder> {
@@ -500,7 +496,7 @@ impl Folder {
             std::fs::create_dir_all(folder)?;
         }
         let folder = folder.canonicalize()?;
-        if inside(&state, &folder) || inside(&folder, &state) {
+        if within(&state, &folder) || within(&folder, &state) {
             return Err(bad(format!(
                 "{} and the sync's own {} overlap",
                 folder.display(),
