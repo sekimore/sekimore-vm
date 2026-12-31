@@ -213,6 +213,19 @@ start_image() {
   [ -z "$_e" ] || { echo "$_e"; return; }
   _e=$(prov_ex "$1" "systemd-run --quiet --collect --unit=sekivm-image bash $_dir/provision.sh" 20) || echo "systemd-run: $_e"
 }
+# not for a merge: only what is public gets into a row
+public() { "$PY" "$HERE/measure-names.py" public | cut -c1-1500; }
+measured() {
+  case " ${MEASURED:-} " in *" $1 "*) return ;; esac
+  MEASURED="${MEASURED:-} $1"
+  "$PY" "$HERE/measure-names.py" sum "$PROV/$1-names.txt" | public > "$R/names-mac-$1.txt"
+  prov_ex "$1" 'python3 /usr/local/lib/sekivm-names.py sum /root/names.txt' 60 | public > "$R/names-vm-$1.txt"
+  for _w in vm mac; do
+    while IFS= read -r _l; do row "measure.$1.$_w.${_l%%:*}" INFO "${_l#*: }"; done < "$R/names-$_w-$1.txt"
+  done
+  row "measure.$1.resolved" INFO "$(prov_ex "$1" 'journalctl -b -o short-iso --no-pager -u systemd-resolved | grep -iE "degraded|timeout|reset|grace" | cut -d" " -f1,4- | tail -n 6 | tr "\\n" ";"; echo; grep "^nameserver" /etc/resolv.conf | tr "\\n" ";"' 20 | public)"
+  row "measure.$1.gvproxy" INFO "$(grep -cE 'level=(warning|error)' "$PROV/$1-gvproxy.log") warnings and errors, the last: $(grep -E 'level=(warning|error)' "$PROV/$1-gvproxy.log" | tail -n 5 | tr '\n' ';' | public)"
+}
 # prov_step <vm>: one look at a provisioning VM; sets FAILED, or DONE_VMS when its image is done
 prov_step() {
   _vm=$1; d=$DISKS/$_vm
@@ -227,9 +240,8 @@ prov_step() {
     _g=$(prov_ex "$_vm" 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10) || return 0
     case $_g in
       ok*) row "$_vm.provision" PASS "${_secs}s: ${_g%%; waits:*}"
-        row "measure.$_vm.waits" INFO "over 1.5 s, UTC: ${_g#*; waits:}"
-        row "measure.$_vm.opening" INFO "not open yet on this Mac, UTC: $(sort "$PROV/$_vm-opening.txt" | uniq -c | tr -s ' ' | tr '\n' ';' | cut -c1-900)" ;;
-      FAIL*) row "$_vm.provision" FAIL "${_secs}s: $_g; $(prov_log "$_vm")"; FAILED=$_vm; return ;;
+        row "measure.$_vm.apt" INFO "$(echo "waits over 1.5 s, UTC: ${_g#*; waits:}" | public)" ;;
+      FAIL*) measured "$_vm"; row "$_vm.provision" FAIL "${_secs}s: $_g; $(prov_log "$_vm")"; FAILED=$_vm; return ;;
       *) return ;;
     esac
     eval "STAGE_$_vm=image ISTART_$_vm=$(date +%s)"
@@ -240,6 +252,7 @@ prov_step() {
   fi
   _g=$(prov_ex "$_vm" "cat $(image_done "$_vm") 2>/dev/null" 10) || return 0
   _secs=$(( $(date +%s) - _is ))
+  measured "$_vm"
   case $_g in
     ok*) ;;
     FAIL*)
@@ -288,6 +301,7 @@ if [ -n "$TODO" ]; then
     has "$DONE_VMS" "$vm" && continue
     [ "$vm" = "$FAILED" ] && continue
     eval "_st=\$STAGE_$vm"
+    measured "$vm"
     _why="not done in ${PROVISION_TIMEOUT}s"
     [ -n "$FAILED" ] && _why="stopped after $(( $(date +%s) - t0 ))s, not finished, because the $FAILED VM failed"
     row "$vm.$_st" FAIL "$_why; $(prov_ex "$vm" "tail -n 3 $(image_log "$vm") 2>/dev/null" 10) $(prov_log "$vm")"
