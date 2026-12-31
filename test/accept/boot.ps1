@@ -120,7 +120,7 @@ function Boot-Rows {
   $e = Push-Bytes (Join-Path $VmHome 'run\gw.sock') $Utf8.GetBytes("$unit`n") '/etc/systemd/system/sekivm-accept-modules.service'
   $r = Ex 'gw' 'systemctl enable sekivm-accept-modules.service && mv /usr/lib/modules /usr/lib/modules.away && sync && echo moved'
   if ($e -or $r.Out -notmatch 'moved$') { Row 'gw.boot.no-modules' 'FAIL' "could not move the modules away: $e $(Oneline $r.Out)"; return }
-  # openvmm empties the console's file at each start; so a line found later is this boot's
+  # each start empties the console's file; so a line found later is this boot's
   $com = Join-Path $VmHome 'log\gw-com1.log'; $said = 'sekivm: this disk has no modules'
   $old = Select-String -Path $com -Pattern $said -Quiet
   $t = Get-Date

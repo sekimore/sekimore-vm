@@ -229,6 +229,7 @@ impl Host for Fake {
             nat_dir: "net".into(),
             api: format!("{vm}-vmm.sock").into(),
             console: format!("{vm}.log").into(),
+            console_sock: format!("{vm}-com1.sock").into(),
         }
     }
     fn start_vm(&self, _: &Verified, spec: &VmSpec, _: Option<Direct>) -> Result<Proc, String> {

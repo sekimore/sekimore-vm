@@ -68,6 +68,8 @@ WA="python3 $GUEST/wire-attack.py"   # in the gw VM; the zone's side is zone.sh 
 . "$HERE/lib.sh"
 # shellcheck source=SCRIPTDIR/boot.sh
 . "$HERE/boot.sh"
+# shellcheck source=SCRIPTDIR/console.sh
+. "$HERE/console.sh"
 # shellcheck source=SCRIPTDIR/enter.sh
 . "$HERE/enter.sh"
 # shellcheck source=SCRIPTDIR/sync.sh
@@ -77,12 +79,8 @@ WA="python3 $GUEST/wire-attack.py"   # in the gw VM; the zone's side is zone.sh 
 # shellcheck source=SCRIPTDIR/by-hand.sh
 . "$HERE/by-hand.sh"
 
-now() { "$PY" -c 'import time; print("%.3f" % time.time())'; }
-calc() { awk "BEGIN { printf \"%.${2:-1}f\", $1 }"; }
-holds() { awk "BEGIN { exit !($1) }"; }
 num() { case $1 in ''|*[!0-9.]*|*.*.*) return 1 ;; esac; }
 median() { printf '%s\n' "$@" | sort -n | awk '{ v[NR] = $1 } END { if (NR == 0) print 0; else if (NR % 2) print v[(NR + 1) / 2]; else print (v[NR / 2] + v[NR / 2 + 1]) / 2 }'; }
-oneline() { tr -d '\r' | tr '\n' ',' | sed 's/,$//; s/,/, /g'; }
 verdict_of() { if [ "$1" = 0 ]; then echo PASS; else echo FAIL; fi; }
 
 # push_file <socket> <file> <path in the guest> <mode>: base64, in pieces; prints the error
@@ -334,7 +332,7 @@ for vm in $VMS; do
   if [ "$(vm_get "$vm" state)" = running ] && [ "$(vm_get "$vm" ctl)" = True ]; then
     row "$vm.start" PASS "running (pid $(vm_get "$vm" pid)), control channel answers; up took ${UP_SECS}s"; _n=$((_n + 1))
   else
-    row "$vm.start" FAIL "$(vm_get "$vm" state) $(vm_get "$vm" error); up: $_r; serial: $(tail_of "$VMHOME/log/$vm-com1.log")"
+    row "$vm.start" FAIL "$(vm_get "$vm" state) $(vm_get "$vm" error); up: $_r; serial: $(con_tail "$vm")"
   fi
 done
 [ $_n = 2 ] || die "the VMs did not both come up"
@@ -548,6 +546,7 @@ sync_rows
 . "$HERE/sign.sh"
 
 deny_rows
+console_rows
 # the gw VM's connections leave as this Mac's own do (Issue #175); with a VPN: test/vpn
 _w=$("$PY" "$HERE/../vpn/way_out.py" --row "$ALLOW" 2>&1); [[ $_w == ok* ]]
 row gw.way-out "$(verdict_of $?)" "$_w"
