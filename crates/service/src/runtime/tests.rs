@@ -4,6 +4,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
+use sekimore_vm_proto::enter::{Ask, ToHost};
+use sekimore_vm_proto::files::Set;
 use sekimore_vm_vmm::boot::Direct;
 
 #[derive(Default)]
@@ -13,6 +15,12 @@ struct ProcState {
     killed: bool,
     /// The process exits when asked to quit.
     exits_on_quit: bool,
+    /// A process of its tree is still there after a kill.
+    stays: bool,
+    /// Its worker had to be ended.
+    note: Option<String>,
+    /// The VMM has ended, its worker has not.
+    ending: bool,
 }
 
 struct FakeProc {
@@ -31,6 +39,9 @@ impl sekimore_vm_vmm::VmProcess for FakeProc {
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
         Ok(self.st.lock().unwrap().exited)
     }
+    fn ending(&self) -> bool {
+        self.st.lock().unwrap().ending
+    }
     fn quit(&mut self) -> io::Result<()> {
         let mut s = self.st.lock().unwrap();
         s.quit = true;
@@ -42,8 +53,14 @@ impl sekimore_vm_vmm::VmProcess for FakeProc {
     fn kill(&mut self) -> io::Result<()> {
         let mut s = self.st.lock().unwrap();
         s.killed = true;
+        if s.stays {
+            return Err(io::Error::other("not gone after 15 s: process 7"));
+        }
         s.exited.get_or_insert(1);
         Ok(())
+    }
+    fn note(&self) -> Option<String> {
+        self.st.lock().unwrap().note.clone()
     }
 }
 
@@ -111,6 +128,11 @@ struct World {
     /// what ready.sh in the zone VM prints
     ready: Option<Result<(String, i32), String>>,
     space: Option<String>,
+    /// what the gateway answers for a zone's bundle: the code and the body
+    bundles: std::collections::HashMap<&'static str, (u16, String)>,
+    /// what the agent in the zone VM was handed, and what it answers
+    handed: Vec<Set>,
+    refuses: Option<&'static str>,
 }
 
 fn sizes_of(memory: u64) -> ZoneSizes {
@@ -238,6 +260,35 @@ impl Host for Fake {
         };
         Ok(Box::new(FakeRelay(late, st, zone_off)))
     }
+    fn exec_long(
+        &self,
+        vm: &str,
+        cmd: &str,
+        t: Duration,
+        max: usize,
+    ) -> Result<(String, i32), String> {
+        assert_eq!(cmd.contains("/bundle"), max > crate::host::EXEC_OUTPUT_MAX);
+        self.exec(vm, cmd, t)
+    }
+    /// The agent in the zone VM, for one request.
+    fn open(&self, vm: &str) -> Result<crate::sock::Stream, String> {
+        assert_eq!(vm, "zone");
+        let (host, mut guest) = crate::sock::Stream::pair().unwrap();
+        let world = self.0.clone();
+        std::thread::spawn(move || {
+            std::io::Read::read_exact(&mut guest, &mut [0; 4]).unwrap();
+            let Ok(Ask::Files(set)) = Ask::read_after_magic(&mut guest) else {
+                panic!("not a set")
+            };
+            let mut w = world.lock().unwrap();
+            w.handed.push(set);
+            let said = w
+                .refuses
+                .map_or(ToHost::Exit(0), |e| ToHost::Failed(e.into()));
+            said.write(&mut guest).unwrap();
+        });
+        Ok(host)
+    }
     fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
         let mut w = self.0.lock().unwrap();
         if cmd.contains("SEKIVM_READY") {
@@ -248,6 +299,15 @@ impl Host for Fake {
             let head = cmd.lines().nth(1).unwrap().to_string();
             w.calls.push(format!("sizes {vm} {head}"));
             return Ok(w.sizes_out.clone());
+        }
+        if cmd.contains("mktemp -d /run/sekivm-api.") {
+            return Ok(("/run/sekivm-api.x1\n".into(), 0));
+        }
+        if let Some(at) = cmd.find("/v1/tenants/") {
+            assert_eq!(vm, "gw");
+            let zone = cmd[at..].split('/').nth(3).unwrap();
+            let (code, body) = w.bundles[zone].clone();
+            return Ok((format!("{code}\n{body}"), 0));
         }
         w.calls.push(format!("exec {vm} {cmd}"));
         let alive = w
@@ -325,6 +385,7 @@ fn fast() -> Timing {
         ctl: Duration::from_millis(200),
         poweroff: Duration::from_millis(50),
         quit: Duration::from_millis(50),
+        ending: Duration::from_secs(2),
         poll: Duration::from_millis(1),
         probe: Duration::from_millis(1),
         wires: Duration::from_millis(100),
@@ -590,6 +651,139 @@ fn restart_boots_the_gw_vm_again_and_leaves_the_zone_and_the_relays() {
         !c.iter()
             .any(|x| x == "clean" || x == "start zone" || x.starts_with("relay") || x == "verify"),
         "{c:?}"
+    );
+}
+
+/// The zone VM does not power off, not quit, and is still there after the kill.
+fn a_zone_that_stays(f: &Fake) {
+    let mut w = f.w();
+    w.poweroff_works = false;
+    drop(w);
+    let p = f.proc("zone");
+    let mut p = p.lock().unwrap();
+    p.exits_on_quit = false;
+    p.stays = true;
+}
+
+fn vm(st: &Status, name: &str) -> (VmState, String) {
+    let v = st.vms.iter().find(|v| v.name == name).unwrap();
+    (v.state, v.error.clone().unwrap_or_default())
+}
+
+#[test]
+fn a_vmm_that_does_not_end_fails_down_and_up_and_the_daemon_stays() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    a_zone_that_stays(&f);
+    let said = |r: Result<Status, ApiError>, what: &str| {
+        let e = r.unwrap_err();
+        assert!(
+            matches!(&e, ApiError::Failed(m) if m.contains(what) && m.contains("zone: not gone after 15 s: process 7")),
+            "{e:?}"
+        );
+    };
+    said(svc.down(), "not all is down");
+    assert!(!svc.exit_requested());
+    let (state, e) = vm(&svc.status(), "zone");
+    assert_eq!(state, VmState::Failed);
+    assert!(e.contains("process 7"), "{e}");
+    assert_eq!(vm(&svc.status(), "gw").0, VmState::Stopped);
+
+    // nothing starts beside it
+    let before = f.calls().len();
+    said(svc.up(), "nothing was started");
+    assert!(!f.calls()[before..].iter().any(|c| c.starts_with("start")));
+
+    // once it is gone, down is down
+    f.proc("zone").lock().unwrap().stays = false;
+    svc.down().unwrap();
+    assert!(svc.exit_requested());
+}
+
+#[test]
+fn a_restart_does_not_start_beside_a_vmm_that_does_not_end() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    a_zone_that_stays(&f);
+    let before = f.calls().len();
+    let e = svc.restart("zone").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("process 7")),
+        "{e:?}"
+    );
+    assert!(!f.calls()[before..].iter().any(|c| c.starts_with("start")));
+    assert_eq!(vm(&svc.status(), "zone").0, VmState::Failed);
+    assert_eq!(vm(&svc.status(), "gw").0, VmState::Running);
+}
+
+#[test]
+fn a_worker_that_had_to_be_ended_is_told_by_down() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("zone").lock().unwrap().note = Some("its own process was stopped".into());
+    let st = svc.down().unwrap();
+    assert_eq!(
+        vm(&st, "zone"),
+        (VmState::Stopped, "its own process was stopped".into())
+    );
+    assert_eq!(vm(&st, "gw").1, "");
+}
+
+#[test]
+fn a_worker_that_had_to_be_ended_is_told_by_restart() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("gw").lock().unwrap().note = Some("its own process was stopped".into());
+    let (state, e) = vm(&svc.restart("gw").unwrap(), "gw");
+    assert_eq!(state, VmState::Running);
+    assert_eq!(e, "before the restart: its own process was stopped");
+}
+
+#[test]
+fn up_waits_for_a_vm_that_is_ending_and_starts_it() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    // the guest powered off: openvmm.exe has ended, its worker takes a moment
+    let old = f.proc("zone");
+    old.lock().unwrap().ending = true;
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let mut p = old.lock().unwrap();
+        p.exited = Some(0);
+        p.ending = false;
+        p.note = Some("its own process was stopped".into());
+    });
+    let before = f.calls().len();
+    let st = svc.up().unwrap();
+    ends.join().unwrap();
+    assert_eq!(
+        vm(&st, "zone"),
+        (
+            VmState::Running,
+            "before this start: its own process was stopped".into()
+        )
+    );
+    assert_eq!(vm(&svc.status(), "zone").1, "", "not in the next status");
+    assert!(f.calls()[before..].iter().any(|c| c.starts_with("start")));
+    assert!(f.proc("zone").lock().unwrap().exited.is_none());
+}
+
+#[test]
+fn a_vm_that_goes_on_ending_is_not_said_to_run() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    a_zone_that_stays(&f);
+    f.proc("zone").lock().unwrap().ending = true;
+    let e = svc.up().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("nothing was started") && m.contains("process 7")),
+        "{e:?}"
     );
 }
 
@@ -975,7 +1169,7 @@ fn ready_waits_for_the_containers_and_keeps_the_vms_when_one_is_late() {
     // up itself does not wait: the rules come first
     assert!(svc.up().unwrap().not_ready.is_empty());
     assert!(!f.calls().iter().any(|c| c == "ready zone"));
-    let st = svc.ready();
+    let st = svc.ready(Wait::default());
     assert!(all(&st, VmState::Running));
     assert_eq!(st.not_ready, ["trusted is not up: starting (RUNNING)"]);
     let calls = f.calls();
@@ -984,13 +1178,13 @@ fn ready_waits_for_the_containers_and_keeps_the_vms_when_one_is_late() {
     assert!(sizes < ready, "{calls:?}");
     // asked again, it looks again
     f.w().ready = None;
-    assert!(svc.ready().not_ready.is_empty());
+    assert!(svc.ready(Wait::default()).not_ready.is_empty());
     let calls = f.calls();
     assert_eq!(calls.iter().filter(|c| *c == "ready zone").count(), 2);
     assert_eq!(calls.iter().filter(|c| *c == "start zone").count(), 1);
     // no answer is not "ready"
     f.w().ready = Some(Err("timed out".into()));
-    let st = svc.ready();
+    let st = svc.ready(Wait::default());
     assert_eq!(st.not_ready, ["the containers were not asked: timed out"]);
     assert!(all(&svc.status(), VmState::Running));
 }
@@ -1006,7 +1200,7 @@ fn wires_and_ready_wait_for_both_ends_of_both_wires() {
     *late.lock().unwrap() = usize::MAX;
     assert!(svc.restart("gw").unwrap().not_ready.is_empty());
     *late.lock().unwrap() = 5;
-    let st = svc.wires();
+    let st = svc.wires(Wait::default());
     assert!(st.not_ready.is_empty(), "{:?}", st.not_ready);
     assert!(st.wires.iter().all(|w| w.linked()));
     // one that does not come is said, and the VMs stay
@@ -1016,8 +1210,14 @@ fn wires_and_ready_wait_for_both_ends_of_both_wires() {
         assert!(all(st, VmState::Running));
     };
     *late.lock().unwrap() = usize::MAX;
-    says(&svc.wires(), "the gw VM is not connected to it");
-    says(&svc.ready(), "the gw VM is not connected to it");
+    says(
+        &svc.wires(Wait::default()),
+        "the gw VM is not connected to it",
+    );
+    says(
+        &svc.ready(Wait::default()),
+        "the gw VM is not connected to it",
+    );
     // and `up` starts and stops nothing for it: the work in the containers goes on
     let n = f.calls().len();
     assert!(all(&svc.up().unwrap(), VmState::Running));
@@ -1030,9 +1230,17 @@ fn wires_and_ready_wait_for_both_ends_of_both_wires() {
     for p in ["gw", "zone", "relay-a", "relay-b"] {
         assert!(f.proc(p).lock().unwrap().exited.is_none(), "{p}");
     }
+    // closed zones have no network, and the gateway's end does not come: the rest is waited for
+    let closed = Wait { closed: true };
+    assert!(svc.wires(closed).not_ready.is_empty());
+    assert!(svc.ready(closed).not_ready.is_empty());
     *late.lock().unwrap() = 0;
     *zone_off.lock().unwrap() = true;
-    says(&svc.wires(), "the zone VM is not connected to it");
+    says(
+        &svc.wires(Wait::default()),
+        "the zone VM is not connected to it",
+    );
+    says(&svc.wires(closed), "the zone VM is not connected to it");
 }
 
 #[test]
@@ -1053,7 +1261,7 @@ fn nothing_is_waited_for_without_a_relay_or_a_vm() {
         svc.up().unwrap();
         f.proc(dies).lock().unwrap().exited = Some(1);
         let t = Instant::now();
-        assert_eq!(svc.wires().not_ready, [want]);
+        assert_eq!(svc.wires(Wait::default()).not_ready, [want]);
         assert!(t.elapsed() < Duration::from_secs(20));
     }
 }
@@ -1091,4 +1299,91 @@ fn the_status_names_a_newer_kernel_when_the_guest_knows_one() {
             (&None, None)
         );
     }
+}
+
+/// Each zone is handed what the gateway has for it and never the other's; one that cannot get its
+/// files does not keep the other from them.
+#[test]
+fn the_gateways_files_go_to_the_zone_they_are_for() {
+    let bundle = |name: &str, byte: &str| {
+        // larger than any other answer may be
+        let content = byte.repeat(4 << 20);
+        let file =
+            serde_json::json!({"path": "sekimore", "mode": "0555", "content_base64": content});
+        let program = serde_json::json!({"path": "sekimore", "arch": "amd64", "version": "1"});
+        serde_json::json!({"format": 1, "name": name, "folder": "/opt/sekimore/gateway", "files": [file], "env": [], "program": program}).to_string()
+    };
+    let f = Fake::new(|w| {
+        w.bundles.insert("sandbox", (200, bundle("sandbox", "A")));
+        w.bundles.insert("trusted", (200, bundle("trusted", "B")));
+    });
+    let s = Service::new(f.clone(), fast());
+    let of = |v: &[ZoneFiles]| -> Vec<(String, usize, Option<String>)> {
+        v.iter()
+            .map(|z| (z.zone.clone(), z.files, z.error.clone()))
+            .collect()
+    };
+    // nothing runs
+    let got = of(&Api::bundles(&s, &Bundles { approved: true }).unwrap());
+    assert!(
+        got.iter().all(|z| z.2.as_ref().unwrap().contains("run up")),
+        "{got:?}"
+    );
+    s.up().unwrap();
+    let ok = |z: &str, n| (z.to_string(), n, None);
+    assert_eq!(
+        of(&Api::bundles(&s, &Bundles { approved: true }).unwrap()),
+        [ok("sandbox", 1), ok("trusted", 1)]
+    );
+    {
+        let w = f.w();
+        let first: Vec<_> = w
+            .handed
+            .iter()
+            .map(|h| (h.zone.as_str(), h.files[0].bytes[0]))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_iter()
+            .collect();
+        assert_eq!(first, [("sandbox", 0), ("trusted", 0x04)]);
+    }
+    // the other's bundle, and a zone without rules
+    f.w().handed.clear();
+    f.w()
+        .bundles
+        .insert("sandbox", (200, bundle("trusted", "B")));
+    f.w().bundles.insert("trusted", (404, "{}".into()));
+    let got = of(&Api::bundles(&s, &Bundles { approved: true }).unwrap());
+    assert!(
+        got[0].2.as_ref().unwrap().contains("another zone"),
+        "{got:?}"
+    );
+    // its rules are approved: that it has none is no success, and its old files go all the same
+    assert_eq!(got[1].2.as_deref(), Some("the gateway has no rules for it"));
+    assert_eq!(f.w().handed.len(), 1);
+    assert!(f.w().handed[0].files.is_empty());
+    // nothing is approved: a gateway that has files all the same is not asked for them
+    f.w().handed.clear();
+    f.w()
+        .bundles
+        .insert("trusted", (200, bundle("trusted", "B")));
+    let got = of(&Api::bundles(&s, &Bundles { approved: false }).unwrap());
+    assert_eq!(got, [ok("sandbox", 0), ok("trusted", 0)]);
+    assert_eq!(f.w().handed.len(), 2);
+    assert!(f
+        .w()
+        .handed
+        .iter()
+        .all(|h| *h == crate::bundle::none(h.zone)));
+    f.w().bundles.insert("trusted", (404, "{}".into()));
+    // what it says ends up in a terminal
+    f.w()
+        .bundles
+        .insert("sandbox", (500, "a\u{1b}[2J\nb".into()));
+    f.w().refuses = Some("no\u{1b}[2J room");
+    let got = of(&Api::bundles(&s, &Bundles { approved: true }).unwrap());
+    assert_eq!(
+        got[0].2.as_deref(),
+        Some("the gateway answered 500: a[2J b")
+    );
+    assert_eq!(got[1].2.as_deref(), Some("no[2J room"));
 }

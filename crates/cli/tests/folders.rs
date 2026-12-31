@@ -21,6 +21,10 @@ use sekimore_vm_service::runtime::{Api, ApiError};
 use sekimore_vm_sync::host::Options;
 use sekimore_vm_sync::testdir::TestDir;
 
+// for the rows below: a program of its own, too, for the acceptance on Windows and macOS
+#[path = "live_sync.rs"]
+mod live_sync;
+
 struct Daemon(Folders);
 
 impl Api for Daemon {
@@ -38,7 +42,7 @@ impl Api for Daemon {
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn down(&self) -> Result<Status, ApiError> {
@@ -337,6 +341,21 @@ fn what_must_not_be_shared_is_refused() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(h.read("zone/id"), "");
 
+    // the folder before ".." is made by nobody, and so leads nowhere
+    std::fs::remove_file(h.d.join("u/link")).unwrap();
+    for f in [".ssh", "state/approvals"] {
+        h.write(
+            "u/.config/sekimore-vm/config.toml",
+            &format!("[projects.shop.folders.work]\nhost = '~/nothing/../{f}'\n"),
+        );
+        h.daemon.as_ref().unwrap().0.start();
+        let s = h.until("a folder that is not there");
+        assert!(s.contains("refused"), "{s}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h.d.join("u/nothing").exists());
+        assert_eq!(h.read("zone/id"), "");
+    }
+
     // a slip in the file is shown, and what runs goes on
     assert_eq!(h.cli(&["config", "shop.folders.work", "work"]).0, 0);
     h.until("shop.work  synced\n");
@@ -367,4 +386,45 @@ fn an_image_without_the_sync_says_so() {
         "{s}"
     );
     assert!(!s.contains('\u{1b}'));
+}
+
+/// The acceptance rows themselves (live_sync.rs), so that a mistake in them shows before a real VM
+/// is up: `exec` is a shell in the folder that stands for /work.
+#[test]
+fn the_acceptance_rows_pass_here() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Home::new();
+    // the settings lie next to the state, as in the acceptance
+    let env = [
+        ("HOME", h.d.join("u")),
+        ("SEKIMORE_VM_HOME", h.d.join("accept/state")),
+        ("SEKIMORE_VM_CONFIG", h.d.join("accept/settings.toml")),
+    ];
+    std::fs::create_dir_all(h.d.join("accept/state/api")).unwrap();
+    h.paths =
+        Paths::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())).unwrap();
+    h.up();
+    let exe = h.d.join("sekimore-vm");
+    let text = format!(
+        "#!/bin/sh\n[ \"$1\" = exec ] || exec {} \"$@\"\nshift 3; cd {} && exec \"$@\"\n",
+        env!("CARGO_BIN_EXE_sekimore-vm"),
+        h.d.join("zone").display()
+    );
+    std::fs::write(&exe, text).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = Command::new(std::env::current_exe().unwrap())
+        .args(["live_sync::rows", "--exact", "--ignored", "--nocapture"])
+        .envs(env)
+        .env("SEKIMORE_VM_EXE", &exe)
+        .env("SVM_SYNC_FILES", "500")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    println!("{out}");
+    let rows: Vec<_> = out.lines().filter(|l| l.starts_with("ROW ")).collect();
+    assert_eq!(rows.len(), 8);
+    let bad = rows.iter().filter(|l| !l.contains(" PASS "));
+    assert_eq!(bad.count(), 0);
+    // nothing is left behind
+    assert_eq!(std::fs::read_dir(h.d.join("u")).unwrap().count(), 2);
 }

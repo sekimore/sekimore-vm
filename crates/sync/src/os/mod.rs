@@ -7,11 +7,11 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{sync_disk, sync_file, Dir, HAS_EXEC};
+pub use unix::{number, sync_disk, sync_file, try_lock, unlock, Dir, HAS_EXEC};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{sync_disk, sync_file, Dir, HAS_EXEC};
+pub use windows::{number, sync_disk, sync_file, try_lock, unlock, Dir, HAS_EXEC};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -58,7 +58,7 @@ fn part(name: &str) -> std::io::Result<&str> {
         || name.contains(['/', '\0'])
         || cfg!(windows) && name.contains(['\\', ':'])
     {
-        return Err(std::io::ErrorKind::InvalidFilename.into());
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
     Ok(name)
 }

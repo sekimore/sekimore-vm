@@ -46,7 +46,7 @@ impl Api for Vm {
     fn secrets(&self) -> Option<&Secrets> {
         Some(&self.1)
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn up(&self) -> Result<Status, ApiError> {
@@ -60,11 +60,12 @@ impl Api for Vm {
         let cfg = Config {
             incus: "incus".into(),
             control: "/nonexistent".into(),
-            env: "/nonexistent".into(),
             build: "/nonexistent".into(),
-            sync: Vec::new(),
+            files: "/nonexistent".into(),
+            hook: "/nonexistent".into(),
             signing: None,
             api: Some(self.0.clone()),
+            sync: Vec::new(),
         };
         std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));
         Ok(host)

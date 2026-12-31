@@ -16,7 +16,7 @@
 //! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
-//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
@@ -33,8 +33,8 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_READY, PATH_RESTART_GW, PATH_STATUS,
-    PATH_UP, PATH_WIRES,
+    ErrorBody, Status, VmState, VmStatus, Wait, PATH_DOWN, PATH_READY, PATH_RESTART_GW,
+    PATH_STATUS, PATH_UP, PATH_WIRES,
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
@@ -52,7 +52,7 @@ mod tty;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
        sekimore-vm approve [<project>] --withdraw
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
        sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid> --kernel-sha256 <hex> --initrd-sha256 <hex>";
@@ -174,7 +174,7 @@ fn main() -> ExitCode {
 
 /// The approved rules again. What they newly let git sign is said at once, not after a wait that a
 /// person may interrupt; and not into the JSON.
-fn rules_again(paths: &Paths, o: &Opts) -> Result<(), String> {
+fn rules_again(paths: &Paths, o: &Opts) -> Result<Option<String>, String> {
     approve::again(paths, |l| {
         if o.json {
             eprintln!("{l}")
@@ -215,12 +215,17 @@ fn rules_then_wait(
     o: &Opts,
 ) -> (ExitCode, Status) {
     let rules = rules_again(paths, o);
+    let wait = Wait {
+        closed: rules.is_ok() && approve::closed(paths),
+    };
+    let body = serde_json::to_vec(&wait).unwrap_or_default();
     // the daemon's limits: 20s for the wires, 180s for the containers
-    let (st, late) = match call(paths, "POST", path, Duration::from_secs(220)) {
-        Ok(Some(st)) => (st, None),
+    let (st, late) = match call_with(paths, "POST", path, &body, Duration::from_secs(220)) {
+        Ok(Some(now)) => (with_told_once(now, &st), None),
         Ok(None) => (st, Some("the daemon went away".to_string())),
         Err(e) => (st, Some(e)),
     };
+    let rules = approve::files(paths, rules);
     print(&st, Some(&approve::look(paths, Some(&st))), o);
     let mut code = match rules {
         Ok(()) => ExitCode::SUCCESS,
@@ -233,6 +238,17 @@ fn rules_then_wait(
         );
     }
     (code, st)
+}
+
+/// `now`, with what the answer before it said of a VM's last end: the daemon tells that once.
+fn with_told_once(mut now: Status, before: &Status) -> Status {
+    for v in &mut now.vms {
+        if v.error.is_none() {
+            let b = before.vms.iter().find(|b| b.name == v.name);
+            v.error = b.and_then(|b| b.error.clone());
+        }
+    }
+    now
 }
 
 /// What `up` does unless [`all_run`]; then it only waits.
@@ -293,7 +309,17 @@ fn call(
     path: &str,
     timeout: Duration,
 ) -> Result<Option<Status>, String> {
-    let (code, body) = match daemon::request(paths, method, path, b"", timeout) {
+    call_with(paths, method, path, b"", timeout)
+}
+
+fn call_with(
+    paths: &Paths,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Option<Status>, String> {
+    let (code, body) = match daemon::request(paths, method, path, body, timeout) {
         Ok(r) => r,
         Err(e)
             if matches!(
@@ -362,9 +388,9 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
             return fail("up", e);
         }
     }
-    // the boot waits up to 300s for the control channels, 240s for the sizes; a failed one adds the
-    // shutdown
-    match call(paths, "POST", PATH_UP, Duration::from_secs(660)) {
+    // up to 40s for a VM that is ending; the boot waits up to 300s for the control channels, 240s
+    // for the sizes; a failed one adds the shutdown
+    match call(paths, "POST", PATH_UP, Duration::from_secs(700)) {
         Ok(Some(st)) => {
             let (code, st) = rules_then_wait("up", paths, st, PATH_READY, o);
             if st.not_ready.is_empty() {
@@ -397,8 +423,9 @@ fn status(paths: &Paths, o: &Opts) -> ExitCode {
 }
 
 fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {
-    // a poweroff (up to 60s), then a boot (up to 300s for the control channel)
-    match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(420)) {
+    // a poweroff (up to 60s; by force and until the disk is free, 60s more), then a boot (up to
+    // 300s for the control channel)
+    match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(450)) {
         Ok(Some(st)) => {
             let (code, st) = rules_then_wait("restart", paths, st, PATH_WIRES, o);
             if st.not_ready.is_empty() {

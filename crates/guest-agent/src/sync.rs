@@ -28,7 +28,9 @@ pub fn command() -> Vec<String> {
         "NoNewPrivileges=yes",
         "RestrictSUIDSGID=yes",
         "PrivateNetwork=yes",
-        "RestrictAddressFamilies=none",
+        // systemd-run cannot pass on "none"; there is no socket to reach in what it sees. Not vsock,
+        // which no network namespace holds back
+        "RestrictAddressFamilies=AF_UNIX",
         "PrivateDevices=yes",
         "ProtectProc=invisible",
         "ProtectKernelTunables=yes",
@@ -70,7 +72,7 @@ pub fn run(conn: &UnixStream, command: &[String]) {
             .spawn()
     });
     match child {
-        // it says nothing before the host has, and the host waits for this
+        // it writes nothing before the host has, and the host waits for this
         Some(Ok(mut c)) => {
             let _ = ToHost::Started.write(&mut &*conn);
             match c.wait() {

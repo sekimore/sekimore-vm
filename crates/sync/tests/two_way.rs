@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -1335,12 +1336,28 @@ fn the_agent_ends_after_a_host_that_left_without_a_word() {
 }
 
 /// What arrived and is deleted or renamed at once was in no listing of its side: that it is gone is
-/// no change there. It is one all the same, and nobody is told "synced" meanwhile.
+/// no change there. It is one all the same, and nobody is told "synced" meanwhile. macOS tells of a
+/// change up to a tenth of a second later, and so long the status may still say "synced". Nor does
+/// it tell a process of its own changes: another one makes them there. In all of this time nobody
+/// looks at everything, so it is the notice that is seen here.
 #[test]
 fn what_goes_as_soon_as_it_arrived_is_gone() {
     let keep: Vec<String> = (0..60).map(|i| format!("keep/{i}")).collect(); // no question
     let keep: Vec<(&str, &str)> = keep.iter().map(|k| (k.as_str(), "0")).collect();
-    let p = Pair::synced(opts(), &keep);
+    let late = Duration::from_secs(60);
+    let p = Pair::synced(
+        Options {
+            poll: late,
+            ..opts()
+        },
+        &keep,
+    );
+    let mac = cfg!(target_os = "macos");
+    let sh = |script: &str, a: &Path, b: &Path| {
+        let mut c = std::process::Command::new("/bin/sh");
+        let c = c.args(["-c", script, "sh"]).arg(a).arg(b);
+        assert!(c.status().unwrap().success(), "{script}");
+    };
     let mut round = 0;
     for (from, to) in [("host", "vm"), ("vm", "host")] {
         for said in [false, true] {
@@ -1353,7 +1370,12 @@ fn what_goes_as_soon_as_it_arrived_is_gone() {
                 round += 1;
                 let what = format!("{how} on the {to}, {said}");
                 let (d, f) = (format!("new{round}"), format!("new{round}/f"));
-                p.write(from, &f, "1");
+                if mac {
+                    let write = "mkdir \"$1\" && printf 1 > \"$2\"";
+                    sh(write, &p.path(from, &d), &p.path(from, &f));
+                } else {
+                    p.write(from, &f, "1");
+                }
                 p.until(&what, |_| p.path(to, &f).exists());
                 // at once, or as soon as the folder says that it is done
                 if said {
@@ -1369,8 +1391,17 @@ fn what_goes_as_soon_as_it_arrived_is_gone() {
                     "delete a folder" => fs::remove_dir_all(&at),
                     _ => fs::rename(&at, p.path(to, &away)),
                 };
+                let began = Instant::now();
+                if mac {
+                    let script = match how.starts_with("delete") {
+                        true => "rm -r \"$1\"",
+                        false => "mv \"$1\" \"$2\"",
+                    };
+                    sh(script, &at, &p.path(to, &away));
+                    p.until(&what, |_| !p.path(from, &f).exists());
+                }
                 // Windows: it may be in use for a moment
-                while change().is_err() && at.exists() {
+                while !mac && change().is_err() && at.exists() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 // the first "synced" is already true
@@ -1383,6 +1414,10 @@ fn what_goes_as_soon_as_it_arrived_is_gone() {
                     "{what}: synced, and it is there"
                 );
                 p.settle();
+                assert!(
+                    began.elapsed() < late / 2,
+                    "{what}: found by a look at everything"
+                );
                 p.same();
                 assert!(!at.exists(), "{what}: it came back");
                 assert_eq!(p.path(from, &away).exists(), how.starts_with("rename"));

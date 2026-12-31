@@ -16,7 +16,8 @@ use crate::model::{adopt_exec, decide, Key, Rec, RecKind, Sha, Verdict};
 use crate::names::{
     collision_kind, collisions, path_problem, printable, split, Exclude, DEFAULT_EXCLUDE,
 };
-use crate::os::HAS_EXEC;
+use crate::os::{self, HAS_EXEC};
+use crate::place::within;
 use crate::tree::{Fail, Limits, Tree, CHUNK, CONFLICT};
 use crate::watch::Watch;
 use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, Remote, PROTOCOL};
@@ -443,7 +444,7 @@ struct Locked(File);
 
 impl Drop for Locked {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = os::unlock(&self.0);
     }
 }
 
@@ -468,11 +469,6 @@ fn is_empty(folder: &Path, exclude: &Exclude) -> io::Result<bool> {
     Ok(true)
 }
 
-fn inside(a: &Path, b: &Path) -> bool {
-    let f = |p: &Path| crate::names::fold(&p.to_string_lossy());
-    Path::new(&f(a)).starts_with(f(b))
-}
-
 impl Folder {
     /// `folder`: the person's. `state`: a directory of ours, for this pair alone.
     pub fn open(folder: &Path, state: &Path, opts: Options) -> io::Result<Folder> {
@@ -480,7 +476,7 @@ impl Folder {
         private_dir(state)?;
         let state = state.canonicalize()?;
         let lock = File::create(state.join("lock"))?;
-        if lock.try_lock().is_err() {
+        if !os::try_lock(&lock)? {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "another process syncs this folder",
@@ -500,7 +496,7 @@ impl Folder {
             std::fs::create_dir_all(folder)?;
         }
         let folder = folder.canonicalize()?;
-        if inside(&state, &folder) || inside(&folder, &state) {
+        if within(&state, &folder) || within(&folder, &state) {
             return Err(bad(format!(
                 "{} and the sync's own {} overlap",
                 folder.display(),
@@ -567,6 +563,11 @@ impl Folder {
             placed: HashSet::new(),
             broken: None,
         })
+    }
+
+    /// The person's folder, with links followed.
+    pub fn path(&self) -> &Path {
+        &self.folder
     }
 
     pub fn handle(&self) -> Handle {

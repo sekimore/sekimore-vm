@@ -80,6 +80,18 @@ pub fn main(cmd: &str, args: &[String]) -> ExitCode {
     })
 }
 
+/// A shell with nothing to run: without a terminal it prints no prompt and waits for its stdin.
+fn shell_alone(command: &[String]) -> bool {
+    let Some((program, args)) = command.split_first() else {
+        return false;
+    };
+    let name = program.rsplit('/').next().unwrap_or_default();
+    ["sh", "bash", "zsh", "dash", "fish"].contains(&name)
+        && args
+            .iter()
+            .all(|a| matches!(a.as_str(), "-l" | "-i" | "-li" | "-il" | "--login"))
+}
+
 fn run(paths: &Paths, shell: bool, a: Args) -> Result<ExitCode, String> {
     let tty = if shell {
         let size = tty::size().filter(|_| tty::is_terminal());
@@ -92,6 +104,7 @@ fn run(paths: &Paths, shell: bool, a: Args) -> Result<ExitCode, String> {
     } else {
         None
     };
+    let waits = !shell && tty::is_terminal() && shell_alone(&a.command);
     let req = ExecRequest {
         command: a.command,
         root: a.root,
@@ -107,6 +120,10 @@ fn run(paths: &Paths, shell: bool, a: Args) -> Result<ExitCode, String> {
     if shell {
         // a container can make its prompt look like the host's
         eprintln!("sekimore-vm: a shell in {zone}");
+    }
+    if waits {
+        let root = if a.root { " --root" } else { "" };
+        eprintln!("no terminal in exec: for a shell use sekimore-vm shell {zone}{root}");
     }
     // for exec's colours on a Windows console
     let _colours = tty::Colours::on();
@@ -300,6 +317,38 @@ mod tests {
         let a = p(false, "--raw trusted ls --root").unwrap();
         assert!(a.raw && !a.root && a.zone == Zone::Trusted);
         assert_eq!(a.command, ["ls", "--root"]);
+    }
+
+    #[test]
+    fn a_shell_with_nothing_to_run_is_told_from_one_that_has_something() {
+        let alone = |a: &str| {
+            let a: Vec<String> = a.split_whitespace().map(String::from).collect();
+            shell_alone(&a)
+        };
+        for a in [
+            "sh",
+            "bash -l",
+            "zsh -l -i",
+            "dash -i",
+            "/usr/bin/fish --login",
+            "/bin/bash -il",
+        ] {
+            assert!(alone(a), "{a}");
+        }
+        for a in [
+            "",
+            "bash -s",
+            "bash -c ls",
+            "bash -lc ls",
+            "sh x.sh",
+            "sh -",
+            "zsh --version",
+            "ssh",
+            "bash/x",
+            "env bash",
+        ] {
+            assert!(!alone(a), "{a}");
+        }
     }
 
     #[test]

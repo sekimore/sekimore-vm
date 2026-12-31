@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::mem::{offset_of, size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -69,17 +70,38 @@ fn info<T>(f: &File, class: fs::FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
     }
 }
 
-fn meta(f: &File) -> io::Result<Meta> {
-    let b: fs::FILE_BASIC_INFO = info(f, fs::FileBasicInfo)?;
-    let s: fs::FILE_STANDARD_INFO = info(f, fs::FileStandardInfo)?;
+fn by_handle(f: &File) -> io::Result<fs::BY_HANDLE_FILE_INFORMATION> {
     // SAFETY: a valid handle and a struct to fill.
-    let h = unsafe {
-        let mut h: fs::BY_HANDLE_FILE_INFORMATION = zeroed();
+    unsafe {
+        let mut h = zeroed();
         if fs::GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut h) == 0 {
             return Err(io::Error::last_os_error());
         }
-        h
-    };
+        Ok(h)
+    }
+}
+
+fn index(h: &fs::BY_HANDLE_FILE_INFORMATION) -> u64 {
+    u64::from(h.nFileIndexHigh) << 32 | u64::from(h.nFileIndexLow)
+}
+
+/// What `path` leads to, by the number of its volume and its own: the same for every path, also
+/// for one over a share of this machine.
+pub fn number(path: &Path) -> io::Result<(u64, u64)> {
+    // no access: enough for this, and nobody is kept from the folder
+    let f = File::options()
+        .access_mode(0)
+        .share_mode(SHARE)
+        .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let h = by_handle(&f)?;
+    Ok((u64::from(h.dwVolumeSerialNumber), index(&h)))
+}
+
+fn meta(f: &File) -> io::Result<Meta> {
+    let b: fs::FILE_BASIC_INFO = info(f, fs::FileBasicInfo)?;
+    let s: fs::FILE_STANDARD_INFO = info(f, fs::FileStandardInfo)?;
+    let h = by_handle(f)?;
     let kind = kind(b.FileAttributes);
     Ok(Meta {
         kind,
@@ -90,7 +112,7 @@ fn meta(f: &File) -> io::Result<Meta> {
         },
         mtime: unix_ns(b.LastWriteTime),
         ctime: unix_ns(b.ChangeTime),
-        id: u64::from(h.nFileIndexHigh) << 32 | u64::from(h.nFileIndexLow),
+        id: index(&h),
         dev: 0,
         mode: 0,
     })
@@ -143,8 +165,8 @@ impl Dir {
 
     fn open_at(&self, name: &str, access: u32, disposition: u32, options: u32) -> io::Result<File> {
         let mut w = wide(name);
-        let bytes = u16::try_from(w.len() * 2)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename))?;
+        let bytes =
+            u16::try_from(w.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: every pointer is to a local that outlives the call; the handle is owned after it.
         unsafe {
             let us = UNICODE_STRING {
@@ -430,4 +452,19 @@ pub fn sync_file(f: &File) -> io::Result<()> {
 
 pub fn sync_disk(_: &File) -> io::Result<()> {
     Ok(())
+}
+
+/// Whether nobody else has it. Until the file is closed.
+#[allow(clippy::incompatible_msrv)] // the crate's older Rust version is Debian's, for the guest
+pub fn try_lock(f: &File) -> io::Result<bool> {
+    match f.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[allow(clippy::incompatible_msrv)] // as above
+pub fn unlock(f: &File) -> io::Result<()> {
+    f.unlock()
 }

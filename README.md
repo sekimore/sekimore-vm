@@ -51,6 +51,8 @@ environment goes in except the terminal's kind.
   uncleaned.
 - A container can make its prompt look like your own. `shell` says on a line of its own which zone it
   enters, and when it ended.
+- `exec` gives the command no terminal, so a shell shows no prompt there. Programs that draw on the
+  screen (`claude`, `vim`, `top`) need `shell`: start them in it.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
 - `build` sends the Dockerfile alone, so COPY and ADD of local files fail. It is built in sandbox, with sandbox's
   network and limits. Ctrl-C cancels it.
@@ -110,6 +112,9 @@ trusted:                      # what differs for the trusted zone
   person approves it on the host. A later edit waits for the next `approve`; `status` says so.
 - `approve` shows what opens and what closes, and the file's line, and how many entries open directly
   before the question. It puts in force exactly the bytes it read.
+- Rules for a forge are put together: what is equal for several repositories is there once, with all of
+  them named. What can do harm (merge, delete, push to `main`, ...) comes first, each in a line of its
+  own. `--all` shows every rule by itself.
 - Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
   sha256; the 12 digits elsewhere are only for reading.
 - `restart gw` returns when both zones can use their network again. One that cannot within 20 seconds: exit 1 and its name.
@@ -118,9 +123,23 @@ trusted:                      # what differs for the trusted zone
 - `approve --withdraw` says "closed" only when the gateway confirms it. If it does not get there, `status`
   shows what is still in force, and `up` or another `--withdraw` closes it. While nothing was ever
   approved, the image's own rules are in force; `status` says that, too.
+- After a withdrawal `up` and `restart gw` end with 0: the zones stay closed until you approve something.
 - One project at a time: approving another one replaces it.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
+
+The containers get the files of their gateway, each only its own, read-only in `/opt/sekimore/gateway`:
+
+- they trust the gateway's certificate, git reads the gateway's settings, and `sekimore` is a command there
+- `approve`, `up` and `restart gw` bring them, also while the containers run; `approve --withdraw` takes them away
+- if a container does not take them, the command says why and ends with 1. The rules are in force all
+  the same; run `up` again
+- with nothing approved, `up` and `restart gw` leave the containers with none of them
+- a `/usr/local/bin/sekimore` of your own is kept as `sekimore.own` while the gateway's is there
+
+> **Known risk.** The program and the settings for git come from the gw VM as they are. Somebody who takes
+> over the gw VM can run commands with them in both containers, `trusted` too. The zones do not check who
+> made them.
 
 What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
 (`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed
@@ -179,6 +198,13 @@ ssh sekimore-vm.sandbox               # VS Code: Remote-SSH: Connect to Host...,
 - Nothing listens: `ssh` runs `sekimore-vm ssh-proxy`, which starts an `sshd` in the container for
   this connection. The key is for this alone, the host key is checked without a question.
 - Forwarding goes from the host into the container only. No agent, no X11, no `-R`.
+- A container made from a Dockerfile of yours: same host names, nothing to install in the image. You are the
+  image's `USER`, with its home, shell and `ENV`. VS Code also needs glibc in the image, as Debian, Ubuntu and
+  Fedora have it, and a home that the user can write to. **On Alpine `ssh` works and VS Code does not.**
+  `ssh`, `shell` and `exec` have the `PATH` of the image's `ENV`, login shells too (`bash -lc`, which VS Code
+  asks for the environment): the container gets a link in `/etc/profile.d` for that. That `PATH` comes before
+  what files in `/etc/profile.d` add; `~/.profile` can still put something in front. `LD_PRELOAD` in the
+  image's `ENV` is not set over SSH.
 - After the container or the VM started again, connect again (VS Code: *Reload Window*). After a
   `down`, `sekimore-vm up` first: a connection starts no VM.
 - `sekimore-vm ssh-config --remove` deletes the key and the configuration. The `Include` line does
@@ -245,9 +271,6 @@ cargo test
 
 ## Signed commits
 
-Not usable yet without work by hand: `up` does not put the gateway's bundle, with the command that signs,
-into the containers. `test/accept/sign.sh` shows how.
-
 Git in the sandbox can sign commits and tags with your SSH key, which stays in your ssh-agent. It is off
 until both of these are there:
 
@@ -307,8 +330,6 @@ sekimore-vm logout github    # forgets it here, and says where to revoke it
   an hour a zone does not get that token until you sign in again, or until the hour is over.
 - `logout` does not cut a transfer that is under way: it already has the token. `sekimore-vm approve
   --withdraw` cuts it.
-- After a withdrawal and a new approval git in the zone fails (`certificate signer not trusted`) until
-  the gateway's files are brought into it again. sekimore-vm does not do that yet.
 - `log/daemon.log` has when a token was given to which zone, at most one line a minute; never the token.
 
 The sign-in runs as an OAuth app. On github.com it is the GitHub CLI's, unless you name another one in
@@ -320,9 +341,9 @@ oauth_client_id = "..."
 scopes = ["repo", "project", "security_events"]    # the default
 ```
 
-- GitHub keeps a limited number of tokens for one user, app and set of scopes, and revokes the oldest.
-  Signing in on many machines, or with `gh` and the same scopes, can end an earlier token. An app of
-  your own has a count of its own.
+- GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token that was never used,
+  or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
+  same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
 
 For administrators:
 

@@ -121,11 +121,23 @@ pub trait VmProcess: Send {
     fn boot(&self) -> boot::Boot {
         boot::Boot::Uefi
     }
-    /// `Some(code)` once the process has exited (-1 when it has no code).
+    /// `Some(code)` once the VM has ended: the VMM and every process it started, so that its
+    /// memory and disk are free (-1 when it has no code). macOS's own process for a VM is not
+    /// vfkit's child, and not waited for.
     fn try_wait(&mut self) -> io::Result<Option<i32>>;
+    /// As [`VmProcess::try_wait`] last saw it: the VMM has ended, a process it started has not.
+    fn ending(&self) -> bool {
+        false
+    }
     /// Asks the VMM itself to quit (not the guest).
     fn quit(&mut self) -> io::Result<()>;
+    /// Ends it, and returns when it has ended (as in [`VmProcess::try_wait`]). An error says what
+    /// is still there: the VM must not be started again then.
     fn kill(&mut self) -> io::Result<()>;
+    /// After its end: what a person should know of how it ended, if anything.
+    fn note(&self) -> Option<String> {
+        None
+    }
 }
 
 pub trait Vmm: Send + Sync {

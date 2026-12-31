@@ -22,6 +22,13 @@ const FILE: OFlags = OFlags::RDONLY
     .union(OFlags::NOCTTY)
     .union(OFlags::CLOEXEC);
 
+/// What `path` leads to, by the number of its file system and its own: the same for every path.
+#[allow(clippy::unnecessary_cast)] // the types differ between Linux and macOS
+pub fn number(path: &Path) -> io::Result<(u64, u64)> {
+    let st = fs::stat(path)?;
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
 #[derive(Debug)]
 pub struct Dir {
     fd: OwnedFd,
@@ -253,4 +260,17 @@ pub fn sync_disk(f: &File) -> io::Result<()> {
     fs::fcntl_fullfsync(f)?;
     let _ = f;
     Ok(())
+}
+
+/// Whether nobody else has it. Until the file is closed.
+pub fn try_lock(f: &File) -> io::Result<bool> {
+    match fs::flock(f, fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(Errno::WOULDBLOCK) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn unlock(f: &File) -> io::Result<()> {
+    Ok(fs::flock(f, fs::FlockOperation::Unlock)?)
 }
