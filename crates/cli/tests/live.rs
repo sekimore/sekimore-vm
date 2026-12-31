@@ -662,9 +662,11 @@ const DOCKERFILE: &str = "FROM svm-build-base
 ARG GREETING
 RUN mkdir -p /home/tester && echo \"tester:x:1234:1235::/home/tester:/bin/sh\" > /etc/passwd
 RUN echo \"$GREETING\" > /home/tester/greeting && chown -R 1234:1235 /home/tester
-ENV COLOUR=\"dark blue\"
+ENV COLOUR=\"dark blue\" PATH=\"/opt/svm-tool/bin:/usr/bin:/bin\"
 USER tester
 ";
+/// The image's own directory on the PATH of [`DOCKERFILE`].
+const TOOL_DIR: &str = "/opt/svm-tool/bin";
 
 /// The first half of `enter.build`, whose second is [`rebuilt`] after sandbox's restart.
 fn build_works() -> Result<String, String> {
@@ -686,6 +688,72 @@ fn rebuilt() {
     let home = PathBuf::from(std::env::var_os("SEKIMORE_VM_HOME").expect("SEKIMORE_VM_HOME"));
     println!();
     row("build", in_the_built_one(&home));
+    if let Err(e) = ssh_set_up(&home, "") {
+        println!("ssh-config: {e}");
+    }
+    row("build.ssh", ssh_built(&home));
+    row("build.path", same_path(&home));
+    let _ = Command::new(program())
+        .args(["ssh-config", "--remove"])
+        .status();
+    let _ = std::fs::remove_file(own_config(&home));
+}
+
+/// ssh into the container that [`build_works`] built: the client says "dev", the session is the
+/// image's user with its home and ENV. That image has no glibc, which the script that starts sshd
+/// says on stderr.
+fn ssh_built(home: &std::path::Path) -> Result<String, String> {
+    let t = Instant::now();
+    let o = ssh(
+        home,
+        &[],
+        "sekimore-vm.sandbox",
+        "id -u; id -un; pwd; echo $HOME $COLOUR; cat ~/greeting /work/svm-kept; echo oops >&2; exit 7",
+    );
+    let s = t.elapsed().as_secs_f32();
+    let want = "1234\ntester\n/home/tester\n/home/tester dark blue\nhello there\nkept\n";
+    check(
+        o.text() == want && o.code == Some(7) && o.err.ends_with("oops\n"),
+        format!("without a question, {s:.1} s: {}", o.all()),
+    )
+}
+
+/// `exec`, `shell`, ssh and the login shell that VS Code asks for the environment see one PATH in
+/// that container: the image's, with its own directory on it.
+fn same_path(home: &std::path::Path) -> Result<String, String> {
+    let by_exec = exec(&["sandbox", "--", "sh", "-c", "printf %s \"$PATH\""], b"");
+    let path = by_exec.text();
+    let by_ssh = ssh(home, &[], "sekimore-vm.sandbox", "printf %s \"$PATH\"");
+    let by_login = ssh(
+        home,
+        &[],
+        "sekimore-vm.sandbox",
+        "\"$SHELL\" -lc 'printf %s \"$PATH\"'",
+    );
+    // compared in the shell: a long line comes back from a terminal broken, on Windows re-drawn
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send(&format!(
+        "[ \"$PATH\" = '{path}' ] && echo pa''th-same || echo pa''th-not-$((6*7))\r"
+    ));
+    let by_shell = match (t.see("path-same", 20), t.see("path-not-42", 0)) {
+        (Ok(()), _) => "the same".to_owned(),
+        (_, Ok(())) => "another".to_owned(),
+        (Err(e), _) => e,
+    };
+    t.send("exit\r");
+    check(
+        path.split(':').any(|d| d == TOOL_DIR)
+            && by_ssh.text() == path
+            && by_login.text() == path
+            && by_shell == "the same",
+        format!(
+            "exec: {}; ssh: {}; ssh, $SHELL -lc: {}; shell: {by_shell}",
+            by_exec.all(),
+            by_ssh.all(),
+            by_login.all()
+        ),
+    )
 }
 
 fn in_the_built_one(home: &std::path::Path) -> Result<String, String> {

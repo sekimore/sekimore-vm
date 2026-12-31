@@ -43,7 +43,7 @@ enter_rows() {
   while read -r _k _s _r _d; do
     [ "$_k" = ROW ] && case $_r in PASS|FAIL|INFO) row "$_s" "$_r" "$_d" ;; esac
   done < "$_out"
-  for _k in exec.sandbox exec.trusted exec.bytes exec.arguments exec.codes exec.root exec.killed way-in shell shell.closed shell.paste ssh.sandbox ssh.trusted variables ssh.editor ssh.refused ssh.plain ssh.person ssh.removed time build.fails build.cancelled build.made build; do
+  for _k in exec.sandbox exec.trusted exec.bytes exec.arguments exec.codes exec.root exec.killed way-in shell shell.closed shell.paste ssh.sandbox ssh.trusted variables ssh.editor ssh.refused ssh.plain ssh.person ssh.removed time build.fails build.cancelled build.made build build.ssh build.path; do
     grep -qE "^ROW enter\.${_k//./\\.} (PASS|FAIL|INFO) " "$_out" || row "enter.$_k" FAIL "not checked: $(tail_of "$_out" 5)"
   done
 }

@@ -244,6 +244,8 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.shell.paste` | 200 kB at once arrive unchanged; a program that does not read them still ends with its window |
 | `enter.build.fails`, `enter.build.cancelled` | `sekimore-vm build sandbox`: a failed build names its step, one whose client is killed ends with its step; sandbox runs on as it was |
 | `enter.build.made`, `enter.build` | a good build, and after sandbox's restart `exec` and `shell` in the new one: the image's USER, HOME, ENV and build argument, `/work` and `/home` kept |
+| `enter.build.ssh` | ssh to `sekimore-vm.sandbox` in that container: the image's user, its home and ENV, the exit code; the client says `dev` |
+| `enter.build.path` | `exec`, `shell`, ssh and `$SHELL -lc` over ssh see one PATH there, with the image's own directory from its ENV on it |
 | `enter.down` | `down` with an operation that Incus keeps from a closed window and a command in sandbox that ignores the signals: both VMs off by themselves in under 60 s; the client ends with 125 and says why |
 | `enter.ssh.sandbox`, `enter.ssh.trusted` | the `ssh` of the host with the configuration of `ssh-config --sandbox`: no question, in the container it names as `dev`, streams and exit code |
 | `enter.variables` | the gateway's `GIT_CONFIG_PARAMETERS` arrives byte for byte through `exec`, `shell` and `ssh`, and git takes it |
