@@ -12,12 +12,12 @@ use sekimore_vm_api::{
     PATH_FOLDER_ANSWER, PATH_STATUS,
 };
 use sekimore_vm_service::config::Paths;
-use sekimore_vm_service::folders::{set_host, settings, valid_name};
+use sekimore_vm_service::folders::{set_places, settings, valid_name};
 use sekimore_vm_service::{daemon, sys};
 
 use crate::{call, fail};
 
-pub const USAGE: &str = "       sekimore-vm config <project>.folders.work [<folder> | --unset]
+pub const USAGE: &str = "       sekimore-vm config <project>.folders.work [<folder> [--vm <the zone's, /work or in it>] | --unset]
        sekimore-vm sync|restore [<project>] [--id <question>]";
 
 /// Paths listed before a question and with `-v`.
@@ -143,7 +143,7 @@ pub fn render(folders: &[FolderStatus], verbose: bool) -> String {
             );
         }
         if verbose {
-            let _ = writeln!(out, "  host {}", f.host);
+            let _ = writeln!(out, "  host {}\n  zone {}", f.host, f.vm);
             let _ = writeln!(out, "  {} the same  history {}", f.synced, bytes(f.history));
             let q = f.question.as_ref().map(|q| (&q.paths, q.on_host + q.in_vm));
             if let Some((p, n)) = q {
@@ -191,6 +191,7 @@ pub fn stopped(paths: &Paths) -> Vec<FolderStatus> {
         Ok(v) => v
             .into_iter()
             .map(|f| FolderStatus {
+                vm: f.vm(),
                 project: f.project,
                 name: f.name,
                 host: f.host.display().to_string(),
@@ -211,24 +212,27 @@ pub fn stopped(paths: &Paths) -> Vec<FolderStatus> {
 }
 
 fn config(paths: &Paths, args: &[String]) -> Option<Result<bool, String>> {
-    let (key, value) = match args {
-        [k] => (k, None),
-        [k, v] if v == "--unset" => (k, Some(None)),
-        [k, v] if !v.starts_with('-') => (k, Some(Some(v.as_str()))),
+    let (key, value, vm) = match args {
+        [k] => (k, None, None),
+        [k, v] if v == "--unset" => (k, Some(None), None),
+        [k, v] if !v.starts_with('-') => (k, Some(Some(v.as_str())), None),
+        [k, v, o, vm] if !v.starts_with('-') && o == "--vm" => {
+            (k, Some(Some(v.as_str())), Some(vm.as_str()))
+        }
         _ => return None,
     };
     let (project, name) = key.split_once(".folders.")?;
     if !valid_name(project) || !valid_name(name) {
         return None;
     }
-    Some(configure(paths, project, name, value))
+    Some(configure(paths, (project, name), value, vm))
 }
 
 fn configure(
     paths: &Paths,
-    project: &str,
-    name: &str,
+    (project, name): (&str, &str),
     value: Option<Option<&str>>,
+    vm: Option<&str>,
 ) -> Result<bool, String> {
     let of = |v: Vec<sekimore_vm_service::folders::Folder>| {
         v.into_iter()
@@ -257,7 +261,7 @@ fn configure(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         r => r.map_err(|e| format!("{}: {e}", file.display()))?,
     };
-    let new = set_host(&text, (project, name), host.as_deref())
+    let new = set_places(&text, (project, name), host.as_deref(), vm)
         .map_err(|e| format!("{}: {e}", file.display()))?;
     let f = of(sekimore_vm_service::folders::parse(
         &new,

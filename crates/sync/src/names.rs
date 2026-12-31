@@ -11,9 +11,10 @@ pub const PATH_MAX: usize = 1000;
 /// Our own files while they are being written or replaced. Never synced, on either side.
 pub const TMP_PREFIX: &str = ".sekimore-sync-";
 /// Never synced, on either side, at any depth, however it is spelled: repositories of the kinds
-/// whose settings and hooks make the host's own tools run commands, and what builds make. A
-/// Subversion working copy has neither and is synced.
-pub const DEFAULT_EXCLUDE: [&str; 8] = [
+/// whose settings and hooks make the host's own tools run commands, and what tools make and make
+/// again. A Subversion working copy has neither and is synced. Not here: names that people give
+/// their own folders as well (`build`, `out`, `bin`, `vendor`, `coverage`).
+pub const DEFAULT_EXCLUDE: [&str; 21] = [
     ".git",
     ".hg",
     ".jj",
@@ -21,6 +22,19 @@ pub const DEFAULT_EXCLUDE: [&str; 8] = [
     "target",
     "dist",
     ".venv",
+    "__pycache__",
+    ".cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    ".gradle",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".terraform",
     ".DS_Store",
 ];
 
