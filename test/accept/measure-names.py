@@ -106,15 +106,15 @@ def timed(out, kind, f, *a):
         print("name %.2f %.2f %s %s" % (t, time.time() - t, kind, r), file=out, flush=True)
 
 
-def watch(out, raw, server, alive, each):
-    jobs = [("system", system)]
-    if server:
-        jobs += [("%s-%s" % (raw, t), lambda n: ask(server, n, fresh()), n) for t, n, _ in QUESTIONS[:2]]
-    end = time.time() + 1200
+def watch(out, names, alive, each):
+    """names: whether this watcher asks for names. One for the whole Mac does, one name every 3 s:
+    nobody's cache has them, so each one goes to the name servers of debian.org."""
+    end, due = time.time() + 1200, 0
     while alive() and time.time() < end:
-        for j in jobs:
-            # none of them holds up the next
-            threading.Thread(target=timed, args=(out, *j), daemon=True).start()
+        if names and time.time() >= due:
+            due = time.time() + 3
+            # in a thread: a slow one does not hold up the next
+            threading.Thread(target=timed, args=(out, "system", system), daemon=True).start()
         each(out)
         time.sleep(0.5)
 
@@ -221,9 +221,8 @@ def public(text):
 if __name__ == "__main__":
     what, a = sys.argv[1], sys.argv[2:]
     if what == "watch":
-        ns = [l.split()[1] for l in open("/etc/resolv.conf") if l.startswith("nameserver")] if os.path.exists("/etc/resolv.conf") else []
         both = opening(a[0]), shapes(a[0])
-        watch(open(a[1], "w"), "nameserver", ns[0] if ns else None, runs(a[0]), lambda out: [f(out) for f in both])
+        watch(open(a[1], "w"), os.path.basename(a[1]) == "gw-names.txt", runs(a[0]), lambda out: [f(out) for f in both])
     elif what == "guest":
         f = open(a[0], "w")
 
