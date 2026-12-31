@@ -310,14 +310,11 @@ impl Agent<'_> {
         // a link that ends here is an end like any other
         let r = loop {
             let look = until.min(Instant::now() + IN_PLACE);
-            let r = self.conn.recv_until(look)?;
-            // a notice ends it before its time
-            if r.is_some()
-                || Instant::now() < look
-                || look == until
-                || !self.place.holds(&self.tree)
-            {
-                break r;
+            match self.conn.recv_by(look)? {
+                // a message, or a notice before its time
+                Some(r) => break r,
+                None if look == until || !self.place.holds(&self.tree) => break None,
+                None => {}
             }
         };
         self.conn.send(&Msg::Waited {

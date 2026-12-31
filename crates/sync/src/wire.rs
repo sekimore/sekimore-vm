@@ -37,7 +37,9 @@ pub enum Msg {
     Hello {
         protocol: u32,
         kind: String,
-        /// Which one below the agent's own folder; empty: that one itself.
+        /// Which one below the agent's own folder; empty: that one itself. An older host sends
+        /// none: the agent can still read it and say which protocol it speaks.
+        #[serde(default)]
         folder: String,
     },
     Scan {
@@ -555,6 +557,12 @@ impl Conn {
 
     /// The next message until `until`, then or when woken None. For the wait of the guest's side.
     pub fn recv_until(&mut self, until: Instant) -> io::Result<Option<Msg>> {
+        Ok(self.recv_by(until)?.flatten())
+    }
+
+    /// As [`Conn::recv_until`], and None only when the time is over: a notice that came before it
+    /// is `Some(None)`, however late this is looked at.
+    pub fn recv_by(&mut self, until: Instant) -> io::Result<Option<Option<Msg>>> {
         self.flush()?;
         {
             let mut g = self.shared.lock();
@@ -566,7 +574,7 @@ impl Conn {
                 }
             }
         }
-        self.recv_or_wake(None)
+        self.recv_or_wake(None).map(Some)
     }
 
     /// A file's bytes, at most `size` of them.
@@ -664,6 +672,35 @@ mod tests {
                 t.join().unwrap();
             }
         }
+    }
+
+    /// The guest's wait looks at its folder between notices: one that came just before such a look
+    /// is told from the end of the time, however late it is read.
+    #[test]
+    fn a_notice_is_told_from_the_end_of_the_time() {
+        use std::net::{TcpListener, TcpStream};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let _b = l.accept().unwrap().0;
+        let mut c = Conn::new(a.into(), Duration::from_secs(5)).unwrap();
+        let past = Instant::now();
+        assert_eq!(c.recv_by(past).unwrap(), None);
+        c.remote().wake();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(c.recv_by(past).unwrap(), Some(None));
+        assert_eq!(c.recv_by(Instant::now()).unwrap(), None);
+    }
+
+    /// An older host names no folder: it is told the protocol, not cut off.
+    #[test]
+    fn a_hello_without_a_folder_is_read() {
+        let mut c = over(&frame(b'j', br#"{"hello":{"protocol":1,"kind":"sync"}}"#));
+        let want = Msg::Hello {
+            protocol: 1,
+            kind: "sync".into(),
+            folder: String::new(),
+        };
+        assert_eq!(c.recv().unwrap(), want);
     }
 
     fn over(bytes: &[u8]) -> Conn {
