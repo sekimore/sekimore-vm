@@ -2083,7 +2083,7 @@ mod tests {
     #[test]
     fn a_folder_is_known_by_its_birth_or_else_by_its_place() {
         // Windows counts in steps of 100 ns
-        let at = |s| Some(UNIX_EPOCH + Duration::from_nanos(100 * s));
+        let at = |s: u64| Some(UNIX_EPOCH + Duration::from_nanos(100 * s));
         let (a, b) = (Path::new("/a"), Path::new("/b"));
         assert_eq!(identity(7, at(5), a), identity(7, at(5), b));
         assert_ne!(identity(7, at(5), a), identity(7, at(6), a));
