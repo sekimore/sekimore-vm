@@ -62,6 +62,8 @@ vm_ip() { # vm wire
 . "$HERE/console.sh"
 
 assert_host
+# no parts of the disk: slice 1's zone VM has no containers (slice1.toml)
+KIT_SETTINGS=slice1.toml
 init_kit
 
 # --- disks: the spike's seed method (copy, cloud-init seed, one provisioning boot) ---------------

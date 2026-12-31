@@ -86,8 +86,9 @@ try {
   # --- the runtime's environment -----------------------------------------------------------------
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
-  # the images' sizes, not those this computer would give
-  $env:SEKIMORE_VM_CONFIG = Join-Path $Here 'small.toml'
+  # the VM's memory and CPUs, not those this computer would give; no parts of the disk: slice 1's
+  # zone VM has no containers (slice1.toml)
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Here 'slice1.toml'
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run of this script
