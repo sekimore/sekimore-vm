@@ -449,10 +449,11 @@ started() { [ "$(incus list "$1" -c s -f csv 2>/dev/null)" = RUNNING ]; }
   for d in 1:3 1:5 1:7 1:8 1:9 5:0 5:2 '136:*' 10:200 10:229; do echo "lxc.cgroup2.devices.allow = c $d rwm"; done; } > /etc/sekivm/devices.lxc
 cat > /usr/local/lib/sekivm/no-device.sh <<'EOF'
 #!/bin/sh
-# no-device.sh <pid>: succeeds when a process in <pid>'s cgroup may open neither this VM's disk nor the
+# no-device.sh <pid>: succeeds when a process of <pid>'s container may open neither this VM's disk nor the
 # containers' disks nor its memory, although it is root here, which opens them from its own. Otherwise
-# prints why not: exit 1, or 2 when the try did not end. A container's root can freeze its init's cgroup,
-# and what is put there with it: hence the time, and KILL, which a frozen process takes
+# prints why not: exit 1, or 2 when the try did not end. The limit is on the container's top cgroup, and
+# the try gets a new one below that: what the container's root does to its own, freezing it for one, does
+# not touch it. The time, and KILL, for what is not foreseen
 opens() { timeout -s KILL 5 sh -c 'exec 3<"$1"' sh "$1" >/dev/null 2>&1; }
 disk=$(findmnt -no SOURCE /); all=$disk
 for f in /var/lib/incus/disks/*.img; do all="$all $(losetup -nO NAME -j "$f" | head -n 1)"; done
@@ -461,12 +462,15 @@ for d in $all; do opens "$d" || { echo "its device limit is not checked: this VM
 ! opens /dev/mem || all="$all /dev/mem"
 cg=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
 [ "${cg:-/}" != / ] || { echo "it has no cgroup of its own"; exit 1; }
+top=/sys/fs/cgroup/$(echo "$cg" | cut -d/ -f2)
+new=$(mktemp -d "$top/sekivm-try.XXXXXXXX" 2>&1) || { echo "its device limit is not checked: $new"; exit 1; }
+trap 'rmdir "$new"' EXIT
 for d in $all; do
   # shellcheck disable=SC2016 # expanded inside
-  e=$(timeout -s KILL 5 sh -c 'echo 0 > "$1/cgroup.procs" || exit 9; exec 3<"$2"' sh "/sys/fs/cgroup$cg" "$d" 2>&1)
+  e=$(timeout -s KILL 5 sh -c 'echo 0 > "$1/cgroup.procs" || exit 9; exec 3<"$2"' sh "$new" "$d" 2>&1)
   case $?,$e in
     0,*) echo "its cgroup may open this VM's $d: no device limit"; exit 1 ;;
-    137,*) echo "its device limit is not checked: a process in its cgroup does not go on (frozen?)"; exit 2 ;;
+    137,*) echo "its device limit is not checked: a process below its top cgroup does not go on"; exit 2 ;;
     9,*) echo "its device limit is not checked: $e"; exit 1 ;;
     *"Operation not permitted"*) ;;
     *) echo "its device limit is not checked: $e"; exit 1 ;;
@@ -572,6 +576,8 @@ cat > /usr/local/lib/sekivm/ct-make.sh <<'EOF'
 # <container>-next. The one in use runs on: ct-start.sh takes the new one at the container's next start.
 # ct-make.sh --layer <container> <image>: for an image that is not ours: with the app layer
 # (/opt/sekimore, layer.sh), whose init runs instead of the image's.
+# ct-make.sh --built <settings> <container>: the same from a root tree, a tar on stdin, as a build leaves
+# it (ct-build.sh), with the settings in that file: "<Incus key>=<value>" each, ended by a NUL.
 # ct-make.sh --policy <container> <image>: prints the seccomp policy Incus makes for such a container.
 # What confines a container is its config, set here and never taken from the image: whatever the
 # image holds, the restrictions are the same.
@@ -579,15 +585,17 @@ cat > /usr/local/lib/sekivm/ct-make.sh <<'EOF'
 # in the next container; what was put elsewhere in its root is not. On disk they hold the ids as the
 # container sees them (security.shifted), as /work does: each container has its own uid range.
 set -eu
-policy= layer=
-case $1 in --policy) policy=1; shift ;; --layer) layer=1; shift ;; esac
-c=$1 img=$2 new=$1-next
+policy='' layer='' built=''
+case $1 in --policy) policy=1; shift ;; --layer) layer=1; shift ;; --built) layer=1 built=$2; shift 2 ;; esac
+c=$1 img=${2:-} new=$1-next
+if [ -n "$built" ]; then img=--empty; fi
 . "/etc/sekivm/ct-$c.env"
 fail() { echo "ERROR: $*" >&2; exit 1; }
 # what programs say can hold names and words of an image or a container, without end: cut while it is
 # read, the rest is let go by, and no control characters
 said() { { head -c 2048; cat > /dev/null; } | LC_ALL=C tr -c '\n -~' ' '; }
-quiet() { local o; o=$("$@" </dev/null 2>&1 | said; exit "${PIPESTATUS[0]}") || fail "$(grep -m 1 '[^ ]' <<<"$o" | cut -c1-300)"; }
+# the reason: Incus's "Error: ..." line, which may come after its progress ("Creating ...")
+quiet() { local o; o=$("$@" </dev/null 2>&1 | said; exit "${PIPESTATUS[0]}") || fail "$({ grep -m 1 '^Error' <<<"$o" || grep -m 1 '[^ ]' <<<"$o"; } | cut -c1-300)"; }
 mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock -n 9 || fail "$c is being made or started already"
 [ -z "$policy" ] || new=$c-policy
@@ -608,12 +616,42 @@ if [ -n "$policy" ]; then
 fi
 [ -s /var/lib/sekivm/zone-seccomp ] || fail "no /var/lib/sekivm/zone-seccomp"
 quiet incus config device set "$new" root size="$DISK"
+root=/var/lib/incus/storage-pools/$c/containers/$new/rootfs
+[ -d "$root" ] && [ ! -L "$root" ] || fail "no root for $new"
+if [ -n "$built" ]; then
+  # the tar comes from the container, so what unpacks it can write nowhere but in the new root, and
+  # has no network and opens no device: a link in the tar leads nowhere else. It may make device nodes,
+  # or an image with one could not be used; they are deleted below, before anything starts.
+  # Only /dev itself is left out, hence --anchored: not each folder of that name
+  systemd-run --quiet --collect --pipe --wait -p ProtectSystem=strict -p "ReadWritePaths=$root" -p ProtectHome=tmpfs -p PrivateTmp=yes \
+    -p PrivateNetwork=yes -p DevicePolicy=closed -p 'DeviceAllow=block-* m' -p 'DeviceAllow=char-* m' -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p NoNewPrivileges=yes \
+    tar -C "$root" --numeric-owner --xattrs --xattrs-include='*' --anchored --exclude='dev/*' --exclude='./dev/*' -xpf - 2>&1 | tail -c 4096 > "/run/sekivm/ct-$c.tar"
+  [ "${PIPESTATUS[0]}" = 0 ] || fail "unpacking the built root (at most $DISK): $(tail -n 5 "/run/sekivm/ct-$c.tar" | grep -m 1 . | cut -c1-200)"
+fi
 # a device node of the image would be a real one in the container: Incus unpacks as this VM's root. None
 # is kept (a container's /dev is made when it starts); devices.lxc is the second guard, for one that gets
 # in all the same
-root=/var/lib/incus/storage-pools/$c/containers/$new/rootfs
-[ -d "$root" ] && [ ! -L "$root" ] || fail "no root for $new"
-quiet find "$root" '(' -type b -o -type c ')' -delete
+# (nor a FIFO: the part of Incus that reads a file for us would wait at it for ever, and the root could
+# not be deleted any more)
+quiet find "$root" '(' -type b -o -type c -o -type p ')' -delete
+if [ -n "$built" ]; then
+  while IFS= read -r -d '' kv; do quiet incus config set "$new" "$kv"; done < "$built"
+  # who works in it: the image's USER, looked up in the image's own files (incus reads them inside the
+  # root). exec and shell take user.sekivm.login, the layer's init SEKIVM_USER
+  user=$(incus config get "$new" user.sekivm.user </dev/null)
+  login=$({ timeout -k 5 20 incus file pull "$new/etc/passwd" - </dev/null 2>/dev/null | head -c 1048576; echo; echo ::::; timeout -k 5 20 incus file pull "$new/etc/group" - </dev/null 2>/dev/null | head -c 1048576; } | LC_ALL=C tr -d '\000-\011\013-\037\177' \
+    | awk -F: -v who="${user:-0}" 'BEGIN { n = split(who, w, ":"); u = w[1]; g = w[2]; num = u ~ /^[0-9]+$/; if (num) { uid = u; gid = 0; name = u } }
+      $0 == "::::" { groups = 1; next }
+      !groups && !hit && ((num && $3 == u) || (!num && $1 == u)) && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { hit = 1; name = $1; uid = $3; gid = $4; home = $6; sh = $7 }
+      groups && n > 1 && $1 == g && $3 ~ /^[0-9]+$/ { gg = $3 }
+      END { if (n > 1) gid = g ~ /^[0-9]+$/ ? g : gg
+        if (uid == "" || gid == "" || length(uid) > 9 || length(gid) > 9) exit 1
+        print uid ":" gid ":" name ":" (home ~ /^\// ? home : "/") ":" (sh ~ /^\// && sh !~ /\/(nologin|false)$/ ? sh : "/bin/sh") }') || fail "the image's USER $(echo "$user" | cut -c1-60) is not in its /etc/passwd or /etc/group"
+  # a shell that the image names and does not have
+  sh=${login##*:}; [ "$(timeout -k 5 20 incus file pull "$new$sh" - </dev/null 2>/dev/null | head -c 1 | wc -c)" = 1 ] || login=${login%:*}:/bin/sh
+  quiet incus config set "$new" user.sekivm.login="$login"
+  quiet incus config set "$new" environment.SEKIVM_USER="$(cut -d: -f1,2 <<<"$login")"
+fi
 quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
 init=
 if [ -n "$layer" ]; then
@@ -641,10 +679,17 @@ for f in resolv.conf:/etc/resolv.conf hostname:/etc/hostname hostname:/etc/sekiv
 done
 quiet incus config set "$new" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)"
 quiet incus config set "$new" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s %s %s\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n%s\n%s\n' "$WIRE" "$ADDR" "$GW" "$WIRE" "$(cat /etc/sekivm/devices.lxc)" "$init")"
+# a build's tar that was cut between two files is a good one all the same, of half the image: so what
+# made it has to have ended well (ct-build.sh writes its exit code there), and nobody has cancelled
+if [ -n "${EXPORTED:-}" ]; then
+  for _ in $(seq 60); do [ ! -s "$EXPORTED" ] || break; sleep 0.5; done
+  [ "$(cat "$EXPORTED" 2>/dev/null)" = 0 ] || fail "docker export did not end well"
+  [ ! -e "${CANCELLED:-/nonexistent}" ] || fail "cancelled"
+fi
 # last: one that was only half made is never taken
 quiet incus config set "$new" user.sekivm.made=true
 trap 'rm -r "${t:?}"' EXIT
-echo "$new is made from $img; $c uses it from its next start on (ct-start.sh $c, or a boot of the VM)"
+echo "$new is made from $([ -n "$built" ] && echo "a build" || echo "$img"); $c uses it from its next start on (ct-start.sh $c, or a boot of the VM)"
 EOF
 cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
 #!/bin/bash
@@ -751,7 +796,127 @@ fi
 if ! has "$c" && has "$c-old"; then run incus rename "$c-old" "$c" || fail "$say"; look; fi
 settle
 EOF
-chmod 0755 /usr/local/lib/sekivm/ct-make.sh /usr/local/lib/sekivm/ct-start.sh
+cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
+#!/bin/bash
+# ct-build.sh <container> [<name>=<value> ...] < Dockerfile     (the pairs: its build arguments)
+# ct-build.sh --cancel <container>                              stops the build that runs
+# Builds from exactly the bytes on stdin, in the container's own dockerd: so what the Dockerfile runs
+# has this container's wire, rules, limits and confinement, and nothing of it runs in the VM. There is
+# no build context: COPY and ADD of local files fail. The result becomes <container>-next (ct-make.sh),
+# used from the next start on. Until then, and when a build fails, the container in use stays as it is.
+# In /var/lib/sekivm/build/<container>: Dockerfile, state (one line: "building", "ok" or "FAIL", with the
+# sha256 of the file), log and log.old (the last LOG_KIB to twice that, readable while it runs).
+# All that comes back from the container is what its root wants it to be: checked here before it is used.
+set -eu
+LOG_KIB=2048 FILE_KIB=1024 SECS=${BUILD_SECS:-3600} FREE_MIB=1024 KEEP_MIB=512
+lib=/usr/local/lib/sekivm tag=sekivm-build:latest
+cancel=; [ "${1:-}" != --cancel ] || { cancel=1; shift; }
+c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] && [ "$c" != trusted ] || { echo "usage: ct-build.sh [--cancel] sandbox [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
+shift
+d=/var/lib/sekivm/build/$c; mkdir -p "$d" /run/sekivm
+exec 8> "/run/sekivm/build-$c.lock"
+if [ -n "$cancel" ]; then
+  if flock -n 8; then echo "no build of $c runs"; exit 1; fi
+  touch "$d/cancel"; kill -TERM "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null || :
+  flock -w 60 8 || { echo "ERROR: the build of $c does not end" >&2; exit 1; }
+  cat "$d/state"; exit 0
+fi
+flock -n 8 || { echo "ERROR: a build of $c runs already" >&2; exit 1; }
+rm -f "$d/cancel" "$d/full" "$d/pid" "$d/log.old"; : > "$d/log"
+id='' t0=$(date +%s)
+state() { echo "$*" > "$d/state.new"; mv "$d/state.new" "$d/state"; }
+fail() { [ ! -e "$d/cancel" ] || set -- "cancelled after $(($(date +%s) - t0)) s"; state "FAIL $id $*"; echo "ERROR: $*" >&2; trap - EXIT; exit 1; }
+trap 'state "FAIL $id ended early"' EXIT
+# what runs in the container, docker too, is what its root made of it: it may never end, and say no end of
+# things. So each has its time, and what it says is cut off before anything here waits for a line's end
+# (--cancel ends the one that runs: its pid)
+inside() { local r=0; timeout -k 5 "${T:-120}" incus exec "$c" -T --cwd / -- "$@" </dev/null & echo $! > "$d/pid"; wait $! || r=$?; rm -f "$d/pid"; return $r; }
+one() { head -c 4096 | tr -d '\000-\037\177' | cut -c1-300; }
+# errs <file> <command>...: the command, the first of its stderr in <file>
+errs() { local f=$1; shift; { "$@" 2>&1 >&3 3>&- | head -c 65536 > "$f"; return "${PIPESTATUS[0]}"; } 3>&1; }
+# MiB free in the container's pool
+free() { echo $(($(btrfs filesystem usage -b "/var/lib/incus/storage-pools/$c" | awk '/Free \(estimated\):/ { print $3 }') / 1048576)); }
+# text for a person's screen, a line at a time, its end kept when it is long
+keep() {
+  stdbuf -oL tr -d '\000-\010\013-\037\177' | while :; do
+    stdbuf -o0 head -c $((LOG_KIB * 1024)) >> "$d/log"
+    [ "$(stat -c %s "$d/log")" -ge $((LOG_KIB * 1024)) ] || break
+    mv "$d/log" "$d/log.old"; : > "$d/log"
+  done
+}
+
+head -c $((FILE_KIB * 1024 + 1)) > "$d/Dockerfile"
+size=$(stat -c %s "$d/Dockerfile")
+[ "$size" -gt 0 ] || fail "the Dockerfile is empty"
+[ "$size" -le $((FILE_KIB * 1024)) ] || fail "the Dockerfile is larger than $FILE_KIB KiB"
+id=sha256:$(sha256sum < "$d/Dockerfile" | cut -d' ' -f1)
+args=()
+for a in "$@"; do
+  [[ $a =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:cntrl:]]*$ ]] || fail "not a build argument: $(echo "$a" | one)"
+  args+=(--build-arg "$a")
+done
+[ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ] || fail "$c does not run, and the build runs in it"
+free=$(free)
+[ "$free" -ge $FREE_MIB ] || fail "$free MiB free in $c's pool, a build needs $FREE_MIB at least"
+state "building $id"
+echo "building $id in $c, $free MiB free in its pool"
+
+old=$(inside docker image inspect -f '{{.Id}}' "$tag" </dev/null 2>/dev/null | one) || old=
+set +e
+# a container whose pool is full may not start again: a build is stopped before that
+while sleep 3; do [ "$(free)" -ge $KEEP_MIB ] || { touch "$d/full"; kill -TERM "$(cat "$d/pid")"; break; }; done >/dev/null 2>&1 8>&- & guard=$!
+# its own process group ends with it: incus exec passes the signal on, docker then stops the build
+{ timeout -k 30 "$SECS" incus exec "$c" -T --cwd / --env DOCKER_BUILDKIT=1 -- docker buildx build --builder default --progress plain --tag "$tag" "${args[@]}" - < "$d/Dockerfile" 2>&1 & echo $! > "$d/pid"; [ ! -e "$d/cancel" ] || kill -TERM $!; wait $!; echo $? > "$d/rc"; } | keep
+rc=$(cat "$d/rc"); rm -f "$d/pid"; kill $guard 2>/dev/null; wait $guard 2>/dev/null
+set -e
+uncancelled() { [ ! -e "$d/cancel" ] || fail; }
+uncancelled
+if [ -e "$d/full" ] && [ "$rc" != 0 ]; then
+  inside docker builder prune -f </dev/null >/dev/null 2>&1 || :
+  fail "stopped: less than $KEEP_MIB MiB were free in $c's pool; $(free) MiB are after deleting what the build left"
+fi
+[ "$rc" != 124 ] && [ "$rc" != 137 ] || fail "stopped after $SECS s, the time a build has"
+if [ "$rc" != 0 ]; then
+  step=$(cat "$d/log.old" "$d/log" 2>/dev/null | sed -n 's/^ > \(\[.*\)/\1/p' | tail -n 1 | sed 's/:$//' | one)
+  why=$(cat "$d/log.old" "$d/log" 2>/dev/null | grep -E '^(ERROR|Error|error)' | tail -n 1 | sed 's/^ERROR: //' | one)
+  fail "${step:+step $step: }${why:-exit $rc, see the log}"
+fi
+
+# what the image says of itself. A value with a control character could write further lines into the
+# container's config: refused, not repaired
+s=$(mktemp -d); trap 'rm -rf "${s:?}"; state "FAIL $id ended early"' EXIT
+inside docker image inspect "$tag" </dev/null 2>/dev/null | head -c 1048576 > "$s/image" || :
+jq -e 'length == 1 and (.[0].Config | type == "object") and (.[0].Id | type == "string" and length == 71 and test("^sha256:[0-9a-f]{64}$"))' "$s/image" >/dev/null 2>&1 || fail "docker does not describe what it built"
+jq -e '[.[0].Config | (.Env // [])[], (.User // ""), (.WorkingDir // "") | select(type != "string" or test("[\\x00-\\x1f\\x7f]"))] | length == 0' "$s/image" >/dev/null 2>&1 \
+  || fail "a control character in the image's ENV, USER or WORKDIR"
+jq -e '(.[0].Config.Env // []) | length <= 100 and all(length <= 8192 and test("^[A-Za-z_][A-Za-z0-9_]*="))' "$s/image" >/dev/null 2>&1 \
+  || fail "the image's ENV: at most 100, of 8 KiB, with names of letters, digits and _"
+{ jq -j '(.[0].Config.Env // [])[] | "environment." + . + "\u0000"' "$s/image"
+  jq -j '.[0] | "user.sekivm.user=" + (.Config.User // ""), "\u0000", "user.sekivm.workdir=" + (.Config.WorkingDir // ""), "\u0000", "user.sekivm.image=" + .Id, "\u0000"' "$s/image"
+  printf 'user.sekivm.dockerfile=%s\0' "$id"; } > "$s/settings"
+runs=$(jq -r '.[0].Config | [(select((.Entrypoint // []) != []) | "ENTRYPOINT"), (select((.Cmd // []) != []) | "CMD")] | join(" and ")' "$s/image")
+
+# once more as the new container's root, next to the one in use
+need=$(jq -r '.[0].Size | if type == "number" and . >= 0 and . < 1e15 then . / 1048576 | ceil else 0 end' "$s/image"); free=$(free)
+. "/etc/sekivm/ct-$c.env"; most=$(($(numfmt --from=iec-i "${DISK%B}") / 1048576))
+[ "$need" -le "$most" ] || fail "the image has $need MiB, and the root of $c may hold $most"
+[ $((free - need)) -ge $KEEP_MIB ] || fail "the image has $need MiB and $free are free in $c's pool, of which $KEEP_MIB have to stay"
+
+uncancelled
+ct=$(errs "$s/err" inside docker create "$tag" x </dev/null | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
+# tar reads on through what is no tar, so the time ends that too
+o=$({ r=0; T=$((SECS / 4)) errs "$s/err" inside docker export "$ct" </dev/null || r=$?; echo $r > "$s/exported"; } | EXPORTED=$s/exported CANCELLED=$d/cancel "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; o=$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one); [[ $o != "docker export did"* ]] || o="$o: $(one < "$s/err")"; fail "$o"; }
+inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :
+[ ! -e "$d/cancel" ] || incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
+uncancelled
+# the image before this one has no name any more
+[ -z "$old" ] || [ "$old" = "$(jq -r '.[0].Id' "$s/image")" ] || inside docker image rm "$old" </dev/null >/dev/null 2>&1 || :
+trap - EXIT; rm -rf "${s:?}"
+state "ok $id $(($(date +%s) - t0))s"
+echo "$o"
+[ -z "$runs" ] || echo "note: the image's $runs is not run: a container here has its own init"
+EOF
+chmod 0755 /usr/local/lib/sekivm/ct-make.sh /usr/local/lib/sekivm/ct-start.sh /usr/local/lib/sekivm/ct-build.sh
 
 for c in $CONTAINERS; do
   IFS=: read -r name w n <<EOF
