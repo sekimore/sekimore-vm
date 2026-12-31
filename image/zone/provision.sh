@@ -520,8 +520,8 @@ if [ -n "$built" ]; then
   # or an image with one could not be used; they are deleted below, before anything starts
   systemd-run --quiet --collect --pipe --wait -p ProtectSystem=strict -p "ReadWritePaths=$root" -p ProtectHome=tmpfs -p PrivateTmp=yes \
     -p PrivateNetwork=yes -p DevicePolicy=closed -p 'DeviceAllow=block-* m' -p 'DeviceAllow=char-* m' -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p NoNewPrivileges=yes \
-    tar -C "$root" --numeric-owner --xattrs --xattrs-include='*' --exclude='dev/*' -xpf - 2>"/run/sekivm/ct-$c.tar" \
-    || fail "unpacking the built root (at most $DISK): $(tail -n 5 "/run/sekivm/ct-$c.tar" | grep -m 1 . | cut -c1-200)"
+    tar -C "$root" --numeric-owner --xattrs --xattrs-include='*' --exclude='dev/*' -xpf - 2>&1 | tail -c 4096 > "/run/sekivm/ct-$c.tar"
+  [ "${PIPESTATUS[0]}" = 0 ] || fail "unpacking the built root (at most $DISK): $(tail -n 5 "/run/sekivm/ct-$c.tar" | grep -m 1 . | cut -c1-200)"
   while IFS= read -r -d '' kv; do quiet incus config set "$new" "$kv"; done < "$built"
   # who works in it: the image's USER, looked up in the image's own files (incus reads them inside the
   # root). exec and shell take user.sekivm.login, the layer's init SEKIVM_USER
@@ -704,10 +704,15 @@ rm -f "$d/cancel" "$d/full" "$d/pid" "$d/log.old"; : > "$d/log"
 echo $$ > "$d/owner"
 id='' t0=$(date +%s)
 state() { echo "$*" > "$d/state.new"; mv "$d/state.new" "$d/state"; }
-fail() { state "FAIL $id $*"; echo "ERROR: $*" >&2 || :; trap - EXIT; exit 1; }
+fail() { [ ! -e "$d/cancel" ] || set -- "cancelled after $(($(date +%s) - t0)) s"; state "FAIL $id $*"; echo "ERROR: $*" >&2 || :; trap - EXIT; exit 1; }
 trap 'state "FAIL $id ended early"' EXIT
-inside() { incus exec "$c" -T --cwd / -- "$@"; }
-one() { tr -d '\000-\037\177' | cut -c1-300; }
+# what runs in the container, docker too, is what its root made of it: it may never end, and say no end of
+# things. So each has its time, and what it says is cut off before anything here waits for a line's end
+# (--cancel ends the one that runs: its pid; and it ends when nothing reads it any more, hence PIPE)
+inside() { local r=0; { trap - PIPE; exec timeout -k 5 "${T:-120}" incus exec "$c" -T --cwd / -- "$@" </dev/null; } & echo $! > "$d/pid"; wait $! || r=$?; rm -f "$d/pid"; return $r; }
+one() { head -c 4096 | tr -d '\000-\037\177' | cut -c1-300; }
+# errs <file> <command>...: the command, the first of its stderr in <file>
+errs() { local f=$1; shift; { "$@" 2>&1 >&3 3>&- | head -c 65536 > "$f"; return "${PIPESTATUS[0]}"; } 3>&1; }
 # MiB free in the container's pool
 free() { echo $(($(btrfs filesystem usage -b "/var/lib/incus/storage-pools/$c" | awk '/Free \(estimated\):/ { print $3 }') / 1048576)); }
 # text for a person's screen, a line at a time, its end kept when it is long
@@ -743,7 +748,7 @@ while sleep 3; do [ "$(free)" -ge $KEEP_MIB ] || { touch "$d/full"; kill -TERM "
 { timeout -k 30 "$SECS" incus exec "$c" -T --cwd / --env DOCKER_BUILDKIT=1 -- docker buildx build --builder default --progress plain --tag "$tag" "${args[@]}" - < "$d/Dockerfile" 2>&1 & echo $! > "$d/pid"; [ ! -e "$d/cancel" ] || kill -TERM $!; wait $!; echo $? > "$d/rc"; } | { if [ -n "$live" ]; then tee -p -a /dev/fd/3; else cat; fi; } | keep
 rc=$(cat "$d/rc"); rm -f "$d/pid"; kill $guard 2>/dev/null; wait $guard 2>/dev/null
 set -e
-uncancelled() { [ ! -e "$d/cancel" ] || fail "cancelled after $(($(date +%s) - t0)) s"; }
+uncancelled() { [ ! -e "$d/cancel" ] || fail; }
 uncancelled
 if [ -e "$d/full" ] && [ "$rc" != 0 ]; then
   inside docker builder prune -f </dev/null >/dev/null 2>&1 || :
@@ -777,8 +782,9 @@ need=$(jq -r '.[0].Size | if type == "number" and . >= 0 and . < 1e15 then . / 1
 [ $((free - need)) -ge $KEEP_MIB ] || fail "the image has $need MiB and $free are free in $c's pool, of which $KEEP_MIB have to stay"
 
 uncancelled
-ct=$(inside docker create "$tag" x </dev/null 2>"$s/err" | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
-o=$(inside docker export "$ct" </dev/null 2>"$s/err" | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
+ct=$(errs "$s/err" inside docker create "$tag" x </dev/null | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
+# tar reads on through what is no tar, so the time ends that too
+o=$(T=$((SECS / 4)) errs "$s/err" inside docker export "$ct" </dev/null | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
 inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :
 [ ! -e "$d/cancel" ] || incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
 uncancelled
