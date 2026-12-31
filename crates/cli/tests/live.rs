@@ -393,12 +393,22 @@ fn the_descriptors_come_on_one_line() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_probe_of_descriptors_sees_no_pipe_of_its_own() {
-    let o = Command::new("sh")
-        .args(["-c", &format!("for i in $(seq 300); do {OWN_FDS}; done")])
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new("sh");
+    c.args(["-c", &format!("for i in $(seq 300); do {OWN_FDS}; done")])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .unwrap();
+        .stderr(Stdio::null());
+    // sh starts with 0 1 2 only, as in sandbox: not with what the test's runner left open
+    // SAFETY: close_range is async-signal-safe and touches no memory
+    unsafe {
+        c.pre_exec(
+            || match libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            },
+        );
+    }
+    let o = c.output().unwrap();
     let t = String::from_utf8_lossy(&o.stdout);
     let runs: Vec<&str> = t.split(".\n").filter(|r| !r.is_empty()).collect();
     assert_eq!(runs.len(), 300);
