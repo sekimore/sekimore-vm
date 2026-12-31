@@ -1094,7 +1094,7 @@ impl Folder {
             }
         }
         for (p, k) in agreed {
-            self.base.agree(&p, k);
+            self.base.set(&p, k, By::Host);
         }
         clash.extend(self.in_the_way(&acts));
         if !clash.is_empty() {
@@ -1180,7 +1180,7 @@ impl Folder {
         self.wrote = writing.elapsed();
         self.note_lately(&ready, &persons);
         if self.base.fresh && self.all_known() {
-            self.base.settled();
+            self.base.settled(|p| self.host.contains_key(p));
         }
         self.save();
         let r = r.and_then(|()| Ok(conn.check()?));
