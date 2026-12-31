@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use sekimore_vm_guest_agent::{serve, Config};
-use sekimore_vm_proto::enter::{Size, Start, ToGuest, Tty, Zone};
+use sekimore_vm_proto::enter::{Size, Start, ToGuest, Tty, Work, Zone};
 use sekimore_vm_proto::signing;
 
 /// One test at a time: the open files are counted.
@@ -49,6 +49,7 @@ fn a_stream_of_signatures_ends_when_the_host_went() {
         let (mut host, guest) = through_vfkit();
         let cfg = Config {
             incus: "/nonexistent".into(),
+            build: "/nonexistent".into(),
             control: "/nonexistent".into(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
@@ -123,6 +124,7 @@ fn unread_input_does_not_keep_a_session() {
         };
         let cfg = Config {
             incus: incus.clone(),
+            build: "/nonexistent".into(),
             control: "/nonexistent".into(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
@@ -132,6 +134,7 @@ fn unread_input_does_not_keep_a_session() {
         };
         let t = std::thread::spawn(move || serve(guest, &cfg));
         let start = Start {
+            work: Work::Exec,
             zone: Zone::Sandbox,
             root: true,
             tty: tty.then(|| Tty {

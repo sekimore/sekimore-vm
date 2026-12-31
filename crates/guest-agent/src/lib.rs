@@ -34,6 +34,8 @@ use sekimore_vm_proto::signing;
 pub struct Config {
     /// The `incus` command.
     pub incus: PathBuf,
+    /// The zone VM's `ct-build.sh`.
+    pub build: PathBuf,
     /// Where the control channel's own server listens.
     pub control: PathBuf,
     /// Where the containers' files from the gateway are, and `<zone>.env`, its variables ([`env`]).
