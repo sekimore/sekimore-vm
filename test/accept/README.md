@@ -194,7 +194,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.ssh.person` | a person's `Host *` with `RemoteForward` and `SendEnv`: no connection, and both are named; with `Host * !sekimore-vm.*` it connects |
 | `enter.ssh.removed` | `ssh-config --remove` leaves no file |
 | `sync.refused` | the folder sync does not take the home folder, `~/.ssh` or the approvals |
-| `sync.start`, `sync.stop` | a new folder in the home folder and `/work` become the same, readable and writable in both zones; `status` has its line; after `--unset` nothing comes over |
+| `sync.start`, `sync.stop` | a new folder (in cargo's target folder) and `/work` become the same, readable and writable in both zones; `status` has its line; after `--unset` nothing comes over |
 | `sync.both-ways` | changes, a rename and a delete arrive on the other side; the times of six changes |
 | `sync.conflict` | changed on both sides: the zone's version has the name, the person's is next to it, and `status` counts and names it |
 | `sync.hostile` | links to a folder outside, a directory swapped for one, a pipe, `.git`, device, stream and short names: none is on the host, nothing outside changed, and `status` counts them |
