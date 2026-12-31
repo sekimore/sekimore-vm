@@ -73,6 +73,8 @@ options = { history = "5G" }      # of replaced and removed files; this is the d
   `<name>.sync-conflict-<time>-host`.
 - It stops and asks before the zone deletes or replaces very much: more than 200 files in ten minutes,
   more than half of them (from 10 on), all of them, or anything after the zone's disk was made anew.
+- Another folder for the same project, also one put in the same place, begins like a first sync: what
+  either side has goes to the other, and nothing is deleted because the first folder had it.
 - What it replaces or removes on the host goes to `sync/<project>/work/history` in sekimore-vm's state
   folder: for 30 days, the last version of a file longer. When it is full, the zone's versions go
   first; before yours go, it asks.

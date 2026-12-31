@@ -73,6 +73,7 @@ fn about(q: &FolderQuestion) -> String {
     let mut s = format!("{what} ({wher})");
     for (is, why) in [
         (q.new_in_vm, "the zone's folder is a new one"),
+        (q.new_on_host, "the folder here is another one than before"),
         (
             q.record_lost,
             "the record of what both sides had could not be read",
@@ -266,6 +267,10 @@ fn configure(
         if let Some(why) = paths.not_shareable(&f.host).or(f.wrong.clone()) {
             return Err(format!("{} is not synced: {why}", f.host.display()));
         }
+        // a slip in the name would sync an empty folder
+        if !f.host.is_dir() {
+            return Err(format!("{}: there is no such folder", f.host.display()));
+        }
     }
     if new != text {
         write(file, &new).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -419,6 +424,7 @@ mod tests {
             conflicts: 0,
             lately: 0,
             new_in_vm: false,
+            new_on_host: false,
             record_lost: false,
             all_gone: false,
             history_full: false,

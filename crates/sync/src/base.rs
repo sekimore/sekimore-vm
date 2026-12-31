@@ -26,6 +26,11 @@ struct Head {
     fresh: bool,
     #[serde(default)]
     lost: bool,
+    #[serde(default)]
+    moved: bool,
+    /// The host's folder it was made with.
+    #[serde(default)]
+    host: String,
 }
 
 /// What a line says about its path and key.
@@ -63,11 +68,15 @@ pub struct Coming {
 pub struct Base {
     path: PathBuf,
     pub tree: String,
+    host: String,
     /// What both sides had is not known, though they were synced once: the VM's folder is another
-    /// one than before, or this record could not be read. Until the two were the same again.
+    /// one than before, or the host's is, or this record could not be read. Until the two were the
+    /// same again.
     pub fresh: bool,
     /// It is the record.
     pub lost: bool,
+    /// It is the host's folder.
+    pub moved: bool,
     map: BTreeMap<String, Key>,
     /// Whose version is the VM's.
     vm: HashSet<String>,
@@ -114,8 +123,10 @@ impl Base {
         let mut b = Base {
             path: path.to_owned(),
             tree: String::new(),
+            host: String::new(),
             fresh: false,
             lost: false,
+            moved: false,
             map: BTreeMap::new(),
             vm: HashSet::new(),
             over: HashSet::new(),
@@ -141,8 +152,9 @@ impl Base {
                 b.over.clear();
                 b.made.clear();
                 b.coming.clear();
-                (b.fresh, b.lost) = (true, true);
+                (b.fresh, b.lost, b.moved) = (true, true, false);
                 b.tree.clear();
+                b.host.clear();
                 Ok((b, Some(why)))
             }
         }
@@ -160,7 +172,8 @@ impl Base {
             return Err(format!("its format is {}, not {FORMAT}", head.format));
         }
         self.tree = head.tree;
-        (self.fresh, self.lost) = (head.fresh, head.lost);
+        self.host = head.host;
+        (self.fresh, self.lost, self.moved) = (head.fresh, head.lost, head.moved);
         for l in lines {
             let (p, k, note): Line =
                 serde_json::from_slice(l).map_err(|e| format!("a bad line: {e}"))?;
@@ -275,8 +288,27 @@ impl Base {
 
     /// Forgets everything: the VM's folder is another one now.
     pub fn restart(&mut self, tree: &str) -> io::Result<()> {
+        self.forget(false);
+        self.tree = tree.to_owned();
+        self.rewrite()
+    }
+
+    /// `host` is the host's folder. If it was another one: what that one had says nothing about
+    /// this one, and its files are not to be deleted in the VM as if they had been deleted here.
+    pub fn of_host(&mut self, host: &str) -> io::Result<()> {
+        if self.host == host {
+            return Ok(());
+        }
+        if !self.host.is_empty() {
+            self.forget(true);
+        }
+        self.host = host.to_owned();
+        self.rewrite()
+    }
+
+    fn forget(&mut self, moved: bool) {
         if !self.map.is_empty() || !self.coming.is_empty() {
-            (self.fresh, self.lost) = (true, false);
+            (self.fresh, self.lost, self.moved) = (true, false, moved);
         }
         let made = self.vm.difference(&self.over);
         let made = made.filter_map(|p| Some((p.clone(), *self.map.get(p)?)));
@@ -285,15 +317,13 @@ impl Base {
         self.coming.clear();
         self.vm.clear();
         self.over.clear();
-        self.tree = tree.to_owned();
-        self.rewrite()
     }
 
     /// Both sides are the same: from here on it is known what each had.
     /// `there`: whether the host has it, though it is not the same on both.
     pub fn settled(&mut self, there: impl Fn(&str) -> bool) {
         if self.fresh {
-            (self.fresh, self.lost) = (false, false);
+            (self.fresh, self.lost, self.moved) = (false, false, false);
             self.made.retain(|p, _| there(p));
             self.file = None;
         }
@@ -337,6 +367,8 @@ impl Base {
             tree: self.tree.clone(),
             fresh: self.fresh,
             lost: self.lost,
+            moved: self.moved,
+            host: self.host.clone(),
         })?;
         b.push(b'\n');
         for (p, k) in &self.map {
