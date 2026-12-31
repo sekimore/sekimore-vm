@@ -830,7 +830,8 @@ check_docker_devices() {
   for a in "--privileged" "--cap-add ALL --device-cgroup-rule a_*:*_rwm --security-opt seccomp=unconfined --security-opt apparmor=unconfined" "--privileged --pid host -v /dev:/dev"; do
     read -ra opts <<<"$a"; opts=("${opts[@]//_/ }")
     o=$(nested $S "${opts[@]}" sv-plain sh -c "$try" | one)
-    [[ $o == *"not permitted"*end && $o != *it-* && $o != *block:* ]] || bad="$bad run $a: $o;"
+    # what went wrong and what was said come apart: "end" need not be the last word
+    [[ $o == *"not permitted"* && " $o " == *" end "* && $o != *it-* && $o != *block:* ]] || bad="$bad run $a: $o;"
   done
   o=$(nested $S --device "$disk" sv-plain head -c 1 "$disk" | one); [[ $o == *"no such file"* ]] || bad="$bad --device $disk: $o;"; said="$said --device $disk: $(echo "$o" | cut -c1-120);"
   [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
@@ -948,7 +949,9 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_new; check_layer; check_build; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
+  restarts) check_work_size; check_restarts; check_new; check_layer; check_build; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root
+    # a new container comes without the rows' helpers, which the rows after these run in it
+    o=$(bash "$here/zone.sh" push </dev/null 2>&1); [ "$o" = ok ] || res helpers FAIL "not copied into $S and $T again: $o" ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed> <trusted-only> <denied>" >&2; exit 2 ;;
 esac
 echo DONE
