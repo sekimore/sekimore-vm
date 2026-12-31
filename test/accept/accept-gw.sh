@@ -146,9 +146,7 @@ zones_rows() {
 
 # the disks go with the run when asked to: also after a failure, but not from under a VM
 # after the last `down`. approve/settings.toml has [vm], which an older build cannot read
-# state.sqlite3 of this build may have a schema that an older build refuses (Issue #204 added one):
-# once the daemon is down it goes (vms_rows leaves no zone VM in it, suspend.sh no saved state)
-at_finish() { rm -f "$WORK/approve/settings.toml"; [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"; [ "$DOWN_FAILED" = 1 ] || rm -f "${VMHOME:?}/state.sqlite3" "${VMHOME:?}/state.sqlite3-wal" "${VMHOME:?}/state.sqlite3-shm"; }
+at_finish() { rm -f "$WORK/approve/settings.toml"; [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"; }
 
 assert_host
 row windows.only INFO "rows of accept-gw.ps1 that are not here: openvmm.pin (vfkit.pin instead) and host.smart-app-control (Windows only)"

@@ -53,12 +53,17 @@ pub struct Binding {
     pub program: String,
 }
 
-/// A disk file as it stands: a write, a copy over it or a new size changes one of these.
+/// A disk file as it stands: a write, a copy over it or a new size changes one of these. The
+/// change time also catches a modified time set back by hand (`touch -r`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
     pub len: u64,
     pub modified_secs: u64,
     pub modified_nanos: u32,
+    #[serde(default)]
+    pub changed_secs: i64,
+    #[serde(default)]
+    pub changed_nanos: i64,
     pub id: u64,
 }
 
@@ -163,16 +168,18 @@ pub fn disk(p: &Path) -> io::Result<Disk> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     #[cfg(unix)]
-    let id = {
+    let (id, changed_secs, changed_nanos) = {
         use std::os::unix::fs::MetadataExt;
-        m.ino()
+        (m.ino(), m.ctime(), m.ctime_nsec())
     };
     #[cfg(not(unix))]
-    let id = 0;
+    let (id, changed_secs, changed_nanos) = (0, 0, 0);
     Ok(Disk {
         len: m.len(),
         modified_secs: t.as_secs(),
         modified_nanos: t.subsec_nanos(),
+        changed_secs,
+        changed_nanos,
         id,
     })
 }
@@ -442,5 +449,36 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(p.disk("zone"), b"disk, written to").unwrap();
         assert!(mismatch(&b, &bound(&p)).unwrap().contains("disk"));
+    }
+
+    /// A disk written to, of the same length, with its modified time put back: the change time
+    /// still tells.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_whose_modified_time_was_put_back_differs() {
+        let (_d, p) = home();
+        let b = bound(&p);
+        let then = std::fs::metadata(p.disk("zone"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(p.disk("zone"), b"DISK").unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(p.disk("zone"))
+            .unwrap();
+        f.set_modified(then).unwrap();
+        drop(f);
+        let now = bound(&p);
+        assert_eq!(
+            (
+                now.disk.len,
+                now.disk.modified_secs,
+                now.disk.modified_nanos
+            ),
+            (b.disk.len, b.disk.modified_secs, b.disk.modified_nanos)
+        );
+        assert!(mismatch(&b, &now).unwrap().contains("disk"));
     }
 }

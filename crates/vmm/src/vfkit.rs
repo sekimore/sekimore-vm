@@ -602,8 +602,8 @@ mod run {
             None => format!("it answered {code}"),
         };
         let runs = match v["resumed"].as_bool() {
-            Some(false) => "; the VM stays paused",
-            _ => "",
+            Some(false) => format!("; {}", crate::STAYS_PAUSED),
+            _ => String::new(),
         };
         Err(io::Error::other(format!(
             "vfkit did not save the VM: {why}{runs}"

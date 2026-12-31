@@ -30,12 +30,13 @@ use sekimore_vm_api::{CreateVm, Destroyed, VmState, ZoneVm, ZoneVms, DEFAULT_VM}
 use crate::config::Paths;
 use crate::sizes;
 
-/// What each schema adds to the one before: `STEPS[0]` makes schema 1, `STEPS[1]` schema 2, and so
-/// on. Later state appends a step of its own (a new table, in a module of its own), so that the
-/// file of an older version is brought up to date step by step.
-const STEPS: &[&str] = &[TABLES, crate::saves::TABLE];
-/// The schema this version makes (`PRAGMA user_version`), and the newest it reads.
-const SCHEMA: i64 = STEPS.len() as i64;
+/// The schema this version makes (`PRAGMA user_version`), and the newest it reads. A change that
+/// only adds (a table, in [`ADDED`]) keeps the schema, so an older version still reads the file:
+/// the schema goes up only for a change an older version would misread.
+const SCHEMA: i64 = 1;
+/// Tables added after schema 1, each in the module that uses it: `CREATE TABLE IF NOT EXISTS`,
+/// made by every write where missing. A reader finds out whether its table is there.
+const ADDED: &[&str] = &[crate::saves::TABLE];
 /// Names nobody can create: the gw VM's and the default zone VM's.
 const RESERVED: [&str; 2] = ["gw", DEFAULT_VM];
 /// How long a write waits for another one (another CLI, the daemon) to end.
@@ -128,9 +129,7 @@ fn folder(id: i64) -> String {
 }
 
 /// Opens the state, making it (and the home) when `make`; `None` when it is not there and not to
-/// be made. A newer schema is refused, not written. An older one is brought up to this one by a
-/// write (`make`) only: a read leaves the file to the older version that may still use it, and
-/// what a later step adds is not there for it.
+/// be made. A newer schema is refused, not written. A write makes the [`ADDED`] tables.
 pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsError> {
     let f = file(paths);
     let io_failed = |e: io::Error| VmsError::Failed(format!("{}: {e}", f.display()));
@@ -191,8 +190,8 @@ pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsE
     }
     if v < SCHEMA {
         if !make {
-            // v == 0: nothing was ever written, as no file
-            return Ok((v > 0).then_some(c));
+            // nothing was ever written: as no file
+            return Ok(None);
         }
         let mut c = c;
         let t = c
@@ -203,16 +202,25 @@ pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsE
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(failed(paths))?;
         if v < SCHEMA {
-            for step in &STEPS[v.max(0) as usize..] {
-                t.execute_batch(step).map_err(failed(paths))?;
-            }
+            t.execute_batch(TABLES).map_err(failed(paths))?;
             t.pragma_update(None, "user_version", SCHEMA)
                 .map_err(failed(paths))?;
         }
         t.commit().map_err(failed(paths))?;
-        return Ok(Some(c));
+        return added(paths, c).map(Some);
+    }
+    if make {
+        return added(paths, c).map(Some);
     }
     Ok(Some(c))
+}
+
+/// Makes the [`ADDED`] tables that are not there yet.
+fn added(paths: &Paths, c: Connection) -> Result<Connection, VmsError> {
+    for table in ADDED {
+        c.execute_batch(table).map_err(failed(paths))?;
+    }
+    Ok(c)
 }
 
 /// Every row, checked once more, and the next id. The table's checks hold for what this program
@@ -699,7 +707,7 @@ mod tests {
     fn a_newer_schema_is_not_written() {
         let (_d, p) = home();
         create(&p, &named("a")).unwrap();
-        by_hand(&p, &format!("PRAGMA user_version = {}", SCHEMA + 1));
+        by_hand(&p, "PRAGMA user_version = 2");
         assert_eq!(create(&p, &named("b")).unwrap_err().code(), 500);
         assert!(list(&p, VmState::Stopped)
             .unwrap_err()
@@ -712,34 +720,38 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    /// The file of a version before the saved states: its zone VMs stay. A read leaves it as it is,
-    /// for that version; a write adds the new table.
+    /// The file of a version before the saved states: a read leaves it as it is, a write adds the
+    /// table and keeps the schema, so that version still reads it.
     #[test]
-    fn a_file_of_the_first_schema_is_brought_up_to_date_by_a_write() {
+    fn a_table_added_later_keeps_the_schema() {
         let (_d, p) = home();
         create(&p, &named("a")).unwrap();
-        by_hand(&p, "DROP TABLE saves; PRAGMA user_version = 1");
+        by_hand(&p, "DROP TABLE saves");
         let names = |p: &Paths| {
             let l = list(p, VmState::Stopped).unwrap();
             l.vms.into_iter().map(|v| v.name).collect::<Vec<_>>()
         };
-        let version = || {
+        let tables = || {
             let c = Connection::open(file(&p)).unwrap();
-            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap()
+            let v: i64 = c
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            let n: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'saves'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (v, n)
         };
         assert_eq!(names(&p), ["zone", "a"]);
         assert_eq!(crate::saves::read(&p, "zone").unwrap(), None);
         crate::saves::forget(&p, "zone").unwrap();
-        assert_eq!(version(), 1);
+        assert_eq!(tables(), (1, 0));
         create(&p, &named("b")).unwrap();
         assert_eq!(names(&p), ["zone", "a", "b"]);
-        assert_eq!(version(), SCHEMA);
-        let c = Connection::open(file(&p)).unwrap();
-        let n: i64 = c
-            .query_row("SELECT count(*) FROM saves", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0);
+        assert_eq!(tables(), (1, 1));
     }
 
     /// Several CLIs and the daemon at once: each its own id, none lost.

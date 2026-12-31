@@ -433,7 +433,13 @@ impl<H: Host> Service<H> {
             self.wait_ctl(Some("gw"), self.timing.ctl)?;
             let file = self.take_save(&s);
             let i = self.lock().vms.iter().position(|v| v.name == DEFAULT_VM);
-            self.start_at(i.ok_or("no zone VM")?, file.clone())?;
+            if let Err(e) = self.start_at(i.ok_or("no zone VM")?, file.clone()) {
+                // used once: not left for a later up
+                if let Some(f) = &file {
+                    let _ = saves::remove_any(f);
+                }
+                return Err(e);
+            }
             if let Some(f) = file {
                 self.restored(&f, s.at)?;
             }
@@ -504,7 +510,18 @@ impl<H: Host> Service<H> {
                 |s| (s.memory_mib, s.cpus),
             );
             match saves::binding(paths, DEFAULT_VM, &verified.sha256, memory, cpus) {
-                Ok(now) => saves::mismatch(&saved.binding, &now),
+                Ok(now) => saves::mismatch(&saved.binding, &now).or_else(|| {
+                    // the disk grows to the settings before the start: the memory knows the
+                    // shorter one (a smaller size leaves the disk as it is)
+                    let want = sizes.map_or(0, |s| s.disk_mib << 20);
+                    (saved.binding.disk.len < want).then(|| {
+                        format!(
+                            "the settings ask for a disk of {} MiB, it was saved with {} MiB",
+                            want >> 20,
+                            saved.binding.disk.len >> 20
+                        )
+                    })
+                }),
                 Err(e) => Some(e),
             }
         };
@@ -688,11 +705,18 @@ impl<H: Host> Service<H> {
             v.proc.take().ok_or_else(|| failed("no zone VM".into()))?
         };
         if let Err(e) = p.save(&writing) {
+            let paused = e.to_string().contains(sekimore_vm_vmm::STAYS_PAUSED);
             {
                 let mut g = self.lock();
                 let v = &mut g.vms[i];
                 v.proc = Some(p);
-                v.state = VmState::Running;
+                if paused {
+                    // it does not run on: down ends its VMM, up boots it again
+                    v.state = VmState::Failed;
+                    v.error = Some(format!("{}: it was not saved: {e}", v.name));
+                } else {
+                    v.state = VmState::Running;
+                }
             }
             let _ = saves::remove_any(&writing);
             self.start_folders();

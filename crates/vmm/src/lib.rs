@@ -126,6 +126,9 @@ impl Verified {
     }
 }
 
+/// What a failed [`VmProcess::save`] says when the VM did not run on: it stays paused.
+pub const STAYS_PAUSED: &str = "the VM stays paused";
+
 /// One running VM process.
 pub trait VmProcess: Send {
     fn pid(&self) -> u32;
@@ -151,7 +154,8 @@ pub trait VmProcess: Send {
         None
     }
     /// Pauses the VM, saves its whole state to `path` and stops it; the VMM then exits by itself.
-    /// An error: nothing usable was saved, and the VM runs on unless the error says otherwise.
+    /// An error: nothing usable was saved, and the VM runs on unless the error says
+    /// [`STAYS_PAUSED`].
     /// Only a VM started with [`VmSpec::machine_id`] can be saved.
     fn save(&mut self, _path: &Path) -> io::Result<()> {
         Err(io::Error::new(

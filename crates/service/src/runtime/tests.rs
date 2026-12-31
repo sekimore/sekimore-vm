@@ -151,6 +151,8 @@ struct World {
     save_error: Option<String>,
     /// a restore of the zone VM fails: its VMM exits at once
     restore_fails: bool,
+    /// the VMM to restore the zone VM does not start
+    restore_start_fails: bool,
 }
 
 fn sizes_of(memory: u64) -> ZoneSizes {
@@ -261,6 +263,9 @@ impl Host for Fake {
             assert_eq!(saves::read(paths, "zone").unwrap(), None);
             assert!(spec.machine_id.is_some());
             self.w().calls.push(format!("restore {}", spec.name));
+            if self.w().restore_start_fails {
+                return Err("vfkit: no such file".into());
+            }
             if self.w().restore_fails {
                 let p = self.add_proc(&spec.name);
                 self.proc(&spec.name).lock().unwrap().exited = Some(1);
@@ -1838,6 +1843,40 @@ fn the_gw_vm_is_never_saved_and_a_zone_that_does_not_run_is_not_either() {
     assert!(!saves::dir(&paths, "zone").exists() && !svc.exit_requested());
 }
 
+/// A save that failed after the VM was paused, and it was not resumed: the zone VM is not said
+/// to run.
+#[test]
+fn a_save_that_leaves_the_vm_paused_marks_it_failed() {
+    let (_d, f) = with_home(|w| {
+        w.save_error = Some(format!(
+            "vfkit did not save the VM: no room; {}",
+            sekimore_vm_vmm::STAYS_PAUSED
+        ))
+    });
+    let paths = f.1.clone().unwrap();
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    assert!(svc.suspend("zone").is_err());
+    let z = zone_of(&svc.status());
+    assert_eq!(z.state, VmState::Failed);
+    assert!(z.error.as_deref().unwrap().contains("paused"), "{z:?}");
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+    assert!(!svc.exit_requested());
+    svc.down().unwrap();
+}
+
+/// The VMM to restore with does not start: the state it was given is not left behind.
+#[test]
+fn a_restore_whose_vmm_does_not_start_leaves_no_state() {
+    let (_d, f) = suspended_world(|_| {});
+    let paths = f.1.clone().unwrap();
+    f.w().restore_start_fails = true;
+    let svc = Service::new(f.clone(), fast());
+    assert!(svc.up().is_err());
+    assert!(!saves::restoring(&paths, "zone").exists());
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+}
+
 #[test]
 fn a_save_that_fails_leaves_everything_running() {
     let (_d, f) = with_home(|w| w.save_error = Some("vfkit did not save the VM: no room".into()));
@@ -1884,6 +1923,40 @@ fn a_state_whose_disk_moved_on_is_discarded_and_the_zone_boots_from_its_disk() {
     // told once: a later up of the running VMs, and the status, do not say it again
     assert_eq!(zone_of(&svc.up().unwrap()).resumed, None);
     assert_eq!(zone_of(&svc.status()).resumed, None);
+}
+
+/// Settings that ask for a longer disk: it grows before the start, so the saved memory, which
+/// knows the shorter one, is not restored. The same settings restore it.
+#[test]
+fn a_state_saved_with_a_shorter_disk_than_the_settings_ask_is_discarded() {
+    let small = |w: &mut World| {
+        let mut s = sizes_of(8192);
+        s.disk_mib = 0;
+        w.sizes = Some(Ok(s));
+        w.sizes_out = ("size sandbox 30720\nsize work 4096\n".into(), 0);
+    };
+    let (_d, f) = suspended_world(small);
+    let svc = Service::new(f.clone(), fast());
+    let r = zone_of(&svc.up().unwrap()).resumed.unwrap();
+    assert!(r.restored, "{r:?}");
+    svc.suspend("zone").unwrap();
+    let paths = f.1.clone().unwrap();
+    assert!(saves::read(&paths, "zone").unwrap().is_some());
+    f.w().sizes = Some(Ok(sizes_of(8192)));
+    let svc = Service::new(f.clone(), fast());
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    let r = zone_of(&st).resumed.unwrap();
+    assert!(
+        !r.restored
+            && r.why
+                .as_deref()
+                .unwrap()
+                .contains("the settings ask for a disk of 102400 MiB"),
+        "{r:?}"
+    );
+    assert!(!f.calls()[n..].contains(&"restore zone".to_string()));
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
 }
 
 #[test]
