@@ -275,13 +275,14 @@ cat > /usr/local/lib/sekivm/gateway-in.sh <<'EOF'
 c=$1
 is=$(timeout 20 incus list "^$c\$" -c s -f csv </dev/null 2>/dev/null) || { echo "Incus does not say whether it runs"; exit 1; }
 case $is in RUNNING) ;; STOPPED) exit 0 ;; *) echo "it is ${is:-not there}"; exit 1 ;; esac
-if incus config device get "$c" app source </dev/null >/dev/null 2>&1; then sh='/opt/sekimore/libexec/busybox sh'; else sh=sh; fi
+# our own image has a busybox at the layer's place too (for ssh): this alone tells the two apart
+if incus config device get "$c" app source </dev/null >/dev/null 2>&1; then layer=1 sh='/opt/sekimore/libexec/busybox sh'; else layer='' sh=sh; fi
 # shellcheck disable=SC2016 # expanded in the container
 in='
 g=/opt/sekimore/gateway to=/usr/local/bin/sekimore
 bb=/opt/sekimore/libexec/busybox; [ -x $bb ] || bb=busybox
 # its start makes /run new, and in one with the app layer trusts the certificate too
-if [ $bb = busybox ]; then systemctl is-system-running --wait >/dev/null 2>&1
+if [ -z "$2" ]; then systemctl is-system-running --wait >/dev/null 2>&1
 else n=0; until [ -e /run/sekimore/ca.crt ] || [ $n -ge 30 ]; do n=$((n + 1)); $bb sleep 1; done; fi
 r=0
 $bb sh -c "$1" ca.sh || { echo "the certificates it trusts are not as they should be"; r=1; }
@@ -303,10 +304,10 @@ else
   fi
 fi || { echo "$to is not the program of the gateway"; r=1; }
 # services that start from now on get the variables of today (env, by a generator of the image)
-[ $bb != busybox ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }
+[ -n "$2" ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }
 exit $r'
 # shellcheck disable=SC2086 # $sh is one word or two
-exec incus exec "$c" --cwd / -- $sh -c "$in" gateway-in "$(cat /opt/sekimore/ca.sh)" </dev/null 2>&1
+exec incus exec "$c" --cwd / -- $sh -c "$in" gateway-in "$(cat /opt/sekimore/ca.sh)" "$layer" </dev/null 2>&1
 EOF
 chmod 0755 /usr/local/lib/sekivm/gateway-in.sh
 
