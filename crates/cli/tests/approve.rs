@@ -45,6 +45,8 @@ struct World {
     not_ready: Vec<String>,
     /// The key the gateway takes from the settings with the next rules, for the sandbox.
     signing: Option<&'static str>,
+    /// What the gateway says of the hosts at private addresses, once there are rules.
+    private: Value,
     applied_at_ready: usize,
     /// How many rules were in force when the containers got the gateway's files, each time.
     brought: Vec<(bool, usize)>,
@@ -127,6 +129,7 @@ impl World {
                 row["applied"] = json!({"project": body["project"], "trusted": body["trusted"],
                     "approval_id": body["approval_id"], "key": self.managed.as_ref().unwrap()[0]});
                 row["allow_domains"] = 1.into();
+                row["allow_private"] = self.private.clone();
                 row["git_signing"] = self.signing.filter(|_| *t == "sandbox").into();
                 self.applied.push(body.clone());
                 (200, json!({"name": t, "token": token}))
@@ -229,6 +232,7 @@ impl Host {
             turn: 0,
             not_ready: vec![],
             signing: None,
+            private: Value::Null,
             applied_at_ready: 0,
             brought: vec![],
             not_brought: None,
@@ -1012,6 +1016,80 @@ fn restart_with_an_older_daemon_says_how_to_get_the_new_one() {
         err.contains("no such path: /v1/wires. The daemon is an older one: down, then up, brings the new daemon\n"),
         "{err}"
     );
+}
+
+#[test]
+fn a_host_in_the_persons_own_network_is_asked_for_by_name_and_shown_after() {
+    let h = Host::new("private");
+    let entry = "git.corp.example in 10.20.0.0/16";
+    std::fs::write(
+        h.file(),
+        "allow_domains: [pypi.org]\nallow_private:\n  - host: git.corp.example\n    range: 10.20.0.0/16\n",
+    )
+    .unwrap();
+    {
+        let mut w = h.world.lock().unwrap();
+        w.check["changes"]["added"].as_array_mut().unwrap().push(
+            json!({"key": "allow_private", "entry": entry, "effect": "opens", "weight": "harm"}),
+        );
+        w.private = json!([entry]);
+    }
+    let args = ["approve", "shop", "--file", &h.file()];
+    let (code, screen) = h.at_terminal(&args, "", "n\n");
+    assert_eq!((code, h.applied()), (1, 0), "{screen}");
+    let first = format!(
+        "opens in your own network, and can do harm:\n  both zones  allow_private  {entry}: the AI in sandbox, and trusted, reach this host in your own network  (line 3)\nopens:\n"
+    );
+    assert!(screen.contains(&first), "{screen}");
+    let count = "opens 3 (wildcards 0); 1 in your own network can do harm\n";
+    let at = |s: &str| {
+        screen
+            .find(s)
+            .unwrap_or_else(|| panic!("{s}\n--\n{screen}"))
+    };
+    assert!(
+        at(&first) < at(count) && at(count) < at("[y/N] "),
+        "{screen}"
+    );
+
+    let (code, screen) = h.at_terminal(&args, "", "y\n");
+    assert_eq!((code, h.applied()), (0, 2), "{screen}");
+    let (_, out, _) = h.run(&["status"]);
+    for zone in ["sandbox ", "trusted "] {
+        let line = format!("rules {zone} reaches {entry}, a private address\n");
+        assert!(out.contains(&line), "{line}\n--\n{out}");
+    }
+    let (_, out, _) = h.run(&["status", "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    for z in v["rules"]["zones"].as_array().unwrap() {
+        assert_eq!(z["private"], json!([entry]));
+    }
+
+    // the machine of the gateway is itself in all of the range: said, not promised
+    for row in &mut h.world.lock().unwrap().tenants {
+        row["allow_private_closed"] = json!([entry]);
+    }
+    let (_, out, _) = h.run(&["status"]);
+    for zone in ["sandbox ", "trusted "] {
+        let line = format!("rules {zone} does not reach {entry}: the gateway's own networks have all of this range\n");
+        assert!(out.contains(&line), "{line}\n--\n{out}");
+    }
+    assert!(!out.contains(", a private address"), "{out}");
+}
+
+#[test]
+fn a_ceiling_on_private_addresses_that_went_away_closes() {
+    let h = Host::new("private-ceiling");
+    let f = h.dir.join("sekimore-vm/config.toml");
+    std::fs::write(&f, "[ceiling]\ndeny_private = true\n").unwrap();
+    h.approve();
+    std::fs::write(&f, "[ceiling]\n").unwrap();
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains("up: closed both zones: "), "{err}");
+    let (_, out, _) = h.run(&["status"]);
+    let gone = "your settings no longer keep hosts at private addresses closed";
+    assert!(out.contains(gone), "{out}");
 }
 
 #[test]
