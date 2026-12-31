@@ -7,7 +7,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 use common::{opts, Pair, LONG};
-use sekimore_vm_sync::host::{Answer, Options, State};
+use sekimore_vm_sync::host::{Options, State};
 
 fn of(vm: &str) -> Options {
     Options {
@@ -74,8 +74,11 @@ fn one_that_is_not_there_is_waited_for() {
     assert_eq!(p.read("vm/workspace/shop", "a"), "host");
 }
 
+/// Windows renames no folder while one below it is open; the zone does.
+#[cfg(unix)]
 #[test]
 fn one_that_is_removed_deletes_nothing_here() {
+    use sekimore_vm_sync::host::Answer;
     let p = synced(&[("a", "0"), ("b", "0"), ("d/c", "0")]);
     // in one step: what is deleted one after the other are deletes
     fs::rename(p.path("vm", "workspace"), p.dir.join("away")).unwrap();
