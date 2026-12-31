@@ -189,6 +189,18 @@ try {
   $dns = Ap-Net
   $ok = $r.Code -eq 0 -and $r.Out -match 'both zones are closed' -and $s1.Out -match 'rules  nothing approved$' -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns -eq $ApNone
   Row 'rules.withdraw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "withdrawn: $($r.Out); the gateway: $t; status: $($s1.Out); $dns"
+
+  # closed zones are what the person chose: a start is no failure then, and an approval alone opens them
+  $null = Svm @('down')
+  $r = Svm @('up')
+  $r2 = Svm @('restart', 'gw')
+  $dns = Ap-Net
+  $r3 = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
+  $want = Ap-Want 'yes' 'no' 'no' 'yes'
+  $dns2 = ''
+  for ($i = 0; $i -lt 20 -and $dns2 -ne $want; $i++) { if ($i) { Start-Sleep 1 }; $dns2 = Ap-Net }
+  $ok = $r.Code -eq 0 -and $r.Out -match 'rules  nothing approved' -and $r2.Code -eq 0 -and ($dns -replace ', wires .*') -eq ($ApNone -replace ', wires .*') -and $dns -match ', gw VM ok$' -and $r3.Code -eq 0 -and $dns2 -eq $want
+  Row 'rules.withdraw.start' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up with nothing approved: exit $($r.Code), $($r.Out); restart gw: exit $($r2.Code), $($r2.Out); $dns; then approved, without another up: exit $($r3.Code), $dns2"
 } finally {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'
   $null = Svm @('approve', '--withdraw')

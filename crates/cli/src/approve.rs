@@ -689,3 +689,12 @@ fn close_leftovers(paths: &Paths, store: &Store) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Nobody approved anything, and the gateway says that both zones are closed: then no network is
+/// what a person chose. In doubt it is not so.
+pub fn closed(paths: &Paths) -> bool {
+    let store = Store::new(paths.approvals.clone());
+    matches!(store.current(), Ok(None))
+        && in_force(&Rest(paths), &zones(), "")
+            .is_ok_and(|v| v.iter().all(|f| *f == InForce::Closed))
+}

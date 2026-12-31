@@ -166,6 +166,14 @@ _r=$(svm approve accept --withdraw); _c=$?; _s=$(svm status); _t=$(ap_tenants); 
 [ $_c = 0 ] && ap_has "$_r" 'both zones are closed' && ap_has "$_s" '^rules  nothing approved$' && [ "$_t" = "$AP_CLOSED" ] && [ "$_n" = "$AP_NONE" ]
 row rules.withdraw "$(verdict_of $?)" "withdrawn: $_r; the gateway: $_t; status: $_s; $_n"
 
+# closed zones are what the person chose: a start is no failure then, and an approval alone opens them
+_o=$(svm down); _r=$(svm up); _c=$?; _r2=$(svm restart gw); _c2=$?; _n=$(ap_net)
+_r3=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c3=$?
+for _i in $(seq 20); do _n2=$(ap_net); [ "$_n2" = "$(ap_want yes no no yes)" ] && break; sleep 1; done
+[ $_c = 0 ] && ap_has "$_r" '^rules  nothing approved$' && [ $_c2 = 0 ] && [ "${_n%, wires *}" = "${AP_NONE%, wires *}" ] && [[ $_n == *', gw VM ok' ]] && [ $_c3 = 0 ] && [ "$_n2" = "$(ap_want yes no no yes)" ]
+row rules.withdraw.start "$(verdict_of $?)" "down and up with nothing approved: exit $_c, $_r; restart gw: exit $_c2, $_r2; $_n; then approved, without another up: exit $_c3, $_n2"
+_r=$(svm approve accept --withdraw) || note "withdraw again: $_r"
+
 _o=$(gw own-rules 60)
 # settings.toml stays until the end of the run: the daemon that runs now was started with it
 SEKIMORE_VM_CONFIG=$AP_WAS_CONFIG

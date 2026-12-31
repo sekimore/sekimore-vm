@@ -2,8 +2,8 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, PATH_DOWN, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_READY, PATH_RESTART_GW,
-    PATH_STATUS, PATH_UP, PATH_WIRES,
+    ErrorBody, Status, Wait, PATH_DOWN, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_READY,
+    PATH_RESTART_GW, PATH_STATUS, PATH_UP, PATH_WIRES,
 };
 use serde::Serialize;
 
@@ -39,6 +39,14 @@ fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
     }
 }
 
+/// Without a body, as an older program asks: for all.
+fn waits(body: &[u8], f: impl FnOnce(Wait) -> Status) -> (u16, Vec<u8>) {
+    match body {
+        b"" => answer(Ok(f(Wait::default()))),
+        b => with_body(b, |w| Ok(f(w))),
+    }
+}
+
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let want = match path {
         PATH_STATUS => "GET",
@@ -52,8 +60,8 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
     match path {
         PATH_STATUS => answer(Ok(api.status())),
         PATH_UP => answer(api.up()),
-        PATH_READY => answer(Ok(api.ready())),
-        PATH_WIRES => answer(Ok(api.wires())),
+        PATH_READY => waits(body, |w| api.ready(w)),
+        PATH_WIRES => waits(body, |w| api.wires(w)),
         PATH_RESTART_GW => answer(api.restart("gw")),
         PATH_GATEWAY => with_body(body, |c| api.gateway(&c)),
         PATH_GATEWAY_KEYS => with_body(body, |k| api.gateway_keys(&k)),
@@ -64,7 +72,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sekimore_vm_api::{Status, VmState, VmStatus};
+    use sekimore_vm_api::{VmState, VmStatus};
     use std::sync::Mutex;
 
     struct FakeApi {
@@ -104,8 +112,9 @@ mod tests {
             self.calls.lock().unwrap().push("up");
             self.up.clone().map(|_| st(VmState::Running))
         }
-        fn ready(&self) -> Status {
-            self.calls.lock().unwrap().push("ready");
+        fn ready(&self, w: Wait) -> Status {
+            let call = if w.closed { "ready, closed" } else { "ready" };
+            self.calls.lock().unwrap().push(call);
             st(VmState::Running)
         }
         fn down(&self) -> Result<Status, ApiError> {
@@ -148,6 +157,19 @@ mod tests {
         assert_eq!(
             *a.calls.lock().unwrap(),
             ["up", "status", "down", "restart"]
+        );
+    }
+
+    #[test]
+    fn the_wait_is_for_all_unless_the_zones_are_said_to_be_closed() {
+        let a = api(Ok(()));
+        for b in ["", "{}", r#"{"closed":false}"#, r#"{"closed":true}"#] {
+            assert_eq!(route(&a, "POST", "/v1/ready", b.as_bytes()).0, 200);
+        }
+        assert_eq!(route(&a, "POST", "/v1/ready", b"closed").0, 400);
+        assert_eq!(
+            *a.calls.lock().unwrap(),
+            ["ready", "ready", "ready", "ready, closed"]
         );
     }
 

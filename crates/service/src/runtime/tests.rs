@@ -853,7 +853,7 @@ fn ready_waits_for_the_containers_and_keeps_the_vms_when_one_is_late() {
     // up itself does not wait: the rules come first
     assert!(svc.up().unwrap().not_ready.is_empty());
     assert!(!f.calls().iter().any(|c| c == "ready zone"));
-    let st = svc.ready();
+    let st = svc.ready(Wait::default());
     assert!(all(&st, VmState::Running));
     assert_eq!(st.not_ready, ["trusted is not up: starting (RUNNING)"]);
     let calls = f.calls();
@@ -862,13 +862,13 @@ fn ready_waits_for_the_containers_and_keeps_the_vms_when_one_is_late() {
     assert!(sizes < ready, "{calls:?}");
     // asked again, it looks again
     f.w().ready = None;
-    assert!(svc.ready().not_ready.is_empty());
+    assert!(svc.ready(Wait::default()).not_ready.is_empty());
     let calls = f.calls();
     assert_eq!(calls.iter().filter(|c| *c == "ready zone").count(), 2);
     assert_eq!(calls.iter().filter(|c| *c == "start zone").count(), 1);
     // no answer is not "ready"
     f.w().ready = Some(Err("timed out".into()));
-    let st = svc.ready();
+    let st = svc.ready(Wait::default());
     assert_eq!(st.not_ready, ["the containers were not asked: timed out"]);
     assert!(all(&svc.status(), VmState::Running));
 }
@@ -884,7 +884,7 @@ fn wires_and_ready_wait_for_both_ends_of_both_wires() {
     *late.lock().unwrap() = usize::MAX;
     assert!(svc.restart("gw").unwrap().not_ready.is_empty());
     *late.lock().unwrap() = 5;
-    let st = svc.wires();
+    let st = svc.wires(Wait::default());
     assert!(st.not_ready.is_empty(), "{:?}", st.not_ready);
     assert!(st.wires.iter().all(|w| w.linked()));
     // one that does not come is said, and the VMs stay
@@ -894,8 +894,14 @@ fn wires_and_ready_wait_for_both_ends_of_both_wires() {
         assert!(all(st, VmState::Running));
     };
     *late.lock().unwrap() = usize::MAX;
-    says(&svc.wires(), "the gw VM is not connected to it");
-    says(&svc.ready(), "the gw VM is not connected to it");
+    says(
+        &svc.wires(Wait::default()),
+        "the gw VM is not connected to it",
+    );
+    says(
+        &svc.ready(Wait::default()),
+        "the gw VM is not connected to it",
+    );
     // and `up` starts and stops nothing for it: the work in the containers goes on
     let n = f.calls().len();
     assert!(all(&svc.up().unwrap(), VmState::Running));
@@ -908,9 +914,17 @@ fn wires_and_ready_wait_for_both_ends_of_both_wires() {
     for p in ["gw", "zone", "relay-a", "relay-b"] {
         assert!(f.proc(p).lock().unwrap().exited.is_none(), "{p}");
     }
+    // closed zones have no network, and the gateway's end does not come: the rest is waited for
+    let closed = Wait { closed: true };
+    assert!(svc.wires(closed).not_ready.is_empty());
+    assert!(svc.ready(closed).not_ready.is_empty());
     *late.lock().unwrap() = 0;
     *zone_off.lock().unwrap() = true;
-    says(&svc.wires(), "the zone VM is not connected to it");
+    says(
+        &svc.wires(Wait::default()),
+        "the zone VM is not connected to it",
+    );
+    says(&svc.wires(closed), "the zone VM is not connected to it");
 }
 
 #[test]
@@ -931,7 +945,7 @@ fn nothing_is_waited_for_without_a_relay_or_a_vm() {
         svc.up().unwrap();
         f.proc(dies).lock().unwrap().exited = Some(1);
         let t = Instant::now();
-        assert_eq!(svc.wires().not_ready, [want]);
+        assert_eq!(svc.wires(Wait::default()).not_ready, [want]);
         assert!(t.elapsed() < Duration::from_secs(20));
     }
 }

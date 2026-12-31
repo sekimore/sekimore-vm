@@ -34,6 +34,8 @@ struct World {
     /// The key the gateway takes from the settings with the next rules, for the sandbox.
     signing: Option<&'static str>,
     applied_at_ready: usize,
+    /// The gateway has no network for a zone that it knows nothing of, as after its start.
+    wires_need_rules: bool,
     /// The gw VM is gone by the time of the wait.
     gw_gone: bool,
     /// A daemon from before the wait for the wires.
@@ -116,7 +118,12 @@ impl World {
                 if self.gw_gone {
                     gw["state"] = "failed".into();
                 }
-                json!({"daemon": daemon, "vms": [gw, vm("zone")], "wires": [], "not_ready": self.not_ready})
+                let w: Value = serde_json::from_slice(body).unwrap();
+                let mut not_ready = self.not_ready.clone();
+                if self.wires_need_rules && self.tenants.is_empty() && w["closed"] != true {
+                    not_ready.push("sandbox has no network: wire a".into());
+                }
+                json!({"daemon": daemon, "vms": [gw, vm("zone")], "wires": [], "not_ready": not_ready})
             }
             "/v1/vms/gw/gateway" => {
                 let (code, body) = self.gateway(&serde_json::from_slice(body).unwrap());
@@ -161,6 +168,7 @@ impl Host {
             not_ready: vec![],
             signing: None,
             applied_at_ready: 0,
+            wires_need_rules: false,
             gw_gone: false,
             old: false,
             applied: vec![],
@@ -582,6 +590,48 @@ fn restart_puts_the_rules_in_force_and_then_waits_for_the_wires() {
     h.world.lock().unwrap().not_ready.clear();
     let (code, out, err) = h.run(&["restart", "gw"]);
     assert_eq!(code, 0, "{out}{err}");
+}
+
+/// Closed zones are what the person chose: a start of the gateway after a withdrawal is no failure.
+#[test]
+fn after_a_withdrawal_a_start_ends_well_and_an_approval_opens_the_zones_again() {
+    let h = Host::new("closed");
+    h.approve();
+    assert_eq!(h.run(&["approve", "shop", "--withdraw"]).0, 0);
+    // a gateway that starts knows no zone
+    let start = |h: &Host| {
+        let mut w = h.world.lock().unwrap();
+        w.tenants.clear();
+        w.wires_need_rules = true;
+    };
+    for args in [&["up"][..], &["restart", "gw"]] {
+        start(&h);
+        let (code, out, err) = h.run(args);
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        assert!(out.contains("rules  nothing approved\n"), "{out}");
+    }
+    // a container that is late is one all the same
+    h.world.lock().unwrap().not_ready = vec!["trusted is not up".into()];
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("trusted is not up"), "{err}");
+    h.world.lock().unwrap().not_ready.clear();
+    // and so are zones that nobody can say are closed
+    h.world.lock().unwrap().broken = Some("/v1/tenants");
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("has no network"), "{err}");
+    h.world.lock().unwrap().broken = None;
+
+    // without another `up`
+    h.approve();
+    assert_eq!(h.world.lock().unwrap().tenants.len(), 2);
+    let (code, out, _) = h.run(&["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(out.matches("in force\n").count(), 2, "{out}");
+    // approved: no network is a failure again
+    h.world.lock().unwrap().not_ready = vec!["sandbox has no network: wire a".into()];
+    assert_eq!(h.run(&["up"]).0, 1);
 }
 
 /// `up` then powers off the VM that still runs, too: it is said before a person types it.
