@@ -8,6 +8,7 @@
 //! - [`boot`]: the kernel and initrd of a VM that boots without UEFI, checked at every start.
 //! - [`guard`]: the process between the daemon and each VMM process on Unix, which ends the VMM
 //!   when the daemon dies (Unix has no kill-on-close job object).
+//! - [`console`]: what a VM writes on its serial console, on the disk and bounded.
 //! - [`stub`]: refuses to start (tests).
 
 use std::fmt;
@@ -16,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub mod boot;
+pub mod console;
 pub mod guard;
 pub mod gvproxy;
 pub mod openvmm;
@@ -84,8 +86,11 @@ pub struct VmSpec {
     /// The VMM's management socket. vfkit: its REST endpoint, in a folder open to the user only.
     /// Unused by OpenVMM (its REPL is on stdin).
     pub api: PathBuf,
-    /// The serial console's file.
+    /// The serial console's first file; what comes later goes to its neighbours ([`console`]).
     pub console: PathBuf,
+    /// OpenVMM: the socket at which it gives the serial console, in a folder open to the user
+    /// only. Unused by vfkit (its console is a pipe of the guard's).
+    pub console_sock: PathBuf,
 }
 
 /// The VMM binary checked against its pin, so that what starts is what was checked. Windows:
