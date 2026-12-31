@@ -158,7 +158,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.key-mode`, `rules.key-readable` | macOS, instead of `rules.key-acl`: `approvals/` is 700 and the key 600, this user's, without an access list; `up` refuses a key that others can read |
 | `rules.down-up` | after `down` and `up` the approved version is in force again without a question |
 | `sign.sandbox` | macOS: `git_signing: true` approved, the key in a throwaway ssh-agent on the host (not the person's): with the bundle's files a commit in sandbox is signed without any other setting, and good by the key's public half; the host's log has one signature more |
-| `sign.trusted` | the same files in trusted sign nothing |
+| `sign.trusted` | the same files in trusted sign nothing, with sandbox's gateway in them and with its own, which says that commits are not signed in this zone |
 | `sign.no-rule` | an approval without `git_signing`: the commit in the same container fails, the rest of the rules works, the host's log has no signature more |
 | `sign.back` | the image's own rules, without the files and the agent, for the rows that follow |
 | `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
