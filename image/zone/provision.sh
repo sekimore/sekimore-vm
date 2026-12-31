@@ -517,16 +517,25 @@ root=/var/lib/incus/storage-pools/$c/containers/$new/rootfs
 if [ -n "$built" ]; then
   # the tar comes from the container, so what unpacks it can write nowhere but in the new root, and
   # has no network and opens no device: a link in the tar leads nowhere else. It may make device nodes,
-  # or an image with one could not be used; they are deleted below, before anything starts
+  # or an image with one could not be used; they are deleted below, before anything starts.
+  # Only /dev itself is left out, hence --anchored: not each folder of that name
   systemd-run --quiet --collect --pipe --wait -p ProtectSystem=strict -p "ReadWritePaths=$root" -p ProtectHome=tmpfs -p PrivateTmp=yes \
     -p PrivateNetwork=yes -p DevicePolicy=closed -p 'DeviceAllow=block-* m' -p 'DeviceAllow=char-* m' -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p NoNewPrivileges=yes \
-    tar -C "$root" --numeric-owner --xattrs --xattrs-include='*' --exclude='dev/*' -xpf - 2>&1 | tail -c 4096 > "/run/sekivm/ct-$c.tar"
+    tar -C "$root" --numeric-owner --xattrs --xattrs-include='*' --anchored --exclude='dev/*' --exclude='./dev/*' -xpf - 2>&1 | tail -c 4096 > "/run/sekivm/ct-$c.tar"
   [ "${PIPESTATUS[0]}" = 0 ] || fail "unpacking the built root (at most $DISK): $(tail -n 5 "/run/sekivm/ct-$c.tar" | grep -m 1 . | cut -c1-200)"
+fi
+# a device node of the image would be a real one in the container: Incus unpacks as this VM's root. None
+# is kept (a container's /dev is made when it starts); devices.lxc is the second guard, for one that gets
+# in all the same
+# (nor a FIFO: the part of Incus that reads a file for us would wait at it for ever, and the root could
+# not be deleted any more)
+quiet find "$root" '(' -type b -o -type c -o -type p ')' -delete
+if [ -n "$built" ]; then
   while IFS= read -r -d '' kv; do quiet incus config set "$new" "$kv"; done < "$built"
   # who works in it: the image's USER, looked up in the image's own files (incus reads them inside the
   # root). exec and shell take user.sekivm.login, the layer's init SEKIVM_USER
   user=$(incus config get "$new" user.sekivm.user </dev/null)
-  login=$({ incus file pull "$new/etc/passwd" - </dev/null 2>/dev/null | head -c 1048576; echo; echo ::::; incus file pull "$new/etc/group" - </dev/null 2>/dev/null | head -c 1048576; } | LC_ALL=C tr -d '\000-\011\013-\037\177' \
+  login=$({ timeout -k 5 20 incus file pull "$new/etc/passwd" - </dev/null 2>/dev/null | head -c 1048576; echo; echo ::::; timeout -k 5 20 incus file pull "$new/etc/group" - </dev/null 2>/dev/null | head -c 1048576; } | LC_ALL=C tr -d '\000-\011\013-\037\177' \
     | awk -F: -v who="${user:-0}" 'BEGIN { n = split(who, w, ":"); u = w[1]; g = w[2]; num = u ~ /^[0-9]+$/; if (num) { uid = u; gid = 0; name = u } }
       $0 == "::::" { groups = 1; next }
       !groups && !hit && ((num && $3 == u) || (!num && $1 == u)) && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { hit = 1; name = $1; uid = $3; gid = $4; home = $6; sh = $7 }
@@ -535,14 +544,10 @@ if [ -n "$built" ]; then
         if (uid == "" || gid == "" || length(uid) > 9 || length(gid) > 9) exit 1
         print uid ":" gid ":" name ":" (home ~ /^\// ? home : "/") ":" (sh ~ /^\// && sh !~ /\/(nologin|false)$/ ? sh : "/bin/sh") }') || fail "the image's USER $(echo "$user" | cut -c1-60) is not in its /etc/passwd or /etc/group"
   # a shell that the image names and does not have
-  sh=${login##*:}; [ "$(incus file pull "$new$sh" - </dev/null 2>/dev/null | head -c 1 | wc -c)" = 1 ] || login=${login%:*}:/bin/sh
+  sh=${login##*:}; [ "$(timeout -k 5 20 incus file pull "$new$sh" - </dev/null 2>/dev/null | head -c 1 | wc -c)" = 1 ] || login=${login%:*}:/bin/sh
   quiet incus config set "$new" user.sekivm.login="$login"
   quiet incus config set "$new" environment.SEKIVM_USER="$(cut -d: -f1,2 <<<"$login")"
 fi
-# a device node of the image would be a real one in the container: Incus unpacks as this VM's root. None
-# is kept (a container's /dev is made when it starts); devices.lxc is the second guard, for one that gets
-# in all the same
-quiet find "$root" '(' -type b -o -type c ')' -delete
 quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
 init=
 if [ -n "$layer" ]; then
@@ -568,6 +573,13 @@ for f in resolv.conf:/etc/resolv.conf hostname:/etc/hostname hostname:/etc/sekiv
 done
 quiet incus config set "$new" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)"
 quiet incus config set "$new" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s %s %s\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n%s\n%s\n' "$WIRE" "$ADDR" "$GW" "$WIRE" "$(cat /etc/sekivm/devices.lxc)" "$init")"
+# a build's tar that was cut between two files is a good one all the same, of half the image: so what
+# made it has to have ended well (ct-build.sh writes its exit code there), and nobody has cancelled
+if [ -n "${EXPORTED:-}" ]; then
+  for _ in $(seq 60); do [ ! -s "$EXPORTED" ] || break; sleep 0.5; done
+  [ "$(cat "$EXPORTED" 2>/dev/null)" = 0 ] || fail "docker export did not end well"
+  [ ! -e "${CANCELLED:-/nonexistent}" ] || fail "cancelled"
+fi
 # last: one that was only half made is never taken
 quiet incus config set "$new" user.sekivm.made=true
 trap 'rm -r "${t:?}"' EXIT
@@ -784,13 +796,10 @@ need=$(jq -r '.[0].Size | if type == "number" and . >= 0 and . < 1e15 then . / 1
 uncancelled
 ct=$(errs "$s/err" inside docker create "$tag" x </dev/null | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
 # tar reads on through what is no tar, so the time ends that too
-o=$({ T=$((SECS / 4)) errs "$s/err" inside docker export "$ct" </dev/null || touch "$s/cut"; } | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
+o=$({ r=0; T=$((SECS / 4)) errs "$s/err" inside docker export "$ct" </dev/null || r=$?; echo $r > "$s/exported"; } | EXPORTED=$s/exported CANCELLED=$d/cancel "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; o=$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one); [[ $o != "docker export did"* ]] || o="$o: $(one < "$s/err")"; fail "$o"; }
 inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :
-# cut between two files it is a good tar all the same, of half the image
-if [ -e "$d/cancel" ] || [ -e "$s/cut" ]; then
-  incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
-  fail "docker export did not end well: $(one < "$s/err")"
-fi
+[ ! -e "$d/cancel" ] || incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
+uncancelled
 # the image before this one has no name any more
 [ -z "$old" ] || [ "$old" = "$(jq -r '.[0].Id' "$s/image")" ] || inside docker image rm "$old" </dev/null >/dev/null 2>&1 || :
 trap - EXIT; rm -rf "${s:?}"

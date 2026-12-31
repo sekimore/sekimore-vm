@@ -545,6 +545,7 @@ impl Run {
                 conflicts: q.conflicts,
                 lately: q.lately,
                 new_in_vm: q.new_in_vm,
+                new_on_host: q.new_on_host,
                 record_lost: q.record_lost,
                 all_gone: q.all_gone,
                 history_full: q.history_full,
@@ -593,6 +594,19 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(parse("", None).unwrap().is_empty());
+    }
+
+    /// The same file has how the person signs in to a forge: a mistake there is said by `up` and
+    /// `login`, and does not end the sync. One in a folder is said here.
+    #[test]
+    fn a_forge_in_the_same_file_changes_nothing_for_a_folder() {
+        let folder = "[projects.shop.folders.work]\nhost = \"~/shop\"\n";
+        for forge in ["oauth_client_id = \"x\"", "client = 1"] {
+            let f = one(&format!("[forges.\"ghes.example\"]\n{forge}\n{folder}"));
+            assert_eq!((f.host, f.wrong), (at().join("shop"), None));
+        }
+        let e = parse(&format!("{folder}hots = 1\n[forges.\"a.example\"]\n"), None);
+        assert!(e.unwrap_err().contains("hots"));
     }
 
     #[test]

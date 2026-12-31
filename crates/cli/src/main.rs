@@ -19,6 +19,8 @@
 //! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
+//! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
+//! sekimore-vm logout <name> [--host <forge>]   forget that token
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
 //!                                  print the gw VM's gateway.yml: one tenant per wire
 //! sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid>
@@ -43,6 +45,7 @@ mod approve;
 mod build;
 mod enter;
 mod folders;
+mod login;
 mod render;
 mod ssh;
 mod tty;
@@ -87,6 +90,12 @@ fn main() -> ExitCode {
     }
     if cmd == "build" {
         return build::main(&args[1..]);
+    }
+    if matches!(cmd, "login" | "logout") {
+        return match Paths::from_env() {
+            Some(p) => login::main(&p, cmd, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
     }
     if matches!(cmd, "config" | "sync" | "restore") {
         return match Paths::from_env() {
@@ -135,12 +144,13 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!(
-            "{USAGE}\n{}\n{}\n{}",
+            "{USAGE}\n{}\n{}\n{}\n{}\n{}",
+            login::USAGE,
             enter::USAGE,
             build::USAGE,
-            ssh::USAGE
+            ssh::USAGE,
+            folders::USAGE
         );
-        println!("{}", folders::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {
@@ -165,12 +175,13 @@ fn main() -> ExitCode {
 /// The approved rules again. What they newly let git sign is said at once, not after a wait that a
 /// person may interrupt; and not into the JSON.
 fn rules_again(paths: &Paths, o: &Opts) -> Result<(), String> {
-    match approve::again(paths)? {
-        Some(l) if o.json => eprintln!("{l}"),
-        Some(l) => println!("{l}"),
-        None => {}
-    }
-    Ok(())
+    approve::again(paths, |l| {
+        if o.json {
+            eprintln!("{l}")
+        } else {
+            println!("{l}")
+        }
+    })
 }
 
 fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {

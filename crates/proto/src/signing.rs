@@ -7,31 +7,38 @@
 //! protocol, `u32 len | bytes`, and gets one answer to each before it sends the next. The gateway
 //! cannot open it: while there is none, it has no way to ask. When the host closes it, the gateway
 //! reads the end and closes its side.
+//!
+//! [`KIND_API`] is opened the same way and is a connection to sekimore-gw's own API: HTTP from the
+//! first byte on. Requests whose answers go on while they are made need it, and those with a secret,
+//! which must not stand in a command.
 
 use std::io::{Read, Write};
 
 use crate::enter::{EnterError, ToHost, MAGIC, PROTOCOL};
 
 pub const KIND_SIGNING: u8 = 2;
+pub const KIND_API: u8 = 3;
 /// What follows [`MAGIC`] in every start: the protocol, the kind, the length of the body.
 pub const HEADER: usize = 9;
 
-fn header() -> [u8; HEADER] {
+fn header(kind: u8) -> [u8; HEADER] {
     let mut h = [0; HEADER];
     h[..4].copy_from_slice(&PROTOCOL.to_be_bytes());
-    h[4] = KIND_SIGNING;
+    h[4] = kind;
     h
 }
 
-/// Whether what followed [`MAGIC`] asks for this stream.
-pub fn asked(h: &[u8; HEADER]) -> bool {
-    *h == header()
+/// The kind of stream that is asked for by what followed [`MAGIC`], if it is one of these.
+pub fn asked(h: &[u8; HEADER]) -> Option<u8> {
+    [KIND_SIGNING, KIND_API]
+        .into_iter()
+        .find(|k| *h == header(*k))
 }
 
 /// The host's side: asks for the stream on a new connection. `Ok(Err)` is the guest's refusal, text
 /// from the guest.
-pub fn start<S: Read + Write>(s: &mut S) -> Result<Result<(), String>, EnterError> {
-    s.write_all(&[&MAGIC[..], &header()].concat())?;
+pub fn start<S: Read + Write>(s: &mut S, kind: u8) -> Result<Result<(), String>, EnterError> {
+    s.write_all(&[&MAGIC[..], &header(kind)].concat())?;
     match ToHost::read(s)? {
         Some(ToHost::Started) => Ok(Ok(())),
         Some(ToHost::Failed(m)) => Ok(Err(m)),
@@ -56,10 +63,12 @@ mod tests {
             argv: vec![],
         };
         let b = session.encode().unwrap();
-        assert!(!asked(b[4..4 + HEADER].try_into().unwrap()));
-        assert!(asked(&header()));
-        let mut longer = header();
-        longer[8] = 1;
-        assert!(!asked(&longer));
+        assert_eq!(asked(b[4..4 + HEADER].try_into().unwrap()), None);
+        for kind in [KIND_SIGNING, KIND_API] {
+            assert_eq!(asked(&header(kind)), Some(kind));
+            let mut longer = header(kind);
+            longer[8] = 1;
+            assert_eq!(asked(&longer), None);
+        }
     }
 }
