@@ -84,7 +84,9 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 . (Join-Path $PSScriptRoot 'boot.ps1')
 . (Join-Path $PSScriptRoot 'records.ps1')
 . (Join-Path $PSScriptRoot 'enter.ps1')
-$script:Masks = @()   # addresses of this machine's network, once a row uses them
+# addresses of this machine's network, once a row uses them. A list that is added to, never assigned:
+# a rows file has its own scope
+$Masks = New-Object System.Collections.ArrayList
 
 # a file's bytes, with CRLF turned into LF (a Windows checkout may have CRLF)
 function Lf-Bytes([string]$path) {
@@ -130,10 +132,15 @@ function Ctr([string]$name) {
 function Oneline([string]$s) { return ($s -replace "`r?`n", ', ') }
 # Zones-Rows: guest\zones-check.sh in the zone VM as a unit (it takes minutes), polled; its rows as
 # zones.<step>. $expect: the rows it must print; one that is missing is a FAIL.
-# Com-Size: a file's size while another process writes it: the folder's entry may be behind
-function Com-Size([string]$path) {
+# Com-Text: a file's text from byte $from on (-1: its size) while another process writes it: the
+# folder's entry may be behind
+function Com-Text([string]$path, [long]$from) {
   try { $s = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)) } catch { return -1 }
-  try { return $s.Length } finally { $s.Dispose() }
+  try {
+    if ($from -lt 0) { return $s.Length }
+    $null = $s.Seek($from, [IO.SeekOrigin]::Begin)
+    return (New-Object IO.StreamReader($s, [Text.Encoding]::ASCII)).ReadToEnd()
+  } finally { $s.Dispose() }
 }
 function Zones-Rows([string]$what, [string]$argv, [string[]]$expect, [int]$timeout) {
   $f = "/run/sekivm-zones-$what.txt"
@@ -156,9 +163,16 @@ function Zones-Rows([string]$what, [string]$argv, [string[]]$expect, [int]$timeo
   }
 }
 # Rows-File: runs the rows of a file next to this one, with all that this script and lib.ps1 define.
-# One that is missing or throws is a FAIL, and the run goes on.
-function Rows-File([string]$file) {
-  try { . (Join-Path $PSScriptRoot $file) } catch { Row "$($file -replace '\.ps1$', '').rows" 'FAIL' "$file ended early: $($_.Exception.Message)" }
+# In a scope of its own: what the file assigns changes nothing here. One that is missing, throws or
+# reports no row is a FAIL, and the run goes on.
+function Rows-File([string]$rowsFileName) {
+  $rowsFileStep = "$($rowsFileName -replace '\.ps1$', '').rows"
+  $rowsFileBefore = (Get-Item $Rows).Length
+  try {
+    & (Join-Path $PSScriptRoot $rowsFileName)
+    if (-not $?) { Row $rowsFileStep 'FAIL' "$rowsFileName ended with an exit code, not at its end" }
+  } catch { Row $rowsFileStep 'FAIL' "$rowsFileName ended early: $($_.Exception.Message)" }
+  if ((Get-Item $Rows).Length -eq $rowsFileBefore) { Row $rowsFileStep 'FAIL' "$rowsFileName reported no row" }
 }
 # Verdict: an attack row is FAIL when its frames did not reach the tenant's lan0 (no guard counter
 # moved: "nothing changed" would prove nothing) or when it changed something
@@ -390,7 +404,7 @@ try {
   $e = @($e | Where-Object { $_ })
   if ($e.Count -gt 0) { Die "could not copy the helpers into the guests: $($e -join '; ')" }
 
-  # a run that was stopped inside approve.ps1 leaves its rules approved, and the gateway waiting for
+  # a run that was stopped inside rows-rules.ps1 leaves its rules approved, and the gateway waiting for
   # them instead of the image's own
   if (Test-Path (Join-Path $VmHome 'approvals')) { $null = Svm @('approve', '--withdraw') }
   $own = Gw 'own-rules' 60
@@ -581,15 +595,17 @@ try {
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'work.grow.interrupted', 'vm.disk') 2400
   Zones-Rows 'restarts' $AllowHost @('work.size', 'restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.reboot', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec', 'container.new', 'container.back', 'container.layer', 'container.layer.link', 'container.cut', 'container.home-blocked', 'container.devices', 'container.setuid', 'escape.devices', 'escape.devices.console', 'escape.devices.both', 'escape.devices.docker', 'container.docker',
     'restart.unconfined', 'restart.no-seccomp', 'restart.no-devices', 'restart.bad-devices', 'restart.frozen', 'restart.no-profile', 'restart.unconfined.forwarder', 'restart.unconfined.boot', 'restart.profile-gone',
-    'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.root-full', 'restart.root-full.close-in-use') 2700
+    'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.pool-full.close-room', 'restart.pool-full.close-given-back',
+    'restart.root-full', 'restart.root-full.close-in-use', 'restart.root-full.close-room') 3600
 
   Boot-Rows
   Enter-Rows
 
-  # --- rows in files of their own, one line each: Rows-File '<name>.ps1'. Both VMs and containers run, and must again after it ---
-  Rows-File 'deny.ps1'
-  Rows-File 'kernel.ps1'
-  Rows-File 'approve.ps1'
+  # --- rows in files of their own: every rows-*.ps1 here, by name; no list, so that two branches with
+  # a new file each merge. Both VMs and both containers run, and must again after each file ---
+  $rowsFiles = @(Get-ChildItem -Path $PSScriptRoot -Filter 'rows-*.ps1' | Sort-Object Name | ForEach-Object { $_.Name })
+  foreach ($f in $rowsFiles) { Rows-File $f }
+  Row 'rows-files' 'INFO' "$($rowsFiles.Count) run: $($rowsFiles -join ', '); PowerShell $($PSVersionTable.PSVersion)"
 
   # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ----------------
   $totals = @()
@@ -684,11 +700,14 @@ try {
 
   # what a container makes the kernel say stays in the VM: its console is a file here
   $f = Join-Path $VmHome 'log\zone-com1.log'
-  $n0 = Com-Size $f; $k = Zn 'kernel-lines 100' 60; $n1 = Com-Size $f
+  # something else may write there (a login prompt after a boot): a little of that is no fault
+  $n0 = Com-Text $f -1; $k = Zn 'kernel-lines 100' 60; $new = "$(Com-Text $f $n0)"
+  $lines = $new -match '\[ *\d+\.\d{6}\]|overlay'
   $word = "sekivm-crit-$PID"; $null = Zn "kernel-crit $word"
   $crit = @(Select-String -SimpleMatch -Pattern $word -Path $f -ErrorAction SilentlyContinue).Count
-  $ok = $n0 -gt 0 -and $n0 -eq $n1 -and $k -match '^journal (\d+) ' -and [int]$Matches[1] -ge 100 -and $crit -gt 0
-  Row 'zones.console' $(if ($ok) { 'PASS' } else { 'FAIL' }) "100 mounts that fail in sandbox: $k; the zone VM's console file here $n0 -> $n1 bytes; a critical line still gets there: $crit"
+  $ok = $n0 -gt 0 -and -not $lines -and $new.Length -le 2000 -and $k -match '^journal (\d+) printk 3$' -and [int]$Matches[1] -ge 100 -and $crit -gt 0
+  $what = ($new -replace '[^\x20-\x7e]+', ' ').Trim(); if ($what.Length -gt 300) { $what = $what.Substring(0, 300) }
+  Row 'zones.console' $(if ($ok) { 'PASS' } else { 'FAIL' }) "100 mounts that fail in sandbox: $k; new in the zone VM's console file here: $($new.Length) bytes, kernel lines among them: $(if ($lines) { 'yes' } else { 'none' })$(if ($what) { " ($what)" }); a critical line still gets there: $crit"
 
   # --- down ------------------------------------------------------------------------------------------------
   Enter-Open
@@ -716,7 +735,7 @@ try {
   Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome 'log\daemon.log') (Join-Path $ResDir 'daemon.log')
   Stop-Transcript | Out-Null
   if (Test-Path $Tool) {
-    $m = @('-mask', "$env:USERPROFILE=<profile>", '-mask', "$env:COMPUTERNAME=<computer>") + $script:Masks
+    $m = @('-mask', "$env:USERPROFILE=<profile>", '-mask', "$env:COMPUTERNAME=<computer>") + @($Masks)
     $s = Native $Tool (@('summary', '-out', (Join-Path $ResDir 'summary.md'), '-title', 'sekimore-vm slice 2: the gw VM image with sekimore-gw on Windows x64 (Issues #62, #78)',
         '-meta', $MetaFile, '-rows', $Rows, '-notes', $NotesFile) + $m)
     Write-Host $s.Out
