@@ -19,7 +19,9 @@
 //! `<console>` (`-` for none): the first file of the VM's console ([`crate::console`]). The guard
 //! makes a pipe, puts its writing end where the child's arguments say [`CONSOLE`], and takes what
 //! comes to the disk. It is the guard and not the daemon that reads, since it lives as long as
-//! the child: a daemon that died leaves no pipe that nobody reads, which would stop the guest.
+//! the child: a daemon that died leaves no pipe that is open and not read, which stops the whole
+//! guest under vfkit, its disks too. A pipe whose reader is gone (a guard that was killed) does
+//! not: the guest goes on, and what it writes is dropped (both seen with spike/vz-wiring/console.sh).
 //!
 //! The guard exits with the child's exit code (128 + the signal when it was killed). The guard
 //! and the child stay in the daemon's process group, so ending that group also ends them.
@@ -320,7 +322,7 @@ mod unix {
         }
 
         /// Ends the child of a guard that was killed, as the guard would have. The console's pipe
-        /// has no reader then, so the VM is not to go on. Only while the lock is held: without,
+        /// has no reader then, so the VM's console is lost. Only while the lock is held: without,
         /// the child is gone, and its pid may be another's.
         fn end_orphan(&mut self) {
             let Some(at) = self.lock.take() else { return };
