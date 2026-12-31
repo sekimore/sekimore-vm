@@ -36,7 +36,7 @@ for d in "$root"/var/cache/apt/archives/*.deb; do
   dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}\n' "$d" >> "$work/versions"
 done
 
-mkdir -p "$new"/{bin,libexec/cli-plugins,lib/xtables,etc,gateway,doc}
+mkdir -p "$new"/{bin,libexec/{cli-plugins,plugins},lib/xtables,etc,gateway,doc}
 used=
 # take <file in the packages> <file in the layer>
 take() {
@@ -53,7 +53,8 @@ for f in sbin/dockerd sbin/docker-proxy sbin/runc bin/containerd bin/containerd-
 done
 take usr/bin/docker bin/docker
 [ -n "$plugins" ] || { plugins=$work/plugins; bash "$src/plugins.sh" "$plugins"; }
-cp "$plugins"/docker-{buildx,compose} "$new/libexec/cli-plugins/"
+cp "$plugins"/docker-{buildx,compose} "$new/libexec/plugins/"
+for f in buildx compose; do install -m 0755 "$src/plugin" "$new/libexec/cli-plugins/docker-$f"; done
 ln -s xz "$new/libexec/unxz"
 # by itself: dockerd has libexec/ in its PATH
 mkdir "$new/libexec/shell"; ln -s ../busybox "$new/libexec/shell/sh"
