@@ -134,6 +134,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
 | `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
 | `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
+| `secrets.not-signed-in` | rules with a forge and a secret that nobody signed in for: `status` has the command, git in sandbox is refused by the gateway, whose log has the host's own answer. So the question went to the host and back; nothing goes to the forge, and there is no token |
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
@@ -264,7 +265,8 @@ What it does, as on Windows:
    it is the guests' forwarder and control agent, for darwin/arm64 only the kit's helper (seed,
    summary).
 2. Disks: Debian 13 genericcloud arm64, a cloud-init seed and one provisioning boot (vfkit with
-   a vz NAT NIC). `--reprovision` redoes them.
+   a NIC on a gvproxy of its own, so the downloads go where this Mac's own connections go, through a
+   VPN too: Issue #174). `--reprovision` redoes them.
 3. `sekimore-vm up`, `status` and `down`, with the rows of slice 1. The guest commands go over the
    control channel through vfkit's socket for port 1025 (`ctl.py`; no handshake on macOS).
 
@@ -292,6 +294,7 @@ How the runtime differs from Windows:
 |---|---|
 | `admin.elevated`, `admin.none` | not root; `admin.none` from `admin.elevated` and the users of the processes checked (`host.users`) |
 | `vfkit.pin`, `vfkit.pin.mismatch`, `vfkit.exec`, `vmm.locks` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing; the copies in `exe/` run; each vfkit holds its disk's lock and gvproxy its NAT's |
+| `gw.network`, `zone.network` | in the provisioning boot only, before the long part: the VM fetches a file from Debian's mirror. A FAIL says what did not work (address, name, connection, certificate, answer), whether this Mac gets there itself, and what to look at. When a provisioning boot fails, `<vm>-provision.log` and `<vm>-provision-gvproxy.log` are in the results |
 | `gw.start`, `zone.start`, `*.ctl` | both VMs run (vfkit as this user, its parent the guard, the guard's the daemon) and answer on the control channel; `up.time` says how long `up` took |
 | `*.cable.a`, `*.cable.b`, `relay.a.link`, `relay.b.link` | both wires connected at both ends |
 | `cable.ping.*`, `cable.tcp.*`, `cable.mtu` | ping and TCP (iperf3) cross each wire both ways; the wires' MTU is 65520 |

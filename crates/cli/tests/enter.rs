@@ -120,6 +120,7 @@ impl Home {
                     env: env.clone(),
                     sync: Vec::new(),
                     signing: None,
+                    api: None,
                 },
             )
         })
@@ -506,6 +507,7 @@ fn the_agent_passes_the_control_channel_on() {
         env: "/nonexistent".into(),
         sync: Vec::new(),
         signing: None,
+        api: None,
     };
     let t = std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));
     let mut out = Vec::new();
