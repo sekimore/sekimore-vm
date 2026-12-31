@@ -171,8 +171,9 @@ row rules.withdraw-failed "$(verdict_of $?)" "a withdrawal that does not reach t
 # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
 # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
 printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]\n' "$ALLOW" > "$AP_FILE"
-_r=$(svm approve accept --file "$AP_FILE" </dev/null); _r2=$(svm approve accept --file "$AP_FILE" --id "$(ap_id "$_r")"); _c=$?; _s=$(svm status)
-_a=$(svm approve accept --file "$AP_FILE" --all </dev/null)
+# --all before the approval: afterwards nothing differs, and nothing is listed
+_r=$(svm approve accept --file "$AP_FILE" </dev/null); _a=$(svm approve accept --file "$AP_FILE" --all </dev/null)
+_r2=$(svm approve accept --file "$AP_FILE" --id "$(ap_id "$_r")"); _c=$?; _s=$(svm status)
 ap_has "$_r" '^opens on a forge, and can do harm:' && ap_has "$_r" 'the credential goes to github\.com and api\.github\.com' \
   && ap_has "$_r" '^  github\.com, 2 repositories, 2 rules:' && ap_has "$_r" '^    sekimore/sekimore-gw, sekimore/sekimore-vm$' \
   && ap_has "$_r" '^each rule for a forge by itself: --all$' && ap_has "$_r" '^opens [0-9]+ .*; [0-9]+ on a forge can do harm$'
