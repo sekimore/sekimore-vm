@@ -123,6 +123,9 @@ impl Default for Timing {
     }
 }
 
+/// How long `up` waits for a VMM that is ending: longer than the VMM's own limits.
+const ENDING: Duration = Duration::from_secs(40);
+
 /// The probe of a VM with a direct boot, which also reads what the guest knows of Debian's newest
 /// kernel (image/gw/boot.sh writes it: `<release> <Unix time>`).
 const READ_KERNEL_HINT: &str = "cat /var/lib/sekivm/newest-kernel 2>/dev/null; true";
@@ -651,6 +654,26 @@ impl<H: Host> Service<H> {
         )
     }
 
+    /// Notices the VMMs that exited, and waits for one that is just ending: a guest that powered
+    /// off a moment ago does not run.
+    fn reap_all(&self) -> std::sync::MutexGuard<'_, Inner> {
+        let end = Instant::now() + ENDING;
+        loop {
+            let mut g = self.lock();
+            let mut ending = false;
+            for vm in g.vms.iter_mut() {
+                let name = vm.name;
+                vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
+                ending |= vm.proc.as_ref().is_some_and(|p| p.ending());
+            }
+            if !ending || Instant::now() >= end {
+                return g;
+            }
+            drop(g);
+            std::thread::sleep(self.timing.poll.min(Duration::from_millis(200)));
+        }
+    }
+
     /// Powers the VM at `i` off (poweroff, then quit, then kill), as `tear_down` does for all.
     /// `Some`: it did not end by itself, in words. An error: it is still there.
     fn stop_one(&self, i: usize) -> Result<Option<String>, String> {
@@ -889,11 +912,8 @@ impl<H: Host> Api for Service<H> {
 
     fn up(&self) -> Result<Status, ApiError> {
         {
-            let mut g = self.claim()?;
-            for vm in g.vms.iter_mut() {
-                let name = vm.name;
-                vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
-            }
+            drop(self.claim()?);
+            let mut g = self.reap_all();
             let relays_up = g
                 .relays
                 .iter()

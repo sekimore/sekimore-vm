@@ -377,8 +377,9 @@ fn status(paths: &Paths, o: &Opts) -> ExitCode {
 }
 
 fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {
-    // a poweroff (up to 60s), then a boot (up to 300s for the control channel)
-    match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(420)) {
+    // a poweroff (up to 60s; by force and until the disk is free, 60s more), then a boot (up to
+    // 300s for the control channel)
+    match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(450)) {
         Ok(Some(st)) => {
             let (code, st) = rules_then_wait("restart", paths, st, PATH_WIRES, o);
             if st.not_ready.is_empty() {

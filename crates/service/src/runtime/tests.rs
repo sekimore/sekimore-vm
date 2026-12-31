@@ -17,6 +17,8 @@ struct ProcState {
     stays: bool,
     /// Its worker had to be ended.
     note: Option<String>,
+    /// The VMM has ended, its worker has not.
+    ending: bool,
 }
 
 struct FakeProc {
@@ -34,6 +36,9 @@ impl sekimore_vm_vmm::VmProcess for FakeProc {
     }
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
         Ok(self.st.lock().unwrap().exited)
+    }
+    fn ending(&self) -> bool {
+        self.st.lock().unwrap().ending
     }
     fn quit(&mut self) -> io::Result<()> {
         let mut s = self.st.lock().unwrap();
@@ -680,6 +685,39 @@ fn a_worker_that_had_to_be_ended_is_told_by_down() {
         (VmState::Stopped, "its own process was stopped".into())
     );
     assert_eq!(vm(&st, "gw").1, "");
+}
+
+#[test]
+fn a_worker_that_had_to_be_ended_is_told_by_restart() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("gw").lock().unwrap().note = Some("its own process was stopped".into());
+    let (state, e) = vm(&svc.restart("gw").unwrap(), "gw");
+    assert_eq!(state, VmState::Running);
+    assert_eq!(e, "before the restart: its own process was stopped");
+}
+
+#[test]
+fn up_waits_for_a_vm_that_is_ending_and_starts_it() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    // the guest powered off: openvmm.exe has ended, its worker takes a moment
+    let old = f.proc("zone");
+    old.lock().unwrap().ending = true;
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let mut p = old.lock().unwrap();
+        p.exited = Some(0);
+        p.ending = false;
+    });
+    let before = f.calls().len();
+    let st = svc.up().unwrap();
+    ends.join().unwrap();
+    assert_eq!(vm(&st, "zone").0, VmState::Running);
+    assert!(f.calls()[before..].iter().any(|c| c.starts_with("start")));
+    assert!(f.proc("zone").lock().unwrap().exited.is_none());
 }
 
 #[test]
