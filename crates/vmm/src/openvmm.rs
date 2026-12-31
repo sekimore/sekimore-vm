@@ -429,7 +429,9 @@ mod tree {
             }
         }
 
-        pub fn kill(&self) {
+        pub fn kill(&mut self) {
+            // first: the job forgets what it ends before that has let go of its files
+            let _ = self.left();
             // SAFETY: the handle is open until drop
             unsafe {
                 TerminateJobObject(self.job, 1);
@@ -522,7 +524,7 @@ mod tree {
         pub fn of(_: &std::process::Child) -> std::io::Result<Tree> {
             Ok(Tree)
         }
-        pub fn kill(&self) {}
+        pub fn kill(&mut self) {}
         pub fn left(&mut self) -> std::io::Result<Vec<u32>> {
             Ok(Vec::new())
         }
