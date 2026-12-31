@@ -1208,7 +1208,8 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
         got[0].2.as_ref().unwrap().contains("another zone"),
         "{got:?}"
     );
-    assert_eq!(got[1], ok("trusted", 0));
+    // its rules are approved: that it has none is no success, and its old files go all the same
+    assert_eq!(got[1].2.as_deref(), Some("the gateway has no rules for it"));
     assert_eq!(f.w().handed.len(), 1);
     assert!(f.w().handed[0].files.is_empty());
     // nothing is approved: a gateway that has files all the same is not asked for them

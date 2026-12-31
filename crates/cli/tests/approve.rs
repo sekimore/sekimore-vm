@@ -37,6 +37,8 @@ struct World {
     ready_held: bool,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
+    /// Only the next of them.
+    broken_once: bool,
     /// It does not say what it has once so many rules were put in force.
     silent_after: Option<usize>,
     /// What `up` answers of the containers.
@@ -77,6 +79,9 @@ impl World {
             .broken
             .is_some_and(|b| c["path"].as_str().unwrap().ends_with(b))
         {
+            if self.broken_once {
+                self.broken = None;
+            }
             return (500, json!({"error": "broken"}));
         }
         let token = format!("token-{}", self.turn);
@@ -234,6 +239,7 @@ impl Host {
             waits_for_closed: false,
             ready_held: false,
             broken: None,
+            broken_once: false,
             silent_after: None,
         }));
         let l = UnixListener::bind(dir.join("api/api.sock")).unwrap();
@@ -899,7 +905,18 @@ fn after_a_withdrawal_a_start_ends_well_and_an_approval_opens_the_zones_again() 
     let (code, _, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(err.contains("has no network"), "{err}");
-    h.world.lock().unwrap().broken = None;
+    // nor when the gateway did not answer at first: what it had is not known to be gone
+    {
+        let mut w = h.world.lock().unwrap();
+        (w.broken, w.broken_once) = (Some("/v1/tenants"), true);
+    }
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("the zones may be open"), "{err}");
+    let mut w = h.world.lock().unwrap();
+    assert_eq!((w.broken, w.told_closed), (None, false));
+    w.broken_once = false;
+    drop(w);
 
     // without another `up`
     h.approve();
