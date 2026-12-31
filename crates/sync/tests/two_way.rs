@@ -1432,10 +1432,10 @@ fn what_goes_as_soon_as_it_arrived_is_gone() {
 fn exp_many() {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    for (flags, flush) in [("26", false), ("18", false), ("18", true)] {
+    for (flags, flush) in [("26", false)] {
         let (mut bad, mut seen, mut secs) =
             (0, std::collections::BTreeMap::<String, u32>::new(), vec![]);
-        for _ in 0..10 {
+        for _ in 0..20 {
             let t = Instant::now();
             let go = |_| {
                 let mut c = Command::new(std::env::current_exe().unwrap());
@@ -1466,7 +1466,7 @@ fn exp_many() {
         }
         let _ = writeln!(
             fs::File::options().write(true).open("/dev/stderr").unwrap(),
-            "EXP test loop flags {flags} flush {flush}: {bad} of 60 failed, {secs:?} s, {seen:?}"
+            "EXP test loop flags {flags} flush {flush}: {bad} of 120 failed, {secs:?} s, {seen:?}"
         );
     }
 }

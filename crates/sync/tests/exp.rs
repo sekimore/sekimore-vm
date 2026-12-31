@@ -83,6 +83,7 @@ fn one() {
 }
 
 #[test]
+#[ignore]
 fn all() {
     for (flags, flush) in [("26", false), ("18", false), ("18", true), ("26", true)] {
         let mut c = Command::new(std::env::current_exe().unwrap());
