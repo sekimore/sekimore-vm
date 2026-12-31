@@ -120,9 +120,36 @@ systemctl start sekivm-serve.service
 # Now and then a connection to Debian's mirrors stalls: apt then waits for its timeout, 30 s, and goes on
 printf 'Acquire::%s::Timeout "10";\n' http https > /etc/apt/apt.conf.d/90sekivm-timeout
 up=$(cut -d. -f1 /proc/uptime); t0=$(date +%s)
+# Not for a merge: what apt waits for, and the TCP connections while it does
+cat > /root/watch.py <<'EOF'
+import re, subprocess, sys, threading, time
+seen, end = [], False
+def ss():
+    while not end:
+        o = subprocess.run("ss -tnO state all '( dport = :80 or dport = :443 )'", shell=True, capture_output=True, text=True).stdout
+        rows = [r.split() for r in o.splitlines()[1:]]
+        seen.append((time.time(), sorted({"%s>%s" % (r[0], r[4]) for r in rows if len(r) > 4})))
+        time.sleep(0.3)
+threading.Thread(target=ss, daemon=True).start()
+p = subprocess.Popen(sys.argv[1], shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+last, before, gaps = time.time(), "start", []
+for b in p.stdout:
+    now, l = time.time(), re.sub(r"\s+", " ", b.decode(errors="replace")).strip()
+    print(l, flush=True)
+    if now - last > 1.5:
+        mid = [s for t, s in seen if last + 1 < t < now]
+        gaps.append("%s +%.1fs between [%s] and [%s] with %s" % (time.strftime("%H:%M:%S", time.gmtime(last)), now - last, before[:120], l[:120], " ".join(mid[0]) if mid and mid[0] else "no connection"))
+    if l:
+        before = l
+    last = now
+end = True
+open("/root/gaps", "a").write(" // ".join(gaps) + " ")
+sys.exit(p.wait())
+EOF
+d="-o Debug::Acquire::http=1 -o Debug::pkgAcquire::Worker=0"
 ok=
 for i in 1 2 3 4 5; do
-  if apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends iperf3 iputils-ping ${WIRES:+socat python3 jq}; then
+  if python3 /root/watch.py "apt-get -q $d update" && python3 /root/watch.py "DEBIAN_FRONTEND=noninteractive apt-get -q $d install -y --no-install-recommends iperf3 iputils-ping ${WIRES:+socat python3 jq}"; then
     ok=1; break
   fi
   log "apt attempt $i failed"; sleep 5
@@ -134,5 +161,5 @@ apt_s=$(($(date +%s) - t0))
 systemctl mask systemd-networkd-wait-online.service 2>/dev/null
 touch /etc/cloud/cloud-init.disabled
 sync
-echo "ok $(iperf3 --version | head -n 1); apt ${apt_s}s, from ${up}s after the boot" > /var/lib/sekivm/provisioned
+echo "ok $(iperf3 --version | head -n 1); apt ${apt_s}s, from ${up}s after the boot; waits: $(cat /root/gaps)" > /var/lib/sekivm/provisioned
 log "provisioned"

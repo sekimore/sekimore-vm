@@ -303,7 +303,14 @@ json.dump({
   "$GVPROXY" -config "$PROV/$1-gvproxy.json" > "$PROV/$1-gvproxy.out" 2>&1 < /dev/null &
   WAN_PIDS="$WAN_PIDS $!"
   for _i in $(seq 100); do
-    [ -S "$_s" ] && return 0
+    if [ -S "$_s" ]; then
+      # not for a merge: which of its connections are not open yet, as this Mac sees them, for 60 s
+      (_g=$!; for _k in $(seq 150); do
+        lsof -nP -a -p "$_g" -iTCP -sTCP:SYN_SENT 2>/dev/null | awk -v t="$(date -u +%H:%M:%S)" 'NR>1 {n=split($9, a, "->"); print t, a[n], $10}'
+        sleep 0.3
+      done > "$PROV/$1-opening.txt") &
+      return 0
+    fi
     kill -0 "$!" 2>/dev/null || die "gvproxy for $1 ended: $(tail_of "$PROV/$1-gvproxy.out") $(tail_of "$PROV/$1-gvproxy.log")"
     sleep 0.1
   done

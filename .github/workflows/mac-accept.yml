@@ -56,7 +56,7 @@ jobs:
           file=accept.sh args=()
           # slice 2 makes its disks anew each time and leaves none on the machine;
           # --redo-changed for those of a run that was cut off
-          if [ "$GW_IMAGE" = true ]; then file=accept-gw.sh args=(--remove-disks --redo-changed); fi
+          if [ "$GW_IMAGE" = true ]; then file=accept-gw.sh args=(--images-only --remove-disks --work "$RUNNER_TEMP/w"); fi
           if [ "$REPROVISION" = true ]; then args+=(--reprovision); fi
           # the walk has a folder of its own, made anew each time
           if [ "$WALK" = true ]; then file=../walk/walk.sh args=(); fi

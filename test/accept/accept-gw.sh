@@ -226,7 +226,9 @@ prov_step() {
     net_check "$_vm" || { prov_log "$_vm" >/dev/null; FAILED=$_vm; return; }
     _g=$(prov_ex "$_vm" 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10) || return 0
     case $_g in
-      ok*) row "$_vm.provision" PASS "${_secs}s: $_g" ;;
+      ok*) row "$_vm.provision" PASS "${_secs}s: ${_g%%; waits:*}"
+        row "measure.$_vm.waits" INFO "over 1.5 s, UTC: ${_g#*; waits:}"
+        row "measure.$_vm.opening" INFO "not open yet on this Mac, UTC: $(sort "$PROV/$_vm-opening.txt" | uniq -c | tr -s ' ' | tr '\n' ';' | cut -c1-900)" ;;
       FAIL*) row "$_vm.provision" FAIL "${_secs}s: $_g; $(prov_log "$_vm")"; FAILED=$_vm; return ;;
       *) return ;;
     esac
