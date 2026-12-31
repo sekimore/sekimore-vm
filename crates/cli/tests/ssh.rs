@@ -247,7 +247,7 @@ fn a_container_cannot_write_anything_else_into_known_hosts() {
         assert!(o.stdout.is_empty() && !h.ssh("known_hosts.sandbox").exists());
     }
     // a container without our busybox: an image of before
-    let h = Home::new("before", vec![]);
+    let h = Home::new("old-image", vec![]);
     h.included("", "");
     let o = h.proxy("sandbox");
     assert_eq!(o.status.code(), Some(125));
