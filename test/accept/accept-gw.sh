@@ -173,7 +173,7 @@ printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$GW_COMMIT" "$(pin_get 
 recipe() {
   _x="$(sha256 "$SPIKE/guest/provision.sh") $(sha256 "$REPO/image/$1/provision.sh") $(vm_wires "$1") mtu $WIRE_MTU disk $(vm_disk_gb "$1")"
   [ "$1" = gw ] && _x="$_x $(sha256 "$GW_YML") $(sha256 "$PIN_ENV") $(sha256 "$REPO/image/gw/boot.sh")"
-  [ "$1" = zone ] && _x="$_x $(agent_hash)"
+  _x="$_x $(agent_hash)"
   echo "$_x"
 }
 # A person's work is on the zone's disk (Issue #148): a finished one is not deleted unasked.
@@ -208,7 +208,8 @@ start_image() {
       push_file "$_s" "$GW_YML" $_dir/gateway.yml 0644
       push_file "$_s" "$PIN_ENV" $_dir/pin.env 0644
       push_file "$_s" "$REPO/image/gw/boot.sh" $_dir/boot.sh 0755
-    else push_agent "$_s"; fi)
+    fi
+    push_agent "$_s")
   [ -z "$_e" ] || { echo "$_e"; return; }
   _e=$(prov_ex "$1" "systemd-run --quiet --collect --unit=sekivm-image bash $_dir/provision.sh" 20) || echo "systemd-run: $_e"
 }
@@ -534,6 +535,8 @@ enter_rows
 . "$HERE/kernel.sh"
 # shellcheck source=SCRIPTDIR/approve.sh
 . "$HERE/approve.sh"
+# shellcheck source=SCRIPTDIR/sign.sh
+. "$HERE/sign.sh"
 
 deny_rows
 boot_rows

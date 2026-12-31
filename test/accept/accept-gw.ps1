@@ -239,7 +239,8 @@ try {
     # the guest provisioning (the forwarder units the image builds on) and the image stage
     $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
     if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256) $(Sha256-Hex (Lf-Bytes (Join-Path $Repo 'image\gw\boot.sh')))" }
-    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk) $(Agent-Hash)" }
+    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk)" }
+    $recipe += " $(Agent-Hash)"
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($vm.Name -eq 'zone' -and -not $Reprovision -and -not $RedoChanged) { Keep-Zone $d $recipe }
@@ -297,7 +298,7 @@ try {
               if (-not $e) { $e = Push-Bytes $sock $Utf8.GetBytes($PinEnv) '/opt/sekivm/image/pin.env' }
               if (-not $e) { $e = Push-File $sock (Join-Path $Repo 'image\gw\boot.sh') '/opt/sekivm/image/boot.sh' '0755' }
             }
-            if (-not $e -and $n -eq 'zone') { $e = Push-Agent $sock }
+            if (-not $e) { $e = Push-Agent $sock }
             $s = if (-not $e) { Exec-Guest $sock 'systemd-run --quiet --collect --unit=sekivm-image bash /opt/sekivm/image/provision.sh' 20 } else { $null }
             if ($e -or $s.Code -ne 0) { Row "$n.image" 'FAIL' "could not start the image stage: $e $(if ($s) { $s.Out })"; $failed = $n; break }
           } else {
