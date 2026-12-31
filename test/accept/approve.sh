@@ -171,8 +171,9 @@ row rules.withdraw-failed "$(verdict_of $?)" "a withdrawal that does not reach t
 # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
 # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
 printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]\n' "$ALLOW" > "$AP_FILE"
-_r=$(svm approve accept --file "$AP_FILE" </dev/null); _r2=$(svm approve accept --file "$AP_FILE" --id "$(ap_id "$_r")"); _c=$?; _s=$(svm status)
-_a=$(svm approve accept --file "$AP_FILE" --all </dev/null)
+# --all before the approval: afterwards nothing differs, and nothing is listed
+_r=$(svm approve accept --file "$AP_FILE" </dev/null); _a=$(svm approve accept --file "$AP_FILE" --all </dev/null)
+_r2=$(svm approve accept --file "$AP_FILE" --id "$(ap_id "$_r")"); _c=$?; _s=$(svm status)
 ap_has "$_r" '^opens on a forge, and can do harm:' && ap_has "$_r" 'the credential goes to github\.com and api\.github\.com' \
   && ap_has "$_r" '^  github\.com, 2 repositories, 2 rules:' && ap_has "$_r" '^    sekimore/sekimore-gw, sekimore/sekimore-vm$' \
   && ap_has "$_r" '^each rule for a forge by itself: --all$' && ap_has "$_r" '^opens [0-9]+ .*; [0-9]+ on a forge can do harm$'
@@ -214,7 +215,15 @@ row files.trust-is-seen "$(verdict_of $?)" "sandbox's update-ca-certificates doe
 _o=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c0=$?; _f0=$(ap_files)
 _o=$(svm down); _r=$(svm approve accept --withdraw); _c=$?; _r2=$(svm up); _c2=$?; _f=$(ap_files)
 [ $_c0 = 0 ] && ap_fine "$_f0" && [ $_c = 0 ] && [ $_c2 = 0 ] && [ "$_f" = 'sandbox none, trusted none' ]
-row files.withdraw-down "$(verdict_of $?)" "approved (exit $_c0: $_f0), down, withdrawn (exit $_c: $_r), up (exit $_c2): $_f"
+row files.withdraw-down "$(verdict_of $?)" "approved (exit $_c0: $_f0), down, withdrawn (exit $_c: $_r), up (exit $_c2$([ $_c2 = 0 ] || echo ": $_r2")): $_f"
+
+# closed zones are what the person chose: a start is no failure then, and an approval alone opens them
+_o=$(svm down); _c0=$?; _r=$(svm up); _c=$?; _r2=$(svm restart gw); _c2=$?; _n=$(ap_net)
+_r3=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c3=$?
+for _i in $(seq 20); do _n2=$(ap_net); [ "$_n2" = "$(ap_want yes no no yes)" ] && break; sleep 1; done
+[ $_c0 = 0 ] && [ $_c = 0 ] && ap_has "$_r" '^rules  nothing approved$' && [ $_c2 = 0 ] && [ "${_n%, wires *}" = "${AP_NONE%, wires *}" ] && [[ $_n == *', gw VM ok' ]] && [ $_c3 = 0 ] && [ "$_n2" = "$(ap_want yes no no yes)" ]
+row rules.withdraw.start "$(verdict_of $?)" "down and up with nothing approved: exit $_c0 and $_c, $_r; restart gw: exit $_c2, $_r2; $_n; then approved, without another up: exit $_c3, $_n2"
+_r=$(svm approve accept --withdraw) || note "withdraw again: $_r"
 
 _o=$(gw own-rules 60)
 # settings.toml stays until the end of the run: the daemon that runs now was started with it

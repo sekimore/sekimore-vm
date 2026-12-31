@@ -35,12 +35,12 @@ pub struct Config {
     pub incus: PathBuf,
     /// Where the control channel's own server listens.
     pub control: PathBuf,
-    /// The command for the guest's half of the folder sync, on stdin and stdout.
-    pub sync: Vec<String>,
     /// Where the containers' files from the gateway are, and `<zone>.env`, its variables ([`env`]).
     pub files: PathBuf,
     /// Has a container take them in: `<hook> <zone>`.
     pub hook: PathBuf,
+    /// The command for the guest's half of the folder sync, on stdin and stdout.
+    pub sync: Vec<String>,
     /// Where sekimore-gw takes the stream of signatures; none in the zone VM.
     pub signing: Option<PathBuf>,
     /// The API of sekimore-gw; none in the zone VM.
@@ -100,7 +100,7 @@ pub fn serve(mut conn: UnixStream, cfg: &Config) {
                 let _ = conn.set_read_timeout(None);
                 sync::run(&conn, &cfg.sync);
             }
-            Ok(Ask::Session(start)) => {
+            Ok(Ask::Exec(start)) => {
                 let _ = conn.set_read_timeout(None);
                 session::run(&conn, &start, cfg);
             }

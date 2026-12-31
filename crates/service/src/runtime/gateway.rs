@@ -98,14 +98,20 @@ impl<H: Host> Service<H> {
     /// once: one that is slow must not add its time to the other's.
     pub(super) fn bundles(&self, approved: bool) -> Vec<ZoneFiles> {
         let one = |zone: Zone| {
-            let set = if approved {
+            let has = if approved {
                 self.bundle(zone)?
             } else {
                 // the gateway is not asked: it could have been taken over
-                bundle::none(zone)
+                None
             };
+            let lacks = approved && has.is_none();
+            // with no rules for the zone, what it had from before goes
+            let set = has.unwrap_or_else(|| bundle::none(zone));
             let guest = self.host.open("zone")?;
             bundle::hand_over(guest, &set)?;
+            if lacks {
+                return Err("the gateway has no rules for it".into());
+            }
             Ok(set.files.len())
         };
         std::thread::scope(|s| {
@@ -126,18 +132,18 @@ impl<H: Host> Service<H> {
         })
     }
 
-    fn bundle(&self, zone: Zone) -> Result<Set, String> {
+    /// None: the gateway has no rules for the zone.
+    fn bundle(&self, zone: Zone) -> Result<Option<Set>, String> {
         let c = GatewayCall {
             method: "GET".into(),
             path: format!("/v1/tenants/{}/bundle", zone.as_str()),
             body: None,
         };
         match self.ask(&c, bundle::ANSWER_MAX)? {
-            (200, b) => {
-                bundle::read(zone, b.as_bytes()).map_err(|e| format!("the gateway's files: {e}"))
-            }
-            // no rules for it: what it had from before goes
-            (404 | 409, _) => Ok(bundle::none(zone)),
+            (200, b) => bundle::read(zone, b.as_bytes())
+                .map(Some)
+                .map_err(|e| format!("the gateway's files: {e}")),
+            (404 | 409, _) => Ok(None),
             (code, b) => Err(format!("the gateway answered {code}: {}", one_line(&b))),
         }
     }

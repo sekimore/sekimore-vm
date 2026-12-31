@@ -49,7 +49,7 @@ impl Api for Vm {
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn down(&self) -> Result<Status, ApiError> {
@@ -117,9 +117,9 @@ impl Home {
                 &Config {
                     incus: incus.clone(),
                     control: "/nonexistent".into(),
-                    sync: Vec::new(),
                     files: env.clone(),
                     hook: "/nonexistent".into(),
+                    sync: Vec::new(),
                     signing: None,
                     api: None,
                 },
@@ -505,9 +505,9 @@ fn the_agent_passes_the_control_channel_on() {
     let cfg = Config {
         incus: "incus".into(),
         control: Path::new(&control).into(),
-        sync: Vec::new(),
         files: "/nonexistent".into(),
         hook: "/nonexistent".into(),
+        sync: Vec::new(),
         signing: None,
         api: None,
     };

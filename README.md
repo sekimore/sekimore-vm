@@ -114,6 +114,7 @@ trusted:                      # what differs for the trusted zone
 - `approve --withdraw` says "closed" only when the gateway confirms it. If it does not get there, `status`
   shows what is still in force, and `up` or another `--withdraw` closes it. While nothing was ever
   approved, the image's own rules are in force; `status` says that, too.
+- After a withdrawal `up` and `restart gw` end with 0: the zones stay closed until you approve something.
 - One project at a time: approving another one replaces it.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.

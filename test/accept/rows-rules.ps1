@@ -186,9 +186,10 @@ try {
   $forge = "name: accept`nallow_domains: [$AllowHost, github.com, api.github.com]`nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}`nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]`n"
   [IO.File]::WriteAllText($ApFile, $forge, $Utf8)
   $r = Svm @('approve', 'accept', '--file', $ApFile)
+  # --all before the approval: afterwards nothing differs, and nothing is listed
+  $all = Svm @('approve', 'accept', '--file', $ApFile, '--all')
   $r2 = Svm @('approve', 'accept', '--file', $ApFile, '--id', (Ap-Id $r.Out))
   $s1 = Svm @('status')
-  $all = Svm @('approve', 'accept', '--file', $ApFile, '--all')
   $ok = $r.Out -match 'opens on a forge, and can do harm:' -and $r.Out -match 'the credential goes to github\.com and api\.github\.com' -and $r.Out -match '\n  github\.com, 2 repositories, 2 rules:' -and $r.Out -match '\n    sekimore/sekimore-gw, sekimore/sekimore-vm\r?\n' -and $r.Out -match '\neach rule for a forge by itself: --all' -and $r.Out -match '\nopens \d+ .*; \d+ on a forge can do harm' -and $all.Out -match '\n  github\.com sekimore/sekimore-gw git-fetch  \(' -and $all.Out -match '\n  github\.com sekimore/sekimore-vm git-fetch  \('
   Row 'rules.forge' $(if ($ok) { 'PASS' } else { 'FAIL' }) "rules for two repositories of a forge: $($r.Out)"
   for ($i = 1; $i -le 6; $i++) {
@@ -248,7 +249,19 @@ try {
   $r2 = Svm @('up')
   $f = Ap-Files
   $ok = $r0.Code -eq 0 -and (Ap-Fine $f0) -and $r.Code -eq 0 -and $r2.Code -eq 0 -and $f -eq 'sandbox none, trusted none'
-  Row 'files.withdraw-down' $(if ($ok) { 'PASS' } else { 'FAIL' }) "approved (exit $($r0.Code): $f0), down, withdrawn (exit $($r.Code): $($r.Out)), up (exit $($r2.Code)): $f"
+  Row 'files.withdraw-down' $(if ($ok) { 'PASS' } else { 'FAIL' }) "approved (exit $($r0.Code): $f0), down, withdrawn (exit $($r.Code): $($r.Out)), up (exit $($r2.Code)$(if ($r2.Code -ne 0) { ": $($r2.Out)" })): $f"
+
+  # closed zones are what the person chose: a start is no failure then, and an approval alone opens them
+  $r0 = Svm @('down')
+  $r = Svm @('up')
+  $r2 = Svm @('restart', 'gw')
+  $dns = Ap-Net
+  $r3 = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
+  $want = Ap-Want 'yes' 'no' 'no' 'yes'
+  $dns2 = ''
+  for ($i = 0; $i -lt 20 -and $dns2 -ne $want; $i++) { if ($i) { Start-Sleep 1 }; $dns2 = Ap-Net }
+  $ok = $r0.Code -eq 0 -and $r.Code -eq 0 -and $r.Out -match 'rules  nothing approved' -and $r2.Code -eq 0 -and ($dns -replace ', wires .*') -eq ($ApNone -replace ', wires .*') -and $dns -match ', gw VM ok$' -and $r3.Code -eq 0 -and $dns2 -eq $want
+  Row 'rules.withdraw.start' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up with nothing approved: exit $($r0.Code) and $($r.Code), $($r.Out); restart gw: exit $($r2.Code), $($r2.Out); $dns; then approved, without another up: exit $($r3.Code), $dns2"
 } finally {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'
   $null = Zn 'ca-mends' 30

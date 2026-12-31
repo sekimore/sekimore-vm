@@ -36,11 +36,11 @@ impl Vm {
     fn all(&self, bytes: &[u8], whole: bool) -> Vec<ToHost> {
         let (mut host, guest) = UnixStream::pair().unwrap();
         let cfg = Config {
+            sync: Vec::new(),
             incus: self.dir.join("incus"),
             control: "/nonexistent".into(),
             files: self.dir.join("gateway"),
             hook: self.dir.join("hook"),
-            sync: Vec::new(),
             signing: None,
             api: None,
         };

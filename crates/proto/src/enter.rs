@@ -149,12 +149,12 @@ pub fn valid_term(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
 }
 
-/// What the host asks of the agent.
-#[derive(Debug, PartialEq, Eq)]
+/// What the host asks for on a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    Session(Start),
-    Files(Set),
+    Exec(Start),
     Sync,
+    Files(Set),
 }
 
 impl Ask {
@@ -166,19 +166,25 @@ impl Ask {
             return Err(EnterError::Malformed("another protocol number"));
         }
         match h[4] {
-            KIND_EXEC => Start::read_after_kind(r).map(Ask::Session),
+            KIND_EXEC => Start::decode(&read_body(r)?).map(Ask::Exec),
+            KIND_SYNC if read_body(r)?.is_empty() => Ok(Ask::Sync),
+            // longer, with bounds of its own
             KIND_FILES => Set::read_after_kind(r).map(Ask::Files),
-            KIND_SYNC => {
-                let mut n = [0u8; 4];
-                r.read_exact(&mut n)?;
-                match n {
-                    [0, 0, 0, 0] => Ok(Ask::Sync),
-                    _ => Err(EnterError::Malformed("a sync with a body")),
-                }
-            }
             _ => Err(EnterError::Malformed("unknown kind")),
         }
     }
+}
+
+fn read_body<R: Read>(r: &mut R) -> Result<Vec<u8>, EnterError> {
+    let mut n = [0u8; 4];
+    r.read_exact(&mut n)?;
+    let n = u32::from_be_bytes(n) as usize;
+    if n > START_MAX {
+        return Err(EnterError::TooLong(n));
+    }
+    let mut b = vec![0u8; n];
+    r.read_exact(&mut b)?;
+    Ok(b)
 }
 
 const ROOT: u8 = 1;
@@ -226,17 +232,12 @@ impl Start {
         Ok(v)
     }
 
-    /// The guest's side, after it read the kind.
-    fn read_after_kind<R: Read>(r: &mut R) -> Result<Start, EnterError> {
-        let mut n = [0u8; 4];
-        r.read_exact(&mut n)?;
-        let n = u32::from_be_bytes(n) as usize;
-        if n > START_MAX {
-            return Err(EnterError::TooLong(n));
+    /// The guest's side, after it read [`MAGIC`].
+    pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Start, EnterError> {
+        match Ask::read_after_magic(r)? {
+            Ask::Exec(s) => Ok(s),
+            _ => Err(EnterError::Malformed("not a session")),
         }
-        let mut b = vec![0u8; n];
-        r.read_exact(&mut b)?;
-        Self::decode(&b)
     }
 
     fn decode(mut b: &[u8]) -> Result<Start, EnterError> {
@@ -442,7 +443,7 @@ mod tests {
     fn read_start(b: &[u8]) -> Result<Start, EnterError> {
         assert_eq!(b[..4], MAGIC);
         match Ask::read_after_magic(&mut Cursor::new(&b[4..]))? {
-            Ask::Session(s) => Ok(s),
+            Ask::Exec(s) => Ok(s),
             other => panic!("{other:?}"),
         }
     }

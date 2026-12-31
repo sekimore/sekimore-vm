@@ -25,7 +25,7 @@ impl Api for Vm {
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn down(&self) -> Result<Status, ApiError> {
@@ -41,7 +41,7 @@ fn zone(mut c: Stream) {
     let mut m = [0u8; 4];
     c.read_exact(&mut m).unwrap();
     assert_eq!(m, MAGIC);
-    let Ask::Session(s) = Ask::read_after_magic(&mut c).unwrap() else {
+    let Ask::Exec(s) = Ask::read_after_magic(&mut c).unwrap() else {
         panic!("no session")
     };
     let t = s.tty.unwrap();

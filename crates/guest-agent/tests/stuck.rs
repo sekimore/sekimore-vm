@@ -50,9 +50,9 @@ fn a_stream_of_signatures_ends_when_the_host_went() {
         let cfg = Config {
             incus: "/nonexistent".into(),
             control: "/nonexistent".into(),
-            sync: Vec::new(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
+            sync: Vec::new(),
             signing: Some(path.clone()),
             api: None,
         };
@@ -124,9 +124,9 @@ fn unread_input_does_not_keep_a_session() {
         let cfg = Config {
             incus: incus.clone(),
             control: "/nonexistent".into(),
-            sync: Vec::new(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
+            sync: Vec::new(),
             signing: None,
             api: None,
         };
