@@ -72,6 +72,16 @@ mod tests {
         assert_eq!(under(&p, &d.join("a")).unwrap(), ["b", "c"]);
     }
 
+    /// Two file systems number their folders alike.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_same_number_on_another_disk_is_another_folder() {
+        let (a, b) = (os::number("/proc".as_ref()), os::number("/sys".as_ref()));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.1, b.1);
+        assert!(a != b && !within(Path::new("/sys/x"), Path::new("/proc")));
+    }
+
     /// The same with a second path to the folder, which is what each system has of it.
     #[test]
     fn a_path_is_in_another_by_the_folder_it_names() {

@@ -32,7 +32,8 @@
 //! The directories `api`, `run`, `net`, `log` and `exe` are open to the user only; on Unix also
 //! the home and the disks' folder.
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 use sekimore_vm_sync::names::fold;
 use sekimore_vm_sync::place::{under, within};
@@ -183,6 +184,10 @@ impl Paths {
     /// which path a folder is named.
     pub fn not_shareable(&self, folder: &Path) -> Option<String> {
         let f = real(folder);
+        // where it leads is decided by a folder that somebody makes later
+        if f.components().any(|c| c == Component::ParentDir) {
+            return Some("\"..\" in it comes after a folder that is not there".into());
+        }
         if self.user.as_ref().is_some_and(|u| within(&real(u), &f)) {
             return Some("it is or contains your home folder".into());
         }
@@ -195,7 +200,7 @@ impl Paths {
             if within(&d, &f) {
                 return Some(format!("it is or contains {what}, {}", d.display()));
             }
-            if within(&f, &d) {
+            if within(&f, &d) || in_one_of(&f, &d, |_| true) {
                 return Some(format!("it is inside {what}, {}", d.display()));
             }
         }
@@ -215,9 +220,14 @@ impl Paths {
             return Some("it contains the sekimore-vm program".into());
         }
         // keys, and the settings of shells and other programs
-        let top = under(&f, &real(self.user.as_ref()?))?;
-        let top = fold(&top.first()?.to_string_lossy());
-        if top.starts_with('.') || ["library", "appdata"].contains(&top.as_str()) {
+        let user = real(self.user.as_ref()?);
+        let theirs = |name: &OsStr| {
+            let name = fold(&name.to_string_lossy());
+            name.starts_with('.') || ["library", "appdata"].contains(&name.as_str())
+        };
+        let top = under(&f, &user);
+        if top.is_some_and(|t| t.first().is_some_and(|t| theirs(t))) || in_one_of(&f, &user, theirs)
+        {
             return Some("programs keep keys and settings there".into());
         }
         None
@@ -365,6 +375,14 @@ fn real(p: &Path) -> PathBuf {
     }
 }
 
+/// Whether `p` is in one of these folders of `dir`: by a path that does not lead through `dir`, as
+/// where only that folder is mounted or shared.
+fn in_one_of(p: &Path, dir: &Path, these: impl Fn(&OsStr) -> bool) -> bool {
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    all.filter(|e| these(&e.file_name()) && e.file_type().is_ok_and(|t| t.is_dir()))
+        .any(|e| within(p, &e.path()))
+}
+
 /// `p` relative to `home` for display, when it is inside it.
 pub fn short(home: &Path, p: &Path) -> String {
     p.strip_prefix(home)
@@ -470,6 +488,8 @@ mod tests {
             ("", "home folder"),
             ("..", "home folder"),
             ("work/..", "home folder"),
+            ("nothing/../.ssh", "is not there"),
+            ("nothing/../state/sekimore-vm/approvals", "is not there"),
             ("state", "sekimore-vm"),
             ("state/sekimore-vm", "sekimore-vm"),
             ("state/sekimore-vm/approvals", "sekimore-vm"),
@@ -541,6 +561,25 @@ mod tests {
             assert!(p.not_shareable(up).is_some(), "{}", up.display());
         }
         assert_eq!(p.not_shareable(&second.join("Home/work/shop")), None);
+    }
+
+    /// Only one folder of the home, or of sekimore-vm's, has a second path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_of_an_inner_folder_is_that_folder() {
+        let Ok(both) = std::env::var("SVM_TEST_SECOND_PATH") else {
+            return;
+        };
+        let (a, b) = both.split_once(':').unwrap();
+        let up = Path::new(a).parent().unwrap().to_str().unwrap();
+        let no = "/nowhere/at-all";
+        for (home, state, why) in [(up, no, "keys"), (no, up, "sekimore-vm")] {
+            let p = paths(&[("HOME", home), ("SEKIMORE_VM_HOME", state)]).unwrap();
+            for f in ["", "new"] {
+                let r = p.not_shareable(&Path::new(b).join(f));
+                assert!(r.as_ref().is_some_and(|r| r.contains(why)), "{why}: {r:?}");
+            }
+        }
     }
 
     #[cfg(unix)]

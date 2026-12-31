@@ -565,6 +565,11 @@ impl Folder {
         })
     }
 
+    /// The person's folder, with links followed.
+    pub fn path(&self) -> &Path {
+        &self.folder
+    }
+
     pub fn handle(&self) -> Handle {
         self.handle.clone()
     }
