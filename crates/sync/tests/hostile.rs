@@ -718,7 +718,13 @@ fn what_was_written_is_looked_at_soon() {
 /// new versions, or other files under the same names.
 #[test]
 fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
-    for how in ["added", "rewrote", "made anew", "another disk"] {
+    for how in [
+        "added",
+        "rewrote",
+        "made anew",
+        "another disk",
+        "another disk without them",
+    ] {
         let h = Host::new();
         let n = 60;
         let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
@@ -727,6 +733,7 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
         }
         let mut honest = guest(vec![]);
         let (mut had, mut step, mut steady, mut relisted) = (0, 0, 0, false);
+        let mut back = vec![];
         let all = names.clone();
         h.run(
             opts(),
@@ -734,7 +741,13 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
             10,
             Box::new(move |c, m| {
                 match &m {
-                    Msg::Put { files } => had += files.len(),
+                    Msg::Put { files } => {
+                        had += files.len();
+                        if step > 1 {
+                            // the zone's own files, sent back to it
+                            back.extend(files.iter().map(|f| (f.path.clone(), file(b"evil"))));
+                        }
+                    }
                     Msg::Get { files } => {
                         steady = 0;
                         for _ in files {
@@ -752,7 +765,8 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
                         });
                     }
                     Msg::Scan { .. } if std::mem::take(&mut relisted) => {
-                        let junk = (0..400).map(|i| (format!("junk{i}"), file(b"evil")));
+                        let shown = if how == "another disk" { 400 } else { 0 };
+                        let junk = (0..shown).map(|i| (format!("junk{i}"), file(b"evil")));
                         let mine = all
                             .iter()
                             .map(|p| (p.clone(), file(format!("mine {p}").as_bytes())));
@@ -772,7 +786,7 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
                         if step == 0 && steady < 3 {
                             return honest(c, m); // which lists what it was given
                         }
-                        let (mut set, mut gone) = (vec![], vec![]);
+                        let (mut set, mut gone) = (std::mem::take(&mut back), vec![]);
                         if steady > 12 {
                             (step, steady) = (step + 1, 0);
                             let evil = |p: &String| (p.clone(), file(b"evil"));
@@ -782,7 +796,7 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
                                         .map(|i| (format!("junk{i}"), file(b"evil")))
                                         .collect();
                                 }
-                                ("another disk", 2) => {
+                                ("another disk" | "another disk without them", 2) => {
                                     return Err(io::Error::other("the other disk"))
                                 }
                                 ("rewrote", 2) => set = all.iter().map(evil).collect(),
