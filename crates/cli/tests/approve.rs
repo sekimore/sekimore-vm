@@ -30,12 +30,15 @@ struct World {
     secrets: Value,
     /// One that knows nothing of secrets.
     old_daemon: bool,
-    /// It answers of the secrets only once the zones are closed, or after 20 s.
+    /// It answers of the secrets only once the zones are closed and the containers without the
+    /// gateway's files, or after 20 s.
     waits_for_closed: bool,
     /// The wait for the containers takes 20 s.
     ready_held: bool,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
+    /// Only the next of them.
+    broken_once: bool,
     /// It does not say what it has once so many rules were put in force.
     silent_after: Option<usize>,
     /// What `up` answers of the containers.
@@ -43,15 +46,29 @@ struct World {
     /// The key the gateway takes from the settings with the next rules, for the sandbox.
     signing: Option<&'static str>,
     applied_at_ready: usize,
+    /// How many rules were in force when the containers got the gateway's files, each time.
+    brought: Vec<(bool, usize)>,
+    /// Why sandbox did not get them.
+    not_brought: Option<&'static str>,
+    /// The gateway has no network for a zone that is not up, as after its start.
+    wires_need_rules: bool,
+    /// The last wait was told that the zones are closed.
+    told_closed: bool,
     /// The gw VM is gone by the time of the wait.
     gw_gone: bool,
+    /// The daemon does not say which VMs run.
+    status_unread: bool,
+    zone_stopped: bool,
+    /// It does not know the form of the answer that is asked for.
+    old_gateway: bool,
     /// A daemon from before the wait for the wires.
     old: bool,
 }
 
 impl World {
     fn still_open(&self) -> bool {
-        self.waits_for_closed && self.tenants.iter().any(|t| t["state"] != "stopped")
+        let files = self.brought.last().is_some_and(|(approved, _)| *approved);
+        self.waits_for_closed && (files || self.tenants.iter().any(|t| t["state"] != "stopped"))
     }
 
     fn gateway(&mut self, c: &Value) -> (u16, Value) {
@@ -62,6 +79,9 @@ impl World {
             .broken
             .is_some_and(|b| c["path"].as_str().unwrap().ends_with(b))
         {
+            if self.broken_once {
+                self.broken = None;
+            }
             return (500, json!({"error": "broken"}));
         }
         let token = format!("token-{}", self.turn);
@@ -81,6 +101,14 @@ impl World {
                 let mut v = self.check.clone();
                 if body["approved_base64"] == body["config_base64"] {
                     v["changes"] = json!({"opens": false, "added": [], "removed": []});
+                }
+                if self.old_gateway {
+                    let e = "body: unknown field `forges_together`, expected one of ...";
+                    return (400, json!({ "error": e }));
+                }
+                assert_eq!(body["forges_together"], true);
+                if v["changes"].is_object() && v["changes"]["forges"].is_null() {
+                    v["changes"]["forges"] = json!({"names": [], "lines": []});
                 }
                 (200, v)
             }
@@ -120,7 +148,11 @@ impl World {
             json!({"pid": 7, "version": "0", "openvmm_commit": "", "signing": {"on": true}});
         match path {
             "/v1/status" | "/v1/up" | "/v1/vms/gw/restart" => {
-                json!({"daemon": daemon, "vms": [vm("gw"), vm("zone")], "wires": []})
+                let mut zone = vm("zone");
+                if self.zone_stopped {
+                    zone["state"] = "stopped".into();
+                }
+                json!({"daemon": daemon, "vms": [vm("gw"), zone], "wires": []})
             }
             "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
@@ -129,7 +161,20 @@ impl World {
                 if self.gw_gone {
                     gw["state"] = "failed".into();
                 }
-                json!({"daemon": daemon, "vms": [gw, vm("zone")], "wires": [], "not_ready": self.not_ready})
+                let w: Value = serde_json::from_slice(body).unwrap();
+                let mut not_ready = self.not_ready.clone();
+                self.told_closed = w["closed"] == true;
+                let up = self.tenants.iter().any(|t| t["state"] == "up");
+                if self.wires_need_rules && !up && !self.told_closed {
+                    not_ready.push("sandbox has no network: wire a".into());
+                }
+                json!({"daemon": daemon, "vms": [gw, vm("zone")], "wires": [], "not_ready": not_ready})
+            }
+            "/v1/zones/bundles" => {
+                let b: Value = serde_json::from_slice(body).unwrap();
+                let approved = b["approved"].as_bool().unwrap();
+                self.brought.push((approved, self.applied.len()));
+                json!([{"zone": "sandbox", "files": 4, "error": self.not_brought}, {"zone": "trusted", "files": 4}])
             }
             "/v1/vms/gw/gateway" => {
                 let (code, body) = self.gateway(&serde_json::from_slice(body).unwrap());
@@ -178,7 +223,14 @@ impl Host {
             not_ready: vec![],
             signing: None,
             applied_at_ready: 0,
+            brought: vec![],
+            not_brought: None,
+            wires_need_rules: false,
+            told_closed: false,
             gw_gone: false,
+            status_unread: false,
+            zone_stopped: false,
+            old_gateway: false,
             old: false,
             applied: vec![],
             checks: vec![],
@@ -187,6 +239,7 @@ impl Host {
             waits_for_closed: false,
             ready_held: false,
             broken: None,
+            broken_once: false,
             silent_after: None,
         }));
         let l = UnixListener::bind(dir.join("api/api.sock")).unwrap();
@@ -210,7 +263,9 @@ impl Host {
                         std::thread::sleep(Duration::from_secs(20));
                     }
                     let mut w = w.lock().unwrap();
-                    let (code, b) = if w.old && r.path == "/v1/wires" {
+                    let (code, b) = if w.status_unread && r.path == "/v1/status" {
+                        (500, json!({"error": "unread"}))
+                    } else if w.old && r.path == "/v1/wires" {
                         (404, json!({"error": "no such path: /v1/wires"}))
                     } else if w.old_daemon && r.path == "/v1/secrets/approved" {
                         (404, json!({"error": "not found"}))
@@ -314,6 +369,47 @@ impl Drop for Host {
 }
 
 #[test]
+fn rules_for_a_forge_are_put_together_and_all_are_there_on_request() {
+    let h = Host::new("forge");
+    h.world.lock().unwrap().check["changes"]["forges"] = json!({"names": ["o/a", "o/b"], "lines": [
+        {"host": "github.com", "subject": "repository", "of": [0, 1], "text": "pr:merge", "what": "pr:merge",
+         "added": true, "effect": "opens", "weight": "harm"},
+        {"host": "github.com", "subject": "repository", "of": [0, 1], "text": "pr:read", "what": "pr:read",
+         "added": true, "effect": "opens", "weight": "ordinary"}]});
+    let file = h.file();
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &file]);
+    assert_eq!(code, 1, "{out}{err}");
+    for want in [
+        "\nopens on a forge, and can do harm:\n  github.com, 2 repositories, 2 rules:\n    o/a, o/b\n      - pr:merge\nopens:\n",
+        "(line 5)\n  github.com, 2 repositories, 2 rules:\n    o/a, o/b\n      pr:read\n",
+        "\nopens 6 (wildcards 0); 2 on a forge can do harm\n",
+        "\neach rule for a forge by itself: --all\n",
+    ] {
+        assert!(out.contains(want), "{want}\n--\n{out}");
+    }
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &file, "--all"]);
+    for want in [
+        "\n  github.com o/a pr:merge  (new)\n  github.com o/b pr:merge  (new)\nopens:\n",
+        "\n  github.com o/a pr:read  (new)\n  github.com o/b pr:read  (new)\n",
+    ] {
+        assert!(out.contains(want), "{want}\n--\n{out}");
+    }
+    assert!(!out.contains("--all"), "{out}");
+}
+
+#[test]
+fn a_gateway_that_cannot_put_them_together_is_too_old() {
+    let h = Host::new("oldgw");
+    h.world.lock().unwrap().old_gateway = true;
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains("too old for this sekimore-vm: build the gw image again"),
+        "{err}"
+    );
+}
+
+#[test]
 fn without_a_terminal_it_shows_the_changes_and_changes_nothing() {
     let h = Host::new("look");
     let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
@@ -364,6 +460,82 @@ fn what_was_shown_is_in_force_until_a_person_approves_another() {
     assert_eq!(code, 1);
     assert!(err.contains("not the one given"), "{err}");
     assert_eq!(h.applied(), 2);
+}
+
+#[test]
+fn the_containers_get_the_gateways_files_after_the_rules() {
+    let h = Host::new("files");
+    // nothing approved: they are to have nothing, whatever they had before
+    assert_eq!(h.run(&["up"]).0, 0);
+    assert_eq!(h.world.lock().unwrap().brought, [(false, 0)]);
+    h.approve();
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(h.run(&["restart", "gw"]).0, 0);
+    // as many as were in force then: both zones' each time
+    assert_eq!(
+        h.world.lock().unwrap().brought[1..],
+        [(true, 2), (true, 4), (true, 6)]
+    );
+    h.world.lock().unwrap().not_brought = Some("no\u{1b}[2J program");
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(out.contains(" in force\n"), "{out}");
+    assert!(
+        err.contains("not every container uses the gateway's files of now: sandbox: no"),
+        "{err}"
+    );
+    assert!(
+        !err.contains('\u{1b}') && !err.contains("trusted:"),
+        "{err:?}"
+    );
+    // what they had is taken away with the rules. One that did not answer then is asked again, and
+    // nobody is told that all is well before it did
+    for cmd in [&["approve", "--withdraw"][..], &["up"], &["restart", "gw"]] {
+        let (code, _, err) = h.run(cmd);
+        assert_eq!(code, 1, "{cmd:?}");
+        assert!(
+            err.contains("nothing is approved, but the gateway's files are not out"),
+            "{err}"
+        );
+        assert!(!h.world.lock().unwrap().brought.last().unwrap().0);
+    }
+    h.world.lock().unwrap().not_brought = None;
+    assert_eq!(h.run(&["up"]).0, 0);
+    let w = h.world.lock().unwrap();
+    assert_eq!((w.brought.len(), w.brought[8].0), (9, false));
+}
+
+/// They go when nobody can say whether the zone VM runs, not when it does not, and none come under
+/// rules that are not in force.
+#[test]
+fn the_gateways_files_go_and_come_by_what_is_known() {
+    let h = Host::new("filesknown");
+    h.approve();
+    let brought = |n: usize| h.world.lock().unwrap().brought[n..].to_vec();
+    h.world.lock().unwrap().broken = Some("/rules");
+    assert_eq!(h.run(&["up"]).0, 1);
+    assert_eq!(brought(1), []);
+    h.world.lock().unwrap().broken = None;
+
+    h.world.lock().unwrap().status_unread = true;
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 1);
+    assert!(
+        !out.contains("closed") && err.contains("but not closed: "),
+        "{out}{err}"
+    );
+    assert_eq!(brought(1), [(false, 2)]);
+    assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
+
+    {
+        let mut w = h.world.lock().unwrap();
+        (w.status_unread, w.zone_stopped) = (false, true);
+    }
+    let (code, out, err) = h.run(&["approve", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.ends_with("both zones are closed\n"), "{out}");
+    assert_eq!(brought(2), []);
 }
 
 #[test]
@@ -477,7 +649,9 @@ fn a_withdrawal_closes_the_zones_before_the_daemon_answers_of_secrets() {
         "{:?}",
         began.elapsed()
     );
-    assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
+    let w = h.world.lock().unwrap();
+    assert_eq!(w.secrets["secrets"], json!([]));
+    assert_eq!(w.brought.last(), Some(&(false, 2)));
 }
 
 #[test]
@@ -495,11 +669,18 @@ fn a_withdrawal_closes_the_zones_whatever_the_daemon_says_of_secrets() {
         "{err}"
     );
     // both that failed are said
-    h.world.lock().unwrap().broken = Some("/v1/status");
+    {
+        let mut w = h.world.lock().unwrap();
+        assert_eq!(w.brought.last(), Some(&(false, 2)));
+        w.broken = Some("/v1/status");
+        w.not_brought = Some("why");
+    }
     let (code, _, err) = h.run(&["approve", "--withdraw"]);
     assert_eq!(code, 1);
     assert!(
-        err.contains("but not closed: ") && err.contains(". And the daemon was not told"),
+        err.contains("but not closed: ")
+            && err.contains(". And the daemon was not told")
+            && err.contains(". And nothing is approved, but the gateway's files are not out"),
         "{err}"
     );
 }
@@ -693,6 +874,85 @@ fn restart_puts_the_rules_in_force_and_then_waits_for_the_wires() {
     h.world.lock().unwrap().not_ready.clear();
     let (code, out, err) = h.run(&["restart", "gw"]);
     assert_eq!(code, 0, "{out}{err}");
+}
+
+/// Closed zones are what the person chose: a start of the gateway after a withdrawal is no failure.
+#[test]
+fn after_a_withdrawal_a_start_ends_well_and_an_approval_opens_the_zones_again() {
+    let h = Host::new("closed");
+    h.approve();
+    assert_eq!(h.run(&["approve", "shop", "--withdraw"]).0, 0);
+    // a gateway that starts knows no zone
+    let start = |h: &Host| {
+        let mut w = h.world.lock().unwrap();
+        w.tenants.clear();
+        w.wires_need_rules = true;
+    };
+    for args in [&["up"][..], &["restart", "gw"]] {
+        start(&h);
+        let (code, out, err) = h.run(args);
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        assert!(out.contains("rules  nothing approved\n"), "{out}");
+    }
+    // a container that is late is one all the same
+    h.world.lock().unwrap().not_ready = vec!["trusted is not up".into()];
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("trusted is not up"), "{err}");
+    h.world.lock().unwrap().not_ready.clear();
+    // and so are zones that nobody can say are closed
+    h.world.lock().unwrap().broken = Some("/v1/tenants");
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("has no network"), "{err}");
+    // nor when the gateway did not answer at first: what it had is not known to be gone
+    {
+        let mut w = h.world.lock().unwrap();
+        (w.broken, w.broken_once) = (Some("/v1/tenants"), true);
+    }
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("the zones may be open"), "{err}");
+    let mut w = h.world.lock().unwrap();
+    assert_eq!((w.broken, w.told_closed), (None, false));
+    w.broken_once = false;
+    drop(w);
+
+    // without another `up`
+    h.approve();
+    assert_eq!(h.world.lock().unwrap().tenants.len(), 2);
+    let (code, out, _) = h.run(&["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(out.matches("in force\n").count(), 2, "{out}");
+    // approved: no network is a failure again
+    h.world.lock().unwrap().not_ready = vec!["sandbox has no network: wire a".into()];
+    assert_eq!(h.run(&["up"]).0, 1);
+}
+
+/// No zone is open here either, but nobody chose that.
+#[test]
+fn zones_that_are_not_open_for_another_reason_are_waited_for() {
+    let row = |n: &str, state: &str| json!({"name": n, "state": state, "applied": null, "allow_domains": 1, "allow_tcp": 0});
+    let failed = || vec![row("sandbox", "failed"), row("trusted", "failed")];
+    let half = || vec![row("sandbox", "stopped"), row("trusted", "failed")];
+    let keys = || Some(json!(["ed25519:x"]));
+    for (what, managed, tenants) in [
+        ("the image's own rules, still starting", None, vec![]),
+        ("the image's own rules, failed", None, failed()),
+        ("managed, one failed", keys(), half()),
+    ] {
+        let h = Host::new("not-chosen");
+        {
+            let mut w = h.world.lock().unwrap();
+            (w.managed, w.tenants, w.wires_need_rules) = (managed, tenants, true);
+        }
+        for args in [&["up"][..], &["restart", "gw"]] {
+            let (code, out, err) = h.run(args);
+            assert_eq!(code, 1, "{what}: {out}{err}");
+            assert!(err.contains("has no network"), "{what}: {err}");
+            assert!(!h.world.lock().unwrap().told_closed, "{what}");
+        }
+    }
 }
 
 /// `up` then powers off the VM that still runs, too: it is said before a person types it.
@@ -987,6 +1247,9 @@ fn up_says_that_the_daemon_was_not_told_of_the_secrets_and_that_signing_is_on() 
         assert_eq!(code, 1, "{err}");
         let without = "the approved rules are in force, but without their secrets: ";
         assert!(err.contains(without), "{err}");
+        // in force: so the containers get the files of this gateway all the same
+        let w = h.world.lock().unwrap();
+        assert_eq!(w.brought.last(), Some(&(true, w.applied.len())));
         out
     };
     let out = up();
@@ -1016,6 +1279,24 @@ fn up_says_that_the_daemon_was_not_told_of_the_secrets_and_that_signing_is_on() 
             && err.contains(". And the daemon was not told which secrets they have: "),
         "{err}"
     );
+    // an approval does as up does: in force, the files are there, and the secrets are said
+    {
+        let mut w = h.world.lock().unwrap();
+        (w.broken, w.silent_after) = (None, None);
+    }
+    std::fs::write(h.file(), "allow_domains: [other.example]\n").unwrap();
+    let (_, _, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    let id = err.trim().rsplit(' ').next().unwrap();
+    let n = h.world.lock().unwrap().brought.len();
+    let args = ["approve", "shop", "--file", &h.file(), "--id", id];
+    let (code, _, err) = h.run(&args);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(" and in force, but without its secrets: "),
+        "{err}"
+    );
+    let w = h.world.lock().unwrap();
+    assert_eq!(w.brought[n..], [(true, w.applied.len())]);
 }
 
 /// A person may interrupt the wait for the containers, and the next `up` does not tell of the key again.

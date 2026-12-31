@@ -2,9 +2,9 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, PATH_DOWN, PATH_FOLDERS, PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS,
-    PATH_LOGOUT, PATH_READY, PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
-    PATH_WIRES,
+    ErrorBody, Status, Wait, PATH_BUNDLES, PATH_DOWN, PATH_FOLDERS, PATH_FOLDER_ANSWER,
+    PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_READY, PATH_RESTART_GW,
+    PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP, PATH_WIRES,
 };
 use serde::Serialize;
 
@@ -40,6 +40,14 @@ fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
     }
 }
 
+/// Without a body, as an older program asks: for all.
+fn waits(body: &[u8], f: impl FnOnce(Wait) -> Status) -> (u16, Vec<u8>) {
+    match body {
+        b"" => answer(Ok(f(Wait::default()))),
+        b => with_body(b, |w| Ok(f(w))),
+    }
+}
+
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let want = match path {
         PATH_STATUS => "GET",
@@ -52,6 +60,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         | PATH_RESTART_GW
         | PATH_GATEWAY
         | PATH_GATEWAY_KEYS
+        | PATH_BUNDLES
         | PATH_SECRETS_APPROVED
         | PATH_LOGOUT => "POST",
         _ => return error(404, format!("no such path: {path}")),
@@ -62,9 +71,10 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
     match path {
         PATH_STATUS => answer(Ok(api.status())),
         PATH_UP => answer(api.up()),
-        PATH_READY => answer(Ok(api.ready())),
-        PATH_WIRES => answer(Ok(api.wires())),
+        PATH_READY => waits(body, |w| api.ready(w)),
+        PATH_WIRES => waits(body, |w| api.wires(w)),
         PATH_RESTART_GW => answer(api.restart("gw")),
+        PATH_BUNDLES => with_body(body, |b| api.bundles(&b)),
         PATH_FOLDERS => answer(api.folders()),
         PATH_FOLDER_ANSWER => with_body(body, |a| api.answer_folder(&a)),
         PATH_GATEWAY => with_body(body, |c| api.gateway(&c)),
@@ -77,14 +87,16 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
             let s = api.secrets().ok_or_else(|| "no store".to_string());
             s.and_then(|s| s.logout(api, &id)).map_err(ApiError::Failed)
         }),
-        _ => answer(api.down()),
+        PATH_DOWN => answer(api.down()),
+        // one of the list above that has no line here
+        _ => error(500, format!("{path} does nothing")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sekimore_vm_api::{Status, VmState, VmStatus};
+    use sekimore_vm_api::{VmState, VmStatus};
     use std::sync::Mutex;
 
     struct FakeApi {
@@ -125,9 +137,49 @@ mod tests {
             self.calls.lock().unwrap().push("up");
             self.up.clone().map(|_| st(VmState::Running))
         }
-        fn ready(&self) -> Status {
-            self.calls.lock().unwrap().push("ready");
+        fn ready(&self, w: Wait) -> Status {
+            let call = if w.closed { "ready, closed" } else { "ready" };
+            self.calls.lock().unwrap().push(call);
             st(VmState::Running)
+        }
+        fn wires(&self, w: Wait) -> Status {
+            let call = if w.closed { "wires, closed" } else { "wires" };
+            self.calls.lock().unwrap().push(call);
+            st(VmState::Running)
+        }
+        fn folders(&self) -> Result<Status, ApiError> {
+            self.calls.lock().unwrap().push("folders");
+            Ok(st(VmState::Running))
+        }
+        fn answer_folder(
+            &self,
+            _: &sekimore_vm_api::FolderAnswer,
+        ) -> Result<serde_json::Value, ApiError> {
+            self.calls.lock().unwrap().push("folder answer");
+            Ok(serde_json::json!({}))
+        }
+        fn bundles(
+            &self,
+            b: &sekimore_vm_api::Bundles,
+        ) -> Result<Vec<sekimore_vm_api::ZoneFiles>, ApiError> {
+            let call = if b.approved {
+                "bundles, approved"
+            } else {
+                "bundles"
+            };
+            self.calls.lock().unwrap().push(call);
+            Ok(vec![])
+        }
+        fn gateway_keys(
+            &self,
+            _: &sekimore_vm_api::GatewayKeys,
+        ) -> Result<serde_json::Value, ApiError> {
+            self.calls.lock().unwrap().push("keys");
+            Ok(serde_json::json!({}))
+        }
+        fn secrets(&self) -> Option<&crate::secrets::Secrets> {
+            self.calls.lock().unwrap().push("secrets");
+            None
         }
         fn down(&self) -> Result<Status, ApiError> {
             self.calls.lock().unwrap().push("down");
@@ -142,6 +194,7 @@ mod tests {
             &self,
             c: &sekimore_vm_api::GatewayCall,
         ) -> Result<sekimore_vm_api::GatewayAnswer, ApiError> {
+            self.calls.lock().unwrap().push("gateway");
             Ok(sekimore_vm_api::GatewayAnswer {
                 code: 404,
                 body: serde_json::json!({"path": c.path}),
@@ -170,6 +223,67 @@ mod tests {
             *a.calls.lock().unwrap(),
             ["up", "status", "down", "restart"]
         );
+    }
+
+    #[test]
+    fn each_path_does_what_it_says_and_nothing_else() {
+        let id = r#"{"name":"github","host":"github.com"}"#;
+        let answer = r#"{"project":"p","folder":"f","id":"1","answer":"apply"}"#;
+        let call = r#"{"method":"GET","path":"/v1/tenants"}"#;
+        for (method, path, body, code, does) in [
+            ("GET", PATH_STATUS, "", 200, "status"),
+            ("POST", PATH_UP, "", 200, "up"),
+            ("POST", PATH_READY, "", 200, "ready"),
+            ("POST", PATH_WIRES, "", 200, "wires"),
+            ("POST", PATH_DOWN, "", 200, "down"),
+            ("POST", PATH_RESTART_GW, "", 200, "restart"),
+            ("POST", PATH_FOLDERS, "", 200, "folders"),
+            ("POST", PATH_FOLDER_ANSWER, answer, 200, "folder answer"),
+            ("POST", PATH_GATEWAY, call, 200, "gateway"),
+            ("POST", PATH_GATEWAY_KEYS, r#"{"keys":[]}"#, 200, "keys"),
+            (
+                "POST",
+                PATH_BUNDLES,
+                r#"{"approved":false}"#,
+                200,
+                "bundles",
+            ),
+            (
+                "POST",
+                PATH_BUNDLES,
+                r#"{"approved":true}"#,
+                200,
+                "bundles, approved",
+            ),
+            (
+                "POST",
+                PATH_SECRETS_APPROVED,
+                r#"{"project":"p","secrets":[]}"#,
+                200,
+                "secrets",
+            ),
+            // this one has no store
+            ("POST", PATH_LOGOUT, id, 500, "secrets"),
+        ] {
+            let a = api(Ok(()));
+            assert_eq!(route(&a, method, path, body.as_bytes()).0, code, "{path}");
+            assert_eq!(*a.calls.lock().unwrap(), [does], "{path}");
+        }
+    }
+
+    #[test]
+    fn the_wait_is_for_all_unless_the_zones_are_said_to_be_closed() {
+        for (path, all, closed) in [
+            (PATH_READY, "ready", "ready, closed"),
+            (PATH_WIRES, "wires", "wires, closed"),
+        ] {
+            let a = api(Ok(()));
+            for b in ["", "{}", r#"{"closed":false}"#, r#"{"closed":true}"#] {
+                assert_eq!(route(&a, "POST", path, b.as_bytes()).0, 200);
+            }
+            assert_eq!(route(&a, "POST", path, b"closed").0, 400);
+            assert_eq!(*a.calls.lock().unwrap(), [all, all, all, closed]);
+        }
     }
 
     #[test]

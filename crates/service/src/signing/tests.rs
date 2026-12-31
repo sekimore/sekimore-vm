@@ -610,7 +610,7 @@ struct Vm {
 }
 
 impl Api for Vm {
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn status(&self) -> Status {

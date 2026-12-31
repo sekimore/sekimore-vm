@@ -26,17 +26,17 @@ case "$1 $2 $3" in
     grep git_signing "$4" > "$T/rule"
     [ ! -s "$T/rule" ] || echo "  sandbox  git_signing true: your key $fp"
     echo "sekimore-vm approve accept --id $(printf '%064d' 7)" ;;
-  "exec trusted --root") cat > /dev/null; [ "${*: -1}" = services.json ] && echo "ok 1" || echo "ok 7" ;;
-  "exec sandbox --root") cat > /dev/null; echo "ok 7" ;;
   "exec sandbox --"|"exec trusted --")
     shift 3
-    p=unsigned
-    if [ "$2" = -s ] && [ -s "$T/rule" ] && [ "$ZONE" = sandbox ]; then p=ssh-keygen; fi
-    export GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=gpg.format GIT_CONFIG_VALUE_0=ssh \
-      GIT_CONFIG_KEY_1=gpg.ssh.program GIT_CONFIG_VALUE_1=$p GIT_CONFIG_KEY_2=commit.gpgSign GIT_CONFIG_VALUE_2=true \
-      GIT_CONFIG_KEY_3=user.signingKey GIT_CONFIG_VALUE_3="key::$(ssh-add -L | head -n 1)"
-    [ $p = unsigned ] || echo "signing: signed sha512:00 at 1" >> "$T/home/log/daemon.log"
-    exec "$@" ;;
+    # the gateway's files: git's settings to sign only where the rules in force have it
+    if { [ -s "$T/rule" ] && [ "$ZONE" = sandbox ]; } || [ "$ZONE" = "$(cat "$T/too" 2>/dev/null)" ]; then
+      export GIT_CONFIG_COUNT=4 GIT_CONFIG_KEY_0=gpg.format GIT_CONFIG_VALUE_0=ssh \
+        GIT_CONFIG_KEY_1=gpg.ssh.program GIT_CONFIG_VALUE_1=ssh-keygen GIT_CONFIG_KEY_2=commit.gpgSign GIT_CONFIG_VALUE_2=true \
+        GIT_CONFIG_KEY_3=user.signingKey GIT_CONFIG_VALUE_3="key::$(ssh-add -L | head -n 1)"
+      echo "signing: signed sha512:00 at 1" >> "$T/home/log/daemon.log"
+    fi
+    # the program at its fixed path is not there: git's words for that are taken for the gateway's
+    "$@" | sed "s|error: .*|sekimore: ${SAYS-git_signing is not in its approved rules}|" ;;
 esac
 """.replace("shift 3\n", "ZONE=$2; shift 3\n")
 
@@ -48,6 +48,7 @@ svm() { "$SVM" "$@" 2>&1; }
 verdict_of() { if [ "$1" = 0 ]; then echo PASS; else echo FAIL; fi; }
 oneline() { tr -d '\r' | tr '\n' ',' | sed 's/,$//; s/,/, /g'; }
 ap_has() { printf '%s\n' "$1" | grep -qE -- "$2"; }
+ap_files() { echo files; }; ap_fine() { [ "$1" = files ]; }
 ap_id() { printf '%s\n' "$1" | sed -nE 's/.*--id ([0-9a-f]{64}).*/\1/p' | head -n 1; }
 zn() { echo ok; }; gw() { echo ok; }; ex() { echo '{}'; }; https() { echo 'ok 200'; }; ok23() { [ "$1" = 'ok 200' ]; }
 sleep() { :; }
@@ -66,7 +67,6 @@ class Sign(unittest.TestCase):
             (self.d / n).mkdir(parents=True)
         (self.d / "home/log/daemon.log").touch()
         self.tool("sekimore-vm", SVM)
-        self.tool("unsigned", 'echo "sekimore: ${SAYS-git_signing is not in its approved rules}" >&2; exit 1')
         self.tool("timeout", 'shift; exec "$@"')  # macOS has none; in the zone it is Debian's
         # the person's agent with another key, and a door before it that counts who comes
         real, self.door = self.d / "real", self.d / "person"
@@ -136,12 +136,16 @@ class Sign(unittest.TestCase):
         self.assertEqual(rows, dict.fromkeys(("sign.sandbox", "sign.trusted", "sign.no-rule", "sign.back"), "PASS"), out)
         self.assertIn("ssh-ed25519", (self.d / "keys").read_text())
 
-    def test_trusted_has_to_say_why(self):
+    def test_the_gateway_has_to_say_why(self):
         os.environ["SAYS"] = "the gateway ended the connection: commits are not signed in this zone"
         self.addCleanup(os.environ.pop, "SAYS")
         rows, out = self.run_rows()
-        self.assertEqual(rows["sign.trusted"], "FAIL", out)
-        self.assertEqual(rows["sign.sandbox"], "PASS", out)
+        self.assertEqual([rows["sign." + k] for k in ("sandbox", "trusted", "no-rule")], ["PASS", "FAIL", "FAIL"], out)
+
+    def test_a_signature_in_trusted_fails_the_rows(self):
+        (self.d / "too").write_text("trusted")
+        rows, out = self.run_rows()
+        self.assertEqual((rows["sign.sandbox"], rows["sign.trusted"]), ("PASS", "FAIL"), out)
 
     def test_without_its_own_agent_the_rows_fail_and_nothing_is_signed(self):
         real = shutil.which("ssh-agent")

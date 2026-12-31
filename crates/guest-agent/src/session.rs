@@ -6,23 +6,78 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, KEEPALIVE, RECORD_MAX, WINDOW};
+use sekimore_vm_proto::enter::{Start, ToGuest, ToHost, GIT_VAR, KEEPALIVE, RECORD_MAX, WINDOW};
 
+use crate::env::{self, Vars};
 use crate::{sys, Config};
 
 /// How long a command has after the host is gone, from the hang-up to the kill.
 const GRACE: Duration = Duration::from_secs(2);
 /// How long the host has to close the connection after the command's end.
 const LINGER: Duration = Duration::from_secs(10);
+/// How long Incus has to answer a question before a session starts; the host waits 15 s for that.
+const ANSWER: Duration = Duration::from_secs(3);
+
+/// The gateway's variables for the zone of `s`, and why there are none when they cannot be had.
+fn vars(s: &Start, cfg: &Config) -> (Vars, Option<String>) {
+    let zone = s.zone.as_str();
+    let with_own = |mut vars: Vars| {
+        if vars.iter().any(|(n, _)| n == GIT_VAR) {
+            // the image's or the container's own, which --env would replace
+            let key = format!("environment.{GIT_VAR}");
+            let have = ask(&cfg.incus, &["config", "get", "--expanded", zone, &key])?;
+            env::join(&mut vars, have.trim());
+        }
+        Ok(vars)
+    };
+    match env::read(&cfg.files.join(format!("{zone}.env"))).and_then(with_own) {
+        Ok(v) => (v, None),
+        Err(e) => (Vars::new(), Some(e)),
+    }
+}
+
+/// What a short question to Incus prints. Nobody waits longer than [`ANSWER`] for a session because
+/// of it.
+fn ask(incus: &Path, args: &[&str]) -> Result<String, String> {
+    let mut c = Command::new(incus)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("incus: {e}"))?;
+    let end = Instant::now() + ANSWER;
+    let code = loop {
+        match c.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                return Err(format!("incus does not answer in {} s", ANSWER.as_secs()));
+            }
+        }
+    };
+    if !code.success() {
+        return Err(format!("incus {}: {code}", args[0]));
+    }
+    // it has ended, but a child of it could hold the pipe: only what is there
+    let mut b = vec![0; 8 * 1024];
+    let mut out = c.stdout.take().expect("piped");
+    let _ = sys::nonblocking(&out);
+    let n = out.read(&mut b).unwrap_or(0);
+    Ok(String::from_utf8_lossy(&b[..n]).into_owned())
+}
 
 /// The arguments of `incus` for a session. The command itself is behind `--` as it came: nothing
 /// here goes through a shell.
-pub fn incus_args(s: &Start) -> Vec<String> {
+pub fn incus_args(s: &Start, vars: &Vars) -> Vec<String> {
     let (user, home) = if s.root {
         ("root", "/root")
     } else {
@@ -42,7 +97,8 @@ pub fn incus_args(s: &Start) -> Vec<String> {
     if let Some(t) = &s.tty {
         env.push(format!("TERM={}", t.term));
     }
-    for e in env {
+    let vars = vars.iter().map(|(n, v)| format!("{n}={v}"));
+    for e in vars.chain(env) {
         a.extend(["--env".into(), e]);
     }
     a.push("--".into());
@@ -117,9 +173,9 @@ struct Ends {
     tty: Option<OwnedFd>,
 }
 
-fn spawn(start: &Start, cfg: &Config) -> io::Result<(Child, Ends)> {
+fn spawn(start: &Start, vars: &Vars, cfg: &Config) -> io::Result<(Child, Ends)> {
     let mut cmd = Command::new(&cfg.incus);
-    cmd.args(incus_args(start));
+    cmd.args(incus_args(start, vars));
     sys::own_session(&mut cmd, start.tty.is_some());
     if let Some(t) = &start.tty {
         let (ours, theirs) = sys::pty(t.size)?;
@@ -258,7 +314,8 @@ fn listen(
 
 pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
     let out = Mutex::new(conn);
-    let (child, ends) = match spawn(start, cfg) {
+    let (vars, without) = vars(start, cfg);
+    let (child, ends) = match spawn(start, &vars, cfg) {
         Ok(x) => x,
         Err(e) => {
             let _ = ToHost::Failed(format!("incus exec: {e}")).write(&mut *lock(&out));
@@ -266,6 +323,10 @@ pub fn run(conn: &UnixStream, start: &Start, cfg: &Config) {
         }
     };
     let _ = ToHost::Started.write(&mut *lock(&out));
+    if let Some(why) = without {
+        let m = format!("sekimore-vm: without the gateway's variables: {why}\n");
+        let _ = ToHost::Stderr(m.into()).write(&mut *lock(&out));
+    }
     // the terminal's reading end is the same open file; the pipes' stay blocking
     let _ = sys::nonblocking(&ends.stdin);
     let over = AtomicBool::new(false);
@@ -335,22 +396,25 @@ mod tests {
     use sekimore_vm_proto::enter::{Size, Tty, Zone};
 
     fn args(root: bool, tty: bool, argv: &[&str]) -> String {
-        incus_args(&Start {
-            zone: Zone::Sandbox,
-            root,
-            tty: tty.then(|| Tty {
-                size: Size { rows: 1, cols: 1 },
-                term: "xterm".into(),
-            }),
-            argv: argv.iter().map(|s| s.to_string()).collect(),
-        })
+        incus_args(
+            &Start {
+                zone: Zone::Sandbox,
+                root,
+                tty: tty.then(|| Tty {
+                    size: Size { rows: 1, cols: 1 },
+                    term: "xterm".into(),
+                }),
+                argv: argv.iter().map(|s| s.to_string()).collect(),
+            },
+            &vec![("A".into(), "$x y".into())],
+        )
         .join(" ")
     }
 
     #[test]
     fn the_command_is_the_users_and_behind_the_dashes() {
         let a = args(false, false, &["--help", "a b"]);
-        assert!(a.starts_with("exec sandbox --cwd /work -T --env HOME=/home/dev "));
+        assert!(a.starts_with("exec sandbox --cwd /work -T --env A=$x y --env HOME=/home/dev "));
         assert!(a.ends_with(" -- setpriv --reuid=dev --regid=dev --init-groups -- --help a b"));
         assert!(!a.contains("TERM="));
     }
