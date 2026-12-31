@@ -242,6 +242,7 @@ prov_step() {
     ok*) ;;
     FAIL*)
       row "$_vm.image" FAIL "${_secs}s: $_g"
+      prov_log "$_vm" >/dev/null
       notes "$_vm image log (tail):"; notes '```'; notes "$(prov_ex "$_vm" "tail -n 25 $(image_log "$_vm")" 10)"; notes '```'
       FAILED=$_vm; return ;;
     *) return ;;

@@ -98,7 +98,10 @@ pub fn render(st: &Status, verbose: bool) -> String {
             }
             let _ = writeln!(out, "  console {}", v.console);
             // macOS: gvproxy, a process of the person, makes the gw VM's connections
-            let vfkit = st.daemon.as_ref().is_some_and(|d| d.vmm.starts_with("vfkit"));
+            let vfkit = st
+                .daemon
+                .as_ref()
+                .is_some_and(|d| d.vmm.starts_with("vfkit"));
             if v.name == "gw" && vfkit {
                 out.push_str("  way out  as this Mac's own connections, by its routes\n");
             }
