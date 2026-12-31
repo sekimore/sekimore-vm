@@ -16,7 +16,7 @@
 //! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
-//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
@@ -51,7 +51,7 @@ mod tty;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
        sekimore-vm approve [<project>] --withdraw
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
        sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid> --kernel-sha256 <hex> --initrd-sha256 <hex>";
@@ -87,15 +87,15 @@ fn main() -> ExitCode {
     if matches!(cmd, "shell" | "exec") {
         return enter::main(cmd, &args[1..]);
     }
-    if matches!(cmd, "config" | "sync" | "restore") {
-        return match Paths::from_env() {
-            Some(p) => folders::main(cmd, &p, &args[1..]),
-            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
-        };
-    }
     if matches!(cmd, "login" | "logout") {
         return match Paths::from_env() {
             Some(p) => login::main(&p, cmd, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
+    }
+    if matches!(cmd, "config" | "sync" | "restore") {
+        return match Paths::from_env() {
+            Some(p) => folders::main(cmd, &p, &args[1..]),
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
         };
     }
@@ -139,8 +139,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("{USAGE}\n{}\n{}", login::USAGE, enter::USAGE);
-        println!("{}\n{}", ssh::USAGE, folders::USAGE);
+        println!(
+            "{USAGE}\n{}\n{}\n{}\n{}",
+            login::USAGE,
+            enter::USAGE,
+            ssh::USAGE,
+            folders::USAGE
+        );
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {

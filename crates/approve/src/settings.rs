@@ -199,6 +199,22 @@ mod tests {
     }
 
     #[test]
+    fn folders_and_forges_in_one_file_let_no_misspelled_key_through() {
+        const BOTH: &str = "[projects.shop.folders.work]\nhost = \"~/shop\"\n\
+                            [forges.\"ghes.example\"]\noauth_client_id = \"x\"\n";
+        assert!(parse(BOTH, true).is_ok());
+        for bad in [
+            "client_id = \"y\"\n",
+            "[projects.shop.folder.work]\n",
+            "[folders.work]\n",
+            "[forge.\"ghes.example\"]\n",
+        ] {
+            let e = parse(&format!("{BOTH}{bad}"), true).unwrap_err();
+            assert!(e.contains("unknown field"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn a_misspelled_ceiling_is_an_error_with_its_line() {
         for bad in [
             "\n[celing]\ndeny_domains = []\n",

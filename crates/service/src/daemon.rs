@@ -71,8 +71,9 @@ pub fn run(paths: Paths) -> io::Result<()> {
     ));
     let svc = Service::new(host, Timing::default())
         .with_folders(folders)
-        .with_signing(signing.clone());
-    let svc = Arc::new(svc.with_secrets(secrets.clone()));
+        .with_signing(signing.clone())
+        .with_secrets(secrets.clone());
+    let svc = Arc::new(svc);
     {
         let api: Arc<dyn Api> = svc.clone();
         std::thread::spawn(move || secrets.run(&api));
