@@ -110,7 +110,8 @@ trusted:                      # what differs for the trusted zone
   own. `--all` shows every rule by itself.
 - A host at a private address (your office's network, a VPN) needs its own entry, with its range:
   `allow_private: [{ host: git.corp.example, range: 10.20.0.0/16 }]`. `allow_domains` never opens one.
-  `approve` shows it first, as it lets the AI in sandbox into your own network; `status` lists it.
+  `approve` shows it first, as it lets the AI in sandbox into your own network; `status` lists it,
+  and says when it opens nothing as the gateway's own networks have all of the range.
   Write the range as narrow as you can.
 - Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
   sha256; the 12 digits elsewhere are only for reading.

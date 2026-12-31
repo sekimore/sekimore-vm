@@ -460,6 +460,8 @@ pub enum InForce {
         signing: Option<String>,
         /// The hosts at private addresses that the zone reaches.
         private: Vec<String>,
+        /// Those of them that open nothing: the gateway or a zone is in all of the range itself.
+        private_closed: Vec<String>,
     },
 }
 
@@ -471,10 +473,15 @@ impl InForce {
         }
     }
 
-    pub fn private(&self) -> &[String] {
+    /// The hosts at private addresses, and those of them that open nothing.
+    pub fn private(&self) -> (&[String], &[String]) {
         match self {
-            InForce::Approved { private, .. } => private,
-            _ => &[],
+            InForce::Approved {
+                private,
+                private_closed,
+                ..
+            } => (private, private_closed),
+            _ => (&[], &[]),
         }
     }
 }
@@ -493,10 +500,11 @@ pub fn in_force(gw: &dyn Gateway, zones: &[Zone], key: &str) -> Result<Vec<InFor
                 .filter_map(|k| r[*k].as_u64())
                 .sum::<u64>();
             // a gateway from before them has none
-            let private = r["allow_private"].as_array().into_iter().flatten();
-            let private: Vec<String> = private
-                .filter_map(|e| e.as_str().map(review::safe))
-                .collect();
+            let list = |k: &str| -> Vec<String> {
+                let l = r[k].as_array().into_iter().flatten();
+                l.filter_map(|e| e.as_str().map(review::safe)).collect()
+            };
+            let private = list("allow_private");
             let entries = entries + private.len() as u64;
             let a = &r["applied"];
             if let (Some(p), Some(id)) = (a["project"].as_str(), a["approval_id"].as_str()) {
@@ -507,6 +515,7 @@ pub fn in_force(gw: &dyn Gateway, zones: &[Zone], key: &str) -> Result<Vec<InFor
                     entries,
                     signing: r["git_signing"].as_str().map(review::safe),
                     private,
+                    private_closed: list("allow_private_closed"),
                 }
             } else if r["state"] != "stopped" && r["state"] != "failed" && entries > 0 {
                 InForce::OwnFile { entries }

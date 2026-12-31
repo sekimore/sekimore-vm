@@ -1041,6 +1041,17 @@ fn a_host_in_the_persons_own_network_is_asked_for_by_name_and_shown_after() {
     for z in v["rules"]["zones"].as_array().unwrap() {
         assert_eq!(z["private"], json!([entry]));
     }
+
+    // the machine of the gateway is itself in all of the range: said, not promised
+    for row in &mut h.world.lock().unwrap().tenants {
+        row["allow_private_closed"] = json!([entry]);
+    }
+    let (_, out, _) = h.run(&["status"]);
+    for zone in ["sandbox ", "trusted "] {
+        let line = format!("rules {zone} does not reach {entry}: the gateway's own networks have all of this range\n");
+        assert!(out.contains(&line), "{line}\n--\n{out}");
+    }
+    assert!(!out.contains(", a private address"), "{out}");
 }
 
 #[test]
