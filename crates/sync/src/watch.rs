@@ -78,6 +78,12 @@ impl Watch {
 
     /// What was noticed since the last call.
     pub fn take(&mut self) -> Dirty {
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("EXP_FLUSH").is_some() {
+            if let Some(w) = &self.imp {
+                w.flush();
+            }
+        }
         std::mem::take(&mut *lock(&self.notes))
     }
 
@@ -306,6 +312,7 @@ mod imp {
         ) -> Ref;
         fn FSEventStreamSetDispatchQueue(stream: Ref, queue: Ref);
         fn FSEventStreamStart(stream: Ref) -> u8;
+        fn FSEventStreamFlushSync(stream: Ref);
         fn FSEventStreamStop(stream: Ref);
         fn FSEventStreamInvalidate(stream: Ref);
         fn FSEventStreamRelease(stream: Ref);
@@ -369,6 +376,7 @@ mod imp {
                 continue;
             }
             hit = true;
+            super::exp_note(below, *flags);
             let mut notes = lock(&l.notes);
             if flags & LOST != 0 || below.is_empty() {
                 notes.all = true;
@@ -416,8 +424,15 @@ mod imp {
                     release: Some(release),
                     describe: null(),
                 };
-                let stream =
-                    FSEventStreamCreate(null(), changed, &ctx, arr, SINCE_NOW, 0.05, FLAGS);
+                let stream = FSEventStreamCreate(
+                    null(),
+                    changed,
+                    &ctx,
+                    arr,
+                    SINCE_NOW,
+                    0.05,
+                    super::exp_flags(FLAGS),
+                );
                 CFRelease(arr);
                 if stream.is_null() {
                     drop(Box::from_raw(info));
@@ -435,6 +450,10 @@ mod imp {
             }
         }
 
+        pub fn flush(&self) {
+            // SAFETY: a started stream, and never called on its queue.
+            unsafe { FSEventStreamFlushSync(self.stream) }
+        }
         pub fn begin(&mut self) {}
         pub fn directory(&mut self, _: &str, _: &Dir) {}
         pub fn end(&mut self) {}
@@ -607,4 +626,16 @@ mod imp {
         }
         out
     }
+}
+
+// EXPERIMENT, not to be merged
+#[allow(dead_code)]
+pub static EXP: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+#[allow(dead_code)]
+fn exp_flags(f: u32) -> u32 {
+    std::env::var("EXP_FLAGS").map_or(f, |v| v.parse().unwrap())
+}
+#[allow(dead_code)]
+fn exp_note(p: &str, f: u32) {
+    lock(&EXP).push((p.to_owned(), f));
 }

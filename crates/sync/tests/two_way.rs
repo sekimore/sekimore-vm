@@ -1283,3 +1283,48 @@ fn what_goes_as_soon_as_it_arrived_is_gone() {
         }
     }
 }
+
+// EXPERIMENT, not to be merged
+#[cfg(target_os = "macos")]
+#[test]
+fn exp_many() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (flags, flush) in [("26", false), ("18", false), ("18", true)] {
+        let (mut bad, mut seen, mut secs) =
+            (0, std::collections::BTreeMap::<String, u32>::new(), vec![]);
+        for _ in 0..10 {
+            let t = Instant::now();
+            let go = |_| {
+                let mut c = Command::new(std::env::current_exe().unwrap());
+                c.args(["what_goes_as_soon_as_it_arrived_is_gone", "--exact"])
+                    .env("EXP_FLAGS", flags)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                if flush {
+                    c.env("EXP_FLUSH", "1");
+                }
+                c.spawn().unwrap()
+            };
+            let run: Vec<_> = (0..6).map(go).collect();
+            for r in run {
+                let o = r.wait_with_output().unwrap();
+                if !o.status.success() {
+                    bad += 1;
+                    let s = String::from_utf8_lossy(&o.stdout).into_owned();
+                    let l = s
+                        .lines()
+                        .find(|l| l.contains("on the "))
+                        .unwrap_or("?")
+                        .to_owned();
+                    *seen.entry(l).or_default() += 1;
+                }
+            }
+            secs.push(t.elapsed().as_secs());
+        }
+        let _ = writeln!(
+            fs::File::options().write(true).open("/dev/stderr").unwrap(),
+            "EXP test loop flags {flags} flush {flush}: {bad} of 60 failed, {secs:?} s, {seen:?}"
+        );
+    }
+}
