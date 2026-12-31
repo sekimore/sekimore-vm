@@ -4,7 +4,7 @@
 
 $SzDisks = Join-Path $Work 'vm-sizes'
 $SzConfig = Join-Path $Work 'sizes.toml'
-$SzRounds = 2
+$SzRounds = 20
 function Sz-Num([string]$cmd) { $n = 0L; [void][long]::TryParse((Ex 'zone' $cmd 40).Out.Trim(), [ref]$n); return $n }
 # No " in a command: Windows PowerShell 5.1 drops it from a program's arguments
 # what the zone VM and its containers have, asked in there: MiB
@@ -185,10 +185,14 @@ try {
   # two more starts: the same sizes, no note. A failed one is told, and the next is made all the same
   $same = $true; $now = ''; $each = @()
   foreach ($i in 1..$SzRounds) {
+    # the failure came within the two starts after both containers had been full: again before every
+    # second round (before the first it was done above)
+    $full = ''; if ($i -gt 1 -and $i % 2 -eq 1) { $full = (Zn 'full' 300) -replace '(?s)^(ok|fail).*', '$1' }
     $null = Svm @('down'); $r = Sz-Up; $st = Get-Status; $now = 'none'; $why = @()
     if ($st -and $st.PSObject.Properties['sizes']) { $now = Sz-Parts $st.sizes; $why = @(@(Sz-Bad $st.sizes (Sz-Is)) + @(Sz-Notes $st) | Where-Object { $_ }) }
     $ok = $r.Code -eq 0 -and $now -eq $got -and $why.Count -eq 0
     if (-not $ok) { $same = $false }
+    Row "sizes.again.$i" $(if ($ok) { 'INFO' } else { 'FAIL' }) "$(if ($full) { "both full before: $full; " })$($r.Round); the zone VM $(if ((Ex 'zone' 'true' 10).Code -eq 0) { 'answers' } else { 'does not answer' })"
     $each += "round $i`: $(if ($ok) { $r.Round } else { "$($r.Said); sizes $now; $($why -join ' | ')" })"
   }
   Row 'sizes.again' $(if ($same) { 'PASS' } else { 'FAIL' }) "down and up $SzRounds times: the same sizes: $got; $($each -join '; ')"

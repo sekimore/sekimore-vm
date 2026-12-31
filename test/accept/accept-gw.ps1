@@ -461,6 +461,10 @@ try {
   if (-not $ip) { Die "no address for $AllowHost from the gateway: the egress rows need one" }
   $h = Zn "https $SB $AllowHost $ip" 30
   Row 'zones.a.https.allow' $(if ($h -match '^ok [23]\d\d') { 'PASS' } else { 'FAIL' }) "sandbox: https://$AllowHost/ through the gateway (judged by SNI, connected by name): $h"
+  # this branch: only the sizes rows, with 20 rounds of sizes.again
+  $null = Svm @('down')
+  Rows-File 'sizes.ps1'
+  if ($false) {
   # without checking the certificate: only the gateway can refuse it
   $h1 = Zn "httpsk $SB $DeniedHost $ip" 30
   $h2 = Zn "nosni $SB $ip" 30
@@ -687,6 +691,7 @@ try {
 
   # with the VMs down: starts them again from a copy of the disks
   Rows-File 'sizes.ps1'
+  }
 } catch {
   $exitCode = 1
   Write-Host "ERROR: $($_.Exception.Message)"
