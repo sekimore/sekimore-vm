@@ -45,6 +45,8 @@ struct World {
     applied_at_ready: usize,
     /// The gw VM is gone by the time of the wait.
     gw_gone: bool,
+    /// It does not know the form of the answer that is asked for.
+    old_gateway: bool,
     /// A daemon from before the wait for the wires.
     old: bool,
 }
@@ -81,6 +83,14 @@ impl World {
                 let mut v = self.check.clone();
                 if body["approved_base64"] == body["config_base64"] {
                     v["changes"] = json!({"opens": false, "added": [], "removed": []});
+                }
+                if self.old_gateway {
+                    let e = "not a request for this path: unknown field `forges_together`, expected one of ...";
+                    return (400, json!({ "error": e }));
+                }
+                assert_eq!(body["forges_together"], true);
+                if v["changes"].is_object() && v["changes"]["forges"].is_null() {
+                    v["changes"]["forges"] = json!({"names": [], "lines": []});
                 }
                 (200, v)
             }
@@ -179,6 +189,7 @@ impl Host {
             signing: None,
             applied_at_ready: 0,
             gw_gone: false,
+            old_gateway: false,
             old: false,
             applied: vec![],
             checks: vec![],
@@ -311,6 +322,47 @@ impl Drop for Host {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[test]
+fn rules_for_a_forge_are_put_together_and_all_are_there_on_request() {
+    let h = Host::new("forge");
+    h.world.lock().unwrap().check["changes"]["forges"] = json!({"names": ["o/a", "o/b"], "lines": [
+        {"host": "github.com", "subject": "repository", "of": [0, 1], "text": "pr:merge", "what": "pr:merge",
+         "added": true, "effect": "opens", "weight": "harm"},
+        {"host": "github.com", "subject": "repository", "of": [0, 1], "text": "pr:read", "what": "pr:read",
+         "added": true, "effect": "opens", "weight": "ordinary"}]});
+    let file = h.file();
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &file]);
+    assert_eq!(code, 1, "{out}{err}");
+    for want in [
+        "\nopens on a forge, and can do harm:\n  github.com, 2 repositories, 2 rules:\n    o/a, o/b\n      - pr:merge\nopens:\n",
+        "(line 5)\n  github.com, 2 repositories, 2 rules:\n    o/a, o/b\n      pr:read\n",
+        "\nopens 6 (wildcards 0); 2 on a forge can do harm\n",
+        "\neach rule for a forge by itself: --all\n",
+    ] {
+        assert!(out.contains(want), "{want}\n--\n{out}");
+    }
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &file, "--all"]);
+    for want in [
+        "\n  github.com o/a pr:merge  (new)\n  github.com o/b pr:merge  (new)\nopens:\n",
+        "\n  github.com o/a pr:read  (new)\n  github.com o/b pr:read  (new)\n",
+    ] {
+        assert!(out.contains(want), "{want}\n--\n{out}");
+    }
+    assert!(!out.contains("--all"), "{out}");
+}
+
+#[test]
+fn a_gateway_that_cannot_put_them_together_is_too_old() {
+    let h = Host::new("oldgw");
+    h.world.lock().unwrap().old_gateway = true;
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(
+        err.contains("too old for this sekimore-vm: build the gw image again"),
+        "{err}"
+    );
 }
 
 #[test]
