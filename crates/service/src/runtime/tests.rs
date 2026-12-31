@@ -1648,11 +1648,13 @@ fn a_note_says_which_containers_may_have_the_gateways_files() {
     assert_eq!(noted(), [false, false]);
     assert_eq!(errors(true)[0], None);
     assert_eq!(noted(), [true, false]);
-    // a disk made again has none; a note that is not whole is taken to be one
+    // a disk made again has none; a note that is not whole is taken to be one. Windows gives a file
+    // made again under the same name within 15 s the old one's creation time (tunnelling), and has
+    // no inode here: the note stays, on the safe side
     std::fs::remove_file(&disk).unwrap();
     std::thread::sleep(Duration::from_millis(20));
     std::fs::write(&disk, b"").unwrap();
-    assert_eq!(noted(), [false, false]);
+    assert_eq!(noted(), [cfg!(windows), false]);
     std::fs::write(disk.with_file_name("gateway-files.sandbox"), "made 1").unwrap();
     assert_eq!(noted(), [true, false]);
     // both zones with files: noted at once, each in its own
