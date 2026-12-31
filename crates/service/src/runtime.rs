@@ -102,6 +102,8 @@ pub struct Timing {
     pub poweroff: Duration,
     /// After the REPL's quit, for the VMM to exit.
     pub quit: Duration,
+    /// In `up`, for a VMM that is ending: longer than the VMM's own limits.
+    pub ending: Duration,
     pub poll: Duration,
     /// One control-channel probe in `status`.
     pub probe: Duration,
@@ -115,6 +117,7 @@ impl Default for Timing {
             ctl: Duration::from_secs(300),
             poweroff: Duration::from_secs(60),
             quit: Duration::from_secs(10),
+            ending: Duration::from_secs(40),
             poll: Duration::from_secs(2),
             probe: Duration::from_secs(3),
             // the gw VM waits up to 10 s for the gateway to take a wire, then tries again
@@ -122,9 +125,6 @@ impl Default for Timing {
         }
     }
 }
-
-/// How long `up` waits for a VMM that is ending: longer than the VMM's own limits.
-const ENDING: Duration = Duration::from_secs(40);
 
 /// The probe of a VM with a direct boot, which also reads what the guest knows of Debian's newest
 /// kernel (image/gw/boot.sh writes it: `<release> <Unix time>`).
@@ -172,6 +172,11 @@ impl Vm {
         if let Some(s) = next(self.state, ev) {
             self.state = s;
         }
+    }
+
+    /// Its VMM is ending: only a part of it is left.
+    fn ending(&self) -> bool {
+        self.proc.as_ref().is_some_and(|p| p.ending())
     }
 
     /// Its VMM has ended.
@@ -657,14 +662,14 @@ impl<H: Host> Service<H> {
     /// Notices the VMMs that exited, and waits for one that is just ending: a guest that powered
     /// off a moment ago does not run.
     fn reap_all(&self) -> std::sync::MutexGuard<'_, Inner> {
-        let end = Instant::now() + ENDING;
+        let end = Instant::now() + self.timing.ending;
         loop {
             let mut g = self.lock();
             let mut ending = false;
             for vm in g.vms.iter_mut() {
                 let name = vm.name;
                 vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
-                ending |= vm.proc.as_ref().is_some_and(|p| p.ending());
+                ending |= vm.ending();
             }
             if !ending || Instant::now() >= end {
                 return g;
@@ -911,6 +916,7 @@ impl<H: Host> Api for Service<H> {
     }
 
     fn up(&self) -> Result<Status, ApiError> {
+        let ends: Vec<Option<String>>;
         {
             drop(self.claim()?);
             let mut g = self.reap_all();
@@ -918,12 +924,17 @@ impl<H: Host> Api for Service<H> {
                 .relays
                 .iter()
                 .all(|r| r.as_ref().is_some_and(|r| r.running()));
-            if relays_up && g.vms.iter().all(|v| v.state == VmState::Running) {
+            if relays_up
+                && g.vms
+                    .iter()
+                    .all(|v| v.state == VmState::Running && !v.ending())
+            {
                 g.phase = Phase::Idle;
                 drop(g);
                 self.start_folders();
                 return Ok(self.status());
             }
+            ends = g.vms.iter_mut().map(|v| v.note.take()).collect();
             let leftovers =
                 g.vms.iter().any(|v| v.proc.is_some()) || g.relays.iter().any(|r| r.is_some());
             drop(g);
@@ -959,7 +970,16 @@ impl<H: Host> Api for Service<H> {
             self.start_folders();
         }
         drop(_release);
-        r.map(|_| self.status()).map_err(ApiError::Failed)
+        r.map_err(ApiError::Failed)?;
+        let mut st = self.status();
+        // in this answer only: the VM that runs now has no fault
+        for (v, why) in st.vms.iter_mut().zip(ends) {
+            v.error = v
+                .error
+                .take()
+                .or(why.map(|w| format!("before this start: {w}")));
+        }
+        Ok(st)
     }
 
     fn ready(&self) -> Status {

@@ -36,6 +36,8 @@ struct World {
     applied_at_ready: usize,
     /// The gw VM is gone by the time of the wait.
     gw_gone: bool,
+    /// The gw VM did not end by itself before it was started.
+    ended_by_force: bool,
     /// A daemon from before the wait for the wires.
     old: bool,
 }
@@ -107,7 +109,12 @@ impl World {
             json!({"pid": 7, "version": "0", "openvmm_commit": "", "signing": {"on": true}});
         match path {
             "/v1/status" | "/v1/up" | "/v1/vms/gw/restart" => {
-                json!({"daemon": daemon, "vms": [vm("gw"), vm("zone")], "wires": []})
+                let mut gw = vm("gw");
+                // told in this answer only
+                if path != "/v1/status" && self.ended_by_force {
+                    gw["error"] = "before that: stopped by force".into();
+                }
+                json!({"daemon": daemon, "vms": [gw, vm("zone")], "wires": []})
             }
             "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
@@ -162,6 +169,7 @@ impl Host {
             signing: None,
             applied_at_ready: 0,
             gw_gone: false,
+            ended_by_force: false,
             old: false,
             applied: vec![],
             checks: vec![],
@@ -582,6 +590,21 @@ fn restart_puts_the_rules_in_force_and_then_waits_for_the_wires() {
     h.world.lock().unwrap().not_ready.clear();
     let (code, out, err) = h.run(&["restart", "gw"]);
     assert_eq!(code, 0, "{out}{err}");
+}
+
+/// The daemon tells it with the start, and the CLI shows what it answers after the wait.
+#[test]
+fn how_a_vm_ended_before_its_start_is_shown() {
+    let h = Host::new("ended");
+    h.approve();
+    h.world.lock().unwrap().ended_by_force = true;
+    for args in [&["restart", "gw"][..], &["up"]] {
+        let (code, out, err) = h.run(args);
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(out.matches("stopped by force").count(), 1, "{args:?} {out}");
+    }
+    let (_, out, _) = h.run(&["status"]);
+    assert!(!out.contains("stopped by force"), "{out}");
 }
 
 /// `up` then powers off the VM that still runs, too: it is said before a person types it.

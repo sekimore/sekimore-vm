@@ -341,6 +341,7 @@ fn fast() -> Timing {
         ctl: Duration::from_millis(200),
         poweroff: Duration::from_millis(50),
         quit: Duration::from_millis(50),
+        ending: Duration::from_secs(2),
         poll: Duration::from_millis(1),
         probe: Duration::from_millis(1),
         wires: Duration::from_millis(100),
@@ -711,13 +712,35 @@ fn up_waits_for_a_vm_that_is_ending_and_starts_it() {
         let mut p = old.lock().unwrap();
         p.exited = Some(0);
         p.ending = false;
+        p.note = Some("its own process was stopped".into());
     });
     let before = f.calls().len();
     let st = svc.up().unwrap();
     ends.join().unwrap();
-    assert_eq!(vm(&st, "zone").0, VmState::Running);
+    assert_eq!(
+        vm(&st, "zone"),
+        (
+            VmState::Running,
+            "before this start: its own process was stopped".into()
+        )
+    );
+    assert_eq!(vm(&svc.status(), "zone").1, "", "not in the next status");
     assert!(f.calls()[before..].iter().any(|c| c.starts_with("start")));
     assert!(f.proc("zone").lock().unwrap().exited.is_none());
+}
+
+#[test]
+fn a_vm_that_goes_on_ending_is_not_said_to_run() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    a_zone_that_stays(&f);
+    f.proc("zone").lock().unwrap().ending = true;
+    let e = svc.up().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("nothing was started") && m.contains("process 7")),
+        "{e:?}"
+    );
 }
 
 #[test]
