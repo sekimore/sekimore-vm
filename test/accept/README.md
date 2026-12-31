@@ -208,6 +208,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.container.layer.link` | an image whose `/opt` is a link: the new sandbox does not start, and the one before runs again |
 | `zones.container.layer.compose` | the same as `zones.container.compose`, from the app layer in an image without docker |
 | `zones.container.layer.compose.own` | an image that brings a Compose and a buildx of its own: docker takes those before the layer's |
+| `zones.container.hostile-git` | a `git` in sandbox that prints control characters, and one that prints without end, while sandbox starts and takes the gateway's files: the program that starts it stays under 200 MiB, says what is wrong in plain characters and gives up after 90 s, and sandbox runs on its wire; control: with its own git nothing is said; trusted untouched |
 | `zones.container.cut` | the change to a new sandbox killed after each of its steps, then two more: one that does not start brings the sandbox in use back, never an older one, and a good one is taken; no other is left |
 | `zones.container.home-blocked` | read-only btrfs subvolumes that sandbox's root left in `/home` and in its root, and all of `/home` read-only: the new sandbox is taken all the same, and a home that cannot be copied is told |
 | `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
