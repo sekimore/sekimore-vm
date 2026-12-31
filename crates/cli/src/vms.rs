@@ -119,6 +119,10 @@ pub fn main(cmd: &str, paths: &Paths, args: &[String]) -> ExitCode {
             if name.starts_with('-') {
                 return usage();
             }
+            // it goes into the request's path: only a name that can be one
+            if !vms::valid_name(name) {
+                return fail(cmd, format!("{name:?}: no zone VM of that name"));
+            }
             if !yes {
                 match confirmed(name) {
                     Ok(true) => {}

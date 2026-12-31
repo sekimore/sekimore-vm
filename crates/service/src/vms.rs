@@ -420,6 +420,35 @@ mod tests {
         assert_eq!(destroy(&p, "zone").unwrap_err().code(), 409);
     }
 
+    /// What stays is named, the name stays listed, and the next destroy finishes the job.
+    #[cfg(unix)]
+    #[test]
+    fn a_destroy_cut_short_is_finished_by_the_next() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = home();
+        let p = paths(&h.join("state"));
+        create(&p, &named("shop")).unwrap();
+        let inner = p.disks.join("z2").join("boot");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("vmlinuz"), b"k").unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o500)).unwrap();
+        // root may delete it all the same: then there is nothing to see here
+        if fs::remove_file(inner.join("vmlinuz")).is_ok() {
+            return;
+        }
+        let e = destroy(&p, "shop").unwrap_err();
+        assert_eq!(e.code(), 500);
+        assert!(
+            e.message().contains("stays") && e.message().contains("run destroy again"),
+            "{e}"
+        );
+        assert_eq!(list(&p, VmState::Stopped).unwrap().vms.len(), 2);
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o700)).unwrap();
+        destroy(&p, "shop").unwrap();
+        assert!(!p.disks.join("z2").exists());
+        assert_eq!(list(&p, VmState::Stopped).unwrap().vms.len(), 1);
+    }
+
     #[test]
     fn an_id_from_elsewhere_deletes_nothing() {
         let h = home();
