@@ -24,18 +24,22 @@ si_rules() {
   SI_TEXT=$(svm approve accept --file "$AP_FILE" </dev/null)
   svm approve accept --file "$AP_FILE" --id "$(ap_id "$SI_TEXT")"
 }
-# the bundle's files of the sandbox's tenant, as they are, into a container; its git takes them in
+# si_bundle <zone>
+si_bundle() { ex gw "curl -sS -m 30 --unix-socket /run/sekimore-gw/api.sock http://localhost/v1/tenants/$1/bundle" 40 > "$AP_DIR/bundle.json"; }
+# si_files <zone> [file]: the files of that bundle, or the one, as they are into the zone's container;
+# its git takes them in
 si_files() {
   "$SVM" exec "$1" --root -- python3 -c '
 import base64, json, os, subprocess, sys
 b = json.load(sys.stdin)
 os.makedirs(b["folder"], exist_ok=True)
-for f in b["files"]:
+files = [f for f in b["files"] if f["path"] in sys.argv[1:] or not sys.argv[1:]]
+for f in files:
     p = os.path.join(b["folder"], f["path"])
     open(p, "wb").write(base64.b64decode(f["content_base64"]))
     os.chmod(p, int(f["mode"], 8))
 subprocess.run(["git", "config", "--system", "include.path", b["folder"] + "/gitconfig"], check=True)
-print("ok", len(b["files"]))' < "$AP_DIR/bundle.json" 2>&1
+print("ok" if files else "none", len(files))' ${2:+"$2"} < "$AP_DIR/bundle.json" 2>&1
 }
 # si_commit <zone>: a commit as the zone's user, with no setting of its own. "exit <code>, <what
 # verify-commit says of it with the key's public half>, <what git said>"
@@ -57,15 +61,16 @@ si_rows() {
 " >/dev/null; _c1=$?
   # the host tries again every 30 s at most when the gateway did not take its stream yet
   for _i in $(seq 40); do _s=$(svm status | grep '^signing'); [ "$_s" = 'signing  on' ] && break; sleep 1; done
-  ex gw 'curl -sS -m 30 --unix-socket /run/sekimore-gw/api.sock http://localhost/v1/tenants/sandbox/bundle' 40 > "$AP_DIR/bundle.json"
+  si_bundle sandbox
   _f=$(si_files sandbox); _f2=$(si_files trusted)
   _n0=$(si_log); _g=$(si_commit sandbox); _n1=$(si_log)
   [ $_c = 0 ] && [ "$_rd" = ok ] && [ $_c1 = 0 ] && [[ $SI_TEXT == *sandbox*git_signing*"$SI_FP"* ]] && [ "$_s" = 'signing  on' ] \
     && [[ $_g == "exit 0, Good \"git\" signature for accept@example.org with ED25519 key $SI_FP,"* ]] && [ "$_n1" = $((_n0 + 1)) ]
   row sign.sandbox "$(verdict_of $?)" "a commit in sandbox with a key that only the host's agent has: $_g; the host's log had $_n0 signatures, then $_n1; status: $_s; files: $_f; approve exit $_c1: $(printf '%s\n' "$SI_TEXT" | grep git_signing)"
-  _g=$(si_commit trusted); _n2=$(si_log)
-  [[ $_g == 'exit 128, '* && $_f2 == ok* ]] && [ "$_n2" = "$_n1" ]
-  row sign.trusted "$(verdict_of $?)" "the same files in trusted, whose rules cannot have it: $_g; signatures in the host's log: $_n2; files: $_f2"
+  # those files name sandbox's gateway; then with its own, which says that this zone has none
+  _g=$(si_commit trusted); si_bundle trusted; _f3=$(si_files trusted services.json); _g2=$(si_commit trusted); _n2=$(si_log)
+  [[ $_g == 'exit 128, '* && $_f2 == ok* ]] && [[ $_g2 == 'exit 128, '*'git_signing is not in its approved rules'* && $_f3 == 'ok 1' ]] && [ "$_n2" = "$_n1" ]
+  row sign.trusted "$(verdict_of $?)" "the same files in trusted, whose rules cannot have it: $_g; and at its own gateway: $_g2; signatures in the host's log: $_n2; files: $_f2, $_f3"
 
   si_rules '' >/dev/null; _c=$?; _h=$(https $SB); _g=$(si_commit sandbox); _n3=$(si_log)
   [ $_c = 0 ] && ok23 "$_h" && [[ $_g == 'exit 128, '* ]] && [ "$_n3" = "$_n1" ]
