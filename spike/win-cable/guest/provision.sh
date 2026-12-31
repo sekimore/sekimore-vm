@@ -221,6 +221,28 @@ def opening(pid):
     return f
 
 
+def shapes(pid):
+    """What lsof prints of the sockets of gvproxy, without a digit or an address (PR #179's row reads it)."""
+    n = [0]
+
+    def f(out):
+        n[0] += 1
+        if n[0] % 8:
+            return
+        try:
+            p = subprocess.run(["lsof", "-nP", "-p", pid, "-FfnT"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        for one in re.split(r"^f", p.stdout, flags=re.M):
+            if "TST" not in one and "->" not in one:
+                continue
+            one = re.sub(r"\[[^\]]*\]", "[v6]", one.strip())
+            one = re.sub(r"\d+", "0", one).replace("\n", "|").replace(" ", "_")
+            with lock:
+                print("shape %.2f exit%d:f%s" % (time.time(), p.returncode, one), file=out, flush=True)
+    return f
+
+
 def guest_open(out):
     o = subprocess.run(["ss", "-tnO", "state", "syn-sent"], capture_output=True, text=True).stdout
     for l in o.splitlines()[1:]:
@@ -239,12 +261,14 @@ def runs(pid):
 
 
 def total(path):
-    kinds, opens, last = {}, {}, 0
+    kinds, opens, last, shape = {}, {}, 0, {}
     for l in open(path):
         w = l.split()
         if w[0] == "name" and len(w) == 5:
             kinds.setdefault(w[3], []).append((float(w[1]), float(w[2]), w[4]))
             last = max(last, float(w[1]))
+        elif w[0] == "shape" and len(w) == 3:
+            shape[w[2]] = shape.get(w[2], 0) + 1
         elif w[0] == "open" and len(w) == 3:
             opens.setdefault(w[2], []).append(float(w[1]))
     for k, v in sorted(kinds.items()):
@@ -262,6 +286,8 @@ def total(path):
         print("%s: %d from %s to %s, median %.3fs, most %.1fs, usual %s; over %.0f s or failed: %s" % (
             k, len(v), utc(v[0][0]), utc(v[-1][0]), took[len(took) // 2], took[-1],
             max({r for *_, r in v}, key=[r for *_, r in v].count), SLOW, text or "none"))
+    if shape:
+        print("lsof: %s" % "; ".join("%d times %s" % (n, k) for k, n in sorted(shape.items(), key=lambda x: -x[1])[:12]))
     waits = ["%s from %s for %.1fs" % (a, utc(t[0]), t[-1] - t[0]) for a, t in sorted(opens.items(), key=lambda x: x[1][0] - x[1][-1]) if t[-1] - t[0] > SLOW]
     print("connecting: %s" % ("; ".join(waits[:8]) or "none waited over 1 s"))
 
@@ -285,7 +311,8 @@ if __name__ == "__main__":
     what, a = sys.argv[1], sys.argv[2:]
     if what == "watch":
         ns = [l.split()[1] for l in open("/etc/resolv.conf") if l.startswith("nameserver")] if os.path.exists("/etc/resolv.conf") else []
-        watch(open(a[1], "w"), "nameserver", ns[0] if ns else None, runs(a[0]), opening(a[0]))
+        both = opening(a[0]), shapes(a[0])
+        watch(open(a[1], "w"), "nameserver", ns[0] if ns else None, runs(a[0]), lambda out: [f(out) for f in both])
     elif what == "guest":
         watch(open(a[0], "w"), "gvproxy", GV, lambda: True, guest_open)
     elif what == "sum":
