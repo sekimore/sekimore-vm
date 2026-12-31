@@ -229,6 +229,13 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.ssh.plain` | the machine's own `ssh` with the `ssh_config` it has for everybody: the check passes and it connects; the version is in the row |
 | `enter.ssh.person` | a person's `Host *` with `RemoteForward` and `SendEnv`: no connection, and both are named; with `Host * !sekimore-vm.*` it connects |
 | `enter.ssh.removed` | `ssh-config --remove` leaves no file |
+| `sync.refused` | the folder sync does not take the home folder, `~/.ssh` or the approvals |
+| `sync.start`, `sync.stop` | a new folder (in cargo's target folder) and `/work` become the same, readable and writable in both zones; `status` has its line; after `--unset` nothing comes over |
+| `sync.both-ways` | changes, a rename and a delete arrive on the other side; the times of six changes |
+| `sync.conflict` | changed on both sides: the zone's version has the name, the person's is next to it, and `status` counts and names it |
+| `sync.hostile` | links to a folder outside, a directory swapped for one, a pipe, `.git`, device, stream and short names: none is on the host, nothing outside changed, and `status` counts them |
+| `sync.question` | the zone deletes 300 files: none goes before an answer; `restore` brings them back, `sync` deletes them; both only with the number of the question that is open |
+| `sync.many` | 5000 small files each way at once (`SVM_SYNC_FILES` for another number), and how long they took |
 | `enter.time` | INFO: `exec sandbox -- true` from start to end |
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
 | `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |
