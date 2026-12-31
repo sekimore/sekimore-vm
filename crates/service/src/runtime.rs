@@ -255,6 +255,7 @@ impl<H: Host> Service<H> {
             vmm: host.vmm_describe(),
             signing: Default::default(),
             secrets: vec![],
+            proxy: None,
         };
         Service {
             host,
@@ -856,6 +857,7 @@ impl<H: Host> Api for Service<H> {
                     .as_ref()
                     .map(|s| s.status())
                     .unwrap_or_default(),
+                proxy: self.secrets.as_ref().and_then(|s| s.proxy_status()),
                 ..self.info.clone()
             }),
             vms,

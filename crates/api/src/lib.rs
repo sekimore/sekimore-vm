@@ -50,6 +50,8 @@ pub const PATH_BUNDLES: &str = "/v1/zones/bundles";
 pub const PATH_SECRETS_APPROVED: &str = "/v1/secrets/approved";
 pub const PATH_LOGIN: &str = "/v1/secrets/login";
 pub const PATH_LOGOUT: &str = "/v1/secrets/logout";
+pub const PATH_PROXY: &str = "/v1/proxy";
+pub const PATH_PROXY_PASSWORD: &str = "/v1/proxy/password";
 
 /// The state of one VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +151,49 @@ pub struct DaemonInfo {
     pub signing: Signing,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<SecretStatus>,
+    /// The upstream proxy of the person's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyStatus>,
+}
+
+/// The proxy that all of the gateway's connections go through. Its password is in no answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyStatus {
+    /// Empty when the settings cannot be read
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Why nothing goes out through it now, and what to do
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// The answer to [`PATH_PROXY`]: the gateway was told which proxy the settings have, or that there
+/// is none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyTold {
+    /// `false`: its own file does not leave that to the host. Give it its keys again, then ask again.
+    pub taken: bool,
+}
+
+/// The password for the proxy of the settings.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProxyPassword {
+    /// None: the one that is kept goes.
+    pub value_base64: Option<zeroize::Zeroizing<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyPasswordKept {
+    pub url: String,
+    pub user: String,
+    /// Where it is, or was
+    pub place: String,
+    /// There was one before
+    pub before: bool,
+    /// Why the gateway may still use the one before
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 /// The token for a forge, by the name the rules have for it. The token itself is in no answer.

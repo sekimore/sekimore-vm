@@ -115,6 +115,8 @@ struct World {
     space: Option<String>,
     /// what the gateway answers for a zone's bundle: the code and the body
     bundles: std::collections::HashMap<&'static str, (u16, String)>,
+    /// The gateway knows an upstream proxy.
+    knows_proxy: bool,
     /// what the agent in the zone VM was handed, and what it answers
     handed: Vec<Set>,
     refuses: Option<&'static str>,
@@ -293,6 +295,10 @@ impl Host for Fake {
             let zone = cmd[at..].split('/').nth(3).unwrap();
             let (code, body) = w.bundles[zone].clone();
             return Ok((format!("{code}\n{body}"), 0));
+        }
+        if cmd.contains("http://localhost/v1/upstream-proxy ") {
+            let code = if w.knows_proxy { 200 } else { 404 };
+            return Ok((format!("{code}\n{{}}"), 0));
         }
         w.calls.push(format!("exec {vm} {cmd}"));
         let alive = w
@@ -873,7 +879,11 @@ fn a_sync_that_hangs_leaves_the_secrets_and_down_alone() {
         Err("zone: no connection".into())
     };
     let memory = Box::new(crate::secrets::store::Memory::default());
-    let secrets = Arc::new(Secrets::new(memory, d.join("state/secrets.json")));
+    let secrets = Arc::new(Secrets::new(
+        memory,
+        d.join("state/secrets.json"),
+        d.join("config.toml"),
+    ));
     let one = sekimore_vm_api::ApprovedSecret {
         zone: "sandbox".into(),
         name: "github".into(),
@@ -1237,4 +1247,27 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
         Some("the gateway answered 500: a[2J b")
     );
     assert_eq!(got[1].2.as_deref(), Some("no[2J room"));
+}
+
+#[test]
+fn the_file_leaves_the_proxy_to_the_host_if_the_gateway_knows_of_one() {
+    let f = Fake::new(|_| {});
+    let s = Service::new(f.clone(), fast());
+    s.up().unwrap();
+    let keys = GatewayKeys {
+        keys: vec!["ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=".into()],
+    };
+    for knows in [false, true] {
+        f.w().knows_proxy = knows;
+        f.w().calls.clear();
+        Api::gateway_keys(&s, &keys).unwrap();
+        let w = f.w();
+        let file = w.calls.iter().find(|c| c.contains("gateway.yml")).unwrap();
+        let end = if knows {
+            "]\nupstream_proxy: {from_api: true}\nE\n"
+        } else {
+            "]\nE\n"
+        };
+        assert!(file.contains(end), "{file}");
+    }
 }

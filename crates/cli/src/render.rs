@@ -2,6 +2,7 @@
 
 use std::fmt::Write;
 
+use sekimore_vm_api::ProxyStatus;
 use sekimore_vm_api::{ContainerSizes, SecretStatus, Status, VmState, VmStatus, WireStatus};
 use sekimore_vm_approve::review::safe;
 use sekimore_vm_service::sizes::{gib, summary};
@@ -37,6 +38,24 @@ fn secret_line(r: &SecretStatus) -> String {
     if let Some(w) = &r.why {
         let _ = write!(s, "  {}", safe(w));
     }
+    s
+}
+
+fn proxy_line(p: &ProxyStatus) -> String {
+    let mut s = String::from("proxy");
+    if !p.url.is_empty() {
+        let _ = write!(s, "  {}", safe(&p.url));
+    }
+    if let Some(u) = &p.user {
+        let _ = write!(s, " as {}", safe(u));
+    }
+    let _ = match &p.why {
+        Some(w) => write!(s, "  {}", safe(w)),
+        None => write!(
+            s,
+            "  where only it knows a name, the address is not checked"
+        ),
+    };
     s
 }
 
@@ -135,6 +154,10 @@ pub fn render(st: &Status, verbose: bool) -> String {
             }
             out.push('\n');
         }
+    }
+    if let Some(p) = st.daemon.as_ref().and_then(|d| d.proxy.as_ref()) {
+        out.push_str(&proxy_line(p));
+        out.push('\n');
     }
     for r in st.daemon.iter().flat_map(|d| &d.secrets) {
         // one that no rules have is no news
@@ -349,6 +372,7 @@ mod tests {
                 vmm: String::new(),
                 signing: Default::default(),
                 secrets: vec![],
+                proxy: None,
             }),
             vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],
@@ -375,6 +399,7 @@ mod tests {
                 vmm: String::new(),
                 signing: Default::default(),
                 secrets: vec![],
+                proxy: None,
             }),
             folders: vec![],
             vms: vec![],

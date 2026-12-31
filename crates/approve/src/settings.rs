@@ -16,6 +16,9 @@
 //! [forges."ghes.example"]                # not for the gateway: who signs in there (`login`)
 //! oauth_client_id = "..."
 //! scopes = ["repo", "project", "security_events"]
+//!
+//! [proxy]                                # not for the gateway here: the daemon tells it
+//! url = "http://proxy.example:8080"
 //! ```
 //!
 //! What else is in it is passed over here: `[projects.<name>.folders]`.
@@ -39,6 +42,9 @@ struct File {
     projects: std::collections::BTreeMap<String, Project>,
     #[serde(default, skip_serializing)]
     forges: std::collections::BTreeMap<String, Forge>,
+    /// The daemon reads and checks it.
+    #[serde(default, skip_serializing)]
+    proxy: Option<serde::de::IgnoredAny>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_signing: Option<GitSigning>,
 }
@@ -111,6 +117,8 @@ pub struct Settings {
     pub forges: std::collections::BTreeMap<String, Forge>,
     /// The fingerprint of the key that git in a sandbox can sign with.
     pub signing_key: Option<String>,
+    /// All goes out through an upstream proxy.
+    pub proxy: bool,
     /// There is a file.
     pub there: bool,
 }
@@ -167,6 +175,7 @@ fn parse(text: &str, there: bool) -> Result<Settings, String> {
             .collect(),
         forges: f.forges,
         signing_key: f.git_signing.map(|g| g.key.0),
+        proxy: f.proxy.is_some(),
         there,
     })
 }
@@ -180,14 +189,16 @@ mod tests {
         let s = parse(
             "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.add = [\"a.example\"]\n\
              [projects.shop.folders.work]\nhost = \"~/shop\"\n\
-             [forges.\"ghes.example\"]\noauth_client_id = \"x\"\n",
+             [forges.\"ghes.example\"]\noauth_client_id = \"x\"\n\
+             [proxy]\nurl = \"http://proxy.example:8080\"\n",
             true,
         )
         .unwrap();
+        assert!(s.proxy);
         let v: serde_json::Value = serde_json::from_slice(&s.document).unwrap();
         assert_eq!(v["schema"], 1);
         // the gateway does not know this section and would refuse it
-        assert!(v.get("forges").is_none());
+        assert!(v.get("forges").is_none() && v.get("proxy").is_none(), "{v}");
         assert_eq!(
             s.forges["ghes.example"].oauth_client_id.as_deref(),
             Some("x")

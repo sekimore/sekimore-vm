@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/sekimore/sekimore-gw",
-  "commit": "c81b7e85d407459a66f082b962ad7bb9d8034fda",
-  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/c81b7e85d407459a66f082b962ad7bb9d8034fda.tar.gz",
-  "tarball_sha256": "03b26500b3cf055e485e1a26c5849b4b6ad1a8f4ab5f760770c5856c3464968d",
-  "note": "sekimore-gw main with PR #91: the check of a request puts the rules for forges together and says what can do harm. Cargo.toml has the filter of signatures and the reader of rules from the same commit"
+  "commit": "9934804cfa76be46e49e0a708b2db46d2afb1e09",
+  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/9934804cfa76be46e49e0a708b2db46d2afb1e09.tar.gz",
+  "tarball_sha256": "8757b1c55ed9668f12384baf0e9807dbea5aaeeebc0317462400175f4c080655",
+  "note": "sekimore-gw with the upstream proxy. Cargo.toml has the filter of signatures, the reader of rules and that of a proxy's URL from the same commit"
 }
