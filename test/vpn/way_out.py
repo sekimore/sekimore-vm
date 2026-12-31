@@ -159,16 +159,19 @@ def say_way(what, host, port):
             return "%s: NOT SEEN: this Mac itself does not get there (%s)" % (what, type(e).__name__)
         mine = s.getsockname()[0]
         s.close()
-        before, new = gvproxy(), set()
+        before, new, looks, longest = gvproxy(), set(), 0, 0.0
         cmd = "timeout 10 bash -c 'exec 3<>/dev/tcp/%s/%d && sleep 6'" % (ip, port)
         with subprocess.Popen(ctl(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
             while not new and p.poll() is None:
                 time.sleep(0.3)
+                t = time.monotonic()
                 new = {c for c in gvproxy() - before if c[2] == "%s:%d" % (ip, port)}
+                looks, longest = looks + 1, max(longest, time.monotonic() - t)
             if new:
                 p.kill()
         if not new and p.returncode in (0, 255):
-            raise Unknown("the gw VM did not answer" if p.returncode else "the gw VM gets there, but lsof did not show its connection")
+            raise Unknown("the gw VM did not answer" if p.returncode else
+                          "the gw VM gets there, but lsof did not show its connection (%d looks, the longest %.1f s)" % (looks, longest))
         if not new:
             return "%s: NOT SEEN: this Mac gets there, the gw VM does not" % what
         theirs = {c[0] for c in new}
