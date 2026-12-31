@@ -160,7 +160,7 @@ def say_way(what, host, port):
             return "%s: NOT SEEN: this Mac itself does not get there (%s)" % (what, type(e).__name__)
         mine = s.getsockname()[0]
         s.close()
-        before, new, looks, longest = gvproxy(), set(), 0, 0.0
+        before, new, looks, longest, whole = gvproxy(), set(), 0, 0.0, 0.0
         # as long for the connection as this Mac's own has, and 6 s to see it
         cmd = "timeout 17 bash -c 'exec 3<>/dev/tcp/%s/%d && sleep 6'" % (ip, port)
         with subprocess.Popen(ctl(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
@@ -170,10 +170,14 @@ def say_way(what, host, port):
                 # to the end: one of a zone's to the same host can be there before it
                 new |= {c for c in gvproxy() - before if c[2] == "%s:%d" % (ip, port)}
                 looks, longest = looks + 1, max(longest, time.monotonic() - t)
+                if p.poll() is None:
+                    whole = t   # the beginning of the last look that was over before the command
+        end = time.monotonic()
         if p.returncode == 255:
             raise Unknown("the gw VM did not answer")
-        if p.returncode == 0 and not new:
-            raise Unknown("the gw VM gets there, but lsof did not show its connection (%d looks, the longest %.1f s)" % (looks, longest))
+        # its connection was up for the last 6 s: without a whole look in them, what was seen can be another's
+        if p.returncode == 0 and (not new or whole < end - 6):
+            raise Unknown("the gw VM gets there, but lsof did not show its connection, or not in time (%d looks, the longest %.1f s)" % (looks, longest))
         if p.returncode:
             return "%s: NOT SEEN: this Mac gets there, the gw VM does not" % what
         theirs = {c[0] for c in new}

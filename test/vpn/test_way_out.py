@@ -49,7 +49,9 @@ class WayOut(unittest.TestCase):
         self.addCleanup(self.srv.close)
         self.source = "192.0.2.10"           # where gvproxy's connection starts
         self.state = "CLOSED"                # what a Mac's lsof said of connections that carried data
+        self.stays = 1.5                     # seconds that the gw VM's connection is there
         self.other = None                    # where one of a zone's to the same host starts, a second before
+        self.slow = False                    # lsof, from then on
         self.reached = 0                     # the VM's own word, for a connection that lsof shows
         self.name = "127.0.0.1  STREAM x"    # what the gw VM finds for a name
         self.getent = 0
@@ -98,11 +100,13 @@ class WayOut(unittest.TestCase):
             else:
                 if self.other:
                     self.opens(lambda s: s.add("n%s:49999->127.0.0.1:%d" % (self.other, self.port)))
+                    if self.slow:
+                        (self.d / "slow").touch()
                     time.sleep(1)
                 self.opened += 1
                 mine = "n%s:%d->127.0.0.1:%d" % (self.source, 50000 + self.opened, self.port)
                 self.opens(lambda s: s.add(mine))
-                time.sleep(1.5)
+                time.sleep(self.stays)
                 self.opens(lambda s: s.discard(mine))
                 code = self.reached
         elif "getent" in cmd:
@@ -166,7 +170,14 @@ class WayOut(unittest.TestCase):
             self.assertIn("FAIL to an allowed host: NOT KNOWN: connections of gvproxy to this host start at different addresses",
                           self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
             self.opens(lambda s: s.clear())
-        self.source, self.other = "127.0.0.1", None
+        # an lsof that takes longer than the connection is there: it saw only the other one
+        self.tool("lsof", "cat %s/open; [ ! -e %s/slow ] || sleep 7" % (self.d, self.d))
+        self.source, self.other, self.stays, self.slow = "192.0.2.10", "127.0.0.1", 6, True
+        self.assertIn("FAIL to an allowed host: NOT KNOWN: the gw VM gets there, but lsof did not show its connection, or not in time (1 looks",
+                      self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
+        self.opens(lambda s: s.clear())
+        (self.d / "slow").unlink()
+        self.source, self.other, self.stays, self.slow = "127.0.0.1", None, 1.5, False
         # gvproxy tries, and does not get there
         self.state, self.reached = "SYN_SENT", 124
         self.assertIn("FAIL to an allowed host: NOT SEEN: this Mac gets there, the gw VM does not", self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
