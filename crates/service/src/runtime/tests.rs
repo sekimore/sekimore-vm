@@ -834,6 +834,60 @@ fn a_restart_whose_boot_cannot_be_prepared_is_refused_and_leaves_the_vm_running(
     assert!(!f.calls().iter().any(|c| c.contains("poweroff")));
 }
 
+/// The folders are synced while the zone VM runs: from the end of `up` to before its poweroff.
+#[test]
+fn folders_are_synced_between_up_and_the_poweroff() {
+    let d = sekimore_vm_sync::testdir::TestDir::new();
+    let config = d.join("config.toml");
+    let paths = crate::config::Paths::from_lookup(|k| match k {
+        "SEKIMORE_VM_HOME" => Some(d.join("state")),
+        "SEKIMORE_VM_CONFIG" => Some(config.clone()),
+        _ => None,
+    })
+    .unwrap();
+    std::fs::create_dir(d.join("state")).unwrap();
+    let host = d.join("shop");
+    std::fs::write(
+        &config,
+        format!(
+            "[projects.shop.folders.work]\nhost = '{}'\n",
+            host.display()
+        ),
+    )
+    .unwrap();
+    let f = Fake::new(|_| {});
+    let calls = f.clone();
+    let open = move || {
+        calls.w().calls.push("sync".into());
+        Err("zone: no connection".into())
+    };
+    let folders = Folders::new(paths, Arc::new(open));
+    let svc = Service::new(f.clone(), fast()).with_folders(folders);
+    assert!(
+        svc.folders().unwrap().folders.is_empty(),
+        "the VMs do not run"
+    );
+    svc.up().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let state = || svc.status().folders[0].clone();
+    while state().error.is_none() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let s = state();
+    assert_eq!(s.state, sekimore_vm_api::FolderState::Waiting);
+    assert_eq!(s.error.unwrap(), "zone: no connection");
+    svc.restart("gw").unwrap();
+    assert_eq!(svc.status().folders.len(), 1, "it is not the gw VM's");
+    svc.down().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let c = f.calls();
+    let first = |s: &str| c.iter().position(|x| x == s).unwrap();
+    let last = c.iter().rposition(|x| x == "sync").unwrap();
+    assert!(first("start zone") < first("sync"));
+    assert!(last < first("exec zone systemctl poweroff"), "{c:?}");
+}
+
 #[test]
 fn the_zone_vm_starts_with_its_sizes_and_its_containers_get_their_parts() {
     let f = Fake::new(|w| {
