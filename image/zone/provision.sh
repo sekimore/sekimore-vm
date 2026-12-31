@@ -482,9 +482,10 @@ root=/var/lib/incus/storage-pools/$c/containers/$new/rootfs
 [ -d "$root" ] && [ ! -L "$root" ] || fail "no root for $new"
 if [ -n "$built" ]; then
   # the tar comes from the container, so what unpacks it can write nowhere but in the new root, and
-  # has no network and no device: a link in the tar leads nowhere else
+  # has no network and opens no device: a link in the tar leads nowhere else. It may make device nodes,
+  # or an image with one could not be used; they are deleted below, before anything starts
   systemd-run --quiet --collect --pipe --wait -p ProtectSystem=strict -p "ReadWritePaths=$root" -p ProtectHome=tmpfs -p PrivateTmp=yes \
-    -p PrivateNetwork=yes -p DevicePolicy=closed -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p NoNewPrivileges=yes \
+    -p PrivateNetwork=yes -p DevicePolicy=closed -p 'DeviceAllow=block-* m' -p 'DeviceAllow=char-* m' -p ProtectKernelTunables=yes -p ProtectControlGroups=yes -p NoNewPrivileges=yes \
     tar -C "$root" --numeric-owner --xattrs --xattrs-include='*' --exclude='dev/*' -xpf - 2>"/run/sekivm/ct-$c.tar" \
     || fail "unpacking the built root (at most $DISK): $(tail -n 5 "/run/sekivm/ct-$c.tar" | grep -m 1 . | cut -c1-200)"
   while IFS= read -r -d '' kv; do quiet incus config set "$new" "$kv"; done < "$built"
