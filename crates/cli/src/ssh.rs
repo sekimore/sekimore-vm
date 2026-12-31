@@ -27,7 +27,8 @@ fn host(zone: Zone) -> String {
 
 /// Runs in the container as its root, with our public key as `$1`. The first line it prints is the
 /// host key, made once; the rest is the SSH connection. What sshd allows: sessions, sftp, and
-/// connections from the client's side to the container. A sandbox can change all of this for
+/// connections from the client's side to the container. sshd starts programs without its own
+/// variables: `SetEnv` gives them those that `exec` has. A sandbox can change all of this for
 /// itself; what protects the host is the client's configuration.
 const SSHD: &str = r#"set -eu
 [ -x /usr/sbin/sshd ] || { echo "no sshd in this container: build the zone VM's image again" >&2; exit 1; }
@@ -39,13 +40,25 @@ flock 9
 [ -s "$d/host.pub" ] || { rm -f "$d/host"; ssh-keygen -q -t ed25519 -N '' -C '' -f "$d/host" < /dev/null >&2; }
 printf '%s\n' "$1" > "$d/client.new"
 mv "$d/client.new" "$d/client.pub"
+(umask 077; awk 'BEGIN {
+  s = "SetEnv \"LANG=C.UTF-8\""
+  for (k in ENVIRON) {
+    v = ENVIRON[k]
+    if (k ~ /^(HOME|LANG|LOGNAME|OLDPWD|PATH|PWD|SHELL|SHLVL|TERM|USER|_)$/) continue
+    if (k !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || v ~ /[[:cntrl:]]/) continue
+    gsub(/[\\"]/, "\\\\&", v)
+    s = s " \"" k "=" v "\""
+  }
+  print s
+}' > "$d/sshd.new")
+mv "$d/sshd.new" "$d/sshd.conf"
 exec 9>&-
 cut -d' ' -f1,2 "$d/host.pub"
-exec /usr/sbin/sshd -i -f /dev/null -o HostKey="$d/host" -o AuthorizedKeysFile="$d/client.pub" \
+exec /usr/sbin/sshd -i -f "$d/sshd.conf" -o HostKey="$d/host" -o AuthorizedKeysFile="$d/client.pub" \
   -o AllowUsers=dev -o AuthenticationMethods=publickey -o UsePAM=yes -o PrintMotd=no \
   -o AllowTcpForwarding=local -o AllowStreamLocalForwarding=local -o PermitListen=none \
   -o AllowAgentForwarding=no -o X11Forwarding=no -o PermitTunnel=no \
-  -o SetEnv=LANG=C.UTF-8 -o Subsystem="sftp internal-sftp"
+  -o Subsystem="sftp internal-sftp"
 "#;
 
 struct Files {

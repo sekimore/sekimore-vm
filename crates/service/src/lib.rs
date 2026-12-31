@@ -2,6 +2,7 @@
 //! AF_UNIX socket. See [`config`] for where it keeps things and [`runtime`] for what `up`,
 //! `status` and `down` do.
 
+pub mod bundle;
 pub mod config;
 pub mod daemon;
 pub mod enter;
@@ -12,6 +13,7 @@ pub mod host;
 pub mod http;
 pub mod relay;
 pub mod runtime;
+pub mod secrets;
 pub mod signing;
 pub mod sizes;
 pub mod sock;

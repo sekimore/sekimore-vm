@@ -31,6 +31,7 @@ sekimore-vm down      # power off, stop the relays, remove the sockets; disks st
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
+sekimore-vm login github    # sign in to a forge, for the zones' requests; logout github forgets the token
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
@@ -49,7 +50,11 @@ environment goes in except the terminal's kind.
   uncleaned.
 - A container can make its prompt look like your own. `shell` says on a line of its own which zone it
   enters, and when it ended.
+- `exec` gives the command no terminal, so a shell shows no prompt there. Programs that draw on the
+  screen (`claude`, `vim`, `top`) need `shell`: start them in it.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
+- The gateway may name variables for all programs of a zone. `exec`, `shell` and SSH set them when they start; a
+  value of your own that is set later, in a profile or a shell, stays.
 - A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
   `docker run`) goes on until `down`.
 - `down` gives each container 25 s for a clean stop, then kills it: what was not written by then can be
@@ -72,6 +77,9 @@ options = { history = "5G" }      # of replaced and removed files; this is the d
   `<name>.sync-conflict-<time>-host`.
 - It stops and asks before the zone deletes or replaces very much: more than 200 files in ten minutes,
   more than half of them (from 10 on), all of them, or anything after the zone's disk was made anew.
+- Another folder for the same project, also a new one put in the same place, begins like a first sync: what
+  either side has goes to the other, and nothing is deleted because the first folder had it. An empty one
+  in the same place is refused: it may be where a disk was mounted.
 - What it replaces or removes on the host goes to `sync/<project>/work/history` in sekimore-vm's state
   folder: for 30 days, the last version of a file longer. When it is full, the zone's versions go
   first; before yours go, it asks.
@@ -97,6 +105,9 @@ trusted:                      # what differs for the trusted zone
   person approves it on the host. A later edit waits for the next `approve`; `status` says so.
 - `approve` shows what opens and what closes, and the file's line, and how many entries open directly
   before the question. It puts in force exactly the bytes it read.
+- Rules for a forge are put together: what is equal for several repositories is there once, with all of
+  them named. What can do harm (merge, delete, push to `main`, ...) comes first, each in a line of its
+  own. `--all` shows every rule by itself.
 - Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
   sha256; the 12 digits elsewhere are only for reading.
 - `restart gw` returns when both zones can use their network again. One that cannot within 20 seconds: exit 1 and its name.
@@ -105,9 +116,23 @@ trusted:                      # what differs for the trusted zone
 - `approve --withdraw` says "closed" only when the gateway confirms it. If it does not get there, `status`
   shows what is still in force, and `up` or another `--withdraw` closes it. While nothing was ever
   approved, the image's own rules are in force; `status` says that, too.
+- After a withdrawal `up` and `restart gw` end with 0: the zones stay closed until you approve something.
 - One project at a time: approving another one replaces it.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
+
+The containers get the files of their gateway, each only its own, read-only in `/opt/sekimore/gateway`:
+
+- they trust the gateway's certificate, git reads the gateway's settings, and `sekimore` is a command there
+- `approve`, `up` and `restart gw` bring them, also while the containers run; `approve --withdraw` takes them away
+- if a container does not take them, the command says why and ends with 1. The rules are in force all
+  the same; run `up` again
+- with nothing approved, `up` and `restart gw` leave the containers with none of them
+- a `/usr/local/bin/sekimore` of your own is kept as `sekimore.own` while the gateway's is there
+
+> **Known risk.** The program and the settings for git come from the gw VM as they are. Somebody who takes
+> over the gw VM can run commands with them in both containers, `trusted` too. The zones do not check who
+> made them.
 
 What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
 (`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed
@@ -232,9 +257,6 @@ cargo test
 
 ## Signed commits
 
-Not usable yet without work by hand: `up` does not put the gateway's bundle, with the command that signs,
-into the containers. `test/accept/sign.sh` shows how.
-
 Git in the sandbox can sign commits and tags with your SSH key, which stays in your ssh-agent. It is off
 until both of these are there:
 
@@ -267,6 +289,55 @@ key counts at once for the host, and for the gateway from the next `up`; between
 - With `ssh-add -c` the agent asks you each time. It cannot tell which zone asks or for what, and
   after a yes the next question can come at once. While a question is open, your own programs wait
   for the agent too.
+
+## Signing in to a forge
+
+Not tried with a real forge yet, only with a stand-in for one.
+
+The gateway can add your token to the requests of a zone to GitHub, or to a GitHub Enterprise Server.
+The zones never have it. The project's rules name it (`secrets:`, see sekimore-gw), you approve them, and:
+
+```
+sekimore-vm login github     # shows a page and a code; you open the page
+sekimore-vm status           # whose token it is, or what to do
+sekimore-vm logout github    # forgets it here, and says where to revoke it
+```
+
+- **By itself the token reaches every repository and project you can reach on that server.** It is the
+  gateway that holds the zones to the approved rules. A gw VM that was taken over has the token.
+- One sign-in is enough for all projects. A project cannot start one, nor choose what it asks for.
+- The token is kept in the Keychain on macOS and in the Credential Manager on Windows (2560 bytes at
+  most). There is none on Linux: it is in the daemon's memory until `down`.
+- macOS may ask once after each new build whether sekimore-vm may read it. After a no it asks again in
+  5 minutes at the earliest. Every program of your user can read it from the Credential Manager.
+- **Before you type the code, look at the page**: the app and what it asks for have to be what `login`
+  showed. If not, stop.
+- Revoked or expired: a zone's requests are refused, with the command to run. After two refusals within
+  an hour a zone does not get that token until you sign in again, or until the hour is over.
+- `logout` does not cut a transfer that is under way: it already has the token. `sekimore-vm approve
+  --withdraw` cuts it.
+- `log/daemon.log` has when a token was given to which zone, at most one line a minute; never the token.
+
+The sign-in runs as an OAuth app. On github.com it is the GitHub CLI's, unless you name another one in
+`~/.config/sekimore-vm/config.toml`:
+
+```toml
+[forges."github.com"]
+oauth_client_id = "..."
+scopes = ["repo", "project", "security_events"]    # the default
+```
+
+- GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token that was never used,
+  or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
+  same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
+
+For administrators:
+
+- A GitHub Enterprise Server needs an OAuth app of its own: register one there with the device flow
+  switched on, and give your people its client ID for `[forges."<host>"]`. It is not a secret.
+  Without it `login` stops and says so. A GitHub App will not do: its tokens end after hours.
+- An organisation that restricts OAuth apps has to approve the app once. Until then its private
+  repositories are refused or not found, though the sign-in worked.
 
 ## Spikes
 

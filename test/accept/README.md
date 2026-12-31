@@ -101,6 +101,20 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 
   `incus storage set <pool> size=` always hands the container the whole pool, the part kept back too: run `close` after it, whatever it was for.
 - The two provisioning boots run together, each with half the host's CPUs (8 at most), and take 1 to 2 minutes, more when Debian's mirrors are slow. When one fails, the other is stopped at once and reported as stopped, not finished; a disk already finished is kept. Nothing is kept between builds: the packages come from Debian and sekimore-gw is built from source each time (Issue #86 has the numbers).
+- A container can be replaced from any Incus image in the zone VM. `/work`, `/home` and `/var/lib/docker` stay; the rest of its root does not. In the zone VM:
+
+  ```
+  /usr/local/lib/sekivm/ct-make.sh sandbox <image>    # makes the new one; the one in use works on
+  incus stop sandbox
+  /usr/local/lib/sekivm/ct-start.sh sandbox           # takes it; if it does not start, the one before runs again (exit 3)
+  ```
+
+  A boot of the zone VM takes it too; `incus start` and `incus restart` do not.
+- With `ct-make.sh --layer sandbox <image>` the image can be another Linux, without systemd and docker. The app layer (`image/zone/layer.sh`) is mounted read-only at `/opt/sekimore`; its init runs instead of the image's `ENTRYPOINT`, `CMD` or systemd. By hand, on other images, in docker only:
+
+  ```
+  bash test/image/layer.sh ubuntu:22.04=1000:1000 alpine:3.20=1000
+  ```
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
 - Rows in a file of their own: every `rows-<name>.ps1` in this folder runs after the direct boot's rows, with all helpers of `accept-gw.ps1` and `lib.ps1`. It must leave both VMs and both containers running. A file that throws, exits with a code or reports no row is a FAIL. `rows-files` (INFO) names those that ran.
@@ -135,8 +149,11 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
 | `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
 | `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
+| `rules.forge` | rules for two repositories of a forge: `approve` names them once, says first what can do harm, and `--all` has a line for each |
+| `secrets.not-signed-in` | rules with a forge and a secret that nobody signed in for: `status` has the command, git in sandbox, which trusts the gateway's certificate by the files it got, is refused and shows the same command, which is the host's own answer; the gateway's log has it too. So the question went to the host and back; nothing goes to the forge, and there is no token |
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
+| `rules.withdraw.start` | with nothing approved `down` and `up`, and `restart gw`, end with 0 and both zones stay closed; `approve` then opens them without another `up` |
 | `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
 | `sizes.keep` | on a copy of the disks, the sizes gone from the settings: the disk and its parts stay as they are, memory follows the default, files are there |
 | `sizes.no-record` | the same with the disk's record gone: nothing grows, and `up` says what to write to make it larger |
@@ -147,12 +164,17 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `sizes.again` | `down` and `up` twice more: the same sizes, no note, and no process of the VMs left as `down` returns |
 | `sizes.shrink` | a smaller disk in the settings: `up` refuses it and starts nothing |
 | `sizes.grow` | larger sizes in the settings are there after the next start, with the files |
+| `files.approve` | each container uses the files of its own gateway in `/opt/sekimore/gateway`: it trusts that certificate alone (in the one file and by the folder), git reads its settings, `sekimore` runs; its root cannot change them, also not after a remount |
+| `files.restart-gw`, `files.down-up` | the gateway makes new certificates at each start: containers that ran on trust the new ones and not the old ones; the same as soon as `up` returned |
+| `files.withdraw` | after `approve --withdraw` the containers have none of it and trust no gateway |
+| `files.trust-is-seen` | with a command for certificates in sandbox that does nothing and ends with 0, an approval, a withdrawal and the `up` after it end with 1; with the real one again, `up` ends with 0 and the trust is right |
+| `files.withdraw-down` | the same after an approval, `down`, `approve --withdraw` and `up` |
 | `rules.tty.no`, `.typed-ahead`, `.yes` | macOS: `approve` on a terminal (a pty, `at-tty.py`): `n` and Enter alone approve nothing, a `y` typed before the question does not answer it, `y` after it puts the version in force |
 | `rules.key-mode`, `rules.key-readable` | macOS, instead of `rules.key-acl`: `approvals/` is 700 and the key 600, this user's, without an access list; `up` refuses a key that others can read |
 | `rules.down-up` | after `down` and `up` the approved version is in force again without a question |
-| `sign.sandbox` | macOS: `git_signing: true` approved, the key in a throwaway ssh-agent on the host (not the person's): with the bundle's files a commit in sandbox is signed without any other setting, and good by the key's public half; the host's log has one signature more |
-| `sign.trusted` | the same files in trusted sign nothing, with sandbox's gateway in them and with its own, which says that commits are not signed in this zone |
-| `sign.no-rule` | an approval without `git_signing`: the commit in the same container fails, the rest of the rules works, the host's log has no signature more |
+| `sign.sandbox` | macOS: `git_signing: true` approved, the key in a throwaway ssh-agent on the host (not the person's): a commit in sandbox is signed without any other setting, and good by the key's public half; the host's log has one signature more |
+| `sign.trusted` | a commit in trusted is not signed; one with sandbox's settings for it fails, and trusted's own gateway says that git_signing is not in its approved rules |
+| `sign.no-rule` | an approval without `git_signing`: a commit in the same container is not signed, one with the settings of before fails with the same words, the rest of the rules works, the host's log has no signature more |
 | `sign.back` | the image's own rules, without the files and the agent, for the rows that follow |
 | `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
 | `zones.<c>.unprivileged`, `zones.idmap`, `zones.escape.uid-to-trusted-rootfs` | neither container's root is the VM's; their uid ranges do not overlap; sandbox's root uid outside its container cannot write trusted's root (trusted's can: the control) |
@@ -167,6 +189,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.work.full`, `zones.vm.reserve`, `zones.work.grow`, `zones.work.grow.interrupted`, `zones.work.size` | sandbox fills `/work`: "no space", while the VM and both roots still write; trusted deletes the file and the space is back. Both pools and `/work` full at once: the VM still writes 1 GiB. `/work` grows while both run, and not beyond the disk; after a run killed half way the next adds what it was asked for and no more; then it goes back to the image's size, its files kept |
 | `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither, and `incus exec` works again (`restart.incusd.exec`: after the failure above too) |
 | `zones.restart.tainted.<c>` | the container's root names its eth0 like the other wire, sets an alias, MTU, address and queue, and powers off: the other container restarts on its wire, and this one starts with none of it |
+| `zones.console` | 100 mounts that fail in sandbox: the kernel's lines about them are in the zone VM's journal, and no kernel line is added to its console, a file on the host (anything else there, such as a login prompt, up to 2000 bytes, is shown); a critical line still gets there (the control). On macOS the kernel prints on that console only if it is one of its own; a line that a program writes to it is the control |
 | `zones.restart.reboot` | `reboot` by root in sandbox: a new init, confined, on its wire, with dockerd; trusted untouched |
 | `zones.restart.unconfined`, `zones.restart.no-seccomp`, `zones.restart.no-profile`, `zones.restart.profile-gone` | sandbox set to run without its AppArmor profile, without a seccomp filter, under an incusd that loads no profile, or with its own profile named but no longer loaded: `incus start` fails and the hook says why; as it was before, it runs again (the control) |
 | `zones.restart.no-devices`, `zones.restart.bad-devices` | sandbox without its device limit does not start (the hook tries the zone VM's disk from the container's cgroup), nor with one that lets the disk through; as it was before, it does |
@@ -176,6 +199,14 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.escape.devices.docker` | docker in sandbox gets at none of them: images that carry such nodes (`docker load`, `import`, `ADD` in a build), a build step and `--privileged` containers that make one or mount devtmpfs, `--device` |
 | `zones.container.docker` | docker's usual work in sandbox: run, a terminal, build, a tmpfs in a `--privileged` container, compose with a volume where the image has it |
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
+| `zones.container.new` | a new sandbox is made while the one in use works on, and taken at its next start: `/home`, `/work` and docker's images are there, a file elsewhere in the old root is not; confined and on its wire, trusted untouched |
+| `zones.container.back` | a new sandbox whose init ends at once, and one without an init: the one before runs again with all its files, and the reason is given |
+| `zones.container.layer` | a new sandbox from an image that holds one static program and no libc, a link for `/run` and an `apparmor_parser` that does nothing: init and docker come from the app layer (`/opt/sekimore`, ro,nosuid,nodev); confined; nested containers with a limit, an AppArmor profile, `docker exec` and the wire's network; a killed dockerd is started again; then sandbox is ours again |
+| `zones.container.layer.link` | an image whose `/opt` is a link: the new sandbox does not start, and the one before runs again |
+| `zones.container.cut` | the change to a new sandbox killed after each of its steps, then two more: one that does not start brings the sandbox in use back, never an older one, and a good one is taken; no other is left |
+| `zones.container.home-blocked` | read-only btrfs subvolumes that sandbox's root left in `/home` and in its root, and all of `/home` read-only: the new sandbox is taken all the same, and a home that cannot be copied is told |
+| `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
+| `zones.container.setuid` | an image's setuid-root program and one with file capabilities: the first is sandbox's own root, never the zone VM's, the second has them in sandbox's user namespace alone; neither opens those devices |
 | `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
 | `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on. For the pool it may also succeed, when btrfs had room without the spare: then sandbox must restart, reach the allowed host and make 200 new files. The row says which of the two happened |
 | `zones.restart.*.close-room` | the files are deleted bit by bit: right after the first `close` that succeeds, sandbox restarts, reaches the allowed host and makes 200 new files; for the root, `close` is refused while it is only just below its quota. The pool and the root have their bounds again |
@@ -191,6 +222,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `enter.shell.paste` | 200 kB at once arrive unchanged; a program that does not read them still ends with its window |
 | `enter.down` | `down` with an operation that Incus keeps from a closed window and a command in sandbox that ignores the signals: both VMs off by themselves in under 60 s; the client ends with 125 and says why |
 | `enter.ssh.sandbox`, `enter.ssh.trusted` | the `ssh` of the host with the configuration of `ssh-config --sandbox`: no question, in the container it names as `dev`, streams and exit code |
+| `enter.variables` | the gateway's `GIT_CONFIG_PARAMETERS` arrives byte for byte through `exec`, `shell` and `ssh`, and git takes it |
 | `enter.ssh.editor` | what VS Code does: a server started over one connection lives on after it and answers over the SOCKS port (`-D`) of the next |
 | `enter.ssh.refused` | a port of the zone to the host (`-R`), and root |
 | `enter.ssh.plain` | the machine's own `ssh` with the `ssh_config` it has for everybody: the check passes and it connects; the version is in the row |
@@ -264,7 +296,8 @@ What it does, as on Windows:
    it is the guests' forwarder and control agent, for darwin/arm64 only the kit's helper (seed,
    summary).
 2. Disks: Debian 13 genericcloud arm64, a cloud-init seed and one provisioning boot (vfkit with
-   a vz NAT NIC). `--reprovision` redoes them.
+   a NIC on a gvproxy of its own, so the downloads go where this Mac's own connections go, through a
+   VPN too: Issue #174). `--reprovision` redoes them.
 3. `sekimore-vm up`, `status` and `down`, with the rows of slice 1. The guest commands go over the
    control channel through vfkit's socket for port 1025 (`ctl.py`; no handshake on macOS).
 
@@ -292,6 +325,7 @@ How the runtime differs from Windows:
 |---|---|
 | `admin.elevated`, `admin.none` | not root; `admin.none` from `admin.elevated` and the users of the processes checked (`host.users`) |
 | `vfkit.pin`, `vfkit.pin.mismatch`, `vfkit.exec`, `vmm.locks` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing; the copies in `exe/` run; each vfkit holds its disk's lock and gvproxy its NAT's |
+| `gw.network`, `zone.network` | in the provisioning boot only, before the long part: the VM fetches a file from Debian's mirror. A FAIL says what did not work (address, name, connection, certificate, answer), whether this Mac gets there itself, and what to look at. When a provisioning boot fails, `<vm>-provision.log` and `<vm>-provision-gvproxy.log` are in the results |
 | `gw.start`, `zone.start`, `*.ctl` | both VMs run (vfkit as this user, its parent the guard, the guard's the daemon) and answer on the control channel; `up.time` says how long `up` took |
 | `*.cable.a`, `*.cable.b`, `relay.a.link`, `relay.b.link` | both wires connected at both ends |
 | `cable.ping.*`, `cable.tcp.*`, `cable.mtu` | ping and TCP (iperf3) cross each wire both ways; the wires' MTU is 65520 |

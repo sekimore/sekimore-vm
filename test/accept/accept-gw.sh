@@ -223,10 +223,11 @@ prov_step() {
     FAILED=$_vm; return
   fi
   if [ "$_st" = provision ]; then
+    net_check "$_vm" || { prov_log "$_vm" >/dev/null; FAILED=$_vm; return; }
     _g=$(prov_ex "$_vm" 'cat /var/lib/sekivm/provisioned 2>/dev/null' 10) || return 0
     case $_g in
       ok*) row "$_vm.provision" PASS "${_secs}s: $_g" ;;
-      FAIL*) row "$_vm.provision" FAIL "${_secs}s: $_g"; FAILED=$_vm; return ;;
+      FAIL*) row "$_vm.provision" FAIL "${_secs}s: $_g; $(prov_log "$_vm")"; FAILED=$_vm; return ;;
       *) return ;;
     esac
     eval "STAGE_$_vm=image ISTART_$_vm=$(date +%s)"
@@ -267,6 +268,7 @@ if [ -n "$TODO" ]; then
   t0=$(date +%s)
   for vm in $TODO; do
     rm -f "$PROV/$vm.sock" "$DISKS/$vm/com1-provision.log"
+    wan_start "$vm"
     # shellcheck disable=SC2046 # the arguments have no spaces (the work folder is checked)
     "$VFKIT" $(prov_args "$vm") > "$DISKS/$vm/vfkit-provision.log" 2>&1 < /dev/null &
     eval "PROV_$vm=$! STAGE_$vm=provision ISTART_$vm=0"
@@ -286,7 +288,7 @@ if [ -n "$TODO" ]; then
     eval "_st=\$STAGE_$vm"
     _why="not done in ${PROVISION_TIMEOUT}s"
     [ -n "$FAILED" ] && _why="stopped after $(( $(date +%s) - t0 ))s, not finished, because the $FAILED VM failed"
-    row "$vm.$_st" FAIL "$_why; $(prov_ex "$vm" "tail -n 3 $(image_log "$vm") 2>/dev/null" 10) $(tail_of "$DISKS/$vm/com1-provision.log")"
+    row "$vm.$_st" FAIL "$_why; $(prov_ex "$vm" "tail -n 3 $(image_log "$vm") 2>/dev/null" 10) $(prov_log "$vm")"
   done
   # a finished disk is good once its VM has shut down by itself: vfkit's exit code is not 0 when it
   # crashed or was killed on the way
@@ -310,6 +312,7 @@ if [ -n "$TODO" ]; then
   fi
   for vm in $TODO; do cp "$DISKS/$vm/com1-provision.log" "$R/$vm-com1-provision.log" 2>/dev/null; done
   PROV_PIDS=
+  wan_stop
   rm -f "${PROV:?}"/*
 fi
 for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] || die "provisioning failed; see the rows above"; done
@@ -522,8 +525,8 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   sandbox.work trusted.work work.owner escape.suid-in-work work.remount escape.mknod escape.work-mount work.git work.nested-root-files \
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
-zones_rows restarts "$ALLOW" 3300 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
-  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker \
+zones_rows restarts "$ALLOW" 3600 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
+  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker \
   restart.unconfined restart.no-seccomp restart.no-devices restart.bad-devices restart.frozen restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.pool-full.close-room restart.pool-full.close-given-back \
   restart.root-full restart.root-full.close-in-use restart.root-full.close-room
@@ -627,6 +630,18 @@ _e1=$(eths "$WA1" "$WB1"); _e2=$(eths "$(zn "wire $SB")" "$(zn "wire $TR")")
 _d="$_e1 -> $_e2"; [ "$_e1" = "$_e2" ] && _d="the same: $_e2"
 [ $_c = 0 ] && [ "$_rd" = ok ] && ok23 "$_h" && ok23 "$_h2" && [[ $_e2 == *'/24 default via '*'/24 default via '* ]] && [ "$_e1" = "$_e2" ]
 row zones.reboot "$(verdict_of $?)" "down and up: containers $_rd, sandbox $_h, trusted $_h2, ${_s}s after up began; eth0 $_d"
+
+# what a container makes the kernel say stays in the VM: its hvc0 is a file here. The zone's kernel does
+# not print on hvc0 when it boots with its disk's own settings: then a program's line there is
+# the control, and of the limit on what the kernel prints only the setting (printk 3) is seen
+# Something else may write there (a login prompt after a boot): a little of that is no fault
+_f=$VMHOME/log/zone-com1.log; _n=$(wc -c < "$_f" | tr -d ' ')
+_k=$(zn 'kernel-lines 100' 60); _n1=$(wc -c < "$_f" | tr -d ' '); _new=$(tail -c +$(( _n + 1 )) "$_f" | LC_ALL=C tr -cs '\040-\176' ' ')
+_kl=$(printf '%s' "$_new" | grep -cE '\[ *[0-9]+\.[0-9]{6}\]|overlay')
+_w=sekivm-crit-$$; _o=sekivm-own-$$; _a=$(zn "kernel-crit $_w $_o")
+_j=${_k#journal }; _j=${_j%% *}
+[ "${_n:-0}" -gt 0 ] && [ "$_kl" = 0 ] && [ $(( _n1 - _n )) -ge 0 ] && [ $(( _n1 - _n )) -le 2000 ] && [ "${_j:-0}" -ge 100 ] 2>/dev/null && [ "${_k##* }" = 3 ] && grep -q "$_o" "$_f" && [ -n "$_a" ] && case " $_a " in *" hvc0 "*) grep -q "$_w" "$_f" ;; esac
+row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; new in the zone VM's console file here: $(( _n1 - _n )) bytes, kernel lines among them: $([ "$_kl" = 0 ] && echo none || echo yes)${_new:+ ($(printf '%s' "$_new" | cut -c1-300))}; the kernel prints on: $_a; there of a critical line: $(grep -c "$_w" "$_f") (want 1 only with hvc0), of a program's line (control): $(grep -c "$_o" "$_f")"
 
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')

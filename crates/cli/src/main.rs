@@ -16,9 +16,11 @@
 //! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
-//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
+//! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
+//! sekimore-vm logout <name> [--host <forge>]   forget that token
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
 //!                                  print the gw VM's gateway.yml: one tenant per wire
 //! sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid>
@@ -31,8 +33,8 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_READY, PATH_RESTART_GW, PATH_STATUS,
-    PATH_UP, PATH_WIRES,
+    ErrorBody, Status, VmState, VmStatus, Wait, PATH_DOWN, PATH_READY, PATH_RESTART_GW,
+    PATH_STATUS, PATH_UP, PATH_WIRES,
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
@@ -42,13 +44,14 @@ use sekimore_vm_vmm::boot::{self, Taken};
 mod approve;
 mod enter;
 mod folders;
+mod login;
 mod render;
 mod ssh;
 mod tty;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
        sekimore-vm approve [<project>] --withdraw
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
        sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid> --kernel-sha256 <hex> --initrd-sha256 <hex>";
@@ -83,6 +86,12 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "shell" | "exec") {
         return enter::main(cmd, &args[1..]);
+    }
+    if matches!(cmd, "login" | "logout") {
+        return match Paths::from_env() {
+            Some(p) => login::main(&p, cmd, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
     }
     if matches!(cmd, "config" | "sync" | "restore") {
         return match Paths::from_env() {
@@ -130,8 +139,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if matches!(cmd, "-h" | "--help" | "help") {
-        println!("{USAGE}\n{}\n{}", enter::USAGE, ssh::USAGE);
-        println!("{}", folders::USAGE);
+        println!(
+            "{USAGE}\n{}\n{}\n{}\n{}",
+            login::USAGE,
+            enter::USAGE,
+            ssh::USAGE,
+            folders::USAGE
+        );
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {
@@ -155,13 +169,14 @@ fn main() -> ExitCode {
 
 /// The approved rules again. What they newly let git sign is said at once, not after a wait that a
 /// person may interrupt; and not into the JSON.
-fn rules_again(paths: &Paths, o: &Opts) -> Result<(), String> {
-    match approve::again(paths)? {
-        Some(l) if o.json => eprintln!("{l}"),
-        Some(l) => println!("{l}"),
-        None => {}
-    }
-    Ok(())
+fn rules_again(paths: &Paths, o: &Opts) -> Result<Option<String>, String> {
+    approve::again(paths, |l| {
+        if o.json {
+            eprintln!("{l}")
+        } else {
+            println!("{l}")
+        }
+    })
 }
 
 fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
@@ -195,12 +210,17 @@ fn rules_then_wait(
     o: &Opts,
 ) -> (ExitCode, Status) {
     let rules = rules_again(paths, o);
+    let wait = Wait {
+        closed: rules.is_ok() && approve::closed(paths),
+    };
+    let body = serde_json::to_vec(&wait).unwrap_or_default();
     // the daemon's limits: 20s for the wires, 180s for the containers
-    let (st, late) = match call(paths, "POST", path, Duration::from_secs(220)) {
+    let (st, late) = match call_with(paths, "POST", path, &body, Duration::from_secs(220)) {
         Ok(Some(now)) => (with_told_once(now, &st), None),
         Ok(None) => (st, Some("the daemon went away".to_string())),
         Err(e) => (st, Some(e)),
     };
+    let rules = approve::files(paths, rules);
     print(&st, Some(&approve::look(paths, Some(&st))), o);
     let mut code = match rules {
         Ok(()) => ExitCode::SUCCESS,
@@ -284,7 +304,17 @@ fn call(
     path: &str,
     timeout: Duration,
 ) -> Result<Option<Status>, String> {
-    let (code, body) = match daemon::request(paths, method, path, b"", timeout) {
+    call_with(paths, method, path, b"", timeout)
+}
+
+fn call_with(
+    paths: &Paths,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<Option<Status>, String> {
+    let (code, body) = match daemon::request(paths, method, path, body, timeout) {
         Ok(r) => r,
         Err(e)
             if matches!(

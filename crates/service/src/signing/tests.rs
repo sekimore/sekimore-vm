@@ -47,7 +47,7 @@ fn name() -> PathBuf {
 }
 
 /// The two ends of a connection.
-fn connection() -> (Stream, Stream) {
+pub(crate) fn connection() -> (Stream, Stream) {
     let p = name();
     let l = Listener::bind(&p).unwrap();
     let a = Stream::connect(&p).unwrap();
@@ -610,7 +610,7 @@ struct Vm {
 }
 
 impl Api for Vm {
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn status(&self) -> Status {
@@ -643,7 +643,10 @@ fn the_stream_is_opened_again() {
     let guest = move |n: usize, mut c: Stream| {
         let mut start = [0; 4 + signing::HEADER];
         c.read_exact(&mut start).unwrap();
-        assert!(signing::asked(start[4..].try_into().unwrap()));
+        assert_eq!(
+            signing::asked(start[4..].try_into().unwrap()),
+            Some(signing::KIND_SIGNING)
+        );
         if n == 2 {
             ToHost::Failed("no gateway\u{1b}[2J".into())
                 .write(&mut c)

@@ -32,6 +32,11 @@ ap_tty() { "$PY" "$HERE/at-tty.py" "$1" "$2" "$SVM" approve accept --file "$AP_F
 # ap_yml [<line after the allowed host>]
 ap_yml() { printf 'name: accept\nallow_domains:\n  - %s\n%strusted:\n  add: [%s]\n' "$ALLOW" "${1:-}" "$TRUSTED_ONLY" > "$AP_FILE"; }
 
+# ap_files: what each container has of its gateway (zone.sh files), in one line
+ap_files() { zn files 130 | tr '\n' ',' | sed 's/,$//; s/,/, /g'; }
+# ap_fine <that>: both use their own files, and not the same certificate
+ap_fine() { ap_has "$1" '^sandbox [0-9a-f]{8} [0-9]+ ok, trusted [0-9a-f]{8} [0-9]+ ok$' && [ "$(echo "$1" | cut -d' ' -f2)" != "$(echo "$1" | cut -d' ' -f6)" ]; }
+
 AP_YES=$(ap_want yes no yes no)
 AP_NONE=$(ap_want closed closed closed closed)
 ap_yml
@@ -65,6 +70,8 @@ _r=$(svm approve accept --withdraw); _c=$?; _t=$(ap_tenants)
 _r2=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c2=$?; _n=$(ap_net)
 [ $_c = 0 ] && [ "$_t" = "$AP_CLOSED" ] && [ $_c2 = 0 ] && ap_force "$_r2" "$SHORT" && [ "$_n" = "$AP_YES" ]
 row rules.approve "$(verdict_of $?)" "withdrawn (exit $_c: $_t), then approved by the id: exit $_c2, $_n"
+AP_F=$(ap_files); ap_fine "$AP_F"
+row files.approve "$(verdict_of $?)" "after an approval each container uses the files of its own gateway (certificate, init): $AP_F"
 
 # --- connections that are open when the rules change: one per zone, trusted's own host, and from the gw
 # VM itself to the same two hosts, which nobody closes
@@ -125,10 +132,16 @@ done
 [ $_c = 0 ] && ap_force "$_r" "$SHORT" && [ "$_n" = "$AP_YES" ] && [ "$_more" = no ]
 row rules.restart-gw "$(verdict_of $?)" "after restart gw the approved version is in force again, nobody asked: exit $_c, $(( $(date +%s) - _t0 ))s after it returned: $_n; more than allowed before: $_more${_n1:+; the first look: $_n1}"
 
-_o=$(svm down); _c0=$?; _r=$(svm up); _c=$?; _rd=$(zn ready 110)
+# the gateway makes new certificates at each start; the containers run on
+_f=$(ap_files); ap_fine "$_f" && [ "$(echo "$_f" | cut -d' ' -f3,7)" = "$(echo "$AP_F" | cut -d' ' -f3,7)" ] \
+  && [ "$(echo "$_f" | cut -d' ' -f2)" != "$(echo "$AP_F" | cut -d' ' -f2)" ] && [ "$(echo "$_f" | cut -d' ' -f6)" != "$(echo "$AP_F" | cut -d' ' -f6)" ]
+row files.restart-gw "$(verdict_of $?)" "after restart gw the containers, which ran on, trust the new certificates and not the old ones: $AP_F; then $_f"
+
+_o=$(svm down); _c0=$?; _r=$(svm up); _c=$?; _f=$(ap_files); _rd=$(zn ready 110)
 for _i in $(seq 30); do _n=$(ap_net); [ "$_n" = "$AP_YES" ] && break; sleep 1; done
 [ $_c0 = 0 ] && [ $_c = 0 ] && [ "$_rd" = ok ] && ap_force "$_r" "$SHORT" && [ "$_n" = "$AP_YES" ]
 row rules.down-up "$(verdict_of $?)" "the same after down and up: exit $_c0 and $_c, containers $_rd, $_n"
+ap_fine "$_f"; row files.down-up "$(verdict_of $?)" "as soon as up returned: $_f"
 
 ex gw 'systemctl kill -s KILL sekimore-gw; sleep 3; systemctl start sekimore-gw' 40 >/dev/null
 _r=$(svm status); _n=$(ap_net); _r2=$(svm up); _c=$?; _n2=$(ap_net)
@@ -155,6 +168,28 @@ _n=$(ap_net); _s=$(svm status); _o=$(svm up); _c2=$?; _t=$(ap_tenants); _n2=$(ap
   && [ $_c2 = 0 ] && [ "$_t" = "$AP_CLOSED" ] && [ "$_n2" = "$AP_NONE" ]
 row rules.withdraw-failed "$(verdict_of $?)" "a withdrawal that does not reach the gateway: exit $_c, $_r; status: $_s; up closes: exit $_c2, $_t, $_n2"
 
+# a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
+# what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
+printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]\n' "$ALLOW" > "$AP_FILE"
+# --all before the approval: afterwards nothing differs, and nothing is listed
+_r=$(svm approve accept --file "$AP_FILE" </dev/null); _a=$(svm approve accept --file "$AP_FILE" --all </dev/null)
+_r2=$(svm approve accept --file "$AP_FILE" --id "$(ap_id "$_r")"); _c=$?; _s=$(svm status)
+ap_has "$_r" '^opens on a forge, and can do harm:' && ap_has "$_r" 'the credential goes to github\.com and api\.github\.com' \
+  && ap_has "$_r" '^  github\.com, 2 repositories, 2 rules:' && ap_has "$_r" '^    sekimore/sekimore-gw, sekimore/sekimore-vm$' \
+  && ap_has "$_r" '^each rule for a forge by itself: --all$' && ap_has "$_r" '^opens [0-9]+ .*; [0-9]+ on a forge can do harm$'
+_c1=$?
+[ $_c1 = 0 ] && ap_has "$_a" '^  github\.com sekimore/sekimore-gw git-fetch  \(' && ap_has "$_a" '^  github\.com sekimore/sekimore-vm git-fetch  \('
+row rules.forge "$(verdict_of $?)" "rules for two repositories of a forge: $_r"
+for _i in 1 2 3 4 5 6; do
+  _g=$(ex zone 'incus exec sandbox -- timeout 30 git ls-remote https://github.com/sekimore/sekimore-vm.git; echo "exit $?"' 60)
+  _l=$(ex gw "journalctl -b --no-pager -o cat -u sekimore-gw | grep 'secret tenant=sandbox name=github' | tail -n 1" 20)
+  ap_has "$_l" 'on the host, run sekimore-vm login github' && break
+  sleep 5
+done
+[ $_c = 0 ] && ap_has "$_s" '^secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' \
+  && ap_has "$_g" 'sekimore-gw: .*on the host, run sekimore-vm login github' && ap_has "$_g" '^exit 128' && ap_has "$_l" 'on the host, run sekimore-vm login github'
+row secrets.not-signed-in "$(verdict_of $?)" "rules with a forge and a secret nobody signed in for: approve exits $_c; status: $_s; git in sandbox: $_g; the gateway's log, attempt $_i: $_l"
+
 # over 200 KB: many commands of the control channel. The last line counts, so all of it got there
 "$PY" -c 'import sys; print("allow_domains:\n  - %s\n%s  - %s" % (sys.argv[1], ("# " + "x" * 97 + "\n") * 2100, sys.argv[2]))' "$ALLOW" "$DENIED" > "$AP_FILE"
 _r=$(svm approve accept --file "$AP_FILE" </dev/null); ID=$(ap_id "$_r"); SHORT=$(printf %.12s "$ID")
@@ -165,6 +200,30 @@ row rules.large "$(verdict_of $?)" "a file of $(wc -c < "$AP_FILE" | tr -d ' ') 
 _r=$(svm approve accept --withdraw); _c=$?; _s=$(svm status); _t=$(ap_tenants); _n=$(ap_net)
 [ $_c = 0 ] && ap_has "$_r" 'both zones are closed' && ap_has "$_s" '^rules  nothing approved$' && [ "$_t" = "$AP_CLOSED" ] && [ "$_n" = "$AP_NONE" ]
 row rules.withdraw "$(verdict_of $?)" "withdrawn: $_r; the gateway: $_t; status: $_s; $_n"
+_f=$(ap_files); [ "$_f" = 'sandbox none, trusted none' ]
+row files.withdraw "$(verdict_of $?)" "after a withdrawal the containers have none and trust no gateway: $_f"
+
+# sandbox's own command for certificates does nothing and says that all is well: no success before the
+# trust itself is right, also for the next command
+_b=$(zn ca-breaks 30); _r=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c=$?; _m=$(zn ca-mends 30); _r2=$(svm up); _c2=$?; _f=$(ap_files)
+_b2=$(zn ca-breaks 30); _r3=$(svm approve accept --withdraw); _c3=$?; _r4=$(svm up); _c4=$?; _m2=$(zn ca-mends 30); _o=$(svm up); _c5=$?; _f2=$(ap_files)
+[ "$_b$_m$_b2$_m2" = okokokok ] && [ $_c = 1 ] && ap_has "$_r" 'sandbox: .*certificate is not in' && [ $_c2 = 0 ] && ap_fine "$_f" \
+  && [ $_c3 = 1 ] && ap_has "$_r3" 'sandbox: .*certificate of before is still in' && [ $_c4 = 1 ] && ap_has "$_r4" 'certificate of before is still in' && [ $_c5 = 0 ] && [ "$_f2" = 'sandbox none, trusted none' ]
+row files.trust-is-seen "$(verdict_of $?)" "sandbox's update-ca-certificates does nothing: approved, exit $_c: $_r; mended, up: exit $_c2, $_f; again so, withdrawn: exit $_c3: $_r3; up: exit $_c4; mended, up: exit $_c5, $_f2"
+
+# withdrawn while nothing runs: the container still trusts the certificate from before, on its own disk
+_o=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c0=$?; _f0=$(ap_files)
+_o=$(svm down); _r=$(svm approve accept --withdraw); _c=$?; _r2=$(svm up); _c2=$?; _f=$(ap_files)
+[ $_c0 = 0 ] && ap_fine "$_f0" && [ $_c = 0 ] && [ $_c2 = 0 ] && [ "$_f" = 'sandbox none, trusted none' ]
+row files.withdraw-down "$(verdict_of $?)" "approved (exit $_c0: $_f0), down, withdrawn (exit $_c: $_r), up (exit $_c2$([ $_c2 = 0 ] || echo ": $_r2")): $_f"
+
+# closed zones are what the person chose: a start is no failure then, and an approval alone opens them
+_o=$(svm down); _c0=$?; _r=$(svm up); _c=$?; _r2=$(svm restart gw); _c2=$?; _n=$(ap_net)
+_r3=$(svm approve accept --file "$AP_FILE" --id "$ID"); _c3=$?
+for _i in $(seq 20); do _n2=$(ap_net); [ "$_n2" = "$(ap_want yes no no yes)" ] && break; sleep 1; done
+[ $_c0 = 0 ] && [ $_c = 0 ] && ap_has "$_r" '^rules  nothing approved$' && [ $_c2 = 0 ] && [ "${_n%, wires *}" = "${AP_NONE%, wires *}" ] && [[ $_n == *', gw VM ok' ]] && [ $_c3 = 0 ] && [ "$_n2" = "$(ap_want yes no no yes)" ]
+row rules.withdraw.start "$(verdict_of $?)" "down and up with nothing approved: exit $_c0 and $_c, $_r; restart gw: exit $_c2, $_r2; $_n; then approved, without another up: exit $_c3, $_n2"
+_r=$(svm approve accept --withdraw) || note "withdraw again: $_r"
 
 _o=$(gw own-rules 60)
 # settings.toml stays until the end of the run: the daemon that runs now was started with it

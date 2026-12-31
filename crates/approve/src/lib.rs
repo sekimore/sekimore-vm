@@ -8,6 +8,7 @@
 //! has no key. It needs from the runtime only [`Gateway`], the way to sekimore-gw's API. An
 //! orchestrator takes over the crate, or the folder it keeps and the key in it.
 
+pub mod groups;
 pub mod key;
 pub mod review;
 pub mod settings;
@@ -39,6 +40,53 @@ pub struct Zone {
     pub address: String,
     pub peer_mac: String,
     pub peer_address: String,
+}
+
+/// A secret of a project's rules, for one zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Secret {
+    pub trusted: bool,
+    pub name: String,
+    /// The one forge it is for, if it is for one.
+    pub forge: Option<String>,
+}
+
+/// The secrets of an approved copy, read by the gateway's own reader, but here: the gw VM does not
+/// say which names it may ask for.
+pub fn secrets(config: &[u8], caller_keys: &[String]) -> Result<Vec<Secret>, String> {
+    use sekimore_gw_config::rules::Project;
+    use sekimore_gw_config::secrets::As;
+    let p = Project::read(config, caller_keys).map_err(|e| review::safe(&e.to_string()))?;
+    let mut out: Vec<Secret> = Vec::new();
+    for trusted in [false, true] {
+        let all = p
+            .secrets(trusted)
+            .map_err(|e| review::safe(&e.to_string()))?;
+        let mut names: Vec<&str> = all.iter().map(|b| b.name.as_str()).collect();
+        names.dedup();
+        for name in names {
+            if out.iter().any(|s| s.trusted == trusted && s.name == name) {
+                continue;
+            }
+            let of = |host: &str| {
+                all.iter()
+                    .any(|b| b.name == name && b.host == host && b.r#as == As::Forge)
+            };
+            let mut forges = p
+                .forges
+                .iter()
+                // only github.com may leave its API out
+                .filter(|f| of(&f.host) || of(f.api.as_deref().unwrap_or("api.github.com")))
+                .map(|f| &f.host);
+            let forge = forges.next().filter(|_| forges.next().is_none());
+            out.push(Secret {
+                trusted,
+                name: name.into(),
+                forge: forge.cloned(),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// The keys of today's `config.yml` that sekimore-gw does not have (yet), and what that means.
@@ -102,6 +150,8 @@ pub struct Changes {
     pub opens: bool,
     pub added: Vec<Change>,
     pub removed: Vec<Change>,
+    /// What changes on forges; asked for in this form, so an answer without it is not whole.
+    pub forges: Option<groups::Forges>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,7 +159,17 @@ pub struct Change {
     pub key: String,
     pub entry: String,
     /// `opens`, `closes` or `none`
+    #[serde(deserialize_with = "effect")]
     pub effect: String,
+}
+
+/// One that this program does not know counts as opening.
+pub(crate) fn effect<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let e = String::deserialize(d)?;
+    Ok(match e.as_str() {
+        "closes" | "none" => e,
+        _ => "opens".into(),
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -153,13 +213,28 @@ pub fn check(
             "settings_base64": b64(settings),
             "project": project,
             "caller_keys": keys,
+            "forges_together": true,
         });
         if let Some((a, _)) = approved {
             body["approved_base64"] = b64(a).into();
         }
-        match gw.call("POST", "/v1/requests:check", Some(&body))? {
+        let said = gw.call("POST", "/v1/requests:check", Some(&body));
+        // the control channel's limit and the daemon's
+        let said = said.map_err(|e| match e.contains("output over") || e.contains("too large") {
+            true => format!("the rules are too many to be shown at once, ask for fewer repositories or permissions: {e}"),
+            false => e,
+        });
+        match said? {
             (200, v) => answer("check", v),
             (404, _) => Err(OLD_GATEWAY.into()),
+            // one that does not know the form asked for
+            (400, v)
+                if v["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("forges_together")) =>
+            {
+                Err(OLD_GATEWAY.into())
+            }
             (code, v) => Err(refused("check", code, &v)),
         }
     };
@@ -184,7 +259,8 @@ pub fn check(
     Ok((ask(&named)?, keys))
 }
 
-const OLD_GATEWAY: &str = "the gw VM's sekimore-gw takes no signed rules: build the gw image again";
+const OLD_GATEWAY: &str =
+    "the gw VM's sekimore-gw is too old for this sekimore-vm: build the gw image again";
 
 /// Whether the gateway takes its rules over the API and by `key` alone.
 fn is_managed(gw: &dyn Gateway, key: &str) -> Result<bool, String> {
@@ -315,6 +391,21 @@ pub fn close(gw: &dyn Gateway, zones: &[Zone]) -> Result<(), String> {
     } else {
         Err(format!("still open: {}", open.join(", ")))
     }
+}
+
+/// Whether the gateway has every zone closed because nobody opened it. More than [`InForce::Closed`],
+/// which a zone also is that failed; and one that has its rules from its own file lists no zone
+/// while it starts.
+pub fn closed_by_choice(gw: &dyn Gateway, zones: &[Zone]) -> Result<bool, String> {
+    let (code, v) = gw.call("GET", "/v1/status", None)?;
+    if code != 200 || v["mode"] != "managed" {
+        return Ok(false);
+    }
+    let rows = tenants(gw)?;
+    Ok(zones.iter().all(|z| {
+        let mut its = rows.iter().filter(|r| r["name"] == z.name.as_str());
+        its.all(|r| r["state"] == "stopped")
+    }))
 }
 
 fn stop(gw: &dyn Gateway, z: &Zone) -> Result<(), String> {

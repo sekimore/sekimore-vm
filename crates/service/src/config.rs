@@ -15,6 +15,8 @@
 //!                        (<vm>-<n>-vmlinuz, <vm>-<n>-initrd.img), until that VM ends
 //!   log/                 the VMM's stdout and stderr, the serial consoles, the daemon's log
 //!                        (with the relays' lines; the relays run in the daemon)
+//!   secrets.json         which tokens are kept and whose they are, not the tokens
+//!                        ([`crate::secrets`]); macOS and Windows
 //!   vm/<vm>/disk.raw     the disks (SEKIMORE_VM_DISKS for another folder); on macOS also
 //!                        vm/<vm>/efi-vars, the VM's EFI variable store, and
 //!                        vm/<vm>/disk.raw.lock, held by the vfkit using the disk
@@ -32,7 +34,11 @@
 //! The directories `api`, `run`, `net`, `log` and `exe` are open to the user only; on Unix also
 //! the home and the disks' folder.
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+
+use sekimore_vm_sync::names::fold;
+use sekimore_vm_sync::place::{under, within};
 
 /// The guest's control channel (vsock port).
 pub const CTL_PORT: u32 = sekimore_vm_proto::ctl::CTL_PORT;
@@ -176,9 +182,14 @@ impl Paths {
 
     /// Why `folder` cannot be shared with a zone, or None. What the zone writes would become what
     /// this program, or another one of the person's, believes or runs. Links are followed, also
-    /// where a part of the path is not there yet; letter case does not count.
+    /// where a part of the path is not there yet; letter case does not count, nor does it matter by
+    /// which path a folder is named.
     pub fn not_shareable(&self, folder: &Path) -> Option<String> {
         let f = real(folder);
+        // where it leads is decided by a folder that somebody makes later
+        if f.components().any(|c| c == Component::ParentDir) {
+            return Some("\"..\" in it comes after a folder that is not there".into());
+        }
         if self.user.as_ref().is_some_and(|u| within(&real(u), &f)) {
             return Some("it is or contains your home folder".into());
         }
@@ -191,7 +202,7 @@ impl Paths {
             if within(&d, &f) {
                 return Some(format!("it is or contains {what}, {}", d.display()));
             }
-            if within(&f, &d) {
+            if within(&f, &d) || in_one_of(&f, &d, |_| true) {
                 return Some(format!("it is inside {what}, {}", d.display()));
             }
         }
@@ -211,15 +222,14 @@ impl Paths {
             return Some("it contains the sekimore-vm program".into());
         }
         // keys, and the settings of shells and other programs
-        let user = folded(&real(self.user.as_ref()?));
-        let top = folded(&f)
-            .strip_prefix(&user)
-            .ok()?
-            .iter()
-            .next()?
-            .to_owned();
-        let top = top.to_string_lossy();
-        if top.starts_with('.') || ["library", "appdata"].contains(&&*top) {
+        let user = real(self.user.as_ref()?);
+        let theirs = |name: &OsStr| {
+            let name = fold(&name.to_string_lossy());
+            name.starts_with('.') || ["library", "appdata"].contains(&name.as_str())
+        };
+        let top = under(&f, &user);
+        if top.is_some_and(|t| t.first().is_some_and(|t| theirs(t))) || in_one_of(&f, &user, theirs)
+        {
             return Some("programs keep keys and settings there".into());
         }
         None
@@ -367,13 +377,12 @@ fn real(p: &Path) -> PathBuf {
     }
 }
 
-fn folded(p: &Path) -> PathBuf {
-    sekimore_vm_sync::names::fold(&p.to_string_lossy()).into()
-}
-
-/// Whether `p` is `dir` or in it.
-fn within(p: &Path, dir: &Path) -> bool {
-    folded(p).starts_with(folded(dir))
+/// Whether `p` is in one of these folders of `dir`: by a path that does not lead through `dir`, as
+/// where only that folder is mounted or shared.
+fn in_one_of(p: &Path, dir: &Path, these: impl Fn(&OsStr) -> bool) -> bool {
+    let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    all.filter(|e| these(&e.file_name()) && e.file_type().is_ok_and(|t| t.is_dir()))
+        .any(|e| within(p, &e.path()))
 }
 
 /// `p` relative to `home` for display, when it is inside it.
@@ -477,10 +486,17 @@ mod tests {
     fn folders_that_programs_believe_are_not_shared() {
         let (d, p) = person();
         let home = d.join("Home");
+        // Windows takes ".." out by the text, before it looks for anything
+        let dots = (!cfg!(windows)).then_some("is not there");
         for (f, why) in [
             ("", "home folder"),
             ("..", "home folder"),
             ("work/..", "home folder"),
+            ("nothing/../.ssh", dots.unwrap_or("keys")),
+            (
+                "nothing/../state/sekimore-vm/approvals",
+                dots.unwrap_or("sekimore-vm"),
+            ),
             ("state", "sekimore-vm"),
             ("state/sekimore-vm", "sekimore-vm"),
             ("state/sekimore-vm/approvals", "sekimore-vm"),
@@ -526,6 +542,51 @@ mod tests {
         // settings next to the folder do no harm
         p.settings = d.join("Home/work/config.toml");
         assert_eq!(p.not_shareable(&shop), None);
+    }
+
+    /// The person names the folder by another path than the settings and the program do.
+    #[test]
+    fn by_another_path_it_is_the_same_folder() {
+        let (d, p) = person();
+        let top = d.canonicalize().unwrap();
+        let Some(second) = sekimore_vm_sync::testdir::second_path(&top) else {
+            return;
+        };
+        std::fs::create_dir_all(&p.approvals).unwrap();
+        for (f, why) in [
+            ("", "home folder"),
+            ("Home", "home folder"),
+            ("Home/state", "sekimore-vm"),
+            ("Home/state/sekimore-vm/approvals", "sekimore-vm"),
+            ("Home/state/sekimore-vm/new", "sekimore-vm"),
+            ("Home/.ssh", "keys"),
+        ] {
+            let r = p.not_shareable(&second.join(f));
+            assert!(r.as_ref().is_some_and(|r| r.contains(why)), "{f}: {r:?}");
+        }
+        for up in second.ancestors().filter(|p| p.is_dir()) {
+            assert!(p.not_shareable(up).is_some(), "{}", up.display());
+        }
+        assert_eq!(p.not_shareable(&second.join("Home/work/shop")), None);
+    }
+
+    /// Only one folder of the home, or of sekimore-vm's, has a second path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mount_of_an_inner_folder_is_that_folder() {
+        let Ok(both) = std::env::var("SVM_TEST_SECOND_PATH") else {
+            return;
+        };
+        let (a, b) = both.split_once(':').unwrap();
+        let up = Path::new(a).parent().unwrap().to_str().unwrap();
+        let no = "/nowhere/at-all";
+        for (home, state, why) in [(up, no, "keys"), (no, up, "sekimore-vm")] {
+            let p = paths(&[("HOME", home), ("SEKIMORE_VM_HOME", state)]).unwrap();
+            for f in ["", "new"] {
+                let r = p.not_shareable(&Path::new(b).join(f));
+                assert!(r.as_ref().is_some_and(|r| r.contains(why)), "{why}: {r:?}");
+            }
+        }
     }
 
     #[cfg(unix)]

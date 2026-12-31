@@ -2,7 +2,8 @@
 
 use std::fmt::Write;
 
-use sekimore_vm_api::{ContainerSizes, Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_api::{ContainerSizes, SecretStatus, Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_approve::review::safe;
 use sekimore_vm_service::sizes::{gib, summary};
 
 fn vm_line(v: &VmStatus) -> String {
@@ -17,6 +18,26 @@ fn vm_line(v: &VmStatus) -> String {
         let _ = write!(s, "  {e}");
     }
     s.trim_end().to_string()
+}
+
+/// The VM and the forge chose some of these words.
+fn secret_line(r: &SecretStatus) -> String {
+    let mut s = format!("secret {}", safe(&r.name));
+    if let Some(h) = &r.host {
+        let _ = write!(s, "  {}", safe(h));
+    }
+    if let Some(l) = &r.login {
+        let _ = write!(s, " as {}", safe(l));
+    }
+    let zones = match r.zones.is_empty() {
+        true => "in no rules now".into(),
+        false => r.zones.join(", "),
+    };
+    let _ = write!(s, "  {zones}");
+    if let Some(w) = &r.why {
+        let _ = write!(s, "  {}", safe(w));
+    }
+    s
 }
 
 fn wire_word(w: &WireStatus) -> &'static str {
@@ -112,6 +133,13 @@ pub fn render(st: &Status, verbose: bool) -> String {
             if let Some(w) = &s.why {
                 let _ = write!(out, "  {w}");
             }
+            out.push('\n');
+        }
+    }
+    for r in st.daemon.iter().flat_map(|d| &d.secrets) {
+        // one that no rules have is no news
+        if verbose || !r.zones.is_empty() {
+            out.push_str(&secret_line(r));
             out.push('\n');
         }
     }
@@ -320,6 +348,7 @@ mod tests {
                 openvmm_commit: "22d0ffd".into(),
                 vmm: String::new(),
                 signing: Default::default(),
+                secrets: vec![],
             }),
             vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],
@@ -345,6 +374,7 @@ mod tests {
                 openvmm_commit: "22d0ffd".into(),
                 vmm: String::new(),
                 signing: Default::default(),
+                secrets: vec![],
             }),
             folders: vec![],
             vms: vec![],
@@ -363,5 +393,26 @@ mod tests {
             st.daemon.as_mut().unwrap().signing = sekimore_vm_api::Signing { on, why };
             assert_eq!(render(&st, false), line);
         }
+    }
+
+    #[test]
+    fn a_secret_says_whose_it_is_or_what_to_do() {
+        let r = |login: Option<&str>, why: Option<&str>| SecretStatus {
+            name: "github".into(),
+            host: Some("github.com".into()),
+            zones: vec!["sandbox".into(), "trusted".into()],
+            kept: login.is_some(),
+            login: login.map(String::from),
+            why: why.map(String::from),
+        };
+        assert_eq!(
+            secret_line(&r(Some("octocat"), None)),
+            "secret github  github.com as octocat  sandbox, trusted"
+        );
+        assert_eq!(
+            secret_line(&r(None, Some("not signed in: sekimore-vm login github"))),
+            "secret github  github.com  sandbox, trusted  not signed in: sekimore-vm login github"
+        );
+        assert!(!secret_line(&r(None, Some("\u{1b}[2J"))).contains('\u{1b}'));
     }
 }

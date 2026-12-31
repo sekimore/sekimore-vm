@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -614,10 +615,117 @@ fn a_host_folder_that_is_gone_is_not_an_empty_one() {
         .unwrap();
     assert!(e.to_string().contains("is gone"), "{e}");
     assert!(!p.dir.join("host").exists());
+    // the place where a disk was mounted; the Finder has been there
+    fs::create_dir(p.dir.join("host")).unwrap();
+    p.write("host", ".DS_Store", "x");
+    let e = Folder::open(&p.dir.join("host"), &p.dir.join("state"), opts())
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("is empty and another one"), "{e}");
+    fs::remove_dir_all(p.dir.join("host")).unwrap();
     fs::rename(&away, p.dir.join("host")).unwrap();
     p.start();
     p.settle();
     p.same();
+}
+
+/// The person points the project at another folder of theirs, or puts one in the same place.
+#[test]
+fn another_folder_on_the_host_deletes_nothing() {
+    // the last: where a file system gives the number of the deleted folder again
+    for (place, first_stays) in [("second", true), ("host", true), ("host", false)] {
+        let was = [("a", "0"), ("b", "0"), ("same", "0")];
+        let mut p = Pair::synced(opts(), &was);
+        p.write("vm", "zones", "vm");
+        p.settle();
+        p.stop();
+        if first_stays {
+            fs::rename(p.dir.join("host"), p.dir.join("first")).unwrap();
+        } else {
+            fs::remove_dir_all(p.dir.join("host")).unwrap();
+        }
+        fs::create_dir(p.dir.join(place)).unwrap();
+        p.host = place;
+        for (f, c) in [("a", "other"), ("same", "0"), ("x", "x")] {
+            fs::write(p.dir.join(place).join(f), c).unwrap();
+        }
+        p.start();
+        // both have an `a`, and nobody knows whose is newer
+        let q = p.until("a question", |s| s.question.is_some()).question;
+        let q = q.unwrap();
+        assert!(q.new_on_host && !q.new_in_vm && !q.record_lost, "{q:#?}");
+        // the reason outlives the process
+        p.at_once(|_| ());
+        let q = p.until("a question", |s| s.question.is_some()).question;
+        let q = q.unwrap();
+        assert!(q.new_on_host && !q.new_in_vm && !q.record_lost, "{q:#?}");
+        assert_eq!((q.deleted, q.conflicts, q.paths.len()), (0, 1, 1), "{q:#?}");
+        p.handle.answer(&q.id, Answer::Apply).unwrap();
+        let s = p.settle();
+        assert_eq!(s.conflicts.len(), 1);
+        assert_eq!(p.tree(place).get("b"), Some(&"0".into()));
+        assert_eq!(p.tree(place), p.tree("vm"));
+        for (f, c) in [("a", "0"), ("same", "0"), ("x", "x"), ("zones", "vm")] {
+            assert_eq!(p.read("vm", f), c);
+        }
+        assert_eq!(p.read(place, &s.conflicts[0]), "other");
+        // and the first one is as it was
+        if first_stays {
+            assert_eq!(p.tree("first").len(), 4);
+        }
+
+        // from here on a delete is one again
+        fs::remove_file(p.path(place, "b")).unwrap();
+        p.settle();
+        assert!(!p.path("vm", "b").exists());
+    }
+}
+
+/// An empty one at another place is what the person wants.
+#[test]
+fn an_empty_folder_elsewhere_is_filled() {
+    let mut p = Pair::synced(opts(), &[("a", "0"), ("b", "0")]);
+    p.stop();
+    fs::create_dir(p.dir.join("second")).unwrap();
+    p.host = "second";
+    p.start();
+    assert_eq!(p.settle().question, None);
+    assert_eq!(p.tree("second"), p.tree("vm"));
+    assert_eq!(p.tree("vm").len(), 2);
+}
+
+/// It is the same one: what was deleted meanwhile stays deleted.
+#[test]
+fn a_folder_that_was_moved_goes_on() {
+    let mut p = Pair::synced(opts(), &[("a", "0"), ("b", "0"), ("c", "0")]);
+    p.stop();
+    // where the time of birth is not known it is another one
+    if fs::metadata(p.dir.join("host")).unwrap().created().is_err() {
+        return;
+    }
+    fs::rename(p.dir.join("host"), p.dir.join("moved")).unwrap();
+    p.host = "moved";
+    fs::remove_file(p.path("moved", "b")).unwrap();
+    p.start();
+    let s = p.settle();
+    assert_eq!((s.question, s.conflicts.len()), (None, 0));
+    assert_eq!(p.tree("moved").len(), 2);
+    assert_eq!(p.tree("moved"), p.tree("vm"));
+}
+
+/// A question about very much that has become one about little is none any more.
+#[test]
+fn a_question_that_shrinks_goes_away() {
+    let files: Vec<String> = (0..60).map(|i| format!("f{i}")).collect();
+    let files: Vec<_> = files.iter().map(|f| (f.as_str(), "0")).collect();
+    let o = Options { mass: 20, ..opts() };
+    let mut p = Pair::synced(o, &files);
+    p.at_once(|p| (0..25).for_each(|i| fs::remove_file(p.path("vm", &format!("f{i}"))).unwrap()));
+    p.until("a question", |s| s.question.is_some());
+    (3..25).for_each(|i| p.write("vm", &format!("f{i}"), "0"));
+    assert_eq!(p.settle().question, None);
+    p.same();
+    assert_eq!(p.tree("host").len(), 57);
 }
 
 #[test]
@@ -1228,12 +1336,28 @@ fn the_agent_ends_after_a_host_that_left_without_a_word() {
 }
 
 /// What arrived and is deleted or renamed at once was in no listing of its side: that it is gone is
-/// no change there. It is one all the same, and nobody is told "synced" meanwhile.
+/// no change there. It is one all the same, and nobody is told "synced" meanwhile. macOS tells of a
+/// change up to a tenth of a second later, and so long the status may still say "synced". Nor does
+/// it tell a process of its own changes: another one makes them there. In all of this time nobody
+/// looks at everything, so it is the notice that is seen here.
 #[test]
 fn what_goes_as_soon_as_it_arrived_is_gone() {
     let keep: Vec<String> = (0..60).map(|i| format!("keep/{i}")).collect(); // no question
     let keep: Vec<(&str, &str)> = keep.iter().map(|k| (k.as_str(), "0")).collect();
-    let p = Pair::synced(opts(), &keep);
+    let late = Duration::from_secs(60);
+    let p = Pair::synced(
+        Options {
+            poll: late,
+            ..opts()
+        },
+        &keep,
+    );
+    let mac = cfg!(target_os = "macos");
+    let sh = |script: &str, a: &Path, b: &Path| {
+        let mut c = std::process::Command::new("/bin/sh");
+        let c = c.args(["-c", script, "sh"]).arg(a).arg(b);
+        assert!(c.status().unwrap().success(), "{script}");
+    };
     let mut round = 0;
     for (from, to) in [("host", "vm"), ("vm", "host")] {
         for said in [false, true] {
@@ -1246,7 +1370,12 @@ fn what_goes_as_soon_as_it_arrived_is_gone() {
                 round += 1;
                 let what = format!("{how} on the {to}, {said}");
                 let (d, f) = (format!("new{round}"), format!("new{round}/f"));
-                p.write(from, &f, "1");
+                if mac {
+                    let write = "mkdir \"$1\" && printf 1 > \"$2\"";
+                    sh(write, &p.path(from, &d), &p.path(from, &f));
+                } else {
+                    p.write(from, &f, "1");
+                }
                 p.until(&what, |_| p.path(to, &f).exists());
                 // at once, or as soon as the folder says that it is done
                 if said {
@@ -1262,8 +1391,17 @@ fn what_goes_as_soon_as_it_arrived_is_gone() {
                     "delete a folder" => fs::remove_dir_all(&at),
                     _ => fs::rename(&at, p.path(to, &away)),
                 };
+                let began = Instant::now();
+                if mac {
+                    let script = match how.starts_with("delete") {
+                        true => "rm -r \"$1\"",
+                        false => "mv \"$1\" \"$2\"",
+                    };
+                    sh(script, &at, &p.path(to, &away));
+                    p.until(&what, |_| !p.path(from, &f).exists());
+                }
                 // Windows: it may be in use for a moment
-                while change().is_err() && at.exists() {
+                while !mac && change().is_err() && at.exists() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 // the first "synced" is already true
@@ -1276,6 +1414,10 @@ fn what_goes_as_soon_as_it_arrived_is_gone() {
                     "{what}: synced, and it is there"
                 );
                 p.settle();
+                assert!(
+                    began.elapsed() < late / 2,
+                    "{what}: found by a look at everything"
+                );
                 p.same();
                 assert!(!at.exists(), "{what}: it came back");
                 assert_eq!(p.path(from, &away).exists(), how.starts_with("rename"));
