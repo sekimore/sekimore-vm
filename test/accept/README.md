@@ -100,6 +100,15 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 
   `incus storage set <pool> size=` always hands the container the whole pool, the part kept back too: run `close` after it, whatever it was for.
 - The two provisioning boots run together, each with half the host's CPUs (8 at most), and take 1 to 2 minutes, more when Debian's mirrors are slow. When one fails, the other is stopped at once and reported as stopped, not finished; a disk already finished is kept. Nothing is kept between builds: the packages come from Debian and sekimore-gw is built from source each time (Issue #86 has the numbers).
+- A container can be replaced from any Incus image in the zone VM. `/work`, `/home` and `/var/lib/docker` stay; the rest of its root does not. In the zone VM:
+
+  ```
+  /usr/local/lib/sekivm/ct-make.sh sandbox <image>    # makes the new one; the one in use works on
+  incus stop sandbox
+  /usr/local/lib/sekivm/ct-start.sh sandbox           # takes it; if it does not start, the one before runs again (exit 3)
+  ```
+
+  A boot of the zone VM takes it too; `incus start` and `incus restart` do not.
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
 - Rows in a file of their own: every `rows-<name>.ps1` in this folder runs after the direct boot's rows, with all helpers of `accept-gw.ps1` and `lib.ps1`. It must leave both VMs and both containers running. A file that throws, exits with a code or reports no row is a FAIL. `rows-files` (INFO) names those that ran.
@@ -167,6 +176,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.work.full`, `zones.vm.reserve`, `zones.work.grow`, `zones.work.grow.interrupted`, `zones.work.size` | sandbox fills `/work`: "no space", while the VM and both roots still write; trusted deletes the file and the space is back. Both pools and `/work` full at once: the VM still writes 1 GiB. `/work` grows while both run, and not beyond the disk; after a run killed half way the next adds what it was asked for and no more; then it goes back to the image's size, its files kept |
 | `zones.restart.*`, `zones.wire.gw-restart`, `zones.reboot` | the table above, with nothing configured again by hand; trusted works on while sandbox restarts; incusd's restart touches neither, and `incus exec` works again (`restart.incusd.exec`: after the failure above too) |
 | `zones.restart.tainted.<c>` | the container's root names its eth0 like the other wire, sets an alias, MTU, address and queue, and powers off: the other container restarts on its wire, and this one starts with none of it |
+| `zones.console` | 100 mounts that fail in sandbox: the kernel's lines about them are in the zone VM's journal, and no kernel line is added to its console, a file on the host (anything else there, such as a login prompt, up to 2000 bytes, is shown); a critical line still gets there (the control). On macOS the kernel prints on that console only if it is one of its own; a line that a program writes to it is the control |
 | `zones.restart.reboot` | `reboot` by root in sandbox: a new init, confined, on its wire, with dockerd; trusted untouched |
 | `zones.restart.unconfined`, `zones.restart.no-seccomp`, `zones.restart.no-profile`, `zones.restart.profile-gone` | sandbox set to run without its AppArmor profile, without a seccomp filter, under an incusd that loads no profile, or with its own profile named but no longer loaded: `incus start` fails and the hook says why; as it was before, it runs again (the control) |
 | `zones.restart.no-devices`, `zones.restart.bad-devices` | sandbox without its device limit does not start (the hook tries the zone VM's disk from the container's cgroup), nor with one that lets the disk through; as it was before, it does |
@@ -176,6 +186,12 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.escape.devices.docker` | docker in sandbox gets at none of them: images that carry such nodes (`docker load`, `import`, `ADD` in a build), a build step and `--privileged` containers that make one or mount devtmpfs, `--device` |
 | `zones.container.docker` | docker's usual work in sandbox: run, a terminal, build, a tmpfs in a `--privileged` container, compose with a volume where the image has it |
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
+| `zones.container.new` | a new sandbox is made while the one in use works on, and taken at its next start: `/home`, `/work` and docker's images are there, a file elsewhere in the old root is not; confined and on its wire, trusted untouched |
+| `zones.container.back` | a new sandbox whose init ends at once, and one without an init: the one before runs again with all its files, and the reason is given |
+| `zones.container.cut` | the change to a new sandbox killed after each of its steps, then two more: one that does not start brings the sandbox in use back, never an older one, and a good one is taken; no other is left |
+| `zones.container.home-blocked` | read-only btrfs subvolumes that sandbox's root left in `/home` and in its root, and all of `/home` read-only: the new sandbox is taken all the same, and a home that cannot be copied is told |
+| `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
+| `zones.container.setuid` | an image's setuid-root program and one with file capabilities: the first is sandbox's own root, never the zone VM's, the second has them in sandbox's user namespace alone; neither opens those devices |
 | `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
 | `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on. For the pool it may also succeed, when btrfs had room without the spare: then sandbox must restart, reach the allowed host and make 200 new files. The row says which of the two happened |
 | `zones.restart.*.close-room` | the files are deleted bit by bit: right after the first `close` that succeeds, sandbox restarts, reaches the allowed host and makes 200 new files; for the root, `close` is refused while it is only just below its quota. The pool and the root have their bounds again |
