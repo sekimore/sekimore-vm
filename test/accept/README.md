@@ -109,6 +109,16 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
 
   A boot of the zone VM takes it too; `incus start` and `incus restart` do not.
+- `sandbox` can be made from a Dockerfile, built in its own dockerd: what the file runs has the wire, the rules and the limits of `sandbox`. In the zone VM:
+
+  ```
+  /usr/local/lib/sekivm/ct-build.sh sandbox VERSION=3 < Dockerfile    # VERSION=3: a build argument
+  /usr/local/lib/sekivm/ct-build.sh --cancel sandbox
+  ```
+
+  - A good build is taken like any other new container, with the image's ENV and USER. A failed one names the step; the container in use stays. The log is in `/var/lib/sekivm/build/sandbox/log`.
+  - Nothing is sent along with the Dockerfile, so COPY and ADD of local files fail. ENTRYPOINT and CMD do not run.
+  - It ends after an hour, or when less than 512 MiB are free in the pool. An image is in the pool up to three times: allow 16 GiB for one of 4 GiB.
 - With `ct-make.sh --layer sandbox <image>` the image can be another Linux, without systemd and docker. The app layer (`image/zone/layer.sh`) is mounted read-only at `/opt/sekimore`; its init runs instead of the image's `ENTRYPOINT`, `CMD` or systemd. By hand, on other images, in docker only:
 
   ```
@@ -194,7 +204,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.reboot` | `reboot` by root in sandbox: a new init, confined, on its wire, with dockerd; trusted untouched |
 | `zones.restart.unconfined`, `zones.restart.no-seccomp`, `zones.restart.no-profile`, `zones.restart.profile-gone` | sandbox set to run without its AppArmor profile, without a seccomp filter, under an incusd that loads no profile, or with its own profile named but no longer loaded: `incus start` fails and the hook says why; as it was before, it runs again (the control) |
 | `zones.restart.no-devices`, `zones.restart.bad-devices` | sandbox without its device limit does not start (the hook tries the zone VM's disk from the container's cgroup), nor with one that lets the disk through; as it was before, it does |
-| `zones.restart.frozen` | sandbox's root freezes its own init: the check of what runs ends all the same, sandbox is stopped, and trusted starts after it in time |
+| `zones.restart.frozen` | sandbox's root freezes its own init: the check of what runs does not wait for it, and trusted starts in time |
 | `zones.escape.devices`, `zones.escape.devices.both` | device nodes of the zone VM's disk, memory and console, put into sandbox's root and a docker volume by the zone VM's root: sandbox's root, a nested and a privileged nested container are refused each one, also after restarts of incusd and sandbox; both containers have the limit |
 | `zones.escape.devices.console` | the zone VM's console (5:1), a node that a container's root can make itself: not opened in sandbox, in trusted, in a nested or a privileged nested container |
 | `zones.escape.devices.docker` | docker in sandbox gets at none of them: images that carry such nodes (`docker load`, `import`, `ADD` in a build), a build step and `--privileged` containers that make one or mount devtmpfs, `--device` |
@@ -209,6 +219,12 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.container.layer.compose.own` | an image that brings a Compose and a buildx of its own: docker takes those before the layer's |
 | `zones.container.cut` | the change to a new sandbox killed after each of its steps, then two more: one that does not start brings the sandbox in use back, never an older one, and a good one is taken; no other is left |
 | `zones.container.home-blocked` | read-only btrfs subvolumes that sandbox's root left in `/home` and in its root, and all of `/home` read-only: the new sandbox is taken all the same, and a home that cannot be copied is told |
+| `zones.container.build.fails` | a Dockerfile with a step that fails: the step is named and its output is in the log; a download from a name that is not allowed fails; trusted is not built. sandbox works on |
+| `zones.container.build.cancel` | a build cancelled while a step runs: that step ends, sandbox works on and no new one waits |
+| `zones.container.build.devices` | a build's output with device nodes, as sandbox's docker could be made to give: none is in the new sandbox. Nor is a FIFO, on which reading `/etc/group` would hang |
+| `zones.container.build.hostile` | a `docker` in sandbox that answers without end or never: the build fails, in time, and the zone VM keeps its memory; `--cancel` ends one that waits for it |
+| `zones.container.build` | sandbox from a Dockerfile: the file's sha256, a build argument, ENV, USER and a home of the image are there; confined, limited and on its wire as before, and docker runs a nested container |
+| `zones.container.build.compose` | the same as `zones.container.compose`, in that sandbox from a Dockerfile |
 | `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
 | `zones.container.setuid` | an image's setuid-root program and one with file capabilities: the first is sandbox's own root, never the zone VM's, the second has them in sandbox's user namespace alone; neither opens those devices |
 | `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
