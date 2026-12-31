@@ -71,6 +71,10 @@ pub trait Host: Send + Sync {
     fn open(&self, vm: &str) -> Result<sock::Stream, String> {
         Err(format!("{vm}: no connection"))
     }
+    /// The same for the zone VM, for a thread of its own.
+    fn zone_opener(&self) -> crate::folders::Opener {
+        Arc::new(|| Err("zone: no connection".into()))
+    }
     /// Removes the sockets and the boot files' copies a previous run left (also after a crash).
     fn clean(&self) -> io::Result<()>;
     /// Removes one VM's own vsock socket, which its VMM left when it exited; the relays'
@@ -91,7 +95,11 @@ pub trait Host: Send + Sync {
         Ok(())
     }
     /// Keeps what the zone VM's disk has now.
-    fn remember(&self, _s: &ZoneSizes) -> Result<(), String> {
+    fn disk_note(&self) -> Option<String> {
+        None
+    }
+
+    fn remember(&self, _asked: &ZoneSizes, _is: &ZoneSizes) -> Result<(), String> {
         Ok(())
     }
     /// Whether the host runs out of space for a disk of this size.
@@ -219,6 +227,11 @@ impl Host for RealHost {
         open(&self.paths.vsock(vm), self.vmm.hybrid_vsock())
     }
 
+    fn zone_opener(&self) -> crate::folders::Opener {
+        let (base, hybrid) = (self.paths.vsock("zone"), self.vmm.hybrid_vsock());
+        Arc::new(move || open(&base, hybrid))
+    }
+
     fn clean_vm(&self, vm: &str) -> io::Result<()> {
         remove(&self.paths.vsock(vm))
     }
@@ -275,8 +288,12 @@ impl Host for RealHost {
         sizes::fit_disk(&self.paths, s)
     }
 
-    fn remember(&self, s: &ZoneSizes) -> Result<(), String> {
-        sizes::remember(&self.paths, s)
+    fn disk_note(&self) -> Option<String> {
+        sizes::disk_note(&self.paths)
+    }
+
+    fn remember(&self, asked: &ZoneSizes, is: &ZoneSizes) -> Result<(), String> {
+        sizes::remember(&self.paths, asked, is)
     }
 
     fn space_note(&self, disk_mib: u64) -> Option<String> {

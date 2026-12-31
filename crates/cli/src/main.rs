@@ -9,6 +9,10 @@
 //!                                  a terminal in the zone's container
 //! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
 //!                                  a command in it: stdin, stdout, stderr and the exit code
+//! sekimore-vm config <project>.folders.work [<folder> | --unset]
+//!                                  the folder of the host that is synced with the zones' /work
+//! sekimore-vm sync|restore [<project>] [--id <question>]
+//!                                  the answer to a paused folder: go on, or put the files back
 //! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
@@ -37,6 +41,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
 mod enter;
+mod folders;
 mod render;
 mod ssh;
 mod tty;
@@ -79,6 +84,12 @@ fn main() -> ExitCode {
     if matches!(cmd, "shell" | "exec") {
         return enter::main(cmd, &args[1..]);
     }
+    if matches!(cmd, "config" | "sync" | "restore") {
+        return match Paths::from_env() {
+            Some(p) => folders::main(cmd, &p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
+    }
     if cmd == "ssh-config" {
         return ssh::ssh_config(&args[1..]);
     }
@@ -120,6 +131,7 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!("{USAGE}\n{}\n{}", enter::USAGE, ssh::USAGE);
+        println!("{}", folders::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {
@@ -141,7 +153,23 @@ fn main() -> ExitCode {
     }
 }
 
+/// The approved rules again. What they newly let git sign is said at once, not after a wait that a
+/// person may interrupt; and not into the JSON.
+fn rules_again(paths: &Paths, o: &Opts) -> Result<(), String> {
+    match approve::again(paths)? {
+        Some(l) if o.json => eprintln!("{l}"),
+        Some(l) => println!("{l}"),
+        None => {}
+    }
+    Ok(())
+}
+
 fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
+    let mut st = st.clone();
+    if let Some(r) = rules {
+        approve::signing(&mut st, r);
+    }
+    let st = &st;
     if o.json {
         let mut v = serde_json::to_value(st).unwrap_or_default();
         if let Some(r) = rules {
@@ -166,7 +194,7 @@ fn rules_then_wait(
     path: &str,
     o: &Opts,
 ) -> (ExitCode, Status) {
-    let rules = approve::again(paths);
+    let rules = rules_again(paths, o);
     // the daemon's limits: 20s for the wires, 180s for the containers
     let (st, late) = match call(paths, "POST", path, Duration::from_secs(220)) {
         Ok(Some(st)) => (st, None),
@@ -231,6 +259,7 @@ fn stopped(paths: &Paths) -> Status {
             .iter()
             .map(|w| relay::wire_status(w.name, w.port, false, None))
             .collect(),
+        folders: folders::stopped(paths),
         sizes,
         notes,
         not_ready: vec![],
@@ -304,6 +333,10 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
 }
 
 fn up(paths: &Paths, o: &Opts) -> ExitCode {
+    // this terminal's settings, which the rules use; the daemon checks its own
+    if let Err(e) = paths.check_settings() {
+        return fail("up", e);
+    }
     if !daemon::running(paths) {
         if let Err(e) = start_daemon(paths) {
             return fail("up", e);

@@ -11,6 +11,7 @@ use sekimore_vm_api::enter::exec_zone;
 
 use crate::config::Paths;
 use crate::enter;
+use crate::folders::Folders;
 use crate::handlers::route;
 use crate::host::{Host, RealHost};
 use crate::http::{read_request, roundtrip, write_response, HttpError};
@@ -42,6 +43,9 @@ pub fn run(paths: Paths) -> io::Result<()> {
             "another daemon runs for this user",
         ));
     }
+    if let Err(e) = sys::more_open_files() {
+        eprintln!("sekimore-vm daemon: the limit of open files stays: {e}");
+    }
     sys::join_kill_on_close_job().map_err(|e| ctx("job object", e))?;
     let api = paths.api_socket();
     // left by a daemon that was killed: the lock above says none runs now
@@ -56,8 +60,12 @@ pub fn run(paths: Paths) -> io::Result<()> {
         paths: paths.clone(),
         vmm,
     };
-    let signing = Arc::new(Signing::from_env());
-    let svc = Arc::new(Service::new(host, Timing::default()).with_signing(signing.clone()));
+    let folders = Folders::new(paths.clone(), host.zone_opener());
+    let signing = Arc::new(Signing::from_env(paths.settings.clone()));
+    let svc = Service::new(host, Timing::default())
+        .with_folders(folders)
+        .with_signing(signing.clone());
+    let svc = Arc::new(svc);
     {
         let svc = svc.clone();
         std::thread::spawn(move || signing.run(&*svc));

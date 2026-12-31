@@ -103,6 +103,7 @@ struct World {
     /// what sizes.sh in the zone VM prints, and its exit code
     sizes_out: (String, i32),
     remembered: Option<ZoneSizes>,
+    disk_note: Option<String>,
     /// looks until the gw VM's end of a wire is connected
     late: Arc<StdMutex<usize>>,
     /// the zone VM's end is not connected
@@ -307,7 +308,10 @@ impl Host for Fake {
         self.w().calls.push(format!("disk {}", s.disk_mib));
         Ok(())
     }
-    fn remember(&self, s: &ZoneSizes) -> Result<(), String> {
+    fn disk_note(&self) -> Option<String> {
+        self.w().disk_note.clone()
+    }
+    fn remember(&self, _: &ZoneSizes, s: &ZoneSizes) -> Result<(), String> {
         self.w().remembered = Some(s.clone());
         Ok(())
     }
@@ -740,6 +744,60 @@ fn a_restart_whose_boot_cannot_be_prepared_is_refused_and_leaves_the_vm_running(
     assert!(gw.lock().unwrap().exited.is_none());
     assert!(all(&svc.status(), VmState::Running));
     assert!(!f.calls().iter().any(|c| c.contains("poweroff")));
+}
+
+/// The folders are synced while the zone VM runs: from the end of `up` to before its poweroff.
+#[test]
+fn folders_are_synced_between_up_and_the_poweroff() {
+    let d = sekimore_vm_sync::testdir::TestDir::new();
+    let config = d.join("config.toml");
+    let paths = crate::config::Paths::from_lookup(|k| match k {
+        "SEKIMORE_VM_HOME" => Some(d.join("state")),
+        "SEKIMORE_VM_CONFIG" => Some(config.clone()),
+        _ => None,
+    })
+    .unwrap();
+    std::fs::create_dir(d.join("state")).unwrap();
+    let host = d.join("shop");
+    std::fs::write(
+        &config,
+        format!(
+            "[projects.shop.folders.work]\nhost = '{}'\n",
+            host.display()
+        ),
+    )
+    .unwrap();
+    let f = Fake::new(|_| {});
+    let calls = f.clone();
+    let open = move || {
+        calls.w().calls.push("sync".into());
+        Err("zone: no connection".into())
+    };
+    let folders = Folders::new(paths, Arc::new(open));
+    let svc = Service::new(f.clone(), fast()).with_folders(folders);
+    assert!(
+        svc.folders().unwrap().folders.is_empty(),
+        "the VMs do not run"
+    );
+    svc.up().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    let state = || svc.status().folders[0].clone();
+    while state().error.is_none() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let s = state();
+    assert_eq!(s.state, sekimore_vm_api::FolderState::Waiting);
+    assert_eq!(s.error.unwrap(), "zone: no connection");
+    svc.restart("gw").unwrap();
+    assert_eq!(svc.status().folders.len(), 1, "it is not the gw VM's");
+    svc.down().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let c = f.calls();
+    let first = |s: &str| c.iter().position(|x| x == s).unwrap();
+    let last = c.iter().rposition(|x| x == "sync").unwrap();
+    assert!(first("start zone") < first("sync"));
+    assert!(last < first("exec zone systemctl poweroff"), "{c:?}");
 }
 
 #[test]

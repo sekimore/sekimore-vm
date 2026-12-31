@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use sekimore_gw_signing::Fingerprint;
 use sekimore_vm_api::Status;
 use sekimore_vm_guest_agent::Config;
 use sekimore_vm_service::runtime::{Api, ApiError};
@@ -39,6 +38,7 @@ impl Api for Vm {
             control: "/nonexistent".into(),
             env: "/nonexistent".into(),
             signing: Some(self.0.clone()),
+            sync: Vec::new(),
         };
         std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));
         Ok(host)
@@ -147,9 +147,11 @@ fn a_zone_gets_signatures_of_git_with_the_one_key_and_nothing_else() {
     let p = Person::new();
     p.gateway();
     let line = ok(p.cmd("ssh-keygen", "agent").args(["-lf", "key.pub"]));
-    let key = Fingerprint::parse(line.split(' ').nth(1).unwrap()).unwrap();
+    let key = line.split(' ').nth(1).unwrap();
+    let settings = p.dir.join("config.toml");
+    std::fs::write(&settings, format!("[git_signing]\nkey = \"{key}\"\n")).unwrap();
     let (vm, agent) = (Vm(p.dir.join("gateway")), p.dir.join("agent"));
-    std::thread::spawn(move || Signing::new(key, Some(agent)).run(&vm));
+    std::thread::spawn(move || Signing::new(settings, Some(agent)).run(&vm));
 
     let public = std::fs::read_to_string(p.dir.join("key.pub")).unwrap();
     std::fs::write(p.dir.join("signers"), format!("me@example {public}")).unwrap();

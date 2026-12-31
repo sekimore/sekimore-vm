@@ -1,5 +1,5 @@
 <#
-exec and shell (enter.*): the guest agent's source for the zone VM's image (image\zone\agent.sh
+exec and shell (enter.*): the guest agent's source for the images of both VMs (image\zone\agent.sh
 builds it there), and the rows. Dot-sourced by accept-gw.ps1, which has the helpers. ASCII only.
 #>
 # Agent-Files: each file of the agent's source, and its place next to the image script

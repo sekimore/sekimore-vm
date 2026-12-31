@@ -101,7 +101,7 @@ pub fn render(st: &Status, verbose: bool) -> String {
                 for (n, c) in [("sandbox", &s.sandbox), ("trusted", &s.trusted)] {
                     let _ = writeln!(out, "  {n} up to {}", container(c));
                 }
-                let _ = writeln!(out, "  /work up to {}", gib(s.work_mib));
+                let _ = writeln!(out, "  /work up to {}", part(s.work_mib));
             }
         }
     }
@@ -126,6 +126,7 @@ pub fn render(st: &Status, verbose: bool) -> String {
             );
         }
     }
+    out.push_str(&crate::folders::render(&st.folders, verbose));
     for n in &st.notes {
         let _ = writeln!(out, "note  {n}");
     }
@@ -138,8 +139,17 @@ fn container(c: &ContainerSizes) -> String {
         gib(c.memory_mib),
         c.cpus,
         c.processes,
-        gib(c.disk_mib)
+        part(c.disk_mib)
     )
+}
+
+/// A part of the disk; 0 is one that is not recorded, until the VM runs and says it.
+fn part(mib: u64) -> String {
+    if mib == 0 {
+        "not known".into()
+    } else {
+        gib(mib)
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +173,7 @@ mod tests {
         let mut z = vm("zone", VmState::Running, Some(2), true, None);
         z.boot = Some("uefi".into());
         let st = Status {
+            folders: vec![],
             daemon: None,
             vms: vec![v, z, vm("off", VmState::Stopped, None, false, None)],
             wires: vec![],
@@ -186,6 +197,7 @@ mod tests {
         v.kernel = Some("6.12.1-cloud-arm64".into());
         v.boot = Some("direct".into());
         let mut st = Status {
+            folders: vec![],
             daemon: None,
             vms: vec![v],
             wires: vec![],
@@ -249,6 +261,7 @@ mod tests {
     #[test]
     fn running_is_one_line_per_vm_and_per_wire() {
         let st = Status {
+            folders: vec![],
             daemon: None,
             vms: vec![
                 vm("gw", VmState::Running, Some(4242), true, None),
@@ -274,6 +287,7 @@ mod tests {
     #[test]
     fn stopped_and_failed() {
         let st = Status {
+            folders: vec![],
             daemon: None,
             vms: vec![
                 vm("gw", VmState::Stopped, None, false, None),
@@ -299,6 +313,7 @@ mod tests {
     #[test]
     fn verbose_adds_the_daemon_paths_and_counters() {
         let st = Status {
+            folders: vec![],
             daemon: Some(sekimore_vm_api::DaemonInfo {
                 pid: 7,
                 version: "0.1.0".into(),
@@ -331,6 +346,7 @@ mod tests {
                 vmm: String::new(),
                 signing: Default::default(),
             }),
+            folders: vec![],
             vms: vec![],
             wires: vec![],
             sizes: None,
