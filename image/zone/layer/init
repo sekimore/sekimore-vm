@@ -42,7 +42,9 @@ fi
 # docker and its plug-ins, found without a PATH of ours; the image's own stay
 own() { [ -e "$2" ] || [ -L "$2" ] || { mkdir -p "${2%/*}" && ln -s "$1" "$2"; }; }
 own $P/bin/docker /usr/local/bin/docker
-for p in docker-buildx docker-compose; do own $P/libexec/cli-plugins/$p /usr/local/lib/docker/cli-plugins/$p; done
+# the last of the folders where docker looks: a plug-in that the image has in any of them comes before the
+# layer's, which may be the older one
+for p in docker-buildx docker-compose; do own $P/libexec/cli-plugins/$p /usr/libexec/docker/cli-plugins/$p; done
 # AppArmor for nested containers: always the layer's, as it would be weaker or missing with what some image
 # has. The image's file stays below the mount
 ours() {
