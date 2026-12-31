@@ -42,6 +42,9 @@
 #   zone.sh unwatch <src>               ends the watch
 #   zone.sh wire <src>                  what a restart must keep: the forwarder's PID and connects,
 #                                       eth0's ifindex, MAC, MTU, address and default route
+#   zone.sh kernel-lines <n>            sandbox's root mounts an overlay that cannot be, <n> times: "journal
+#                                       <the kernel's lines about it>", and what the console takes
+#   zone.sh kernel-crit <word>          a kernel line with <word>, at the level "critical"
 #   zone.sh diag                        for the notes when the containers do not run (many lines)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -62,6 +65,14 @@ case ${1:-} in
     done
     if [ -z "$why" ]; then echo ok; else echo "fail:$why"; fi
     ;;
+  kernel-lines)
+    n() { journalctl -k -b --no-pager -o cat | grep -c overlay; }
+    a=$(n)
+    # shellcheck disable=SC2016 # expanded in the container
+    incus exec sandbox -- sh -c 'mkdir -p /root/sv-o; i=0; while [ $i -lt "$1" ]; do mount -t overlay overlay -o lowerdir=/root/sv-o/none,upperdir=/root/sv-o/u,workdir=/root/sv-o/w /root/sv-o; i=$((i + 1)); done; rmdir /root/sv-o' sh "$2" </dev/null >/dev/null 2>&1
+    sleep 2; echo "journal $(($(n) - a)) printk $(cut -f1 /proc/sys/kernel/printk)"
+    ;;
+  kernel-crit) echo "<2>$2" > /dev/kmsg; sleep 2; echo ok ;;
   push)
     r=
     for c in sandbox trusted; do
