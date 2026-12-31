@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    DaemonInfo, FolderAnswer, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
-    ZoneSizes,
+    Bundles, DaemonInfo, FolderAnswer, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState,
+    VmStatus, ZoneFiles, ZoneSizes,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::{is_newer, Boot};
@@ -93,6 +93,10 @@ pub trait Api: Send + Sync {
     /// Passes one request on to sekimore-gw's API in the running gw VM.
     fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
         Err(ApiError::Failed("gateway: not supported".into()))
+    }
+    /// Brings what the gateway has for each zone's container there, or says why not.
+    fn bundles(&self, _: &Bundles) -> Result<Vec<ZoneFiles>, ApiError> {
+        Err(ApiError::Failed("bundles: not supported".into()))
     }
     /// Has sekimore-gw take its rules over its API, signed by one of these keys.
     fn gateway_keys(&self, _keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
@@ -989,6 +993,10 @@ impl<H: Host> Api for Service<H> {
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
         self.pass_on(call).map_err(ApiError::Failed)
+    }
+
+    fn bundles(&self, b: &Bundles) -> Result<Vec<ZoneFiles>, ApiError> {
+        Ok(self.bundles(b.approved))
     }
 
     fn gateway_keys(&self, keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {

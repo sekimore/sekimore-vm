@@ -23,6 +23,8 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
+use crate::files::{Set, KIND_FILES};
+
 /// How often the guest shows that it is there ([`ToHost::ALIVE`]).
 pub const KEEPALIVE: Duration = Duration::from_secs(1);
 pub const MAGIC: [u8; 4] = *b"SKVM";
@@ -54,6 +56,13 @@ pub const RECORD_MAX: usize = 32 * 1024;
 pub const WINDOW: usize = 256 * 1024;
 /// The longest body of a [`Start`].
 pub const START_MAX: usize = 128 * 1024;
+
+/// Settings for git, as `git -c` hands them to its own children: `'name=value'`, separated by spaces.
+/// All of them hold, and the last one wins.
+pub const GIT_VAR: &str = "GIT_CONFIG_PARAMETERS";
+/// The variables that a gateway may set for all programs of its zone: who writes them and who reads
+/// them take no other. `image/zone/provision.sh` has the list again, for the container's services.
+pub const GATEWAY_VARS: &[&str] = &[GIT_VAR];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
@@ -140,38 +149,36 @@ pub fn valid_term(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
 }
 
-/// What the host asks for on a connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the host asks of the agent.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Ask {
-    Exec(Start),
+    Session(Start),
+    Files(Set),
     Sync,
 }
 
 impl Ask {
     /// The guest's side, after it read [`MAGIC`].
     pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Ask, EnterError> {
-        let (kind, body) = read_ask(r)?;
-        match kind {
-            KIND_EXEC => Start::decode(&body).map(Ask::Exec),
-            KIND_SYNC if body.is_empty() => Ok(Ask::Sync),
+        let mut h = [0u8; 5];
+        r.read_exact(&mut h)?;
+        if h[..4] != PROTOCOL.to_be_bytes() {
+            return Err(EnterError::Malformed("another protocol number"));
+        }
+        match h[4] {
+            KIND_EXEC => Start::read_after_kind(r).map(Ask::Session),
+            KIND_FILES => Set::read_after_kind(r).map(Ask::Files),
+            KIND_SYNC => {
+                let mut n = [0u8; 4];
+                r.read_exact(&mut n)?;
+                match n {
+                    [0, 0, 0, 0] => Ok(Ask::Sync),
+                    _ => Err(EnterError::Malformed("a sync with a body")),
+                }
+            }
             _ => Err(EnterError::Malformed("unknown kind")),
         }
     }
-}
-
-fn read_ask<R: Read>(r: &mut R) -> Result<(u8, Vec<u8>), EnterError> {
-    let mut h = [0u8; 9];
-    r.read_exact(&mut h)?;
-    if h[..4] != PROTOCOL.to_be_bytes() {
-        return Err(EnterError::Malformed("another protocol number"));
-    }
-    let n = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
-    if n > START_MAX {
-        return Err(EnterError::TooLong(n));
-    }
-    let mut b = vec![0u8; n];
-    r.read_exact(&mut b)?;
-    Ok((h[4], b))
 }
 
 const ROOT: u8 = 1;
@@ -219,12 +226,17 @@ impl Start {
         Ok(v)
     }
 
-    /// The guest's side, after it read [`MAGIC`].
-    pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Start, EnterError> {
-        match Ask::read_after_magic(r)? {
-            Ask::Exec(s) => Ok(s),
-            Ask::Sync => Err(EnterError::Malformed("not a session")),
+    /// The guest's side, after it read the kind.
+    fn read_after_kind<R: Read>(r: &mut R) -> Result<Start, EnterError> {
+        let mut n = [0u8; 4];
+        r.read_exact(&mut n)?;
+        let n = u32::from_be_bytes(n) as usize;
+        if n > START_MAX {
+            return Err(EnterError::TooLong(n));
         }
+        let mut b = vec![0u8; n];
+        r.read_exact(&mut b)?;
+        Self::decode(&b)
     }
 
     fn decode(mut b: &[u8]) -> Result<Start, EnterError> {
@@ -429,7 +441,10 @@ mod tests {
 
     fn read_start(b: &[u8]) -> Result<Start, EnterError> {
         assert_eq!(b[..4], MAGIC);
-        Start::read_after_magic(&mut Cursor::new(&b[4..]))
+        match Ask::read_after_magic(&mut Cursor::new(&b[4..]))? {
+            Ask::Session(s) => Ok(s),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

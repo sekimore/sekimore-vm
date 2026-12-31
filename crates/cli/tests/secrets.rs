@@ -60,6 +60,8 @@ impl Api for Vm {
         let cfg = Config {
             incus: "incus".into(),
             control: "/nonexistent".into(),
+            files: "/nonexistent".into(),
+            hook: "/nonexistent".into(),
             signing: None,
             api: Some(self.0.clone()),
             sync: Vec::new(),

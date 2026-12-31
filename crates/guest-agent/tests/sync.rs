@@ -13,6 +13,8 @@ fn ask(command: &[&str]) -> UnixStream {
         incus: "/nonexistent".into(),
         control: "/nonexistent".into(),
         api: None,
+        files: "/nonexistent".into(),
+        hook: "/nonexistent".into(),
         sync: command.iter().map(|s| s.to_string()).collect(),
         signing: None,
     };

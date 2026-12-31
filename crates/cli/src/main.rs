@@ -164,7 +164,7 @@ fn main() -> ExitCode {
 
 /// The approved rules again. What they newly let git sign is said at once, not after a wait that a
 /// person may interrupt; and not into the JSON.
-fn rules_again(paths: &Paths, o: &Opts) -> Result<(), String> {
+fn rules_again(paths: &Paths, o: &Opts) -> Result<Option<String>, String> {
     approve::again(paths, |l| {
         if o.json {
             eprintln!("{l}")
@@ -211,6 +211,7 @@ fn rules_then_wait(
         Ok(None) => (st, Some("the daemon went away".to_string())),
         Err(e) => (st, Some(e)),
     };
+    let rules = approve::files(paths, rules);
     print(&st, Some(&approve::look(paths, Some(&st))), o);
     let mut code = match rules {
         Ok(()) => ExitCode::SUCCESS,

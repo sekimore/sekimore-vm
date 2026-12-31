@@ -4,7 +4,9 @@ builds it there), and the rows. Dot-sourced by accept-gw.ps1, which has the help
 #>
 # Agent-Files: each file of the agent's source, and its place next to the image script
 function Agent-Files {
-  $o = @(@{ From = (Join-Path $Repo 'image\zone\agent.sh'); To = 'agent.sh' })
+  $o = @(@{ From = (Join-Path $Repo 'image\zone\agent.sh'); To = 'agent.sh' },
+    @{ From = (Join-Path $Repo 'image\zone\layer.sh'); To = 'layer.sh' })
+  $o += @(Get-ChildItem -File (Join-Path $Repo 'image\zone\layer') | Sort-Object Name | ForEach-Object { @{ From = $_.FullName; To = "layer/$($_.Name)" } })
   foreach ($c in @('proto', 'guest-agent')) {
     $o += @(Get-ChildItem -File (Join-Path $Repo "crates\$c\src\*.rs") | Sort-Object Name | ForEach-Object { @{ From = $_.FullName; To = "agent/$c/$($_.Name)" } })
   }
@@ -26,7 +28,7 @@ function Push-Agent([string]$sock) {
 # Enter-Rows: crates\cli\tests\live.rs runs the CLI under test against the running VMs, shell in a
 # pseudo console, and prints the rows
 function Enter-Rows {
-  $want = @('exec.sandbox', 'exec.trusted', 'exec.bytes', 'exec.arguments', 'exec.codes', 'exec.root', 'exec.killed', 'way-in', 'shell', 'shell.closed', 'shell.paste', 'ssh.sandbox', 'ssh.trusted', 'ssh.editor', 'ssh.refused', 'ssh.plain', 'ssh.person', 'ssh.removed', 'time')
+  $want = @('exec.sandbox', 'exec.trusted', 'exec.bytes', 'exec.arguments', 'exec.codes', 'exec.root', 'exec.killed', 'way-in', 'shell', 'shell.closed', 'shell.paste', 'ssh.sandbox', 'ssh.trusted', 'variables', 'ssh.editor', 'ssh.refused', 'ssh.plain', 'ssh.person', 'ssh.removed', 'time')
   $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
   $o = 'no cargo.exe to build the test with'
   if ($cargo) {
@@ -34,8 +36,12 @@ function Enter-Rows {
     $env:SEKIMORE_VM_EXE = $SekimoreVm
     # the control of enter.way-in: the VM's own sockets and processes of it
     $env:SVM_VM_SEES = (Ex 'zone' "grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'").Out
+    # enter.variables: the gateway's file for sandbox; without one, one of ours with quotes to lose.
+    # No " in the command: Windows PowerShell 5.1 drops it from a program's arguments
+    $env:SVM_GIT_SUM = "$((Ex 'zone' 'd=/run/sekivm/gateway; f=$d/sandbox.env; [ -e $f ] || { mkdir -p $d; echo R0lUX0NPTkZJR19QQVJBTUVURVJTPSd1c2VyLnN2bW9uZT1hIGInICd1c2VyLnN2bXR3bz0kKGlkKSAieCIgXCBgeWAgIycK | base64 -d > $f; touch /run/svm-env-of-test; }; sed -n s/^GIT_CONFIG_PARAMETERS=//p $f | tr -d ''\012'' | sha256sum | cut -c1-16').Out)".Trim()
     Push-Location $Repo
     try { $r = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture', 'rows') } finally { Pop-Location; $env:SEKIMORE_VM_EXE = $null }
+    $null = Ex 'zone' '[ ! -e /run/svm-env-of-test ] || rm -f /run/sekivm/gateway/sandbox.env /run/svm-env-of-test'
     $o = $r.Out
   }
   $seen = @()

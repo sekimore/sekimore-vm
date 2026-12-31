@@ -527,7 +527,7 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
 zones_rows restarts "$ALLOW" 2700 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
-  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker \
+  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker \
   restart.unconfined restart.no-seccomp restart.no-devices restart.bad-devices restart.frozen restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.root-full restart.root-full.close-in-use
 
@@ -631,6 +631,14 @@ _e1=$(eths "$WA1" "$WB1"); _e2=$(eths "$(zn "wire $SB")" "$(zn "wire $TR")")
 _d="$_e1 -> $_e2"; [ "$_e1" = "$_e2" ] && _d="the same: $_e2"
 [ $_c = 0 ] && [ "$_rd" = ok ] && ok23 "$_h" && ok23 "$_h2" && [[ $_e2 == *'/24 default via '*'/24 default via '* ]] && [ "$_e1" = "$_e2" ]
 row zones.reboot "$(verdict_of $?)" "down and up: containers $_rd, sandbox $_h, trusted $_h2, ${_s}s after up began; eth0 $_d"
+
+# what a container makes the kernel say stays in the VM: its console is a file here
+_f=$VMHOME/log/zone-com1.log; _n=$(wc -c < "$_f" | tr -d ' ')
+_k=$(zn 'kernel-lines 100' 60); _n1=$(wc -c < "$_f" | tr -d ' ')
+_w=sekivm-crit-$$; zn "kernel-crit $_w" >/dev/null
+_j=${_k#journal }; _j=${_j%% *}
+[ "$_n" = "$_n1" ] && [ "${_j:-0}" -ge 100 ] 2>/dev/null && grep -q "$_w" "$_f"
+row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; the zone VM's console file here $_n -> $_n1 bytes; a critical line still gets there: $(grep -c "$_w" "$_f")"
 
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')

@@ -1,5 +1,6 @@
 //! The guest agent of the zone VM: it listens on the control port, which only the host reaches,
-//! and runs sessions in the containers ([`sekimore_vm_proto::enter`]) with `incus exec`. Any other
+//! and runs sessions in the containers ([`sekimore_vm_proto::enter`]) with `incus exec`. It puts the
+//! gateway's files where a container finds them ([`sekimore_vm_proto::files`]). Any other
 //! request goes on to the control channel of the guest provisioning, on a Unix socket.
 //!
 //! For the folder sync it starts that program, as the owner of `/work` and with nothing else in its
@@ -13,6 +14,8 @@
 //! on, never looked into.
 #![cfg(target_os = "linux")]
 
+mod env;
+mod files;
 mod session;
 pub mod sync;
 mod sys;
@@ -34,6 +37,10 @@ pub struct Config {
     pub control: PathBuf,
     /// The command for the guest's half of the folder sync, on stdin and stdout.
     pub sync: Vec<String>,
+    /// Where the containers' files from the gateway are, and `<zone>.env`, its variables ([`env`]).
+    pub files: PathBuf,
+    /// Has a container take them in: `<hook> <zone>`.
+    pub hook: PathBuf,
     /// Where sekimore-gw takes the stream of signatures; none in the zone VM.
     pub signing: Option<PathBuf>,
     /// The API of sekimore-gw; none in the zone VM.
@@ -93,9 +100,19 @@ pub fn serve(mut conn: UnixStream, cfg: &Config) {
                 let _ = conn.set_read_timeout(None);
                 sync::run(&conn, &cfg.sync);
             }
-            Ok(Ask::Exec(start)) => {
+            Ok(Ask::Session(start)) => {
                 let _ = conn.set_read_timeout(None);
                 session::run(&conn, &start, cfg);
+            }
+            Ok(Ask::Files(set)) => {
+                let said = match files::take(&set, cfg) {
+                    Ok(()) => ToHost::Exit(0),
+                    Err(e) => {
+                        eprintln!("sekivm-agent: files for {}: {e}", set.zone.as_str());
+                        ToHost::Failed(e)
+                    }
+                };
+                let _ = said.write(&mut conn);
             }
             Err(e) => {
                 let _ = ToHost::Failed(e.to_string()).write(&mut conn);

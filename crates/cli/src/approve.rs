@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use sekimore_vm_api::{
-    ApprovedSecret, ApprovedSecrets, ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys, Status,
-    VmState, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_SECRETS_APPROVED, PATH_STATUS,
+    ApprovedSecret, ApprovedSecrets, Bundles, ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys,
+    Status, VmState, ZoneFiles, PATH_BUNDLES, PATH_GATEWAY, PATH_GATEWAY_KEYS,
+    PATH_SECRETS_APPROVED, PATH_STATUS,
 };
 use sekimore_vm_approve::key::Key;
 use sekimore_vm_approve::review::{review, safe};
@@ -35,7 +36,8 @@ impl Rest<'_> {
         body: &impl Serialize,
     ) -> Result<T, String> {
         let b = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-        // the daemon gives each of its steps in the gw VM 90s
+        // the daemon gives each of its steps in the gw VM 90s; the files take two of them and 120s for a
+        // container, for both zones at once
         let (code, b) = daemon::request(self.0, "POST", path, &b, Duration::from_secs(400))
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
@@ -291,15 +293,17 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
             short(&version)
         )
     })?;
-    named.map_err(|e| {
+    let named = named.map_err(|e| {
         format!(
             "approved {} and in force, but without its secrets: {e}",
             short(&version)
         )
-    })?;
+    });
     print!("{}", render(&look(paths, None)));
+    // in force, whatever comes of these
+    let files = both(named, bring(paths, true));
     println!("withdraw it: sekimore-vm approve {project} --withdraw");
-    Ok(true)
+    files.map(|()| true)
 }
 
 /// The answer of a person at a terminal, or exactly this version, whole: the digits shown are not
@@ -361,21 +365,44 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
             )
         }
     };
-    let (named, closed) = no_secrets_and(paths, || {
-        // a gateway that does not run has forgotten its rules
-        match gw_state(paths)? {
-            VmState::Stopped => Ok(()),
-            _ => close(&Rest(paths), &zones()),
-        }
-    });
-    match (closed, named.map_err(not_told)) {
-        (Ok(()), Ok(())) => {
+    let (named, (closed, files)) = no_secrets_and(paths, || {
+        let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30));
+        let runs = |name: &str| {
+            let mut vms = st.iter().flatten().flat_map(|s| &s.vms);
+            vms.any(|v| v.name == name && v.state != VmState::Stopped)
+        };
+        let closed = match &st {
+            Err(e) => Err(e.clone()),
+            Ok(_) if runs("gw") => close(&Rest(paths), &zones()),
+            // it has forgotten its rules
+            Ok(_) => Ok(()),
+        };
+        if closed.is_ok() {
             println!("{done}: both zones are closed");
-            Ok(true)
         }
-        (Ok(()), Err(n)) => Err(format!("{done} and closed, but {n}")),
-        (Err(e), Ok(())) => Err(format!("{done}, but not closed: {e}")),
-        (Err(e), Err(n)) => Err(format!("{done}, but not closed: {e}. And {n}")),
+        // whatever the gateway says to it, the containers no longer trust it. Those that do not run
+        // now hear of it from the next `up`
+        let files = if st.is_err() || runs("zone") {
+            bring(paths, false)
+        } else {
+            Ok(())
+        };
+        (closed, files)
+    });
+    let mut bad = Vec::new();
+    if let Err(e) = closed {
+        bad.push(format!("{done}, but not closed: {e}"));
+    }
+    if let Err(n) = named.map_err(not_told) {
+        bad.push(match bad.is_empty() {
+            true => format!("{done} and closed, but {n}"),
+            false => n,
+        });
+    }
+    bad.extend(files.err());
+    match bad.is_empty() {
+        true => Ok(true),
+        false => Err(bad.join(". And ")),
     }
 }
 
@@ -414,10 +441,7 @@ fn name_secrets(paths: &Paths, a: &Approval, config: &[u8]) -> Result<(), String
 
 /// Closes the zones while the daemon is told to give no secrets any more: neither waits for the
 /// other, as the daemon's answer can depend on the gw VM. First what came of the secrets.
-fn no_secrets_and(
-    paths: &Paths,
-    close: impl FnOnce() -> Result<(), String>,
-) -> (Result<(), String>, Result<(), String>) {
+fn no_secrets_and<T>(paths: &Paths, close: impl FnOnce() -> T) -> (Result<(), String>, T) {
     std::thread::scope(|t| {
         let named = t.spawn(|| match daemon::running(paths) {
             true => send_secrets(paths, &ApprovedSecrets::default()),
@@ -437,11 +461,12 @@ fn send_secrets(paths: &Paths, s: &ApprovedSecrets) -> Result<(), String> {
     r.map(|_| ()).map_err(|e| format!("secrets: {e}"))
 }
 
-fn gw_state(paths: &Paths) -> Result<VmState, String> {
-    let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30))?;
-    Ok(st
-        .and_then(|s| s.vms.into_iter().find(|v| v.name == "gw"))
-        .map_or(VmState::Stopped, |v| v.state))
+/// Neither error hides the other.
+fn both(a: Result<(), String>, b: Result<(), String>) -> Result<(), String> {
+    match (a, b) {
+        (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+        (a, b) => a.and(b),
+    }
 }
 
 /// What is in force before the question, and whether that is what is approved.
@@ -698,12 +723,13 @@ pub fn signing(st: &mut Status, r: &Rules) {
 
 /// After the gw VM started: the approved version again, and nothing else. The person is not
 /// asked, the key signs. `say` gets at once what is to be said when this let git sign, or with
-/// another key: it counts as told from here on, also when this fails.
-pub fn again(paths: &Paths, say: impl Fn(&str)) -> Result<(), String> {
+/// another key: it counts as told from here on, also when this fails. In force, but not all is well:
+/// `Ok` with what is not.
+pub fn again(paths: &Paths, say: impl Fn(&str)) -> Result<Option<String>, String> {
     let store = open_store(paths)?;
     let _lock = store.lock().map_err(|e| e.to_string())?;
     let Some(a) = current(&store)? else {
-        return close_leftovers(paths, &store);
+        return close_leftovers(paths, &store).map(|()| None);
     };
     let not = |e: String| format!("the approved rules were not put in force: {e}");
     let config = store
@@ -762,7 +788,45 @@ pub fn again(paths: &Paths, say: impl Fn(&str)) -> Result<(), String> {
     if let Some(s) = signs {
         say(&s);
     }
-    named.map_err(|e| format!("the approved rules are in force, but without their secrets: {e}"))
+    let without = |e| format!("the approved rules are in force, but without their secrets: {e}");
+    Ok(named.err().map(without))
+}
+
+/// What the containers get from the gateway: brought there again, as each start of the gateway and
+/// each approval can change it. `rules`: how [`again`] ended. With nothing approved they are left
+/// with none of it, also when the gateway does not answer or a withdrawal did not reach them.
+pub fn files(paths: &Paths, rules: Result<Option<String>, String>) -> Result<(), String> {
+    let in_force = rules.is_ok();
+    let rules = rules.and_then(|but| but.map_or(Ok(()), Err));
+    match open_store(paths).and_then(|s| current(&s)) {
+        Ok(None) => both(rules, bring(paths, false)),
+        Ok(Some(_)) if in_force => both(rules, bring(paths, true)),
+        Ok(Some(_)) => rules,
+        Err(e) => rules.and(Err(e)),
+    }
+}
+
+fn bring(paths: &Paths, approved: bool) -> Result<(), String> {
+    let not = |e: String| {
+        let what = if approved {
+            "not every container uses the gateway's files of now"
+        } else {
+            "nothing is approved, but the gateway's files are not out of every container"
+        };
+        format!("{what}: {e}. Run up again")
+    };
+    let all: Vec<ZoneFiles> = Rest(paths)
+        .post(PATH_BUNDLES, &Bundles { approved })
+        .map_err(not)?;
+    let bad: Vec<String> = all
+        .iter()
+        .filter_map(|z| Some(format!("{}: {}", z.zone, safe(z.error.as_ref()?))))
+        .collect();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(not(bad.join("; ")))
+    }
 }
 
 /// Nothing is approved: rules that a failed withdrawal left in the gateway go.

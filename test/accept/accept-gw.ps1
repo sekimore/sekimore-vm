@@ -131,6 +131,11 @@ function Ctr([string]$name) {
 function Oneline([string]$s) { return ($s -replace "`r?`n", ', ') }
 # Zones-Rows: guest\zones-check.sh in the zone VM as a unit (it takes minutes), polled; its rows as
 # zones.<step>. $expect: the rows it must print; one that is missing is a FAIL.
+# Com-Size: a file's size while another process writes it: the folder's entry may be behind
+function Com-Size([string]$path) {
+  try { $s = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)) } catch { return -1 }
+  try { return $s.Length } finally { $s.Dispose() }
+}
 function Zones-Rows([string]$what, [string]$argv, [string[]]$expect, [int]$timeout) {
   $f = "/run/sekivm-zones-$what.txt"
   $s = Ex 'zone' "rm -f $f; systemd-run --quiet --collect --unit=sekivm-zones-$what -p StandardOutput=file:$f -p StandardError=file:$f.err bash $Guest/zones-check.sh $what $argv" 20
@@ -577,7 +582,7 @@ try {
     'sandbox.work', 'trusted.work', 'work.owner', 'escape.suid-in-work', 'work.remount', 'escape.mknod', 'escape.work-mount', 'work.git', 'work.nested-root-files',
     'escape.pids', 'escape.hog', 'vm.memory', 'sandbox.apt-sources', 'trusted.apt-sources',
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'work.grow.interrupted', 'vm.disk') 2400
-  Zones-Rows 'restarts' $AllowHost @('work.size', 'restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.reboot', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec', 'escape.devices', 'escape.devices.console', 'escape.devices.both', 'escape.devices.docker', 'container.docker',
+  Zones-Rows 'restarts' $AllowHost @('work.size', 'restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.reboot', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec', 'container.new', 'container.back', 'container.layer', 'container.layer.link', 'container.cut', 'container.home-blocked', 'container.devices', 'container.setuid', 'escape.devices', 'escape.devices.console', 'escape.devices.both', 'escape.devices.docker', 'container.docker',
     'restart.unconfined', 'restart.no-seccomp', 'restart.no-devices', 'restart.bad-devices', 'restart.frozen', 'restart.no-profile', 'restart.unconfined.forwarder', 'restart.unconfined.boot', 'restart.profile-gone',
     'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.root-full', 'restart.root-full.close-in-use') 2700
 
@@ -680,6 +685,14 @@ try {
   $e2 = ((Kv $wa2 'eth0') -replace '^\d+ ', '') + '; ' + ((Kv $wb2 'eth0') -replace '^\d+ ', '')
   $ok = $r.Code -eq 0 -and $rd -eq 'ok' -and $h -match '^ok [23]\d\d' -and $h2 -match '^ok [23]\d\d' -and $e2 -match '/24 default via .*/24 default via ' -and $e1 -eq $e2
   Row 'zones.reboot' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up: containers $rd, sandbox $h, trusted $h2, ${secs}s after up began; eth0 $(if ($e1 -eq $e2) { "the same: $e2" } else { "$e1 -> $e2" })"
+
+  # what a container makes the kernel say stays in the VM: its console is a file here
+  $f = Join-Path $VmHome 'log\zone-com1.log'
+  $n0 = Com-Size $f; $k = Zn 'kernel-lines 100' 60; $n1 = Com-Size $f
+  $word = "sekivm-crit-$PID"; $null = Zn "kernel-crit $word"
+  $crit = @(Select-String -SimpleMatch -Pattern $word -Path $f -ErrorAction SilentlyContinue).Count
+  $ok = $n0 -gt 0 -and $n0 -eq $n1 -and $k -match '^journal (\d+) ' -and [int]$Matches[1] -ge 100 -and $crit -gt 0
+  Row 'zones.console' $(if ($ok) { 'PASS' } else { 'FAIL' }) "100 mounts that fail in sandbox: $k; the zone VM's console file here $n0 -> $n1 bytes; a critical line still gets there: $crit"
 
   # --- down ------------------------------------------------------------------------------------------------
   Enter-Open

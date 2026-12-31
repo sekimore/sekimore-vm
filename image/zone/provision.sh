@@ -15,6 +15,13 @@
 #   - everything a container needs at start is its config, not set at run time: the hooks that make
 #     its wire's eth0 with address and default route (raw.lxc), and /etc/resolv.conf in its root
 #     before its first start, so its dockerd starts with the gateway as DNS
+#   - /home and /var/lib/docker are volumes of their own: a new container in its place (ct-make.sh, from
+#     any image; used from the next start, ct-start.sh) has them again
+#   - a container made from another Linux gets an init and docker of ours from the app layer
+#     (layer.sh next to this, with its files in layer/), mounted at /opt/sekimore: ro,nosuid,nodev
+#   - the files of its gateway (certificate, git settings, the program sekimore), the same way at
+#     /opt/sekimore/gateway: a folder of the VM's memory, one for each container, which the guest agent
+#     fills when the host hands them over; gateway-in.sh has the container use them
 #   - no device of this VM: a container's cgroup may open the standard ones only (raw.lxc), whatever node
 #     gets into its root or a mount; without that limit it does not start (wire-ct.sh)
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
@@ -69,7 +76,7 @@ for c in $CONTAINERS; do
   echo "CT=${c%%:*}" >> "/etc/sekivm/wire-$w.env"
 done
 
-pkgs="incus-base mmdebstrap btrfs-progs apparmor jq curl ca-certificates rustc"
+pkgs="incus-base mmdebstrap patchelf btrfs-progs apparmor jq curl ca-certificates rustc"
 ok=
 for i in 1 2 3 4 5; do
   # shellcheck disable=SC2086 # a list of packages
@@ -120,6 +127,29 @@ t_incus=$(date +%s)
 img=/var/lib/sekivm-image
 rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
+# the gateway's variables for the container's services: systemd asks this at its start and at each
+# daemon-reload. NAME=value on each line, never run; systemd takes quotes and $ apart, so each value
+# is quoted. No file, as after each boot of the VM until the host hands it over: no variables
+cat > "$img/gateway-env" <<'EOF'
+#!/bin/sh
+# As the guest agent does it for exec, shell and ssh (crates/guest-agent/src/env.rs): these names and
+# no others, and one wrong line leaves out all
+names="GIT_CONFIG_PARAMETERS"
+f=/opt/sekimore/gateway/env
+[ -r "$f" ] || exit 0
+no() { echo "sekimore: without the gateway's variables: $1" >&2; exit 0; }
+[ "$(wc -c < "$f")" -le 16384 ] || no "too large"
+[ "$(tr -d '\000' < "$f" | wc -c)" = "$(wc -c < "$f")" ] || no "a NUL"
+LC_ALL=C awk -v names="$names" 'BEGIN { split(names, a, " "); for (i in a) ok[a[i]] = 1 }
+{
+  i = index($0, "="); name = substr($0, 1, i - 1); value = substr($0, i + 1)
+  if (!(name in ok) || (name in seen) || length(value) > 4096 || value ~ /[[:cntrl:]]/) exit bad = 1
+  seen[name] = 1
+  gsub(/[\\"`$]/, "\\\\&", value)
+  out = out name "=\"" value "\"\n"
+}
+END { if (bad) exit 1; printf "%s", out }' "$f" || no "a line that is not for it to set"
+EOF
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
   --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,openssh-client,docker.io,docker-cli,apparmor,python3,busybox-static,openssh-server \
@@ -127,6 +157,7 @@ mmdebstrap --variant=minbase \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
+  --customize-hook="install -D -m 0755 '$img/gateway-env' \"\$1/etc/systemd/system-environment-generators/50-sekimore-gateway\"" \
   --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; mkdir -p "$1/etc/systemd/system-generators"; ln -s /dev/null "$1/etc/systemd/system-generators/systemd-ssh-generator"; ln -s /dev/null "$1/etc/tmpfiles.d/systemd-nologin.conf"; rm -f "$1"/etc/ssh/ssh_host_*' \
   --customize-hook='for n in trixie trixie-security trixie-updates; do chroot "$1" apt-cache policy | grep -q ",n=$n," || { echo "no $n among the package sources"; exit 1; }; done' \
   trixie "$img/rootfs.tar" \
@@ -141,6 +172,35 @@ size=$(du -m "$img/rootfs.tar" | cut -f1)
 incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias "$IMG" >/dev/null || fail "incus image import"
 rm -rf "$img"
 t_image=$(date +%s)
+
+layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
+log "$layer"
+# the containers get it from /srv/layer, whose options they keep: Incus takes no nodev for a folder, and a
+# device file on the VM's disk would open in them. Not mounted, it is empty and such a container does not start
+mkdir -p /srv/layer
+cat > /etc/systemd/system/srv-layer.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the app layer without setuid or device files (the containers' /opt/sekimore)
+Before=incus.service
+
+[Mount]
+What=/opt/sekimore
+Where=/srv/layer
+Type=none
+Options=bind,ro,nosuid,nodev
+
+[Install]
+WantedBy=local-fs.target
+EOF
+systemctl daemon-reload
+systemctl enable --now srv-layer.mount >/dev/null 2>&1 || fail "srv-layer.mount: $(systemctl status srv-layer.mount --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+case ,$(findmnt -no OPTIONS /srv/layer), in *,ro,*nosuid,*nodev,*) ;; *) fail "/srv/layer is not ro,nosuid,nodev: $(findmnt -no OPTIONS /srv/layer)" ;; esac
+t_layer=$(date +%s)
+
+# the VM's console is a file on the host, and a container can make the kernel print as much as it likes
+# (failed mounts, out of memory). Only what is worse than an error goes there; the journal has it all
+echo 'kernel.printk = 3 4 1 7' > /etc/sysctl.d/99-sekivm-console.conf
+sysctl -q -p /etc/sysctl.d/99-sekivm-console.conf || fail "kernel.printk"
 
 # /work: an ext4 in a loop file. -m 0: no blocks set aside for uid 0
 mkdir -p /srv/work /var/lib/sekivm-vm-canary
@@ -165,6 +225,90 @@ systemctl enable --now srv-work.mount >/dev/null 2>&1 || fail "srv-work.mount: $
 case ,$(findmnt -no OPTIONS /srv/work), in *,nosuid,*nodev,*|*,nodev,*nosuid,*) ;; *) fail "/srv/work is not nosuid,nodev: $(findmnt -no OPTIONS /srv/work)" ;; esac
 rmdir /srv/work/lost+found 2>/dev/null
 chown 1000:1000 /srv/work
+
+# the gateway's files. In memory, so that a boot begins without old ones; a filesystem of its own, as
+# /run is noexec and one of the files is a program. Room for two sets of 16 MiB for each container
+cat > /etc/systemd/system/run-sekivm-gateway.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the gateway's files for the containers (their /opt/sekimore/gateway)
+Before=incus.service sekivm-agent.service
+
+[Mount]
+What=tmpfs
+Where=/run/sekivm/gateway
+Type=tmpfs
+Options=nosuid,nodev,mode=0755,size=72m
+
+[Install]
+WantedBy=local-fs.target
+EOF
+# and the same again, read-only: what the containers get. Not by readonly=true: Incus then mounts it
+# without nosuid and nodev
+cat > /etc/systemd/system/run-sekivm-given.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the gateway's files as the containers get them, read-only
+RequiresMountsFor=/run/sekivm/gateway
+Before=incus.service sekivm-agent.service
+
+[Mount]
+What=/run/sekivm/gateway
+Where=/run/sekivm/given
+Type=none
+Options=bind,ro,nosuid,nodev
+
+[Install]
+WantedBy=local-fs.target
+EOF
+systemctl daemon-reload
+for m in gateway given; do
+  systemctl enable --now "run-sekivm-$m.mount" >/dev/null 2>&1 || fail "run-sekivm-$m.mount: $(systemctl status "run-sekivm-$m.mount" --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+done
+o=,$(findmnt -no OPTIONS /run/sekivm/given),
+for m in ro nosuid nodev; do case $o in *",$m,"*) ;; *) fail "/run/sekivm/given is not $m: $o" ;; esac; done
+cat > /usr/local/lib/sekivm/gateway-in.sh <<'EOF'
+#!/bin/bash
+# gateway-in.sh <container>: has the container use what is in its /opt/sekimore/gateway now: the
+# certificate is trusted (ca.sh of the app layer, which also takes the one before out), git reads
+# its settings, and sekimore is a command. The guest agent runs it after each new set, ct-start.sh for
+# a container that was made since. Nothing to do for one that is stopped.
+# It runs programs of the container, as the container's root: whoever calls it sets it a time.
+c=$1
+is=$(timeout 20 incus list "^$c\$" -c s -f csv </dev/null 2>/dev/null) || { echo "Incus does not say whether it runs"; exit 1; }
+case $is in RUNNING) ;; STOPPED) exit 0 ;; *) echo "it is ${is:-not there}"; exit 1 ;; esac
+if incus config device get "$c" app source </dev/null >/dev/null 2>&1; then sh='/opt/sekimore/libexec/busybox sh'; else sh=sh; fi
+# shellcheck disable=SC2016 # expanded in the container
+in='
+g=/opt/sekimore/gateway to=/usr/local/bin/sekimore
+bb=/opt/sekimore/libexec/busybox; [ -x $bb ] || bb=busybox
+# its start makes /run new, and in one with the app layer trusts the certificate too
+if [ $bb = busybox ]; then systemctl is-system-running --wait >/dev/null 2>&1
+else n=0; until [ -e /run/sekimore/ca.crt ] || [ $n -ge 30 ]; do n=$((n + 1)); $bb sleep 1; done; fi
+r=0
+$bb sh -c "$1" ca.sh || { echo "the certificates it trusts are not as they should be"; r=1; }
+# git passes over a file that is not there, so the line can stay
+if command -v git >/dev/null; then
+  git config --system --get-all include.path 2>/dev/null | $bb grep -qxF $g/gitconfig || git config --system --add include.path $g/gitconfig
+else
+  $bb grep -qsF $g/gitconfig /etc/gitconfig || printf "[include]\n\tpath = %s\n" $g/gitconfig >> /etc/gitconfig
+fi || { echo "git does not have its settings"; r=1; }
+# what somebody had there is kept beside it, and comes back
+is=$($bb readlink $to)
+there() { [ -e $1 ] || [ -L $1 ]; }
+if [ -e $g/sekimore ]; then
+  [ "$is" = $g/sekimore ] || { $bb mkdir -p ${to%/*} && { ! there $to || { ! there $to.own && $bb mv $to $to.own; }; } && $bb ln -s $g/sekimore $to; }
+else
+  # in one step, so that it is not lost on the way. The second for a folder, which cannot take the place of a link
+  if [ "$is" = $g/sekimore ] || ! there $to; then
+    if there $to.own; then $bb mv $to.own $to 2>/dev/null || { $bb rm -f $to && $bb mv $to.own $to; }; else $bb rm -f $to; fi
+  fi
+fi || { echo "$to is not the program of the gateway"; r=1; }
+# services that start from now on get the variables of today (env, by a generator of the image)
+[ $bb != busybox ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }
+exit $r'
+# shellcheck disable=SC2086 # $sh is one word or two
+exec incus exec "$c" --cwd / -- $sh -c "$in" gateway-in "$(cat /opt/sekimore/ca.sh)" </dev/null 2>&1
+EOF
+chmod 0755 /usr/local/lib/sekivm/gateway-in.sh
 
 printf 'RESERVE_MIB=%s\nSPARE_MIB=%s\nWORK_MIB=%s\n' "$RESERVE_MIB" "$SPARE_MIB" "$WORK_MIB" > /etc/sekivm/disk.env
 cat > /usr/local/lib/sekivm/disk-room.sh <<'EOF'
@@ -249,39 +393,6 @@ start_log() {
   } >> /var/log/sekivm-zone-image.log
 }
 started() { [ "$(incus list "$1" -c s -f csv 2>/dev/null)" = RUNNING ]; }
-
-for c in $CONTAINERS; do
-  IFS=: read -r name w n <<EOF
-$c
-EOF
-  incus delete -f "$name" >/dev/null 2>&1
-  # nesting: docker inside; the mknod / setxattr interception: what docker's overlay2 and image
-  # unpacking need
-  incus init "$IMG" "$name" -s "$name" -c security.nesting=true \
-    -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
-    -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false -c boot.host_shutdown_timeout=25 \
-    -c raw.apparmor="$VSOCK_AA" -c limits.memory="$CT_MEM" -c limits.cpu="$CT_CPUS" -c limits.processes="$CT_PROCS" \
-    >/tmp/sekivm-init.err 2>&1 || fail "incus init $name: $(tail -n 1 /tmp/sekivm-init.err | cut -c1-160)"
-  incus config device set "$name" root size="$CT_DISK" >/dev/null 2>/tmp/sekivm-quota.err \
-    || fail "root size $CT_DISK for $name: $(tail -n 1 /tmp/sekivm-quota.err | cut -c1-160)"
-  incus config device add "$name" work disk source=/srv/work path=/work shift=true >/dev/null || fail "adding /work to $name"
-  # its DNS, before anything in it starts: the gateway on its wire
-  printf 'nameserver 10.100.%s.1\n' "$n" > /tmp/sekivm-resolv
-  incus file push --mode 0644 /tmp/sekivm-resolv "$name/etc/resolv.conf" >/dev/null || fail "resolv.conf into $name"
-  echo "$name" > /tmp/sekivm-name
-  incus file push --mode 0644 /tmp/sekivm-name "$name/etc/sekivm-container" >/dev/null || fail "/etc/sekivm-container into $name"
-  incus file push --mode 0644 /tmp/sekivm-name "$name/etc/hostname" >/dev/null || fail "/etc/hostname into $name"
-done
-
-# Incus's seccomp policy for these containers, from a first start of one without raw.seccomp (and
-# without its wire); then the vsock rule on both. Fixed from here on: a later Incus with another
-# policy needs a new image
-first=sandbox
-incus start "$first" </dev/null 2>/tmp/sekivm-start.err || { start_log "$first"; fail "first start of $first: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
-head -n 1 "/var/lib/incus/security/seccomp/$first" 2>/dev/null | grep -qx 2 || fail "no generated seccomp policy of $first (/var/lib/incus/security/seccomp/$first)"
-{ cat "/var/lib/incus/security/seccomp/$first"; echo "$VSOCK_DENY"; } > /var/lib/sekivm/zone-seccomp
-incus stop -f "$first" </dev/null
-for c in $CONTAINERS; do incus config set "${c%%:*}" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)" </dev/null || fail "raw.seccomp on ${c%%:*}"; done
 
 # what any process in a container, nested ones too, may open. LXC sets it on the container's cgroup, above
 # what the container can write, before its first process; the hook (wire-ct.sh) refuses the start when it
@@ -409,6 +520,209 @@ ExecStart=
 ExecStart=/usr/local/lib/sekivm/wire-fwd.sh %i
 EOF
 
+cat > /usr/local/lib/sekivm/ct-make.sh <<'EOF'
+#!/bin/bash
+# ct-make.sh <container> <image>: makes the container from an Incus image of this VM, as
+# <container>-next. The one in use runs on: ct-start.sh takes the new one at the container's next start.
+# ct-make.sh --layer <container> <image>: for an image that is not ours: with the app layer
+# (/opt/sekimore, layer.sh), whose init runs instead of the image's.
+# ct-make.sh --policy <container> <image>: prints the seccomp policy Incus makes for such a container.
+# What confines a container is its config, set here and never taken from the image: whatever the
+# image holds, the restrictions are the same.
+# /home and /var/lib/docker are volumes of their own in the container's pool, so they are there again
+# in the next container; what was put elsewhere in its root is not. On disk they hold the ids as the
+# container sees them (security.shifted), as /work does: each container has its own uid range.
+set -eu
+policy= layer=
+case $1 in --policy) policy=1; shift ;; --layer) layer=1; shift ;; esac
+c=$1 img=$2 new=$1-next
+. "/etc/sekivm/ct-$c.env"
+fail() { echo "ERROR: $*" >&2; exit 1; }
+quiet() { local o; o=$("$@" </dev/null 2>&1) || fail "$(echo "$o" | grep -m 1 . | cut -c1-300)"; }
+mkdir -p /run/sekivm
+exec 9> "/run/sekivm/ct-$c.lock"; flock -n 9 || fail "$c is being made or started already"
+[ -z "$policy" ] || new=$c-policy
+all=$(incus list -c n -f csv </dev/null) || fail "Incus does not answer"
+! grep -qx "$new" <<<"$all" || quiet incus delete -f "$new"
+trap 'incus delete -f "$new" </dev/null >/dev/null 2>&1' EXIT
+# nesting: docker inside; the mknod / setxattr interception: what docker's overlay2 and image
+# unpacking need
+quiet incus init "$img" "$new" -s "$c" -c security.nesting=true \
+  -c security.syscalls.intercept.mknod=true -c security.syscalls.intercept.setxattr=true \
+  -c security.idmap.isolated=true -c security.guestapi=false -c boot.autostart=false -c boot.host_shutdown_timeout=25 \
+  -c raw.apparmor="$APPARMOR" -c limits.memory="$MEM" -c limits.cpu="$CPUS" -c limits.processes="$PROCS"
+if [ -n "$policy" ]; then
+  quiet incus start "$new"
+  f=/var/lib/incus/security/seccomp/$new
+  [ "$(head -n 1 "$f" 2>/dev/null)" = 2 ] || fail "no generated seccomp policy ($f)"
+  cat "$f"; exit
+fi
+[ -s /var/lib/sekivm/zone-seccomp ] || fail "no /var/lib/sekivm/zone-seccomp"
+quiet incus config device set "$new" root size="$DISK"
+# a device node of the image would be a real one in the container: Incus unpacks as this VM's root. None
+# is kept (a container's /dev is made when it starts); devices.lxc is the second guard, for one that gets
+# in all the same
+root=/var/lib/incus/storage-pools/$c/containers/$new/rootfs
+[ -d "$root" ] && [ ! -L "$root" ] || fail "no root for $new"
+quiet find "$root" '(' -type b -o -type c ')' -delete
+quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
+init=
+if [ -n "$layer" ]; then
+  # no readonly=true: Incus would mount it again with that alone, without nosuid,nodev
+  quiet incus config device add "$new" app disk source=/srv/layer path=/opt/sekimore
+  init='lxc.init.cmd = /opt/sekimore/init'
+fi
+mkdir -p "/run/sekivm/gateway/$c"
+quiet incus config device add "$new" gateway disk source="/run/sekivm/given/$c" path=/opt/sekimore/gateway
+vols=$(incus storage volume list "$c" type=custom -c n -f csv </dev/null) || fail "Incus does not list the volumes of $c"
+for v in home:/home docker:/var/lib/docker; do
+  if ! grep -qx "${v%%:*}" <<<"$vols"; then
+    quiet incus storage volume create "$c" "${v%%:*}" security.shifted=true
+    chmod 0755 "/var/lib/incus/storage-pools/$c/custom/default_${v%%:*}"
+  fi
+  quiet incus config device add "$new" "${v%%:*}" disk pool="$c" source="${v%%:*}" path="${v#*:}"
+done
+# its DNS, before anything in it starts: the gateway on its wire
+t=$(mktemp -d); trap 'rm -r "${t:?}"; incus delete -f "$new" </dev/null >/dev/null 2>&1' EXIT
+echo "nameserver $GW" > "$t/resolv.conf"; echo "$c" > "$t/hostname"
+for f in resolv.conf:/etc/resolv.conf hostname:/etc/hostname hostname:/etc/sekivm-container; do
+  # a link in the image would lead elsewhere (/run, often): the file itself has to be there
+  incus file delete "$new${f#*:}" </dev/null >/dev/null 2>&1 || :
+  quiet incus file push -p --mode 0644 "$t/${f%%:*}" "$new${f#*:}"
+done
+quiet incus config set "$new" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)"
+quiet incus config set "$new" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s %s %s\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n%s\n%s\n' "$WIRE" "$ADDR" "$GW" "$WIRE" "$(cat /etc/sekivm/devices.lxc)" "$init")"
+# last: one that was only half made is never taken
+quiet incus config set "$new" user.sekivm.made=true
+trap 'rm -r "${t:?}"' EXIT
+echo "$new is made from $img; $c uses it from its next start on (ct-start.sh $c, or a boot of the VM)"
+EOF
+cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
+#!/bin/bash
+# ct-start.sh <container>: starts it when it does not run; with a new one made by ct-make.sh waiting,
+# that one. The one before is kept as <container>-old until the new one has started, confined, and its
+# init has lived for 5 s; then the new one is marked good. Otherwise the new one is deleted and the one
+# before starts again: exit 3.
+# The names and the mark tell how far a run got, so one that was cut off anywhere is finished first by
+# the next: with an unmarked <container>, <container>-old is the last good one; with a marked one, a
+# leftover. So the one that is kept when a new one takes over has always passed.
+set -u
+c=$1 say=
+fail() { echo "ERROR: $*" >&2; exit 1; }
+run() { local o; o=$("$@" </dev/null 2>&1) || { say=$(echo "$o" | grep -m 1 . | cut -c1-300); return 1; }; }
+has() { grep -qx "$1" <<<"$all"; }
+look() { all=$(incus list -c n -f csv </dev/null) || fail "Incus does not answer"; }
+running() { [ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ]; }
+good() { [ "$(incus config get "$c" user.sekivm.good </dev/null 2>/dev/null)" = true ]; }
+# on_trial: there is a last good one to go back to
+on_trial() { has "$c-old" && ! good; }
+drop_old() { run incus delete -f "$c-old" || echo "$c-old is not deleted: $say" >&2; look; }
+mkdir -p /run/sekivm
+exec 9> "/run/sekivm/ct-$c.lock"; flock 9
+mkdir -p "/run/sekivm/gateway/$c"
+look
+# homes: what the image has in /home and the volume has not. Only here, where no container uses the
+# volume: a link put there meanwhile would lead this copy out of it. What does not work leaves that home
+# out, until the next start: the volume is the container's, which could stop its replacement otherwise
+homes() {
+  local from=/var/lib/incus/storage-pools/$c/containers/$c/rootfs/home to=/var/lib/incus/storage-pools/$c/custom/default_home f n t r=0
+  [ "$(incus config get "$c" user.sekivm.homes </dev/null)" != true ] || return 0
+  if [ -d "$from" ] && [ ! -L "$from" ]; then
+    rm -rf "${to:?}"/.sekivm-new.* 2>/dev/null
+    while IFS= read -r -d '' f; do
+      n=${f##*/}; { [ ! -e "$to/$n" ] && [ ! -L "$to/$n" ]; } || continue
+      { t=$(mktemp -d "$to/.sekivm-new.XXXXXXXX" 2>&1) || { say=$t t=; false; }; } && run cp -a --reflink=auto "$f" "$t/new" && run find "$t/new" '(' -type b -o -type c ')' -delete && run mv -T "$t/new" "$to/$n" \
+        || { r=1; echo "/home/$n of the new $c is left out: $say" >&2; }
+      [ -z "$t" ] || rm -rf "${t:?}"
+    done < <(find "$from" -mindepth 1 -maxdepth 1 -print0)
+  fi
+  [ $r != 0 ] || run incus config set "$c" user.sekivm.homes=true || echo "$say" >&2
+}
+pid() { incus list "^$c\$" -c p -f csv </dev/null; }
+up() {
+  local p
+  running || { homes; run incus start "$c" || return 1; }
+  run /usr/local/lib/sekivm/confined.sh "$c" || return 1
+  if on_trial; then
+    p=$(pid); sleep 5
+    [ "${p:-0}" -gt 0 ] && [ "$(pid)" = "$p" ] || { say="its init ended within 5 s"; return 1; }
+  fi
+  good || run incus config set "$c" user.sekivm.good=true || { say="it is not marked good: $say"; return 1; }
+}
+# a container made since the gateway's files came does not use them yet. After a boot there are none
+# until the host hands them over
+files_in() {
+  [ -L "/run/sekivm/gateway/$c/.now" ] || return 0
+  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || echo "$c runs, but not with its gateway's files: ${say:-not done after 90 s}" >&2
+}
+next() { has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; }
+# settle: starts <container> and checks it; one on trial that fails gives way to the one before
+settle() {
+  local trial='' why
+  ! on_trial || trial=1
+  if up; then
+    files_in
+    if [ -n "$trial" ]; then drop_old; echo "$c is the new one"; else echo "$c runs"; fi
+    return 0
+  fi
+  [ -n "$trial" ] || fail "$c: $say"
+  # not the new one's fault: both stay, and the next start tries it again
+  [ "$(systemctl is-system-running 2>/dev/null)" != stopping ] || fail "this VM shuts down, the new $c is not tried to the end"
+  why=$say
+  { run incus delete -f "$c" && run incus rename "$c-old" "$c"; } || fail "the new $c does not start ($why), and the one before is not back: $say"
+  look
+  up || fail "the new $c does not start ($why), nor does the one before: $say"
+  files_in
+  echo "ERROR: the new $c does not start, the one before runs again: $why" >&2
+  return 3
+}
+
+if has "$c" && has "$c-old" && good; then drop_old; fi
+was=; ! running || was=1
+if [ -n "$was" ] && ! on_trial; then echo "$c runs already; a new one waits until it is stopped"; exit 0; fi
+if has "$c" && on_trial; then
+  settle; r=$?
+  { [ -z "$was" ] && next; } || exit $r
+  run incus stop "$c" --timeout 30 || run incus stop -f "$c" || fail "$say"
+fi
+if next; then
+  # a leftover that cannot be deleted: no name for the good one to wait under
+  if has "$c" && has "$c-old"; then echo "the new $c is not taken: $c-old is in the way" >&2
+  elif has "$c"; then run incus rename "$c" "$c-old" || echo "the new $c is not taken: $say" >&2; fi
+  look
+  has "$c" || run incus rename "$c-next" "$c" || echo "the new $c is not taken: $say" >&2
+  look
+fi
+if ! has "$c" && has "$c-old"; then run incus rename "$c-old" "$c" || fail "$say"; look; fi
+settle
+EOF
+chmod 0755 /usr/local/lib/sekivm/ct-make.sh /usr/local/lib/sekivm/ct-start.sh
+
+for c in $CONTAINERS; do
+  IFS=: read -r name w n <<EOF
+$c
+EOF
+  cat > "/etc/sekivm/ct-$name.env" <<EOF
+WIRE=$w
+ADDR=10.100.$n.2/24
+GW=10.100.$n.1
+MEM=$CT_MEM
+CPUS=$CT_CPUS
+PROCS=$CT_PROCS
+DISK=$CT_DISK
+APPARMOR='$VSOCK_AA'
+EOF
+done
+# Incus's seccomp policy for these containers, from a start of one without raw.seccomp (and without its
+# wire); then the vsock rule on it. Fixed from here on: a later Incus with another policy needs a new image
+{ /usr/local/lib/sekivm/ct-make.sh --policy sandbox "$IMG" && echo "$VSOCK_DENY"; } > /var/lib/sekivm/zone-seccomp 2>/tmp/sekivm-ct.err \
+  || { cat /tmp/sekivm-ct.err; fail "the seccomp policy: $(tail -n 1 /tmp/sekivm-ct.err)"; }
+for c in $CONTAINERS; do
+  name=${c%%:*}
+  for x in "$name" "$name-old"; do incus delete -f "$x" >/dev/null 2>&1; done
+  /usr/local/lib/sekivm/ct-make.sh "$name" "$IMG" 2>/tmp/sekivm-ct.err || fail "making $name: $(tail -n 1 /tmp/sekivm-ct.err)"
+done
+
 # each container once with everything but the cable (no forwarder in this boot): the image proves
 # here that the container starts with the vsock rules and the idmapped /work, gets its
 # wire with address and route from its config, and runs dockerd
@@ -418,9 +732,7 @@ for c in $CONTAINERS; do
 $c
 EOF
   mac=$(sed -n 's/^MAC=//p' "/etc/sekivm/wire-$w.env"); mtu=$(sed -n 's/^MTU=//p' "/etc/sekivm/wire-$w.env")
-  incus config set "$name" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s 10.100.%s.2/24 10.100.%s.1\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n%s\n' "$w" "$n" "$n" "$w" "$(cat /etc/sekivm/devices.lxc)")" \
-    >/tmp/sekivm-nic.err 2>&1 || fail "raw.lxc (the wire's hooks) on $name: $(tail -n 1 /tmp/sekivm-nic.err | cut -c1-160)"
-  incus start "$name" </dev/null 2>/tmp/sekivm-start.err || { start_log "$name"; fail "$name did not start with the vsock rules: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
+  /usr/local/lib/sekivm/ct-start.sh "$name" </dev/null 2>/tmp/sekivm-start.err || { start_log "$name"; fail "$name did not start with the vsock rules: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
   ok=
   for _ in $(seq 60); do incus exec "$name" -- true >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
   [ -n "$ok" ] || { start_log "$name"; fail "incus exec $name does not answer"; }
@@ -470,14 +782,15 @@ cat > /etc/systemd/system/sekivm-zones.service <<'EOF'
 Description=sekimore-vm: the zone's containers
 Wants=incus.service
 Requires=srv-work.mount
-After=incus.service srv-work.mount
+After=incus.service srv-work.mount srv-layer.mount
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/incus admin waitready --timeout 60
-ExecStart=-/usr/bin/incus start sandbox
-ExecStart=-/usr/bin/incus start trusted
+# with a new container that was made meanwhile, or the one before when that one does not start
+ExecStart=-/usr/local/lib/sekivm/ct-start.sh sandbox
+ExecStart=-/usr/local/lib/sekivm/ct-start.sh trusted
 # fails when one does not run, or not confined (that one is stopped)
 ExecStart=/bin/sh -c 'r=0; for c in sandbox trusted; do /usr/local/lib/sekivm/confined.sh $$c || r=1; done; exit $$r'
 
@@ -491,5 +804,5 @@ v=$(systemd-analyze verify sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep
 
 apt-get -q clean
 sync
-echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s ($fetched), incus $((t_incus - t_apt))s, image $((t_image - t_incus))s ($(head -n 1 /tmp/sekivm-debs) MB of packages, installed after $(($(tail -n 1 /tmp/sekivm-debs) - t_incus))s), total $(($(date +%s) - t0))s;$checks" > "$out"
+echo "ok incus $(incus version 2>/dev/null | awk '/Server version/ { print $3 }'), disk:$room; image $IMG ${size} MB ($(uname -m)); apt $((t_apt - t0))s ($fetched), incus $((t_incus - t_apt))s, layer $((t_layer - t_image))s, image $((t_image - t_incus))s ($(head -n 1 /tmp/sekivm-debs) MB of packages, installed after $(($(tail -n 1 /tmp/sekivm-debs) - t_incus))s), total $(($(date +%s) - t0))s;$checks" > "$out"
 log "$(cat "$out")"

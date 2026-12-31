@@ -4,10 +4,14 @@
 
 use std::time::Duration;
 
-use sekimore_vm_api::{GatewayAnswer, GatewayCall, GatewayKeys, VmState};
+use sekimore_vm_api::{GatewayAnswer, GatewayCall, GatewayKeys, VmState, ZoneFiles};
+use sekimore_vm_proto::enter::Zone;
+use sekimore_vm_proto::files::Set;
 
 use super::Service;
-use crate::host::Host;
+use crate::bundle;
+use crate::host::{Host, EXEC_OUTPUT_MAX};
+use crate::term::one_line;
 
 /// The gateway's start while the VM boots, and its slowest answer.
 const TIMEOUT: Duration = Duration::from_secs(90);
@@ -60,6 +64,10 @@ fn quoted(v: &serde_json::Value) -> String {
 impl<H: Host> Service<H> {
     /// Runs `script` in the gw VM; its output.
     fn in_gw(&self, script: &str) -> Result<String, String> {
+        self.in_gw_long(script, EXEC_OUTPUT_MAX)
+    }
+
+    fn in_gw_long(&self, script: &str, max: usize) -> Result<String, String> {
         let running = self
             .lock()
             .vms
@@ -68,7 +76,7 @@ impl<H: Host> Service<H> {
         if !running {
             return Err("the gw VM does not run: run up".into());
         }
-        match self.host.exec("gw", script, TIMEOUT) {
+        match self.host.exec_long("gw", script, TIMEOUT, max) {
             Ok((out, 0)) => Ok(out),
             Ok((_, NO_GATEWAY)) => Err("no sekimore-gw in the gw VM".into()),
             Ok((out, code)) => Err(format!(
@@ -80,6 +88,62 @@ impl<H: Host> Service<H> {
     }
 
     pub(super) fn pass_on(&self, c: &GatewayCall) -> Result<GatewayAnswer, String> {
+        let (code, body) = self.ask(c, EXEC_OUTPUT_MAX)?;
+        let body = serde_json::from_str(&body)
+            .map_err(|e| format!("the gateway answered {code}, not JSON: {e}"))?;
+        Ok(GatewayAnswer { code, body })
+    }
+
+    /// For each zone what its container gets from the gateway, from there to the container. Both at
+    /// once: one that is slow must not add its time to the other's.
+    pub(super) fn bundles(&self, approved: bool) -> Vec<ZoneFiles> {
+        let one = |zone: Zone| {
+            let set = if approved {
+                self.bundle(zone)?
+            } else {
+                // the gateway is not asked: it could have been taken over
+                bundle::none(zone)
+            };
+            let guest = self.host.open("zone")?;
+            bundle::hand_over(guest, &set)?;
+            Ok(set.files.len())
+        };
+        std::thread::scope(|s| {
+            Zone::ALL
+                .map(|zone| (zone, s.spawn(move || one(zone))))
+                .into_iter()
+                .map(|(zone, t)| {
+                    let r: Result<usize, String> = t
+                        .join()
+                        .unwrap_or_else(|_| Err("a fault of the daemon".into()));
+                    ZoneFiles {
+                        zone: zone.as_str().into(),
+                        files: *r.as_ref().unwrap_or(&0),
+                        error: r.err(),
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn bundle(&self, zone: Zone) -> Result<Set, String> {
+        let c = GatewayCall {
+            method: "GET".into(),
+            path: format!("/v1/tenants/{}/bundle", zone.as_str()),
+            body: None,
+        };
+        match self.ask(&c, bundle::ANSWER_MAX)? {
+            (200, b) => {
+                bundle::read(zone, b.as_bytes()).map_err(|e| format!("the gateway's files: {e}"))
+            }
+            // no rules for it: what it had from before goes
+            (404 | 409, _) => Ok(bundle::none(zone)),
+            (code, b) => Err(format!("the gateway answered {code}: {}", one_line(&b))),
+        }
+    }
+
+    /// The code and the body of the gateway's answer, which has at most `max` bytes.
+    fn ask(&self, c: &GatewayCall, max: usize) -> Result<(u16, String), String> {
         if !matches!(c.method.as_str(), "GET" | "PUT" | "POST" | "DELETE") || !valid_path(&c.path) {
             return Err("not a request to the gateway's API".into());
         }
@@ -99,18 +163,16 @@ impl<H: Host> Service<H> {
             }
             data = format!(" -H 'Content-Type: application/json' --data-binary @{dir}/body");
         }
-        let out = self.in_gw(&format!(
+        let out = self.in_gw_long(&format!(
             "r=0\ncurl -sS -m 60 --unix-socket /run/sekimore-gw/api.sock -X {}{data} -o {dir}/answer -w '%{{http_code}}\\n' http://localhost{} 2>&1 || r=$?\n[ $r != 0 ] || cat {dir}/answer\nrm -rf {dir}\nexit $r\n",
             c.method, c.path
-        ))?;
+        ), max)?;
         let (code, body) = out.split_once('\n').unwrap_or((&out, ""));
         let code = code
             .trim()
             .parse()
             .map_err(|_| "no answer from the gateway".to_string())?;
-        let body = serde_json::from_str(body)
-            .map_err(|e| format!("the gateway answered {code}, not JSON: {e}"))?;
-        Ok(GatewayAnswer { code, body })
+        Ok((code, body.into()))
     }
 
     /// Writes gateway.yml: managed, these keys. It stays on the gw VM's disk, so the next boot

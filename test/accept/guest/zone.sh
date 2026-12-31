@@ -40,8 +40,16 @@
 #                                       starts to fail and "up <epoch>" when it passes again, each time
 #   zone.sh reach <src>                 what the watch wrote
 #   zone.sh unwatch <src>               ends the watch
+#   zone.sh files                       of each container: "<name> <id of its gateway's certificate> <pid
+#                                       of its init> ok" when it uses its gateway's files, and only its
+#                                       own; "<name> none" without any; else "<name> not: <what is wrong>"
+#   zone.sh ca-breaks                   sandbox's update-ca-certificates does nothing and says that all
+#   zone.sh ca-mends                    is well; and it is the real one again
 #   zone.sh wire <src>                  what a restart must keep: the forwarder's PID and connects,
 #                                       eth0's ifindex, MAC, MTU, address and default route
+#   zone.sh kernel-lines <n>            sandbox's root mounts an overlay that cannot be, <n> times: "journal
+#                                       <the kernel's lines about it>", and what the console takes
+#   zone.sh kernel-crit <word>          a kernel line with <word>, at the level "critical"
 #   zone.sh diag                        for the notes when the containers do not run (many lines)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -62,6 +70,14 @@ case ${1:-} in
     done
     if [ -z "$why" ]; then echo ok; else echo "fail:$why"; fi
     ;;
+  kernel-lines)
+    n() { journalctl -k -b --no-pager -o cat | grep -c overlay; }
+    a=$(n)
+    # shellcheck disable=SC2016 # expanded in the container
+    incus exec sandbox -- sh -c 'mkdir -p /root/sv-o; i=0; while [ $i -lt "$1" ]; do mount -t overlay overlay -o lowerdir=/root/sv-o/none,upperdir=/root/sv-o/u,workdir=/root/sv-o/w /root/sv-o; i=$((i + 1)); done; rmdir /root/sv-o' sh "$2" </dev/null >/dev/null 2>&1
+    sleep 2; echo "journal $(($(n) - a)) printk $(cut -f1 /proc/sys/kernel/printk)"
+    ;;
+  kernel-crit) echo "<2>$2" > /dev/kmsg; sleep 2; echo ok ;;
   push)
     r=
     for c in sandbox trusted; do
@@ -207,6 +223,48 @@ while True: b.append(b"x" * (16 << 20))' </dev/null > "/run/sekivm-full-$c" 2>&1
     ;;
   reach)
     incus exec "$(ct "$2")" -- cat /run/sekivm-reach 2>/dev/null
+    ;;
+  files)
+    for c in sandbox trusted; do
+      # shellcheck disable=SC2016 # expanded in the container
+      l=$(timeout -k 5 60 incus exec "$c" -- sh -c '
+        g=/opt/sekimore/gateway; bad=
+        no() { bad="$bad $*;"; }
+        cn() { sed -n "s/^subject=.*CN *= *\(sekimore-gw.*\)/\1/p"; }
+        # those of a gateway that the one file has, by name
+        ours=$(openssl crl2pkcs7 -nocrl -certfile /etc/ssl/certs/ca-certificates.crt | openssl pkcs7 -print_certs -noout | cn)
+        cmd=$(readlink /usr/local/bin/sekimore)
+        if [ -z "$(ls "$g")" ]; then
+          [ -z "$ours" ] || no "still trusts $ours"; [ -z "$cmd" ] || no "still has the command"
+          echo "none$bad"; exit
+        fi
+        for f in ca.crt gitconfig sekimore services.json; do [ -s $g/$f ] || no "no $f"; done
+        # a device file would open wherever the mount lets it
+        o=$(sed -n "s|^[^/]*/[^ ]* $g \([^ ]*\) .*|\1|p" /proc/self/mountinfo)
+        for f in ro nosuid nodev; do case ",$o," in *",$f,"*) ;; *) no "mounted ${o:-not at all}, without $f" ;; esac; done
+        its=$(openssl x509 -noout -subject -in $g/ca.crt 2>/dev/null | cn)
+        [ -n "$ours" ] && [ "$ours" = "$its" ] || no "trusts ${ours:-none}, not $its alone"
+        openssl verify -no-CAfile -CApath /etc/ssl/certs $g/ca.crt >/dev/null 2>&1 || no "not found in /etc/ssl/certs"
+        [ "$(git config --system --get-all include.path)" = $g/gitconfig ] || no "git includes $(git config --system --get-all include.path)"
+        v=$(sekimore --version 2>&1) || no "sekimore: $v"
+        ! touch $g/new 2>/dev/null && ! rm $g/ca.crt 2>/dev/null || no "it can write there"
+        mount -o remount,bind,rw $g 2>/dev/null; ! touch $g/new 2>/dev/null || no "it can write there after a remount"
+        echo "$(md5sum < $g/ca.crt | cut -c1-8)$bad"' </dev/null 2>&1 | one)
+      id=$(md5sum 2>/dev/null < "/run/sekivm/gateway/$c/ca.crt" | cut -c1-8)
+      case $l in
+        none) echo "$c none" ;;
+        "$id") echo "$c $id $(incus list "^$c\$" -c p -f csv </dev/null) ok" ;;
+        *) echo "$c not: ${l:-no answer} (the VM has '$id' for it)" ;;
+      esac
+    done
+    ;;
+  ca-breaks)
+    # shellcheck disable=SC2016 # expanded in the container
+    incus exec sandbox -- sh -c 'u=/usr/sbin/update-ca-certificates; [ -e $u.real ] || mv $u $u.real; printf "#!/bin/sh\nexit 0\n" > $u; chmod 755 $u && echo ok' </dev/null 2>&1 | one
+    ;;
+  ca-mends)
+    # shellcheck disable=SC2016 # expanded in the container
+    incus exec sandbox -- sh -c 'u=/usr/sbin/update-ca-certificates; [ ! -e $u.real ] || mv $u.real $u; echo ok' </dev/null 2>&1 | one
     ;;
   wire)
     c=$(ct "$2"); w=$(wire_of "$c")
