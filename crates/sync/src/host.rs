@@ -131,6 +131,9 @@ pub struct Question {
     /// is not known.
     #[serde(default)]
     pub new_in_vm: bool,
+    /// The same for the host's folder.
+    #[serde(default)]
+    pub new_on_host: bool,
     /// The record of what both sides had could not be read.
     #[serde(default)]
     pub record_lost: bool,
@@ -444,6 +447,27 @@ impl Drop for Locked {
     }
 }
 
+/// Which folder it is, wherever it is moved. The number alone is not enough: a file system may give
+/// that of a deleted folder to the next one. Not every one knows when a folder was made: then its
+/// place counts. Not the disk's number, which a restart of the host can change.
+fn identity(id: u64, born: Option<SystemTime>, folder: &Path) -> String {
+    let born = born.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    match born.map(|t| t.as_nanos()).filter(|t| *t > 0) {
+        Some(t) => format!("{id} born {t}"),
+        None => format!("{id} at {}", folder.display()),
+    }
+}
+
+/// But for what is never synced.
+fn is_empty(folder: &Path, exclude: &Exclude) -> io::Result<bool> {
+    for e in std::fs::read_dir(folder)? {
+        if !exclude.name(&e?.file_name().to_string_lossy()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn inside(a: &Path, b: &Path) -> bool {
     let f = |p: &Path| crate::names::fold(&p.to_string_lossy());
     Path::new(&f(a)).starts_with(f(b))
@@ -463,7 +487,7 @@ impl Folder {
             ));
         }
         let lock = Locked(lock);
-        let (base, base_lost) = Base::open(&state.join("base"))?;
+        let (mut base, base_lost) = Base::open(&state.join("base"))?;
         if !folder.exists() {
             // only a folder that never held anything is made: a missing one may be a disk that is
             // not there, and an empty one in its place would mean "all deleted"
@@ -487,13 +511,29 @@ impl Folder {
         tree.exec = opts.exec;
         tree.history.max = opts.history_max;
         tree.history.prune(HISTORY_DAYS);
+        let born = folder.metadata()?.created().ok();
+        let (id, at) = (
+            identity(tree.id()?, born, &folder),
+            folder.to_string_lossy(),
+        );
+        let exclude = Exclude::new(&opts.exclude);
+        // likely where its disk was mounted: the files are not to go there
+        if base.is_replaced_by(&id, &at) && is_empty(&folder, &exclude)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "the folder {at} is empty and another one than before: bring the one before back, or put a file into this one to begin anew"
+                ),
+            ));
+        }
+        base.of_host(&id, &at)?;
         let window = std::fs::read(state.join("window"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
         let handle = Handle::default();
         handle.lock().patience = opts.timeout / 4;
         Ok(Folder {
-            exclude: Exclude::new(&opts.exclude),
+            exclude,
             folder,
             state,
             opts,
@@ -1401,7 +1441,8 @@ impl Folder {
             lately: self.window.host.len() + self.window.vm.len(),
             deleted: hits.iter().filter(|a| a.new.is_none()).count(),
             conflicts: hits.iter().filter(|a| a.conflict).count(),
-            new_in_vm: unknown && !self.base.lost,
+            new_in_vm: unknown && !self.base.lost && !self.base.moved,
+            new_on_host: unknown && self.base.moved,
             record_lost: unknown && self.base.lost,
             all_gone,
             history_full,
@@ -2037,6 +2078,20 @@ mod tests {
     fn key(c: &str) -> Key {
         // as a file here is found that nobody made executable
         Key::File(Sha::of(c.as_bytes()), false)
+    }
+
+    #[test]
+    fn a_folder_is_known_by_its_birth_or_else_by_its_place() {
+        let at = |s| Some(UNIX_EPOCH + Duration::from_nanos(s));
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        assert_eq!(identity(7, at(5), a), identity(7, at(5), b));
+        assert_ne!(identity(7, at(5), a), identity(7, at(6), a));
+        assert_ne!(identity(7, at(5), a), identity(8, at(5), a));
+        // not known, or a file system that says 0
+        for no in [None, at(0)] {
+            assert_eq!(identity(7, no, a), identity(7, no, a));
+            assert_ne!(identity(7, no, a), identity(7, no, b));
+        }
     }
 
     /// `f` is "old" on both sides, and "new" in the VM; the record says that "new" was about to get
