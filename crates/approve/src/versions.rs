@@ -4,7 +4,9 @@
 //!
 //! What a zone reaches is a set of host and port: a domain entry is its pattern at 80 and 443, an
 //! entry of `allow_tcp` its host and port, a host at a private address each of its ports with its
-//! range. The person's settings do not count: what changes is the project's file.
+//! range. A name `trusted.remove` takes out of a wildcard that stays is kept as a cut: it closes
+//! when it comes and opens when it goes. The person's settings do not count, nor forges' repositories,
+//! secrets or signing: what is counted is the hosts the project's file opens.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +25,8 @@ struct Reach {
     port: u16,
     /// Of a host at a private address.
     range: Option<String>,
+    /// Taken out of a wildcard that stays: `trusted.remove: [a.x.example]` under `.x.example`.
+    cut: bool,
 }
 
 type Reaches = BTreeSet<Reach>;
@@ -84,9 +88,12 @@ fn reach(config: &[u8], caller_keys: &[String], trusted: bool) -> Option<Reaches
     };
     let base = names(&p.allow_domains.iter().collect::<Vec<_>>())?;
     let mut web: Vec<Pattern> = base.patterns().to_vec();
+    let mut cuts: Vec<Pattern> = Vec::new();
     if trusted {
         let remove = names(&p.trusted.remove.iter().collect::<Vec<_>>())?;
         web.retain(|w| !remove.patterns().iter().any(|r| r.covers(w)));
+        cuts = remove.patterns().to_vec();
+        cuts.retain(|r| web.iter().any(|w| w.meets(r)));
         let added: Vec<&String> = p
             .trusted
             .add
@@ -96,17 +103,24 @@ fn reach(config: &[u8], caller_keys: &[String], trusted: bool) -> Option<Reaches
                 Added::Private(_) => None,
             })
             .collect();
-        web.extend(names(&added)?.patterns().iter().cloned());
+        let added = names(&added)?;
+        cuts.retain(|r| !added.patterns().iter().any(|a| a.covers(r)));
+        web.extend(added.patterns().iter().cloned());
     }
     // a name the rules close after all, as a forge's other host was cut away
     web.retain(|w| !matches!(w, Pattern::Exact(n) if !set.allows_public_name(n)));
     let mut out = Reaches::new();
-    for w in web {
+    let both = web
+        .iter()
+        .map(|w| (w, false))
+        .chain(cuts.iter().map(|c| (c, true)));
+    for (w, cut) in both {
         for port in [80, 443] {
             out.insert(Reach {
                 host: w.to_string(),
                 port,
                 range: None,
+                cut,
             });
         }
     }
@@ -115,6 +129,7 @@ fn reach(config: &[u8], caller_keys: &[String], trusted: bool) -> Option<Reaches
             host: host.clone(),
             port: *port,
             range: None,
+            cut: false,
         });
     }
     for e in set.private() {
@@ -124,28 +139,42 @@ fn reach(config: &[u8], caller_keys: &[String], trusted: bool) -> Option<Reaches
                 host: e.host().into(),
                 port: *port,
                 range: Some(format!("{net}/{prefix}")),
+                cut: false,
             });
         }
     }
     Some(out)
 }
 
-/// What `new` changes against `old`; with no `old`, all of it opens.
+/// What `new` changes against `old`; with no `old`, all of it opens. A cut that comes closes, and
+/// one that goes opens, where the other side opens the names around it.
 fn diff(old: Option<&Reaches>, new: &Reaches, zone: &str) -> Vec<Item> {
     let empty = Reaches::new();
     let old = old.unwrap_or(&empty);
-    let item = |op, r: &Reach| Item {
+    let around = |side: &Reaches, cut: &Reach| {
+        let Ok(c) = Pattern::parse(&cut.host) else {
+            return false;
+        };
+        let web = side.iter().filter(|r| !r.cut && r.range.is_none());
+        web.filter_map(|r| Pattern::parse(&r.host).ok())
+            .any(|w| w.meets(&c))
+    };
+    let item = |op: &'static str, r: &Reach| Item {
         op,
         host: r.host.clone(),
         port: r.port,
         zone: zone.into(),
         range: r.range.clone(),
     };
-    let mut out: Vec<Item> = new
-        .difference(old)
-        .map(|r| item("+", r))
-        .chain(old.difference(new).map(|r| item("-", r)))
-        .collect();
+    let came = new.difference(old).filter_map(|r| match r.cut {
+        false => Some(item("+", r)),
+        true => around(old, r).then(|| item("-", r)),
+    });
+    let went = old.difference(new).filter_map(|r| match r.cut {
+        false => Some(item("-", r)),
+        true => around(new, r).then(|| item("+", r)),
+    });
+    let mut out: Vec<Item> = came.chain(went).collect();
     out.sort_by(|a, b| (&a.host, a.port, &a.range, a.op).cmp(&(&b.host, b.port, &b.range, b.op)));
     out
 }
@@ -350,5 +379,24 @@ mod tests {
             ]
         );
         assert_eq!(items(none, c, false).len(), 4);
+    }
+
+    #[test]
+    fn a_name_taken_out_of_a_wildcard_opens_when_it_goes_and_closes_when_it_comes() {
+        let cut =
+            "allow_domains: [.x.example]\ntrusted:\n  remove: [a.x.example, \"*.y.x.example\"]\n";
+        let whole = "allow_domains: [.x.example]\n";
+        let ports = |op: &str, h: &str| [format!("{op} {h} 80"), format!("{op} {h} 443")];
+        let opened = [ports("+", "*.y.x.example"), ports("+", "a.x.example")].concat();
+        assert_eq!(items(cut, whole, true), opened);
+        let closed = [ports("-", "*.y.x.example"), ports("-", "a.x.example")].concat();
+        assert_eq!(items(whole, cut, true), closed);
+        assert!(items(cut, whole, false).is_empty());
+        // added back in the same difference: nothing is taken out
+        let back = "allow_domains: [.x.example]\ntrusted:\n  add: [.a.x.example]\n  remove: [a.x.example]\n";
+        assert_eq!(items(whole, back, true), ports("+", ".a.x.example"));
+        // the first version cuts nothing out of what was before it
+        let first = reach(cut.as_bytes(), &[], true).unwrap();
+        assert!(diff(None, &first, "z").iter().all(|i| i.op == "+"));
     }
 }

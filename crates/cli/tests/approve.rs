@@ -62,6 +62,8 @@ struct World {
     ended_by_force: bool,
     /// The daemon does not say which VMs run.
     status_unread: bool,
+    /// The daemon says the gw VM is stopped.
+    gw_stopped: bool,
     zone_stopped: bool,
     /// It does not know the form of the answer that is asked for.
     old_gateway: bool,
@@ -179,6 +181,9 @@ impl World {
                 if path != "/v1/status" && self.ended_by_force {
                     gw["error"] = "before that: stopped by force".into();
                 }
+                if self.gw_stopped {
+                    gw["state"] = "stopped".into();
+                }
                 let mut zone = vm("zone");
                 if self.zone_stopped {
                     zone["state"] = "stopped".into();
@@ -277,6 +282,7 @@ impl Host {
             gw_gone: false,
             ended_by_force: false,
             status_unread: false,
+            gw_stopped: false,
             zone_stopped: false,
             old_gateway: false,
             old: false,
@@ -1640,17 +1646,22 @@ fn versions(h: &Host) -> (Value, String) {
     (v["rules"]["versions"].clone(), text)
 }
 
-fn is_rfc3339_now(t: &Value) {
-    let t = t.as_str().unwrap();
-    let b = t.as_bytes();
-    assert!(t.len() == 20 && t.ends_with('Z') && b[10] == b'T', "{t}");
-    let now = std::process::Command::new("date")
-        .args(["-u", "+%Y-%m-%dT%H:%M"])
-        .output()
-        .unwrap();
-    let now = String::from_utf8(now.stdout).unwrap();
-    // the minute may have turned
-    assert_eq!(t[..13], now[..13], "{t} {now}");
+/// When the `n`th approval of the history was made, as `status` has to give it.
+fn approved_at(h: &Host, n: usize) -> String {
+    let history = std::fs::read_to_string(h.dir.join("approvals/history.jsonl")).unwrap();
+    let line = history
+        .lines()
+        .filter(|l| l.contains("\"approved\""))
+        .nth(n);
+    let at: Value = serde_json::from_str(line.unwrap()).unwrap();
+    sekimore_vm_approve::versions::rfc3339(at["at_unix"].as_u64().unwrap())
+}
+
+/// What is to be in force, by `current.json`.
+fn current_at(h: &Host) -> String {
+    let c = std::fs::read(h.dir.join("approvals/current.json")).unwrap();
+    let c: Value = serde_json::from_slice(&c).unwrap();
+    sekimore_vm_approve::versions::rfc3339(c["at_unix"].as_u64().unwrap())
 }
 
 #[test]
@@ -1676,7 +1687,7 @@ fn status_tells_when_the_version_was_approved_and_what_it_opens() {
     for (z, opens) in v.as_array().unwrap().iter().zip([1, 2]) {
         let a = &z["approved"];
         assert!(a["version"].as_str().unwrap().starts_with(&id), "{a}");
-        is_rfc3339_now(&a["approved_at"]);
+        assert_eq!(a["approved_at"], current_at(&h), "{a}");
         assert_eq!(
             (&a["opens"], &a["closes"]),
             (&json!(opens), &json!(0)),
@@ -1695,6 +1706,14 @@ fn status_tells_when_the_version_was_approved_and_what_it_opens() {
     // not without -v
     let (_, text, _) = h.run(&["status"]);
     assert!(!text.contains(" approved "), "{text}");
+    // the gateway is not asked: told also when it does not run
+    h.world.lock().unwrap().gw_stopped = true;
+    let (w, text) = versions(&h);
+    assert_eq!(w, v);
+    assert!(
+        text.contains(&format!("rules sandbox  approved {id} {at} ")),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1740,7 +1759,8 @@ fn status_gives_the_waiting_change_host_by_host() {
         let e = z["earlier"].as_array().unwrap();
         assert_eq!(e.len(), 1, "{z}");
         assert!(e[0]["version"].as_str().unwrap().starts_with(&id));
-        is_rfc3339_now(&e[0]["approved_at"]);
+        assert_eq!(e[0]["approved_at"], approved_at(&h, 0), "{z}");
+        assert_eq!(z["approved"]["approved_at"], current_at(&h), "{z}");
     }
     assert!(
         text.contains(&format!("rules sandbox  earlier  {id} ")),
