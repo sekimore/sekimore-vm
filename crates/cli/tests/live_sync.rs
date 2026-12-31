@@ -20,6 +20,7 @@ use sekimore_vm_api::{FolderState, FolderStatus, Status};
 mod terminal;
 use terminal::program;
 
+const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 const KEY: &str = "accept.folders.work";
 /// Everything of this test in /work.
 const TOP: &str = "sync-accept";
@@ -54,7 +55,19 @@ fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) -> Result<f32, Stri
     let t = Instant::now();
     while !f() {
         if t.elapsed() > Duration::from_secs(secs) {
-            return Err(format!("{what}: not within {secs} s; {:?}", status()));
+            // not where the folder is: the summary is public
+            let now = status().map(|f| {
+                f.map(|f| {
+                    (
+                        f.state,
+                        f.pending,
+                        f.error,
+                        f.conflict_count,
+                        f.skipped_count,
+                    )
+                })
+            });
+            return Err(format!("{what}: not within {secs} s; {now:?}"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -77,11 +90,90 @@ fn check(ok: bool, d: String) -> Res {
     }
 }
 
+/// `text` without the person's home, whose last part is their name. The kit masks it as well, but
+/// only as it is written: not with the backslashes that `{:?}` and JSON double, nor with `/`.
+fn hide(text: &str, home: &str) -> String {
+    let sep = ['\\', '/'];
+    let parts: Vec<String> = home
+        .split(sep)
+        .filter(|p| !p.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let end = |t: &str| -> Option<usize> {
+        let mut rest = t;
+        for (i, p) in parts.iter().enumerate() {
+            if i > 0 {
+                let after = rest.trim_start_matches(sep);
+                if after.len() == rest.len() {
+                    return None;
+                }
+                rest = after;
+            }
+            let n: usize = rest
+                .chars()
+                .take(p.chars().count())
+                .map(char::len_utf8)
+                .sum();
+            if rest[..n].to_lowercase() != *p {
+                return None;
+            }
+            rest = &rest[n..];
+        }
+        Some(t.len() - rest.len())
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        match end(rest).filter(|n| *n > 0) {
+            Some(n) => {
+                out.push_str("<home>");
+                rest = &rest[n..];
+            }
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_row_does_not_name_the_person() {
+    let home = r"C:\Users\Ann Müller";
+    let error = format!(r"{home}\x: no");
+    let json = serde_json::to_string(&error).unwrap();
+    for t in [
+        error.clone(),
+        json.clone(),
+        format!("{error:?}"),
+        format!("{:?}", Err::<(), _>(json)),
+        r"\\?\c:\users\ann müller\x".into(),
+        "ln: 'C:/Users/Ann Müller/x'".into(),
+    ] {
+        let h = hide(&t, home);
+        assert!(
+            h.contains("<home>") && !h.to_lowercase().contains("ann"),
+            "{h}"
+        );
+    }
+    assert_eq!(
+        hide("/home/ann/x, /home/bob", "/home/ann"),
+        "/<home>/x, /home/bob"
+    );
+    for t in ["", "C:", r"C:\Users", "CUsersAnn Müller", "è 1"] {
+        assert_eq!(hide(t, home), t);
+    }
+    assert_eq!(hide("a/b", ""), "a/b");
+}
+
 fn row(step: &str, r: Res) -> bool {
     let (word, d) = match &r {
         Ok(d) => ("PASS", d),
         Err(d) => ("FAIL", d),
     };
+    let home = std::env::var(HOME).unwrap_or_default();
+    let d = hide(d, &home);
     let d: String = d.replace(char::is_control, " ").chars().take(900).collect();
     println!("ROW sync.{step} {word} {d}");
     r.is_ok()
@@ -91,6 +183,11 @@ fn read(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_else(|e| format!("<{e}>"))
 }
 
+/// A folder next to the synced one, which the zone tries to reach.
+fn outside(dir: &Path) -> PathBuf {
+    dir.with_extension("outside")
+}
+
 /// Folder and settings, gone at the end however it ends.
 struct Mine(PathBuf);
 impl Drop for Mine {
@@ -98,6 +195,7 @@ impl Drop for Mine {
         svm(&["config", KEY, "--unset"]);
         zone("sandbox", &format!("rm -rf {TOP}"));
         let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(outside(&self.0));
     }
 }
 
@@ -127,9 +225,10 @@ fn refused(home: &Path, vms: &Path) -> Res {
 fn start(dir: &Path) -> Res {
     fs::create_dir_all(dir.join(TOP)).unwrap();
     fs::write(dir.join(TOP).join("host.txt"), "from the host").unwrap();
+    // the zone's disk outlives a run, and one that was cut off left its files there
     zone(
         "sandbox",
-        &format!("mkdir -p {TOP}/z && printf zone > {TOP}/z/zone.txt"),
+        &format!("rm -rf {TOP} && mkdir -p {TOP}/z && printf zone > {TOP}/z/zone.txt"),
     );
     let t = Instant::now();
     let (c, said) = svm(&["config", KEY, dir.to_str().unwrap()]);
@@ -225,7 +324,7 @@ fn conflict(dir: &Path) -> Res {
 
 /// What a zone can put there and a host must not get, or not as it is.
 fn hostile(dir: &Path) -> Res {
-    let secret = dir.with_extension("outside");
+    let secret = outside(dir);
     fs::create_dir_all(&secret).unwrap();
     fs::write(secret.join("secret"), "the host's own").unwrap();
     let out = secret.to_str().unwrap().replace('\\', "/");
@@ -374,15 +473,18 @@ fn many(dir: &Path, n: usize) -> Res {
 
 fn stop(dir: &Path) -> Res {
     let (c, t) = svm(&["config", KEY, "--unset"]);
-    zone("sandbox", &format!("printf late > {TOP}/late.txt"));
+    let there = zone(
+        "sandbox",
+        &format!("printf late > {TOP}/late.txt; cat {TOP}/late.txt"),
+    );
     std::thread::sleep(Duration::from_secs(4));
     let (none, late) = (
         matches!(status(), Ok(None)),
         dir.join(TOP).join("late.txt").exists(),
     );
     check(
-        c == 0 && none && !late,
-        format!("--unset: exit {c} {t}; no folder in status: {none}; a later file of the zone came over: {late}"),
+        c == 0 && none && there == "late" && !late,
+        format!("--unset: exit {c} {t}; no folder in status: {none}; a later file of the zone ({there:?} there) came over: {late}"),
     )
 }
 
@@ -391,12 +493,12 @@ fn stop(dir: &Path) -> Res {
 fn rows() {
     let env = |k: &str| PathBuf::from(std::env::var_os(k).unwrap_or_else(|| panic!("no {k}")));
     let (vms, config) = (env("SEKIMORE_VM_HOME"), env("SEKIMORE_VM_CONFIG"));
-    assert_eq!(
-        vms.parent(),
-        config.parent(),
+    // without the paths, which would name the person
+    assert!(
+        vms.parent() == config.parent(),
         "not the acceptance's own settings"
     );
-    let home = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    let home = env(HOME);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let dir = dir.join(format!("sync-accept-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
