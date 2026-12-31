@@ -20,7 +20,7 @@ fail() { echo "layer.sh: $*" >&2; exit 1; }
 work=$(mktemp -d /var/tmp/sekivm-layer.XXXXXX); trap 'rm -rf "${work:?}"' EXIT
 root=$work/root new=$work/new
 
-pkgs=docker.io,docker-cli,iptables,tini,busybox-static,xz-utils,apparmor,ca-certificates,openssh-client,procps,base-files
+pkgs=docker.io,docker-cli,iptables,tini,busybox-static,xz-utils,apparmor,ca-certificates,openssh-client,openssh-server,util-linux,procps,base-files
 # extract: the packages and what they depend on, unpacked and not set up; the .debs stay, to ask them
 mmdebstrap --mode=root --variant=extract --skip=cleanup/apt --include=$pkgs trixie "$root" \
   'deb http://deb.debian.org/debian trixie main' \
@@ -48,13 +48,16 @@ take() {
   [ -n "$p" ] || fail "$f is in no package"
   used="$used $p"
 }
-for f in sbin/dockerd sbin/docker-proxy sbin/runc bin/containerd bin/containerd-shim-runc-v2 bin/tini-static bin/busybox bin/xz bin/ps bin/ssh-keygen bin/ssh-add sbin/apparmor_parser sbin/xtables-nft-multi; do
-  take "usr/$f" "libexec/${f#*/}"
+for f in sbin/dockerd sbin/docker-proxy sbin/runc bin/containerd bin/containerd-shim-runc-v2 bin/tini-static bin/busybox bin/xz bin/ps bin/ssh-keygen bin/ssh-add bin/setpriv bin/flock sbin/sshd lib/openssh/sshd-session lib/openssh/sshd-auth sbin/apparmor_parser sbin/xtables-nft-multi; do
+  take "usr/$f" "libexec/${f##*/}"
 done
 take usr/bin/docker bin/docker
 [ -n "$plugins" ] || { plugins=$work/plugins; bash "$src/plugins.sh" "$plugins"; }
 cp "$plugins"/docker-{buildx,compose} "$new/libexec/cli-plugins/"
 ln -s xz "$new/libexec/unxz"
+# by itself: dockerd has libexec/ in its PATH
+mkdir "$new/libexec/shell"; ln -s ../busybox "$new/libexec/shell/sh"
+cc -shared -fPIC -O2 -Wall -Werror -o "$new/lib/sekimore-login.so" "$src/login.c" || fail "login.c"
 for f in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore; do ln -s xtables-nft-multi "$new/libexec/$f"; done
 for f in "$root"/usr/lib/*/xtables/*.so; do take "${f#"$root"/}" "lib/xtables/${f##*/}"; done
 
@@ -104,6 +107,7 @@ mkdir "$new/etc/apparmor.d"; cp -r "$root"/etc/apparmor.d/{abi,abstractions,tuna
 mkdir "$new/etc/apparmor"; echo '# nothing: the features of the running kernel' > "$new/etc/apparmor/parser.conf"
 install -m 0755 "$src/init" "$src/ca.sh" "$new/"
 install -m 0644 "$src/daemon.json" "$new/etc/"
+install -m 0644 "$src/profile.sh" "$new/"
 for p in $(tr ' ' '\n' <<<"$used" | sort -u); do
   mkdir "$new/doc/$p"; cp -L "$root/usr/share/doc/$p/copyright" "$new/doc/$p/" || fail "no copyright file of $p"
   grep "^$p " "$work/versions"
@@ -120,7 +124,7 @@ if [ "$dest" = "$P" ]; then
   # each once, with its own loader and libraries
   for f in "bin/docker --version" "libexec/dockerd --version" "libexec/containerd --version" "libexec/containerd-shim-runc-v2 -v" "libexec/runc --version" \
     "libexec/docker-proxy --help" "libexec/xz --version" "libexec/ps --version" "libexec/apparmor_parser --version" "libexec/iptables --version" \
-    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/tini-static --version" "libexec/ssh-keygen -q -t ed25519 -N x -f $work/key"; do
+    "libexec/cli-plugins/docker-buildx version" "libexec/cli-plugins/docker-compose version" "libexec/tini-static --version" "libexec/setpriv --version" "libexec/flock --version" "libexec/sshd -V" "libexec/ssh-keygen -q -t ed25519 -N x -f $work/key"; do
     # shellcheck disable=SC2086 # a program and its argument
     "$P"/$f >/dev/null 2>"$work/err" </dev/null || fail "$f: exit $? $(head -n 1 "$work/err")"
   done

@@ -37,10 +37,10 @@ impl Api for Vm {
             incus: "incus".into(),
             control: "/nonexistent".into(),
             signing: Some(self.0.clone()),
+            sync: Vec::new(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
             api: None,
-            sync: Vec::new(),
         };
         std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));
         Ok(host)
