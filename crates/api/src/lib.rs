@@ -337,6 +337,9 @@ pub struct FolderQuestion {
     pub lately: usize,
     /// The zone's folder is a new one.
     pub new_in_vm: bool,
+    /// The host's folder is another one than before.
+    #[serde(default)]
+    pub new_on_host: bool,
     /// The record of what both sides had could not be read.
     pub record_lost: bool,
     pub all_gone: bool,

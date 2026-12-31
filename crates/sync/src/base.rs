@@ -26,6 +26,14 @@ struct Head {
     fresh: bool,
     #[serde(default)]
     lost: bool,
+    #[serde(default)]
+    moved: bool,
+    /// The host's folder it was made with. Empty: made by a version that did not note it.
+    #[serde(default)]
+    host: String,
+    /// Where that was.
+    #[serde(default)]
+    at: String,
 }
 
 /// What a line says about its path and key.
@@ -63,11 +71,16 @@ pub struct Coming {
 pub struct Base {
     path: PathBuf,
     pub tree: String,
+    host: String,
+    at: String,
     /// What both sides had is not known, though they were synced once: the VM's folder is another
-    /// one than before, or this record could not be read. Until the two were the same again.
+    /// one than before, or the host's is, or this record could not be read. Until the two were the
+    /// same again.
     pub fresh: bool,
     /// It is the record.
     pub lost: bool,
+    /// It is the host's folder.
+    pub moved: bool,
     map: BTreeMap<String, Key>,
     /// Whose version is the VM's.
     vm: HashSet<String>,
@@ -114,8 +127,11 @@ impl Base {
         let mut b = Base {
             path: path.to_owned(),
             tree: String::new(),
+            host: String::new(),
+            at: String::new(),
             fresh: false,
             lost: false,
+            moved: false,
             map: BTreeMap::new(),
             vm: HashSet::new(),
             over: HashSet::new(),
@@ -141,8 +157,10 @@ impl Base {
                 b.over.clear();
                 b.made.clear();
                 b.coming.clear();
-                (b.fresh, b.lost) = (true, true);
+                (b.fresh, b.lost, b.moved) = (true, true, false);
                 b.tree.clear();
+                b.host.clear();
+                b.at.clear();
                 Ok((b, Some(why)))
             }
         }
@@ -160,7 +178,8 @@ impl Base {
             return Err(format!("its format is {}, not {FORMAT}", head.format));
         }
         self.tree = head.tree;
-        (self.fresh, self.lost) = (head.fresh, head.lost);
+        (self.host, self.at) = (head.host, head.at);
+        (self.fresh, self.lost, self.moved) = (head.fresh, head.lost, head.moved);
         for l in lines {
             let (p, k, note): Line =
                 serde_json::from_slice(l).map_err(|e| format!("a bad line: {e}"))?;
@@ -275,8 +294,34 @@ impl Base {
 
     /// Forgets everything: the VM's folder is another one now.
     pub fn restart(&mut self, tree: &str) -> io::Result<()> {
+        self.forget(false);
+        self.tree = tree.to_owned();
+        self.rewrite()
+    }
+
+    /// `host` is the host's folder. If it was another one: what that one had says nothing about
+    /// this one, and its files are not to be deleted in the VM as if they had been deleted here.
+    pub fn of_host(&mut self, host: &str, at: &str) -> io::Result<()> {
+        if self.host == host && self.at == at {
+            return Ok(());
+        }
+        if self.host != host {
+            self.forget(true);
+        }
+        (self.host, self.at) = (host.to_owned(), at.to_owned());
+        self.rewrite()
+    }
+
+    /// `host` has taken the place of the folder that this is of, which had files.
+    pub fn is_replaced_by(&self, host: &str, at: &str) -> bool {
+        // fresh: they are not compared yet, as while a question waits
+        let had = !self.map.is_empty() || self.fresh;
+        self.host != host && (self.at == at || self.at.is_empty()) && had
+    }
+
+    fn forget(&mut self, moved: bool) {
         if !self.map.is_empty() || !self.coming.is_empty() {
-            (self.fresh, self.lost) = (true, false);
+            (self.fresh, self.lost, self.moved) = (true, false, moved);
         }
         let made = self.vm.difference(&self.over);
         let made = made.filter_map(|p| Some((p.clone(), *self.map.get(p)?)));
@@ -285,15 +330,13 @@ impl Base {
         self.coming.clear();
         self.vm.clear();
         self.over.clear();
-        self.tree = tree.to_owned();
-        self.rewrite()
     }
 
     /// Both sides are the same: from here on it is known what each had.
     /// `there`: whether the host has it, though it is not the same on both.
     pub fn settled(&mut self, there: impl Fn(&str) -> bool) {
         if self.fresh {
-            (self.fresh, self.lost) = (false, false);
+            (self.fresh, self.lost, self.moved) = (false, false, false);
             self.made.retain(|p, _| there(p));
             self.file = None;
         }
@@ -337,6 +380,9 @@ impl Base {
             tree: self.tree.clone(),
             fresh: self.fresh,
             lost: self.lost,
+            moved: self.moved,
+            host: self.host.clone(),
+            at: self.at.clone(),
         })?;
         b.push(b'\n');
         for (p, k) in &self.map {
@@ -522,6 +568,31 @@ mod tests {
         assert_eq!(persons(&b), [true, true, true, true, false, false, false]);
         b.save().unwrap();
         assert_eq!(persons(&Base::open(&f).unwrap().0), persons(&b));
+    }
+
+    #[test]
+    fn a_record_that_names_no_folder_of_the_host_is_of_another() {
+        let d = TestDir::new();
+        let f = d.join("base");
+        let line = serde_json::to_string(&("a", k("1"), Note::Host)).unwrap();
+        std::fs::write(&f, format!("{{\"format\":1,\"tree\":\"t\"}}\n{line}\n")).unwrap();
+        let (mut b, _) = Base::open(&f).unwrap();
+        assert_eq!(b.map().len(), 1);
+        assert!(b.is_replaced_by("h", "/w"));
+        b.of_host("h", "/w").unwrap();
+        assert!(b.map().is_empty() && b.fresh && b.moved);
+        assert!(b.is_replaced_by("i", "/w"));
+        b.fresh = false;
+        // and one that names it goes on
+        b.set("a", k("1"), By::Host);
+        b.save().unwrap();
+        let (mut b, _) = Base::open(&f).unwrap();
+        assert!(b.is_replaced_by("i", "/w") && !b.is_replaced_by("i", "/x"));
+        assert!(!b.is_replaced_by("h", "/w"));
+        b.of_host("h", "/x").unwrap();
+        assert_eq!((b.map().len(), b.tree.as_str()), (1, "t"));
+        let (b, _) = Base::open(&f).unwrap();
+        assert!(b.is_replaced_by("i", "/x") && !b.is_replaced_by("i", "/w"));
     }
 
     #[test]

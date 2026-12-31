@@ -458,7 +458,15 @@ fn work(now: &Shared, f: &Folder, paths: &Paths, open: &Opener, options: &Option
 fn begin(f: &Folder, paths: &Paths, options: &Options) -> io::Result<sync::Folder> {
     let dir = paths.sync_dir(&f.project, &f.name);
     sys::private_dir(&paths.home.join("sync"))?;
-    sync::Folder::open(&f.host, &dir, options.clone())
+    let folder = sync::Folder::open(&f.host, &dir, options.clone())?;
+    // what is open now, whatever the path led to a moment ago
+    match paths.not_shareable(folder.path()) {
+        Some(why) => Err(io::Error::other(format!(
+            "{} is not synced: {why}",
+            folder.path().display()
+        ))),
+        None => Ok(folder),
+    }
 }
 
 fn connect(open: &Opener) -> io::Result<Link> {
@@ -545,6 +553,7 @@ impl Run {
                 conflicts: q.conflicts,
                 lately: q.lately,
                 new_in_vm: q.new_in_vm,
+                new_on_host: q.new_on_host,
                 record_lost: q.record_lost,
                 all_gone: q.all_gone,
                 history_full: q.history_full,
@@ -593,6 +602,29 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(parse("", None).unwrap().is_empty());
+    }
+
+    /// The path was fine when it was asked about, and leads elsewhere when it is opened.
+    #[test]
+    fn what_is_open_is_asked_about_again() {
+        let d = sekimore_vm_sync::testdir::TestDir::new();
+        std::fs::create_dir_all(d.join("u/.ssh")).unwrap();
+        std::fs::create_dir_all(d.join("u/shop")).unwrap();
+        let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let paths = Paths::from_lookup(|k| match k {
+            "SEKIMORE_VM_HOME" => Some(d.join("state")),
+            k => (k == user).then(|| d.join("u")),
+        })
+        .unwrap();
+        std::fs::create_dir_all(&paths.home).unwrap();
+        let mut f = one("[projects.shop.folders.work]\nhost = '/x'\n");
+        for (at, why) in [("u/shop", None), ("u/.ssh", Some("keys"))] {
+            f.host = d.join(at);
+            let e = begin(&f, &paths, &Options::default()).err();
+            let e = e.map(|e| e.to_string());
+            assert_eq!(e.is_some(), why.is_some(), "{e:?}");
+            assert!(e.unwrap_or_default().contains(why.unwrap_or("")), "{at}");
+        }
     }
 
     /// The same file has how the person signs in to a forge: a mistake there is said by `up` and

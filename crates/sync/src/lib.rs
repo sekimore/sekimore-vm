@@ -29,6 +29,7 @@ pub mod host;
 pub mod model;
 pub mod names;
 pub mod os;
+pub mod place;
 pub mod tree;
 pub mod watch;
 pub mod wire;

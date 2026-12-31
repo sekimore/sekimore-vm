@@ -141,6 +141,16 @@ impl Home {
         (o.status.code().unwrap(), text(o.stdout), text(o.stderr))
     }
 
+    /// The number of the open question.
+    fn asked(&self) -> String {
+        let v: serde_json::Value =
+            serde_json::from_str(&self.cli(&["status", "--json"]).1).unwrap();
+        v["folders"][0]["question"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
     /// The folder's part of `status`, once it has this in it.
     #[track_caller]
     fn until(&self, want: &str) -> String {
@@ -207,6 +217,48 @@ fn a_folder_from_the_settings_to_the_zone_and_back() {
     h.write("zone/b", "later");
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(h.read("u/work/b"), "from the zone");
+}
+
+/// The person's mistake or wish: the first folder's files stay in the zone, and its own work too.
+#[test]
+fn another_folder_for_the_same_project() {
+    let mut h = Home::new();
+    for f in ["a", "b"] {
+        h.write(&format!("u/work/{f}"), "first");
+    }
+    assert_eq!(h.cli(&ON).0, 0);
+    h.up();
+    h.until("shop.work  synced\n");
+    h.write("zone/own", "the zone's");
+    let end = Instant::now() + Duration::from_secs(20);
+    while h.read("u/work/own") != "the zone's" {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (code, out, err) = h.cli(&["config", "shop.folders.work", "slip"]);
+    assert!(code == 1 && out.is_empty(), "{out}");
+    assert!(err.contains("slip: there is no such folder"), "{err}");
+    h.write("u/file", "");
+    let (code, _, err) = h.cli(&["config", "shop.folders.work", "file"]);
+    assert!(code == 1 && err.contains("Not a directory"), "{err}");
+    h.write("u/other/a", "second");
+    h.write("u/other/x", "second");
+    assert_eq!(h.cli(&["config", "shop.folders.work", "other"]).0, 0);
+    let s = h.until("the folder here is another one than before");
+    assert!(s.contains("1 file in conflict (1 here)"), "{s}");
+    assert_eq!(h.cli(&["restore", "shop", "--id", &h.asked()]).0, 0);
+    h.until("shop.work  synced");
+    for (f, c) in [
+        ("a", "second"),
+        ("b", "first"),
+        ("own", "the zone's"),
+        ("x", "second"),
+    ] {
+        assert_eq!(h.read(&format!("zone/{f}")), c, "{f}");
+        assert_eq!(h.read(&format!("u/other/{f}")), c, "{f}");
+    }
+    assert_eq!(h.read("u/work/a"), "first");
 }
 
 #[test]
@@ -284,6 +336,21 @@ fn what_must_not_be_shared_is_refused() {
     assert!(s.contains("programs keep keys and settings there"), "{s}");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(h.read("zone/id"), "");
+
+    // the folder before ".." is made by nobody, and so leads nowhere
+    std::fs::remove_file(h.d.join("u/link")).unwrap();
+    for f in [".ssh", "state/approvals"] {
+        h.write(
+            "u/.config/sekimore-vm/config.toml",
+            &format!("[projects.shop.folders.work]\nhost = '~/nothing/../{f}'\n"),
+        );
+        h.daemon.as_ref().unwrap().0.start();
+        let s = h.until("a folder that is not there");
+        assert!(s.contains("refused"), "{s}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h.d.join("u/nothing").exists());
+        assert_eq!(h.read("zone/id"), "");
+    }
 
     // a slip in the file is shown, and what runs goes on
     assert_eq!(h.cli(&["config", "shop.folders.work", "work"]).0, 0);
