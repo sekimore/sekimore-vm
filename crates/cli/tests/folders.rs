@@ -239,6 +239,9 @@ fn another_folder_for_the_same_project() {
     let (code, out, err) = h.cli(&["config", "shop.folders.work", "slip"]);
     assert!(code == 1 && out.is_empty(), "{out}");
     assert!(err.contains("slip: there is no such folder"), "{err}");
+    h.write("u/file", "");
+    let (code, _, err) = h.cli(&["config", "shop.folders.work", "file"]);
+    assert!(code == 1 && err.contains("Not a directory"), "{err}");
     h.write("u/other/a", "second");
     h.write("u/other/x", "second");
     assert_eq!(h.cli(&["config", "shop.folders.work", "other"]).0, 0);

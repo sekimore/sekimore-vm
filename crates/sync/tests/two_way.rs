@@ -614,6 +614,14 @@ fn a_host_folder_that_is_gone_is_not_an_empty_one() {
         .unwrap();
     assert!(e.to_string().contains("is gone"), "{e}");
     assert!(!p.dir.join("host").exists());
+    // the place where a disk was mounted; the Finder has been there
+    fs::create_dir(p.dir.join("host")).unwrap();
+    p.write("host", ".DS_Store", "x");
+    let e = Folder::open(&p.dir.join("host"), &p.dir.join("state"), opts())
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("is empty and another one"), "{e}");
+    fs::remove_dir_all(p.dir.join("host")).unwrap();
     fs::rename(&away, p.dir.join("host")).unwrap();
     p.start();
     p.settle();
@@ -623,14 +631,18 @@ fn a_host_folder_that_is_gone_is_not_an_empty_one() {
 /// The person points the project at another folder of theirs, or puts one in the same place.
 #[test]
 fn another_folder_on_the_host_deletes_nothing() {
-    for same_place in [false, true] {
+    // the last: where a file system gives the number of the deleted folder again
+    for (place, first_stays) in [("second", true), ("host", true), ("host", false)] {
         let was = [("a", "0"), ("b", "0"), ("same", "0")];
         let mut p = Pair::synced(opts(), &was);
         p.write("vm", "zones", "vm");
         p.settle();
         p.stop();
-        fs::rename(p.dir.join("host"), p.dir.join("first")).unwrap();
-        let place = if same_place { "host" } else { "second" };
+        if first_stays {
+            fs::rename(p.dir.join("host"), p.dir.join("first")).unwrap();
+        } else {
+            fs::remove_dir_all(p.dir.join("host")).unwrap();
+        }
         fs::create_dir(p.dir.join(place)).unwrap();
         p.host = place;
         for (f, c) in [("a", "other"), ("same", "0"), ("x", "x")] {
@@ -638,6 +650,11 @@ fn another_folder_on_the_host_deletes_nothing() {
         }
         p.start();
         // both have an `a`, and nobody knows whose is newer
+        let q = p.until("a question", |s| s.question.is_some()).question;
+        let q = q.unwrap();
+        assert!(q.new_on_host && !q.new_in_vm && !q.record_lost, "{q:#?}");
+        // the reason outlives the process
+        p.at_once(|_| ());
         let q = p.until("a question", |s| s.question.is_some()).question;
         let q = q.unwrap();
         assert!(q.new_on_host && !q.new_in_vm && !q.record_lost, "{q:#?}");
@@ -652,13 +669,47 @@ fn another_folder_on_the_host_deletes_nothing() {
         }
         assert_eq!(p.read(place, &s.conflicts[0]), "other");
         // and the first one is as it was
-        assert_eq!(p.tree("first").len(), 4);
+        if first_stays {
+            assert_eq!(p.tree("first").len(), 4);
+        }
 
         // from here on a delete is one again
         fs::remove_file(p.path(place, "b")).unwrap();
         p.settle();
         assert!(!p.path("vm", "b").exists());
     }
+}
+
+/// An empty one at another place is what the person wants.
+#[test]
+fn an_empty_folder_elsewhere_is_filled() {
+    let mut p = Pair::synced(opts(), &[("a", "0"), ("b", "0")]);
+    p.stop();
+    fs::create_dir(p.dir.join("second")).unwrap();
+    p.host = "second";
+    p.start();
+    assert_eq!(p.settle().question, None);
+    assert_eq!(p.tree("second"), p.tree("vm"));
+    assert_eq!(p.tree("vm").len(), 2);
+}
+
+/// It is the same one: what was deleted meanwhile stays deleted.
+#[test]
+fn a_folder_that_was_moved_goes_on() {
+    let mut p = Pair::synced(opts(), &[("a", "0"), ("b", "0"), ("c", "0")]);
+    p.stop();
+    // where the time of birth is not known it is another one
+    if fs::metadata(p.dir.join("host")).unwrap().created().is_err() {
+        return;
+    }
+    fs::rename(p.dir.join("host"), p.dir.join("moved")).unwrap();
+    p.host = "moved";
+    fs::remove_file(p.path("moved", "b")).unwrap();
+    p.start();
+    let s = p.settle();
+    assert_eq!((s.question, s.conflicts.len()), (None, 0));
+    assert_eq!(p.tree("moved").len(), 2);
+    assert_eq!(p.tree("moved"), p.tree("vm"));
 }
 
 /// A question about very much that has become one about little is none any more.

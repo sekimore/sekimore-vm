@@ -28,9 +28,12 @@ struct Head {
     lost: bool,
     #[serde(default)]
     moved: bool,
-    /// The host's folder it was made with.
+    /// The host's folder it was made with. Empty: made by a version that did not note it.
     #[serde(default)]
     host: String,
+    /// Where that was.
+    #[serde(default)]
+    at: String,
 }
 
 /// What a line says about its path and key.
@@ -69,6 +72,7 @@ pub struct Base {
     path: PathBuf,
     pub tree: String,
     host: String,
+    at: String,
     /// What both sides had is not known, though they were synced once: the VM's folder is another
     /// one than before, or the host's is, or this record could not be read. Until the two were the
     /// same again.
@@ -124,6 +128,7 @@ impl Base {
             path: path.to_owned(),
             tree: String::new(),
             host: String::new(),
+            at: String::new(),
             fresh: false,
             lost: false,
             moved: false,
@@ -155,6 +160,7 @@ impl Base {
                 (b.fresh, b.lost, b.moved) = (true, true, false);
                 b.tree.clear();
                 b.host.clear();
+                b.at.clear();
                 Ok((b, Some(why)))
             }
         }
@@ -172,7 +178,7 @@ impl Base {
             return Err(format!("its format is {}, not {FORMAT}", head.format));
         }
         self.tree = head.tree;
-        self.host = head.host;
+        (self.host, self.at) = (head.host, head.at);
         (self.fresh, self.lost, self.moved) = (head.fresh, head.lost, head.moved);
         for l in lines {
             let (p, k, note): Line =
@@ -295,15 +301,20 @@ impl Base {
 
     /// `host` is the host's folder. If it was another one: what that one had says nothing about
     /// this one, and its files are not to be deleted in the VM as if they had been deleted here.
-    pub fn of_host(&mut self, host: &str) -> io::Result<()> {
-        if self.host == host {
+    pub fn of_host(&mut self, host: &str, at: &str) -> io::Result<()> {
+        if self.host == host && self.at == at {
             return Ok(());
         }
-        if !self.host.is_empty() {
+        if self.host != host {
             self.forget(true);
         }
-        self.host = host.to_owned();
+        (self.host, self.at) = (host.to_owned(), at.to_owned());
         self.rewrite()
+    }
+
+    /// `host` has taken the place of the folder that this is of, which had files.
+    pub fn is_replaced_by(&self, host: &str, at: &str) -> bool {
+        self.host != host && (self.at == at || self.at.is_empty()) && !self.map.is_empty()
     }
 
     fn forget(&mut self, moved: bool) {
@@ -369,6 +380,7 @@ impl Base {
             lost: self.lost,
             moved: self.moved,
             host: self.host.clone(),
+            at: self.at.clone(),
         })?;
         b.push(b'\n');
         for (p, k) in &self.map {
@@ -554,6 +566,26 @@ mod tests {
         assert_eq!(persons(&b), [true, true, true, true, false, false, false]);
         b.save().unwrap();
         assert_eq!(persons(&Base::open(&f).unwrap().0), persons(&b));
+    }
+
+    #[test]
+    fn a_record_that_names_no_folder_of_the_host_is_of_another() {
+        let d = TestDir::new();
+        let f = d.join("base");
+        let line = serde_json::to_string(&("a", k("1"), Note::Host)).unwrap();
+        std::fs::write(&f, format!("{{\"format\":1,\"tree\":\"t\"}}\n{line}\n")).unwrap();
+        let (mut b, _) = Base::open(&f).unwrap();
+        assert_eq!(b.map().len(), 1);
+        b.of_host("h", "/w").unwrap();
+        assert!(b.map().is_empty() && b.fresh && b.moved);
+        // and one that names it goes on
+        b.set("a", k("1"), By::Host);
+        b.save().unwrap();
+        let (mut b, _) = Base::open(&f).unwrap();
+        assert!(b.is_replaced_by("i", "/w") && !b.is_replaced_by("i", "/x"));
+        assert!(!b.is_replaced_by("h", "/w"));
+        b.of_host("h", "/x").unwrap();
+        assert_eq!((b.map().len(), b.tree.as_str()), (1, "t"));
     }
 
     #[test]

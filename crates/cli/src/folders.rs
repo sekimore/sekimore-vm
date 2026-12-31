@@ -268,8 +268,12 @@ fn configure(
             return Err(format!("{} is not synced: {why}", f.host.display()));
         }
         // a slip in the name would sync an empty folder
-        if !f.host.is_dir() {
-            return Err(format!("{}: there is no such folder", f.host.display()));
+        if let Err(e) = std::fs::read_dir(&f.host) {
+            let why = match e.kind() {
+                std::io::ErrorKind::NotFound => "there is no such folder".into(),
+                _ => e.to_string(),
+            };
+            return Err(format!("{}: {why}", f.host.display()));
         }
     }
     if new != text {
