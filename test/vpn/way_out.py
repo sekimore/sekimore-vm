@@ -13,6 +13,7 @@ import base64
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -26,7 +27,7 @@ RATE = 500_000   # bytes a second of the connection that is held over a switch
 WATCH = int(os.environ.get("WAY_OUT_WATCH", "40"))   # seconds; what is on its way in buffers is less than RATE * WATCH
 MOVED = RATE * WATCH // 2
 
-# in the gw VM: takes LONG slowly; its file says "<peer's address>:<port> <bytes so far> <open|ended>"
+# in the gw VM: takes LONG slowly; its file says "<peer's address>:<port> <bytes so far> <open|done|broken>"
 HOLD = """
 import os, sys, time, urllib.request
 url, rate, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
@@ -36,21 +37,29 @@ def say(state):
 try:
     r = urllib.request.urlopen(url, timeout=600)
     peer = "%s:%d" % r.fp.raw._sock.getpeername()[:2]
+    size = int(r.headers.get("Content-Length") or 0)
     while True:
-        b = r.read(rate // 4)
-        n += len(b); say("open" if b else "ended")
+        b = r.read1(rate // 4)
+        n += len(b)
         if not b: break
-        time.sleep(0.25)
+        say("open")
+        time.sleep(len(b) / rate)
+    say("done" if n == size else "broken")
 except Exception as e:
-    say("ended")
+    say("broken")
 """
 
 
 class Trouble(Exception):
-    pass
+    """Something was seen that ends a look: the text says what."""
+
+
+class Unknown(Exception):
+    """A tool gave no answer. Never to be read as a finding."""
 
 
 def run(*argv, timeout=30):
+    """(exit code, output); the code is 255 when it could not be run or did not end."""
     try:
         p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -68,12 +77,15 @@ def ctl(cmd, timeout=20):
 
 
 def gw(cmd, timeout=20):
-    """A command in the gw VM."""
-    return run(*ctl(cmd, timeout), timeout=timeout + 10)
+    """A command in the gw VM: (exit code, output). Unknown when the VM did not answer (ctl.py's 255)."""
+    rc, out = run(*ctl(cmd, timeout), timeout=timeout + 10)
+    if rc == 255:
+        raise Unknown("the gw VM did not answer")
+    return rc, out
 
 
 def interfaces(text):
-    """{address: interface} of ifconfig's output."""
+    """{address: {interface, ...}} of ifconfig's output."""
     out, name = {}, ""
     for line in text.splitlines():
         m = re.match(r"(\S+?): ", line)
@@ -81,66 +93,107 @@ def interfaces(text):
             name = m.group(1)
         m = re.match(r"\s+inet (\d+\.\d+\.\d+\.\d+)", line)
         if m:
-            out[m.group(1)] = name
+            out.setdefault(m.group(1), set()).add(name)
     return out
 
 
-def kind(address):
-    """The kind of interface that has this address, not its name."""
-    name = interfaces(run("ifconfig")[1]).get(address, "")
+def kind(name):
     if re.match(r"(utun|ipsec|ppp|tun|tap)\d", name):
         return "a tunnel (VPN)"
-    return "the network" if re.match(r"(en|bridge|vlan|bond)\d", name) else "another interface" if name else "an interface that is gone"
+    return "the network" if re.match(r"(en|bridge|vlan|bond)\d", name) else "another interface"
+
+
+def holder(address):
+    """The one interface that has this address."""
+    rc, text = run("ifconfig")
+    names = interfaces(text).get(address, set()) if rc == 0 else set()
+    if len(names) != 1:
+        raise Unknown("ifconfig does not show which interface has the address" if not names else "two interfaces have the same address")
+    return names.pop()
+
+
+def route(ip):
+    """The interface by which this Mac sends to ip now."""
+    rc, text = run("route", "-n", "get", ip)
+    m = re.search(r"interface: (\S+)", text)
+    if rc or not m:
+        raise Unknown("route gave no interface")
+    return m.group(1)
+
+
+def leaves(address, ip):
+    """The kind of interface by which a connection from address to ip leaves."""
+    name = holder(address)
+    if route(ip) != name:
+        raise Unknown("it starts at an address of %s, and the route is by %s" % (kind(name), kind(route(ip))))
+    return kind(name)
 
 
 def gvproxy():
-    """The TCP connections of the gw VM's gvproxy: {(local address, local port, peer)}."""
-    pid = run("pgrep", "-f", "^%s/exe/gvproxy " % home())[1].split()
-    if len(pid) != 1:
+    """The open TCP connections of the gw VM's gvproxy: {(local address, local port, peer)}."""
+    rc, out = run("pgrep", "-f", "^%s/exe/gvproxy " % home())
+    pid = out.split()
+    if rc == 1:
         raise Trouble("the gw VM's gvproxy does not run: sekimore-vm up")
-    text = run("lsof", "-nP", "-a", "-p", pid[0], "-iTCP", "-sTCP:ESTABLISHED", "-Fn")[1]
-    return {(a, int(p), peer) for a, p, peer in re.findall(r"^n([\d.]+):(\d+)->(\S+)$", text, re.M)}
-
-
-def way(host, port):
-    """(how this Mac's own connection leaves, how one of the gw VM leaves, whether from the same address)."""
-    try:
-        ip = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
-        s = socket.create_connection((ip, port), timeout=10)
-    except OSError as e:
-        raise Trouble("this Mac itself does not get there (%s)" % type(e).__name__) from e
-    mine = s.getsockname()[0]
-    s.close()
-    before = gvproxy()
-    cmd = "timeout 10 bash -c 'exec 3<>/dev/tcp/%s/%d && sleep 6'" % (ip, port)
-    with subprocess.Popen(ctl(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
-        new, end = set(), time.monotonic() + 12
-        while not new and p.poll() is None and time.monotonic() < end:
-            time.sleep(0.3)
-            new = {c for c in gvproxy() - before if c[2] == "%s:%d" % (ip, port)}
-        p.kill()
-    if not new:
-        raise Trouble("this Mac gets there, the gw VM does not")
-    theirs = {c[0] for c in new}
-    return kind(mine), " and ".join(sorted({kind(a) for a in theirs})), theirs == {mine}
+    if rc or len(pid) != 1:
+        raise Unknown("the gw VM's gvproxy was not found")
+    # all its files, so that no answer at all shows
+    text = run("lsof", "-nP", "-p", pid[0], "-FnT")[1]
+    if not re.search(r"^n", text, re.M):
+        raise Unknown("lsof shows nothing of gvproxy")
+    out = set()
+    for one in re.split(r"^f", text, flags=re.M):
+        m = re.search(r"^n([\d.]+):(\d+)->(\S+)$", one, re.M)
+        if m and "TST=ESTABLISHED" in one:
+            out.add((m.group(1), int(m.group(2)), m.group(3)))
+    return out
 
 
 def say_way(what, host, port):
+    """How a connection of the gw VM leaves, next to one of this Mac's own to the same address."""
     try:
-        mine, theirs, same = way(host, port)
-    except Trouble as e:
-        return "%s: NOT SEEN: %s" % (what, e)
-    if same:
-        return "%s: ok: the gw VM's connection leaves by %s, from the same address as this Mac's own" % (what, theirs)
-    return "%s: DIFFERENT: this Mac's own leaves by %s, the gw VM's by %s" % (what, mine, theirs)
+        try:
+            ip = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+            s = socket.create_connection((ip, port), timeout=10)
+        except OSError as e:
+            return "%s: NOT SEEN: this Mac itself does not get there (%s)" % (what, type(e).__name__)
+        mine = s.getsockname()[0]
+        s.close()
+        before, new = gvproxy(), set()
+        cmd = "timeout 10 bash -c 'exec 3<>/dev/tcp/%s/%d && sleep 6'" % (ip, port)
+        with subprocess.Popen(ctl(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
+            while not new and p.poll() is None:
+                time.sleep(0.3)
+                new = {c for c in gvproxy() - before if c[2] == "%s:%d" % (ip, port)}
+            if new:
+                p.kill()
+        if not new and p.returncode in (0, 255):
+            raise Unknown("the gw VM did not answer" if p.returncode else "the gw VM gets there, but lsof did not show its connection")
+        if not new:
+            return "%s: NOT SEEN: this Mac gets there, the gw VM does not" % what
+        theirs = {c[0] for c in new}
+        if theirs == {mine}:
+            return "%s: ok: the gw VM's connection leaves by %s, from the same address as this Mac's own" % (what, leaves(mine, ip))
+        return "%s: DIFFERENT: this Mac's own starts at an address of %s, the gw VM's at one of %s" % (
+            what, kind(holder(mine)), " and ".join(sorted({kind(holder(a)) for a in theirs})))
+    except Unknown as e:
+        return "%s: NOT KNOWN: %s" % (what, e)
 
 
 def say_name(what, name):
     try:
         mine = {a[4][0] for a in socket.getaddrinfo(name, None, socket.AF_INET)}
-    except OSError:
+    except socket.gaierror as e:
+        if e.errno not in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None)):
+            return "%s: NOT KNOWN: this Mac's resolver gave no answer" % what
         mine = set()
-    theirs = set(re.findall(r"^(\d+\.\d+\.\d+\.\d+)\s", gw("getent ahostsv4 '%s'" % name)[1] + "\n", re.M))
+    try:
+        rc, out = gw("getent ahostsv4 '%s'" % name)
+    except Unknown as e:
+        return "%s: NOT KNOWN: %s" % (what, e)
+    if rc not in (0, 2):   # 2: not found
+        return "%s: NOT KNOWN: the gw VM could not look (exit %d)" % (what, rc)
+    theirs = set(re.findall(r"^(\d+\.\d+\.\d+\.\d+)\s", out + "\n", re.M))
     if not mine and not theirs:
         return "%s: neither this Mac nor the gw VM finds it" % what
     if not mine or not theirs:
@@ -149,7 +202,10 @@ def say_name(what, name):
 
 
 def say_big():
-    rc, out = gw("curl -sS -o /dev/null -m 120 --speed-time 20 --speed-limit 1000 -w '%%{size_download} %%{time_total}' %s" % BIG, 130)
+    try:
+        rc, out = gw("curl -sS -o /dev/null -m 120 --speed-time 20 --speed-limit 1000 -w '%%{size_download} %%{time_total}' %s" % BIG, 130)
+    except Unknown as e:
+        return "large download: NOT KNOWN: %s" % e
     m = re.search(r"(\d+) ([\d.]+)$", out)
     got = "%.1f MB in %.0f s" % (int(m.group(1)) / 1e6, float(m.group(2))) if m else "nothing"
     return "large download: %s: %s" % ("ok" if rc == 0 and m else "STOPPED (curl's exit code %d)" % rc, got)
@@ -159,54 +215,86 @@ def say_zone(svm):
     if not svm:
         return "sandbox: not looked at: no sekimore-vm in the PATH (--sekimore-vm)"
     rc, _ = run(svm, "exec", "sandbox", "--", "curl", "-sS", "-o", "/dev/null", "-m", "20", "https://github.com/", timeout=40)
-    return "sandbox: ok: it reaches github.com" if rc == 0 else "sandbox: does not reach github.com (exit %d); do the approved rules allow it?" % rc
+    if rc in (125, 255):   # sekimore-vm's own
+        return "sandbox: NOT KNOWN: sekimore-vm exec did not run the command (exit %d)" % rc
+    return "sandbox: ok: it reaches github.com" if rc == 0 else "sandbox: does not reach github.com (curl's exit code %d); do the approved rules allow it?" % rc
 
 
 class Held:
     """A download of the gw VM that is under way while the VPN is switched."""
     FILE, UNIT = "/run/sekivm-held", "sekivm-held"
+    WHAT = "the download from before the switch"
 
     def __init__(self):
-        self.stop()
-        code = base64.b64encode(HOLD.encode()).decode()
-        rc, out = gw("echo %s | base64 -d > %s.py && systemd-run --quiet --collect --unit=%s python3 %s.py %s %d %s"
-                     % (code, self.FILE, self.UNIT, self.FILE, LONG, RATE, self.FILE))
-        self.was, end = None, time.monotonic() + 30
-        while rc == 0 and time.monotonic() < end:
-            time.sleep(1)
-            peer, n, state = self.now()
-            if state == "ended":
-                return
-            if n > 0 and state == "open":
-                mine = [c for c in gvproxy() if c[2] == peer]
-                if len(mine) == 1:
-                    self.was = mine[0]
-                    self.kind = kind(self.was[0])
+        self.was, self.began, self.why = None, "", "it did not start"
+
+    def start(self):
+        try:
+            self.stop()
+            code = base64.b64encode(HOLD.encode()).decode()
+            # it ends by itself if this program does not get to end it
+            gw("echo %s | base64 -d > %s.py && systemd-run --quiet --collect -p RuntimeMaxSec=900 --unit=%s python3 %s.py %s %d %s"
+               % (code, self.FILE, self.UNIT, self.FILE, LONG, RATE, self.FILE))
+            end = time.monotonic() + 30
+            while time.monotonic() < end:
+                time.sleep(1)
+                peer, n, state = self.now()
+                if state in ("done", "broken"):
                     return
+                if n > 0:
+                    mine = [c for c in gvproxy() if c[2] == peer]
+                    if len(mine) == 1:
+                        self.began = leaves(mine[0][0], peer.partition(":")[0])
+                        self.was = mine[0]
+                        return
+        except (Unknown, Trouble) as e:
+            self.why = str(e)
 
     def now(self):
-        w = gw("cat %s" % self.FILE)[1].split()
+        w = gw("cat %s 2>/dev/null" % self.FILE)[1].split()
         return (w[0], int(w[1]), w[2]) if len(w) == 3 and w[1].isdigit() else ("-", 0, "none")
 
     def stop(self):
-        gw("systemctl stop %s; rm -f %s %s.py" % (self.UNIT, self.FILE, self.FILE))
+        try:
+            gw("systemctl stop %s; rm -f %s %s.py" % (self.UNIT, self.FILE, self.FILE))
+        except Unknown:
+            pass
 
     def say(self):
-        what = "the download from before the switch"
+        """After the switch. That nothing comes any more is only said of the end of the watch: data
+        from before may still be in buffers, and a slow line is not one that stands still."""
         if not self.was:
-            return "%s: NOT SEEN: it did not start" % what
-        n0, state = self.now()[1:]
-        if state == "open":
-            time.sleep(WATCH)
-        n1, state = self.now()[1:]
-        there = self.was in gvproxy()
-        self.stop()
-        began = "it began by %s" % self.kind
-        if state != "open":
-            return "%s: ended; %s" % (what, began)
-        if n1 - n0 >= MOVED:
-            return "%s: STILL GETS DATA; %s, and is %s" % (what, began, "the same connection" if there else "no longer open on this Mac")
-        return "%s: stands still (%.1f MB in %d s), %s on this Mac; %s" % (what, (n1 - n0) / 1e6, WATCH, "still open" if there else "closed", began)
+            return "%s: NOT KNOWN: %s" % (self.WHAT, self.why)
+        try:
+            n0, state = self.now()[1:]
+            n1 = n2 = n0
+            if state == "open":
+                time.sleep(WATCH * 3 / 4)
+                n1, state = self.now()[1:]
+            if state == "open":
+                time.sleep(WATCH / 4)
+                n2, state = self.now()[1:]
+            there = self.was in gvproxy()
+            to = kind(route(self.was[2].partition(":")[0]))
+        except (Unknown, Trouble) as e:
+            return "%s: NOT KNOWN: %s" % (self.WHAT, e)
+        finally:
+            self.stop()
+        got = "%.1f MB in %d s" % ((n2 - n0) / 1e6, WATCH)
+        if state == "none":
+            said = "NOT KNOWN: the gw VM has no word of it"
+        elif state == "done":
+            said = "NOT KNOWN: it was complete before the end of the look"
+        elif state == "broken":
+            said = "BROKEN OFF"
+        elif n2 == n1:
+            said = "STANDS STILL (nothing in the last %d s)" % (WATCH / 4)
+        elif n2 - n0 < MOVED:
+            said = "NOT KNOWN: little came (%s), which may be what was in buffers" % got
+        else:
+            said = "STILL GETS DATA (%s)" % got
+        return "%s: %s; %s on this Mac; it began by %s, and this Mac's way to that host is now %s" % (
+            self.WHAT, said, "still open" if there else "not open any more", self.began, to)
 
 
 def clean(line, names):
@@ -214,7 +302,7 @@ def clean(line, names):
     for n in sorted(names, key=len, reverse=True):
         line = line.replace(n, "<name>")
     line = re.sub(r"\d+\.\d+\.\d+\.\d+", "<address>", line)
-    return re.sub(r"\b[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){3,}", "<address>", line)
+    return re.sub(r"[0-9a-fA-F:]*(::|(:[0-9a-fA-F]+){3})[0-9a-fA-F:]*(%\w+)?", "<address>", line)
 
 
 def main():
@@ -226,7 +314,7 @@ def main():
     p.add_argument("--row", metavar="HOST")
     o = p.parse_args()
     hosts = [(h.rpartition(":")[0], int(h.rpartition(":")[2])) if re.search(r":\d+$", h) else (h, 443) for h in o.host]
-    if any(not re.fullmatch(r"[A-Za-z0-9._-]+", n) for n in [h for h, _ in hosts] + o.name):
+    if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,63}(\.[A-Za-z0-9_-]{1,63})*\.?", n) or n.startswith("-") for n in [h for h, _ in hosts] + o.name):
         p.error("a name has only letters, digits, dots and hyphens")
 
     if o.row:
@@ -234,7 +322,9 @@ def main():
         said = say_way("to an allowed host", h, int(port or 443))
         print("ok" if ": ok: " in said else "FAIL", said)
         return 0
-    if gw("true")[0] != 0:
+    try:
+        gw("true")
+    except Unknown:
         print("the gw VM does not answer: sekimore-vm up, and SEKIMORE_VM_HOME as for that command", file=sys.stderr)
         return 1
 
@@ -262,6 +352,9 @@ def main():
     def step(what):
         return input("\n%s Then press Return (s and Return: leave this out). " % what).strip().lower() != "s"
 
+    # a closed terminal window ends the download in the gw VM, too
+    for s in signal.SIGHUP, signal.SIGTERM:
+        signal.signal(s, signal.default_int_handler)
     held = None
     try:
         if o.once:
@@ -271,6 +364,7 @@ def main():
                 look("VPN off")
             print("\n  starting a download that goes on over the switch ...")
             held = Held()
+            held.start()
             if step("2/4  Within five minutes, switch the VPN ON, and wait until it says connected."):
                 look("VPN on", held)
             held.stop()
@@ -278,12 +372,13 @@ def main():
                 look("after sleep")
             print("\n  starting a download that goes on over the switch ...")
             held = Held()
+            held.start()
             if step("4/4  Within five minutes, switch the VPN OFF."):
                 look("VPN off again", held)
     except (KeyboardInterrupt, EOFError):
         print("\nstopped")
-    except Trouble as e:
-        add("STOPPED: %s" % e)
+    except Exception as e:  # noqa: BLE001 - what was seen so far is still worth passing on
+        add("STOPPED: %s" % (e if isinstance(e, (Trouble, Unknown)) else type(e).__name__))
     finally:
         if held:
             held.stop()

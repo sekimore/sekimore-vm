@@ -282,8 +282,8 @@ init_kit() {
 # this user, so the VM's connections go where this Mac's own go, through a VPN too; vmnet's NAT
 # (virtio-net,nat) may not (Issue #174). It forwards no port of this Mac.
 wan_start() {
-  # left by a run that was killed with -9: only processes with this work folder's paths
-  _old=$(pgrep -f -- "$PROV/$1(-wan)?\.sock|$PROV/$1-gvproxy\.json" | grep -vx "$$")
+  # left by a run that was killed with -9: only our two programs, as started here with these paths
+  _old=$(pgrep -f -- "$GVPROXY -config $PROV/$1-gvproxy\.json|$VFKIT --cpus .*$PROV/$1\.sock,")
   for p in $_old; do kill -9 "$p" 2>/dev/null; done
   _s=$PROV/$1-wan.sock
   rm -f "$_s" "$PROV/$1-gvproxy.log"

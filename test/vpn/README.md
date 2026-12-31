@@ -25,7 +25,9 @@ there by their number.
 | `a public name`, `--name 1` | whether the gw VM gets an address that this Mac gets |
 | `large download` | one large file without a stop: a packet size that does not fit the tunnel shows here |
 | `sandbox` | the whole way from the sandbox container; needs rules that allow github.com |
-| `the download from before the switch` | what became of a connection that was open when the VPN was switched. `STILL GETS DATA` and `it began by the network`, with the VPN on: it goes on past the VPN |
+| `the download from before the switch` | what became of a connection that was open when the VPN was switched. It goes on past the VPN when the line has all three: `STILL GETS DATA`, `it began by the network`, and `this Mac's way to that host is now a tunnel (VPN)`. Without the third, the VPN does not take that host, and it is right that it goes on |
+
+`NOT KNOWN`: a tool gave no answer, or not a clear one. It says nothing about the VPN.
 
 What it cannot see: a VPN or a filter that takes the traffic without an interface of its own; whether the
 VPN's other end lets it through; UDP, which the zones do not have.
