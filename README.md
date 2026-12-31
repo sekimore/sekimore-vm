@@ -50,6 +50,8 @@ environment goes in except the terminal's kind.
   uncleaned.
 - A container can make its prompt look like your own. `shell` says on a line of its own which zone it
   enters, and when it ended.
+- `exec` gives the command no terminal, so a shell shows no prompt there. Programs that draw on the
+  screen (`claude`, `vim`, `top`) need `shell`: start them in it.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
 - A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
   `docker run`) goes on until `down`.
