@@ -683,11 +683,11 @@ check_build() {
   [ $r = 1 ] && [[ $o == *"[3/3] RUN echo this-step-fails"*"exit code: 7"* ]] && [ $seen = 0 ] && [ $r2 = 1 ] && [[ $o2 == *"$DENIED"* ]] && [ $r3 = 2 ] && [ -z "$left" ] && [ "$(cpid $S)" = "$p0" ]
   row container.build.fails $? "a step that fails is named ($o); a download from $DENIED fails, as in $S itself ($o2); $T is not built; $S works on and no new one waits" "step: $r, $o, its output in the log: $seen (0: yes); $DENIED: $r2, $o2; $T: $r3, $o3; left '$left'; init $p0 -> $(cpid $S)"
   # what a build leaves comes from sandbox's docker, which its root may have changed: a tar with nodes
-  t=$(mktemp -d -p /root); mkdir -p "$t/r/etc"; echo 'root:x:0:0::/:/bin/sh' > "$t/r/etc/passwd"; nodes "$t/r"; nodes "$t/r/etc"; printf 'user.sekivm.user=\0' > "$t/settings"
+  t=$(mktemp -d -p /root); mkdir -p "$t/r/etc"; echo 'root:x:0:0::/:/bin/sh' > "$t/r/etc/passwd"; nodes "$t/r"; nodes "$t/r/etc"; mkfifo "$t/r/etc/group"; printf 'user.sekivm.user=\0' > "$t/settings"
   k=$(tar -C "$t/r" -c . | tar -tv | grep -c '^[bc]'); o4=$(tar -C "$t/r" -c . | $lib/ct-make.sh --built "$t/settings" $S 2>&1); r4=$?
-  there=$(find "/var/lib/incus/storage-pools/$S/containers/$S-next/rootfs" '(' -type b -o -type c ')' 2>&1 | one); incus delete -f $S-next </dev/null >/dev/null 2>&1; rm -rf "${t:?}"
-  [ "$k" = 6 ] && [ $r4 = 0 ] && [ -z "$there" ]
-  row container.build.devices $? "a build's output with $k nodes of this VM's disk, memory and console: none is in the new $S" "nodes in the tar: $k (want 6); make $r4: $o4; nodes there: '$there'"
+  there=$(find "/var/lib/incus/storage-pools/$S/containers/$S-next/rootfs" '(' -type b -o -type c -o -type p ')' 2>&1 | one); timeout 60 incus delete -f $S-next </dev/null >/dev/null 2>&1; gone=$?; rm -rf "${t:?}"
+  [ "$k" = 6 ] && [ $r4 = 0 ] && [ -z "$there" ] && [ $gone = 0 ]
+  row container.build.devices $? "a build's output with $k nodes of this VM's disk, memory and console and a FIFO as /etc/group: none is in the new $S" "nodes in the tar: $k (want 6); make $r4: $o4; there: '$there'; deleted again $gone (want 0)"
   # sandbox's root may put another docker there: endless answers, without a line's end, none at all, or all of the image and an error
   # 600 MiB: an endless export took 315 MiB in 60 s and 326 in 300 s; one that is kept in memory takes GiB
   t=$(mktemp -d -p /root); bad=; real=$(cx $S sh -c 'command -v docker' </dev/null)

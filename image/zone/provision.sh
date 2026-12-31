@@ -527,11 +527,13 @@ fi
 # a device node of the image would be a real one in the container: Incus unpacks as this VM's root. None
 # is kept (a container's /dev is made when it starts); devices.lxc is the second guard, for one that gets
 # in all the same
-quiet find "$root" '(' -type b -o -type c ')' -delete
+# (nor a FIFO: the part of Incus that reads a file for us would wait at it for ever, and the root could
+# not be deleted any more)
+quiet find "$root" '(' -type b -o -type c -o -type p ')' -delete
 if [ -n "$built" ]; then
   while IFS= read -r -d '' kv; do quiet incus config set "$new" "$kv"; done < "$built"
   # who works in it: the image's USER, looked up in the image's own files (incus reads them inside the
-  # root, and each has its time: it may be a FIFO). exec and shell take user.sekivm.login, the layer's init SEKIVM_USER
+  # root). exec and shell take user.sekivm.login, the layer's init SEKIVM_USER
   user=$(incus config get "$new" user.sekivm.user </dev/null)
   login=$({ timeout -k 5 20 incus file pull "$new/etc/passwd" - </dev/null 2>/dev/null | head -c 1048576; echo; echo ::::; timeout -k 5 20 incus file pull "$new/etc/group" - </dev/null 2>/dev/null | head -c 1048576; } | LC_ALL=C tr -d '\000-\011\013-\037\177' \
     | awk -F: -v who="${user:-0}" 'BEGIN { n = split(who, w, ":"); u = w[1]; g = w[2]; num = u ~ /^[0-9]+$/; if (num) { uid = u; gid = 0; name = u } }
