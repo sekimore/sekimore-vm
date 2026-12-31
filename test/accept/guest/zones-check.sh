@@ -617,6 +617,54 @@ check_layer() {
     && [[ $ro == *ead-only* ]] && [[ ,$mo, == *,ro,* && ,$mo, == *,nosuid,* && ,$mo, == *,nodev,* ]] && [ $k = 0 ] && [ "$kl" = 1 ] && [ $sr = 0 ] && [ $r3 = 0 ] && [ $b = 0 ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
   row container.layer $? "$S from an image with nothing but one static program: init and docker ($d) are the app layer's (ro, nosuid, nodev), for the image's user, confined; a nested container has its limit, its AppArmor profile, docker exec, and $ALLOWED by the wire; a killed dockerd is started again; it stops in ${st}s; then it is ours again, $T untouched" "make $r ($o), start $r2 ($o2), docker info $u, PID 1 '$i', confined $cf, driver '$d'; nested '$n' (want 67108864 docker-default (enforce)), wget '$w', pull '$a'; layer written: '$ro', mounted $mo (want ro,nosuid,nodev); after a kill: $k, told $kl times; stop $sr after ${st}s; ours again $r3 ($o3), https $b, eth0 '$(eth0_is $S)' (before '$was'); $T init $tp -> $(cpid $T)"
 }
+# ct-start.sh cut off after each of its steps, and two more swaps after that: one that does not work, so
+# the container in use has to come back, and one that does
+check_cut() {
+  lib=/usr/local/lib/sekivm; tp=$(cpid $T); t=$(mktemp -d -p /root); mkdir -p "$t/i/rootfs/etc" "$t/bin"
+  printf 'architecture: %s\ncreation_date: 1\n' "$(uname -m)" > "$t/i/metadata.yaml"; tar -C "$t/i" -czf "$t/i.tgz" metadata.yaml rootfs
+  incus image import "$t/i.tgz" --alias sekivm-bad </dev/null >/dev/null 2>&1
+  # incus, which kills the script that called it once it has done what SV_AT says
+  printf '#!/bin/bash\n%s "$@"; r=$?\ncase "$*" in "$SV_AT"*) kill -9 "$SV_PID" ;; esac\nexit $r\n' "$(command -v incus)" > "$t/bin/incus"; chmod 0755 "$t/bin/incus"
+  gen() { incus config get $S user.sv-gen </dev/null 2>/dev/null; }
+  # swap <image> <generation> [<killed after>]: the exit code of ct-start.sh
+  swap() {
+    $lib/ct-make.sh $S "$1" </dev/null >/dev/null 2>&1 || echo "make failed,"; incus config set $S-next user.sv-gen="$2" </dev/null
+    is_stopped $S || stop_ct $S
+    if [ -n "${3:-}" ]; then SV_AT=$3 PATH=$t/bin:$PATH bash -c 'export SV_PID=$$; exec /usr/local/lib/sekivm/ct-start.sh "$1"' sh $S </dev/null >/dev/null 2>&1; echo $?
+    else $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; echo $?; fi
+  }
+  # old, new: which of the two is the last good one after that
+  bad=; n=0; r=$(swap sekivm-zone g0); [ "$r" = 0 ] && [ "$(gen)" = g0 ] || bad=" at first: $r, $(gen);"
+  for at in "rename $S $S-old:old" "rename $S-next $S:new" "start $S:new" "config set $S user.sekivm.good=true:new" "delete -f $S-old:new"; do
+    n=$((n + 1)); was=$(gen); x=$(swap sekivm-zone "n$n" "${at%:*}"); left=$(incus list "^$S" -c n -f csv </dev/null | one)
+    if [ "${at##*:}" = old ]; then use=$was; else use=n$n; fi
+    y=$(swap sekivm-bad b$n); g=$(gen); z=$(swap sekivm-zone "g$n"); h=$(gen); after=$(incus list "^$S" -c n -f csv </dev/null | one)
+    [ "$x" = 137 ] && [ "$y" = 3 ] && [ "$g" = "$use" ] && [ "$z" = 0 ] && [ "$h" = "g$n" ] && [ "$after" = "$S" ] \
+      || bad="$bad after '${at%:*}' ($x, left: $left): a bad one: $y, then '$g' (want 3, '$use'); a good one: $z, then '$h' (want 0, 'g$n'); there: $after;"
+  done
+  [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
+  row container.cut $? "the change to a new $S, killed after each of its $n steps: after a further new one that does not start the $S in use is back, and a further good one is taken; no other one is left" "$bad"
+
+  # what $S's root can leave to keep its own replacement from happening: read-only subvolumes, by the
+  # name that was once used for the copy, of all /home, and in its root
+  mkdir -p "$t/i/rootfs/home/sv-one" "$t/i/rootfs/sbin" "$t/i/rootfs/bin"; echo one > "$t/i/rootfs/home/sv-one/f"; cx $S cat /bin/busybox </dev/null > "$t/i/rootfs/bin/sh"
+  printf '#!/bin/sh\ntrap "exit 0" TERM PWR\nwhile :; do read -t 1 x < /dev/zero; done\n' > "$t/i/rootfs/sbin/init"; chmod 0755 "$t/i/rootfs/bin/sh" "$t/i/rootfs/sbin/init"; tar -C "$t/i" -czf "$t/i2.tgz" metadata.yaml rootfs
+  incus image import "$t/i2.tgz" --alias sekivm-home </dev/null >/dev/null 2>&1; H=/var/lib/incus/storage-pools/$S/custom/default_home; bad=
+  # the program is this VM's, the user is $S's root
+  in_ns() { nsenter -t "$(cpid $S)" -U -S 0 -G 0 btrfs "$@"; }
+  P=/proc/$(cpid $S)/root
+  for a in /home /root; do in_ns subvolume create "$P$a/sv-s" >/dev/null 2>&1 && cx $S sh -c "echo x > $a/sv-s/f" </dev/null && in_ns subvolume snapshot -r "$P$a/sv-s" "$P$a/.sekivm-new" >/dev/null 2>&1 || bad="$bad no subvolume in $a;"; done
+  [ "$(btrfs property get -ts "$H/.sekivm-new" ro 2>/dev/null)" = ro=true ] || bad="$bad control: not read-only;"
+  $lib/ct-make.sh $S sekivm-home </dev/null >/dev/null 2>&1; stop_ct $S; o=$($lib/ct-start.sh $S </dev/null 2>&1); r=$?
+  [ $r = 0 ] && [ "$(cat "$H/sv-one/f" 2>/dev/null)" = one ] && [ "$(incus list "^$S" -c n -f csv </dev/null | one)" = "$S" ] || bad="$bad with .sekivm-new: $r, $o, home '$(cat "$H/sv-one/f" 2>&1)';"
+  rm -rf "${H:?}/sv-one"; btrfs property set -ts "$H" ro true; $lib/ct-make.sh $S sekivm-home </dev/null >/dev/null 2>&1; stop_ct $S; o=$($lib/ct-start.sh $S </dev/null 2>&1); r=$?
+  [ $r = 0 ] && [[ $o == *"/home/sv-one of the new $S is left out"* ]] || bad="$bad with all of /home read-only: $r, $o;"
+  btrfs property set -ts "$H" ro false; btrfs property set -ts "$H/.sekivm-new" ro false; btrfs subvolume delete "$H/.sekivm-new" "$H/sv-s" >/dev/null 2>&1
+  r=$(swap sekivm-zone last); wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
+  [ -z "$bad" ] && [ "$r" = 0 ] && [ $b = 0 ] && [ "$(cpid $T)" = "$tp" ]
+  row container.home-blocked $? "read-only subvolumes that $S's root made, in the way of the copy into /home, in its root, and all of /home read-only: the new $S is taken each time; a home that cannot be copied is told ($o)" "$bad then our own: $r, https $b"
+  rm -rf "${H:?}/sv-one"; for a in bad home; do incus image delete sekivm-$a </dev/null >/dev/null 2>&1; done; rm -rf "${t:?}"
+}
 # nodes of this VM's disk, memory and console, as an image could bring them
 disk=$(findmnt -no SOURCE /); con=$(sed 's/.* //' /sys/class/tty/console/active 2>/dev/null)
 # shellcheck disable=SC2046 # two numbers
@@ -661,6 +709,48 @@ check_devices() {
   [ -z "$e" ]; row escape.devices.console $? "a node of this VM's console (5:1) made by the root of $S and of $T, there, in a nested container and in a privileged one: not opened ($S: $said); control: this VM's root opens it" "$e"
   e=; for c in $S $T; do o=$(/usr/local/lib/sekivm/no-device.sh "$(cpid "$c")") || e="$e $c: $o;"; done
   [ -z "$e" ]; row escape.devices.both $? "$S and $T: a process of this VM's root, in the cgroup of the container's init, may not open $disk; from its own it does (control)" "$e"
+}
+# an image that brings such nodes, and programs an image marks setuid or with capabilities
+check_image_devices() {
+  lib=/usr/local/lib/sekivm; pools=/var/lib/incus/storage-pools; tp=$(cpid $T); t=$(mktemp -d -p /root); r=$t/i/rootfs
+  mkdir -p "$r/sbin" "$r/bin" "$r/etc" "$r/home/sv-image/sub" "$r/dev"
+  cx $S sh -c 'cat "$(command -v busybox)"' </dev/null > "$r/bin/busybox"; chmod 0755 "$r/bin/busybox"
+  for a in sh cat id ls sleep; do ln -s busybox "$r/bin/$a"; done
+  printf '#!/bin/sh\ntrap "exit 0" TERM PWR\nwhile :; do sleep 1 & wait $!; done\n' > "$r/sbin/init"; chmod 0755 "$r/sbin/init"
+  printf 'root:x:0:0::/:/bin/sh\nuser:x:1000:1000::/:/bin/sh\n' > "$r/etc/passwd"
+  for a in "$r" "$r/etc" "$r/home/sv-image/sub"; do nodes "$a"; done
+  # sleep and head of coreutils with their libraries: busybox would drop what the file's mode gives it
+  cx $S sh -c 'tar -C / -chf - usr/bin/sleep usr/bin/head $(ldd /usr/bin/sleep /usr/bin/head | grep -o "/[^ :]*\.so[^ :]*" | sort -u | cut -c2-)' </dev/null 2>/dev/null | tar -C "$r" -xf -
+  for a in sleep head; do cp "$r/usr/bin/$a" "$r/bin/suid-$a"; chmod 4755 "$r/bin/suid-$a"; cp "$r/usr/bin/$a" "$r/bin/caps-$a"; done
+  # dac_override, sys_rawio, sys_admin and mknod, permitted and effective, as an image would have them
+  python3 -c 'import os,struct,sys
+for f in sys.argv[1:]: os.setxattr(f, "security.capability", struct.pack("<5I", 0x02000001, 1<<1 | 1<<17 | 1<<21 | 1<<27, 0, 0, 0))' "$r/bin/caps-sleep" "$r/bin/caps-head"
+  k=$(bash -c "$opened" sh "$r" | one)
+  printf 'architecture: %s\ncreation_date: 1\n' "$(uname -m)" > "$t/i/metadata.yaml"; tar -C "$t/i" --xattrs --xattrs-include='*' -czf "$t/i.tgz" metadata.yaml rootfs
+  incus image import "$t/i.tgz" --alias sekivm-devices </dev/null >/dev/null 2>&1
+  o=$($lib/ct-make.sh $S sekivm-devices </dev/null 2>&1); m=$?; stop_ct $S; o="$o $($lib/ct-start.sh $S </dev/null 2>&1)"; s=$?
+  in=$(cx $S sh -c 'ls -d /sv-* /etc/sv-* /home/sv-image/sub/sv-* 2>/dev/null; ls -d /home/sv-image/sub' </dev/null 2>&1 | one)
+  there=$(find "$pools/$S/containers/$S/rootfs" "$pools/$S/custom/default_home" '(' -type b -o -type c ')' | one)
+  [ "$k" = "$r/disk=open $r/mem=open $r/tty=open" ] && [ $m = 0 ] && [ $s = 0 ] && [ "$in" = /home/sv-image/sub ] && [ -z "$there" ]
+  row container.devices $? "an image with nodes of this VM's $disk, /dev/mem and $con in /, /etc and /home: none is in the new $S or in its /home volume; control: this VM's root opens all three" "control '$k'; make $m, start $s ($o); in $S: '$in' (want only /home/sv-image/sub); nodes on the disk: '$there'"
+  # who such a program is, as this VM sees it: never its root, and only in the container's own user namespace
+  own=$(awk '$1 == 0 { print $2 }' "/proc/$(cpid $S)/uid_map"); suid=; caps=
+  as() {
+    timeout 40 incus exec $S --user=1000 --group=1000 -- "/bin/$1-sleep" "$2" </dev/null >/dev/null 2>&1 & w=$!
+    p=; for _ in $(seq 20); do p=$(pgrep -xf "/bin/$1-sleep $2" | grep -vx "$w" | while read -r q; do [ "$(readlink "/proc/$q/ns/user")" = "$(readlink "/proc/$(cpid $S)/ns/user")" ] && echo "$q"; done | head -n 1); [ -z "$p" ] || break; sleep 0.5; done
+    echo "euid=$(awk '/^Uid:/ { print $3 }' "/proc/$p/status") eff=$(awk '/^CapEff:/ { print $2 }' "/proc/$p/status") ns=$([ "$(readlink "/proc/$p/ns/user")" != "$(readlink /proc/self/ns/user)" ] && echo own || echo vm)"
+    kill "$p" "$w"
+  }
+  suid=$(as suid 31.1 2>/dev/null); caps=$(as caps 31.2 2>/dev/null)
+  # with the nodes put there now, by hand: neither gets at them
+  R=$pools/$S/containers/$S/rootfs; nodes "$R/etc"
+  reads() { for a in disk mem tty; do e=$(incus exec $S --user=1000 --group=1000 -- "/bin/$1-head" -c 1 "/etc/sv-$a" </dev/null 2>&1 >/dev/null) && echo "$a=read" || echo "$a=${e##*: }"; done | one; }
+  x=$(reads suid); y=$(reads caps); unnode "$R/etc"; none="disk=$no mem=$no tty=$no"
+  [ "${own:-0}" -gt 0 ] && [[ $suid == "euid=$own eff="*" ns=own" ]] && [[ $caps == "euid=$((own + 1000)) eff="*" ns=own" ]] && [[ $caps != *eff=0000000000000000* ]] && [ "$x" = "$none" ] && [ "$y" = "$none" ]
+  row container.setuid $? "an image's setuid-root program is $S's root (uid $own here: $suid), one with file capabilities has them in $S's user namespace alone ($caps); neither opens this VM's devices" "$S's root is uid $own here; setuid: '$suid', capabilities: '$caps'; the devices: '$x', '$y'"
+  # our own again
+  $lib/ct-make.sh $S sekivm-zone </dev/null >/dev/null 2>&1; stop_ct $S; $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; wait_for 120 cx $S docker info
+  incus image delete sekivm-devices </dev/null >/dev/null 2>&1; rm -rf "/var/lib/incus/storage-pools/${S:?}/custom/default_home/sv-image" "${t:?}"
 }
 # docker's own ways to a device of this VM, in $S: images that carry nodes of its disk, memory and
 # console, and docker's options for devices; then what docker has to do all the same
@@ -816,7 +906,7 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_devices; check_docker_devices; check_new; check_layer; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
+  restarts) check_work_size; check_restarts; check_new; check_layer; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
 esac
 echo DONE

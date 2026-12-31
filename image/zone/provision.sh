@@ -194,6 +194,11 @@ systemctl enable --now srv-layer.mount >/dev/null 2>&1 || fail "srv-layer.mount:
 case ,$(findmnt -no OPTIONS /srv/layer), in *,ro,*nosuid,*nodev,*) ;; *) fail "/srv/layer is not ro,nosuid,nodev: $(findmnt -no OPTIONS /srv/layer)" ;; esac
 t_layer=$(date +%s)
 
+# the VM's console is a file on the host, and a container can make the kernel print as much as it likes
+# (failed mounts, out of memory). Only what is worse than an error goes there; the journal has it all
+echo 'kernel.printk = 3 4 1 7' > /etc/sysctl.d/99-sekivm-console.conf
+sysctl -q -p /etc/sysctl.d/99-sekivm-console.conf || fail "kernel.printk"
+
 # /work: an ext4 in a loop file. -m 0: no blocks set aside for uid 0
 mkdir -p /srv/work /var/lib/sekivm-vm-canary
 work=/var/lib/sekivm/work.img
@@ -467,6 +472,12 @@ if [ -n "$policy" ]; then
 fi
 [ -s /var/lib/sekivm/zone-seccomp ] || fail "no /var/lib/sekivm/zone-seccomp"
 quiet incus config device set "$new" root size="$DISK"
+# a device node of the image would be a real one in the container: Incus unpacks as this VM's root. None
+# is kept (a container's /dev is made when it starts); devices.lxc is the second guard, for one that gets
+# in all the same
+root=/var/lib/incus/storage-pools/$c/containers/$new/rootfs
+[ -d "$root" ] && [ ! -L "$root" ] || fail "no root for $new"
+quiet find "$root" '(' -type b -o -type c ')' -delete
 quiet incus config device add "$new" work disk source=/srv/work path=/work shift=true
 init=
 if [ -n "$layer" ]; then
@@ -501,61 +512,91 @@ cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
 #!/bin/bash
 # ct-start.sh <container>: starts it when it does not run; with a new one made by ct-make.sh waiting,
 # that one. The one before is kept as <container>-old until the new one has started, confined, and its
-# init has lived for 5 s. Otherwise the new one is deleted and the one before starts again: exit 3.
-# The names tell how far a run got, so one that was cut off anywhere is finished by the next:
-# <container>-old is always one that worked.
+# init has lived for 5 s; then the new one is marked good. Otherwise the new one is deleted and the one
+# before starts again: exit 3.
+# The names and the mark tell how far a run got, so one that was cut off anywhere is finished first by
+# the next: with an unmarked <container>, <container>-old is the last good one; with a marked one, a
+# leftover. So the one that is kept when a new one takes over has always passed.
 set -u
 c=$1 say=
 fail() { echo "ERROR: $*" >&2; exit 1; }
 run() { local o; o=$("$@" </dev/null 2>&1) || { say=$(echo "$o" | grep -m 1 . | cut -c1-300); return 1; }; }
 has() { grep -qx "$1" <<<"$all"; }
 look() { all=$(incus list -c n -f csv </dev/null) || fail "Incus does not answer"; }
+running() { [ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ]; }
+good() { [ "$(incus config get "$c" user.sekivm.good </dev/null 2>/dev/null)" = true ]; }
+# on_trial: there is a last good one to go back to
+on_trial() { has "$c-old" && ! good; }
+drop_old() { run incus delete -f "$c-old" || echo "$c-old is not deleted: $say" >&2; look; }
 mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock 9
 look
-[ "$(incus list "^$c\$" -c s -f csv </dev/null)" != RUNNING ] || { echo "$c runs already; a new one waits until it is stopped"; exit 0; }
-if has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; then
-  if has "$c" && has "$c-old"; then run incus delete -f "$c" || fail "$say"
-  elif has "$c"; then run incus rename "$c" "$c-old" || fail "$say"; fi
-  run incus rename "$c-next" "$c" || fail "$say"
-elif ! has "$c" && has "$c-old"; then run incus rename "$c-old" "$c" || fail "$say"
-fi
-look
-
 # homes: what the image has in /home and the volume has not. Only here, where no container uses the
-# volume: a link put there meanwhile would lead this copy out of it
+# volume: a link put there meanwhile would lead this copy out of it. What does not work leaves that home
+# out, until the next start: the volume is the container's, which could stop its replacement otherwise
 homes() {
-  local from=/var/lib/incus/storage-pools/$c/containers/$c/rootfs/home to=/var/lib/incus/storage-pools/$c/custom/default_home f n
+  local from=/var/lib/incus/storage-pools/$c/containers/$c/rootfs/home to=/var/lib/incus/storage-pools/$c/custom/default_home f n t r=0
   [ "$(incus config get "$c" user.sekivm.homes </dev/null)" != true ] || return 0
   if [ -d "$from" ] && [ ! -L "$from" ]; then
-    rm -rf "${to:?}/.sekivm-new"
+    rm -rf "${to:?}"/.sekivm-new.* 2>/dev/null
     while IFS= read -r -d '' f; do
       n=${f##*/}; { [ ! -e "$to/$n" ] && [ ! -L "$to/$n" ]; } || continue
-      { run cp -a --reflink=auto "$f" "$to/.sekivm-new" && run mv -T "$to/.sekivm-new" "$to/$n"; } || { rm -rf "${to:?}/.sekivm-new"; return 1; }
+      { t=$(mktemp -d "$to/.sekivm-new.XXXXXXXX" 2>&1) || { say=$t t=; false; }; } && run cp -a --reflink=auto "$f" "$t/new" && run find "$t/new" '(' -type b -o -type c ')' -delete && run mv -T "$t/new" "$to/$n" \
+        || { r=1; echo "/home/$n of the new $c is left out: $say" >&2; }
+      [ -z "$t" ] || rm -rf "${t:?}"
     done < <(find "$from" -mindepth 1 -maxdepth 1 -print0)
   fi
-  run incus config set "$c" user.sekivm.homes=true
+  [ $r != 0 ] || run incus config set "$c" user.sekivm.homes=true || echo "$say" >&2
 }
 pid() { incus list "^$c\$" -c p -f csv </dev/null; }
 up() {
   local p
-  homes || { say="its /home: $say"; return 1; }
-  run incus start "$c" && run /usr/local/lib/sekivm/confined.sh "$c" || return 1
-  has "$c-old" || return 0
-  p=$(pid); sleep 5
-  [ "${p:-0}" -gt 0 ] && [ "$(pid)" = "$p" ] || { say="its init ended within 5 s"; return 1; }
+  running || { homes; run incus start "$c" || return 1; }
+  run /usr/local/lib/sekivm/confined.sh "$c" || return 1
+  if on_trial; then
+    p=$(pid); sleep 5
+    [ "${p:-0}" -gt 0 ] && [ "$(pid)" = "$p" ] || { say="its init ended within 5 s"; return 1; }
+  fi
+  good || run incus config set "$c" user.sekivm.good=true || { say="it is not marked good: $say"; return 1; }
 }
-if up; then
-  if has "$c-old"; then run incus delete -f "$c-old" || echo "$c-old is not deleted: $say" >&2; echo "$c is the new one"; else echo "$c runs"; fi
-  exit 0
+next() { has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; }
+# settle: starts <container> and checks it; one on trial that fails gives way to the one before
+settle() {
+  local trial='' why
+  ! on_trial || trial=1
+  if up; then
+    if [ -n "$trial" ]; then drop_old; echo "$c is the new one"; else echo "$c runs"; fi
+    return 0
+  fi
+  [ -n "$trial" ] || fail "$c: $say"
+  # not the new one's fault: both stay, and the next start tries it again
+  [ "$(systemctl is-system-running 2>/dev/null)" != stopping ] || fail "this VM shuts down, the new $c is not tried to the end"
+  why=$say
+  { run incus delete -f "$c" && run incus rename "$c-old" "$c"; } || fail "the new $c does not start ($why), and the one before is not back: $say"
+  look
+  up || fail "the new $c does not start ($why), nor does the one before: $say"
+  echo "ERROR: the new $c does not start, the one before runs again: $why" >&2
+  return 3
+}
+
+if has "$c" && has "$c-old" && good; then drop_old; fi
+was=; ! running || was=1
+if [ -n "$was" ] && ! on_trial; then echo "$c runs already; a new one waits until it is stopped"; exit 0; fi
+if has "$c" && on_trial; then
+  settle; r=$?
+  { [ -z "$was" ] && next; } || exit $r
+  run incus stop "$c" --timeout 30 || run incus stop -f "$c" || fail "$say"
 fi
-has "$c-old" || fail "$c: $say"
-why=$say
-{ run incus delete -f "$c" && run incus rename "$c-old" "$c"; } || fail "the new $c does not start ($why), and the one before is not back: $say"
-look
-up || fail "the new $c does not start ($why), nor does the one before: $say"
-echo "ERROR: the new $c does not start, the one before runs again: $why" >&2
-exit 3
+if next; then
+  # a leftover that cannot be deleted: no name for the good one to wait under
+  if has "$c" && has "$c-old"; then echo "the new $c is not taken: $c-old is in the way" >&2
+  elif has "$c"; then run incus rename "$c" "$c-old" || echo "the new $c is not taken: $say" >&2; fi
+  look
+  has "$c" || run incus rename "$c-next" "$c" || echo "the new $c is not taken: $say" >&2
+  look
+fi
+if ! has "$c" && has "$c-old"; then run incus rename "$c-old" "$c" || fail "$say"; look; fi
+settle
 EOF
 chmod 0755 /usr/local/lib/sekivm/ct-make.sh /usr/local/lib/sekivm/ct-start.sh
 
