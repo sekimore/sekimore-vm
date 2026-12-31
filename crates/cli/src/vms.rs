@@ -1,11 +1,13 @@
 //! `sekimore-vm ls`, `create` and `destroy`: the zone VMs and their names. Through the daemon when
 //! one runs, else with the same functions the daemon calls ([`sekimore_vm_service::vms`]).
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use sekimore_vm_api::{CreateVm, Destroyed, ErrorBody, VmState, ZoneVm, ZoneVms, PATH_VMS};
+use sekimore_vm_api::{
+    CreateVm, Destroyed, ErrorBody, VmState, ZoneVm, ZoneVms, DEFAULT_VM, PATH_VMS,
+};
 use sekimore_vm_service::config::Paths;
 use sekimore_vm_service::sizes::{gib, parse_size};
 use sekimore_vm_service::vms::{self, VmsError};
@@ -123,6 +125,13 @@ pub fn main(cmd: &str, paths: &Paths, args: &[String]) -> ExitCode {
             if !vms::valid_name(name) {
                 return fail(cmd, format!("{name:?}: no zone VM of that name"));
             }
+            // refused before anybody types a name for it
+            if name.as_str() == DEFAULT_VM {
+                return fail(
+                    cmd,
+                    local(vms::destroy(paths, name)).err().unwrap_or_default(),
+                );
+            }
             if !yes {
                 match confirmed(name) {
                     Ok(true) => {}
@@ -178,7 +187,8 @@ fn create_args(args: &[&String]) -> Result<CreateVm, Option<String>> {
 
 /// The person types the name. Without a terminal nothing is asked, and nothing deleted.
 fn confirmed(name: &str) -> Result<bool, String> {
-    if !crate::tty::is_terminal() {
+    // the question goes to stderr, so stdout may be a pipe (--json)
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         return Err(format!(
             "not a terminal, nothing deleted. To delete {name} and its disk: sekimore-vm destroy {name} --yes"
         ));
@@ -186,8 +196,9 @@ fn confirmed(name: &str) -> Result<bool, String> {
     // an answer from before the question is not one
     sys::drop_typed()
         .map_err(|e| format!("this terminal cannot be asked ({e}), nothing deleted"))?;
-    print!("{name} and its disk go for good. Type its name: ");
-    let _ = std::io::stdout().flush();
+    // on stderr: stdout is the answer, JSON with --json
+    eprint!("{name} and its disk go for good. Type its name: ");
+    let _ = std::io::stderr().flush();
     let mut line = String::new();
     std::io::stdin()
         .lock()

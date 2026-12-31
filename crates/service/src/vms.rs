@@ -77,6 +77,9 @@ struct Entry {
     cpus: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk_mib: Option<u64>,
+    /// What a later version of the same format wrote: kept as it is when the file is written again.
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +88,8 @@ struct Registry {
     /// The number of the next id: ids are never used twice.
     next: u64,
     vms: Vec<Entry>,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Registry {
@@ -93,6 +98,7 @@ impl Default for Registry {
             format: FORMAT,
             next: 2,
             vms: Vec::new(),
+            other: Default::default(),
         }
     }
 }
@@ -107,6 +113,11 @@ fn valid_id(id: &str) -> bool {
     id.strip_prefix('z').is_some_and(|n| {
         !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
     })
+}
+
+/// The number of an id this module gave.
+fn id_number(id: &str) -> Option<u64> {
+    valid_id(id).then(|| id[1..].parse().ok()).flatten()
 }
 
 fn file(paths: &Paths) -> PathBuf {
@@ -155,13 +166,38 @@ fn read(paths: &Paths) -> Result<Registry, VmsError> {
             r.format
         )));
     }
-    // a name is printed as it is: one edited in by hand that is not a name is not taken
-    if let Some(e) = r.vms.iter().find(|e| !valid_name(&e.name)) {
-        return Err(VmsError::Failed(format!(
-            "{}: {:?} is not a name this program gave",
-            f.display(),
-            e.name
-        )));
+    // a name is printed as it is, and an id names the folder that destroy deletes: a file edited
+    // by hand that could have two names on one disk, or a new one on an old disk, is not taken
+    let broken = |why: String| {
+        Err(VmsError::Failed(format!(
+            "{}: {why}: nothing is changed; put it right by hand",
+            f.display()
+        )))
+    };
+    let mut names = std::collections::HashSet::new();
+    let mut ids = std::collections::HashSet::new();
+    for e in &r.vms {
+        if !valid_name(&e.name) {
+            return broken(format!("{:?} is not a name this program gave", e.name));
+        }
+        let Some(n) = id_number(&e.id) else {
+            return broken(format!(
+                "{} has the id {:?}, which this program did not give",
+                e.name, e.id
+            ));
+        };
+        if !names.insert(e.name.as_str()) {
+            return broken(format!("{} is in it twice", e.name));
+        }
+        if !ids.insert(n) {
+            return broken(format!("the id {} is in it twice", e.id));
+        }
+        if n >= r.next {
+            return broken(format!("the id {} is not below next ({})", e.id, r.next));
+        }
+    }
+    if r.next < 2 {
+        return broken(format!("next is {}, below the first id", r.next));
     }
     Ok(r)
 }
@@ -176,7 +212,33 @@ fn write(paths: &Paths, r: &Registry) -> Result<(), VmsError> {
         .and_then(|_| t.sync_all())
         .map_err(failed)?;
     drop(t);
-    fs::rename(&tmp, &f).map_err(failed)
+    replace(&tmp, &f).map_err(failed)?;
+    // the rename itself on the disk, too (Unix; Windows has no handle for a folder to flush)
+    #[cfg(unix)]
+    File::open(&paths.home)
+        .and_then(|d| d.sync_all())
+        .map_err(failed)?;
+    Ok(())
+}
+
+/// `rename`, tried again for a moment on Windows while another program (a virus scanner, an
+/// indexer) has the file open without sharing it.
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if cfg!(windows) && tries < 20 && sharing(&e) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
+fn sharing(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32))
 }
 
 fn zone_vm(paths: &Paths, name: &str, id: &str, state: VmState) -> ZoneVm {
@@ -237,7 +299,10 @@ pub fn create(paths: &Paths, c: &CreateVm) -> Result<ZoneVm, VmsError> {
         )));
     }
     if c.memory_mib.is_some() || c.cpus.is_some() || c.disk_mib.is_some() {
-        sizes::check_new(paths, c.memory_mib, c.cpus, c.disk_mib).map_err(VmsError::Invalid)?;
+        // that this computer cannot be measured is not the caller's mistake
+        let computer = crate::sys::computer(&paths.disks)
+            .map_err(|e| VmsError::Failed(format!("this computer's size: {e}")))?;
+        sizes::check_new(&computer, c.memory_mib, c.cpus, c.disk_mib).map_err(VmsError::Invalid)?;
     }
     let _l = lock(paths)?;
     let mut r = read(paths)?;
@@ -251,6 +316,7 @@ pub fn create(paths: &Paths, c: &CreateVm) -> Result<ZoneVm, VmsError> {
         memory_mib: c.memory_mib,
         cpus: c.cpus,
         disk_mib: c.disk_mib,
+        other: Default::default(),
     };
     r.next += 1;
     r.vms.push(e);
@@ -449,27 +515,88 @@ mod tests {
         assert_eq!(list(&p, VmState::Stopped).unwrap().vms.len(), 1);
     }
 
+    /// A file put together by hand: destroy must not take another VM's disk for this one's.
     #[test]
-    fn an_id_from_elsewhere_deletes_nothing() {
+    fn a_file_whose_ids_do_not_add_up_deletes_nothing() {
         let h = home();
         let p = paths(&h.join("state"));
-        fs::create_dir_all(p.disks.join("zone")).unwrap();
-        for id in ["zone", "..", "z0", "z", "z2/../zone"] {
-            let r = Registry {
-                format: 1,
-                next: 2,
-                vms: vec![Entry {
-                    name: "x".into(),
-                    id: id.into(),
-                    memory_mib: None,
-                    cpus: None,
-                    disk_mib: None,
-                }],
-            };
-            write(&p, &r).unwrap();
-            assert_eq!(destroy(&p, "x").unwrap_err().code(), 500, "{id}");
+        for d in ["zone", "z2", "z3"] {
+            fs::create_dir_all(p.disks.join(d)).unwrap();
         }
-        assert!(p.disks.join("zone").exists());
+        let entry = |name: &str, id: &str| format!(r#"{{"name": "{name}", "id": "{id}"}}"#);
+        let cases = [
+            ("an id not given", 4, vec![entry("x", "zone")]),
+            ("a path as id", 4, vec![entry("x", "z2/../zone")]),
+            ("z0", 4, vec![entry("x", "z0")]),
+            ("z", 4, vec![entry("x", "z")]),
+            ("z02", 4, vec![entry("x", "z02")]),
+            (
+                "one disk, two names",
+                4,
+                vec![entry("x", "z2"), entry("y", "z2")],
+            ),
+            (
+                "one name twice",
+                4,
+                vec![entry("x", "z2"), entry("x", "z3")],
+            ),
+            // the next create would get the disk of y
+            (
+                "next not above the ids",
+                3,
+                vec![entry("x", "z2"), entry("y", "z3")],
+            ),
+            ("next below the first", 1, vec![]),
+        ];
+        for (what, next, vms) in cases {
+            let body = format!(
+                r#"{{"format": 1, "next": {next}, "vms": [{}]}}"#,
+                vms.join(",")
+            );
+            fs::write(file(&p), &body).unwrap();
+            assert_eq!(destroy(&p, "x").unwrap_err().code(), 500, "{what}");
+            assert_eq!(create(&p, &named("new")).unwrap_err().code(), 500, "{what}");
+            assert_eq!(
+                list(&p, VmState::Stopped).unwrap_err().code(),
+                500,
+                "{what}"
+            );
+            assert_eq!(fs::read_to_string(file(&p)).unwrap(), body, "{what}");
+        }
+        for d in ["zone", "z2", "z3"] {
+            assert!(p.disks.join(d).exists(), "{d}");
+        }
+    }
+
+    #[test]
+    fn what_a_later_version_wrote_stays() {
+        let h = home();
+        let p = paths(&h.join("state"));
+        let body = r#"{"format": 1, "next": 3, "later": [1],
+            "vms": [{"name": "a", "id": "z2", "label": "kept"}]}"#;
+        fs::write(file(&p), body).unwrap();
+        create(&p, &named("b")).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(file(&p)).unwrap()).unwrap();
+        assert_eq!(v["later"], serde_json::json!([1]));
+        assert_eq!(v["vms"][0]["label"], "kept");
+        assert_eq!(v["vms"][1]["id"], "z3");
+    }
+
+    #[test]
+    fn creates_at_once_get_ids_of_their_own() {
+        let h = home();
+        let p = paths(&h.join("state"));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || create(&p, &named(&format!("vm{i}"))).unwrap().disk)
+            })
+            .collect();
+        let disks: std::collections::HashSet<String> =
+            threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(disks.len(), 8);
+        let r = read(&p).unwrap();
+        assert_eq!((r.vms.len(), r.next), (8, 10));
     }
 
     #[test]

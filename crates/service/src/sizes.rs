@@ -460,12 +460,11 @@ pub fn wanted(paths: &Paths) -> Result<ZoneSizes, String> {
 /// Whether sizes given for a new zone VM can be had on this computer: as `[vm]` would be checked for
 /// a disk not made yet. Said with the CLI's words (`memory`, not `vm.memory`).
 pub fn check_new(
-    paths: &Paths,
+    c: &Computer,
     memory_mib: Option<u64>,
     cpus: Option<u32>,
     disk_mib: Option<u64>,
 ) -> Result<(), String> {
-    let c = crate::sys::computer(&paths.disks).map_err(|e| format!("this computer's size: {e}"))?;
     // as a person would write it: in G when it is whole, which takes the larger numbers
     let written = |m: u64| match m % GIB {
         0 => format!("{}G", m / GIB),
@@ -477,7 +476,7 @@ pub fn check_new(
         disk: disk_mib.map(written),
         ..Default::default()
     };
-    compute(&v, &c, &Have::default()).map(|_| ()).map_err(|e| {
+    compute(&v, c, &Have::default()).map(|_| ()).map_err(|e| {
         e.replace("vm.memory", "memory")
             .replace("vm.cpus", "cpus")
             .replace("vm.disk", "disk")

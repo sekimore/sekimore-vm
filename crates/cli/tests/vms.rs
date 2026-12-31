@@ -185,6 +185,9 @@ fn what_create_refuses_changes_nothing() {
         ),
         (&["create", "Shop"], "a name is a-z 0-9 -"),
         (&["create", "a_b"], "a name is a-z 0-9 -"),
+        (&["create", "ショップ"], "a name is a-z 0-9 -"),
+        (&["create", "caf\u{e9}"], "a name is a-z 0-9 -"),
+        (&["create", "a\u{200b}b"], "a name is a-z 0-9 -"),
         (&["create", "gw"], "gw: that name is the runtime's own"),
         (&["create", "zone"], "zone: that name is the runtime's own"),
         (
@@ -258,6 +261,9 @@ fn destroy_takes_the_name_typed_and_the_disk_with_it() {
             "zone is the default zone VM: this version does not delete it",
         ),
         (&["destroy", "Nope", "--yes"], "no zone VM of that name"),
+        (&["destroy", "ショップ", "--yes"], "no zone VM of that name"),
+        // refused before a name is typed for it
+        (&["destroy", "zone"], "zone is the default zone VM"),
     ] {
         let (code, out, err) = h.cli(args);
         assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
