@@ -65,6 +65,9 @@ assert_host
 # no parts of the disk: slice 1's zone VM has no containers (slice1.toml)
 KIT_SETTINGS=slice1.toml
 init_kit
+# the gw kit (accept-gw.sh) approves in the same home; slice 1 has no gateway, and approvals of
+# a run before make up refuse what it cannot reach: a store of its own, never approved in
+export SEKIMORE_VM_APPROVALS=$WORK/slice1-approvals
 
 # --- disks: the spike's seed method (copy, cloud-init seed, one provisioning boot) ---------------
 TODO=

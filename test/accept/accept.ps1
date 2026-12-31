@@ -89,6 +89,9 @@ try {
   # the VM's memory and CPUs, not those this computer would give; no parts of the disk: slice 1's
   # zone VM has no containers (slice1.toml)
   $env:SEKIMORE_VM_CONFIG = Join-Path $Here 'slice1.toml'
+  # the gw kit (accept-gw.ps1) approves in the same home; slice 1 has no gateway, and approvals of
+  # a run before make up refuse what it cannot reach: a store of its own, never approved in
+  $env:SEKIMORE_VM_APPROVALS = Join-Path $Work 'slice1-approvals'
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run of this script
