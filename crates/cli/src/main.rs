@@ -49,6 +49,7 @@ use sekimore_vm_service::{daemon, relay, sizes, sys};
 use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
+mod build;
 mod enter;
 mod folders;
 mod login;
@@ -95,6 +96,9 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "shell" | "exec") {
         return enter::main(cmd, &args[1..]);
+    }
+    if cmd == "build" {
+        return build::main(&args[1..]);
     }
     if matches!(cmd, "login" | "logout") {
         return match Paths::from_env() {
@@ -161,11 +165,12 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!(
-            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             vms::USAGE,
             login::USAGE,
             proxy::USAGE,
             enter::USAGE,
+            build::USAGE,
             ssh::USAGE,
             folders::USAGE
         );

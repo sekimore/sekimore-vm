@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use sekimore_vm_guest_agent::{serve, Config};
-use sekimore_vm_proto::enter::{Start, ToHost, Zone, GIT_VAR};
+use sekimore_vm_proto::enter::{Start, ToHost, Work, Zone, GIT_VAR};
 use sekimore_vm_proto::files::{File, Set};
 
 struct Vm {
@@ -39,6 +39,7 @@ impl Vm {
             sync: Vec::new(),
             incus: self.dir.join("incus"),
             control: "/nonexistent".into(),
+            build: "/nonexistent".into(),
             files: self.dir.join("gateway"),
             hook: self.dir.join("hook"),
             signing: None,
@@ -329,6 +330,7 @@ fn a_session_gets_the_variables_of_the_set_in_use() {
     fs::set_permissions(&incus, fs::Permissions::from_mode(0o755)).unwrap();
     let told = |zone| {
         let start = Start {
+            work: Work::Exec,
             zone,
             root: false,
             tty: None,

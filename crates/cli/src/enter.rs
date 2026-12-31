@@ -131,7 +131,7 @@ fn run(paths: &Paths, shell: bool, a: Args) -> Result<ExitCode, String> {
         true => Some(tty::RawMode::enter().map_err(|e| format!("the terminal: {e}"))?),
         false => None,
     };
-    let end = session(conn, shell, |b| tty::write(&mut io::stdout(), b));
+    let end = session(conn, shell, None, |b| tty::write(&mut io::stdout(), b));
     if let Some(m) = raw_mode {
         // cut off, the daemon did not put the terminal back
         m.leave(end.is_err());
@@ -147,20 +147,25 @@ pub fn connect(paths: &Paths, zone: &str, req: &ExecRequest) -> Result<Stream, S
     if len > START_MAX {
         return Err(EnterError::Command(len).to_string());
     }
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    ask(paths, &exec_path(zone), &body)
+}
+
+/// A request that is answered with a session.
+pub fn ask(paths: &Paths, path: &str, body: &[u8]) -> Result<Stream, String> {
     let mut s = Stream::connect(paths.api_socket()).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             "the VMs do not run: sekimore-vm up starts them".to_string()
         }
         _ => e.to_string(),
     })?;
-    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     let head = format!(
         "POST {} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: {UPGRADE}\r\nContent-Length: {}\r\n\r\n",
-        exec_path(zone),
+        path,
         body.len()
     );
     s.set_read_timeout(Some(Duration::from_secs(60)))
-        .and_then(|_| s.write_all(&[head.as_bytes(), &body].concat()))
+        .and_then(|_| s.write_all(&[head.as_bytes(), body].concat()))
         .map_err(|e| format!("the daemon: {e}"))?;
     let head = read_head(&mut s).map_err(|e| format!("the daemon: {e}"))?;
     if head.split(' ').nth(1) == Some("101") {
@@ -220,11 +225,12 @@ impl Window {
     }
 }
 
-/// Runs until the command ends, with its stdout for `out`. The threads for stdin and the size end
-/// with the process.
+/// Runs until the command ends, with `input` or our own stdin for its stdin and its stdout for `out`.
+/// The threads for stdin and the size end with the process.
 pub fn session(
     mut conn: Stream,
     shell: bool,
+    input: Option<Vec<u8>>,
     mut out: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> Result<u8, String> {
     let to = conn.try_clone().map_err(|e| e.to_string())?;
@@ -233,9 +239,16 @@ pub fn session(
     {
         let (to, window) = (to.clone(), window.clone());
         std::thread::spawn(move || {
-            let mut from = tty::Input::new(shell);
             let mut b = vec![0u8; RECORD_MAX];
-            while let Ok(n @ 1..) = from.read(&mut b) {
+            let mut given = input.map(io::Cursor::new);
+            // not opened when it is not read
+            let mut own = given.is_none().then(|| tty::Input::new(shell));
+            let mut read = |b: &mut [u8]| match (&mut given, &mut own) {
+                (Some(g), _) => g.read(b),
+                (_, Some(o)) => o.read(b),
+                _ => Ok(0),
+            };
+            while let Ok(n @ 1..) = read(&mut b) {
                 window.add(n);
                 if ToGuest::Stdin(b[..n].to_vec())
                     .write(&mut *lock(&to))

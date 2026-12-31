@@ -12,7 +12,7 @@
 //! | POST | `/v1/folders/answer` | `{}` once a [`FolderAnswer`] is taken |
 //! | POST | `/v1/vms/gw/restart` | [`Status`] once the gw VM answers again; the zone VM and the relays keep running |
 //! | POST | `/v1/zones/{zone}/exec` | a session in the zone's container, see [`enter`] |
-//! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is |
+//! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is, with its query (`?after=N&limit=N`) |
 //! | POST | `/v1/secrets/approved` | `{}`: these [`ApprovedSecrets`] and no others may be given to the gateway |
 //! | POST | `/v1/secrets/login` | a sign-in to a forge ([`Login`]), one [`LoginEvent`] on a line, until it is done |
 //! | POST | `/v1/secrets/logout` | [`LoggedOut`]: the token of a [`SecretId`] is not kept any more |
@@ -505,6 +505,8 @@ pub struct Destroyed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayCall {
     pub method: String,
+    /// `/v1/...`, and for a `GET` a query of `name=digits` joined by `&`, as in
+    /// `/v1/records/tenant/sandbox/dns?after=10&limit=100`.
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_json::Value>,
