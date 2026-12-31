@@ -223,6 +223,8 @@ impl Pair {
     /// Until both sides were looked at so many times from now on, but for the first, which may
     /// have begun before.
     pub fn rounds(&self, n: u64) {
+        // first: of the rounds that begin from here on one looks at everything
+        self.handle.wake();
         let (t, end) = (Instant::now(), self.handle.rounds() + n);
         while self.handle.rounds() < end {
             self.handle.wake();
