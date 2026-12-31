@@ -432,13 +432,18 @@ mod unix {
             }
             // the guard is stuck
             let _ = self.guard.kill();
-            let r = self.guard.wait().map(|_| ());
             if let Some(at) = self.lock.take() {
                 if holds(&at, self.pid, Duration::ZERO) {
                     signal(self.pid, libc::SIGKILL);
                 }
             }
-            r
+            if self.wait_for(Duration::from_secs(5)) {
+                return Ok(());
+            }
+            Err(io::Error::other(format!(
+                "the guard of process {} was killed, and is not gone",
+                self.pid
+            )))
         }
 
         /// Closes the lifeline: the guard ends the process (SIGTERM, SIGKILL after

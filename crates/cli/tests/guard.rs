@@ -2,8 +2,11 @@
 //! another process's by then.
 #![cfg(unix)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sekimore_vm_vmm::guard::{self, Guarded};
@@ -109,8 +112,22 @@ fn a_guard_that_hangs_is_killed_and_its_child_too() {
     let mut g = start(&d, None, "trap '' TERM; exec sleep 60");
     let pid = g.pid();
     std::thread::sleep(Duration::from_millis(500));
-    kill("-STOP", &ps(pid, "ppid="));
+    let guard = ps(pid, "ppid=");
+    let of = guard.parse().unwrap();
+    // a hang here would cost CI its whole time, and leave no log
+    let done = Arc::new(AtomicBool::new(false));
+    let seen = done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(40));
+        if !seen.load(Ordering::SeqCst) {
+            let (g, c) = (ps(of, "stat="), ps(pid, "stat="));
+            let _ = writeln!(std::io::stderr(), "hangs: guard {g:?}, child {c:?}");
+            std::process::abort();
+        }
+    });
+    kill("-STOP", &guard);
     g.kill().unwrap();
+    done.store(true, Ordering::SeqCst);
     std::thread::sleep(Duration::from_secs(1));
     let state = ps(pid, "stat=");
     kill("-9", &pid.to_string());
