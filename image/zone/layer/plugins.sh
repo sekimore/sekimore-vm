@@ -21,7 +21,7 @@ mkdir -p "$dest"
 # get <name> <version> <SHA-256> <repository> <file of the release>
 get() {
   local url=https://github.com/$4/releases/download/v$2/$5 sum
-  curl -fsSL --proto '=https' --retry 3 --retry-all-errors --connect-timeout 20 -m 600 -o "$dest/$1" "$url" || fail "download $url"
+  curl -fsSL --proto '=https' --retry 3 --retry-all-errors --retry-max-time 300 --connect-timeout 20 -m 300 -o "$dest/$1" "$url" || fail "cannot download $url"
   sum=$(sha256sum "$dest/$1" | cut -d' ' -f1)
   [ "$sum" = "$3" ] || fail "$url: sha256 $sum, not $3"
   chmod 0755 "$dest/$1"
