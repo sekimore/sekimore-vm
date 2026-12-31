@@ -21,3 +21,4 @@ pub mod sock;
 pub mod state;
 pub mod sys;
 pub mod term;
+pub mod vms;

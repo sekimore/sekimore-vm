@@ -1,0 +1,361 @@
+//! Named zone VMs as a person sees them: `ls`, `create` and `destroy` of the real CLI, without a
+//! daemon and through the daemon's routes. None of them starts a VM.
+#![cfg(target_os = "linux")]
+
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::Command;
+
+use sekimore_vm_api::{CreateVm, Destroyed, Status, VmState, Wait, ZoneVm, ZoneVms};
+use sekimore_vm_service::config::Paths;
+use sekimore_vm_service::handlers::route;
+use sekimore_vm_service::http::{read_request, write_response};
+use sekimore_vm_service::runtime::{Api, ApiError};
+use sekimore_vm_service::vms::{self, VmsError};
+use sekimore_vm_sync::testdir::TestDir;
+
+struct Home {
+    d: TestDir,
+    paths: Paths,
+}
+
+impl Home {
+    fn new() -> Home {
+        let d = TestDir::new();
+        std::fs::create_dir_all(d.join("u")).unwrap();
+        let env = Home::env(&d);
+        let paths =
+            Paths::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()))
+                .unwrap();
+        Home { d, paths }
+    }
+
+    fn env(d: &TestDir) -> [(&'static str, PathBuf); 2] {
+        [
+            ("HOME", d.join("u")),
+            ("SEKIMORE_VM_HOME", d.join("u/state")),
+        ]
+    }
+
+    /// Exit code, stdout, stderr.
+    fn cli(&self, args: &[&str]) -> (i32, String, String) {
+        let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
+            .args(args)
+            .envs(Home::env(&self.d))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("SEKIMORE_VM_CONFIG")
+            .current_dir(self.d.join("u"))
+            .output()
+            .unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (o.status.code().unwrap(), text(o.stdout), text(o.stderr))
+    }
+
+    #[track_caller]
+    fn ok(&self, args: &[&str]) -> String {
+        let (code, out, err) = self.cli(args);
+        assert_eq!((code, err.as_str()), (0, ""), "{args:?}: {out}");
+        out
+    }
+
+    /// The names `ls --json` lists, in its order.
+    fn names(&self) -> Vec<String> {
+        let l: ZoneVms = serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap();
+        l.vms.into_iter().map(|v| v.name).collect()
+    }
+
+    /// A daemon that answers the routes, with the default zone VM in `state`.
+    fn daemon(&self, state: VmState) {
+        let api = Daemon {
+            paths: self.paths.clone(),
+            state,
+        };
+        std::fs::create_dir_all(self.paths.api_dir()).unwrap();
+        let l = UnixListener::bind(self.paths.api_socket()).unwrap();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let r = read_request(&mut c).unwrap();
+                let (code, b) = route(&api, &r.method, &r.path, &r.body);
+                let _ = write_response(&mut c, code, &b);
+            }
+        });
+    }
+}
+
+/// The routes of a daemon whose default zone VM is in `state`; the rest as the real one does it.
+struct Daemon {
+    paths: Paths,
+    state: VmState,
+}
+
+impl Api for Daemon {
+    fn status(&self) -> Status {
+        unimplemented!()
+    }
+    fn up(&self) -> Result<Status, ApiError> {
+        unimplemented!()
+    }
+    fn ready(&self, _: Wait) -> Status {
+        unimplemented!()
+    }
+    fn down(&self) -> Result<Status, ApiError> {
+        unimplemented!()
+    }
+    fn zone_vms(&self) -> Result<ZoneVms, VmsError> {
+        vms::list(&self.paths, self.state)
+    }
+    fn create_vm(&self, c: &CreateVm) -> Result<ZoneVm, VmsError> {
+        vms::create(&self.paths, c)
+    }
+    fn destroy_vm(&self, name: &str) -> Result<Destroyed, VmsError> {
+        vms::destroy(&self.paths, name)
+    }
+}
+
+/// The table's lines, each as its words.
+fn table(out: &str) -> Vec<Vec<&str>> {
+    out.lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect()
+}
+
+#[test]
+fn none_created_lists_the_default_one_only() {
+    let h = Home::new();
+    let out = h.ok(&["ls"]);
+    let t = table(&out);
+    assert_eq!(t.len(), 2, "{out}");
+    assert_eq!(t[0], ["NAME", "STATE", "MEMORY", "CPUS", "DISK"]);
+    assert_eq!(&t[1][..2], ["zone", "stopped"], "{out}");
+    assert!(out.ends_with("(not made yet)\n"), "{out}");
+    let l: ZoneVms = serde_json::from_str(&h.ok(&["ls", "--json"])).unwrap();
+    assert_eq!(l.vms.len(), 1);
+    assert!(l.vms[0].default && !l.vms[0].disk_made);
+    // the sizes the settings' [vm] gives it (none: from this computer)
+    assert!(l.vms[0].memory_mib.is_some_and(|m| m >= 2048));
+    // ls keeps nothing behind but its lock
+    assert!(!h.paths.home.join("state.sqlite3").exists());
+}
+
+#[test]
+fn one_and_several_with_their_sizes() {
+    let h = Home::new();
+    assert_eq!(
+        h.ok(&["create", "shop", "--memory", "4G", "--cpus", "1"]),
+        "created shop\n"
+    );
+    assert_eq!(h.names(), ["zone", "shop"]);
+    let out = h.ok(&["ls"]);
+    let t = table(&out);
+    assert_eq!(
+        t[2],
+        ["shop", "stopped", "4", "GiB", "1", "auto", "(not", "made", "yet)"],
+        "{out}"
+    );
+
+    let v: ZoneVm =
+        serde_json::from_str(&h.ok(&["create", "app", "--disk", "40G", "--json"])).unwrap();
+    assert_eq!(
+        (v.name.as_str(), v.default, v.disk_mib, v.memory_mib),
+        ("app", false, Some(40960), None)
+    );
+    h.ok(&["create", "b2"]);
+    // the default first, then by name
+    assert_eq!(h.names(), ["zone", "app", "b2", "shop"]);
+    let out = h.ok(&["ls"]);
+    let t = table(&out);
+    assert_eq!(t[1][0], "zone");
+    assert_eq!(&t[2][..6], ["app", "stopped", "auto", "auto", "40", "GiB"]);
+    // each its own disk, none the default one's
+    let l: ZoneVms = serde_json::from_str(&h.ok(&["ls", "--json"])).unwrap();
+    let disks: std::collections::HashSet<_> = l.vms.iter().map(|v| v.disk.clone()).collect();
+    assert_eq!(disks.len(), 4);
+    assert!(l.vms.iter().all(|v| v.default == (v.name == "zone")));
+}
+
+#[test]
+fn what_create_refuses_changes_nothing() {
+    let h = Home::new();
+    h.ok(&["create", "shop"]);
+    for (args, said) in [
+        (
+            &["create", "shop"][..],
+            "sekimore-vm: create: shop is there already\n",
+        ),
+        (&["create", "Shop"], "a name is a-z 0-9 -"),
+        (&["create", "a_b"], "a name is a-z 0-9 -"),
+        (&["create", "ショップ"], "a name is a-z 0-9 -"),
+        (&["create", "caf\u{e9}"], "a name is a-z 0-9 -"),
+        (&["create", "a\u{200b}b"], "a name is a-z 0-9 -"),
+        (&["create", "gw"], "gw: that name is the runtime's own"),
+        (&["create", "zone"], "zone: that name is the runtime's own"),
+        (
+            &["create", "x", "--cpus", "0"],
+            "--cpus \"0\": a number from 1",
+        ),
+        (
+            &["create", "x", "--memory", "lots"],
+            "--memory = \"lots\": write a size",
+        ),
+        (
+            &["create", "x", "--memory", "100000G"],
+            "for the gw VM do not fit in this computer's",
+        ),
+        (
+            &["create", "x", "--cpus", "100000"],
+            "cpus = 100000: this computer has",
+        ),
+        (
+            &["create", "x", "--memory", "2G"],
+            "do not fit in the zone VM's 2 GiB",
+        ),
+    ] {
+        let (code, out, err) = h.cli(args);
+        assert_eq!((code, out.as_str()), (1, ""), "{args:?}: {err}");
+        assert!(err.contains(said), "{args:?}: {err}");
+    }
+    for args in [
+        &["create"][..],
+        &["create", "a", "b"],
+        &["create", "a", "--cpus"],
+        &["ls", "x"],
+    ] {
+        assert_eq!(h.cli(args).0, 2, "{args:?}");
+    }
+    assert_eq!(h.names(), ["zone", "shop"]);
+}
+
+#[test]
+fn destroy_takes_the_name_typed_and_the_disk_with_it() {
+    let h = Home::new();
+    h.ok(&["create", "shop"]);
+    h.ok(&["create", "app"]);
+    // its disk, as a first start would have made it
+    let l: ZoneVms = serde_json::from_str(&h.ok(&["ls", "--json"])).unwrap();
+    let disk = PathBuf::from(&l.vms.iter().find(|v| v.name == "shop").unwrap().disk);
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(&disk, b"disk").unwrap();
+    assert!(h
+        .ok(&["ls"])
+        .lines()
+        .any(|l| l.starts_with("shop ") && !l.contains("not made")));
+
+    // no terminal here: nothing is asked and nothing goes
+    let (code, _, err) = h.cli(&["destroy", "shop"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("not a terminal, nothing deleted. To delete shop and its disk: sekimore-vm destroy shop --yes"), "{err}");
+    assert!(disk.exists());
+
+    assert_eq!(h.ok(&["destroy", "shop", "--yes"]), "destroyed shop\n");
+    assert!(!disk.exists() && !disk.parent().unwrap().exists());
+    assert_eq!(h.names(), ["zone", "app"]);
+
+    for (args, said) in [
+        (
+            &["destroy", "shop", "--yes"][..],
+            "sekimore-vm: destroy: shop: no zone VM of that name\n",
+        ),
+        (
+            &["destroy", "zone", "--yes"],
+            "zone is the default zone VM: this version does not delete it",
+        ),
+        (&["destroy", "Nope", "--yes"], "no zone VM of that name"),
+        (&["destroy", "ショップ", "--yes"], "no zone VM of that name"),
+        // refused before a name is typed for it
+        (&["destroy", "zone"], "zone is the default zone VM"),
+    ] {
+        let (code, out, err) = h.cli(args);
+        assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
+        assert!(err.contains(said), "{args:?}: {err}");
+    }
+    assert_eq!(h.cli(&["destroy"]).0, 2);
+    assert_eq!(h.cli(&["destroy", "a", "b", "--yes"]).0, 2);
+    // the last one: none but the default one again
+    let d: Destroyed = serde_json::from_str(&h.ok(&["destroy", "app", "--yes", "--json"])).unwrap();
+    assert_eq!(d.name, "app");
+    assert_eq!(h.names(), ["zone"]);
+}
+
+#[test]
+fn through_the_daemon_the_same_and_the_default_ones_state() {
+    let h = Home::new();
+    h.ok(&["create", "before"]);
+    h.daemon(VmState::Running);
+    let out = h.ok(&["ls"]);
+    let t = table(&out);
+    // the daemon's answer: it knows that the default one runs
+    assert_eq!(&t[1][..2], ["zone", "running"], "{out}");
+    assert_eq!(&t[2][..2], ["before", "stopped"], "{out}");
+    assert_eq!(h.ok(&["create", "shop", "--cpus", "1"]), "created shop\n");
+    let (code, _, err) = h.cli(&["create", "shop"]);
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "sekimore-vm: create: shop is there already\n")
+    );
+    let (code, _, err) = h.cli(&["create", "gw"]);
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            1,
+            "sekimore-vm: create: gw: that name is the runtime's own\n"
+        )
+    );
+    assert_eq!(h.names(), ["zone", "before", "shop"]);
+    assert_eq!(h.ok(&["destroy", "before", "--yes"]), "destroyed before\n");
+    let (code, _, err) = h.cli(&["destroy", "before", "--yes"]);
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "sekimore-vm: destroy: before: no zone VM of that name\n")
+    );
+    let (code, _, err) = h.cli(&["destroy", "zone", "--yes"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("default zone VM"), "{err}");
+    assert_eq!(h.names(), ["zone", "shop"]);
+}
+
+/// A daemon from before named zone VMs: the routes are not there.
+#[test]
+fn an_older_daemon_is_named() {
+    let h = Home::new();
+    std::fs::create_dir_all(h.paths.api_dir()).unwrap();
+    let l = UnixListener::bind(h.paths.api_socket()).unwrap();
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let mut c = c.unwrap();
+            let r = read_request(&mut c).unwrap();
+            let b = format!(r#"{{"error":"no such path: {}"}}"#, r.path);
+            let _ = write_response(&mut c, 404, b.as_bytes());
+        }
+    });
+    for args in [&["ls"][..], &["create", "a"], &["destroy", "a", "--yes"]] {
+        let (code, _, err) = h.cli(args);
+        assert_eq!(code, 1, "{args:?}");
+        assert!(
+            err.contains("the daemon is an older one: down, then up"),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(!h.paths.home.join("state.sqlite3").exists());
+}
+
+/// CLIs at once, as several terminals and scripts: each its own zone VM and id, none lost.
+#[test]
+fn creates_from_several_clis_at_once() {
+    let h = std::sync::Arc::new(Home::new());
+    let runs: Vec<_> = (0..6)
+        .map(|i| {
+            let h = h.clone();
+            std::thread::spawn(move || h.cli(&["create", &format!("vm{i}"), "--json"]))
+        })
+        .collect();
+    let mut disks = std::collections::HashSet::new();
+    for r in runs {
+        let (code, out, err) = r.join().unwrap();
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let v: ZoneVm = serde_json::from_str(&out).unwrap();
+        disks.insert(v.disk);
+    }
+    assert_eq!(disks.len(), 6);
+    assert_eq!(h.names().len(), 7);
+}

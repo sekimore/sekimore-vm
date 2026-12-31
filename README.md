@@ -30,6 +30,9 @@ sekimore-vm up        # start the daemon if needed, boot the gw VM and the zone 
 sekimore-vm status    # one line per VM and per wire (-v for details, --json)
 sekimore-vm down      # power off, stop the relays, remove the sockets; disks stay
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
+sekimore-vm ls        # the zone VMs: zone (the default one) and those created by name
+sekimore-vm create shop --memory 8G --cpus 4    # record a zone VM; it does not start yet (Issue #101)
+sekimore-vm destroy shop    # delete one that does not run, and its disk; asks you to type the name (--yes)
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
 sekimore-vm login github    # sign in to a forge, for the zones' requests; logout github forgets the token

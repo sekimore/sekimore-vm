@@ -18,6 +18,9 @@
 //! | POST | `/v1/secrets/logout` | [`LoggedOut`]: the token of a [`SecretId`] is not kept any more |
 //! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
 //! | POST | `/v1/zones/bundles` | takes [`Bundles`]; a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
+//! | GET | `/v1/vms` | [`ZoneVms`]: every zone VM, the default one first |
+//! | POST | `/v1/vms` | takes [`CreateVm`]; the new [`ZoneVm`]. 400: a name or size it cannot take; 409: the name is taken |
+//! | DELETE | `/v1/vms/{name}` | [`Destroyed`]. 404: no such zone VM; 409: it runs, or it is the default one; 500: something stays, named in the error, and the zone VM with it |
 //!
 //! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
 
@@ -52,6 +55,20 @@ pub const PATH_LOGIN: &str = "/v1/secrets/login";
 pub const PATH_LOGOUT: &str = "/v1/secrets/logout";
 pub const PATH_PROXY: &str = "/v1/proxy";
 pub const PATH_PROXY_PASSWORD: &str = "/v1/proxy/password";
+/// The zone VMs: `GET` lists them, `POST` creates one; `DELETE` on [`PATH_VMS`]`/{name}` deletes one.
+pub const PATH_VMS: &str = "/v1/vms";
+
+/// The zone VM of a `DELETE` on `/v1/vms/{name}`; `None` for any other path. The name is not
+/// checked here.
+pub fn vm_of(path: &str) -> Option<&str> {
+    path.strip_prefix(PATH_VMS)?
+        .strip_prefix('/')
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+}
+
+/// The zone VM that is there without being created: the one of a single project, as before zone
+/// VMs had names. Commands without a name act on it.
+pub const DEFAULT_VM: &str = "zone";
 
 /// The state of one VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +453,53 @@ pub struct ContainerSizes {
     pub disk_mib: u64,
 }
 
+/// One zone VM. Its name is the caller's; the runtime keeps its disk and sockets under an id of its
+/// own, so a name is never a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneVm {
+    pub name: String,
+    /// The one that is there without being created ([`DEFAULT_VM`]).
+    pub default: bool,
+    pub state: VmState,
+    /// Memory for its next start, MiB; `None`: decided at that start from this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    /// What its disk may grow to, MiB; `None` as for the memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_mib: Option<u64>,
+    /// Its disk file; it is made at the first start.
+    pub disk: String,
+    /// The disk file is there.
+    pub disk_made: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneVms {
+    pub vms: Vec<ZoneVm>,
+}
+
+/// A new zone VM. Sizes left out are decided at its start from this computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateVm {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_mib: Option<u64>,
+}
+
+/// A zone VM is gone, with its disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destroyed {
+    pub name: String,
+    /// What was removed with it (its folder of disks and logs), as full paths.
+    pub removed: Vec<String>,
+}
+
 /// A request to sekimore-gw in the gw VM. The runtime does not read it: what rules are, and who
 /// approved them, is between the caller and the gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -533,6 +597,20 @@ mod tests {
                 && !j.contains("daemon")
         );
         assert_eq!(serde_json::from_str::<Status>(&j).unwrap(), st);
+    }
+
+    #[test]
+    fn a_zone_vm_is_named_by_one_part_of_the_path() {
+        assert_eq!(vm_of("/v1/vms/shop"), Some("shop"));
+        for p in [
+            "/v1/vms",
+            "/v1/vms/",
+            "/v1/vms/gw/restart",
+            "/v1/vmsx/a",
+            "/v1/vms//a",
+        ] {
+            assert_eq!(vm_of(p), None, "{p}");
+        }
     }
 
     #[test]

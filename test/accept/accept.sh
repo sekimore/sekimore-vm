@@ -471,6 +471,8 @@ else
   row disk.lock FAIL "no daemon in status"
 fi
 
+vms_rows
+
 _r=$(svm down) || row down FAIL "$_r"
 # derived: admin.elevated passed (not root) and every process checked (each VM's vfkit, and all
 # of the daemon's) ran as this user

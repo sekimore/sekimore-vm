@@ -626,6 +626,9 @@ row gw.panic "$(verdict_of $?)" "a kernel panic in the gw VM: vfkit boots it aga
 _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])")
 [ "$_b" = 0 ]; row relay.bad-frames "$(verdict_of $?)" "malformed frames on both wires: ${_b:-?}"
 
+# --- vms.*: named zone VMs beside the running ones (lib.sh) -----------------------------------
+vms_rows
+
 # --- the zone VM boots again from its disk: the containers come back on their wires by themselves ----
 _r=$(svm down); _c=$?
 t0=$(date +%s)
