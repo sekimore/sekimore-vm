@@ -194,6 +194,42 @@ mod tests {
         review(b"", &c, &[], None, each).unwrap()
     }
 
+    /// The gateway's code at the pinned commit still gives what these tests are made of.
+    #[test]
+    fn the_test_data_is_what_the_gateway_says() {
+        use sekimore_gw_config::request::changes;
+        use sekimore_gw_config::rules::{Project, Settings};
+        let names = [
+            "app", "web", "api", "docs", "infra", "tools", "mobile", "billing", "search", "images",
+            "mail", "site",
+        ];
+        let repos =
+            names.map(|n| format!("{{name: organization/{n}, mode: read-write, bases: [main]}}"));
+        let boards = [1, 2, 3].map(|i| {
+            let all = "project:read, project:update_item, project:add_item";
+            format!("{{name: orgs/organization/projects/{i}, permissions: {{allow: [{all}]}}}}")
+        });
+        let mut allow: Vec<String> = case("twelve")
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect();
+        allow.retain(|p| p.contains(':') && !p.contains(' ') && !p.starts_with("project:"));
+        let yml = format!(
+            "allow_domains: [github.com, api.github.com]\nforges: [{{host: github.com, permissions: {{allow: [{}]}}, repos: [{}], boards: [{}]}}]\n",
+            allow.join(", "),
+            repos.join(", "),
+            boards.join(", ")
+        );
+        let p = Project::read(yml.as_bytes(), &[]).unwrap();
+        let mut all = changes(None, &p, &Settings::read(b"schema: 1\n").unwrap(), "shop").unwrap();
+        all.put_forges_together();
+        let all = serde_json::to_value(&all).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("forges-check.json")).unwrap();
+        assert_eq!(all["forges"], data["twelve"]);
+    }
+
     /// Every line of the gateway's, read back from the groups on the screen.
     fn read_back(text: &str) -> Vec<String> {
         let (mut names, mut out, mut head) = (Vec::new(), Vec::new(), String::new());

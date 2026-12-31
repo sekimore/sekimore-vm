@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/sekimore/sekimore-gw",
-  "commit": "853834c400d0f0019d47cabacbb793f6d82650c5",
-  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/853834c400d0f0019d47cabacbb793f6d82650c5.tar.gz",
-  "tarball_sha256": "adfa5a1ce9fc450eacd7fb653e584c4415c02ca5f03eede9d1287ea07d255872",
-  "note": "sekimore-gw main with PR #87: a zone reads what the person can do when there is no credential, and at most 64 fetches and pushes of a zone are open. Cargo.toml has the filter of signatures and the reader of rules from the same commit"
+  "commit": "c81b7e85d407459a66f082b962ad7bb9d8034fda",
+  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/c81b7e85d407459a66f082b962ad7bb9d8034fda.tar.gz",
+  "tarball_sha256": "03b26500b3cf055e485e1a26c5849b4b6ad1a8f4ab5f760770c5856c3464968d",
+  "note": "sekimore-gw main with PR #91: the check of a request puts the rules for forges together and says what can do harm. Cargo.toml has the filter of signatures and the reader of rules from the same commit"
 }
