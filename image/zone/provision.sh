@@ -47,7 +47,9 @@ rm -f "$out"
 trap '[ -s "$out" ] || echo "FAIL exited early (line $LINENO)" > "$out"' EXIT
 exec >> /var/log/sekivm-zone-image.log 2>&1
 log() { echo "zone-image: $*"; }
-fail() { log "FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
+# shellcheck source=/dev/null
+. /usr/local/lib/sekivm/again.sh
+fail() { set -- "$*$(no_network)"; log "FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
 t0=$(date +%s)
 
 # the containers: name, wire, n (10.100.n.0/24); memory, CPUs, processes, root size
@@ -76,15 +78,9 @@ for c in $CONTAINERS; do
 done
 
 pkgs="incus-base mmdebstrap patchelf btrfs-progs apparmor jq curl ca-certificates rustc"
-ok=
-for i in 1 2 3 4 5; do
-  # shellcheck disable=SC2086 # a list of packages
-  if apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $pkgs; then
-    ok=1; break
-  fi
-  log "apt attempt $i failed"; sleep 5
-done
-[ -n "$ok" ] || fail "apt-get install $pkgs"
+# shellcheck disable=SC2086 # a list of packages
+packages() { apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $pkgs; }
+again 5 packages || fail "apt-get install $pkgs"
 t_apt=$(date +%s)
 # what of that was the downloads: "<lists>, <packages>", as apt says it
 fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-zone-image.log | paste -sd, - | sed 's/,/, /g')
@@ -119,7 +115,7 @@ t_incus=$(date +%s)
 # Compose and buildx for the containers' image and for the app layer
 plugins=/var/tmp/sekivm-plugins
 rm -rf "${plugins:?}"
-o=$(bash "$(dirname "$0")/layer/plugins.sh" "$plugins" 2>&1) || fail "Compose and buildx: $(echo "$o" | tail -n 1 | cut -c1-250)"
+o=$(again 2 bash "$(dirname "$0")/layer/plugins.sh" "$plugins" 2>&1) || fail "Compose and buildx: $(echo "$o" | grep -v "^sekivm: " | tail -n 1 | cut -c1-250)"
 
 # the containers' image: Debian with systemd, docker with those two (in the last folder it looks in, where
 # Debian's packages of them would go too), git, openssh-client (git signs with its
@@ -156,7 +152,7 @@ LC_ALL=C awk -v names="$names" 'BEGIN { split(names, a, " "); for (i in a) ok[a[
 END { if (bad) exit 1; printf "%s", out }' "$f" || no "a line that is not for it to set"
 EOF
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
-mmdebstrap --variant=minbase \
+again 2 mmdebstrap --variant=minbase \
   --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,openssh-client,docker.io,docker-cli,apparmor,python3,busybox-static,openssh-server \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
@@ -180,7 +176,7 @@ incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias "$IMG" >/dev/nul
 rm -rf "$img"
 t_image=$(date +%s)
 
-layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" /opt/sekimore "$plugins" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
+layer=$(again 2 bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" /opt/sekimore "$plugins" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(grep -v "^sekivm: " /tmp/sekivm-layer.err | tail -n 1 | cut -c1-200)"; }
 log "$layer"
 rm -rf "${plugins:?}"
 # the containers get it from /srv/layer, whose options they keep: Incus takes no nodev for a folder, and a

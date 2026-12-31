@@ -275,5 +275,38 @@ class Interrupted(Stubbed):
         self.assertTrue(disks)
 
 
+class Again(unittest.TestCase):
+    """again() of the images' scripts, taken from the file that has it. The network is a stand-in: `timeout`
+    is the look at the mirror, one letter of LOOKS each (y: reached), and no second passes."""
+
+    def again(self, tries, works_at, looks, seconds=0):
+        text = (ROOT / "spike/win-cable/guest/provision.sh").read_text()
+        text = text.split("cat > /usr/local/lib/sekivm/again.sh <<'EOF'\n")[1].split("\nEOF\n")[0]
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.run(["bash", "-euc", text.replace("/run/", d + "/") + """
+n=0 at=$2 looks=$3
+sleep() { SECONDS=$((SECONDS + $4)); }
+timeout() { local l=${looks:0:1}; looks=${looks:1}; [ "${l:-n}" = y ]; }
+work() { n=$((n + 1)); [ $n -ge $at ]; }
+if again $1 work; then echo "ok $n"; else echo "no $n$(no_network)"; fi""".replace("$4", str(seconds)),
+                                "x", str(tries), str(works_at), looks], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        return p.stdout.decode().strip(), p.stderr.decode()
+
+    def test_a_network_that_is_gone_costs_no_try(self):
+        self.assertEqual(self.again(2, 1, ""), ("ok 1", ""))
+        self.assertEqual(self.again(2, 2, "y")[0], "ok 2")
+        self.assertEqual(self.again(2, 9, "yy")[0], "no 2")
+        out, err = self.again(1, 3, "nnnnynny")
+        self.assertEqual(out, "ok 3")
+        self.assertEqual((err.count("no network since"), err.count("the network is back")), (2, 2), err)
+
+    def test_it_ends_and_says_why(self):
+        out, _ = self.again(2, 99, "", 60)
+        self.assertRegex(out, r"^no 1; the VM has no network since \d\d:\d\d:\d\d UTC: does this computer reach .* run the same command again")
+        # it comes and goes, and the command never works: an end all the same
+        self.assertRegex(self.again(2, 99, "ny" * 50, 60)[0], r"^no \d; the VM has no network since ")
+        self.assertRegex(self.again(2, 99, "ny" * 5 + "yy", 60)[0], r"^no \d$")
+
+
 if __name__ == "__main__":
     unittest.main()
