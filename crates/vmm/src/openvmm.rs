@@ -461,6 +461,8 @@ mod tree_tests {
     }
 
     /// Not a test by itself. `<parent|child> <seconds> <disk>`
+    // the parent ends before its child: that is the point
+    #[allow(clippy::zombie_processes)]
     #[test]
     fn stand_in() {
         let Ok(role) = std::env::var(ROLE) else {
