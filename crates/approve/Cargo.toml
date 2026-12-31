@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sekimore-gw-config.workspace = true
+sekimore-gw-core.workspace = true
 toml.workspace = true
 
 [target.'cfg(unix)'.dependencies]

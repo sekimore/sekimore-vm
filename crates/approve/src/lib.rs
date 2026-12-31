@@ -13,6 +13,7 @@ pub mod key;
 pub mod review;
 pub mod settings;
 pub mod store;
+pub mod versions;
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use serde::Deserialize;

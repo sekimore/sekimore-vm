@@ -1626,3 +1626,154 @@ fn a_password_typed_at_a_terminal_is_not_on_the_screen() {
     );
     assert!(h.world.lock().unwrap().password.is_null());
 }
+
+/// `status --json` and `status -v`: what each version changes, worked out from the approved copies
+/// and the project's file. The stand-in's check says something else on purpose and is not asked.
+fn versions(h: &Host) -> (Value, String) {
+    let checks = h.world.lock().unwrap().checks.len();
+    let (code, out, err) = h.run(&["status", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let (code, text, err) = h.run(&["status", "-v"]);
+    assert_eq!(code, 0, "{text}{err}");
+    assert_eq!(h.world.lock().unwrap().checks.len(), checks);
+    (v["rules"]["versions"].clone(), text)
+}
+
+fn is_rfc3339_now(t: &Value) {
+    let t = t.as_str().unwrap();
+    let b = t.as_bytes();
+    assert!(t.len() == 20 && t.ends_with('Z') && b[10] == b'T', "{t}");
+    let now = std::process::Command::new("date")
+        .args(["-u", "+%Y-%m-%dT%H:%M"])
+        .output()
+        .unwrap();
+    let now = String::from_utf8(now.stdout).unwrap();
+    // the minute may have turned
+    assert_eq!(t[..13], now[..13], "{t} {now}");
+}
+
+#[test]
+fn status_tells_nothing_of_versions_when_nothing_is_approved() {
+    let h = Host::new("versions-none");
+    let (v, text) = versions(&h);
+    assert!(v.is_null(), "{v}");
+    assert!(!text.contains(" approved "), "{text}");
+}
+
+#[test]
+fn status_tells_when_the_version_was_approved_and_what_it_opens() {
+    let h = Host::new("versions-one");
+    let id = h.approve();
+    let (v, text) = versions(&h);
+    let zones: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|z| z["zone"].as_str().unwrap())
+        .collect();
+    assert_eq!(zones, ["sandbox", "trusted"]);
+    for (z, opens) in v.as_array().unwrap().iter().zip([1, 2]) {
+        let a = &z["approved"];
+        assert!(a["version"].as_str().unwrap().starts_with(&id), "{a}");
+        is_rfc3339_now(&a["approved_at"]);
+        assert_eq!(
+            (&a["opens"], &a["closes"]),
+            (&json!(opens), &json!(0)),
+            "{z}"
+        );
+        assert!(
+            z.get("earlier").is_none() && z.get("waiting").is_none(),
+            "{z}"
+        );
+    }
+    let at = v[0]["approved"]["approved_at"].as_str().unwrap();
+    for (zone, opens) in [("sandbox", 1), ("trusted", 2)] {
+        let line = format!("rules {zone}  approved {id} {at} opens {opens} closes 0\n");
+        assert!(text.contains(&line), "{line}\n--\n{text}");
+    }
+    // not without -v
+    let (_, text, _) = h.run(&["status"]);
+    assert!(!text.contains(" approved "), "{text}");
+}
+
+#[test]
+fn status_gives_the_waiting_change_host_by_host() {
+    let h = Host::new("versions-waiting");
+    let id = h.approve();
+    let wider = "name: shop\nallow_domains:\n  - \"*.cloud.example\"\nallow_tcp: [\"git.example:22\"]\ntrusted:\n  add: [deploy.example]\n";
+    std::fs::write(h.file(), wider).unwrap();
+    let (v, text) = versions(&h);
+    let item = |op: &str, host: &str, port: u16, zone: &str| json!({"op": op, "host": host, "port": port, "zone": zone});
+    for z in v.as_array().unwrap() {
+        let zone = z["zone"].as_str().unwrap();
+        let w = &z["waiting"];
+        assert_eq!(w["version"].as_str().unwrap().len(), 64);
+        assert!(!w["version"].as_str().unwrap().starts_with(&id));
+        assert_eq!((&w["opens"], &w["closes"]), (&json!(2), &json!(1)), "{w}");
+        assert_eq!(
+            w["changes"],
+            json!([
+                item("+", "*.cloud.example", 80, zone),
+                item("+", "*.cloud.example", 443, zone),
+                item("+", "git.example", 22, zone),
+                item("-", "pypi.org", 80, zone),
+                item("-", "pypi.org", 443, zone),
+            ]),
+            "{zone}"
+        );
+        assert!(z["approved"]["version"].as_str().unwrap().starts_with(&id));
+    }
+    let short = &v[0]["waiting"]["version"].as_str().unwrap()[..12];
+    let block = format!(
+        "rules sandbox  waiting  {short} opens 2 closes 1\nrules sandbox    + *.cloud.example 80 443\nrules sandbox    + git.example 22\nrules sandbox    - pypi.org 80 443\n"
+    );
+    assert!(text.contains(&block), "{block}\n--\n{text}");
+
+    // approved: the one before is kept, and what came is counted against it
+    h.approve();
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        assert!(z.get("waiting").is_none(), "{z}");
+        assert_eq!(z["approved"]["opens"], json!(2), "{z}");
+        assert_eq!(z["approved"]["closes"], json!(1), "{z}");
+        let e = z["earlier"].as_array().unwrap();
+        assert_eq!(e.len(), 1, "{z}");
+        assert!(e[0]["version"].as_str().unwrap().starts_with(&id));
+        is_rfc3339_now(&e[0]["approved_at"]);
+    }
+    assert!(
+        text.contains(&format!("rules sandbox  earlier  {id} ")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_waiting_version_that_opens_nothing_new_has_no_changes_and_one_that_does_not_read_none() {
+    let h = Host::new("versions-same");
+    h.approve();
+    std::fs::write(h.file(), format!("{CONFIG}# a comment\n")).unwrap();
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let w = &z["waiting"];
+        assert_eq!((&w["opens"], &w["closes"]), (&json!(0), &json!(0)), "{w}");
+        assert_eq!(w["changes"], json!([]), "{w}");
+    }
+    assert!(text.contains(" opens 0 closes 0\n"), "{text}");
+
+    // the gateway's reader refuses it: the version is told, nothing of what it changes
+    std::fs::write(h.file(), format!("{CONFIG}unknown_key: 1\n")).unwrap();
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let w = &z["waiting"];
+        assert_eq!(w["version"].as_str().unwrap().len(), 64);
+        for k in ["opens", "closes", "changes"] {
+            assert!(w.get(k).is_none(), "{k}: {w}");
+        }
+    }
+    let short = &v[0]["waiting"]["version"].as_str().unwrap()[..12];
+    assert!(
+        text.contains(&format!("rules sandbox  waiting  {short}\n")),
+        "{text}"
+    );
+}

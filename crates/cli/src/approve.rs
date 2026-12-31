@@ -18,6 +18,7 @@ use sekimore_vm_approve::key::Key;
 use sekimore_vm_approve::review::{review, safe};
 use sekimore_vm_approve::settings::Settings;
 use sekimore_vm_approve::store::{short, Approval, Request, Store};
+use sekimore_vm_approve::versions::{self, Version, ZoneVersions};
 use sekimore_vm_approve::way_out;
 use sekimore_vm_approve::{
     apply, check, close, closed_by_choice, in_force, settings, Gateway, InForce, Zone,
@@ -328,7 +329,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
             short(&version)
         )
     });
-    print!("{}", render(&look(paths, None)));
+    print!("{}", render(&look(paths, None), false));
     // in force, whatever comes of these
     let files = both(named, bring(paths, true));
     println!("withdraw it: sekimore-vm approve {project} --withdraw");
@@ -576,6 +577,10 @@ pub struct Rules {
     /// The key for signatures of git that the settings name now.
     #[serde(skip_serializing_if = "Option::is_none")]
     signing_key: Option<String>,
+    /// For each zone: when the approved version and the ones before it were approved, and what
+    /// each changes; from the approval store and the project's file, not from the gateway.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<ZoneVersions>,
     /// What the gateway says of the upstream proxy. None: not known.
     #[serde(skip)]
     way: Option<Value>,
@@ -622,11 +627,17 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
     if let Some(a) = &a {
         r.project = Some(a.project.clone());
         r.approved = Some(a.sha256.clone());
+        let mut waiting = None;
         match Request::read(&a.file) {
-            Ok(q) if q.version() != a.sha256 => r.waiting = Some(q.version()),
+            Ok(q) if q.version() != a.sha256 => {
+                r.waiting = Some(q.version());
+                waiting = Some(q.bytes);
+            }
             Ok(_) => {}
             Err(e) => r.errors.push(format!("{}: {e}", shown(&a.file))),
         }
+        let zs: Vec<(String, bool)> = zones().into_iter().map(|z| (z.name, z.trusted)).collect();
+        r.versions = versions::of_zones(&store, a, waiting.as_deref(), &zs);
     }
     let runs = st.is_none_or(|s| {
         s.vms
@@ -708,7 +719,8 @@ pub fn proxy(st: &mut Status, r: &Rules) {
     }
 }
 
-pub fn render(r: &Rules) -> String {
+/// `verbose`: also when each version was approved and what it changes.
+pub fn render(r: &Rules, verbose: bool) -> String {
     let mut out = String::new();
     if let (Some(p), Some(v)) = (&r.project, &r.approved) {
         let v = short(v);
@@ -775,6 +787,9 @@ pub fn render(r: &Rules) -> String {
             };
         }
     }
+    if verbose {
+        r.versions.iter().for_each(|z| render_versions(&mut out, z));
+    }
     if let Some(e) = &r.unknown {
         let _ = writeln!(out, "rules  what is in force is not known: {e}");
     }
@@ -782,6 +797,60 @@ pub fn render(r: &Rules) -> String {
         let _ = writeln!(out, "rules  {e}");
     }
     out
+}
+
+fn render_versions(out: &mut String, z: &ZoneVersions) {
+    let counts = |opens: Option<usize>, closes: Option<usize>| {
+        let mut s = String::new();
+        if let Some(n) = opens {
+            let _ = write!(s, " opens {n}");
+        }
+        if let Some(n) = closes {
+            let _ = write!(s, " closes {n}");
+        }
+        s
+    };
+    let zone = safe(&z.zone);
+    let version = |word: &str, v: &Version| {
+        let c = counts(v.opens, v.closes);
+        let (v, at) = (short(&v.version), &v.approved_at);
+        format!("rules {zone:<8} {word:<8} {v} {at}{c}\n")
+    };
+    out.push_str(&version("approved", &z.approved));
+    z.earlier
+        .iter()
+        .for_each(|v| out.push_str(&version("earlier", v)));
+    let Some(w) = &z.waiting else {
+        return;
+    };
+    let c = counts(w.opens, w.closes);
+    let _ = writeln!(
+        out,
+        "rules {zone:<8} {:<8} {}{c}",
+        "waiting",
+        short(&w.version)
+    );
+    // the ports of one host together
+    let mut i = w.changes.iter().flatten().peekable();
+    while let Some(first) = i.next() {
+        let mut ports = vec![first.port.to_string()];
+        while let Some(n) =
+            i.next_if(|n| (n.op, &n.host, &n.range) == (first.op, &first.host, &first.range))
+        {
+            ports.push(n.port.to_string());
+        }
+        let range = first
+            .range
+            .as_deref()
+            .map_or(String::new(), |r| format!(" in {r}"));
+        let _ = writeln!(
+            out,
+            "rules {zone:<8}   {} {}{range} {}",
+            first.op,
+            safe(&first.host),
+            ports.join(" ")
+        );
+    }
 }
 
 /// The key that git in a zone can sign with, as the gateway has it.
