@@ -139,7 +139,8 @@ VPN yet.
 
 - A proxy that is set on the Mac is not used.
 - A host whose address is private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`) stays
-  closed, also behind a VPN, and no rule opens it yet.
+  closed, also behind a VPN, until you approve a rule with its name and range (`allow_private`).
+  `allow_domains` does not open it.
 - A connection that is open when the VPN comes on is not ended by sekimore-vm.
 
 ### SSH, for VS Code Remote-SSH
