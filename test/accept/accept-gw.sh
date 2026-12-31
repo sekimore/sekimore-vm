@@ -252,6 +252,11 @@ prov_step() {
     row gw.kernel INFO "$(cat "$d/kernel.txt")"
   fi
   row "$_vm.image" PASS "${_secs}s: $_g"
+  _way=gvproxy; [ "$_vm" = gw ] && _way=vmnet
+  prov_ex "$_vm" "echo $(base64 < "$HERE/guest/measure.py" | tr -d '\n') | base64 -d | python3 -" 900 > "$R/measure-$_vm.txt"
+  while read -r _k _v; do row "measure.$_way.$_k" INFO "$_v"; done < "$R/measure-$_vm.txt"
+  [ "$_vm" = gw ] || row measure.gvproxy.log INFO "$(grep -c . "$PROV/zone-gvproxy.log") lines; levels: $(grep -o 'level=[a-z]*' "$PROV/zone-gvproxy.log" | sort | uniq -c | tr -s ' \n' ' ')"
+  row "measure.$_way.apt" INFO "nameservers in this Mac's resolv.conf: $(grep -c '^nameserver' /etc/resolv.conf), IPv6 among them: $(grep '^nameserver' /etc/resolv.conf | grep -c :)"
   PARTS="$PARTS $_vm-image ${_secs}s"
   echo "$_g" > "$d/image.txt"
   DONE_VMS="$DONE_VMS $_vm"

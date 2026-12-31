@@ -348,7 +348,7 @@ prov_args() {
   _d=$DISKS/$1
   echo --cpus "${PROV_CPUS:-2}" --memory 2048 --bootloader "efi,variable-store=$_d/efi-vars,create" \
     --device "virtio-blk,path=$_d/disk.raw" --device "virtio-blk,path=$_d/seed.iso,readonly" \
-    --device "virtio-net,unixSocketPath=$PROV/$1-wan.sock,mac=$(nic_mac "$1")" --device virtio-rng \
+    --device "virtio-net,$([ "$1" = gw ] && echo nat || echo "unixSocketPath=$PROV/$1-wan.sock"),mac=$(nic_mac "$1")" --device virtio-rng \
     --device "virtio-serial,logFilePath=$_d/com1-provision.log" \
     --device "virtio-vsock,port=1025,socketURL=$PROV/$1.sock,connect"
 }
