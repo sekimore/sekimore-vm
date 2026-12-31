@@ -14,6 +14,9 @@
 //!
 //! The host sends at most [`WINDOW`] bytes of stdin that the guest has not taken yet. So neither
 //! side ever stops reading records, and each notices at once when the other is gone.
+//! Another kind of stream is the folder sync's: after [`ASK_SYNC`] the guest answers with one record,
+//! started or failed, and from then on the bytes are those of `crates/sync`.
+//!
 //! The CLI and the daemon speak the same records after the HTTP upgrade. All integers are big-endian.
 
 use std::fmt;
@@ -26,6 +29,25 @@ pub const MAGIC: [u8; 4] = *b"SKVM";
 pub const PROTOCOL: u32 = 1;
 /// The kind of stream asked for: a command or a shell in a container.
 pub const KIND_EXEC: u8 = 1;
+/// The kind of stream asked for: the guest's half of the folder sync, for `/work`. A number is
+/// given once; 3 is the API of the control channel, 4 is for the files of the gateway.
+pub const KIND_SYNC: u8 = 5;
+/// The whole request for it.
+pub const ASK_SYNC: [u8; 13] = [
+    b'S',
+    b'K',
+    b'V',
+    b'M',
+    0,
+    0,
+    0,
+    PROTOCOL as u8,
+    KIND_SYNC,
+    0,
+    0,
+    0,
+    0,
+];
 /// The longest record either side sends or takes.
 pub const RECORD_MAX: usize = 32 * 1024;
 /// The most stdin on its way: sent by the host, not yet taken by the command.
@@ -118,6 +140,40 @@ pub fn valid_term(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
 }
 
+/// What the host asks for on a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    Exec(Start),
+    Sync,
+}
+
+impl Ask {
+    /// The guest's side, after it read [`MAGIC`].
+    pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Ask, EnterError> {
+        let (kind, body) = read_ask(r)?;
+        match kind {
+            KIND_EXEC => Start::decode(&body).map(Ask::Exec),
+            KIND_SYNC if body.is_empty() => Ok(Ask::Sync),
+            _ => Err(EnterError::Malformed("unknown kind")),
+        }
+    }
+}
+
+fn read_ask<R: Read>(r: &mut R) -> Result<(u8, Vec<u8>), EnterError> {
+    let mut h = [0u8; 9];
+    r.read_exact(&mut h)?;
+    if h[..4] != PROTOCOL.to_be_bytes() {
+        return Err(EnterError::Malformed("another protocol number"));
+    }
+    let n = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
+    if n > START_MAX {
+        return Err(EnterError::TooLong(n));
+    }
+    let mut b = vec![0u8; n];
+    r.read_exact(&mut b)?;
+    Ok((h[4], b))
+}
+
 const ROOT: u8 = 1;
 const TTY: u8 = 2;
 
@@ -165,21 +221,10 @@ impl Start {
 
     /// The guest's side, after it read [`MAGIC`].
     pub fn read_after_magic<R: Read>(r: &mut R) -> Result<Start, EnterError> {
-        let mut h = [0u8; 9];
-        r.read_exact(&mut h)?;
-        if h[..4] != PROTOCOL.to_be_bytes() {
-            return Err(EnterError::Malformed("another protocol number"));
+        match Ask::read_after_magic(r)? {
+            Ask::Exec(s) => Ok(s),
+            Ask::Sync => Err(EnterError::Malformed("not a session")),
         }
-        if h[4] != KIND_EXEC {
-            return Err(EnterError::Malformed("unknown kind"));
-        }
-        let n = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) as usize;
-        if n > START_MAX {
-            return Err(EnterError::TooLong(n));
-        }
-        let mut b = vec![0u8; n];
-        r.read_exact(&mut b)?;
-        Self::decode(&b)
     }
 
     fn decode(mut b: &[u8]) -> Result<Start, EnterError> {
@@ -509,5 +554,49 @@ mod tests {
                 t as char
             );
         }
+    }
+
+    /// Read from the source: two branches that each take the next number merge without a conflict.
+    #[test]
+    fn no_two_kinds_have_the_same_number() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut kinds: Vec<(u8, String)> = Vec::new();
+        for f in std::fs::read_dir(src).unwrap() {
+            let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+            for l in text.lines() {
+                let Some((name, n)) = l.trim().strip_prefix("pub const KIND_").and_then(|l| {
+                    let (name, n) = l.split_once(": u8 = ")?;
+                    Some((name, n.strip_suffix(';')?.parse().unwrap()))
+                }) else {
+                    continue;
+                };
+                if let Some((_, other)) = kinds.iter().find(|(k, _)| *k == n) {
+                    panic!("KIND_{name} and KIND_{other} are both {n}");
+                }
+                kinds.push((n, name.to_owned()));
+            }
+        }
+        for (n, name) in [
+            (KIND_EXEC, "EXEC"),
+            (KIND_SYNC, "SYNC"),
+            (crate::signing::KIND_SIGNING, "SIGNING"),
+            (crate::signing::KIND_API, "API"),
+        ] {
+            assert!(kinds.contains(&(n, name.to_owned())), "{kinds:?}");
+        }
+    }
+
+    #[test]
+    fn a_sync_is_asked_for_with_no_more_than_its_kind() {
+        let read = |b: &[u8]| Ask::read_after_magic(&mut Cursor::new(b));
+        assert_eq!(ASK_SYNC[..4], MAGIC);
+        assert_eq!(read(&ASK_SYNC[4..]).unwrap(), Ask::Sync);
+        let mut b = ASK_SYNC[4..].to_vec();
+        b[8] = 1;
+        b.push(0);
+        assert!(matches!(read(&b), Err(EnterError::Malformed(_))));
+        b[4] = 9;
+        assert!(matches!(read(&b), Err(EnterError::Malformed(_))));
+        assert!(read(&ASK_SYNC[4..12]).is_err());
     }
 }
