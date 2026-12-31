@@ -216,6 +216,11 @@ impl Tree {
         })
     }
 
+    /// The number that the folder itself has on its disk.
+    pub fn id(&self) -> io::Result<u64> {
+        Ok(self.top.meta()?.id)
+    }
+
     /// The names that the rules left out in the last scan, and how often each was there.
     pub fn left_out(&self) -> BTreeMap<String, usize> {
         let mut n = BTreeMap::new();
@@ -1248,6 +1253,35 @@ fn troubled(f: &Found, limits: Limits) -> BTreeSet<String> {
 mod tests {
     use super::*;
     use crate::testdir::TestDir;
+
+    /// A batch may have any number of directories; few stay open, and none is left out.
+    #[test]
+    fn many_directories_are_made_durable_and_few_stay_open() {
+        let d = TestDir::new();
+        std::fs::create_dir(d.join("w")).unwrap();
+        let mut t = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+        for i in 0..3 * OPEN_DIRS {
+            assert!(t.mkdir(&format!("{i}/d")).is_ok());
+            assert!(t.unsynced.len() <= OPEN_DIRS);
+        }
+        assert!(t.unsynced.contains_key(&(3 * OPEN_DIRS - 1).to_string()));
+        t.flush_dirs().unwrap();
+        assert!(t.unsynced.is_empty());
+
+        // one that cannot be made durable, early in the batch: its end says so, and once
+        #[cfg(target_os = "linux")]
+        {
+            let proc = Dir::open_path(Path::new("/proc/self")).unwrap();
+            assert!(proc.sync().is_err());
+            t.sync_later("bad", Arc::new(proc));
+            for i in 0..2 * OPEN_DIRS {
+                assert!(t.mkdir(&format!("{i}/e")).is_ok());
+            }
+            assert!(!t.unsynced.contains_key("bad"));
+            assert!(t.flush_dirs().is_err());
+            t.flush_dirs().unwrap();
+        }
+    }
 
     /// A process that ended after the note, at each point where the names can stand then.
     #[test]
