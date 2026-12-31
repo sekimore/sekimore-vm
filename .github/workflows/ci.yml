@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        v: [full, stop-only, no-stop, guard-all, vfkit-fake, plain-shell]
+        v: [vmm, service, sync, cli, full-no-stop]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,22 +39,4 @@ jobs:
         timeout-minutes: 14
         env:
           V: ${{ matrix.v }}
-        run: |
-          g() { for i in $(seq 12); do echo "round $i $(date -u +%T)"; cargo test -p sekimore-vm --test guard -- --nocapture "$@" || exit 1; done; }
-          case $V in
-            full) cargo test --no-fail-fast -- --nocapture ;;
-            stop-only) g a_guard_that_hangs ;;
-            no-stop) g --skip a_guard_that_hangs ;;
-            guard-all) g ;;
-            vfkit-fake) for i in $(seq 12); do echo "round $i $(date -u +%T)"; cargo test -p sekimore-vm --test vfkit_fake -- --nocapture || exit 1; done ;;
-            plain-shell)
-              for i in $(seq 40); do
-                echo "round $i $(date -u +%T)"
-                sleep 100 & p=$!
-                kill -STOP $p; ps -o pid=,stat= -p $p; kill -9 $p; wait $p || true
-              done ;;
-          esac
-      - name: what is left
-        if: always()
-        timeout-minutes: 2
-        run: ps -axo pid,ppid,pgid,stat,etime,command | grep -v "/System\|/usr/libexec\|/usr/sbin" | tail -40
+        run: bash .github/diag.sh
