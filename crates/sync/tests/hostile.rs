@@ -475,6 +475,79 @@ fn listings_without_end() {
     }
 }
 
+/// Each part comes in time, holds nothing or what was said before, and says that more follows.
+#[test]
+fn a_listing_that_gets_nowhere_ends_the_link() {
+    for set in [vec![], vec![("same".to_owned(), file(b"x"))]] {
+        let h = Host::new();
+        let mut honest = guest(vec![]);
+        let o = Options {
+            max_entries: 100,
+            ..opts()
+        };
+        h.run(
+            o,
+            |s| {
+                let e = s.error.as_ref();
+                e.is_some_and(|e| e.contains("a listing without end"))
+            },
+            0,
+            Box::new(move |c, m| {
+                if !matches!(m, Msg::Scan { .. }) {
+                    return honest(c, m);
+                }
+                loop {
+                    c.send(&Msg::Listing {
+                        now: 0,
+                        set: set.clone(),
+                        gone: vec![],
+                        odd: vec![],
+                        missed: false,
+                        more: true,
+                    })?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }),
+        );
+        assert_eq!(h.files(), ["mine"]);
+    }
+}
+
+/// Whatever is written takes its time, and there is always more: the disk has as long a pause.
+#[test]
+fn after_writing_there_is_a_pause() {
+    let h = Host::new();
+    let mut honest = guest(vec![]);
+    let took = Duration::from_millis(1500);
+    let pause = Arc::new(Mutex::new((None::<Instant>, None::<Duration>)));
+    let seen = pause.clone();
+    h.run(
+        opts(),
+        |_| seen.lock().unwrap().1.is_some(),
+        0,
+        Box::new(move |c, m| {
+            let mut p = pause.lock().unwrap();
+            if let (Msg::Scan { .. }, (Some(t), None)) = (&m, *p) {
+                p.1 = Some(t.elapsed());
+            }
+            let put = matches!(m, Msg::Put { .. });
+            if put {
+                std::thread::sleep(took);
+            }
+            honest(c, m)?;
+            if put {
+                p.0 = Some(Instant::now());
+            }
+            Ok(())
+        }),
+    );
+    let p = seen.lock().unwrap().1.unwrap();
+    assert!(
+        p >= took - Duration::from_millis(100),
+        "looked again after {p:?}"
+    );
+}
+
 #[test]
 fn answers_out_of_place() {
     type Bad = fn(&mut Conn) -> io::Result<()>;

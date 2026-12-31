@@ -627,6 +627,41 @@ mod tests {
         assert_eq!(c.recv_or_wake(None).unwrap(), Some(Msg::Busy));
     }
 
+    /// The other side sends one of the two all the time, and never what is waited for: a sign of
+    /// life moves no limit, whoever waits, and work does.
+    #[test]
+    fn only_work_moves_the_limit() {
+        use std::net::{TcpListener, TcpStream};
+        for file in [false, true] {
+            for (sent, timeout, end) in [
+                (Msg::Alive, 300, "does not answer"),
+                (Msg::Busy, 2000, "closed"),
+            ] {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+                let mut b = l.accept().unwrap().0;
+                let what = format!("{file} {sent:?}");
+                let sent = frame(b'j', &serde_json::to_vec(&sent).unwrap());
+                let t = std::thread::spawn(move || {
+                    // until the link is over, or long after it had to be
+                    let began = Instant::now();
+                    while began.elapsed() < Duration::from_secs(5) && b.write_all(&sent).is_ok() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+                let mut c = Conn::new(a.into(), Duration::from_millis(timeout)).unwrap();
+                let e = match file {
+                    true => c.body(5).finish().map(drop),
+                    false => c.recv().map(drop),
+                };
+                let e = e.unwrap_err().to_string();
+                assert!(e.contains(end), "{what}: {e}");
+                drop(c);
+                t.join().unwrap();
+            }
+        }
+    }
+
     fn over(bytes: &[u8]) -> Conn {
         let link = Link {
             reader: Box::new(io::Cursor::new(bytes.to_vec())),
