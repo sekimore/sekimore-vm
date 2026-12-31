@@ -85,7 +85,7 @@ impl World {
                     v["changes"] = json!({"opens": false, "added": [], "removed": []});
                 }
                 if self.old_gateway {
-                    let e = "not a request for this path: unknown field `forges_together`, expected one of ...";
+                    let e = "body: unknown field `forges_together`, expected one of ...";
                     return (400, json!({ "error": e }));
                 }
                 assert_eq!(body["forges_together"], true);

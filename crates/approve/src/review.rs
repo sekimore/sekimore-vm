@@ -239,7 +239,7 @@ pub fn review(
         forges.write(&mut out, each, here);
     }
     let opening = |v: &[Change]| v.iter().filter(|c| c.effect == "opens").count();
-    let on_forges = |added: bool| forges.count(|l| l.effect == "opens" && l.added == added);
+    let on_forges = |added: bool| forges.count(|l| l.opens() && l.added == added);
     let new = opening(&ch.added) + on_forges(true);
     let gone = opening(&ch.removed) + on_forges(false);
     let wild = ch
@@ -247,7 +247,8 @@ pub fn review(
         .iter()
         .chain(&ch.removed)
         .filter(|c| c.effect == "opens" && is_wildcard(&c.entry))
-        .count();
+        .count()
+        + forges.count(|l| l.opens() && l.wildcard());
     let mut count = format!("opens {} (wildcards {wild})", new + gone);
     if gone > 0 {
         let _ = write!(count, ": {new} by new lines, {gone} by lines taken out");
@@ -264,7 +265,7 @@ pub fn review(
         .chain(&ch.removed)
         .filter(|c| c.effect != "opens" && c.effect != "closes")
         .collect();
-    let neither = |l: &OfMany| l.effect != "opens" && l.effect != "closes";
+    let neither = |l: &OfMany| l.effect == "none";
     if !rest.is_empty() || forges.count(neither) > 0 {
         out.push_str("changes nothing now:\n");
         for c in rest {

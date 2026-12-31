@@ -46,9 +46,18 @@ pub enum Subject {
 }
 
 impl OfMany {
-    /// Opens, and can do harm. A weight this program does not know is one to look at.
+    pub(crate) fn opens(&self) -> bool {
+        self.effect != "closes" && self.effect != "none"
+    }
+
+    /// Opens, and can do harm. An effect or a weight this program does not know is one to look at.
     pub(crate) fn harm(&self) -> bool {
-        self.effect == "opens" && self.weight != "ordinary"
+        self.opens() && (self.effect != "opens" || self.weight != "ordinary")
+    }
+
+    /// More than one branch or tag by one rule.
+    pub(crate) fn wildcard(&self) -> bool {
+        self.text != self.what && self.text.contains(['*', '?'])
     }
 
     /// How many lines of the gateway's this one stands for.
@@ -177,21 +186,24 @@ mod tests {
         serde_json::from_value(all[name].clone()).unwrap()
     }
 
-    fn screen(f: Forges, each: bool) -> Review {
-        let c = Checked {
+    fn checked(f: Option<Forges>) -> Checked {
+        Checked {
             ok: true,
             errors: vec![],
             others_keys: None,
             changes: Some(Changes {
                 opens: true,
-                forges: Some(f),
+                forges: f,
                 ..Default::default()
             }),
             over_ceiling: None,
             held_back: None,
             approved_error: None,
-        };
-        review(b"", &c, &[], None, each).unwrap()
+        }
+    }
+
+    fn screen(f: Forges, each: bool) -> Review {
+        review(b"", &checked(Some(f)), &[], None, each).unwrap()
     }
 
     /// The gateway's code at the pinned commit still gives what these tests are made of.
@@ -422,6 +434,38 @@ mod tests {
         );
     }
 
+    fn refused(f: Option<Forges>) -> String {
+        review(b"", &checked(f), &[], None, false).unwrap_err()
+    }
+
+    #[test]
+    fn an_answer_that_says_nothing_of_forges_is_refused() {
+        assert_eq!(
+            refused(None),
+            "the gateway did not say what changes on forges"
+        );
+    }
+
+    #[test]
+    fn what_opens_by_a_line_that_goes_is_counted_as_such() {
+        let r = screen(case("one stops signing"), false);
+        assert_eq!(
+            r.count,
+            "opens 2 (wildcards 0): 1 by new lines, 1 by lines taken out; 2 on a forge can do harm"
+        );
+    }
+
+    #[test]
+    fn an_effect_it_does_not_know_opens_and_patterns_are_wildcards() {
+        let v = serde_json::json!({"names": ["o/a", "o/b"], "lines": [{"host": "git.example", "subject": "repository",
+            "of": [0, 1], "text": "push me/*", "what": "push", "added": true, "effect": "widens", "weight": "ordinary"}]});
+        let r = screen(serde_json::from_value(v).unwrap(), false);
+        let start = "opens on a forge, and can do harm:\n  git.example, 2 repositories";
+        assert!(r.text.starts_with(start), "{}", r.text);
+        assert!(!r.text.contains("changes nothing now"), "{}", r.text);
+        assert_eq!(r.count, "opens 2 (wildcards 2); 2 on a forge can do harm");
+    }
+
     #[test]
     fn a_line_about_nothing_refuses_the_answer() {
         for of in [vec![], vec![1]] {
@@ -430,6 +474,10 @@ mod tests {
                 lines: vec![line("harm", "push x", of)],
             };
             assert!(!f.whole());
+            assert_eq!(
+                refused(Some(f)),
+                "the gateway did not say what changes on forges"
+            );
         }
     }
 

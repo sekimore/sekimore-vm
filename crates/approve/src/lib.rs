@@ -159,7 +159,17 @@ pub struct Change {
     pub key: String,
     pub entry: String,
     /// `opens`, `closes` or `none`
+    #[serde(deserialize_with = "effect")]
     pub effect: String,
+}
+
+/// One that this program does not know counts as opening.
+pub(crate) fn effect<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let e = String::deserialize(d)?;
+    Ok(match e.as_str() {
+        "closes" | "none" => e,
+        _ => "opens".into(),
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -208,7 +218,13 @@ pub fn check(
         if let Some((a, _)) = approved {
             body["approved_base64"] = b64(a).into();
         }
-        match gw.call("POST", "/v1/requests:check", Some(&body))? {
+        let said = gw.call("POST", "/v1/requests:check", Some(&body));
+        // the control channel's limit and the daemon's
+        let said = said.map_err(|e| match e.contains("output over") || e.contains("too large") {
+            true => format!("the rules are too many to be shown at once, ask for fewer repositories or permissions: {e}"),
+            false => e,
+        });
+        match said? {
             (200, v) => answer("check", v),
             (404, _) => Err(OLD_GATEWAY.into()),
             // one that does not know the form asked for
