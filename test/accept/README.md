@@ -209,6 +209,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.container.build.fails` | a Dockerfile with a step that fails: the step is named and its output is in the log; a download from a name that is not allowed fails; trusted is not built. sandbox works on |
 | `zones.container.build.cancel` | a build cancelled while a step runs: that step ends, sandbox works on and no new one waits |
 | `zones.container.build.devices` | a build's output with device nodes, as sandbox's docker could be made to give: none is in the new sandbox |
+| `zones.container.build.hostile` | a `docker` in sandbox that answers without end or never: the build fails, in time, and the zone VM keeps its memory; `--cancel` ends one that waits for it |
 | `zones.container.build` | sandbox from a Dockerfile: the file's sha256, a build argument, ENV, USER and a home of the image are there; confined, limited and on its wire as before, and docker runs a nested container |
 | `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
 | `zones.container.setuid` | an image's setuid-root program and one with file capabilities: the first is sandbox's own root, never the zone VM's, the second has them in sandbox's user namespace alone; neither opens those devices |
