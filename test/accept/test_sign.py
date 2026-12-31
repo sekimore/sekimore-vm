@@ -17,8 +17,10 @@ COMMENT = "person@private-host"
 # The CLI. What it signs, it signs as the daemon would: with the agent and the key it is given
 SVM = r"""
 echo "$*" >> "$T/calls"
-fp=$(sed -n 's/^key = "\(.*\)"/\1/p' "$SEKIMORE_VM_CONFIG" 2>/dev/null)
+fp=$(cat "$T/fp" 2>/dev/null)
 case "$1 $2 $3" in
+  "config git_signing.key --unset") rm -f "$T/fp"; exit 0 ;;
+  "config git_signing.key "*) echo "$3" > "$T/fp"; exit 0 ;;
   "down  "|"up  ") ssh-add -L >> "$T/keys" 2>&1; exit 0 ;;
   "status  ") echo "signing  on" ;;
   "approve accept --withdraw") : > "$T/rule" ;;
@@ -128,6 +130,9 @@ class Sign(unittest.TestCase):
             for private in COMMENT, self.blob, self.fp:
                 self.assertNotIn(private, text)
         self.assertIn("AFTER agent=none settings=none pid=none", out)
+        # the key was in the host config while the rows ran, and is not after them
+        self.assertFalse((self.d / "fp").exists(), out)
+        self.assertIn("config git_signing.key --unset", (self.d / "calls").read_text())
         self.assertFalse((self.d / "approve/sign-key").exists())
         return rows, out
 

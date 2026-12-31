@@ -6,10 +6,8 @@
 AP_DIR=$WORK/approve
 mkdir -p "$AP_DIR"
 AP_FILE=$AP_DIR/config.yml
-# settings of its own, with the sizes the disks have
-AP_WAS_CONFIG=$SEKIMORE_VM_CONFIG
-export SEKIMORE_VM_CONFIG=$AP_DIR/settings.toml
-cp "$HERE/small.toml" "$SEKIMORE_VM_CONFIG"
+# the host config with the sizes the disks have, and nothing else
+"$SVM" config --import "$HERE/small.toml" || note "config --import small.toml failed"
 
 ap_has() { printf '%s\n' "$1" | grep -qE -- "$2"; }
 # the whole version, as the command that is printed has it; status shows its first 12 digits
@@ -150,9 +148,9 @@ row rules.gateway-crash "$(verdict_of $?)" "after the gateway was killed the zon
 
 # an entry of the person's ceiling is gone while the gateway runs on with the rules of then
 ap_yml
-printf '\n[ceiling]\ndeny_domains = ["%s"]\n' "$DENIED" >> "$SEKIMORE_VM_CONFIG"
+"$SVM" config ceiling.deny_domains "[\"$DENIED\"]" || note "config ceiling.deny_domains failed"
 _r=$(svm approve accept --id "$ID"); _c=$?
-cp "$HERE/small.toml" "$SEKIMORE_VM_CONFIG"
+"$SVM" config ceiling.deny_domains --unset || note "config ceiling.deny_domains --unset failed"
 _r=$(svm up); _c1=$?; _t=$(ap_tenants); _s=$(svm status)
 _r2=$(svm approve accept --id "$ID"); _c2=$?; _n=$(ap_net)
 [ $_c = 0 ] && [ $_c1 = 1 ] && ap_has "$_r" 'closed both zones' && [ "$_t" = "$AP_CLOSED" ] && ap_has "$_s" 'not in force: sekimore-vm approve accept' \
@@ -183,18 +181,18 @@ row rules.private "$(verdict_of $?)" "one host at a private address for both zon
 # an upstream proxy, with the rules just approved. It runs in the gw VM itself and wants no password, so
 # nothing gets into this user's keychain
 _o=$(gw 'proxy on')
-printf '\n[proxy]\nurl = "http://10.253.0.1:3128"\n' >> "$SEKIMORE_VM_CONFIG"
+"$SVM" config proxy.url http://10.253.0.1:3128 || note "config proxy.url failed"
 _r=$(svm up); _c=$?; _n=$(ap_net); _p=$(gw 'proxy seen'); _s=$(svm status); _k=$(svm proxy check); _c2=$?
 [ "$_o" = on ] && [ $_c = 0 ] && [ "$_n" = "$(ap_want yes no no no)" ] && ap_has "$_p" "^ *([2-9]|[1-9][0-9]+) CONNECT ${ALLOW//./\\.}:443\$" \
   && ap_has "$_s" '^proxy +http://10\.253\.0\.1:3128 +it looks the names up itself' && [ $_c2 = 0 ]
-row proxy.on "$(verdict_of $?)" "[proxy] in the settings, then up (exit $_c): $_n; the proxy was asked for: $_p; proxy check: exit $_c2, $_k; status: $_s"
+row proxy.on "$(verdict_of $?)" "proxy.url in the host config, then up (exit $_c): $_n; the proxy was asked for: $_p; proxy check: exit $_c2, $_k; status: $_s"
 _o=$(gw 'proxy off'); _n=$(ap_net); _s=$(svm status); _k=$(svm proxy check); _c=$?
 ! ap_has "$_n" "(sandbox|trusted) $ALLOW yes" && ap_has "$_n" 'wires ok, gw VM ok' && ap_has "$_s" '^proxy .*no connection to the upstream proxy' && [ $_c != 0 ]
 row proxy.away "$(verdict_of $?)" "the proxy is gone: $_n; proxy check: exit $_c, $_k; status: $_s"
-cp "$HERE/small.toml" "$SEKIMORE_VM_CONFIG"
+"$SVM" config proxy.url --unset || note "config proxy.url --unset failed"
 _r=$(svm up); _c=$?; _n=$(ap_net); _s=$(svm status)
 [ $_c = 0 ] && [ "$_n" = "$(ap_want yes no no no)" ] && ! ap_has "$_s" '^proxy '
-row proxy.none "$(verdict_of $?)" "without [proxy] again, then up (exit $_c): $_n; status: $_s"
+row proxy.none "$(verdict_of $?)" "without proxy.url again, then up (exit $_c): $_n; status: $_s"
 
 # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
 # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
@@ -254,7 +252,5 @@ row rules.withdraw.start "$(verdict_of $?)" "down and up with nothing approved: 
 _r=$(svm approve accept --withdraw) || note "withdraw again: $_r"
 
 _o=$(gw own-rules 60)
-# settings.toml stays until the end of the run: the daemon that runs now was started with it
-SEKIMORE_VM_CONFIG=$AP_WAS_CONFIG
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
 ok23 "$_h"; row rules.back "$(verdict_of $?)" "the image's own rules again: sandbox reaches https://$ALLOW/: $_h; gateway.yml $_o"

@@ -448,33 +448,63 @@ fn readers(text: &str, user: Option<&Path>) -> Result<(), String> {
 
 // ---- the store ----
 
+/// Every row, checked once more: a file changed by hand past this program is refused, never read
+/// in part.
 fn rows(paths: &Paths, c: &Connection) -> Result<BTreeMap<String, Json>, ConfigError> {
-    let broken = |why: String| {
-        ConfigError::Failed(format!(
-            "{}: {why}: put it right with sekimore-vm config",
-            vms::file(paths).display()
-        ))
+    let (rows, bad) = all_rows(paths, c)?;
+    match bad.into_iter().next() {
+        Some((k, why)) => Err(broken(paths, &k, &why)),
+        None => Ok(rows),
+    }
+}
+
+fn broken(paths: &Paths, key: &str, why: &str) -> ConfigError {
+    let unset = match key_of(key) {
+        Ok(_) => format!("unset it (sekimore-vm config {key} --unset), or "),
+        Err(_) => String::new(),
     };
+    ConfigError::Failed(format!(
+        "{}: {why}: {unset}load all keys anew (sekimore-vm config --import <file>)",
+        vms::file(paths).display()
+    ))
+}
+
+/// The rows that are right, and those that are not with why: by key.
+#[allow(clippy::type_complexity)]
+fn all_rows(
+    paths: &Paths,
+    c: &Connection,
+) -> Result<(BTreeMap<String, Json>, BTreeMap<String, String>), ConfigError> {
     let mut q = c
         .prepare("SELECT key, value FROM config ORDER BY key")
         .map_err(failed(paths))?;
     let read = q
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         .map_err(failed(paths))?;
-    let mut out = BTreeMap::new();
+    let (mut good, mut bad) = (BTreeMap::new(), BTreeMap::new());
     for r in read {
         let (k, v) = r.map_err(failed(paths))?;
-        let (key, kind) = key_of(&k).map_err(|e| broken(e.to_string()))?;
-        if key != k {
-            return Err(broken(format!(
-                "{k:?} is not a key as this program writes it"
-            )));
+        let why = match key_of(&k) {
+            Err(e) => Some(e.to_string()),
+            Ok((key, _)) if key != k => {
+                Some(format!("{k:?} is not a key as this program writes it"))
+            }
+            Ok((_, kind)) => match serde_json::from_str::<Json>(&v) {
+                Err(_) => Some(format!("{k}: not JSON")),
+                Ok(v) => match check(&k, kind, &v) {
+                    Err(e) => Some(e.to_string()),
+                    Ok(()) => {
+                        good.insert(k.clone(), v);
+                        None
+                    }
+                },
+            },
+        };
+        if let Some(why) = why {
+            bad.insert(k, why);
         }
-        let v: Json = serde_json::from_str(&v).map_err(|_| broken(format!("{k}: not JSON")))?;
-        check(&k, kind, &v).map_err(|e| broken(e.to_string()))?;
-        out.insert(k, v);
     }
-    Ok(out)
+    Ok((good, bad))
 }
 
 fn changed_at(paths: &Paths, c: &Connection) -> Result<BTreeMap<String, i64>, ConfigError> {
@@ -535,6 +565,7 @@ fn checked(paths: &Paths, new: &BTreeMap<String, Json>) -> Result<(), ConfigErro
 /// move the settings file in first: it is what is done when both are there.
 fn change(
     paths: &Paths,
+    touched: Option<&[String]>,
     f: impl FnOnce(&mut BTreeMap<String, Json>) -> Result<(), ConfigError>,
     how: &str,
 ) -> Result<Vec<String>, ConfigError> {
@@ -547,9 +578,17 @@ fn change(
     let t = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed(paths))?;
-    let old = rows(paths, &t)?;
+    // a row that is not right stays in the way until this change sets or unsets it, or an import
+    // replaces all
+    let (mut old, bad) = all_rows(paths, &t)?;
     let mut new = old.clone();
     f(&mut new)?;
+    for (k, why) in bad {
+        if !touched.is_none_or(|t| t.contains(&k)) {
+            return Err(broken(paths, &k, &why));
+        }
+        old.insert(k, Json::Null);
+    }
     checked(paths, &new)?;
     let changed = write(paths, &t, &old, &new, how)?;
     t.commit().map_err(failed(paths))?;
@@ -563,8 +602,10 @@ pub fn set_many(
     changes: &[(&str, Option<Json>)],
 ) -> Result<Vec<String>, ConfigError> {
     let changes = kept(changes)?;
+    let keys: Vec<String> = changes.iter().map(|(k, _)| k.clone()).collect();
     change(
         paths,
+        Some(&keys),
         |m| {
             apply(m, changes);
             Ok(())
@@ -810,6 +851,7 @@ pub fn import_text(paths: &Paths, text: &str) -> Result<Vec<String>, ConfigError
     let keys = keys_of_file(text).map_err(ConfigError::Invalid)?;
     change(
         paths,
+        None,
         |m| {
             *m = keys;
             Ok(())
@@ -1028,6 +1070,41 @@ mod tests {
         let (a, b) = (of(file), of(&text));
         assert_eq!(a.document, b.document);
         assert_eq!(a, b);
+    }
+
+    /// A row changed by hand past the checks: no reader takes any of it, and the change that sets
+    /// or unsets that key, or an import, puts it right.
+    #[test]
+    fn a_row_changed_by_hand_is_refused_until_it_is_put_right() {
+        let d = sekimore_vm_sync::testdir::TestDir::new();
+        let p = test_home(&d.join("h"), "[vm]\ncpus = 2\nmemory = \"4G\"\n");
+        let by_hand = |sql: &str| {
+            Connection::open(vms::file(&p))
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        };
+        by_hand("UPDATE config SET value = '0' WHERE key = 'vm.cpus'");
+        for e in [text(&p).unwrap_err(), list(&p).unwrap_err().to_string()] {
+            assert!(
+                e.contains("vm.cpus: a whole number") && e.contains("config vm.cpus --unset"),
+                "{e}"
+            );
+        }
+        let e = set(&p, "vm.memory", "6G".into()).unwrap_err();
+        assert!(e.message().contains("vm.cpus"), "{e}");
+        set(&p, "vm.cpus", 3.into()).unwrap();
+        assert!(text(&p).unwrap().unwrap().contains("vm.cpus = 3\n"));
+
+        by_hand("INSERT INTO config (key, value, changed) VALUES ('vm.memry', '\"1G\"', 0)");
+        let e = text(&p).unwrap_err();
+        assert!(
+            e.contains("vm.memry: no such key") && !e.contains("--unset"),
+            "{e}"
+        );
+        assert!(unset(&p, "vm.memry").is_err());
+        import_text(&p, "[vm]\ncpus = 1\n").unwrap();
+        assert_eq!(text(&p).unwrap().unwrap(), "vm.cpus = 1\n");
     }
 
     #[test]

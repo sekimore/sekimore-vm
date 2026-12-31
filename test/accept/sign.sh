@@ -5,16 +5,15 @@
 # Windows has one agent for all, the person's.
 # shellcheck disable=SC2154,SC2319
 
-SI_WAS_CONFIG=${SEKIMORE_VM_CONFIG:-}
 SI_SOCK=$AP_DIR/agent SI_KEY=$AP_DIR/sign-key
 rm -f "$SI_SOCK" "$SI_KEY" "$SI_KEY.pub"
 # from here on no other agent, also when this one does not start
-export SSH_AUTH_SOCK=$SI_SOCK SEKIMORE_VM_CONFIG=$AP_DIR/settings.toml
+export SSH_AUTH_SOCK=$SI_SOCK
 SIGN_PID=$(ssh-agent -s -a "$SI_SOCK" 2>/dev/null | sed -n 's/.*SSH_AGENT_PID=\([0-9]*\);.*/\1/p')
 ssh-keygen -q -t ed25519 -N '' -C accept -f "$SI_KEY" && ssh-add -q "$SI_KEY" 2>/dev/null
 rm -f "$SI_KEY"   # the agent has it
 SI_FP=$(ssh-keygen -lf "$SI_KEY.pub" | cut -d' ' -f2); SI_PUB=$(cut -d' ' -f1,2 "$SI_KEY.pub")
-cp "$HERE/small.toml" "$SEKIMORE_VM_CONFIG"; printf '\n[git_signing]\nkey = "%s"\n' "$SI_FP" >> "$SEKIMORE_VM_CONFIG"
+"$SVM" config git_signing.key "$SI_FP" >/dev/null 2>&1 || echo "== config git_signing.key failed"
 
 # the lines of the host's log for signatures
 si_log() { grep -c "signed sha[0-9]*:.* at [0-9]" "$VMHOME/log/daemon.log"; }
@@ -71,8 +70,8 @@ else for _k in sandbox trusted no-rule; do row "sign.$_k" FAIL "not checked: the
 
 # as before: the image's own rules, a daemon without that agent
 _r=$(svm approve accept --withdraw)
-rm -f "$AP_DIR/settings.toml" "$SI_KEY.pub"
-if [ -n "$SI_WAS_CONFIG" ]; then SEKIMORE_VM_CONFIG=$SI_WAS_CONFIG; else unset SEKIMORE_VM_CONFIG; fi
+"$SVM" config git_signing.key --unset >/dev/null 2>&1 || echo "== config git_signing.key --unset failed"
+rm -f "$SI_KEY.pub"
 unset SSH_AUTH_SOCK
 _o=$(gw own-rules 60); _r=$(svm down); _r=$(svm up); _c=$?; _rd=$(zn ready 110)
 [ -z "$SIGN_PID" ] || kill "$SIGN_PID" 2>/dev/null; SIGN_PID=

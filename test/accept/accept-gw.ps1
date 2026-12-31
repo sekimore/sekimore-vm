@@ -234,12 +234,14 @@ try {
   # --- the runtime's environment -----------------------------------------------------------------
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
-  # the images' sizes, not those this computer would give. A copy: sync.ps1 has the CLI write a folder in it
-  $env:SEKIMORE_VM_CONFIG = Join-Path $Work 'settings.toml'
-  Copy-Item -Force (Join-Path $Here 'small.toml') $env:SEKIMORE_VM_CONFIG
+  # no settings file of before is taken into the host config: not the person's
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Work 'no-settings.toml'
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run
+  # the images' sizes, not those this computer would give, in place of what an earlier run set
+  $c = Native $SekimoreVm @('config', '--import', (Join-Path $Here 'small.toml'))
+  if ($c.Code -ne 0) { throw "config --import small.toml: $($c.Out)" }
 
   # --- disks: the seed method, then each image's second stage in the same provisioning boot -------
   # A disk is redone when its recipe changed: the image script, the seed's wires and MTU, and for

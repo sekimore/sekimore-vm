@@ -5,16 +5,14 @@
 $ApDir = Join-Path $Work 'approve'
 New-Item -ItemType Directory -Force $ApDir | Out-Null
 $ApFile = Join-Path $ApDir 'config.yml'
-# settings of its own, with the sizes the disks have
-$ApOldConfig = $env:SEKIMORE_VM_CONFIG
-$ApSettings = [IO.Path]::GetFullPath((Join-Path $ApDir 'settings.toml'))
-# these rows write and delete it: only ever in the acceptance's own folder
-$ApRoot = [IO.Path]::GetFullPath($Work).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-if (-not $ApSettings.StartsWith($ApRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "rows-rules.ps1: $ApSettings is not below $ApRoot" }
-$env:SEKIMORE_VM_CONFIG = $ApSettings
-[IO.File]::Delete($ApSettings)   # what an earlier run, perhaps of another version, left
-$ApSmall = [IO.File]::ReadAllText((Join-Path $Here 'small.toml'))
-[IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, $ApSmall, $Utf8)
+# the host config with the sizes the disks have, and nothing else
+$c = Svm @('config', '--import', (Join-Path $Here 'small.toml'))
+if ($c.Code -ne 0) { throw "rows-rules.ps1: config --import small.toml: $($c.Out)" }
+# Ap-Config <key> [<value>]: set, or without a value unset, through the CLI
+function Ap-Config([string]$key, [string]$value) {
+  $c = if ($PSBoundParameters.ContainsKey('value')) { Svm @('config', $key, $value) } else { Svm @('config', $key, '--unset') }
+  if ($c.Code -ne 0) { Write-Host "== config $key failed: $($c.Out)" }
+}
 
 # the whole version, as the command that is printed has it; status shows its first 12 digits
 function Ap-Id([string]$out) { if ($out -match '--id ([0-9a-f]{64})(\s|$)') { return $Matches[1] }; return 'none' }
@@ -153,9 +151,9 @@ try {
 
   # an entry of the person's ceiling is gone while the gateway runs on with the rules of then
   [IO.File]::WriteAllText($ApFile, $yml, $Utf8)
-  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, "$ApSmall`n[ceiling]`ndeny_domains = [`"$DeniedHost`"]`n", $Utf8)
+  Ap-Config 'ceiling.deny_domains' "['$DeniedHost']"   # no double quote: PowerShell 5.1 loses those in an argument
   $r0 = Svm @('approve', 'accept', '--id', $id)
-  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, $ApSmall, $Utf8)
+  Ap-Config 'ceiling.deny_domains'
   $r = Svm @('up')
   $t = Ap-Tenants
   $s1 = Svm @('status')
@@ -198,17 +196,17 @@ try {
   # an upstream proxy, with the rules just approved. It runs in the gw VM itself and wants no password, so
   # nothing gets into this user's Credential Manager
   $o = "$(Gw 'proxy on')".Trim()
-  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, "$ApSmall`n[proxy]`nurl = `"http://10.253.0.1:3128`"`n", $Utf8)
+  Ap-Config 'proxy.url' 'http://10.253.0.1:3128'
   $r = Svm @('up'); $n = Ap-Net; $p = "$(Gw 'proxy seen')".Trim(); $s1 = Svm @('status'); $k = Svm @('proxy', 'check')
   $ok = $o -eq 'on' -and $r.Code -eq 0 -and $n -eq (Ap-Want 'yes' 'no' 'no' 'no') -and $p -match "^([2-9]|[1-9][0-9]+) CONNECT $([regex]::Escape($AllowHost)):443$" -and $s1.Out -match 'proxy +http://10\.253\.0\.1:3128 +it looks the names up itself' -and $k.Code -eq 0
-  Row 'proxy.on' $(if ($ok) { 'PASS' } else { 'FAIL' }) "[proxy] in the settings, then up (exit $($r.Code)): $n; the proxy was asked for: $p; proxy check: exit $($k.Code), $($k.Out); status: $($s1.Out)"
+  Row 'proxy.on' $(if ($ok) { 'PASS' } else { 'FAIL' }) "proxy.url in the host config, then up (exit $($r.Code)): $n; the proxy was asked for: $p; proxy check: exit $($k.Code), $($k.Out); status: $($s1.Out)"
   $o = Gw 'proxy off'; $n = Ap-Net; $s1 = Svm @('status'); $k = Svm @('proxy', 'check')
   $ok = $n -notmatch "(sandbox|trusted) $([regex]::Escape($AllowHost)) yes" -and $n -match 'wires ok, gw VM ok' -and $s1.Out -match 'proxy .*no connection to the upstream proxy' -and $k.Code -ne 0
   Row 'proxy.away' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the proxy is gone: $n; proxy check: exit $($k.Code), $($k.Out); status: $($s1.Out)"
-  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, $ApSmall, $Utf8)
+  Ap-Config 'proxy.url'
   $r = Svm @('up'); $n = Ap-Net; $s1 = Svm @('status')
   $ok = $r.Code -eq 0 -and $n -eq (Ap-Want 'yes' 'no' 'no' 'no') -and $s1.Out -notmatch '(?m)^proxy '
-  Row 'proxy.none' $(if ($ok) { 'PASS' } else { 'FAIL' }) "without [proxy] again, then up (exit $($r.Code)): $n; status: $($s1.Out)"
+  Row 'proxy.none' $(if ($ok) { 'PASS' } else { 'FAIL' }) "without proxy.url again, then up (exit $($r.Code)): $n; status: $($s1.Out)"
 
   # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
   # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
@@ -296,8 +294,6 @@ try {
   $null = Zn 'ca-mends' 30
   $null = Svm @('approve', '--withdraw')
   $own = Gw 'own-rules' 60
-  # settings.toml stays until the end of the run: the daemon that runs now was started with it
-  $env:SEKIMORE_VM_CONFIG = $ApOldConfig
 }
 $h = ''
 for ($i = 0; $i -lt 20 -and $h -notmatch '^ok [23]\d\d'; $i++) { $h = Zn "https $SB $AllowHost $ip" 30 }
