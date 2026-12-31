@@ -1,0 +1,7 @@
+# The sizes for slice 1 (accept.sh, accept.ps1): the VM's memory and CPUs only. Its zone VM has no
+# containers, so no part of its disk is ever recorded, and the disk keeps the size it was made with.
+# Numbers for the parts (small.toml's work, sandbox, trusted) are refused on a disk that was reused
+# without a record, which a disk from before the record has.
+[vm]
+memory = "2560M"
+cpus = 2

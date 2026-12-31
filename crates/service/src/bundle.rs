@@ -2,9 +2,10 @@
 //! to the agent in the zone VM. The gateway wrote it, so nothing of it is believed: it is read
 //! within bounds here, and the agent looks again before it writes ([`sekimore_vm_proto::files`]).
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::net::Shutdown;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use sekimore_vm_proto::enter::{ToHost, Zone, GATEWAY_VARS};
@@ -121,7 +122,7 @@ pub fn hand_over(mut guest: Stream, set: &Set) -> Result<(), String> {
     let said = match (ToHost::read(&mut d), sent) {
         (Ok(Some(ToHost::Exit(0))), _) => Ok(()),
         (Ok(Some(ToHost::Failed(m))), _) => Err(match one_line(&m) {
-            m if m.contains("unknown kind") => OLD.into(),
+            m if m == unknown_kind() => OLD.into(),
             m => m,
         }),
         // the control channel's own server takes it for a command and answers with output
@@ -134,7 +135,76 @@ pub fn hand_over(mut guest: Stream, set: &Set) -> Result<(), String> {
     said
 }
 
-const OLD: &str = "the zone VM's image is too old for this: build it again";
+/// What [`hand_over`] says of an agent that does not know the request.
+pub const OLD: &str = "the zone VM's image is too old for this: build it again";
+
+/// How the agent of this version refuses a request of a kind it does not know: whole, so that
+/// nothing a container says (its hook's words come after other words) passes for it.
+fn unknown_kind() -> String {
+    sekimore_vm_proto::enter::EnterError::Malformed("unknown kind").to_string()
+}
+
+/// The host's note that the gateway's files for `zone` went to the container on the zone VM's disk
+/// `disk`: put before a set with something in it is handed over, taken away once an empty one was
+/// taken. It names the disk (when it was made, and its inode where there is one), so a disk made
+/// again has none. Only with no note of this disk may an agent too old for files be taken to have
+/// none ([`maybe_given`]).
+fn note(disk: &Path, zone: Zone) -> PathBuf {
+    disk.with_file_name(format!("gateway-files.{}", zone.as_str()))
+}
+
+fn disk_id(disk: &Path) -> io::Result<String> {
+    let m = std::fs::metadata(disk)?;
+    let made = m
+        .created()?
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let ino = 0u64;
+    Ok(format!("made {made} inode {ino}\n"))
+}
+
+/// Whether the container of `zone` may have files from the gateway: in doubt it may. Only a note
+/// that is whole and of another disk, or none at all, says it has none.
+pub fn maybe_given(disk: &Path, zone: Zone) -> bool {
+    let text = match std::fs::read_to_string(note(disk, zone)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let whole = |t: &str| {
+        let w: Vec<&str> = t.strip_suffix('\n').unwrap_or("").split(' ').collect();
+        matches!(w[..], ["made", m, "inode", i] if m.parse::<u128>().is_ok() && i.parse::<u64>().is_ok())
+    };
+    match disk_id(disk) {
+        Ok(id) => text == id || !whole(&text),
+        Err(_) => true,
+    }
+}
+
+/// Puts the note in place, whole or not at all. Of a disk that cannot be told apart from another
+/// (no time it was made, on some file systems) it says so, which counts as "there may be some".
+pub fn note_given(disk: &Path, zone: Zone) -> io::Result<()> {
+    let id = disk_id(disk).unwrap_or_else(|_| "of a disk not told apart\n".into());
+    let at = note(disk, zone);
+    // one for each zone: both are noted at once
+    let tmp = disk.with_file_name(format!("gateway-files.{}.new", zone.as_str()));
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(id.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, &at)
+}
+
+/// The container has none of the files: the note goes.
+pub fn forget_given(disk: &Path, zone: Zone) -> io::Result<()> {
+    match std::fs::remove_file(note(disk, zone)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
