@@ -25,7 +25,7 @@ use std::os::unix::net::UnixStream;
 use uds_windows::UnixStream;
 
 use crate::boot::{Boot, Direct};
-use crate::console::Recorder;
+use crate::console::{self, Recorder};
 use crate::{pin, Verified, VmProcess, VmSpec, Vmm, VmmError};
 
 /// A path in an OpenVMM argument. OpenVMM splits its option values at `,` (`file:<path>,ro`), so a
@@ -134,8 +134,6 @@ pub fn args(spec: &VmSpec, direct: Option<&Direct>) -> Result<Vec<String>, VmmEr
 
 /// How long OpenVMM has to listen for its console's reader.
 const CONSOLE_START: Duration = Duration::from_secs(30);
-/// After OpenVMM's end, how long its console may take to end, and then to be written.
-const CONSOLE_END: Duration = Duration::from_secs(1);
 
 /// Connects to the console as soon as OpenVMM listens: before the guest runs, so that nothing of
 /// its boot is dropped.
@@ -282,7 +280,7 @@ impl OpenVmmProcess {
     /// After the process has ended.
     fn end_console(&mut self) {
         if let Some(c) = self.console.take() {
-            c.finish(CONSOLE_END);
+            c.finish(console::END);
         }
     }
 }

@@ -37,9 +37,6 @@ pub const CONSOLE: &str = "@console-pipe@";
 /// guest to stop and waits 5 s for it before it stops the VM itself.
 pub const GRACE: Duration = Duration::from_secs(8);
 
-/// After the child's end, how long its console may take to end, and then to be written.
-const CONSOLE_END: Duration = Duration::from_secs(1);
-
 /// How long the guard waits for its lock: longer than a leftover vfkit takes to stop (GRACE, and
 /// vfkit's own 5 s for the guest).
 pub const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -75,8 +72,8 @@ mod unix {
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{CONSOLE, CONSOLE_END, GRACE, LOCK_WAIT};
-    use crate::console::Recorder;
+    use super::{CONSOLE, GRACE, LOCK_WAIT};
+    use crate::console::{self, Recorder};
 
     /// Locks `path` (flock, exclusive), waiting up to `wait`. With `inherit` the descriptor
     /// stays open across exec, so a child started next holds the lock too (the guard's use);
@@ -228,7 +225,7 @@ mod unix {
         });
         let ended = child.wait();
         if let Some(r) = recorder {
-            r.finish(CONSOLE_END);
+            r.finish(console::END);
         }
         match ended {
             Ok(s) => {

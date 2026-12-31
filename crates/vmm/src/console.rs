@@ -30,6 +30,8 @@ pub const RECENT: u64 = 2 << 20;
 pub const RATE: u64 = 64 << 10;
 /// What may be written at once after a quiet time, and the most held in memory after the start.
 const BURST: usize = 1 << 20;
+/// After the VMM's end, how long the console may take to end, and then to be written.
+pub const END: Duration = Duration::from_secs(1);
 /// How often the disk is written: what a crashed VM said last is there within a second.
 const EVERY: Duration = Duration::from_millis(500);
 /// One read. A pipe holds 64 KiB at most.
