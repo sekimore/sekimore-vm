@@ -16,8 +16,10 @@ sha2.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+uds_windows.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }
