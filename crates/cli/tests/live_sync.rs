@@ -188,6 +188,11 @@ fn outside(dir: &Path) -> PathBuf {
     dir.with_extension("outside")
 }
 
+/// The host's folder of the row that syncs a part of /work.
+fn part(dir: &Path) -> PathBuf {
+    dir.with_extension("part")
+}
+
 /// Folder and settings, gone at the end however it ends.
 struct Mine(PathBuf);
 impl Drop for Mine {
@@ -196,6 +201,7 @@ impl Drop for Mine {
         zone("sandbox", &format!("rm -rf {TOP}"));
         let _ = fs::remove_dir_all(&self.0);
         let _ = fs::remove_dir_all(outside(&self.0));
+        let _ = fs::remove_dir_all(part(&self.0));
     }
 }
 
@@ -231,7 +237,8 @@ fn start(dir: &Path) -> Res {
         &format!("rm -rf {TOP} && mkdir -p {TOP}/z && printf zone > {TOP}/z/zone.txt"),
     );
     let t = Instant::now();
-    let (c, said) = svm(&["config", KEY, dir.to_str().unwrap()]);
+    // a run that was cut off may have left another one in the settings
+    let (c, said) = svm(&["config", KEY, dir.to_str().unwrap(), "--vm", "/work"]);
     if c != 0 {
         return Err(format!("exit {c}: {said}"));
     }
@@ -488,6 +495,64 @@ fn stop(dir: &Path) -> Res {
     )
 }
 
+/// A folder in /work, another one of the host for it, and what the zone can do to the way there.
+fn zone_folder(dir: &Path) -> Res {
+    let here = part(dir);
+    fs::create_dir_all(&here).unwrap();
+    fs::write(here.join("host.txt"), "from the host").unwrap();
+    let e = zone(
+        "sandbox",
+        &format!(
+            "cd {TOP} && mkdir -p in/shop/.cache in/other away/shop && printf zone > in/shop/zone.txt \
+             && touch in/shop/.cache/x in/other/x && printf no > away/shop/away.txt"
+        ),
+    );
+    let to = here.to_str().unwrap();
+    let bad = svm(&["config", KEY, to, "--vm", "/work/../etc"]).0;
+    let (c, said) = svm(&["config", KEY, to, "--vm", &format!("/work/{TOP}/in/shop")]);
+    if c != 0 {
+        return Err(format!("exit {c}: {said} ({e})"));
+    }
+    state(FolderState::Synced, 60)?;
+    let list = || {
+        let mut v: Vec<String> = fs::read_dir(&here)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let first = list();
+    let there = zone("sandbox", &format!("cat {TOP}/in/shop/host.txt"));
+    zone(
+        "sandbox",
+        &format!("cd {TOP} && mv in was && ln -s away in"),
+    );
+    let noticed = until(
+        "the folder that became a link",
+        30,
+        || matches!(status(), Ok(Some(f)) if f.state != FolderState::Synced && f.error.is_some()),
+    )?;
+    fs::write(here.join("late.txt"), "late").unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    let away = zone("sandbox", &format!("ls {TOP}/away/shop"));
+    let second = list();
+    zone("sandbox", &format!("cd {TOP} && rm in && mv was in"));
+    until("the file after it is back", 60, || {
+        zone("sandbox", &format!("cat {TOP}/in/shop/late.txt")) == "late"
+    })?;
+    state(FolderState::Synced, 60)?;
+    check(
+        bad != 0
+            && first == ["host.txt", "zone.txt"]
+            && there == "from the host"
+            && away == "away.txt"
+            && second == ["host.txt", "late.txt", "zone.txt"],
+        format!("only the named folder: here {first:?}, there {there:?}; a link on the way to it, noticed after {noticed:.1} s: here {second:?}, behind the link {away:?}; back again, it goes on; a path out of /work: exit {bad}"),
+    )
+}
+
 #[test]
 #[ignore = "needs running VMs"]
 fn rows() {
@@ -515,6 +580,7 @@ fn rows() {
             .and_then(|n| n.parse().ok());
         row("many", many(&dir, n.unwrap_or(5000)));
         row("stop", stop(&dir));
+        row("zone-folder", zone_folder(&dir));
     }
     drop(mine);
     println!("DONE");

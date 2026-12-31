@@ -260,6 +260,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `sync.hostile` | links to a folder outside, a directory swapped for one, a pipe, `.git`, device, stream and short names: none is on the host, nothing outside changed, and `status` counts them |
 | `sync.question` | the zone deletes 300 files: none goes before an answer; `restore` brings them back, `sync` deletes them; both only with the number of the question that is open |
 | `sync.many` | 5000 small files each way at once (`SVM_SYNC_FILES` for another number), and how long they took |
+| `sync.zone-folder` | with `--vm` only that folder in `/work` is synced, without what lies beside it and without `.cache`; a link in the place of its parent is not followed, `status` says so, and nothing goes over until the folder is back |
 | `enter.time` | INFO: `exec sandbox -- true` from start to end |
 | `gw.boot.mismatch` | a kernel that is not the pinned one: `restart gw` is refused and the running VM stays |
 | `gw.boot.uefi`, `gw.boot.time.*` | without `boot.json` it boots with UEFI and says so, and directly again with it; INFO: where the time of each goes, from openvmm's start |

@@ -193,9 +193,13 @@ fn swap_name(tmp: &str) -> String {
 
 impl Tree {
     pub fn open(folder: &Path, history: &Path) -> io::Result<Tree> {
+        Tree::of(Dir::open_path(folder)?, history)
+    }
+
+    pub fn of(top: Dir, history: &Path) -> io::Result<Tree> {
         Ok(Tree {
             exec: os::HAS_EXEC,
-            top: Dir::open_path(folder)?,
+            top,
             history: History::open(history)?,
             leftovers: By::Host,
             mapped: MAPPED,
@@ -232,8 +236,13 @@ impl Tree {
 
     /// Whether `folder` still names the directory that is open.
     pub fn is_at(&self, folder: &Path) -> bool {
+        Dir::open_path(folder).is_ok_and(|d| self.is_of(&d))
+    }
+
+    /// Whether `dir` is the directory that is open.
+    pub fn is_of(&self, dir: &Dir) -> bool {
         let same = || -> io::Result<bool> {
-            let (a, b) = (Dir::open_path(folder)?.meta()?, self.top.meta()?);
+            let (a, b) = (dir.meta()?, self.top.meta()?);
             Ok((a.id, a.dev) == (b.id, b.dev))
         };
         same().unwrap_or(false)
@@ -1195,7 +1204,7 @@ fn missed(d: &Delta, named: Option<&(BTreeSet<String>, BTreeSet<String>)>) -> bo
     })
 }
 
-fn join(at: &str, name: &str) -> String {
+pub(crate) fn join(at: &str, name: &str) -> String {
     if at.is_empty() {
         name.to_owned()
     } else {

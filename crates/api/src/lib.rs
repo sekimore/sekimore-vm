@@ -341,6 +341,9 @@ pub struct FolderStatus {
     pub name: String,
     /// The folder on the host.
     pub host: String,
+    /// The zone's, as a full path there.
+    #[serde(default)]
+    pub vm: String,
     pub state: FolderState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
