@@ -21,8 +21,8 @@ pub const USAGE: &str = "       sekimore-vm login <name> [--host <forge>]
        sekimore-vm logout <name> [--host <forge>]";
 
 /// The OAuth app that signs in to github.com unless the settings name another: the GitHub CLI's,
-/// which is public and is what `sgw login` uses too. GitHub keeps a limited number of tokens for
-/// one user, app and set of scopes and revokes the oldest, so no test may sign in with it.
+/// which is public and is what `sgw login` uses too. GitHub keeps 10 tokens for one user,
+/// app and set of scopes, and one more ends one of them, so no test may sign in with it.
 const GITHUB_CLIENT_ID: &str = "178c6fc778ccc68e1d6a";
 const SCOPES: [&str; 3] = ["repo", "project", "security_events"];
 
