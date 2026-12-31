@@ -182,19 +182,22 @@ try {
   Row 'rules.withdraw-failed' $(if ($ok) { 'PASS' } else { 'FAIL' }) "a withdrawal that does not reach the gateway: exit $($r.Code), $($r.Out); status: $($s1.Out); up closes: exit $($u.Code), $t, $dns2"
 
   # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
-  # so, and nothing goes to the forge. No token is anywhere here
-  $forge = "name: accept`nallow_domains: [$AllowHost, github.com, api.github.com]`nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}`nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}]}]`n"
+  # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
+  $forge = "name: accept`nallow_domains: [$AllowHost, github.com, api.github.com]`nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}`nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]`n"
   [IO.File]::WriteAllText($ApFile, $forge, $Utf8)
   $r = Svm @('approve', 'accept', '--file', $ApFile)
   $r2 = Svm @('approve', 'accept', '--file', $ApFile, '--id', (Ap-Id $r.Out))
   $s1 = Svm @('status')
+  $all = Svm @('approve', 'accept', '--file', $ApFile, '--all')
+  $ok = $r.Out -match 'opens on a forge, and can do harm:' -and $r.Out -match 'the credential goes to github\.com and api\.github\.com' -and $r.Out -match '\n  github\.com, 2 repositories, 2 rules:' -and $r.Out -match '\n    sekimore/sekimore-gw, sekimore/sekimore-vm\r?\n' -and $r.Out -match '\neach rule for a forge by itself: --all' -and $r.Out -match '\nopens \d+ .*; \d+ on a forge can do harm' -and $all.Out -match '\n  github\.com sekimore/sekimore-gw git-fetch  \(' -and $all.Out -match '\n  github\.com sekimore/sekimore-vm git-fetch  \('
+  Row 'rules.forge' $(if ($ok) { 'PASS' } else { 'FAIL' }) "rules for two repositories of a forge: $($r.Out)"
   for ($i = 1; $i -le 6; $i++) {
     $g = (Ex 'zone' 'incus exec sandbox -- timeout 30 git ls-remote https://github.com/sekimore/sekimore-vm.git 2>&1; echo "exit $?"' 60).Out
     $l = (Ex 'gw' "journalctl -b --no-pager -o cat -u sekimore-gw | grep 'secret tenant=sandbox name=github' | tail -n 1" 20).Out
     if ($l -match 'on the host, run sekimore-vm login github') { break }
     Start-Sleep -Seconds 5
   }
-  $ok = $r2.Code -eq 0 -and $s1.Out -match 'secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' -and $g -match 'sekimore-gw: ' -and $g -match 'exit 128' -and $l -match 'on the host, run sekimore-vm login github'
+  $ok = $r2.Code -eq 0 -and $s1.Out -match 'secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' -and $g -match 'sekimore-gw: .*on the host, run sekimore-vm login github' -and $g -match 'exit 128' -and $l -match 'on the host, run sekimore-vm login github'
   Row 'secrets.not-signed-in' $(if ($ok) { 'PASS' } else { 'FAIL' }) "rules with a forge and a secret nobody signed in for: approve exits $($r2.Code); status: $($s1.Out); git in sandbox: $g; the gateway's log, attempt ${i}: $l"
 
   # over 200 KB: many commands of the control channel. The last line counts, so all of it got there

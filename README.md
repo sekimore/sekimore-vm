@@ -100,6 +100,9 @@ trusted:                      # what differs for the trusted zone
   person approves it on the host. A later edit waits for the next `approve`; `status` says so.
 - `approve` shows what opens and what closes, and the file's line, and how many entries open directly
   before the question. It puts in force exactly the bytes it read.
+- Rules for a forge are put together: what is equal for several repositories is there once, with all of
+  them named. What can do harm (merge, delete, push to `main`, ...) comes first, each in a line of its
+  own. `--all` shows every rule by itself.
 - Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
   sha256; the 12 digits elsewhere are only for reading.
 - `restart gw` returns when both zones can use their network again. One that cannot within 20 seconds: exit 1 and its name.
@@ -319,9 +322,9 @@ oauth_client_id = "..."
 scopes = ["repo", "project", "security_events"]    # the default
 ```
 
-- GitHub keeps a limited number of tokens for one user, app and set of scopes, and revokes the oldest.
-  Signing in on many machines, or with `gh` and the same scopes, can end an earlier token. An app of
-  your own has a count of its own.
+- GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token that was never used,
+  or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
+  same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
 
 For administrators:
 
