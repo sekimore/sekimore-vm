@@ -223,7 +223,7 @@ fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
     } else {
         print!("{}", render::render(st, o.verbose));
         if let Some(r) = rules {
-            print!("{}", approve::render(r));
+            print!("{}", approve::render(r, o.verbose));
         }
     }
 }

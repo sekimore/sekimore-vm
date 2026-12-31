@@ -62,6 +62,8 @@ struct World {
     ended_by_force: bool,
     /// The daemon does not say which VMs run.
     status_unread: bool,
+    /// The daemon says the gw VM is stopped.
+    gw_stopped: bool,
     zone_stopped: bool,
     /// It does not know the form of the answer that is asked for.
     old_gateway: bool,
@@ -179,6 +181,9 @@ impl World {
                 if path != "/v1/status" && self.ended_by_force {
                     gw["error"] = "before that: stopped by force".into();
                 }
+                if self.gw_stopped {
+                    gw["state"] = "stopped".into();
+                }
                 let mut zone = vm("zone");
                 if self.zone_stopped {
                     zone["state"] = "stopped".into();
@@ -277,6 +282,7 @@ impl Host {
             gw_gone: false,
             ended_by_force: false,
             status_unread: false,
+            gw_stopped: false,
             zone_stopped: false,
             old_gateway: false,
             old: false,
@@ -1625,4 +1631,276 @@ fn a_password_typed_at_a_terminal_is_not_on_the_screen() {
         "{screen}"
     );
     assert!(h.world.lock().unwrap().password.is_null());
+}
+
+/// `status --json` and `status -v`: what each version changes, worked out from the approved copies
+/// and the project's file. The stand-in's check says something else on purpose and is not asked.
+fn versions(h: &Host) -> (Value, String) {
+    let checks = h.world.lock().unwrap().checks.len();
+    let (code, out, err) = h.run(&["status", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let (code, text, err) = h.run(&["status", "-v"]);
+    assert_eq!(code, 0, "{text}{err}");
+    assert_eq!(h.world.lock().unwrap().checks.len(), checks);
+    (v["rules"]["versions"].clone(), text)
+}
+
+/// When the `n`th approval of the history was made, as `status` has to give it.
+fn approved_at(h: &Host, n: usize) -> String {
+    let history = std::fs::read_to_string(h.dir.join("approvals/history.jsonl")).unwrap();
+    let line = history
+        .lines()
+        .filter(|l| l.contains("\"approved\""))
+        .nth(n);
+    let at: Value = serde_json::from_str(line.unwrap()).unwrap();
+    sekimore_vm_approve::versions::rfc3339(at["at_unix"].as_u64().unwrap())
+}
+
+/// What is to be in force, by `current.json`.
+fn current_at(h: &Host) -> String {
+    let c = std::fs::read(h.dir.join("approvals/current.json")).unwrap();
+    let c: Value = serde_json::from_slice(&c).unwrap();
+    sekimore_vm_approve::versions::rfc3339(c["at_unix"].as_u64().unwrap())
+}
+
+#[test]
+fn status_tells_nothing_of_versions_when_nothing_is_approved() {
+    let h = Host::new("versions-none");
+    let (v, text) = versions(&h);
+    assert!(v.is_null(), "{v}");
+    assert!(!text.contains(" approved "), "{text}");
+}
+
+#[test]
+fn status_tells_when_the_version_was_approved_and_what_it_opens() {
+    let h = Host::new("versions-one");
+    let id = h.approve();
+    let (v, text) = versions(&h);
+    let zones: Vec<&str> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|z| z["zone"].as_str().unwrap())
+        .collect();
+    assert_eq!(zones, ["sandbox", "trusted"]);
+    for (z, opens) in v.as_array().unwrap().iter().zip([1, 2]) {
+        let a = &z["approved"];
+        assert!(a["version"].as_str().unwrap().starts_with(&id), "{a}");
+        assert_eq!(a["approved_at"], current_at(&h), "{a}");
+        assert_eq!(
+            (&a["opens"], &a["closes"]),
+            (&json!(opens), &json!(0)),
+            "{z}"
+        );
+        assert!(
+            z.get("earlier").is_none() && z.get("waiting").is_none(),
+            "{z}"
+        );
+    }
+    let at = v[0]["approved"]["approved_at"].as_str().unwrap();
+    for (zone, opens) in [("sandbox", 1), ("trusted", 2)] {
+        let line = format!("rules {zone}  approved {id} {at} opens {opens} closes 0\n");
+        assert!(text.contains(&line), "{line}\n--\n{text}");
+    }
+    // not without -v
+    let (_, text, _) = h.run(&["status"]);
+    assert!(!text.contains(" approved "), "{text}");
+    // the gateway is not asked: told also when it does not run
+    h.world.lock().unwrap().gw_stopped = true;
+    let (w, text) = versions(&h);
+    assert_eq!(w, v);
+    assert!(
+        text.contains(&format!("rules sandbox  approved {id} {at} ")),
+        "{text}"
+    );
+}
+
+#[test]
+fn status_gives_the_waiting_change_host_by_host() {
+    let h = Host::new("versions-waiting");
+    let id = h.approve();
+    let wider = "name: shop\nallow_domains:\n  - \"*.cloud.example\"\nallow_tcp: [\"git.example:22\"]\ntrusted:\n  add: [deploy.example]\n";
+    std::fs::write(h.file(), wider).unwrap();
+    let (v, text) = versions(&h);
+    let item = |op: &str, host: &str, port: u16, zone: &str| json!({"op": op, "host": host, "port": port, "zone": zone});
+    for z in v.as_array().unwrap() {
+        let zone = z["zone"].as_str().unwrap();
+        let w = &z["waiting"];
+        assert_eq!(w["version"].as_str().unwrap().len(), 64);
+        assert!(!w["version"].as_str().unwrap().starts_with(&id));
+        assert_eq!((&w["opens"], &w["closes"]), (&json!(2), &json!(1)), "{w}");
+        assert_eq!(
+            w["changes"],
+            json!([
+                item("+", "*.cloud.example", 80, zone),
+                item("+", "*.cloud.example", 443, zone),
+                item("+", "git.example", 22, zone),
+                item("-", "pypi.org", 80, zone),
+                item("-", "pypi.org", 443, zone),
+            ]),
+            "{zone}"
+        );
+        assert!(z["approved"]["version"].as_str().unwrap().starts_with(&id));
+    }
+    let short = &v[0]["waiting"]["version"].as_str().unwrap()[..12];
+    let block = format!(
+        "rules sandbox  waiting  {short} opens 2 closes 1\nrules sandbox    + *.cloud.example 80 443\nrules sandbox    + git.example 22\nrules sandbox    - pypi.org 80 443\n"
+    );
+    assert!(text.contains(&block), "{block}\n--\n{text}");
+
+    // approved: the one before is kept, and what came is counted against it
+    h.approve();
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        assert!(z.get("waiting").is_none(), "{z}");
+        assert_eq!(z["approved"]["opens"], json!(2), "{z}");
+        assert_eq!(z["approved"]["closes"], json!(1), "{z}");
+        let e = z["earlier"].as_array().unwrap();
+        assert_eq!(e.len(), 1, "{z}");
+        assert!(e[0]["version"].as_str().unwrap().starts_with(&id));
+        assert_eq!(e[0]["approved_at"], approved_at(&h, 0), "{z}");
+        assert_eq!(z["approved"]["approved_at"], current_at(&h), "{z}");
+    }
+    assert!(
+        text.contains(&format!("rules sandbox  earlier  {id} ")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_waiting_version_that_opens_nothing_new_has_no_changes_and_one_that_does_not_read_none() {
+    let h = Host::new("versions-same");
+    h.approve();
+    std::fs::write(h.file(), format!("{CONFIG}# a comment\n")).unwrap();
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let w = &z["waiting"];
+        assert_eq!((&w["opens"], &w["closes"]), (&json!(0), &json!(0)), "{w}");
+        assert_eq!(w["changes"], json!([]), "{w}");
+    }
+    assert!(text.contains(" opens 0 closes 0\n"), "{text}");
+
+    // the gateway's reader refuses it: the version is told, nothing of what it changes
+    std::fs::write(h.file(), format!("{CONFIG}unknown_key: 1\n")).unwrap();
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let w = &z["waiting"];
+        assert_eq!(w["version"].as_str().unwrap().len(), 64);
+        for k in ["opens", "closes", "changes"] {
+            assert!(w.get(k).is_none(), "{k}: {w}");
+        }
+    }
+    let short = &v[0]["waiting"]["version"].as_str().unwrap()[..12];
+    assert!(
+        text.contains(&format!("rules sandbox  waiting  {short}\n")),
+        "{text}"
+    );
+}
+
+#[test]
+fn status_keeps_ten_earlier_versions_newest_first() {
+    let h = Host::new("versions-ten");
+    let mut ids = Vec::new();
+    for n in 0..12 {
+        std::fs::write(h.file(), format!("{CONFIG}# {n}\n")).unwrap();
+        ids.push(h.approve());
+    }
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        assert!(z["approved"]["version"]
+            .as_str()
+            .unwrap()
+            .starts_with(&ids[11]));
+        let e = z["earlier"].as_array().unwrap();
+        let shown: Vec<String> = e
+            .iter()
+            .map(|e| e["version"].as_str().unwrap()[..12].to_string())
+            .collect();
+        let want: Vec<String> = ids[1..11].iter().rev().cloned().collect();
+        assert_eq!(shown, want, "{z}");
+        // the oldest one shown is counted against the one before it, which is not shown
+        assert_eq!(
+            (&e[9]["opens"], &e[9]["closes"]),
+            (&json!(0), &json!(0)),
+            "{z}"
+        );
+    }
+    assert_eq!(
+        text.matches("rules sandbox  earlier  ").count(),
+        10,
+        "{text}"
+    );
+    assert!(!text.contains(&ids[0]), "{text}");
+}
+
+#[test]
+fn status_gives_a_private_range_and_a_name_cut_out_of_a_wildcard() {
+    let h = Host::new("versions-private");
+    let cut = "name: shop\nallow_domains: [.x.example]\ntrusted:\n  remove: [a.x.example]\n";
+    std::fs::write(h.file(), cut).unwrap();
+    h.approve();
+    let new = "name: shop\nallow_domains: [.x.example]\nallow_private:\n  - { host: db.example, range: 10.20.0.0/16, ports: [22] }\n";
+    std::fs::write(h.file(), new).unwrap();
+    let (v, text) = versions(&h);
+    let db = |zone: &str| json!({"op": "+", "host": "db.example", "port": 22, "zone": zone, "range": "10.20.0.0/16"});
+    let a = |port: u16| json!({"op": "+", "host": "a.x.example", "port": port, "zone": "trusted"});
+    assert_eq!(v[0]["waiting"]["changes"], json!([db("sandbox")]));
+    assert_eq!(
+        v[1]["waiting"]["changes"],
+        json!([a(80), a(443), db("trusted")])
+    );
+    assert_eq!(v[1]["waiting"]["opens"], json!(2));
+    for line in [
+        "rules sandbox    + db.example in 10.20.0.0/16 22\n",
+        "rules trusted    + a.x.example 80 443\n",
+        "rules trusted    + db.example in 10.20.0.0/16 22\n",
+    ] {
+        assert!(text.contains(line), "{line}\n--\n{text}");
+    }
+}
+
+#[test]
+fn status_marks_what_changes_besides_hosts_and_reads_the_persons_ceiling() {
+    let h = Host::new("versions-marks");
+    let forge = "name: shop\nallow_domains: [github.com, api.github.com]\nforges: [{host: github.com, repos: [{name: o/r}]}]\n";
+    std::fs::write(h.file(), forge).unwrap();
+    std::fs::write(
+        h.dir.join("sekimore-vm/config.toml"),
+        "[ceiling]\ndeny_domains = [\"api.github.com\"]\n",
+    )
+    .unwrap();
+    h.approve();
+    // the forge goes: under this ceiling github.com was closed with it, and opens
+    let plain = "name: shop\nallow_domains: [github.com, api.github.com]\ngit_signing: true\n";
+    std::fs::write(h.file(), plain).unwrap();
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let w = &z["waiting"];
+        let zone = z["zone"].as_str().unwrap();
+        let gh = |port: u16| json!({"op": "+", "host": "github.com", "port": port, "zone": zone});
+        assert_eq!(w["changes"], json!([gh(80), gh(443)]), "{w}");
+        assert_eq!(w["changed"], json!(["git_signing", "repos"]), "{w}");
+    }
+    assert!(
+        text.contains(" opens 1 closes 0 changed git_signing repos\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_waiting_version_with_a_key_the_gateway_does_not_have_yet_still_has_its_change() {
+    let h = Host::new("versions-not-yet");
+    h.approve();
+    std::fs::write(
+        h.file(),
+        format!("{CONFIG}description: a shop\nallow_tcp: [\"git.example:22\"]\n"),
+    )
+    .unwrap();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let zone = z["zone"].as_str().unwrap();
+        let want = json!([{"op": "+", "host": "git.example", "port": 22, "zone": zone}]);
+        assert_eq!(z["waiting"]["changes"], want, "{z}");
+    }
 }

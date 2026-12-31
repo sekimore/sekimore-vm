@@ -187,6 +187,37 @@ impl Store {
         Ok(b)
     }
 
+    /// The kept copy of `sha256`, if it still is that version. Reads only.
+    pub fn copy_of(&self, sha256: &str) -> io::Result<Vec<u8>> {
+        let b = std::fs::read(self.copy(sha256))?;
+        if sha256_hex(&b) != sha256 {
+            return Err(io::Error::other("not what was approved"));
+        }
+        Ok(b)
+    }
+
+    /// The approvals of `project` in the history, oldest first: when, and which version. A line
+    /// that does not read (one cut off) is passed over. Reads only.
+    pub fn approvals(&self, project: &str) -> Vec<(u64, String)> {
+        #[derive(Deserialize)]
+        struct Line {
+            at_unix: u64,
+            event: String,
+            project: Option<String>,
+            sha256: Option<String>,
+        }
+        let Ok(f) = std::fs::File::open(self.dir.join("history.jsonl")) else {
+            return Vec::new();
+        };
+        // each line by itself: one that is broken, or not even text, takes no other with it
+        io::BufRead::split(io::BufReader::new(f), b'\n')
+            .map_while(Result::ok)
+            .filter_map(|l| serde_json::from_slice::<Line>(&l).ok())
+            .filter(|l| l.event == "approved" && l.project.as_deref() == Some(project))
+            .filter_map(|l| Some((l.at_unix, l.sha256?)))
+            .collect()
+    }
+
     /// Keeps the bytes of `req` as the approved ones.
     pub fn approve(
         &self,
