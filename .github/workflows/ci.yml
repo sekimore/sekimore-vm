@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        v: [vmm, service, sync, cli, full-no-stop]
+        v: [cli-new, full-new, full-new-2, stop-after, stop-before]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

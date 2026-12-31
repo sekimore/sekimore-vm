@@ -1,17 +1,18 @@
 # Runs a part of the tests and watches the machine: before it is out of processes, memory or disk,
 # it shows who took them and ends the tests it started.
 set -u
+stop="--test guard_stop"
 case $V in
-  vmm|service|sync) a=(-p "sekimore-vm-$V") n=4 ;;
-  cli) a=(-p sekimore-vm) n=4 ;;
-  full-no-stop) a=() n=1 ;;
+  cli-new) a="-p sekimore-vm" n=5 ;;
+  full-new*) a="" n=2 ;;
+  stop-after) a="-p sekimore-vm --bins --test approve --test boot_files --test console --test enter --test folders $stop" n=5 ;;
+  stop-before) a="-p sekimore-vm $stop --test live --test secrets --test signing --test ssh --test vfkit_cli --test vfkit_fake" n=5 ;;
 esac
-skip=()
-if [ "$V" = full-no-stop ]; then skip=(--skip a_guard_that_hangs); fi
+case $V in *new*) mv crates/cli/tests/guard_stop.rs .github/ ;; esac
 (
   for i in $(seq $n); do
     echo "round $i $(date -u +%T)"
-    cargo test --no-fail-fast ${a[@]+"${a[@]}"} -- --nocapture ${skip[@]+"${skip[@]}"} || echo "ROUND FAILED"
+    cargo test --no-fail-fast $a -- --nocapture || echo "ROUND FAILED"
   done
 ) > run.log 2>&1 &
 t=$!
