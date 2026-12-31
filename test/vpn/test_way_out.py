@@ -3,6 +3,7 @@
 and sekimore-vm from a folder of this test. This computer's own connections go to a listener here."""
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -223,7 +224,6 @@ class WayOut(unittest.TestCase):
         self.assertIn("sekimore-vm up", out)
 
 
-@unittest.skipUnless(sys.platform == "darwin", "the Mac's own tools")
 class OwnTools(unittest.TestCase):
     """What the stand-ins above assume of pgrep, lsof, ifconfig and route, with the real ones."""
 
@@ -234,21 +234,26 @@ class OwnTools(unittest.TestCase):
         self.addCleanup(os.environ.pop, "SEKIMORE_VM_HOME", None)
         os.environ["SEKIMORE_VM_HOME"] = self.home
 
-    def test_an_open_connection_is_seen(self):
+    @unittest.skipUnless(shutil.which("lsof"), "no lsof")
+    def test_every_open_connection_is_seen(self):
         srv = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(srv.close)
         port = srv.getsockname()[1]
-        p = subprocess.Popen([self.home + "/exe/gvproxy", "127.0.0.1", str(port)], executable="/usr/bin/nc",
-                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        # one process with three, as gvproxy has them; bash has the name that is looked for
+        p = subprocess.Popen([self.home + "/exe/gvproxy", "-c", "for f in 5 6 7; do eval \"exec $f<>/dev/tcp/127.0.0.1/%d\"; done; read x" % port],
+                             executable="/bin/bash", stdin=subprocess.PIPE)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         self.addCleanup(p.stdin.close)
         srv.settimeout(10)
-        c, peer = srv.accept()
-        self.addCleanup(c.close)
-        raw = subprocess.run(["lsof", "-nP", "-p", str(p.pid), "-FnT"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode()
-        self.assertEqual(way_out.gvproxy(), {("127.0.0.1", peer[1], "127.0.0.1:%d" % port)}, raw)
+        want = set()
+        for _ in range(3):
+            c, peer = srv.accept()
+            self.addCleanup(c.close)
+            want.add(("127.0.0.1", peer[1], "127.0.0.1:%d" % port))
+        self.assertEqual(way_out.gvproxy(), want)
 
+    @unittest.skipUnless(sys.platform == "darwin", "the Mac's own tools")
     def test_the_way_of_an_address(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("192.0.2.1", 9))   # sends nothing

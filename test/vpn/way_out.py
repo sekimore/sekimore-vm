@@ -137,8 +137,8 @@ def gvproxy():
         raise Trouble("the gw VM's gvproxy does not run: sekimore-vm up")
     if rc or len(pid) != 1:
         raise Unknown("the gw VM's gvproxy was not found")
-    # all its files, so that no answer at all shows
-    text = run("lsof", "-nP", "-p", pid[0], "-FnT")[1]
+    # all its files, so that no answer at all shows; f: the line that begins each of them
+    text = run("lsof", "-nP", "-p", pid[0], "-FfnT")[1]
     if not re.search(r"^n", text, re.M):
         raise Unknown("lsof shows nothing of gvproxy")
     out = set()
