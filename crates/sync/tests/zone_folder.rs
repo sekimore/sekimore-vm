@@ -4,7 +4,6 @@
 mod common;
 
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{opts, Pair, LONG};
@@ -158,6 +157,7 @@ fn caches_are_left_out() {
 mod links {
     use super::*;
     use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// What the agent could reach by a link, and must not.
     fn secret(p: &Pair) {
