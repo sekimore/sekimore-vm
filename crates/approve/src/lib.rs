@@ -161,6 +161,17 @@ pub struct Change {
     /// `opens`, `closes` or `none`
     #[serde(deserialize_with = "effect")]
     pub effect: String,
+    /// `harm` with a line that opens a host at a private address, nothing with the others
+    #[serde(default)]
+    pub weight: Option<String>,
+}
+
+impl Change {
+    /// Opens a host in the person's own network. A weight this program does not know is one to
+    /// look at.
+    pub(crate) fn harm(&self) -> bool {
+        self.effect == "opens" && self.weight.as_ref().is_some_and(|w| w != "ordinary")
+    }
 }
 
 /// One that this program does not know counts as opening.
@@ -447,6 +458,8 @@ pub enum InForce {
         entries: u64,
         /// The fingerprint of the key that git there can sign with.
         signing: Option<String>,
+        /// The hosts at private addresses that the zone reaches.
+        private: Vec<String>,
     },
 }
 
@@ -455,6 +468,13 @@ impl InForce {
         match self {
             InForce::Approved { signing, .. } => signing.as_deref(),
             _ => None,
+        }
+    }
+
+    pub fn private(&self) -> &[String] {
+        match self {
+            InForce::Approved { private, .. } => private,
+            _ => &[],
         }
     }
 }
@@ -471,7 +491,13 @@ pub fn in_force(gw: &dyn Gateway, zones: &[Zone], key: &str) -> Result<Vec<InFor
             let entries = ["allow_domains", "allow_tcp"]
                 .iter()
                 .filter_map(|k| r[*k].as_u64())
-                .sum();
+                .sum::<u64>();
+            // a gateway from before them has none
+            let private = r["allow_private"].as_array().into_iter().flatten();
+            let private: Vec<String> = private
+                .filter_map(|e| e.as_str().map(review::safe))
+                .collect();
+            let entries = entries + private.len() as u64;
             let a = &r["applied"];
             if let (Some(p), Some(id)) = (a["project"].as_str(), a["approval_id"].as_str()) {
                 InForce::Approved {
@@ -480,6 +506,7 @@ pub fn in_force(gw: &dyn Gateway, zones: &[Zone], key: &str) -> Result<Vec<InFor
                     ours: a["key"] == key && a["trusted"] == z.trusted,
                     entries,
                     signing: r["git_signing"].as_str().map(review::safe),
+                    private,
                 }
             } else if r["state"] != "stopped" && r["state"] != "failed" && entries > 0 {
                 InForce::OwnFile { entries }

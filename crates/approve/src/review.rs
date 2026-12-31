@@ -69,10 +69,32 @@ impl<'a> Lines<'a> {
             let from = part.iter().position(|(_, l)| Self::has(l, s))?;
             part = &part[from..];
         }
+        if let Some((host, rest)) = entry.split_once(" in ") {
+            return Self::find_private(part, host, rest.split(' ').next()?);
+        }
         let word = entry.to_ascii_lowercase();
         part.iter()
             .find(|(_, l)| Self::has(l, &word) || Self::has(l, &format!("*{word}")))
             .map(|(n, _)| *n)
+    }
+
+    /// The host's line, in the one of its entries that has the range: they can be in lines of
+    /// their own, in any order.
+    fn find_private(part: &[(usize, &str)], host: &str, range: &str) -> Option<usize> {
+        let one = range.strip_suffix("/32").unwrap_or(range);
+        let begins = |l: &str| l.trim_start().starts_with('-');
+        let is_range = |l: &str| Self::has(l, range) || Self::has(l, one);
+        let hosts = part
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| Self::has(l.1, host));
+        let mut found = hosts.filter(|(i, _)| {
+            let from = part[..=*i].iter().rposition(|l| begins(l.1)).unwrap_or(*i);
+            let rest = part[i + 1..].iter().position(|l| begins(l.1));
+            let to = rest.map_or(part.len(), |n| i + 1 + n);
+            part[from..to].iter().any(|l| is_range(l.1))
+        });
+        found.next().map(|(_, l)| l.0)
     }
 }
 
@@ -91,6 +113,7 @@ fn error_line(text: &str, e: &str) -> String {
         "trusted.remove",
         "allow_domains",
         "allow_tcp",
+        "allow_private",
     ]
     .into_iter()
     .find(|k| before.contains(k));
@@ -142,10 +165,22 @@ fn change(out: &mut String, lines: &Lines<'_>, c: &Change, added: bool, key: Opt
                 ": it {CAN_SIGN} your key {}",
                 safe(key.unwrap_or("(none in your settings)"))
             )
+        } else if c.harm() {
+            format!(": {}", in_own_network(&c.key))
         } else {
             String::new()
         }
     );
+}
+
+/// What a person says yes to with a host at a private address.
+fn in_own_network(key: &str) -> &'static str {
+    match key {
+        "trusted.add" => "what runs in trusted reaches this host in your own network",
+        // it takes something away from the trusted zone, and ends
+        "trusted.remove" => "what runs in trusted reaches it in your own network again",
+        _ => "the AI in sandbox, and trusted, reach this host in your own network",
+    }
 }
 
 /// `zone`: the one that does not get it.
@@ -215,6 +250,15 @@ pub fn review(
             safe(e)
         );
     }
+    let private = |v: &[Change]| v.iter().filter(|c| c.harm()).count();
+    let private = private(&ch.added) + private(&ch.removed);
+    if private > 0 {
+        out.push_str("opens in your own network, and can do harm:\n");
+        for (v, added) in [(&ch.added, true), (&ch.removed, false)] {
+            let harm = v.iter().filter(|c| c.harm());
+            harm.for_each(|c| change(&mut out, &lines, c, added, key));
+        }
+    }
     let harmful = forges.count(OfMany::harm);
     if harmful > 0 {
         out.push_str("opens on a forge, and can do harm:\n");
@@ -223,7 +267,8 @@ pub fn review(
     for (title, effect) in [("opens", "opens"), ("closes", "closes")] {
         let here = |l: &OfMany| l.effect == effect && !l.harm();
         let of = |v: &[Change]| -> Vec<Change> {
-            v.iter().filter(|c| c.effect == effect).cloned().collect()
+            let here = |c: &&Change| c.effect == effect && !c.harm();
+            v.iter().filter(here).cloned().collect()
         };
         let (added, removed) = (of(&ch.added), of(&ch.removed));
         if added.is_empty() && removed.is_empty() && forges.count(here) == 0 {
@@ -252,6 +297,9 @@ pub fn review(
     let mut count = format!("opens {} (wildcards {wild})", new + gone);
     if gone > 0 {
         let _ = write!(count, ": {new} by new lines, {gone} by lines taken out");
+    }
+    if private > 0 {
+        let _ = write!(count, "; {private} in your own network can do harm");
     }
     if harmful > 0 {
         let _ = write!(count, "; {harmful} on a forge can do harm");
@@ -358,6 +406,7 @@ mod tests {
             key: key.into(),
             entry: entry.into(),
             effect: effect.into(),
+            weight: None,
         };
         let r = review(
             FILE.as_bytes(),
@@ -398,6 +447,65 @@ mod tests {
     }
 
     #[test]
+    fn a_host_in_the_own_network_comes_first_and_says_who_reaches_it() {
+        let file = "allow_domains: [git.example]\nallow_private:\n  - { host: git.example, range: 10.30.0.0/24 }\n  - range: 10.20.0.0/16\n    ports: [22]\n    host: git.example\n  - host: one.example\n    range: 10.20.7.12\ntrusted:\n  add:\n    - a.example\n    - { host: db.example, range: 10.9.0.0/16 }\n";
+        let c = |key: &str, entry: &str, effect: &str, weight: Option<&str>| Change {
+            key: key.into(),
+            entry: entry.into(),
+            effect: effect.into(),
+            weight: weight.map(Into::into),
+        };
+        let harm = Some("harm");
+        let checked = Checked {
+            ok: true,
+            errors: vec![],
+            others_keys: None,
+            changes: Some(crate::Changes {
+                opens: true,
+                added: vec![
+                    c("allow_domains", "git.example", "opens", None),
+                    c(
+                        "allow_private",
+                        "git.example in 10.20.0.0/16 on port 22",
+                        "opens",
+                        harm,
+                    ),
+                    c("allow_private", "git.example in 10.30.0.0/24", "none", None),
+                    c(
+                        "allow_private",
+                        "one.example in 10.20.7.12/32",
+                        "opens",
+                        Some("new"),
+                    ),
+                    c("trusted.add", "db.example in 10.9.0.0/16", "opens", harm),
+                ],
+                removed: vec![c("trusted.remove", "git.example", "opens", harm)],
+                forges: Some(Forges::default()),
+            }),
+            over_ceiling: None,
+            held_back: None,
+            approved_error: None,
+        };
+        let r = review(file.as_bytes(), &checked, &[], None, false).unwrap();
+        assert_eq!(
+            r.text,
+            "opens in your own network, and can do harm:\n\
+             \x20 both zones  allow_private  git.example in 10.20.0.0/16 on port 22: the AI in sandbox, and trusted, reach this host in your own network  (line 6)\n\
+             \x20 both zones  allow_private  one.example in 10.20.7.12/32: the AI in sandbox, and trusted, reach this host in your own network  (line 7)\n\
+             \x20 trusted     trusted.add    db.example in 10.9.0.0/16: what runs in trusted reaches this host in your own network  (line 12)\n\
+             \x20 trusted     trusted.remove git.example: what runs in trusted reaches it in your own network again  (no longer in the file)\n\
+             opens:\n\
+             \x20 both zones  allow_domains  git.example  (line 1)\n\
+             changes nothing now:\n\
+             \x20 allow_private git.example in 10.30.0.0/24  (added)\n"
+        );
+        assert_eq!(
+            r.count,
+            "opens 5 (wildcards 0): 4 by new lines, 1 by lines taken out; 4 in your own network can do harm"
+        );
+    }
+
+    #[test]
     fn a_refusal_names_the_line() {
         let c = Checked {
             ok: false,
@@ -426,6 +534,7 @@ mod tests {
                     key: "git_signing".into(),
                     entry: "true".into(),
                     effect: effect.into(),
+                    weight: None,
                 }],
                 removed: vec![],
                 forges: Some(Forges::default()),
