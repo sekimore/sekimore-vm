@@ -8,12 +8,13 @@
 //!
 //! - A change on one side goes to the other. Two different changes are both kept: the VM's under
 //!   the name, the host's as `<stem>.sync-conflict-<time>-host<ext>`. An edit wins over a delete.
-//! - What is replaced or removed goes to a history on its side, for [`HISTORY_DAYS`].
+//! - What is replaced or removed goes to a history on its side, for [`HISTORY_DAYS`]; the last
+//!   version of a path stays longer, while there is room.
 //! - A file appears whole or not at all, whatever is cut, full or killed.
-//! - Many deletes or rewrites, or a side that lost all its files, pause the folder until the
-//!   person has answered.
+//! - Many deletes, rewrites or conflicts, or more than half of the files, or a side that lost all
+//!   of them, pause the folder until the person has answered.
 //! - Links, devices, colliding names and names some host cannot have stay where they are and are
-//!   listed. `.git` and `node_modules` are left out.
+//!   listed. Repositories and build outputs are left out ([`names::DEFAULT_EXCLUDE`]).
 //!
 //! What it does not do: judge what is in a file. A script, a `.vscode/tasks.json`, an `.envrc` or
 //! a bare repository that the zone wrote is synced like any other file, and is as dangerous to
@@ -37,7 +38,7 @@ pub mod testdir;
 
 use std::time::Duration;
 
-/// How long a replaced or removed file is kept.
+/// How long a replaced or removed file is kept for certain when a newer version of it is kept, too.
 pub const HISTORY_DAYS: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Files in one request.
 pub(crate) const BATCH_FILES: usize = 256;
