@@ -16,6 +16,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 print(" ".join(sys.argv[1:]), flush=True)
 args = sys.argv[1:]
@@ -64,8 +65,11 @@ def flood():
 
 
 def bye():
-    if con is not None:
+    # the process that runs the VM is not vfkit's, and says the last line a moment after vfkit's end
+    if con is not None and os.fork() == 0:
+        time.sleep(0.3)
         say(b"reboot: Power down\n")
+        os._exit(0)
     for p in (ctl, rest, own_end):
         if p:
             try:

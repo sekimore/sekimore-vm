@@ -25,11 +25,11 @@ function Tail([string]$path, [int]$n = 3) {
   return ''
 }
 # the last lines of a VM's console; past its first MiB they are in -new. The VM chooses what is in
-# them, so no control characters (an escape would act on the terminal)
+# them, so printable ASCII only (an escape would act on the terminal)
 function Con-Tail([string]$vm, [int]$n = 3) {
   $p = Join-Path $VmHome "log\$vm-com1.log"; $new = Join-Path $VmHome "log\$vm-com1-new.log"
   if ((Test-Path $new) -and (Get-Item $new).Length -gt 0) { $p = $new }
-  $t = (Tail $p $n) -replace '[\x00-\x1f\x7f]', ''
+  $t = (Tail $p $n) -replace '[^\x20-\x7e]', ''
   return $t.Substring([Math]::Max(0, $t.Length - 600))
 }
 function Download([string]$url, [string]$out) {

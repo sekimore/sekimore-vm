@@ -51,11 +51,11 @@ notes() { echo "$*" >> "$NOTES"; }
 die() { echo "$SELF: $*" >&2; row run FAIL "$*"; finish 1; }
 tail_of() { [ -f "$1" ] && tail -n "${2:-3}" "$1" 2>/dev/null | tr -d '\r' | tr '\n' '|' | sed 's/|$//; s/|/ | /g'; }
 # con_tail <vm> [lines]: the last lines of a VM's console; past its first MiB they are in -new.
-# The VM chooses what is in them, so no control characters (an escape would act on the terminal)
+# The VM chooses what is in them, so printable ASCII only (an escape would act on the terminal)
 con_tail() {
   _p=$VMHOME/log/$1-com1.log
   [ -s "${_p%.log}-new.log" ] && _p=${_p%.log}-new.log
-  tail_of "$_p" "${2:-3}" | tail -c 600 | LC_ALL=C tr -d '\000-\037\177'
+  tail_of "$_p" "${2:-3}" | tail -c 600 | LC_ALL=C tr -cd '\040-\176'
 }
 now() { "$PY" -c 'import time; print("%.3f" % time.time())'; }
 calc() { awk "BEGIN { printf \"%.${2:-1}f\", $1 }"; }

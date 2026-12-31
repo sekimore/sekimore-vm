@@ -380,6 +380,18 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_for_a_disk_that_hangs_is_bounded() {
+        let mut h = Held::default();
+        for _ in 0..40 {
+            h.add(&[b'x'; 100_000]);
+        }
+        assert_eq!(h.start.len(), FIRST as usize);
+        assert_eq!(h.bytes.len(), BURST);
+        let kept = (h.start.len() + h.bytes.len()) as u64;
+        assert_eq!(h.lost, 4_000_000 - kept);
+    }
+
+    #[test]
     fn what_was_said_is_on_the_disk_within_a_second() {
         let d = dir("soon");
         let c = d.join("gw-com1.log");

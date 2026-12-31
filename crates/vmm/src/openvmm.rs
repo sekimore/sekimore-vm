@@ -476,6 +476,77 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Any program that ends by itself.
+    fn ends() -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.arg("--list").stdout(Stdio::null()).stderr(Stdio::null());
+        c
+    }
+
+    // the last lines come through the socket a moment after the process's end
+    #[test]
+    fn a_vm_has_ended_once_its_last_line_is_on_the_disk() {
+        struct Late(u8);
+        impl io::Read for Late {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                if self.0 > 1 {
+                    return Ok(0);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                b[..5].copy_from_slice(b"last\n");
+                Ok(5)
+            }
+        }
+        let d = std::env::temp_dir().join(format!("svo-last-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for by_kill in [false, true] {
+            let log = d.join("zone-com1.log");
+            let mut child = ends().spawn().unwrap();
+            let tree = tree::Tree::of(&child).unwrap();
+            child.wait().unwrap();
+            let mut p = OpenVmmProcess {
+                console: Some(Recorder::start(&log, |_| Ok(Late(0)))),
+                child,
+                stdin: None,
+                tree,
+                direct: None,
+            };
+            if by_kill {
+                p.kill().unwrap();
+            } else {
+                assert!(p.try_wait().unwrap().is_some());
+            }
+            assert_eq!(std::fs::read(&log).unwrap(), b"last\n", "{by_kill}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_console_socket_left_by_a_killed_one_is_removed() {
+        let d = std::env::temp_dir().join(format!("svo-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut s = spec();
+        s.firmware = d.join("fw");
+        s.disks = vec![d.join("disk.raw")];
+        s.vsock = d.join("zone.sock");
+        s.console = d.join("zone-com1.log");
+        s.console_sock = d.join("zone-com1.sock");
+        for f in [&s.firmware, &s.disks[0], &s.console_sock] {
+            std::fs::write(f, b"").unwrap();
+        }
+        // stands in for openvmm.exe: it refuses the arguments and ends
+        let exe = std::env::current_exe().unwrap();
+        let v = Verified::unchecked_for_tests(exe.clone(), File::open(&exe).unwrap());
+        let mut p = OpenVmm::new(exe)
+            .start(&v, &s, None, &d.join("zone-openvmm.log"))
+            .unwrap();
+        assert!(!s.console_sock.exists());
+        p.kill().unwrap();
+        drop(p);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn direct_boot_replaces_only_the_firmware() {
         let d = std::env::temp_dir().join(format!("svm-openvmm-boot-{}", std::process::id()));
