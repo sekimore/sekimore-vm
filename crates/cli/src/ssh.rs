@@ -431,8 +431,10 @@ fn proxy(zone: Zone, home: &Path, file: Option<&Path>) -> Result<u8, String> {
     if !check::check(&files.config(), file, &host(zone))? {
         return Err(not_included(file, zone));
     }
+    // built from a Windows checkout, the file has CRLF, and a shell takes the CR as part of the word
+    let sshd = SSHD.replace('\r', "");
     let req = ExecRequest {
-        command: [BUSYBOX, "sh", "-c", SSHD, "sh", &key]
+        command: [BUSYBOX, "sh", "-c", &sshd, "sh", &key]
             .map(String::from)
             .to_vec(),
         root: true,

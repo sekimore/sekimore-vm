@@ -62,6 +62,7 @@ impl Home {
                     panic!("not a session")
                 };
                 assert!(s.root && s.tty.is_none() && s.argv[3].contains("AuthorizedKeysFile="));
+                assert!(!s.argv[3].contains('\r'), "the script has CR");
                 assert!(s.argv[5].starts_with("ecdsa-sha2-nistp521 ") && s.argv[5].len() == 252);
                 ToHost::Started.write(&mut c).unwrap();
                 for b in &says {
