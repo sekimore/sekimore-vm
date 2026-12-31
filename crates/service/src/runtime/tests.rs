@@ -13,6 +13,12 @@ struct ProcState {
     killed: bool,
     /// The process exits when asked to quit.
     exits_on_quit: bool,
+    /// A process of its tree is still there after a kill.
+    stays: bool,
+    /// Its worker had to be ended.
+    note: Option<String>,
+    /// The VMM has ended, its worker has not.
+    ending: bool,
 }
 
 struct FakeProc {
@@ -31,6 +37,9 @@ impl sekimore_vm_vmm::VmProcess for FakeProc {
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
         Ok(self.st.lock().unwrap().exited)
     }
+    fn ending(&self) -> bool {
+        self.st.lock().unwrap().ending
+    }
     fn quit(&mut self) -> io::Result<()> {
         let mut s = self.st.lock().unwrap();
         s.quit = true;
@@ -42,8 +51,14 @@ impl sekimore_vm_vmm::VmProcess for FakeProc {
     fn kill(&mut self) -> io::Result<()> {
         let mut s = self.st.lock().unwrap();
         s.killed = true;
+        if s.stays {
+            return Err(io::Error::other("not gone after 15 s: process 7"));
+        }
         s.exited.get_or_insert(1);
         Ok(())
+    }
+    fn note(&self) -> Option<String> {
+        self.st.lock().unwrap().note.clone()
     }
 }
 
@@ -325,6 +340,7 @@ fn fast() -> Timing {
         ctl: Duration::from_millis(200),
         poweroff: Duration::from_millis(50),
         quit: Duration::from_millis(50),
+        ending: Duration::from_secs(2),
         poll: Duration::from_millis(1),
         probe: Duration::from_millis(1),
         wires: Duration::from_millis(100),
@@ -590,6 +606,139 @@ fn restart_boots_the_gw_vm_again_and_leaves_the_zone_and_the_relays() {
         !c.iter()
             .any(|x| x == "clean" || x == "start zone" || x.starts_with("relay") || x == "verify"),
         "{c:?}"
+    );
+}
+
+/// The zone VM does not power off, not quit, and is still there after the kill.
+fn a_zone_that_stays(f: &Fake) {
+    let mut w = f.w();
+    w.poweroff_works = false;
+    drop(w);
+    let p = f.proc("zone");
+    let mut p = p.lock().unwrap();
+    p.exits_on_quit = false;
+    p.stays = true;
+}
+
+fn vm(st: &Status, name: &str) -> (VmState, String) {
+    let v = st.vms.iter().find(|v| v.name == name).unwrap();
+    (v.state, v.error.clone().unwrap_or_default())
+}
+
+#[test]
+fn a_vmm_that_does_not_end_fails_down_and_up_and_the_daemon_stays() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    a_zone_that_stays(&f);
+    let said = |r: Result<Status, ApiError>, what: &str| {
+        let e = r.unwrap_err();
+        assert!(
+            matches!(&e, ApiError::Failed(m) if m.contains(what) && m.contains("zone: not gone after 15 s: process 7")),
+            "{e:?}"
+        );
+    };
+    said(svc.down(), "not all is down");
+    assert!(!svc.exit_requested());
+    let (state, e) = vm(&svc.status(), "zone");
+    assert_eq!(state, VmState::Failed);
+    assert!(e.contains("process 7"), "{e}");
+    assert_eq!(vm(&svc.status(), "gw").0, VmState::Stopped);
+
+    // nothing starts beside it
+    let before = f.calls().len();
+    said(svc.up(), "nothing was started");
+    assert!(!f.calls()[before..].iter().any(|c| c.starts_with("start")));
+
+    // once it is gone, down is down
+    f.proc("zone").lock().unwrap().stays = false;
+    svc.down().unwrap();
+    assert!(svc.exit_requested());
+}
+
+#[test]
+fn a_restart_does_not_start_beside_a_vmm_that_does_not_end() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    a_zone_that_stays(&f);
+    let before = f.calls().len();
+    let e = svc.restart("zone").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("process 7")),
+        "{e:?}"
+    );
+    assert!(!f.calls()[before..].iter().any(|c| c.starts_with("start")));
+    assert_eq!(vm(&svc.status(), "zone").0, VmState::Failed);
+    assert_eq!(vm(&svc.status(), "gw").0, VmState::Running);
+}
+
+#[test]
+fn a_worker_that_had_to_be_ended_is_told_by_down() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("zone").lock().unwrap().note = Some("its own process was stopped".into());
+    let st = svc.down().unwrap();
+    assert_eq!(
+        vm(&st, "zone"),
+        (VmState::Stopped, "its own process was stopped".into())
+    );
+    assert_eq!(vm(&st, "gw").1, "");
+}
+
+#[test]
+fn a_worker_that_had_to_be_ended_is_told_by_restart() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    f.proc("gw").lock().unwrap().note = Some("its own process was stopped".into());
+    let (state, e) = vm(&svc.restart("gw").unwrap(), "gw");
+    assert_eq!(state, VmState::Running);
+    assert_eq!(e, "before the restart: its own process was stopped");
+}
+
+#[test]
+fn up_waits_for_a_vm_that_is_ending_and_starts_it() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    // the guest powered off: openvmm.exe has ended, its worker takes a moment
+    let old = f.proc("zone");
+    old.lock().unwrap().ending = true;
+    let ends = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let mut p = old.lock().unwrap();
+        p.exited = Some(0);
+        p.ending = false;
+        p.note = Some("its own process was stopped".into());
+    });
+    let before = f.calls().len();
+    let st = svc.up().unwrap();
+    ends.join().unwrap();
+    assert_eq!(
+        vm(&st, "zone"),
+        (
+            VmState::Running,
+            "before this start: its own process was stopped".into()
+        )
+    );
+    assert_eq!(vm(&svc.status(), "zone").1, "", "not in the next status");
+    assert!(f.calls()[before..].iter().any(|c| c.starts_with("start")));
+    assert!(f.proc("zone").lock().unwrap().exited.is_none());
+}
+
+#[test]
+fn a_vm_that_goes_on_ending_is_not_said_to_run() {
+    let f = Fake::new(|_| {});
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    a_zone_that_stays(&f);
+    f.proc("zone").lock().unwrap().ending = true;
+    let e = svc.up().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("nothing was started") && m.contains("process 7")),
+        "{e:?}"
     );
 }
 
