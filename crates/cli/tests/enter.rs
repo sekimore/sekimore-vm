@@ -25,10 +25,12 @@ use terminal::Terminal;
 /// Runs what is behind the `--` of setpriv or, for root, of incus.
 const INCUS: &str = r#"#!/bin/bash
 [ "$*" = "config get --expanded sandbox environment.GIT_CONFIG_PARAMETERS" ] && { [ ! -e "$0.hang" ] || exec sleep 1000; echo "'a.b=c d'"; exit; }
+[ "$*" = "config get sandbox user.sekivm.login" ] && { [ ! -e "$0.login" ] || cat "$0.login"; exit; }
+[ "$1 $2" = "config get" ] && { echo; exit; }
 [ "$1 $2" = "exec sandbox" ] || { echo "Error: Instance is not running" >&2; exit 1; }
 root=yes
 while [ "$1" != -- ]; do
-  case $1 in -t) stty sane ;; --env) case $2 in PATH=*) ;; *) export "$2" ;; esac ;; esac
+  case $1 in -t) stty sane ;; --user=*) root=no; export AS_USER=$1 ;; --env) case $2 in PATH=*) ;; *) export "$2" ;; esac ;; esac
   shift
 done
 shift
@@ -638,5 +640,37 @@ fn the_gateways_variables_reach_the_command_and_nothing_of_them_is_run() {
     assert_eq!(
         text(&o.stderr),
         "sekimore-vm: without the gateway's variables: incus does not answer in 3 s\n"
+    );
+}
+
+#[test]
+fn a_container_from_a_dockerfile_is_entered_as_its_images_user() {
+    let h = Home::agent("login");
+    let login = std::env::temp_dir().join(format!("svm-incus-login-{}.login", std::process::id()));
+    let who = [
+        "exec",
+        "sandbox",
+        "--",
+        "sh",
+        "-c",
+        "echo $AS_ROOT $AS_USER $USER $HOME $SHELL",
+    ];
+    std::fs::write(&login, "1234:5:vs:/home/vs:/bin/sh\n").unwrap();
+    let o = h.run(&who, b"");
+    assert_eq!(
+        text(&o.stdout),
+        "no --user=1234 vs /home/vs /bin/sh\n",
+        "{}",
+        text(&o.stderr)
+    );
+    // one that is no good is said, and nobody else's name is taken
+    std::fs::write(&login, "root\n").unwrap();
+    let o = h.run(&who, b"");
+    std::fs::remove_file(&login).unwrap();
+    assert!(!o.status.success() && o.stdout.is_empty());
+    assert!(
+        text(&o.stderr).contains("user.sekivm.login of sandbox does not say who works there"),
+        "{}",
+        text(&o.stderr)
     );
 }

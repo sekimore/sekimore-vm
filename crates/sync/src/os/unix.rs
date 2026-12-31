@@ -261,3 +261,16 @@ pub fn sync_disk(f: &File) -> io::Result<()> {
     let _ = f;
     Ok(())
 }
+
+/// Whether nobody else has it. Until the file is closed.
+pub fn try_lock(f: &File) -> io::Result<bool> {
+    match fs::flock(f, fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(Errno::WOULDBLOCK) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn unlock(f: &File) -> io::Result<()> {
+    Ok(fs::flock(f, fs::FlockOperation::Unlock)?)
+}
