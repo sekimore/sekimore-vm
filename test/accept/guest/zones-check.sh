@@ -508,14 +508,14 @@ lxc.seccomp.profile =" </dev/null
   stop_ct $S; incus config set $S raw.lxc="$raw
 lxc.cgroup2.devices.allow = b $(lsblk -dno MAJ:MIN "$(findmnt -no SOURCE /)" | tr -d ' ') rwm" </dev/null
   refused restart.bad-devices "$S set to run with a device limit that lets this VM's disk through" "*may open this VM's *: no device limit*" back
-  # sandbox's root freezes its init: the check puts a process there, which must not hold it up, nor
-  # trusted's start after it (sekivm-zones.service, which looks at sandbox first)
+  # sandbox's root freezes its init: the check of what runs, which puts a process below sandbox's top
+  # cgroup, does not wait for it, nor does trusted's start (sekivm-zones.service looks at sandbox first)
   stop_ct $T; k=$(cx $S sh -c 'g=/sys/fs/cgroup/sv-frozen; mkdir $g && echo 1 > $g/cgroup.procs && echo 1 > $g/cgroup.freeze && echo done' </dev/null 2>&1 | one)
   g=$(sed -n 's/^0:://p' "/proc/$(cpid $S)/cgroup"); for i in 1 2 3 4 5; do fz=$(grep '^frozen' "/sys/fs/cgroup$g/cgroup.events" 2>&1); [ "$fz" != "frozen 1" ] || break; sleep 1; done
-  t0=$(date +%s); timeout 200 systemctl restart sekivm-zones.service >/dev/null 2>&1; r=$?; t1=$(date +%s); l=$(journalctl -u sekivm-zones.service --since "@$t0" --no-pager -o cat 2>/dev/null | grep 'not confined' | tail -n 1)
-  is_stopped $S; st=$?; wait_for 60 reaches $T; b2=$?; /usr/local/lib/sekivm/confined.sh $T 2>/run/sekivm-err; cf=$?; tp=$(cpid $T); back; b=$?
-  [ "$k" = "done" ] && [ "$fz" = "frozen 1" ] && [ $r != 0 ] && [ $st = 0 ] && [ $((t1 - t0)) -le 60 ] && [[ $l == *"does not go on"* ]] && [ $b2 = 0 ] && [ $cf = 0 ] && [ $b = 0 ]
-  row restart.frozen $? "$S's root froze its own init ($fz): sekivm-zones.service stops $S and has started $T, confined and on its wire, all after $((t1 - t0))s: $l; as it was before, $S starts (control)" "freezing: $k, $fz; the unit $r (want not 0) after $((t1 - t0))s (want 60 at most), $S stopped: $st (0: yes), it said '$l'; $T: https $b2, confined $cf $(one < /run/sekivm-err); $S back: $b"
+  t0=$(date +%s); timeout 200 systemctl restart sekivm-zones.service >/dev/null 2>&1; r=$?; t1=$(date +%s)
+  wait_for 60 reaches $T; b2=$?; /usr/local/lib/sekivm/confined.sh $T 2>/run/sekivm-err; cf=$?; tp=$(cpid $T); left=$(find /sys/fs/cgroup -name 'sekivm-try.*' | one); back; b=$?
+  [ "$k" = "done" ] && [ "$fz" = "frozen 1" ] && [ $r = 0 ] && [ $((t1 - t0)) -le 60 ] && [ $b2 = 0 ] && [ $cf = 0 ] && [ -z "$left" ] && [ $b = 0 ]
+  row restart.frozen $? "$S's root froze its own init ($fz): sekivm-zones.service finds $S confined all the same and has started $T, confined and on its wire, after $((t1 - t0))s; $S stops and starts again" "freezing: $k, $fz; the unit $r after $((t1 - t0))s (want 60 at most); $T: https $b2, confined $cf $(one < /run/sekivm-err); cgroups left: '$left'; $S back: $b"
   # the config names the right profile, and it is gone by the time the hook looks: an earlier hook
   # unloads it (LXC has set it for the init by then, so LXC itself has nothing to say)
   mkdir -p /usr/local/lib/sekivm-test

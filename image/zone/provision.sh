@@ -316,10 +316,11 @@ started() { [ "$(incus list "$1" -c s -f csv 2>/dev/null)" = RUNNING ]; }
   for d in 1:3 1:5 1:7 1:8 1:9 5:0 5:2 '136:*' 10:200 10:229; do echo "lxc.cgroup2.devices.allow = c $d rwm"; done; } > /etc/sekivm/devices.lxc
 cat > /usr/local/lib/sekivm/no-device.sh <<'EOF'
 #!/bin/sh
-# no-device.sh <pid>: succeeds when a process in <pid>'s cgroup may open neither this VM's disk nor the
+# no-device.sh <pid>: succeeds when a process of <pid>'s container may open neither this VM's disk nor the
 # containers' disks nor its memory, although it is root here, which opens them from its own. Otherwise
-# prints why not: exit 1, or 2 when the try did not end. A container's root can freeze its init's cgroup,
-# and what is put there with it: hence the time, and KILL, which a frozen process takes
+# prints why not: exit 1, or 2 when the try did not end. The limit is on the container's top cgroup, and
+# the try gets a new one below that: what the container's root does to its own, freezing it for one, does
+# not touch it. The time, and KILL, for what is not foreseen
 opens() { timeout -s KILL 5 sh -c 'exec 3<"$1"' sh "$1" >/dev/null 2>&1; }
 disk=$(findmnt -no SOURCE /); all=$disk
 for f in /var/lib/incus/disks/*.img; do all="$all $(losetup -nO NAME -j "$f" | head -n 1)"; done
@@ -328,12 +329,15 @@ for d in $all; do opens "$d" || { echo "its device limit is not checked: this VM
 ! opens /dev/mem || all="$all /dev/mem"
 cg=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
 [ "${cg:-/}" != / ] || { echo "it has no cgroup of its own"; exit 1; }
+top=/sys/fs/cgroup/$(echo "$cg" | cut -d/ -f2)
+new=$(mktemp -d "$top/sekivm-try.XXXXXXXX" 2>&1) || { echo "its device limit is not checked: $new"; exit 1; }
+trap 'rmdir "$new"' EXIT
 for d in $all; do
   # shellcheck disable=SC2016 # expanded inside
-  e=$(timeout -s KILL 5 sh -c 'echo 0 > "$1/cgroup.procs" || exit 9; exec 3<"$2"' sh "/sys/fs/cgroup$cg" "$d" 2>&1)
+  e=$(timeout -s KILL 5 sh -c 'echo 0 > "$1/cgroup.procs" || exit 9; exec 3<"$2"' sh "$new" "$d" 2>&1)
   case $?,$e in
     0,*) echo "its cgroup may open this VM's $d: no device limit"; exit 1 ;;
-    137,*) echo "its device limit is not checked: a process in its cgroup does not go on (frozen?)"; exit 2 ;;
+    137,*) echo "its device limit is not checked: a process below its top cgroup does not go on"; exit 2 ;;
     9,*) echo "its device limit is not checked: $e"; exit 1 ;;
     *"Operation not permitted"*) ;;
     *) echo "its device limit is not checked: $e"; exit 1 ;;
