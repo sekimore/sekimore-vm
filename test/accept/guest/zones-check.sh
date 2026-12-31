@@ -710,8 +710,10 @@ check_build() {
   row container.build.hostile $? "a docker in $S that answers without end, or never: each of 6 builds fails and says so, and takes little of this VM's memory, and --cancel ends one within ${s}s (the last: $(one < "$t/said" | cut -c1-200))" "$bad init $p0 -> $(cpid $S)"
   rm -rf "${t:?}"
   # one that works, with the layer's init and docker
-  file=$(printf 'FROM %s\nARG GREETING\nADD https://%s/ /page\nRUN mkdir -p /etc /home/tester && echo "tester:x:1234:1235::/home/tester:/bin/sh" > /etc/passwd && echo "$GREETING" > /home/tester/greeting\nENV COLOUR="dark blue"\nUSER tester\nCMD ["false"]\n' $NESTED "$ALLOWED"; echo .); file=${file%.}
+  file=$(printf 'FROM %s\nARG GREETING\nADD https://%s/ /page\nRUN mkdir -p /etc /home/tester && echo "tester:x:1234:1235::/home/tester:/bin/sh" > /etc/passwd && echo "$GREETING" > /home/tester/greeting && mkdir -p /home/tester/dev /usr/lib/x/dev && echo in-dev > /home/tester/dev/f && echo in-dev > /usr/lib/x/dev/f\nENV COLOUR="dark blue"\nUSER tester\nCMD ["false"]\n' $NESTED "$ALLOWED"; echo .); file=${file%.}
   o=$(printf %s "$file" | $build $S GREETING=hello 2>&1); r=$?; p1=$(cpid $S)
+  # folders named dev that are not /dev, looked at before the start: a home that the volume has is not copied again
+  next=/var/lib/incus/storage-pools/$S/containers/$S-next/rootfs; devs=$(cat $next/home/tester/dev/f $next/usr/lib/x/dev/f 2>&1 | one)
   stop_ct $S; o2=$($lib/ct-start.sh $S </dev/null 2>&1); r2=$?; wait_for 120 cx $S docker info; dk=$?
   got=$(cx $S sh -c 'cat /home/tester/greeting; echo "$COLOUR"; [ -s /page ] && echo page; ls -d /home/dev; busybox cat /proc/1/comm' </dev/null 2>&1 | one); login=$(incus config get $S user.sekivm.login </dev/null)
   n=$(timeout 90 incus exec $S -- docker run --rm $NESTED id -u </dev/null 2>&1); $lib/confined.sh $S; cf=$?
@@ -719,8 +721,8 @@ check_build() {
   opts=$(cx $S busybox awk '$5 == "/work" { print $6 }' /proc/self/mountinfo </dev/null 2>&1 | tail -n 1)
   v=$(incus config show $S --expanded </dev/null | grep -cE '^  (security.idmap.isolated: "true"|security.nesting: "true"|security.guestapi: "false"|limits.memory: |raw.apparmor: |raw.seccomp: )')
   [ $r = 0 ] && [[ $o == *"sha256:$(printf %s "$file" | sha256sum | cut -d' ' -f1) "* ]] && [[ $o == *"image's CMD is not run"* ]] && [ "$p1" = "$p0" ] && [ $r2 = 0 ] && [ $dk = 0 ] && [[ $got == "hello dark blue page /home/dev "* ]] \
-    && [ "$login" = 1234:1235:tester:/home/tester:/bin/sh ] && [ "$n" = 0 ] && [ $cf = 0 ] && [ "$v" = 6 ] && [ "$(wire_is)" = "$was" ] && nosuid "$opts" && [ "$(cpid $T)" = "$tp" ]
-  row container.build $? "$S from a Dockerfile: its hash, build argument, ENV, USER ($login) and new home are there, /home/dev too; docker runs a nested container; confined, limited and on its wire as before; $T untouched" "build $r, init $p0 -> $p1; start $r2, docker $dk; '$got'; login '$login'; nested '$n'; confined $cf, $v of 6 settings; eth0 '$(wire_is)' (before '$was'); /work $opts; $T init $tp -> $(cpid $T); $o; $o2"
+    && [ "$devs" = "in-dev in-dev" ] && [ "$login" = 1234:1235:tester:/home/tester:/bin/sh ] && [ "$n" = 0 ] && [ $cf = 0 ] && [ "$v" = 6 ] && [ "$(wire_is)" = "$was" ] && nosuid "$opts" && [ "$(cpid $T)" = "$tp" ]
+  row container.build $? "$S from a Dockerfile: its hash, build argument, ENV, USER ($login) and new home are there, /home/dev too, and files in other folders named dev; docker runs a nested container; confined, limited and on its wire as before; $T untouched" "build $r, init $p0 -> $p1; start $r2, docker $dk; '$got'; in folders named dev '$devs'; login '$login'; nested '$n'; confined $cf, $v of 6 settings; eth0 '$(wire_is)' (before '$was'); /work $opts; $T init $tp -> $(cpid $T); $o; $o2"
   # the zone image's own again, for the rows after this
   $lib/ct-make.sh $S sekivm-zone </dev/null >/dev/null 2>&1; stop_ct $S; $lib/ct-start.sh $S </dev/null >/dev/null 2>&1; wait_for 60 reaches $S; wait_for 120 cx $S docker info
 }
