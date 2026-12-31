@@ -573,6 +573,13 @@ for f in resolv.conf:/etc/resolv.conf hostname:/etc/hostname hostname:/etc/sekiv
 done
 quiet incus config set "$new" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)"
 quiet incus config set "$new" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s %s %s\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n%s\n%s\n' "$WIRE" "$ADDR" "$GW" "$WIRE" "$(cat /etc/sekivm/devices.lxc)" "$init")"
+# a build's tar that was cut between two files is a good one all the same, of half the image: so what
+# made it has to have ended well (ct-build.sh writes its exit code there), and nobody has cancelled
+if [ -n "${EXPORTED:-}" ]; then
+  for _ in $(seq 60); do [ ! -s "$EXPORTED" ] || break; sleep 0.5; done
+  [ "$(cat "$EXPORTED" 2>/dev/null)" = 0 ] || fail "docker export did not end well"
+  [ ! -e "${CANCELLED:-/nonexistent}" ] || fail "cancelled"
+fi
 # last: one that was only half made is never taken
 quiet incus config set "$new" user.sekivm.made=true
 trap 'rm -r "${t:?}"' EXIT
@@ -777,13 +784,10 @@ need=$(jq -r '.[0].Size | if type == "number" and . >= 0 and . < 1e15 then . / 1
 uncancelled
 ct=$(errs "$s/err" inside docker create "$tag" x </dev/null | one) && [[ $ct =~ ^[0-9a-f]{64}$ ]] || fail "docker create: $(one < "$s/err")"
 # tar reads on through what is no tar, so the time ends that too
-o=$({ T=$((SECS / 4)) errs "$s/err" inside docker export "$ct" </dev/null || touch "$s/cut"; } | "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; fail "$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one)"; }
+o=$({ r=0; T=$((SECS / 4)) errs "$s/err" inside docker export "$ct" </dev/null || r=$?; echo $r > "$s/exported"; } | EXPORTED=$s/exported CANCELLED=$d/cancel "$lib/ct-make.sh" --built "$s/settings" "$c" 2>&1) || { inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :; o=$(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | one); [[ $o != "docker export did"* ]] || o="$o: $(one < "$s/err")"; fail "$o"; }
 inside docker rm "$ct" </dev/null >/dev/null 2>&1 || :
-# cut between two files it is a good tar all the same, of half the image
-if [ -e "$d/cancel" ] || [ -e "$s/cut" ]; then
-  incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
-  fail "docker export did not end well: $(one < "$s/err")"
-fi
+[ ! -e "$d/cancel" ] || incus delete -f "$c-next" </dev/null >/dev/null 2>&1 || :
+uncancelled
 # the image before this one has no name any more
 [ -z "$old" ] || [ "$old" = "$(jq -r '.[0].Id' "$s/image")" ] || inside docker image rm "$old" </dev/null >/dev/null 2>&1 || :
 trap - EXIT; rm -rf "${s:?}"
