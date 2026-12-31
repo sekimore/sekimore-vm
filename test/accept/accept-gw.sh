@@ -627,6 +627,14 @@ _d="$_e1 -> $_e2"; [ "$_e1" = "$_e2" ] && _d="the same: $_e2"
 [ $_c = 0 ] && [ "$_rd" = ok ] && ok23 "$_h" && ok23 "$_h2" && [[ $_e2 == *'/24 default via '*'/24 default via '* ]] && [ "$_e1" = "$_e2" ]
 row zones.reboot "$(verdict_of $?)" "down and up: containers $_rd, sandbox $_h, trusted $_h2, ${_s}s after up began; eth0 $_d"
 
+# what a container makes the kernel say stays in the VM: its console is a file here
+_f=$VMHOME/log/zone-com1.log; _n=$(wc -c < "$_f" | tr -d ' ')
+_k=$(zn 'kernel-lines 100' 60); _n1=$(wc -c < "$_f" | tr -d ' ')
+_w=sekivm-crit-$$; zn "kernel-crit $_w" >/dev/null
+_j=${_k#journal }; _j=${_j%% *}
+[ "$_n" = "$_n1" ] && [ "${_j:-0}" -ge 100 ] 2>/dev/null && grep -q "$_w" "$_f"
+row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; the zone VM's console file here $_n -> $_n1 bytes; a critical line still gets there: $(grep -c "$_w" "$_f")"
+
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
 _n=$(echo $_b | wc -w | tr -d ' ')

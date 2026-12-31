@@ -143,6 +143,11 @@ incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias "$IMG" >/dev/nul
 rm -rf "$img"
 t_image=$(date +%s)
 
+# the VM's console is a file on the host, and a container can make the kernel print as much as it likes
+# (failed mounts, out of memory). Only what is worse than an error goes there; the journal has it all
+echo 'kernel.printk = 3 4 1 7' > /etc/sysctl.d/99-sekivm-console.conf
+sysctl -q -p /etc/sysctl.d/99-sekivm-console.conf || fail "kernel.printk"
+
 # /work: an ext4 in a loop file. -m 0: no blocks set aside for uid 0
 mkdir -p /srv/work /var/lib/sekivm-vm-canary
 work=/var/lib/sekivm/work.img
