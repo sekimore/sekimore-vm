@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """accept.sh and accept-gw.sh stopped by Ctrl-C (INT to all processes of the terminal), TERM or
-HUP: they still take the VMs down, write summary.md and remove the disks when asked to. The real
-scripts, with stubs for the tools; no VM, no network. On macOS with its own bash 3.2."""
+HUP: they still take the VMs down, write summary.md and remove the disks when asked to. Also the provisioning boot: its gvproxys, and what the
+person reads when a VM has no way out. The real scripts, with stubs for the tools; no VM, no network. On macOS with its own bash 3.2."""
 import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -54,6 +55,137 @@ class Stubbed(unittest.TestCase):
         for k, n in ("VFKIT", "vfkit"), ("GVPROXY", "gvproxy"), ("GO", "go"), ("SEKIMORE_VM", "sekimore-vm"):
             env[k] = str(d / "bin" / n)
         return d, work, env
+
+
+# gvproxy: its socket as the config says, one line of log, then nothing more
+GVPROXY = """import json, os, socket, sys, threading
+c = json.load(open(sys.argv[sys.argv.index("-config") + 1]))
+open(os.environ["T"] + "/gvproxy.pids", "a").write("%d\\n" % os.getpid())
+open(os.environ["T"] + "/gvproxy.json", "a").write(json.dumps(c) + "\\n")
+open(c["log-file"], "w").write("stub gvproxy\\n")
+assert os.stat(c["api-token-file"]).st_mode & 0o77 == 0 and len(open(c["api-token-file"]).read()) == 64
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.bind(c["interfaces"]["vfkit"][len("unixgram://"):])
+threading.Event().wait()
+"""
+# vfkit: a VM whose control channel (crates/proto/src/ctl.rs) answers from the texts in ANSWERS: the first
+# whose key is in the command. No NIC's socket there: no VM
+VFKIT = """import json, os, re, socket, struct, sys
+if "--version" in sys.argv: sys.exit(print("stub"))
+a = " ".join(sys.argv)
+open(os.environ["T"] + "/vfkit.pids", "a").write("%d\\n" % os.getpid())
+nic = re.search(r"virtio-net,unixSocketPath=([^,]+),mac=(\\S+)", a)
+if not nic or not os.path.exists(nic.group(1)): sys.exit("no gvproxy socket: " + a)
+l = socket.socket(socket.AF_UNIX)
+l.bind(re.search(r"port=1025,socketURL=([^,]+)", a).group(1))
+l.listen(5)
+while True:
+    c, _ = l.accept()
+    f = c.makefile("rb")
+    cmd = f.read(struct.unpack(">II", f.read(8))[1]).decode()
+    said = next((v for k, v in json.loads(os.environ["ANSWERS"]).items() if k in cmd), "").encode()
+    try:
+        c.sendall(b"o" + struct.pack(">I", len(said)) + said + b"x" + struct.pack(">Ii", 4, 0))
+    except OSError: pass
+    f.close(); c.close()
+    if "poweroff" in cmd: break
+"""
+
+
+class Provisioning(Stubbed):
+    """The provisioning boot of both scripts: each VM's NIC is on a gvproxy of its own (Issue #174)."""
+
+    def start(self, script, answers, curl="exit 0"):
+        d, work, env = self.stubs()
+        for name, body in ("gvproxy", GVPROXY), ("vfkit", VFKIT):
+            (d / "bin" / name).write_text("#!%s\n%s" % (sys.executable, body))
+        (d / "bin/curl").write_text("#!/bin/sh\n%s\n" % curl)
+        (d / "bin/curl").chmod(0o755)
+        (work / "bin").mkdir()
+        (work / "bin/sekivm-cable").write_text("#!/bin/sh\n")
+        (work / "bin/sekivm-cable").chmod(0o755)
+        env.update(ANSWERS=json.dumps(answers))
+        self.d, self.prov = d, work / "prov"
+        args = ["--images-only"] if script == "accept-gw.sh" else []
+        p = subprocess.Popen(["/bin/bash", str(HERE / script), "--results", str(d / "results"), *args], env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+
+        def end():
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+        self.addCleanup(end)
+        return p
+
+    def pids(self, tool):
+        f = self.d / (tool + ".pids")
+        return [int(x) for x in f.read_text().split()] if f.exists() else []
+
+    def nothing_is_left(self):
+        for tool in "gvproxy", "vfkit":
+            pids = self.pids(tool)
+            self.assertEqual(len(pids), 2, tool)
+            for p in pids:
+                with self.assertRaises(ProcessLookupError, msg=tool):
+                    os.kill(p, 0)
+        self.assertEqual(list(self.prov.iterdir()), [])
+
+    def result(self, name):
+        return next((self.d / "results").glob("*/" + name)).read_text()
+
+    def test_no_way_out_says_what_to_look_at_and_ends_both(self):
+        no = {"base64 -d": "FAIL connection: https://mirror.example/x: timed out", "sekivm-provision.log": "the whole log"}
+        for script in "accept-gw.sh", "accept.sh":
+            for curl, host in ("exit 0", "this Mac itself reaches"), ("exit 7", "this Mac itself does not reach"):
+                with self.subTest(script=script, host=host):
+                    p = self.start(script, no, curl)
+                    out = p.communicate(timeout=60)[0].decode()
+                    self.assertEqual(p.returncode, 1, out)
+                    self.assertRegex(out, r"FAIL +gw\.network .*https://mirror\.example/x: timed out\. " + host + ".*VPN.*firewall")
+                    self.assertNotIn("gw.provision ", out)
+                    self.assertEqual(self.result("gw-provision.log"), "the whole log")
+                    self.assertEqual(self.result("gw-provision-gvproxy.log"), "stub gvproxy\n")
+                    self.nothing_is_left()
+
+    def test_apts_own_errors_are_in_the_row(self):
+        said = {"base64 -d": "ok fetched", "/var/lib/sekivm/provisioned": "FAIL apt-get install x",
+                "sekivm-provision.log": "Get:1 fine\nErr:2 https://mirror.example y\n  Connection failed\nE: Unable to fetch\nsekivm: FAIL apt-get install x\n"}
+        for script in "accept-gw.sh", "accept.sh":
+            with self.subTest(script):
+                p = self.start(script, said)
+                out = p.communicate(timeout=120)[0].decode()
+                self.assertRegex(out, r"PASS +gw\.network .*ok fetched")
+                self.assertRegex(out, r"FAIL +gw\.provision .*Err:2 https://mirror\.example y \| *Connection failed \| E: Unable to fetch")
+                self.assertNotIn("Get:1 fine", out)
+                self.nothing_is_left()
+
+    def test_stopped_in_the_middle(self):
+        for script in "accept-gw.sh", "accept.sh":
+            for sig in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
+                with self.subTest(script=script, sig=sig.name):
+                    p = self.start(script, {"base64 -d": "ok fetched"})
+                    end = time.monotonic() + 30
+                    while len(self.pids("vfkit")) < 2 and time.monotonic() < end:
+                        time.sleep(0.05)
+                    # each has the lease for its own VM's MAC, and no port of the host is forwarded
+                    cs = [json.loads(x) for x in (self.d / "gvproxy.json").read_text().splitlines()]
+                    self.assertEqual([c["stack"]["dhcpStaticLeases"] for c in cs],
+                                     [{"192.168.127.2": "02:5e:c0:00:00:0%d" % n} for n in (1, 3)])
+                    self.assertFalse(any("forwards" in c or "forwards" in c["stack"] for c in cs))
+                    os.killpg(p.pid, sig)
+                    out = p.communicate(timeout=30)[0].decode()
+                    self.assertEqual(p.returncode, 1, out)
+                    self.nothing_is_left()
+
+    def test_a_gvproxy_that_does_not_start(self):
+        d, work, env = self.stubs()
+        (work / "bin").mkdir()
+        (work / "bin/sekivm-cable").write_text("#!/bin/sh\n")
+        (work / "bin/sekivm-cable").chmod(0o755)
+        p = subprocess.run(["/bin/bash", str(HERE / "accept-gw.sh"), "--results", str(d / "results"), "--images-only"],
+                           env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        self.assertEqual(p.returncode, 1)
+        self.assertRegex(p.stdout.decode(), r"gvproxy for gw ended: stub")
 
 
 class UsedZone(Stubbed):

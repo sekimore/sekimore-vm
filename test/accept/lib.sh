@@ -100,13 +100,15 @@ ME=$(id -un)
 OTHER_USER=
 
 PROV_PIDS=
+WAN_PIDS=
 FINISHED=0
 DOWN_FAILED=0
 finish() {
   _rc=$1
   FINISHED=1
   trap '' INT TERM HUP PIPE   # a second Ctrl-C does not cut this short
-  for p in $PROV_PIDS $LISTEN_PID ${SIGN_PID:-}; do kill -9 "$p" 2>/dev/null; done
+  for p in $PROV_PIDS $WAN_PIDS $LISTEN_PID ${SIGN_PID:-}; do kill -9 "$p" 2>/dev/null; done
+  rm -f "${PROV:?}"/*   # sockets, and gvproxy's configs and tokens
   # a run that stopped half-way leaves no VM either. Only this script's daemon, not the user's own
   if [ -n "${SVM:-}" ] && [ "${SEKIMORE_VM_HOME:-}" = "$VMHOME" ]; then
     _o=$(svm down) || { DOWN_FAILED=1; row cleanup.down FAIL "sekimore-vm down failed, so VMs may still run and the disks are kept: $_o"; }
@@ -148,7 +150,7 @@ trap on_exit EXIT
 
 # assert_host: the work folder; refuses root and anything but macOS on Apple silicon
 assert_host() {
-  mkdir -p "$WORK/bin" "$WORK/dl" "$WORK/image" "$DISKS" "$PROV" || die "cannot create $WORK"
+  mkdir -p "$WORK/bin" "$WORK/dl" "$WORK/image" "$DISKS" "$PROV" && chmod 700 "$PROV" || die "cannot create $WORK"
   case $WORK in *,*|*' '*) die "the work folder must not contain a comma or a space (vfkit splits its options on commas): $WORK" ;; esac
   # --- preflight ----------------------------------------------------------------------------------
   [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "this slice is macOS on Apple silicon only"
@@ -275,12 +277,79 @@ init_kit() {
   "$SVM" down >/dev/null 2>&1   # a daemon left by an earlier run of this script
 }
 
-# vfkit's command line for the provisioning boot: the runtime's, plus the seed and a vz NAT NIC
+# wan_start <vm>: a gvproxy for the VM's provisioning boot, as the gw VM has one at work, with the
+# same configuration (crates/vmm/src/gvproxy.rs says why each entry is there). It is a process of
+# this user, so the VM's connections go where this Mac's own go, through a VPN too; vmnet's NAT
+# (virtio-net,nat) may not (Issue #174). It forwards no port of this Mac.
+wan_start() {
+  _s=$PROV/$1-wan.sock
+  rm -f "$_s" "$PROV/$1-gvproxy.log"
+  "$PY" -c 'import json, os, secrets, sys
+vm, mac, d = sys.argv[1:]
+os.umask(0o077)
+f = os.path.join(d, vm)
+open(f + "-gvproxy.token", "w").write(secrets.token_hex(32))
+json.dump({
+    "log-level": "info",
+    "stack": {
+        "mtu": 1500, "subnet": "192.168.127.0/24", "gatewayIP": "192.168.127.1", "deviceIP": "192.168.127.2",
+        "hostIP": "192.168.127.254", "gatewayMacAddress": "5a:94:ef:e4:0c:dd",
+        "nat": {"192.168.127.254": "192.168.127.254"}, "gatewayVirtualIPs": ["192.168.127.1"],
+        "dhcpStaticLeases": {"192.168.127.2": mac},
+    },
+    "interfaces": {"vfkit": "unixgram://" + f + "-wan.sock"},
+    "log-file": f + "-gvproxy.log",
+    "api-token-file": f + "-gvproxy.token",
+}, open(f + "-gvproxy.json", "w"))' "$1" "$(nic_mac "$1")" "$PROV" || die "gvproxy's configuration for $1"
+  "$GVPROXY" -config "$PROV/$1-gvproxy.json" > "$PROV/$1-gvproxy.out" 2>&1 < /dev/null &
+  WAN_PIDS="$WAN_PIDS $!"
+  for _i in $(seq 100); do
+    [ -S "$_s" ] && return 0
+    kill -0 "$!" 2>/dev/null || die "gvproxy for $1 ended: $(tail_of "$PROV/$1-gvproxy.out") $(tail_of "$PROV/$1-gvproxy.log")"
+    sleep 0.1
+  done
+  die "gvproxy for $1 made no socket within 10 s: $(tail_of "$PROV/$1-gvproxy.log")"
+}
+# wan_stop: ends them, after their VMs
+wan_stop() {
+  for p in $WAN_PIDS; do kill "$p" 2>/dev/null; done
+  _left=$(wait_gone 5 $WAN_PIDS)
+  for p in $_left; do kill -9 "$p" 2>/dev/null; done
+  WAN_PIDS=
+}
+# net_check <vm>: once, as soon as the control channel answers, so before apt has tried for long.
+# 1 with a row when the VM cannot fetch from Debian's mirror
+net_check() {
+  eval "[ -z \"\${NET_$1:-}\" ]" || return 0
+  prov_ex "$1" true 5 >/dev/null || return 0
+  eval "NET_$1=seen"
+  _g=$(prov_ex "$1" "echo $(base64 < "$HERE/guest/net-check.py" | tr -d '\n') | base64 -d | python3 -" 90)
+  case $_g in
+    ok*) row "$1.network" PASS "from inside the VM, through gvproxy: $_g"; return 0 ;;
+    FAIL*) ;;
+    *) row "$1.network" INFO "the check gave no answer, so apt shows it: $_g"; return 0 ;;
+  esac
+  _u=https://deb.debian.org/debian/dists/trixie/InRelease
+  if curl -fsS -o /dev/null -m 15 "$_u" 2>/dev/null; then _h="this Mac itself reaches $_u"; else _h="this Mac itself does not reach $_u either (curl: exit $?)"; fi
+  row "$1.network" FAIL "the $1 VM does not get to the network: ${_g#FAIL }. $_h. The VM's connections are made by a program on this Mac, $GVPROXY. Look at a VPN and at a firewall or security software on this Mac: does it block this program, or ask about it? Then run this again"
+  return 1
+}
+# prov_log <vm>: of a boot that failed, its whole log and gvproxy's into the results; prints what
+# apt complained of. On the Mac the guest's /dev/console is not the console the host records
+prov_log() {
+  cp "$PROV/$1-gvproxy.log" "$R/$1-provision-gvproxy.log" 2>/dev/null
+  prov_ex "$1" 'cat /var/log/sekivm-provision.log' 20 > "$R/$1-provision.log" || { echo "no log from the VM"; return; }
+  _e=$(grep -aE '^(Err:|E: |W: |  )|FAIL' "$R/$1-provision.log" | tail -n 6 | tr -d '\r' | tr '\n' '|' | sed 's/|$//; s/|/ | /g')
+  echo "$1-provision.log in the results: ${_e:-no error in it}"
+}
+
+# vfkit's command line for the provisioning boot: the runtime's, plus the seed and a NIC on gvproxy.
+# The zone VM has this NIC only here
 prov_args() {
   _d=$DISKS/$1
   echo --cpus "${PROV_CPUS:-2}" --memory 2048 --bootloader "efi,variable-store=$_d/efi-vars,create" \
     --device "virtio-blk,path=$_d/disk.raw" --device "virtio-blk,path=$_d/seed.iso,readonly" \
-    --device "virtio-net,nat,mac=$(nic_mac "$1")" --device virtio-rng \
+    --device "virtio-net,unixSocketPath=$PROV/$1-wan.sock,mac=$(nic_mac "$1")" --device virtio-rng \
     --device "virtio-serial,logFilePath=$_d/com1-provision.log" \
     --device "virtio-vsock,port=1025,socketURL=$PROV/$1.sock,connect"
 }
