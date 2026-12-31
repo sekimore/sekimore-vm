@@ -6,6 +6,9 @@
 //! - vsock: the guest's connect to host port P becomes a connect to the AF_UNIX socket
 //!   `<vsock>_<P>`; the host reaches guest port P through `<vsock>` (hybrid vsock).
 //! - Guest poweroff or reset ends the process (`--guest-*-action exit`), so the owner notices.
+//! - The serial console is an AF_UNIX socket OpenVMM listens on, and the daemon reads it from the
+//!   start ([`crate::console`]). Before somebody connects, what the guest writes is dropped; once
+//!   connected it must be read, or the guest's serial port stops.
 //! - stdin is held open and never closed: OpenVMM's REPL reads it and quits the VM at EOF. It is
 //!   also how [`VmProcess::quit`] asks it to quit.
 
@@ -13,8 +16,16 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use uds_windows::UnixStream;
 
 use crate::boot::{Boot, Direct};
+use crate::console::Recorder;
 use crate::{pin, Verified, VmProcess, VmSpec, Vmm, VmmError};
 
 /// A path in an OpenVMM argument. OpenVMM splits its option values at `,` (`file:<path>,ro`), so a
@@ -112,13 +123,33 @@ pub fn args(spec: &VmSpec, direct: Option<&Direct>) -> Result<Vec<String>, VmmEr
     }
     a.extend([
         "--com1".into(),
-        format!("file={}", arg_path(&spec.console, "console")?),
+        format!("listen={}", arg_path(&spec.console_sock, "console socket")?),
         "--guest-shutdown-action".into(),
         "exit".into(),
         "--guest-reset-action".into(),
         "exit".into(),
     ]);
     Ok(a)
+}
+
+/// How long OpenVMM has to listen for its console's reader.
+const CONSOLE_START: Duration = Duration::from_secs(30);
+/// After OpenVMM's end, how long its console may take to end, and then to be written.
+const CONSOLE_END: Duration = Duration::from_secs(1);
+
+/// Connects to the console as soon as OpenVMM listens: before the guest runs, so that nothing of
+/// its boot is dropped.
+fn connect(sock: &Path, stop: &AtomicBool) -> io::Result<UnixStream> {
+    let end = Instant::now() + CONSOLE_START;
+    loop {
+        match UnixStream::connect(sock) {
+            Err(e) if stop.load(Ordering::Relaxed) || Instant::now() >= end => {
+                return Err(io::Error::new(e.kind(), format!("{}: {e}", sock.display())))
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            r => return r,
+        }
+    }
 }
 
 pub struct OpenVmm {
@@ -186,6 +217,13 @@ impl Vmm for OpenVmm {
             File::create(&p).map_err(|e| VmmError::Io(p, e))
         };
         let (out, err) = (open("out")?, open("err")?);
+        // left by one that was killed: OpenVMM could not bind it again
+        match std::fs::remove_file(&spec.console_sock) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(VmmError::Io(spec.console_sock.clone(), e))
+            }
+            _ => {}
+        }
         let mut cmd = Command::new(&verified.path);
         cmd.args(&argv)
             .stdin(Stdio::piped())
@@ -206,7 +244,10 @@ impl Vmm for OpenVmm {
                 return Err(VmmError::Io(verified.path.clone(), e));
             }
         };
+        let sock = spec.console_sock.clone();
+        let console = Recorder::start(&spec.console, move |stop| connect(&sock, stop));
         Ok(Box::new(OpenVmmProcess {
+            console: Some(console),
             child,
             stdin,
             tree,
@@ -226,6 +267,8 @@ fn no_window(cmd: &mut Command) {
 fn no_window(_: &mut Command) {}
 
 struct OpenVmmProcess {
+    /// `None` once the VM's end is on the disk.
+    console: Option<Recorder>,
     child: Child,
     /// Held open: OpenVMM's REPL quits the VM when its stdin reaches EOF.
     stdin: Option<ChildStdin>,
@@ -233,6 +276,15 @@ struct OpenVmmProcess {
     tree: tree::Tree,
     /// The kernel and initrd it booted, held against replacement.
     direct: Option<Direct>,
+}
+
+impl OpenVmmProcess {
+    /// After the process has ended.
+    fn end_console(&mut self) {
+        if let Some(c) = self.console.take() {
+            c.finish(CONSOLE_END);
+        }
+    }
 }
 
 impl VmProcess for OpenVmmProcess {
@@ -245,7 +297,11 @@ impl VmProcess for OpenVmmProcess {
     }
 
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        Ok(self.child.try_wait()?.map(|s| s.code().unwrap_or(-1)))
+        let r = self.child.try_wait()?;
+        if r.is_some() {
+            self.end_console();
+        }
+        Ok(r.map(|s| s.code().unwrap_or(-1)))
     }
 
     fn quit(&mut self) -> io::Result<()> {
@@ -262,7 +318,9 @@ impl VmProcess for OpenVmmProcess {
         self.tree.kill();
         // the job may already be ending it: an error here is not one if wait() returns
         let _ = self.child.kill();
-        self.child.wait().map(|_| ())
+        let r = self.child.wait().map(|_| ());
+        self.end_console();
+        r
     }
 }
 
@@ -366,6 +424,7 @@ mod tests {
             nat_dir: PathBuf::from(r"C:\net"),
             api: PathBuf::from(r"C:\run\zone-vmm.sock"),
             console: PathBuf::from(r"C:\r\com1.log"),
+            console_sock: PathBuf::from(r"C:\run\zone-com1.sock"),
         }
     }
 
@@ -379,10 +438,44 @@ mod tests {
             r"--virtio-blk file:C:\vm\disk.raw,pcie_port=rp0 --virtio-blk file:C:\vm\seed.ISO,ro,pcie_port=rp1",
             r"--virtio-vsock-path C:\run\zone.sock --virtio-vsock-bus pcie:vsock",
             "--virtio-net mac=02-5e-c0-00-00-01:pcie_port=net:consomme",
-            r"--com1 file=C:\r\com1.log --guest-shutdown-action exit --guest-reset-action exit",
+            r"--com1 listen=C:\run\zone-com1.sock --guest-shutdown-action exit --guest-reset-action exit",
         ] {
             assert!(got.contains(want), "args lack {want:?}:\n{got}");
         }
+    }
+
+    #[cfg(unix)]
+    use std::os::unix::net::UnixListener;
+    #[cfg(windows)]
+    use uds_windows::UnixListener;
+
+    // OpenVMM listens a moment after it was started; the guest's output comes once it runs
+    #[test]
+    fn the_console_is_read_from_a_socket_that_comes_later() {
+        let d = std::env::temp_dir().join(format!("svo-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (sock, log) = (d.join("zone-com1.sock"), d.join("zone-com1.log"));
+        let at = sock.clone();
+        let r = Recorder::start(&log, move |stop| connect(&at, stop));
+        std::thread::sleep(Duration::from_millis(200));
+        let l = UnixListener::bind(&sock).unwrap();
+        let (mut c, _) = l.accept().unwrap();
+        c.write_all(b"Booting\nPower down\n").unwrap();
+        drop(c);
+        r.finish(Duration::from_secs(5));
+        assert_eq!(std::fs::read(&log).unwrap(), b"Booting\nPower down\n");
+
+        // one that never listens is given up with the VM, and the file says why
+        let at = d.join("none.sock");
+        let r = Recorder::start(&log, move |stop| connect(&at, stop));
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        r.finish(Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(4));
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.contains("the console cannot be read:"), "{said}");
+        assert!(said.contains("none.sock"), "{said}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

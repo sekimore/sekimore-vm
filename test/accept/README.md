@@ -41,6 +41,7 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 | `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the host's LAN address, the LAN gateway nor a public address over either wire |
 | `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. `run\`, `api\` and `log\` are open to the user only, and `run\` holds only the VMs' sockets |
 | `relay.bad-frames` | no malformed frame on either wire |
+| `console.bound` | (slice 2 too) the zone VM writes on its console without end: its files in `log\` stay under 5 MiB together, the VM answers, the start of its boot stays, and a line it writes afterwards is on the disk within a second; the CPU that reading costs the PC |
 | `down.clean` | after `down` there are no openvmm or daemon processes (the relays run in the daemon), no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | killing the daemon takes openvmm and its workers with it (and the relays, its threads); the next `up` boots from the disks |
 

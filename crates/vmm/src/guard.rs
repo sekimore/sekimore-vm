@@ -3,7 +3,7 @@
 //! daemon's) and macOS has no parent-death signal.
 //!
 //! ```text
-//! daemon --spawn--> sekimore-vm __guard <out> <lock> <exe> <args...> --spawn--> exe (vfkit, gvproxy)
+//! daemon --spawn--> sekimore-vm __guard <out> <lock> <console> <exe> <args...> --spawn--> exe (vfkit, gvproxy)
 //!   stdin   the lifeline: a pipe only the daemon writes. EOF (the daemon closed it or died):
 //!           SIGTERM to the child, SIGKILL after GRACE. A byte 'k': SIGKILL now; 't': SIGTERM.
 //!   stdout  one line: "pid <n>" once the child runs, or "error <why>"
@@ -16,6 +16,11 @@
 //! or by a guard that was killed keeps the next vfkit off the same disk. The lock file holds the
 //! child's pid, for the message.
 //!
+//! `<console>` (`-` for none): the first file of the VM's console ([`crate::console`]). The guard
+//! makes a pipe, puts its writing end where the child's arguments say [`CONSOLE`], and takes what
+//! comes to the disk. It is the guard and not the daemon that reads, since it lives as long as
+//! the child: a daemon that died leaves no pipe that nobody reads, which would stop the guest.
+//!
 //! The guard exits with the child's exit code (128 + the signal when it was killed). The guard
 //! and the child stay in the daemon's process group, so ending that group also ends them.
 
@@ -25,19 +30,33 @@ use std::time::Duration;
 /// The hidden first argument that makes the CLI binary a guard.
 pub const ARG: &str = "__guard";
 
+/// In the child's arguments: the path of the console's pipe.
+pub const CONSOLE: &str = "@console-pipe@";
+
 /// After the lifeline's EOF, how long the child has after SIGTERM before SIGKILL. vfkit asks the
 /// guest to stop and waits 5 s for it before it stops the VM itself.
 pub const GRACE: Duration = Duration::from_secs(8);
+
+/// After the child's end, how long its console may take to end, and then to be written.
+const CONSOLE_END: Duration = Duration::from_secs(1);
 
 /// How long the guard waits for its lock: longer than a leftover vfkit takes to stop (GRACE, and
 /// vfkit's own 5 s for the guest).
 pub const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// The guard's command line after [`ARG`].
-pub fn args(out: &Path, lock: Option<&Path>, exe: &Path, child_args: &[String]) -> Vec<String> {
+pub fn args(
+    out: &Path,
+    lock: Option<&Path>,
+    console: Option<&Path>,
+    exe: &Path,
+    child_args: &[String],
+) -> Vec<String> {
+    let or_none = |p: Option<&Path>| p.map_or_else(|| "-".into(), |p| p.display().to_string());
     let mut v = vec![
         out.display().to_string(),
-        lock.map_or_else(|| "-".into(), |l| l.display().to_string()),
+        or_none(lock),
+        or_none(console),
         exe.display().to_string(),
     ];
     v.extend(child_args.iter().cloned());
@@ -52,11 +71,12 @@ mod unix {
     use std::fs::{File, OpenOptions};
     use std::io::{self, BufRead, BufReader, Read, Seek, Write};
     use std::os::unix::io::AsRawFd;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{GRACE, LOCK_WAIT};
+    use super::{CONSOLE, CONSOLE_END, GRACE, LOCK_WAIT};
+    use crate::console::Recorder;
 
     /// Locks `path` (flock, exclusive), waiting up to `wait`. With `inherit` the descriptor
     /// stays open across exec, so a child started next holds the lock too (the guard's use);
@@ -94,12 +114,17 @@ mod unix {
         if !inherit {
             return Ok(f);
         }
-        // SAFETY: fcntl on a descriptor this function owns; clears close-on-exec only
+        inherit_fd(&f);
+        Ok(f)
+    }
+
+    /// Keeps `f` open across exec.
+    fn inherit_fd(f: &impl AsRawFd) {
+        // SAFETY: fcntl on an open descriptor; clears close-on-exec only
         unsafe {
             let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFD);
             libc::fcntl(f.as_raw_fd(), libc::F_SETFD, fl & !libc::FD_CLOEXEC);
         }
-        Ok(f)
     }
 
     fn report(line: &str) -> bool {
@@ -116,9 +141,9 @@ mod unix {
 
     /// The guard's body: `args` is what follows [`super::ARG`]. Returns the exit code.
     pub fn main(args: &[String]) -> i32 {
-        let [out, lock_at, exe, rest @ ..] = args else {
+        let [out, lock_at, console, exe, rest @ ..] = args else {
             eprintln!(
-                "sekimore-vm guard: usage: {} <out> <lock|-> <exe> [args...]",
+                "sekimore-vm guard: usage: {} <out> <lock|-> <console|-> <exe> [args...]",
                 super::ARG
             );
             return 2;
@@ -139,6 +164,21 @@ mod unix {
                 Err(m) => return fail(m),
             }
         }
+        let mut rest = rest.to_vec();
+        let (mut recorder, mut writes) = (None, None);
+        // after the lock: the files may still be those of a VM that is ending
+        if console != "-" {
+            let (r, w) = match io::pipe() {
+                Ok(p) => p,
+                Err(e) => return fail(format!("the console's pipe: {e}")),
+            };
+            inherit_fd(&w);
+            for a in &mut rest {
+                *a = a.replace(CONSOLE, &format!("/dev/fd/{}", w.as_raw_fd()));
+            }
+            recorder = Some(Recorder::start(Path::new(console), move |_| Ok(r)));
+            writes = Some(w);
+        }
         let mut child = match Command::new(exe)
             .args(rest)
             .stdin(Stdio::null())
@@ -148,6 +188,8 @@ mod unix {
             Ok(c) => c,
             Err(e) => return fail(format!("{exe}: {e}")),
         };
+        // the child's alone from here: its end is the console's end
+        drop(writes);
         let pid = child.id();
         if let Some(f) = lockf.as_mut() {
             let _ = f
@@ -184,7 +226,11 @@ mod unix {
             std::thread::sleep(GRACE);
             signal(pid, libc::SIGKILL);
         });
-        match child.wait() {
+        let ended = child.wait();
+        if let Some(r) = recorder {
+            r.finish(CONSOLE_END);
+        }
+        match ended {
             Ok(s) => {
                 use std::os::unix::process::ExitStatusExt;
                 s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))
@@ -204,6 +250,8 @@ mod unix {
         lifeline: Option<ChildStdin>,
         /// The guarded process (not the guard).
         pid: u32,
+        /// What the guarded process keeps locked while it lives.
+        lock: Option<PathBuf>,
     }
 
     /// Starts `exe` with `args` under the guard binary `guard`: stdout to `out`, stderr to `err`.
@@ -213,13 +261,14 @@ mod unix {
         out: &Path,
         err: &Path,
         lock: Option<&Path>,
+        console: Option<&Path>,
         exe: &Path,
         args: &[String],
     ) -> io::Result<Guarded> {
         let errf = OpenOptions::new().create(true).append(true).open(err)?;
         let mut cmd = Command::new(guard);
         cmd.arg(super::ARG)
-            .args(super::args(out, lock, exe, args))
+            .args(super::args(out, lock, console, exe, args))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(errf);
@@ -254,6 +303,7 @@ mod unix {
             guard: child,
             lifeline,
             pid,
+            lock: lock.map(Path::to_path_buf),
         })
     }
 
@@ -264,7 +314,29 @@ mod unix {
 
         /// `Some(code)` once the guarded process has exited (the guard exits with its code).
         pub fn try_wait(&mut self) -> io::Result<Option<i32>> {
-            Ok(self.guard.try_wait()?.map(|s| s.code().unwrap_or(-1)))
+            let r = self.guard.try_wait()?;
+            // it always exits with a code: without one it was killed, and its child lives on
+            if r.is_some_and(|s| s.code().is_none()) {
+                self.end_orphan();
+            }
+            Ok(r.map(|s| s.code().unwrap_or(-1)))
+        }
+
+        /// Ends the child of a guard that was killed, as the guard would have. The console's pipe
+        /// has no reader then, so the VM is not to go on. Only while the lock is held: without,
+        /// the child is gone, and its pid may be another's.
+        fn end_orphan(&mut self) {
+            let Some(at) = self.lock.take() else { return };
+            let (at, pid) = (at.display().to_string(), self.pid);
+            std::thread::spawn(move || {
+                let free = |d| lock(&at, d, false).is_ok();
+                if !free(Duration::ZERO) {
+                    signal(pid, libc::SIGTERM);
+                    if !free(GRACE) {
+                        signal(pid, libc::SIGKILL);
+                    }
+                }
+            });
         }
 
         fn send(&mut self, c: u8) -> io::Result<()> {
@@ -283,7 +355,7 @@ mod unix {
         pub fn wait_for(&mut self, d: Duration) -> bool {
             let end = Instant::now() + d;
             loop {
-                if matches!(self.guard.try_wait(), Ok(Some(_))) {
+                if matches!(self.try_wait(), Ok(Some(_))) {
                     return true;
                 }
                 if Instant::now() >= end {
@@ -296,7 +368,7 @@ mod unix {
         /// SIGKILL to the guarded process, then waits for the guard. A guard that does not exit
         /// is killed, and the process with it, directly.
         pub fn kill(&mut self) -> io::Result<()> {
-            if matches!(self.guard.try_wait(), Ok(Some(_))) {
+            if matches!(self.try_wait(), Ok(Some(_))) {
                 self.lifeline = None;
                 return Ok(());
             }

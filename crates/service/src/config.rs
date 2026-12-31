@@ -253,6 +253,10 @@ impl Paths {
     pub fn console(&self, vm: &str) -> PathBuf {
         self.log_dir().join(format!("{vm}-com1.log"))
     }
+    /// Where OpenVMM gives a VM's serial console to the daemon.
+    pub fn console_sock(&self, vm: &str) -> PathBuf {
+        self.run_dir().join(format!("{vm}-com1.sock"))
+    }
     /// The VMM's stdout and stderr: this with `.out` and `.err`.
     pub fn vmm_log(&self, vm: &str) -> PathBuf {
         self.log_dir().join(format!("{vm}-{VMM}.log"))
@@ -263,6 +267,9 @@ impl Paths {
         let mut v = vec![self.api_socket()];
         for vm in VMS {
             v.push(self.vsock(vm.name));
+            if VMM == "openvmm" {
+                v.push(self.console_sock(vm.name));
+            }
             for w in WIRES {
                 v.push(self.vsock_port(vm.name, w.port));
             }
@@ -279,12 +286,13 @@ impl Paths {
     }
 
     /// Whether `name` (a file in the run directory) is one of ours: a VM's base socket, a port
-    /// socket of it, or its vfkit's REST socket.
+    /// socket of it, its console's, or its vfkit's REST socket.
     pub fn is_run_socket(name: &str) -> bool {
         VMS.iter().any(|vm| {
             let base = format!("{}.sock", vm.name);
             name == base
                 || name == format!("{}-vfkit.sock", vm.name)
+                || name == format!("{}-com1.sock", vm.name)
                 || name
                     .strip_prefix(&base)
                     .and_then(|r| r.strip_prefix('_'))
@@ -418,6 +426,7 @@ mod tests {
             "gw.sock_1024",
             "zone.sock_1026",
             "gw-vfkit.sock",
+            "gw-com1.sock",
         ] {
             assert!(Paths::is_run_socket(ok), "{ok}");
         }
@@ -430,6 +439,7 @@ mod tests {
             "disk.raw",
             "gw-vfkit.sock.bak",
             "other-vfkit.sock",
+            "other-com1.sock",
         ] {
             assert!(!Paths::is_run_socket(no), "{no}");
         }

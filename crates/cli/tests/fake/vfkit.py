@@ -7,6 +7,8 @@
 - the REST socket (--restful-uri unix://...): POST /vm/state with HardStop answers 200 and exits
 - the NIC on gvproxy's socket (virtio-net,unixSocketPath=...): the socket must exist; binds its
   own end next to it as vfkit does
+- the console (virtio-serial,logFilePath=...): a boot's first line and, at the end, a last one;
+  with a file <first disk>.flood, lines without end in between
 Prints its arguments on stdout first.
 """
 import os
@@ -17,13 +19,17 @@ import threading
 
 print(" ".join(sys.argv[1:]), flush=True)
 args = sys.argv[1:]
-ctl = rest = None
+ctl = rest = con = disk = None
 own_end = None
 for i, a in enumerate(args):
     if a == "--restful-uri":
         rest = args[i + 1][len("unix://"):]
     if a.startswith("virtio-vsock,") and a.endswith(",connect"):
         ctl = dict(kv.split("=", 1) for kv in a.split(",")[1:-1])["socketURL"]
+    if a.startswith("virtio-serial,logFilePath="):
+        con = os.open(a.split("=", 1)[1], os.O_WRONLY)
+    if a.startswith("virtio-blk,path=") and disk is None:
+        disk = a.split(",")[1].split("=", 1)[1]
     if a.startswith("virtio-net,unixSocketPath="):
         nat = a.split(",")[1].split("=", 1)[1]
         if not os.path.exists(nat):
@@ -45,7 +51,21 @@ def recv_exact(c, n):
     return b
 
 
+def say(b):
+    try:
+        os.write(con, b)
+    except OSError:  # nobody reads any more
+        pass
+
+
+def flood():
+    while True:
+        say(b"a console without end, " * 1000 + b"\n")
+
+
 def bye():
+    if con is not None:
+        say(b"reboot: Power down\n")
     for p in (ctl, rest, own_end):
         if p:
             try:
@@ -72,7 +92,13 @@ def serve_ctl(l):
 def serve_rest(l):
     while True:
         c, _ = l.accept()
-        req = c.recv(4096)
+        # vfkit's client writes the head and the body in pieces
+        req = b""
+        while not req.endswith(b"}"):
+            x = c.recv(4096)
+            if not x:
+                break
+            req += x
         if b"HardStop" in req:
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             c.close()
@@ -81,6 +107,10 @@ def serve_rest(l):
         c.close()
 
 
+if con is not None:
+    say(b"[    0.000000] Booting\n")
+    if os.path.exists(disk + ".flood"):
+        threading.Thread(target=flood, daemon=True).start()
 for path, fn in ((ctl, serve_ctl), (rest, serve_rest)):
     l = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     l.bind(path)

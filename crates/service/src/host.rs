@@ -11,7 +11,7 @@ use sekimore_vm_api::ZoneSizes;
 use sekimore_vm_cable::{Config as CableConfig, Stats, Wire};
 use sekimore_vm_proto::ctl;
 use sekimore_vm_vmm::boot::{self, Boot, Direct};
-use sekimore_vm_vmm::{Verified, VmProcess, VmSpec, Vmm};
+use sekimore_vm_vmm::{console, Verified, VmProcess, VmSpec, Vmm};
 
 use crate::config::{Paths, WireDef, CTL_PORT, VMS, WIRES};
 use crate::sizes;
@@ -169,6 +169,7 @@ impl Host for RealHost {
             nat_dir: p.nat_dir(),
             api: p.vmm_api(vm),
             console: p.console(vm),
+            console_sock: p.console_sock(vm),
         }
     }
 
@@ -292,10 +293,12 @@ impl Host for RealHost {
     }
 
     fn vm_logs(&self, vm: &str) -> String {
+        // the file with the VM's last lines
+        let [first, _, new] = console::files(&self.paths.console(vm));
         format!(
             "{} and {}",
             self.paths.vmm_log(vm).with_extension("err").display(),
-            self.paths.console(vm).display()
+            if new.exists() { new } else { first }.display()
         )
     }
 }
