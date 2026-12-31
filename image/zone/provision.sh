@@ -116,7 +116,13 @@ for c in $CONTAINERS; do
 done
 t_incus=$(date +%s)
 
-# the containers' image: Debian with systemd, docker, git, openssh-client (git signs with its
+# Compose and buildx for the containers' image and for the app layer
+plugins=/var/tmp/sekivm-plugins
+rm -rf "${plugins:?}"
+o=$(bash "$(dirname "$0")/layer/plugins.sh" "$plugins" 2>&1) || fail "Compose and buildx: $(echo "$o" | tail -n 1 | cut -c1-250)"
+
+# the containers' image: Debian with systemd, docker with those two (in the last folder it looks in, where
+# Debian's packages of them would go too), git, openssh-client (git signs with its
 # ssh-keygen), python3 and busybox-static (the rows' probes and nested container), sshd (never
 # listening: sekimore-vm ssh-proxy starts one per connection, with a host key of its own; no ban on
 # logins while the container starts, so that an editor is back at once), built here from Debian's
@@ -155,6 +161,7 @@ mmdebstrap --variant=minbase \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
+  --customize-hook='mkdir -p "$1/usr/libexec/docker/cli-plugins" && cp '"$plugins"'/docker-buildx '"$plugins"'/docker-compose "$1/usr/libexec/docker/cli-plugins/" && cp -r '"$plugins"'/doc/. "$1/usr/share/doc/"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
   --customize-hook='mkdir -p "$1/opt/sekimore/libexec" && ln -s /usr/bin/busybox "$1/opt/sekimore/libexec/busybox"' \
   --customize-hook="install -D -m 0755 '$img/gateway-env' \"\$1/etc/systemd/system-environment-generators/50-sekimore-gateway\"" \
@@ -173,8 +180,9 @@ incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias "$IMG" >/dev/nul
 rm -rf "$img"
 t_image=$(date +%s)
 
-layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
+layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" /opt/sekimore "$plugins" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
 log "$layer"
+rm -rf "${plugins:?}"
 # the containers get it from /srv/layer, whose options they keep: Incus takes no nodev for a folder, and a
 # device file on the VM's disk would open in them. Not mounted, it is empty and such a container does not start
 mkdir -p /srv/layer

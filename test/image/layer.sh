@@ -14,7 +14,7 @@ trap 'docker rm -fv "$id" "$id-make" >/dev/null 2>&1; docker volume rm "$id" >/d
 # bash as sh: apt gives mmdebstrap's shell a descriptor above 9 in an emulated container, which dash
 # does not take
 docker run --rm --privileged --name "$id-make" "${plat[@]}" -v "$here/image/zone:/src:ro" -v "$id:/out" debian:trixie sh -ec '
-  apt-get -q update >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends mmdebstrap patchelf gcc libc6-dev >/dev/null 2>&1
+  apt-get -q update >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends mmdebstrap patchelf gcc libc6-dev curl ca-certificates >/dev/null 2>&1
   ln -sf bash /bin/sh
   bash /src/layer.sh /src/layer /opt/sekimore; cp -a /opt/sekimore/. /out/; cat /out/VERSIONS' || exit 1
 
@@ -42,6 +42,8 @@ CMD cat /x
 E
   ck "a build with buildx" "$(d build -q -t t /tmp/b >/dev/null; d run --rm t)" built
   ck "compose" "$(d compose -f /tmp/b/compose.yaml run --rm s | tail -n 1)" built
+  ck "compose is the pinned one" "$(d compose version --short)" "$(r awk '$1 == "docker-compose" { print $2 }' /opt/sekimore/VERSIONS)"
+  ck "and buildx" "$(d buildx version | cut -d' ' -f2)" "v$(r awk '$1 == "docker-buildx" { print $2 }' /opt/sekimore/VERSIONS)"
   # shellcheck disable=SC2016 # for the shell in the container
   r sh -c 'kill -9 $(cat /run/docker.pid)' >/dev/null; sleep 5
   ck "dockerd again after it was killed" "$(up)" up
