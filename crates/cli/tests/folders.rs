@@ -38,7 +38,7 @@ impl Api for Daemon {
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn down(&self) -> Result<Status, ApiError> {
@@ -336,6 +336,21 @@ fn what_must_not_be_shared_is_refused() {
     assert!(s.contains("programs keep keys and settings there"), "{s}");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(h.read("zone/id"), "");
+
+    // the folder before ".." is made by nobody, and so leads nowhere
+    std::fs::remove_file(h.d.join("u/link")).unwrap();
+    for f in [".ssh", "state/approvals"] {
+        h.write(
+            "u/.config/sekimore-vm/config.toml",
+            &format!("[projects.shop.folders.work]\nhost = '~/nothing/../{f}'\n"),
+        );
+        h.daemon.as_ref().unwrap().0.start();
+        let s = h.until("a folder that is not there");
+        assert!(s.contains("refused"), "{s}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h.d.join("u/nothing").exists());
+        assert_eq!(h.read("zone/id"), "");
+    }
 
     // a slip in the file is shown, and what runs goes on
     assert_eq!(h.cli(&["config", "shop.folders.work", "work"]).0, 0);

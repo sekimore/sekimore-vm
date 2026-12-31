@@ -37,7 +37,7 @@ fn vars(s: &Start, cfg: &Config) -> (Vars, Option<String>) {
         }
         Ok(vars)
     };
-    match env::read(&cfg.env.join(format!("{zone}.env"))).and_then(with_own) {
+    match env::read(&cfg.files.join(format!("{zone}.env"))).and_then(with_own) {
         Ok(v) => (v, None),
         Err(e) => (Vars::new(), Some(e)),
     }

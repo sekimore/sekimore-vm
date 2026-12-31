@@ -8,11 +8,15 @@ use sekimore_vm_guest_agent::{serve, sync, Config};
 use sekimore_vm_proto::enter::{ToHost, ASK_SYNC};
 
 fn ask(command: &[&str]) -> UnixStream {
-    let (mut host, guest) = UnixStream::pair().unwrap();
+    ask_on(UnixStream::pair().unwrap(), command)
+}
+
+fn ask_on((mut host, guest): (UnixStream, UnixStream), command: &[&str]) -> UnixStream {
     let cfg = Config {
+        files: "/nonexistent".into(),
+        hook: "/nonexistent".into(),
         incus: "/nonexistent".into(),
         control: "/nonexistent".into(),
-        env: "/nonexistent".into(),
         sync: command.iter().map(|s| s.to_string()).collect(),
         signing: None,
         api: None,
@@ -32,6 +36,17 @@ fn the_program_has_the_connection_as_stdin_and_stdout() {
     // to the end: the agent closes its own copies when the program ends
     c.read_to_string(&mut s).unwrap();
     assert_eq!(s, "got one\ntwo\n");
+}
+
+/// A folder in which nothing changes is silent for hours.
+#[test]
+fn the_program_may_wait_for_the_host_without_a_limit() {
+    let (host, guest) = UnixStream::pair().unwrap();
+    // the same socket: a limit belongs to it, not to the one who set it
+    let same = guest.try_clone().unwrap();
+    let mut c = ask_on((host, guest), &["cat"]);
+    assert_eq!(ToHost::read(&mut c).unwrap(), Some(ToHost::Started));
+    assert_eq!(same.read_timeout().unwrap(), None);
 }
 
 #[test]

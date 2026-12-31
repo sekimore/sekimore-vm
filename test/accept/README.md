@@ -158,9 +158,11 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.ceiling-gone` | when an entry of the person's ceiling is gone, `up` closes both zones in the running gateway and says how to approve again; that opens them |
 | `rules.key-acl` | `approvals\` has a protected access list with this user alone, and the key in it no other entry |
 | `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
-| `secrets.not-signed-in` | rules with a forge and a secret that nobody signed in for: `status` has the command, git in sandbox is refused by the gateway, whose log has the host's own answer. So the question went to the host and back; nothing goes to the forge, and there is no token |
+| `rules.forge` | rules for two repositories of a forge: `approve` names them once, says first what can do harm, and `--all` has a line for each |
+| `secrets.not-signed-in` | rules with a forge and a secret that nobody signed in for: `status` has the command, git in sandbox, which trusts the gateway's certificate by the files it got, is refused and shows the same command, which is the host's own answer; the gateway's log has it too. So the question went to the host and back; nothing goes to the forge, and there is no token |
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
+| `rules.withdraw.start` | with nothing approved `down` and `up`, and `restart gw`, end with 0 and both zones stay closed; `approve` then opens them without another `up` |
 | `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
 | `sizes.keep` | on a copy of the disks, the sizes gone from the settings: the disk and its parts stay as they are, memory follows the default, files are there |
 | `sizes.no-record` | the same with the disk's record gone: nothing grows, and `up` says what to write to make it larger |
@@ -171,12 +173,17 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `sizes.again` | `down` and `up` twice more: the same sizes, no note |
 | `sizes.shrink` | a smaller disk in the settings: `up` refuses it and starts nothing |
 | `sizes.grow` | larger sizes in the settings are there after the next start, with the files |
+| `files.approve` | each container uses the files of its own gateway in `/opt/sekimore/gateway`: it trusts that certificate alone (in the one file and by the folder), git reads its settings, `sekimore` runs; its root cannot change them, also not after a remount |
+| `files.restart-gw`, `files.down-up` | the gateway makes new certificates at each start: containers that ran on trust the new ones and not the old ones; the same as soon as `up` returned |
+| `files.withdraw` | after `approve --withdraw` the containers have none of it and trust no gateway |
+| `files.trust-is-seen` | with a command for certificates in sandbox that does nothing and ends with 0, an approval, a withdrawal and the `up` after it end with 1; with the real one again, `up` ends with 0 and the trust is right |
+| `files.withdraw-down` | the same after an approval, `down`, `approve --withdraw` and `up` |
 | `rules.tty.no`, `.typed-ahead`, `.yes` | macOS: `approve` on a terminal (a pty, `at-tty.py`): `n` and Enter alone approve nothing, a `y` typed before the question does not answer it, `y` after it puts the version in force |
 | `rules.key-mode`, `rules.key-readable` | macOS, instead of `rules.key-acl`: `approvals/` is 700 and the key 600, this user's, without an access list; `up` refuses a key that others can read |
 | `rules.down-up` | after `down` and `up` the approved version is in force again without a question |
-| `sign.sandbox` | macOS: `git_signing: true` approved, the key in a throwaway ssh-agent on the host (not the person's): with the bundle's files a commit in sandbox is signed without any other setting, and good by the key's public half; the host's log has one signature more |
-| `sign.trusted` | the same files in trusted sign nothing, with sandbox's gateway in them and with its own, which says that commits are not signed in this zone |
-| `sign.no-rule` | an approval without `git_signing`: the commit in the same container fails, the rest of the rules works, the host's log has no signature more |
+| `sign.sandbox` | macOS: `git_signing: true` approved, the key in a throwaway ssh-agent on the host (not the person's): a commit in sandbox is signed without any other setting, and good by the key's public half; the host's log has one signature more |
+| `sign.trusted` | a commit in trusted is not signed; one with sandbox's settings for it fails, and trusted's own gateway says that git_signing is not in its approved rules |
+| `sign.no-rule` | an approval without `git_signing`: a commit in the same container is not signed, one with the settings of before fails with the same words, the rest of the rules works, the host's log has no signature more |
 | `sign.back` | the image's own rules, without the files and the agent, for the rows that follow |
 | `wire.guarded.*` | from the zone side of wire a: IPv6 to the link-local address, an RA, forged ARP, spoofed IPv4 sources, another source MAC, a DHCP server: none has an effect, each moved a guard counter; none of the marked frames reached wire b; sandbox still works after |
 | `zones.<c>.unprivileged`, `zones.idmap`, `zones.escape.uid-to-trusted-rootfs` | neither container's root is the VM's; their uid ranges do not overlap; sandbox's root uid outside its container cannot write trusted's root (trusted's can: the control) |
@@ -199,12 +206,15 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.escape.devices`, `zones.escape.devices.both` | device nodes of the zone VM's disk, memory and console, put into sandbox's root and a docker volume by the zone VM's root: sandbox's root, a nested and a privileged nested container are refused each one, also after restarts of incusd and sandbox; both containers have the limit |
 | `zones.escape.devices.console` | the zone VM's console (5:1), a node that a container's root can make itself: not opened in sandbox, in trusted, in a nested or a privileged nested container |
 | `zones.escape.devices.docker` | docker in sandbox gets at none of them: images that carry such nodes (`docker load`, `import`, `ADD` in a build), a build step and `--privileged` containers that make one or mount devtmpfs, `--device` |
-| `zones.container.docker` | docker's usual work in sandbox: run, a terminal, build, a tmpfs in a `--privileged` container, compose with a volume where the image has it |
+| `zones.container.docker` | docker's usual work in sandbox: run, a terminal, build, a tmpfs in a `--privileged` container, compose with a volume |
+| `zones.container.compose` | Docker Compose and buildx in sandbox are the versions of `image/zone/layer/plugins.sh`, and `docker compose config --no-env-resolution` works |
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
 | `zones.container.new` | a new sandbox is made while the one in use works on, and taken at its next start: `/home`, `/work` and docker's images are there, a file elsewhere in the old root is not; confined and on its wire, trusted untouched |
 | `zones.container.back` | a new sandbox whose init ends at once, and one without an init: the one before runs again with all its files, and the reason is given |
 | `zones.container.layer` | a new sandbox from an image that holds one static program and no libc, a link for `/run` and an `apparmor_parser` that does nothing: init and docker come from the app layer (`/opt/sekimore`, ro,nosuid,nodev); confined; nested containers with a limit, an AppArmor profile, `docker exec` and the wire's network; a killed dockerd is started again; then sandbox is ours again |
 | `zones.container.layer.link` | an image whose `/opt` is a link: the new sandbox does not start, and the one before runs again |
+| `zones.container.layer.compose` | the same as `zones.container.compose`, from the app layer in an image without docker |
+| `zones.container.layer.compose.own` | an image that brings a Compose and a buildx of its own: docker takes those before the layer's |
 | `zones.container.cut` | the change to a new sandbox killed after each of its steps, then two more: one that does not start brings the sandbox in use back, never an older one, and a good one is taken; no other is left |
 | `zones.container.home-blocked` | read-only btrfs subvolumes that sandbox's root left in `/home` and in its root, and all of `/home` read-only: the new sandbox is taken all the same, and a home that cannot be copied is told |
 | `zones.container.build.fails` | a Dockerfile with a step that fails: the step is named and its output is in the log; a download from a name that is not allowed fails; trusted is not built. sandbox works on |
@@ -212,6 +222,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.container.build.devices` | a build's output with device nodes, as sandbox's docker could be made to give: none is in the new sandbox. Nor is a FIFO, on which reading `/etc/group` would hang |
 | `zones.container.build.hostile` | a `docker` in sandbox that answers without end or never: the build fails, in time, and the zone VM keeps its memory; `--cancel` ends one that waits for it |
 | `zones.container.build` | sandbox from a Dockerfile: the file's sha256, a build argument, ENV, USER and a home of the image are there; confined, limited and on its wire as before, and docker runs a nested container |
+| `zones.container.build.compose` | the same as `zones.container.compose`, in that sandbox from a Dockerfile |
 | `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
 | `zones.container.setuid` | an image's setuid-root program and one with file capabilities: the first is sandbox's own root, never the zone VM's, the second has them in sandbox's user namespace alone; neither opens those devices |
 | `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |

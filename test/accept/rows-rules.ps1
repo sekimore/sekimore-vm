@@ -47,6 +47,10 @@ function Ap-Want([string]$allow, [string]$only, [string]$onlyTrusted, [string]$d
   return "sandbox $AllowHost $allow, sandbox $TrustedOnlyHost $only, sandbox $DeniedHost $denied, trusted $AllowHost $allow, trusted $TrustedOnlyHost $onlyTrusted, trusted $DeniedHost $denied, wires ok, gw VM ok"
 }
 $ApNone = Ap-Want 'closed' 'closed' 'closed' 'closed'
+# what each container has of its gateway (zone.sh files), in one line; both use their own files, and
+# not the same certificate
+function Ap-Files { return ((Zn 'files' 130).Trim() -replace "\r?\n", ', ') }
+function Ap-Fine([string]$f) { return $f -match '^sandbox ([0-9a-f]{8}) \d+ ok, trusted ([0-9a-f]{8}) \d+ ok$' -and $Matches[1] -ne $Matches[2] }
 function Zone-Now { return [double]::Parse((Ex 'zone' 'date +%s.%N' 10).Out.Trim(), [Globalization.CultureInfo]::InvariantCulture) }
 # seconds from $t0 (the zone VM's clock) until the connection was cut, "open" when it was answered since, or why not
 function Ap-Cut([string]$kept, [double]$t0) {
@@ -78,6 +82,8 @@ try {
   $inForce = Ap-Force $short
   $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.approve' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("in force {0:N1}s later: {1}; exit {2}" -f $secs, $dns, $r.Code)
+  $files = Ap-Files
+  Row 'files.approve' $(if (Ap-Fine $files) { 'PASS' } else { 'FAIL' }) "after an approval each container uses the files of its own gateway (certificate, init): $files"
 
   # connections that are open when the rules change: one per zone, trusted's own host, and from
   # the gw VM itself to the same two hosts, which nobody closes
@@ -126,10 +132,16 @@ try {
   $ok = $r.Code -eq 0 -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no') -and $more -eq 'no'
   Row 'rules.restart-gw' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("after restart gw the approved version is in force again, nobody asked: exit {0}, {1:N0}s after it returned: {2}; more than allowed before: {3}{4}" -f $r.Code, ((Get-Date) - $t0).TotalSeconds, $dns, $more, $first)
 
-  $r0 = Svm @('down'); $r = Svm @('up'); $rd = Zn 'ready' 110
+  # the gateway makes new certificates at each start; the containers run on
+  $f = Ap-Files; $a = -split $files; $b = -split $f
+  $ok = (Ap-Fine $f) -and $a[2] -eq $b[2] -and $a[6] -eq $b[6] -and $a[1] -ne $b[1] -and $a[5] -ne $b[5]
+  Row 'files.restart-gw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "after restart gw the containers, which ran on, trust the new certificates and not the old ones: $files; then $f"
+
+  $r0 = Svm @('down'); $r = Svm @('up'); $f = Ap-Files; $rd = Zn 'ready' 110
   for ($i = 0; $i -lt 30; $i++) { $dns = Ap-Net; if ($dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')) { break }; Start-Sleep -Seconds 1 }
   $ok = $r0.Code -eq 0 -and $r.Code -eq 0 -and $rd -eq 'ok' -and $r.Out -match $inForce -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no')
   Row 'rules.down-up' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the same after down and up: exit $($r0.Code) and $($r.Code), containers $rd, $dns"
+  Row 'files.down-up' $(if (Ap-Fine $f) { 'PASS' } else { 'FAIL' }) "as soon as up returned: $f"
 
   $null = Ex 'gw' 'systemctl kill -s KILL sekimore-gw; sleep 3; systemctl start sekimore-gw' 40
   $s1 = Svm @('status')
@@ -170,19 +182,23 @@ try {
   Row 'rules.withdraw-failed' $(if ($ok) { 'PASS' } else { 'FAIL' }) "a withdrawal that does not reach the gateway: exit $($r.Code), $($r.Out); status: $($s1.Out); up closes: exit $($u.Code), $t, $dns2"
 
   # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
-  # so, and nothing goes to the forge. No token is anywhere here
-  $forge = "name: accept`nallow_domains: [$AllowHost, github.com, api.github.com]`nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}`nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}]}]`n"
+  # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
+  $forge = "name: accept`nallow_domains: [$AllowHost, github.com, api.github.com]`nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}`nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]`n"
   [IO.File]::WriteAllText($ApFile, $forge, $Utf8)
   $r = Svm @('approve', 'accept', '--file', $ApFile)
+  # --all before the approval: afterwards nothing differs, and nothing is listed
+  $all = Svm @('approve', 'accept', '--file', $ApFile, '--all')
   $r2 = Svm @('approve', 'accept', '--file', $ApFile, '--id', (Ap-Id $r.Out))
   $s1 = Svm @('status')
+  $ok = $r.Out -match 'opens on a forge, and can do harm:' -and $r.Out -match 'the credential goes to github\.com and api\.github\.com' -and $r.Out -match '\n  github\.com, 2 repositories, 2 rules:' -and $r.Out -match '\n    sekimore/sekimore-gw, sekimore/sekimore-vm\r?\n' -and $r.Out -match '\neach rule for a forge by itself: --all' -and $r.Out -match '\nopens \d+ .*; \d+ on a forge can do harm' -and $all.Out -match '\n  github\.com sekimore/sekimore-gw git-fetch  \(' -and $all.Out -match '\n  github\.com sekimore/sekimore-vm git-fetch  \('
+  Row 'rules.forge' $(if ($ok) { 'PASS' } else { 'FAIL' }) "rules for two repositories of a forge: $($r.Out)"
   for ($i = 1; $i -le 6; $i++) {
-    $g = (Ex 'zone' 'incus exec sandbox -- timeout 30 git -c http.sslVerify=false ls-remote https://github.com/sekimore/sekimore-vm.git 2>&1; echo "exit $?"' 60).Out
+    $g = (Ex 'zone' 'incus exec sandbox -- timeout 30 git ls-remote https://github.com/sekimore/sekimore-vm.git 2>&1; echo "exit $?"' 60).Out
     $l = (Ex 'gw' "journalctl -b --no-pager -o cat -u sekimore-gw | grep 'secret tenant=sandbox name=github' | tail -n 1" 20).Out
     if ($l -match 'on the host, run sekimore-vm login github') { break }
     Start-Sleep -Seconds 5
   }
-  $ok = $r2.Code -eq 0 -and $s1.Out -match 'secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' -and $g -match 'sekimore-gw: ' -and $g -match 'exit 128' -and $l -match 'on the host, run sekimore-vm login github'
+  $ok = $r2.Code -eq 0 -and $s1.Out -match 'secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' -and $g -match 'sekimore-gw: .*on the host, run sekimore-vm login github' -and $g -match 'exit 128' -and $l -match 'on the host, run sekimore-vm login github'
   Row 'secrets.not-signed-in' $(if ($ok) { 'PASS' } else { 'FAIL' }) "rules with a forge and a secret nobody signed in for: approve exits $($r2.Code); status: $($s1.Out); git in sandbox: $g; the gateway's log, attempt ${i}: $l"
 
   # over 200 KB: many commands of the control channel. The last line counts, so all of it got there
@@ -205,8 +221,50 @@ try {
   $dns = Ap-Net
   $ok = $r.Code -eq 0 -and $r.Out -match 'both zones are closed' -and $s1.Out -match 'rules  nothing approved$' -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns -eq $ApNone
   Row 'rules.withdraw' $(if ($ok) { 'PASS' } else { 'FAIL' }) "withdrawn: $($r.Out); the gateway: $t; status: $($s1.Out); $dns"
+  $f = Ap-Files
+  Row 'files.withdraw' $(if ($f -eq 'sandbox none, trusted none') { 'PASS' } else { 'FAIL' }) "after a withdrawal the containers have none and trust no gateway: $f"
+
+  # sandbox's own command for certificates does nothing and says that all is well: no success before the
+  # trust itself is right, also for the next command
+  $b = "$(Zn 'ca-breaks' 30)"
+  $r = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
+  $b += "$(Zn 'ca-mends' 30)"
+  $r2 = Svm @('up')
+  $f = Ap-Files
+  $b += "$(Zn 'ca-breaks' 30)"
+  $r3 = Svm @('approve', 'accept', '--withdraw')
+  $r4 = Svm @('up')
+  $b += "$(Zn 'ca-mends' 30)"
+  $r5 = Svm @('up')
+  $f2 = Ap-Files
+  $ok = $b -eq 'okokokok' -and $r.Code -eq 1 -and $r.Out -match 'sandbox: .*certificate is not in' -and $r2.Code -eq 0 -and (Ap-Fine $f)
+  $ok = $ok -and $r3.Code -eq 1 -and $r3.Out -match 'sandbox: .*certificate of before is still in' -and $r4.Code -eq 1 -and $r4.Out -match 'certificate of before is still in' -and $r5.Code -eq 0 -and $f2 -eq 'sandbox none, trusted none'
+  Row 'files.trust-is-seen' $(if ($ok) { 'PASS' } else { 'FAIL' }) "sandbox's update-ca-certificates does nothing: approved, exit $($r.Code): $($r.Out); mended, up: exit $($r2.Code), $f; again so, withdrawn: exit $($r3.Code): $($r3.Out); up: exit $($r4.Code); mended, up: exit $($r5.Code), $f2"
+
+  # withdrawn while nothing runs: the container still trusts the certificate from before, on its own disk
+  $r0 = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
+  $f0 = Ap-Files
+  $null = Svm @('down')
+  $r = Svm @('approve', 'accept', '--withdraw')
+  $r2 = Svm @('up')
+  $f = Ap-Files
+  $ok = $r0.Code -eq 0 -and (Ap-Fine $f0) -and $r.Code -eq 0 -and $r2.Code -eq 0 -and $f -eq 'sandbox none, trusted none'
+  Row 'files.withdraw-down' $(if ($ok) { 'PASS' } else { 'FAIL' }) "approved (exit $($r0.Code): $f0), down, withdrawn (exit $($r.Code): $($r.Out)), up (exit $($r2.Code)$(if ($r2.Code -ne 0) { ": $($r2.Out)" })): $f"
+
+  # closed zones are what the person chose: a start is no failure then, and an approval alone opens them
+  $r0 = Svm @('down')
+  $r = Svm @('up')
+  $r2 = Svm @('restart', 'gw')
+  $dns = Ap-Net
+  $r3 = Svm @('approve', 'accept', '--file', $ApFile, '--id', $id)
+  $want = Ap-Want 'yes' 'no' 'no' 'yes'
+  $dns2 = ''
+  for ($i = 0; $i -lt 20 -and $dns2 -ne $want; $i++) { if ($i) { Start-Sleep 1 }; $dns2 = Ap-Net }
+  $ok = $r0.Code -eq 0 -and $r.Code -eq 0 -and $r.Out -match 'rules  nothing approved' -and $r2.Code -eq 0 -and ($dns -replace ', wires .*') -eq ($ApNone -replace ', wires .*') -and $dns -match ', gw VM ok$' -and $r3.Code -eq 0 -and $dns2 -eq $want
+  Row 'rules.withdraw.start' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up with nothing approved: exit $($r0.Code) and $($r.Code), $($r.Out); restart gw: exit $($r2.Code), $($r2.Out); $dns; then approved, without another up: exit $($r3.Code), $dns2"
 } finally {
   $null = Ex 'gw' 'cd /run/sekimore-gw && [ ! -S api.sock.away ] || mv api.sock.away api.sock'
+  $null = Zn 'ca-mends' 30
   $null = Svm @('approve', '--withdraw')
   $own = Gw 'own-rules' 60
   # settings.toml stays until the end of the run: the daemon that runs now was started with it

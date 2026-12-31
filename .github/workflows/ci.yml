@@ -41,6 +41,14 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo test
         run: cargo test
+      # macOS and Windows have a second path for each folder; here it takes a mount
+      - name: cargo test, with a folder mounted twice
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -p "$RUNNER_TEMP/up/.one" "$RUNNER_TEMP/two"
+          sudo mount --bind "$RUNNER_TEMP/up/.one" "$RUNNER_TEMP/two"
+          export TMPDIR="$RUNNER_TEMP/up/.one" SVM_TEST_SECOND_PATH="$RUNNER_TEMP/up/.one:$RUNNER_TEMP/two"
+          cargo test -p sekimore-vm-sync -p sekimore-vm-service --lib -- path mount
       # `up` checks vfkit on macOS only
       - name: cargo test, with a vfkit build pinned
         if: matrix.os == 'macos-latest'

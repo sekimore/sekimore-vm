@@ -51,7 +51,7 @@ impl Api for Vm {
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn down(&self) -> Result<Status, ApiError> {
@@ -119,7 +119,8 @@ impl Home {
                 &Config {
                     incus: incus.clone(),
                     control: "/nonexistent".into(),
-                    env: env.clone(),
+                    files: env.clone(),
+                    hook: "/nonexistent".into(),
                     sync: Vec::new(),
                     signing: None,
                     api: None,
@@ -308,6 +309,67 @@ fn exec_on_a_terminal_is_cleaned_and_raw_is_not() {
     // a pipe gets the bytes
     let o = h.run(&[&["exec", "sandbox", "--"][..], &cmd].concat(), b"");
     assert_eq!(o.stdout, b"A\x1b]52;c;aGk=\x07\x1b[2JB\n");
+}
+
+#[test]
+fn exec_of_a_bare_shell_on_a_terminal_names_shell() {
+    const HINT: &str = "no terminal in exec: for a shell use sekimore-vm shell sandbox";
+    let h = Home::agent("bare");
+    // said before anything is typed, once; and the shell runs
+    let mut t = Terminal::start(&h.0, &["exec", "sandbox", "--", "sh", "-l"]);
+    t.see(&format!("{HINT}\r\n"), 15).unwrap();
+    t.send("echo ran-$((40+2)); exit 3\n");
+    t.see("ran-42", 15).unwrap();
+    assert_eq!(t.exit_code(10), Some(3));
+    assert_eq!(t.seen().matches("no terminal").count(), 1, "{}", t.seen());
+    // root's
+    let mut t = Terminal::start(&h.0, &["exec", "sandbox", "--root", "/no/such/zsh"]);
+    t.see(&format!("{HINT} --root\r\n"), 15).unwrap();
+    assert_eq!(t.exit_code(10), Some(127));
+    // a shell with something to run
+    let mut t = Terminal::start(&h.0, &["exec", "sandbox", "--", "bash", "-c", "echo end"]);
+    assert_eq!(t.exit_code(10), Some(0));
+    t.see("end\r\n", 15).unwrap();
+    assert!(!t.seen().contains("no terminal"), "{}", t.seen());
+    // stdin or stdout is no terminal
+    for a in [&["bash"][..], &["bash", "-s"]] {
+        let o = h.run(&[&["exec", "sandbox", "--"][..], a].concat(), b"echo piped");
+        assert_eq!(
+            (text(&o.stdout), text(&o.stderr)),
+            ("piped\n".into(), "".into())
+        );
+    }
+    // the other end of a terminal is one too
+    let terminal = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .unwrap();
+    let exec = || h.cli(&["exec", "sandbox", "--", "/no/such/bash"]);
+    let o = exec()
+        .stdin(terminal.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127));
+    assert!(
+        !text(&o.stderr).contains("no terminal"),
+        "{}",
+        text(&o.stderr)
+    );
+    let o = exec()
+        .stdin(Stdio::null())
+        .stdout(terminal)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127));
+    assert!(
+        !text(&o.stderr).contains("no terminal"),
+        "{}",
+        text(&o.stderr)
+    );
 }
 
 /// Sends `answer` once the request is there, then goes.
@@ -506,7 +568,8 @@ fn the_agent_passes_the_control_channel_on() {
     let cfg = Config {
         incus: "incus".into(),
         control: Path::new(&control).into(),
-        env: "/nonexistent".into(),
+        files: "/nonexistent".into(),
+        hook: "/nonexistent".into(),
         sync: Vec::new(),
         signing: None,
         api: None,

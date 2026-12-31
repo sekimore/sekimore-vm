@@ -19,6 +19,9 @@
 #     any image; used from the next start, ct-start.sh) has them again
 #   - a container made from another Linux gets an init and docker of ours from the app layer
 #     (layer.sh next to this, with its files in layer/), mounted at /opt/sekimore: ro,nosuid,nodev
+#   - the files of its gateway (certificate, git settings, the program sekimore), the same way at
+#     /opt/sekimore/gateway: a folder of the VM's memory, one for each container, which the guest agent
+#     fills when the host hands them over; gateway-in.sh has the container use them
 #   - no device of this VM: a container's cgroup may open the standard ones only (raw.lxc), whatever node
 #     gets into its root or a mount; without that limit it does not start (wire-ct.sh)
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
@@ -113,7 +116,13 @@ for c in $CONTAINERS; do
 done
 t_incus=$(date +%s)
 
-# the containers' image: Debian with systemd, docker, git, openssh-client (git signs with its
+# Compose and buildx for the containers' image and for the app layer
+plugins=/var/tmp/sekivm-plugins
+rm -rf "${plugins:?}"
+o=$(bash "$(dirname "$0")/layer/plugins.sh" "$plugins" 2>&1) || fail "Compose and buildx: $(echo "$o" | tail -n 1 | cut -c1-250)"
+
+# the containers' image: Debian with systemd, docker with those two (in the last folder it looks in, where
+# Debian's packages of them would go too), git, openssh-client (git signs with its
 # ssh-keygen), python3 and busybox-static (the rows' probes and nested container), sshd (never
 # listening: sekimore-vm ssh-proxy starts one per connection, with a host key of its own; no ban on
 # logins while the container starts, so that an editor is back at once), built here from Debian's
@@ -148,10 +157,11 @@ END { if (bad) exit 1; printf "%s", out }' "$f" || no "a line that is not for it
 EOF
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 mmdebstrap --variant=minbase \
-  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,openssh-client,docker.io,docker-cli,docker-buildx,apparmor,python3,busybox-static,openssh-server \
+  --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,openssh-client,docker.io,docker-cli,apparmor,python3,busybox-static,openssh-server \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
+  --customize-hook='mkdir -p "$1/usr/libexec/docker/cli-plugins" && cp '"$plugins"'/docker-buildx '"$plugins"'/docker-compose "$1/usr/libexec/docker/cli-plugins/" && cp -r '"$plugins"'/doc/. "$1/usr/share/doc/"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
   --customize-hook="install -D -m 0755 '$img/gateway-env' \"\$1/etc/systemd/system-environment-generators/50-sekimore-gateway\"" \
   --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; mkdir -p "$1/etc/systemd/system-generators"; ln -s /dev/null "$1/etc/systemd/system-generators/systemd-ssh-generator"; ln -s /dev/null "$1/etc/tmpfiles.d/systemd-nologin.conf"; rm -f "$1"/etc/ssh/ssh_host_*' \
@@ -169,8 +179,9 @@ incus image import "$img/meta.tar.gz" "$img/rootfs.tar" --alias "$IMG" >/dev/nul
 rm -rf "$img"
 t_image=$(date +%s)
 
-layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
+layer=$(bash "$(dirname "$0")/layer.sh" "$(dirname "$0")/layer" /opt/sekimore "$plugins" 2>/tmp/sekivm-layer.err) || { cat /tmp/sekivm-layer.err; fail "the app layer: $(tail -n 1 /tmp/sekivm-layer.err | cut -c1-200)"; }
 log "$layer"
+rm -rf "${plugins:?}"
 # the containers get it from /srv/layer, whose options they keep: Incus takes no nodev for a folder, and a
 # device file on the VM's disk would open in them. Not mounted, it is empty and such a container does not start
 mkdir -p /srv/layer
@@ -221,6 +232,90 @@ systemctl enable --now srv-work.mount >/dev/null 2>&1 || fail "srv-work.mount: $
 case ,$(findmnt -no OPTIONS /srv/work), in *,nosuid,*nodev,*|*,nodev,*nosuid,*) ;; *) fail "/srv/work is not nosuid,nodev: $(findmnt -no OPTIONS /srv/work)" ;; esac
 rmdir /srv/work/lost+found 2>/dev/null
 chown 1000:1000 /srv/work
+
+# the gateway's files. In memory, so that a boot begins without old ones; a filesystem of its own, as
+# /run is noexec and one of the files is a program. Room for two sets of 16 MiB for each container
+cat > /etc/systemd/system/run-sekivm-gateway.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the gateway's files for the containers (their /opt/sekimore/gateway)
+Before=incus.service sekivm-agent.service
+
+[Mount]
+What=tmpfs
+Where=/run/sekivm/gateway
+Type=tmpfs
+Options=nosuid,nodev,mode=0755,size=72m
+
+[Install]
+WantedBy=local-fs.target
+EOF
+# and the same again, read-only: what the containers get. Not by readonly=true: Incus then mounts it
+# without nosuid and nodev
+cat > /etc/systemd/system/run-sekivm-given.mount <<'EOF'
+[Unit]
+Description=sekimore-vm: the gateway's files as the containers get them, read-only
+RequiresMountsFor=/run/sekivm/gateway
+Before=incus.service sekivm-agent.service
+
+[Mount]
+What=/run/sekivm/gateway
+Where=/run/sekivm/given
+Type=none
+Options=bind,ro,nosuid,nodev
+
+[Install]
+WantedBy=local-fs.target
+EOF
+systemctl daemon-reload
+for m in gateway given; do
+  systemctl enable --now "run-sekivm-$m.mount" >/dev/null 2>&1 || fail "run-sekivm-$m.mount: $(systemctl status "run-sekivm-$m.mount" --no-pager 2>&1 | tail -n 2 | tr '\n' ' ')"
+done
+o=,$(findmnt -no OPTIONS /run/sekivm/given),
+for m in ro nosuid nodev; do case $o in *",$m,"*) ;; *) fail "/run/sekivm/given is not $m: $o" ;; esac; done
+cat > /usr/local/lib/sekivm/gateway-in.sh <<'EOF'
+#!/bin/bash
+# gateway-in.sh <container>: has the container use what is in its /opt/sekimore/gateway now: the
+# certificate is trusted (ca.sh of the app layer, which also takes the one before out), git reads
+# its settings, and sekimore is a command. The guest agent runs it after each new set, ct-start.sh for
+# a container that was made since. Nothing to do for one that is stopped.
+# It runs programs of the container, as the container's root: whoever calls it sets it a time.
+c=$1
+is=$(timeout 20 incus list "^$c\$" -c s -f csv </dev/null 2>/dev/null) || { echo "Incus does not say whether it runs"; exit 1; }
+case $is in RUNNING) ;; STOPPED) exit 0 ;; *) echo "it is ${is:-not there}"; exit 1 ;; esac
+if incus config device get "$c" app source </dev/null >/dev/null 2>&1; then sh='/opt/sekimore/libexec/busybox sh'; else sh=sh; fi
+# shellcheck disable=SC2016 # expanded in the container
+in='
+g=/opt/sekimore/gateway to=/usr/local/bin/sekimore
+bb=/opt/sekimore/libexec/busybox; [ -x $bb ] || bb=busybox
+# its start makes /run new, and in one with the app layer trusts the certificate too
+if [ $bb = busybox ]; then systemctl is-system-running --wait >/dev/null 2>&1
+else n=0; until [ -e /run/sekimore/ca.crt ] || [ $n -ge 30 ]; do n=$((n + 1)); $bb sleep 1; done; fi
+r=0
+$bb sh -c "$1" ca.sh || { echo "the certificates it trusts are not as they should be"; r=1; }
+# git passes over a file that is not there, so the line can stay
+if command -v git >/dev/null; then
+  git config --system --get-all include.path 2>/dev/null | $bb grep -qxF $g/gitconfig || git config --system --add include.path $g/gitconfig
+else
+  $bb grep -qsF $g/gitconfig /etc/gitconfig || printf "[include]\n\tpath = %s\n" $g/gitconfig >> /etc/gitconfig
+fi || { echo "git does not have its settings"; r=1; }
+# what somebody had there is kept beside it, and comes back
+is=$($bb readlink $to)
+there() { [ -e $1 ] || [ -L $1 ]; }
+if [ -e $g/sekimore ]; then
+  [ "$is" = $g/sekimore ] || { $bb mkdir -p ${to%/*} && { ! there $to || { ! there $to.own && $bb mv $to $to.own; }; } && $bb ln -s $g/sekimore $to; }
+else
+  # in one step, so that it is not lost on the way. The second for a folder, which cannot take the place of a link
+  if [ "$is" = $g/sekimore ] || ! there $to; then
+    if there $to.own; then $bb mv $to.own $to 2>/dev/null || { $bb rm -f $to && $bb mv $to.own $to; }; else $bb rm -f $to; fi
+  fi
+fi || { echo "$to is not the program of the gateway"; r=1; }
+# services that start from now on get the variables of today (env, by a generator of the image)
+[ $bb != busybox ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }
+exit $r'
+# shellcheck disable=SC2086 # $sh is one word or two
+exec incus exec "$c" --cwd / -- $sh -c "$in" gateway-in "$(cat /opt/sekimore/ca.sh)" </dev/null 2>&1
+EOF
+chmod 0755 /usr/local/lib/sekivm/gateway-in.sh
 
 printf 'RESERVE_MIB=%s\nSPARE_MIB=%s\nWORK_MIB=%s\n' "$RESERVE_MIB" "$SPARE_MIB" "$WORK_MIB" > /etc/sekivm/disk.env
 cat > /usr/local/lib/sekivm/disk-room.sh <<'EOF'
@@ -555,6 +650,8 @@ if [ -n "$layer" ]; then
   quiet incus config device add "$new" app disk source=/srv/layer path=/opt/sekimore
   init='lxc.init.cmd = /opt/sekimore/init'
 fi
+mkdir -p "/run/sekivm/gateway/$c"
+quiet incus config device add "$new" gateway disk source="/run/sekivm/given/$c" path=/opt/sekimore/gateway
 vols=$(incus storage volume list "$c" type=custom -c n -f csv </dev/null) || fail "Incus does not list the volumes of $c"
 for v in home:/home docker:/var/lib/docker; do
   if ! grep -qx "${v%%:*}" <<<"$vols"; then
@@ -607,6 +704,7 @@ on_trial() { has "$c-old" && ! good; }
 drop_old() { run incus delete -f "$c-old" || echo "$c-old is not deleted: $say" >&2; look; }
 mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock 9
+mkdir -p "/run/sekivm/gateway/$c"
 look
 # homes: what the image has in /home and the volume has not. Only here, where no container uses the
 # volume: a link put there meanwhile would lead this copy out of it. What does not work leaves that home
@@ -636,12 +734,19 @@ up() {
   fi
   good || run incus config set "$c" user.sekivm.good=true || { say="it is not marked good: $say"; return 1; }
 }
+# a container made since the gateway's files came does not use them yet. After a boot there are none
+# until the host hands them over
+files_in() {
+  [ -L "/run/sekivm/gateway/$c/.now" ] || return 0
+  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || echo "$c runs, but not with its gateway's files: ${say:-not done after 90 s}" >&2
+}
 next() { has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; }
 # settle: starts <container> and checks it; one on trial that fails gives way to the one before
 settle() {
   local trial='' why
   ! on_trial || trial=1
   if up; then
+    files_in
     if [ -n "$trial" ]; then drop_old; echo "$c is the new one"; else echo "$c runs"; fi
     return 0
   fi
@@ -652,6 +757,7 @@ settle() {
   { run incus delete -f "$c" && run incus rename "$c-old" "$c"; } || fail "the new $c does not start ($why), and the one before is not back: $say"
   look
   up || fail "the new $c does not start ($why), nor does the one before: $say"
+  files_in
   echo "ERROR: the new $c does not start, the one before runs again: $why" >&2
   return 3
 }
