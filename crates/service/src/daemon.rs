@@ -46,6 +46,9 @@ pub fn run(paths: Paths) -> io::Result<()> {
             "another daemon runs for this user",
         ));
     }
+    if let Err(e) = sys::more_open_files() {
+        eprintln!("sekimore-vm daemon: the limit of open files stays: {e}");
+    }
     sys::join_kill_on_close_job().map_err(|e| ctx("job object", e))?;
     let api = paths.api_socket();
     // left by a daemon that was killed: the lock above says none runs now
