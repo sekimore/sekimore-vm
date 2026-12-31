@@ -27,6 +27,8 @@ struct World {
     checks: Vec<Value>,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
+    /// It does not say what it has once so many rules were put in force.
+    silent_after: Option<usize>,
     /// What `up` answers of the containers.
     not_ready: Vec<String>,
     /// The key the gateway takes from the settings with the next rules, for the sandbox.
@@ -61,6 +63,9 @@ impl World {
                 json!({"mode": if self.managed.is_some() { "managed" } else { "standalone" },
                        "approval_keys": self.managed}),
             ),
+            ("GET", ["tenants"]) if self.silent_after.is_some_and(|n| self.applied.len() >= n) => {
+                (500, json!({"error": "silent"}))
+            }
             ("GET", ["tenants"]) => (200, json!({"tenants": self.tenants, "leftovers": []})),
             ("POST", ["requests:check"]) => {
                 self.checks.push(body.clone());
@@ -173,6 +178,7 @@ impl Host {
             applied: vec![],
             checks: vec![],
             broken: None,
+            silent_after: None,
         }));
         let l = UnixListener::bind(dir.join("api/api.sock")).unwrap();
         let w = world.clone();
@@ -856,7 +862,30 @@ fn a_key_that_comes_or_changes_after_the_approval_is_told() {
     assert!(out.contains(&format!("; git_signing: key {A}\n")), "{out}");
     // nothing new, nothing told
     let (_, out, _) = h.run(&["up"]);
-    assert!(!out.contains("is now on"), "{out}");
+    assert!(!out.contains("signing with key"), "{out}");
+    // the gw VM started again: the same key is on, not a new one
+    h.world.lock().unwrap().tenants.clear();
+    let (_, out, _) = h.run(&["up"]);
+    assert!(
+        out.contains(&format!("signing with key {A} is on: ")),
+        "{out}"
+    );
+    // it took the rules, and then does not say what it has
+    let n = h.applied() + 2;
+    h.world.lock().unwrap().silent_after = Some(n);
+    let (_, out, _) = h.run(&["up"]);
+    assert!(
+        out.contains(&format!("cannot tell whether signing with key {A} is on: ")),
+        "{out}"
+    );
+    h.world.lock().unwrap().silent_after = None;
+    // off for a while: then the same key is news again
+    h.world.lock().unwrap().signing = None;
+    let (_, out, _) = h.run(&["up"]);
+    assert!(!out.contains("signing with key"), "{out}");
+    gateway_takes(A);
+    let (_, out, _) = h.run(&["up"]);
+    assert!(out.contains(&on), "{out}");
 
     settings(B);
     let out = status();
