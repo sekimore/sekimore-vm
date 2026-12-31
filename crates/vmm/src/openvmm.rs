@@ -192,26 +192,9 @@ impl Vmm for OpenVmm {
             .stdout(out)
             .stderr(err);
         no_window(&mut cmd);
-        let mut child = cmd
-            .spawn()
+        let p = OpenVmmProcess::spawn(&mut cmd, direct)
             .map_err(|e| VmmError::Io(verified.path.clone(), e))?;
-        let stdin = child.stdin.take();
-        // openvmm runs the VM in a worker child: a job of its own lets kill() take the whole tree.
-        // Without one only openvmm.exe would die while the daemon lives on.
-        let tree = match tree::Tree::of(&child) {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(VmmError::Io(verified.path.clone(), e));
-            }
-        };
-        Ok(Box::new(OpenVmmProcess {
-            child,
-            stdin,
-            tree,
-            direct,
-        }))
+        Ok(Box::new(p))
     }
 }
 
@@ -233,6 +216,29 @@ struct OpenVmmProcess {
     tree: tree::Tree,
     /// The kernel and initrd it booted, held against replacement.
     direct: Option<Direct>,
+}
+
+impl OpenVmmProcess {
+    fn spawn(cmd: &mut Command, direct: Option<Direct>) -> io::Result<OpenVmmProcess> {
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
+        // openvmm runs the VM in a worker child: a job of its own lets kill() take the whole tree.
+        // Without one only openvmm.exe would die while the daemon lives on.
+        let tree = match tree::Tree::of(&child) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        Ok(OpenVmmProcess {
+            child,
+            stdin,
+            tree,
+            direct,
+        })
+    }
 }
 
 impl VmProcess for OpenVmmProcess {
@@ -430,5 +436,107 @@ mod tests {
         let mut s = spec();
         s.disks.clear();
         assert!(matches!(args(&s, None), Err(VmmError::Spec(_))));
+    }
+}
+
+/// The end of a tree of processes, with this test program as the stand-in for openvmm.exe and its
+/// worker: the parent ends at once, the child holds the VM's disk for some seconds more.
+#[cfg(all(test, windows))]
+mod tree_tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    const ROLE: &str = "SEKIMORE_VM_TEST_TREE";
+
+    fn me(role: &str) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "openvmm::tree_tests::stand_in"])
+            .env(ROLE, role)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    }
+
+    /// Not a test by itself. `<parent|child> <seconds> <disk>`
+    #[test]
+    fn stand_in() {
+        let Ok(role) = std::env::var(ROLE) else {
+            return;
+        };
+        let w: Vec<&str> = role.splitn(3, ' ').collect();
+        let (secs, disk) = (w[1].parse().unwrap(), Path::new(w[2]));
+        let held = disk.with_extension("held");
+        if w[0] == "child" {
+            let _f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(disk)
+                .unwrap();
+            std::fs::write(held, b"").unwrap();
+            std::thread::sleep(Duration::from_secs(secs));
+            return;
+        }
+        me(&format!("child {secs} {}", disk.display()))
+            .spawn()
+            .unwrap();
+        while !held.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn free(disk: &Path) -> bool {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(disk)
+            .is_ok()
+    }
+
+    /// The tree, once openvmm.exe itself has ended and only the worker is left.
+    fn left_worker(name: &str, secs: u32) -> (OpenVmmProcess, PathBuf) {
+        let d = std::env::temp_dir().join(format!("svm-tree-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let disk = d.join("disk.raw");
+        std::fs::write(&disk, b"disk").unwrap();
+        let mut p =
+            OpenVmmProcess::spawn(&mut me(&format!("parent {secs} {}", disk.display())), None)
+                .unwrap();
+        assert!(p.child.wait().unwrap().success());
+        assert!(!free(&disk), "the stand-in's worker does not hold the disk");
+        (p, disk)
+    }
+
+    #[test]
+    fn a_vm_has_ended_only_when_its_worker_has() {
+        let (mut p, disk) = left_worker("waits", 3);
+        let t = Instant::now();
+        let code = loop {
+            if let Some(c) = p.try_wait().unwrap() {
+                break c;
+            }
+            assert!(t.elapsed() < Duration::from_secs(15), "never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(code, 0);
+        assert!(free(&disk), "said to have ended, and the disk is in use");
+        drop(p);
+        std::fs::remove_dir_all(disk.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn kill_returns_when_the_worker_is_gone_too() {
+        for i in 0..5 {
+            let (mut p, disk) = left_worker(&format!("kill{i}"), 60);
+            let t = Instant::now();
+            p.kill().unwrap();
+            assert!(free(&disk), "killed, and the disk is in use");
+            assert!(t.elapsed() < Duration::from_secs(10));
+            drop(p);
+            std::fs::remove_dir_all(disk.parent().unwrap()).unwrap();
+        }
     }
 }
