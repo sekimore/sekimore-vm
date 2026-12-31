@@ -15,6 +15,7 @@ sekimore-vm-approve = { path = "crates/approve" }
 sekimore-vm-cable = { path = "crates/cable" }
 sekimore-vm-guest-agent = { path = "crates/guest-agent" }
 sekimore-vm-proto = { path = "crates/proto" }
+sekimore-vm-sync = { path = "crates/sync" }
 sekimore-vm-service = { path = "crates/service" }
 sekimore-vm-vmm = { path = "crates/vmm" }
 # the same filter as in the gateway, from the same source: move both together

@@ -2,8 +2,9 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, PATH_DOWN, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_READY,
-    PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP, PATH_WIRES,
+    ErrorBody, PATH_DOWN, PATH_FOLDERS, PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS,
+    PATH_LOGOUT, PATH_READY, PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
+    PATH_WIRES,
 };
 use serde::Serialize;
 
@@ -46,6 +47,8 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         | PATH_READY
         | PATH_WIRES
         | PATH_DOWN
+        | PATH_FOLDERS
+        | PATH_FOLDER_ANSWER
         | PATH_RESTART_GW
         | PATH_GATEWAY
         | PATH_GATEWAY_KEYS
@@ -62,6 +65,8 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         PATH_READY => answer(Ok(api.ready())),
         PATH_WIRES => answer(Ok(api.wires())),
         PATH_RESTART_GW => answer(api.restart("gw")),
+        PATH_FOLDERS => answer(api.folders()),
+        PATH_FOLDER_ANSWER => with_body(body, |a| api.answer_folder(&a)),
         PATH_GATEWAY => with_body(body, |c| api.gateway(&c)),
         PATH_GATEWAY_KEYS => with_body(body, |k| api.gateway_keys(&k)),
         PATH_SECRETS_APPROVED => with_body(body, |a| {
@@ -104,6 +109,7 @@ mod tests {
                 console: String::new(),
             }],
             wires: vec![],
+            folders: vec![],
             sizes: None,
             notes: vec![],
             not_ready: vec![],

@@ -40,6 +40,7 @@ impl Api for Vm {
             sizes: None,
             notes: vec![],
             not_ready: vec![],
+            folders: vec![],
         }
     }
     fn secrets(&self) -> Option<&Secrets> {
@@ -60,6 +61,7 @@ impl Api for Vm {
             incus: "incus".into(),
             control: "/nonexistent".into(),
             env: "/nonexistent".into(),
+            sync: Vec::new(),
             signing: None,
             api: Some(self.0.clone()),
         };
