@@ -19,6 +19,31 @@ pub fn exec_zone(path: &str) -> Option<&str> {
         .filter(|z| !z.contains('/'))
 }
 
+/// A build of a zone's next container: `POST /v1/zones/{zone}/build` with a [`BuildRequest`], answered
+/// as an exec request is. The client's stdin records are the Dockerfile, the bytes the runtime builds
+/// from; the outputs are the build's progress, always cleaned. A connection that ends cancels it.
+pub fn build_path(zone: &str) -> String {
+    format!("/v1/zones/{zone}/build")
+}
+
+/// The zone of a build path, as [`exec_zone`].
+pub fn build_zone(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/zones/")?
+        .strip_suffix("/build")
+        .filter(|z| !z.contains('/'))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildRequest {
+    /// `NAME=value` each.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Builds nothing: what the last build, or the one that runs, has printed.
+    #[serde(default)]
+    pub log: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecRequest {
@@ -68,6 +93,9 @@ mod tests {
         ] {
             assert_eq!(exec_zone(p), None, "{p}");
         }
+        assert_eq!(build_zone(&build_path("sandbox")), Some("sandbox"));
+        assert_eq!(build_zone(&exec_path("sandbox")), None);
+        assert_eq!(exec_zone(&build_path("sandbox")), None);
     }
 
     #[test]

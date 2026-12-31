@@ -35,8 +35,12 @@ impl Out {
 }
 
 fn exec(args: &[&str], stdin: &[u8]) -> Out {
+    client("exec", args, stdin)
+}
+
+fn client(command: &str, args: &[&str], stdin: &[u8]) -> Out {
     let mut c = Command::new(program())
-        .arg("exec")
+        .arg(command)
         .args(args)
         .env("SVM_CANARY", "from-the-host")
         .stdin(Stdio::piped())
@@ -584,6 +588,195 @@ fn ssh_refused(home: &std::path::Path) -> Result<String, String> {
     )
 }
 
+/// An image of sandbox's own busybox, so that a build needs nothing from outside.
+const BASE: &str = r#"d=$(mktemp -d); mkdir -p "$d/bin" "$d/etc" "$d/tmp"; cp "$(command -v busybox)" "$d/bin/busybox"
+for a in sh cat id sleep mkdir chown; do ln -s busybox "$d/bin/$a"; done
+tar -C "$d" -c . | docker import - svm-build-base; rm -r "${d:?}""#;
+
+/// When sandbox's init started: another one after a restart.
+fn init_of_sandbox() -> String {
+    let o = exec(&["sandbox", "--", "cat", "/proc/1/stat"], b"").text();
+    let after_name = o.rsplit(')').next().unwrap_or_default();
+    after_name
+        .split_whitespace()
+        .nth(19)
+        .unwrap_or("none")
+        .into()
+}
+
+fn build(file: &str, more: &[&str]) -> Out {
+    let args = [&["sandbox", "--file", "-"][..], more].concat();
+    client("build", &args, file.as_bytes())
+}
+
+/// A failed build and one whose client is killed: sandbox runs on as it was.
+fn build_ends_early() -> [Result<String, String>; 2] {
+    let base = exec(&["sandbox", "--", "sh", "-ec", BASE], b"");
+    let before = init_of_sandbox();
+    let o = build(
+        "FROM svm-build-base\nRUN echo this-step-fails; exit 7\n",
+        &[],
+    );
+    let log = client("build", &["sandbox", "--log"], b"").text();
+    let after = init_of_sandbox();
+    let fails = check(
+        o.code == Some(1)
+            && o.err.contains("[2/2] RUN echo this-step-fails")
+            && o.err.contains("the sandbox in use stays as it is")
+            && log.contains("this-step-fails")
+            && before != "none"
+            && before == after,
+        format!(
+            "the step is named: exit {:?}, {:?}; sandbox's init {before} -> {after}; its base {:?}",
+            o.code, o.err, base.err
+        ),
+    );
+    let mut c = Command::new(program())
+        .args(["build", "sandbox", "--file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let file = b"FROM svm-build-base\nRUN sleep 4276\n";
+    c.stdin.take().unwrap().write_all(file).unwrap();
+    let ran = until(60, || running("sandbox", "sleep 4276") > 0);
+    let _ = c.kill();
+    let _ = c.wait();
+    let mut last = String::new();
+    let told = until(60, || {
+        let log = client("build", &["sandbox", "--log"], b"").text();
+        last = log.lines().last().unwrap_or_default().into();
+        last.contains("cancelled after")
+    });
+    let gone = until(20, || running("sandbox", "sleep 4276") == 0);
+    let after = init_of_sandbox();
+    let cancelled = check(
+        ran && told && gone && before == after,
+        format!("the client killed: the step ran {ran}, ended {gone}; the log ends with {last:?}; sandbox's init {before} -> {after}"),
+    );
+    [fails, cancelled]
+}
+
+const DOCKERFILE: &str = "FROM svm-build-base
+ARG GREETING
+RUN mkdir -p /home/tester && echo \"tester:x:1234:1235::/home/tester:/bin/sh\" > /etc/passwd
+RUN echo \"$GREETING\" > /home/tester/greeting && chown -R 1234:1235 /home/tester
+ENV COLOUR=\"dark blue\" PATH=\"/opt/svm-tool/bin:/usr/bin:/bin\"
+USER tester
+";
+/// The image's own directory on the PATH of [`DOCKERFILE`].
+const TOOL_DIR: &str = "/opt/svm-tool/bin";
+
+/// The first half of `enter.build`, whose second is [`rebuilt`] after sandbox's restart.
+fn build_works() -> Result<String, String> {
+    let work = "echo kept > /work/svm-kept; echo kept > /home/dev/svm-kept";
+    let kept = exec(&["sandbox", "--", "sh", "-c", work], b"");
+    let o = build(DOCKERFILE, &["--build-arg", "GREETING=hello there"]);
+    let ok = kept.code == Some(0)
+        && o.code == Some(0)
+        && o.text().contains("RUN mkdir")
+        && o.err.contains("the new sandbox is ready")
+        && exec(&["sandbox", "--", "id", "-un"], b"").text() == "dev\n";
+    check(ok, format!("exit {:?}, {:?}", o.code, o.err))
+}
+
+/// `exec` and `shell` in the container that [`build_works`] built.
+#[test]
+#[ignore = "needs running VMs, and sandbox started again after a build"]
+fn rebuilt() {
+    let home = PathBuf::from(std::env::var_os("SEKIMORE_VM_HOME").expect("SEKIMORE_VM_HOME"));
+    println!();
+    row("build", in_the_built_one(&home));
+    if let Err(e) = ssh_set_up(&home, "") {
+        println!("ssh-config: {e}");
+    }
+    row("build.ssh", ssh_built(&home));
+    row("build.path", same_path(&home));
+    let _ = Command::new(program())
+        .args(["ssh-config", "--remove"])
+        .status();
+    let _ = std::fs::remove_file(own_config(&home));
+}
+
+/// ssh into the container that [`build_works`] built: the client says "dev", the session is the
+/// image's user with its home and ENV. That image has no glibc, which the script that starts sshd
+/// says on stderr.
+fn ssh_built(home: &std::path::Path) -> Result<String, String> {
+    let t = Instant::now();
+    let o = ssh(
+        home,
+        &[],
+        "sekimore-vm.sandbox",
+        "id -u; id -un; pwd; echo $HOME $COLOUR; cat ~/greeting /work/svm-kept; echo oops >&2; exit 7",
+    );
+    let s = t.elapsed().as_secs_f32();
+    let want = "1234\ntester\n/home/tester\n/home/tester dark blue\nhello there\nkept\n";
+    check(
+        o.text() == want && o.code == Some(7) && o.err.ends_with("oops\n"),
+        format!("without a question, {s:.1} s: {}", o.all()),
+    )
+}
+
+/// `exec`, `shell`, ssh and the login shell that VS Code asks for the environment see one PATH in
+/// that container: the image's, with its own directory on it.
+fn same_path(home: &std::path::Path) -> Result<String, String> {
+    let by_exec = exec(&["sandbox", "--", "sh", "-c", "echo \"$PATH\""], b"");
+    let path = by_exec.text().trim_end_matches('\n').to_owned();
+    let by_ssh = ssh(home, &[], "sekimore-vm.sandbox", "echo \"$PATH\"");
+    let by_login = ssh(
+        home,
+        &[],
+        "sekimore-vm.sandbox",
+        "\"$SHELL\" -lc 'echo \"$PATH\"'",
+    );
+    // compared in the shell: a long line comes back from a terminal broken, on Windows re-drawn
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send(&format!(
+        "case \"$PATH\" in '{path}') echo pa''th-same ;; *) echo pa''th-not-$((6*7)) ;; esac\r"
+    ));
+    let by_shell = match (t.see("path-same", 20), t.see("path-not-42", 0)) {
+        (Ok(()), _) => "the same".to_owned(),
+        (_, Ok(())) => "another".to_owned(),
+        (Err(e), _) => e,
+    };
+    t.send("exit\r");
+    check(
+        path.split(':').any(|d| d == TOOL_DIR)
+            && by_ssh.text() == by_exec.text()
+            && by_login.text() == by_exec.text()
+            && by_shell == "the same",
+        format!(
+            "exec: {}; ssh: {}; ssh, $SHELL -lc: {}; shell: {by_shell}",
+            by_exec.all(),
+            by_ssh.all(),
+            by_login.all()
+        ),
+    )
+}
+
+fn in_the_built_one(home: &std::path::Path) -> Result<String, String> {
+    let sh = "id -u; id -g; id -un; pwd; echo $HOME $COLOUR; cat ~/greeting /work/svm-kept /home/dev/svm-kept; echo mine > ~/new && cat ~/new";
+    let o = exec(&["sandbox", "--", "sh", "-c", sh], b"");
+    let want = "1234\n1235\ntester\n/work\n/home/tester dark blue\nhello there\nkept\nkept\nmine\n";
+    let root = exec(&["sandbox", "--root", "--", "id", "-u"], b"");
+    let mut t = Terminal::start(home, &["shell", "sandbox"]);
+    t.see("$ ", 30)?;
+    t.send("echo $((40+2)) $COLOUR\r");
+    t.see("42 dark blue", 20)?;
+    t.send("exit\r");
+    let code = t.exit_code(20);
+    check(
+        o.text() == want && root.text() == "0\n" && code == Some(0),
+        format!(
+            "exec: {}; as root: {}; shell ended with {code:?}",
+            o.all(),
+            root.all()
+        ),
+    )
+}
+
 /// For `enter.down`: Incus keeps the operation of such a session until the VM stops (Issue #128).
 #[test]
 #[ignore = "needs running VMs"]
@@ -643,5 +836,9 @@ fn rows() {
         "ROW enter.time INFO exec sandbox -- true: median {} ms of {ms:?}",
         ms[3]
     );
+    let [fails, cancelled] = build_ends_early();
+    row("build.fails", fails);
+    row("build.cancelled", cancelled);
+    row("build.made", build_works());
     println!("DONE");
 }

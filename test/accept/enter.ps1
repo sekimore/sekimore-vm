@@ -28,7 +28,7 @@ function Push-Agent([string]$sock) {
 # Enter-Rows: crates\cli\tests\live.rs runs the CLI under test against the running VMs, shell in a
 # pseudo console, and prints the rows
 function Enter-Rows {
-  $want = @('exec.sandbox', 'exec.trusted', 'exec.bytes', 'exec.arguments', 'exec.codes', 'exec.root', 'exec.killed', 'way-in', 'shell', 'shell.closed', 'shell.paste', 'ssh.sandbox', 'ssh.trusted', 'variables', 'ssh.editor', 'ssh.refused', 'ssh.plain', 'ssh.person', 'ssh.removed', 'time')
+  $want = @('exec.sandbox', 'exec.trusted', 'exec.bytes', 'exec.arguments', 'exec.codes', 'exec.root', 'exec.killed', 'way-in', 'shell', 'shell.closed', 'shell.paste', 'ssh.sandbox', 'ssh.trusted', 'variables', 'ssh.editor', 'ssh.refused', 'ssh.plain', 'ssh.person', 'ssh.removed', 'time', 'build.fails', 'build.cancelled', 'build.made', 'build', 'build.ssh', 'build.path')
   $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
   $o = 'no cargo.exe to build the test with'
   if ($cargo) {
@@ -40,9 +40,17 @@ function Enter-Rows {
     # No " in the command: Windows PowerShell 5.1 drops it from a program's arguments
     $env:SVM_GIT_SUM = "$((Ex 'zone' 'd=/run/sekivm/gateway; f=$d/sandbox.env; [ -e $f ] || { mkdir -p $d; echo R0lUX0NPTkZJR19QQVJBTUVURVJTPSd1c2VyLnN2bW9uZT1hIGInICd1c2VyLnN2bXR3bz0kKGlkKSAieCIgXCBgeWAgIycK | base64 -d > $f; touch /run/svm-env-of-test; }; sed -n s/^GIT_CONFIG_PARAMETERS=//p $f | tr -d ''\012'' | sha256sum | cut -c1-16').Out)".Trim()
     Push-Location $Repo
-    try { $r = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture', 'rows') } finally { Pop-Location; $env:SEKIMORE_VM_EXE = $null }
+    try {
+      $r = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture', 'rows')
+      # a build that waits is taken as the build says: at the next down and up. After it the image's own
+      # sandbox again, in the VM
+      $builtIn = 'incus stop sandbox --timeout 30; /usr/local/lib/sekivm/ct-start.sh sandbox'
+      $null = Svm @('down'); $upAgain = Svm @('up'); if ($upAgain.Code -eq 0) { $null = Zn 'ready' 110 }
+      $built = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture', 'rebuilt')
+      $null = Ex 'zone' "/usr/local/lib/sekivm/ct-make.sh sandbox sekivm-zone; $builtIn; for i in `$(seq 60); do incus exec sandbox -- docker info > /dev/null 2>&1 && break; sleep 2; done; incus exec sandbox -- rm -f /work/svm-kept /home/dev/svm-kept; incus exec sandbox -- docker image rm svm-build-base" 300
+    } finally { Pop-Location; $env:SEKIMORE_VM_EXE = $null }
     $null = Ex 'zone' '[ ! -e /run/svm-env-of-test ] || rm -f /run/sekivm/gateway/sandbox.env /run/svm-env-of-test'
-    $o = $r.Out
+    $o = "$($r.Out)`n$($built.Out)"
   }
   $seen = @()
   foreach ($l in ($o -split "`r?`n")) {

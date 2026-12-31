@@ -74,6 +74,7 @@ impl Api for Vm {
         let cfg = Config {
             incus: "incus".into(),
             control: "/nonexistent".into(),
+            build: "/nonexistent".into(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
             signing: None,
