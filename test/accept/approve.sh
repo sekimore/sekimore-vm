@@ -156,7 +156,7 @@ _n=$(ap_net); _s=$(svm status); _o=$(svm up); _c2=$?; _t=$(ap_tenants); _n2=$(ap
 row rules.withdraw-failed "$(verdict_of $?)" "a withdrawal that does not reach the gateway: exit $_c, $_r; status: $_s; up closes: exit $_c2, $_t, $_n2"
 
 # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
-# so, and nothing goes to the forge. No token is anywhere here
+# what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
 printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}]}]\n' "$ALLOW" > "$AP_FILE"
 _r=$(svm approve accept --file "$AP_FILE" </dev/null); _r2=$(svm approve accept --file "$AP_FILE" --id "$(ap_id "$_r")"); _c=$?; _s=$(svm status)
 for _i in 1 2 3 4 5 6; do
@@ -166,7 +166,7 @@ for _i in 1 2 3 4 5 6; do
   sleep 5
 done
 [ $_c = 0 ] && ap_has "$_s" '^secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' \
-  && ap_has "$_g" 'sekimore-gw: ' && ap_has "$_g" '^exit 128' && ap_has "$_l" 'on the host, run sekimore-vm login github'
+  && ap_has "$_g" 'sekimore-gw: .*on the host, run sekimore-vm login github' && ap_has "$_g" '^exit 128' && ap_has "$_l" 'on the host, run sekimore-vm login github'
 row secrets.not-signed-in "$(verdict_of $?)" "rules with a forge and a secret nobody signed in for: approve exits $_c; status: $_s; git in sandbox: $_g; the gateway's log, attempt $_i: $_l"
 
 # over 200 KB: many commands of the control channel. The last line counts, so all of it got there

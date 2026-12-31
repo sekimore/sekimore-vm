@@ -279,9 +279,9 @@ oauth_client_id = "..."
 scopes = ["repo", "project", "security_events"]    # the default
 ```
 
-- GitHub keeps a limited number of tokens for one user, app and set of scopes, and revokes the oldest.
-  Signing in on many machines, or with `gh` and the same scopes, can end an earlier token. An app of
-  your own has a count of its own.
+- GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token that was never used,
+  or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
+  same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
 
 For administrators:
 
