@@ -242,6 +242,7 @@ prov_step() {
     ok*) ;;
     FAIL*)
       row "$_vm.image" FAIL "${_secs}s: $_g"
+      prov_log "$_vm" >/dev/null
       notes "$_vm image log (tail):"; notes '```'; notes "$(prov_ex "$_vm" "tail -n 25 $(image_log "$_vm")" 10)"; notes '```'
       FAILED=$_vm; return ;;
     *) return ;;
@@ -542,6 +543,9 @@ enter_rows
 . "$HERE/sign.sh"
 
 deny_rows
+# the gw VM's connections leave as this Mac's own do (Issue #175); with a VPN: test/vpn
+_w=$("$PY" "$HERE/../vpn/way_out.py" --row "$ALLOW" 2>&1); [[ $_w == ok* ]]
+row gw.way-out "$(verdict_of $?)" "$_w"
 boot_rows
 
 # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ---------
