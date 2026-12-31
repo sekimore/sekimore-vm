@@ -373,6 +373,15 @@ fn another_home_does_not_take_the_persons_own_file() {
     let (code, out, _) = run(true, &["status"]);
     assert_eq!(code, 0);
     assert!(out.contains(&note), "{out}");
+    // with nothing set in this home, up refuses before it starts anything: the ceiling would be gone
+    run(true, &["config", "vm.cpus", "--unset"]);
+    let (code, out, err) = run(true, &["up"]);
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(
+        err.contains(&format!("{note}; the host config of this home is empty")),
+        "{err}"
+    );
+    assert!(!h.d.join("u/state/log/daemon.log").exists());
     assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
     assert!(!hostconfig::migrated(&own).exists());
 

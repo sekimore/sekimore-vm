@@ -72,7 +72,7 @@ sekimore-vm config --log                        # when each key changed; never a
 - `~/.config/sekimore-vm/config.toml` of an earlier version (`SEKIMORE_VM_CONFIG` for another file) is
   taken in by the first command, all of it or nothing, and renamed `config.toml.migrated`. A home named
   by `SEKIMORE_VM_HOME` takes it only when `SEKIMORE_VM_CONFIG` names it; else `status` says how to
-  load it. A line that is not right stops it and is named; put it right and run the command again. If
+  load it, and `up` refuses while nothing is set in that home. A line that is not right stops it and is named; put it right and run the command again. If
   both the file and keys set here are there, nothing starts until you take the file away.
 - A folder to sync that holds sekimore-vm's state, the approvals, the disks, your home or the settings of
   programs is refused when it is set, by any key.

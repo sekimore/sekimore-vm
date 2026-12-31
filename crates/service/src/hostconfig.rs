@@ -35,19 +35,19 @@ use crate::config::Paths;
 use crate::settings::line;
 use crate::vms::{self, VmsError};
 
-/// The host config's tables: the second step of the state file's schema.
+/// The host config's tables, added to the state file without a new schema ([`crate::vms`]).
 pub(crate) const TABLES: &str = "
-CREATE TABLE config (
+CREATE TABLE IF NOT EXISTS config (
     key TEXT PRIMARY KEY NOT NULL,
     value TEXT NOT NULL,
     changed INTEGER NOT NULL
 ) STRICT;
-CREATE TABLE config_log (
+CREATE TABLE IF NOT EXISTS config_log (
     at INTEGER NOT NULL,
     key TEXT NOT NULL,
     change TEXT NOT NULL CHECK (change IN ('set', 'unset', 'import', 'migrate'))
 ) STRICT;
-CREATE TABLE config_moved (
+CREATE TABLE IF NOT EXISTS config_moved (
     file TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     at INTEGER NOT NULL

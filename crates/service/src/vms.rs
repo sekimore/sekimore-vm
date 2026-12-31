@@ -30,11 +30,14 @@ use sekimore_vm_api::{CreateVm, Destroyed, VmState, ZoneVm, ZoneVms, DEFAULT_VM}
 use crate::config::Paths;
 use crate::sizes;
 
-/// The steps from one schema (`PRAGMA user_version`) to the next: the first makes the file's
-/// tables, each later one adds to them. A later version appends a step, never changes one.
-const STEPS: [&str; 2] = [TABLES, crate::hostconfig::TABLES];
-/// The schema this version makes, and the newest it reads.
-const SCHEMA: i64 = STEPS.len() as i64;
+/// The schema this version makes (`PRAGMA user_version`), and the newest it reads. It goes up only
+/// for a change that an older version would read wrong. Tables that are only added do not raise it:
+/// they go in [`ADDED`], and an older version, which knows nothing of them, still reads the file, so
+/// going back to it (docs: upgrade) keeps working.
+const SCHEMA: i64 = 1;
+/// Tables added after the first schema, each made where it is missing (`CREATE TABLE IF NOT
+/// EXISTS`) whenever the file is opened. A later version appends, never changes one.
+const ADDED: [&str; 1] = [crate::hostconfig::TABLES];
 /// Names nobody can create: the gw VM's and the default zone VM's.
 const RESERVED: [&str; 2] = ["gw", DEFAULT_VM];
 /// How long a write waits for another one (another CLI, the daemon) to end.
@@ -186,29 +189,30 @@ pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsE
             f.display()
         )));
     }
+    let mut c = c;
     if v < SCHEMA {
-        if !make && v == 0 {
+        if !make {
             // nothing was ever written: as no file
             return Ok(None);
         }
-        // an older schema is brought up to this one, also by a reader
-        let mut c = c;
         let t = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed(paths))?;
-        // another one may have done it while this one waited
+        // another one may have made it while this one waited
         let v: i64 = t
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(failed(paths))?;
         if v < SCHEMA {
-            for step in &STEPS[v as usize..] {
-                t.execute_batch(step).map_err(failed(paths))?;
-            }
+            t.execute_batch(TABLES).map_err(failed(paths))?;
             t.pragma_update(None, "user_version", SCHEMA)
                 .map_err(failed(paths))?;
         }
         t.commit().map_err(failed(paths))?;
-        return Ok(Some(c));
+    }
+    // a file of a version before them gets them, also from a reader; where they are this writes
+    // nothing
+    for added in ADDED {
+        c.execute_batch(added).map_err(failed(paths))?;
     }
     Ok(Some(c))
 }
@@ -710,10 +714,10 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    /// A file of the first schema, as the version before the host config made it: its VMs are
-    /// listed, also by a reader, and it gets the later tables.
+    /// A file as the version before the host config made it: its VMs are listed, also by a reader,
+    /// and it gets the added tables without a new schema, so that version still reads it.
     #[test]
-    fn an_older_schema_is_brought_up_to_this_one() {
+    fn a_file_of_before_gets_the_added_tables_and_keeps_its_schema() {
         let (_d, p) = home();
         let f = file(&p);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -731,7 +735,7 @@ mod tests {
         let v: i64 = c
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, SCHEMA);
+        assert_eq!(v, 1);
         let n: i64 = c
             .query_row("SELECT count(*) FROM config", [], |r| r.get(0))
             .unwrap();
