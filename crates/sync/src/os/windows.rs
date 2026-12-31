@@ -165,8 +165,8 @@ impl Dir {
 
     fn open_at(&self, name: &str, access: u32, disposition: u32, options: u32) -> io::Result<File> {
         let mut w = wide(name);
-        let bytes = u16::try_from(w.len() * 2)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename))?;
+        let bytes =
+            u16::try_from(w.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: every pointer is to a local that outlives the call; the handle is owned after it.
         unsafe {
             let us = UNICODE_STRING {
@@ -452,4 +452,19 @@ pub fn sync_file(f: &File) -> io::Result<()> {
 
 pub fn sync_disk(_: &File) -> io::Result<()> {
     Ok(())
+}
+
+/// Whether nobody else has it. Until the file is closed.
+#[allow(clippy::incompatible_msrv)] // the crate's older Rust version is Debian's, for the guest
+pub fn try_lock(f: &File) -> io::Result<bool> {
+    match f.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[allow(clippy::incompatible_msrv)] // as above
+pub fn unlock(f: &File) -> io::Result<()> {
+    f.unlock()
 }

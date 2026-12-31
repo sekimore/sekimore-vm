@@ -70,6 +70,8 @@ WA="python3 $GUEST/wire-attack.py"   # in the gw VM; the zone's side is zone.sh 
 . "$HERE/boot.sh"
 # shellcheck source=SCRIPTDIR/enter.sh
 . "$HERE/enter.sh"
+# shellcheck source=SCRIPTDIR/sync.sh
+. "$HERE/sync.sh"
 # shellcheck source=SCRIPTDIR/deny.sh
 . "$HERE/deny.sh"
 # shellcheck source=SCRIPTDIR/by-hand.sh
@@ -173,6 +175,7 @@ printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$GW_COMMIT" "$(pin_get 
 recipe() {
   _x="$(sha256 "$SPIKE/guest/provision.sh") $(sha256 "$REPO/image/$1/provision.sh") $(vm_wires "$1") mtu $WIRE_MTU disk $(vm_disk_gb "$1")"
   [ "$1" = gw ] && _x="$_x $(sha256 "$GW_YML") $(sha256 "$PIN_ENV") $(sha256 "$REPO/image/gw/boot.sh")"
+  [ "$1" = zone ] && _x="$_x $(sync_hash)"
   _x="$_x $(agent_hash)"
   echo "$_x"
 }
@@ -209,6 +212,7 @@ start_image() {
       push_file "$_s" "$PIN_ENV" $_dir/pin.env 0644
       push_file "$_s" "$REPO/image/gw/boot.sh" $_dir/boot.sh 0755
     fi
+    if [ "$1" = zone ]; then push_sync "$_s"; fi
     push_agent "$_s")
   [ -z "$_e" ] || { echo "$_e"; return; }
   _e=$(prov_ex "$1" "systemd-run --quiet --collect --unit=sekivm-image bash $_dir/provision.sh" 20) || echo "systemd-run: $_e"
@@ -532,6 +536,7 @@ zones_rows restarts "$ALLOW" 3600 work.size restart.sandbox restart.sandbox.othe
   restart.root-full restart.root-full.close-in-use restart.root-full.close-room
 
 enter_rows
+sync_rows
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
 # shellcheck source=SCRIPTDIR/kernel.sh
