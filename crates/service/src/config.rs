@@ -119,6 +119,8 @@ pub struct Paths {
     pub disks: PathBuf,
     pub approvals: PathBuf,
     pub settings: PathBuf,
+    /// The person's own folder.
+    pub user: Option<PathBuf>,
     /// `SEKIMORE_VM_CONFIG` names the settings: that file has to be there.
     pub settings_named: bool,
 }
@@ -148,14 +150,12 @@ impl Paths {
             }
         })?;
         let bin = home.join("bin");
+        let user = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
         let named = get("SEKIMORE_VM_CONFIG");
         let settings_named = named.is_some();
         let settings = named.unwrap_or_else(|| {
             get("XDG_CONFIG_HOME")
-                .or_else(|| {
-                    get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                        .map(|h| h.join(".config"))
-                })
+                .or_else(|| user.as_ref().map(|h| h.join(".config")))
                 .unwrap_or_else(|| home.clone())
                 .join("sekimore-vm")
                 .join("config.toml")
@@ -168,9 +168,66 @@ impl Paths {
             disks: get("SEKIMORE_VM_DISKS").unwrap_or_else(|| home.join("vm")),
             approvals: get("SEKIMORE_VM_APPROVALS").unwrap_or_else(|| home.join("approvals")),
             settings,
+            user,
             settings_named,
             home,
         })
+    }
+
+    /// Why `folder` cannot be shared with a zone, or None. What the zone writes would become what
+    /// this program, or another one of the person's, believes or runs. Links are followed, also
+    /// where a part of the path is not there yet; letter case does not count.
+    pub fn not_shareable(&self, folder: &Path) -> Option<String> {
+        let f = real(folder);
+        if self.user.as_ref().is_some_and(|u| within(&real(u), &f)) {
+            return Some("it is or contains your home folder".into());
+        }
+        for (what, d) in [
+            ("the folder of sekimore-vm", &self.home),
+            ("the approvals", &self.approvals),
+            ("the VMs' disks", &self.disks),
+        ] {
+            let d = real(d);
+            if within(&d, &f) {
+                return Some(format!("it is or contains {what}, {}", d.display()));
+            }
+            if within(&f, &d) {
+                return Some(format!("it is inside {what}, {}", d.display()));
+            }
+        }
+        for (what, p) in [
+            ("the settings", &self.settings),
+            ("the VMM", &self.openvmm),
+            ("the VMM", &self.vfkit),
+            ("the VMM", &self.firmware),
+            ("the VMM", &self.gvproxy),
+        ] {
+            let p = real(p);
+            if within(&p, &f) {
+                return Some(format!("it contains {what}, {}", p.display()));
+            }
+        }
+        if std::env::current_exe().is_ok_and(|p| within(&real(&p), &f)) {
+            return Some("it contains the sekimore-vm program".into());
+        }
+        // keys, and the settings of shells and other programs
+        let user = folded(&real(self.user.as_ref()?));
+        let top = folded(&f)
+            .strip_prefix(&user)
+            .ok()?
+            .iter()
+            .next()?
+            .to_owned();
+        let top = top.to_string_lossy();
+        if top.starts_with('.') || ["library", "appdata"].contains(&&*top) {
+            return Some("programs keep keys and settings there".into());
+        }
+        None
+    }
+
+    /// The sync's own files for one folder.
+    pub fn sync_dir(&self, project: &str, folder: &str) -> PathBuf {
+        self.home.join("sync").join(project).join(folder)
     }
 
     /// Without a settings file the defaults count and nothing is kept closed: fine for a person who
@@ -301,6 +358,32 @@ impl Paths {
     }
 }
 
+/// The path with its links followed; what is not there yet stays as it is written.
+fn real(p: &Path) -> PathBuf {
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
+    let mut rest = Vec::new();
+    let mut at = p.as_path();
+    loop {
+        if let Ok(r) = at.canonicalize() {
+            return rest.iter().rev().fold(r, |r, c| r.join(c));
+        }
+        let (Some(up), Some(name)) = (at.parent(), at.file_name()) else {
+            return p;
+        };
+        rest.push(name);
+        at = up;
+    }
+}
+
+fn folded(p: &Path) -> PathBuf {
+    sekimore_vm_sync::names::fold(&p.to_string_lossy()).into()
+}
+
+/// Whether `p` is `dir` or in it.
+fn within(p: &Path, dir: &Path) -> bool {
+    folded(p).starts_with(folded(dir))
+}
+
 /// `p` relative to `home` for display, when it is inside it.
 pub fn short(home: &Path, p: &Path) -> String {
     p.strip_prefix(home)
@@ -384,6 +467,87 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(p.settings, PathBuf::from("/c.toml"));
+    }
+
+    /// A person's home with everything where it is by default.
+    fn person() -> (sekimore_vm_sync::testdir::TestDir, Paths) {
+        let d = sekimore_vm_sync::testdir::TestDir::new();
+        let home = d.join("Home");
+        std::fs::create_dir_all(home.join("work/shop")).unwrap();
+        let state = home.join("state/sekimore-vm");
+        let (h, s) = (home.to_str().unwrap(), state.to_str().unwrap());
+        let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let p = paths(&[(user, h), ("SEKIMORE_VM_HOME", s)]).unwrap();
+        (d, p)
+    }
+
+    #[test]
+    fn folders_that_programs_believe_are_not_shared() {
+        let (d, p) = person();
+        let home = d.join("Home");
+        for (f, why) in [
+            ("", "home folder"),
+            ("..", "home folder"),
+            ("work/..", "home folder"),
+            ("state", "sekimore-vm"),
+            ("state/sekimore-vm", "sekimore-vm"),
+            ("state/sekimore-vm/approvals", "sekimore-vm"),
+            ("state/SEKIMORE-vm/new", "sekimore-vm"),
+            (".ssh", "keys"),
+            (".SSH/x", "keys"),
+            (".config/sekimore-vm", "settings"),
+            (".config/other", "keys"),
+            ("Library/LaunchAgents", "keys"),
+            ("AppData/Roaming/x", "keys"),
+        ] {
+            let r = p.not_shareable(&home.join(f));
+            assert!(r.as_ref().is_some_and(|r| r.contains(why)), "{f}: {r:?}");
+        }
+        for f in [
+            "work",
+            "work/shop",
+            "work/new/deep",
+            "work/.hidden",
+            "state2",
+        ] {
+            assert_eq!(p.not_shareable(&home.join(f)), None, "{f}");
+        }
+        assert_eq!(p.not_shareable(&d.join("elsewhere")), None);
+    }
+
+    #[test]
+    fn what_is_moved_elsewhere_is_not_shared_either() {
+        let (d, mut p) = person();
+        let shop = d.join("Home/work/shop");
+        for f in ["approvals", "disks", "settings", "openvmm"] {
+            let was = p.clone();
+            let there = shop.join("inner");
+            match f {
+                "approvals" => p.approvals = there,
+                "disks" => p.disks = there,
+                "settings" => p.settings = there.join("config.toml"),
+                _ => p.openvmm = there.join("openvmm"),
+            }
+            assert!(p.not_shareable(&shop).is_some(), "{f}");
+            p = was;
+        }
+        // settings next to the folder do no harm
+        p.settings = d.join("Home/work/config.toml");
+        assert_eq!(p.not_shareable(&shop), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_such_a_folder_is_one() {
+        use std::os::unix::fs::symlink;
+        let (d, p) = person();
+        let home = d.join("Home");
+        std::fs::create_dir_all(&p.approvals).unwrap();
+        symlink(&p.approvals, home.join("work/a")).unwrap();
+        symlink(&home, home.join("work/h")).unwrap();
+        for f in ["work/a", "work/a/not-yet", "work/h", "work/h/.ssh"] {
+            assert!(p.not_shareable(&home.join(f)).is_some(), "{f}");
+        }
     }
 
     #[test]
