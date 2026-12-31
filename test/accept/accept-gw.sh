@@ -646,8 +646,10 @@ row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; new 
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
 _n=$(echo $_b | wc -w | tr -d ' ')
+_dp=$(status_json | json_get "s['daemon']['pid']"); _vz=$(vz_pids "$DISKS")
 enter_open
-_r=$(svm down); _c=$?
+{ _r=$(svm down); _c=$?; _now=$(left_now "$_dp" $_b $_vz); }
+down_left_row "$_now" "$_vz"
 _l=$(wait_gone 30 $_b)
 # the daemon, two vfkit, gvproxy and their guards at least: fewer means the process match is broken
 [ $_c = 0 ] && [ -z "$_l" ] && [ "$_n" -ge 7 ]
