@@ -60,6 +60,7 @@ environment goes in except the terminal's kind.
     `/home`, `/work` and docker's images are kept, other changes in the old one are not.
   - `exec` and `shell` run as the image's USER there. ENTRYPOINT and CMD do not run.
   - `--file <Dockerfile>`, `--build-arg NAME=value`; `--log` shows the output of the last build again.
+  - The file is read only when it is a regular file: a link is not followed, nor is `.sekimore` a link.
 - The gateway may name variables for all programs of a zone. `exec`, `shell` and SSH set them when they start; a
   value of your own that is set later, in a profile or a shell, stays.
 - A command ends with its client: close the window and it is gone. What detached itself (`nohup`,

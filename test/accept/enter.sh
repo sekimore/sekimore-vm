@@ -32,8 +32,9 @@ enter_rows() {
     _sum=$(ex zone 'd=/run/sekivm/gateway; f=$d/sandbox.env; [ -e $f ] || { mkdir -p $d; echo R0lUX0NPTkZJR19QQVJBTUVURVJTPSd1c2VyLnN2bW9uZT1hIGInICd1c2VyLnN2bXR3bz0kKGlkKSAieCIgXCBgeWAgIycK | base64 -d > $f; touch /run/svm-env-of-test; }; sed -n "s/^GIT_CONFIG_PARAMETERS=//p" $f | tr -d "\n" | sha256sum | cut -c1-16')
     # a debug build: the daemon runs from target/release
     (cd "$REPO" && SEKIMORE_VM_EXE=$SVM SVM_VM_SEES=$_sees SVM_GIT_SUM=$_sum "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture rows) > "$_out" 2>&1
-    # what a down and an up do with a build that waits; and the image's own sandbox again after it
-    ex zone "$BUILT_IN" 180 > "$R/enter-build.txt"
+    # a build that waits is taken as the build says: at the next down and up. After it the image's own
+    # sandbox again, in the VM
+    { svm down; svm up && zn ready 110; } > "$R/enter-build.txt" 2>&1
     (cd "$REPO" && SEKIMORE_VM_EXE=$SVM "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture rebuilt) >> "$_out" 2>&1
     ex zone "$BUILT_OUT" 300 >> "$R/enter-build.txt"
     ex zone '[ ! -e /run/svm-env-of-test ] || rm -f /run/sekivm/gateway/sandbox.env /run/svm-env-of-test' > /dev/null

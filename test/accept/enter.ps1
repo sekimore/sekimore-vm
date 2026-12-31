@@ -42,9 +42,10 @@ function Enter-Rows {
     Push-Location $Repo
     try {
       $r = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture', 'rows')
-      # what a down and an up do with a build that waits; and the image's own sandbox again after it
+      # a build that waits is taken as the build says: at the next down and up. After it the image's own
+      # sandbox again, in the VM
       $builtIn = 'incus stop sandbox --timeout 30; /usr/local/lib/sekivm/ct-start.sh sandbox'
-      $null = Ex 'zone' $builtIn 180
+      $null = Svm @('down'); $upAgain = Svm @('up'); if ($upAgain.Code -eq 0) { $null = Zn 'ready' 110 }
       $built = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture', 'rebuilt')
       $null = Ex 'zone' "/usr/local/lib/sekivm/ct-make.sh sandbox sekivm-zone; $builtIn; for i in `$(seq 60); do incus exec sandbox -- docker info > /dev/null 2>&1 && break; sleep 2; done; incus exec sandbox -- rm -f /work/svm-kept /home/dev/svm-kept; incus exec sandbox -- docker image rm svm-build-base" 300
     } finally { Pop-Location; $env:SEKIMORE_VM_EXE = $null }

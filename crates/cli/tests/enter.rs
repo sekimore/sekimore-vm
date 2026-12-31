@@ -736,7 +736,9 @@ fn a_build_gets_the_files_bytes_and_shows_its_progress() {
     assert_eq!(o.status.code(), Some(1), "{err}");
     assert!(err.contains("ERROR: step [2/3] RUN false") && !err.contains("the new sandbox"));
     assert!(
-        err.ends_with("sekimore-vm: sandbox stays as it is\n"),
+        err.ends_with(
+            "sekimore-vm: no new sandbox from this build; the sandbox in use stays as it is\n"
+        ),
         "{err}"
     );
     let o = h.run(&["build", "sandbox", "--log"], b"");
@@ -755,6 +757,7 @@ fn a_build_gets_the_files_bytes_and_shows_its_progress() {
     }
     std::fs::write(&file, vec![b'#'; 1024 * 1024 + 1]).unwrap();
     let o = h.run(&["build", "sandbox", "--file", f], b"");
+    assert_eq!(o.status.code(), Some(125));
     assert!(text(&o.stderr).contains("larger than 1 MiB"));
     std::fs::write(&file, "FROM x\n").unwrap();
     let o = h.run(&["build", "trusted", "--file", f], b"");
@@ -789,4 +792,97 @@ fn a_build_is_cancelled_when_the_client_goes() {
     c.wait().unwrap();
     assert_eq!(there("cancel"), format!("sandbox {pid}"));
     assert_eq!(there("ended"), "gone\n");
+}
+
+/// What a build reads: a regular file, never what a link leads to. A project is written by anybody,
+/// and a link in it could send a secret of the person's into sandbox.
+#[test]
+fn a_build_reads_no_link_and_says_where_it_looked() {
+    let h = Home::agent("blink");
+    let sums = Home::build("blink").with_extension("d").join("sum");
+    let project = h.0.join("project");
+    let secret = h.0.join("secret");
+    std::fs::create_dir_all(project.join(".sekimore")).unwrap();
+    std::fs::write(&secret, "FROM the-persons-secret\n").unwrap();
+    let build = |dir: &Path, args: &[&str]| {
+        let o = h
+            .cli(&[&["build", "sandbox"][..], args].concat())
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (o.status.code(), text(&o.stderr))
+    };
+    // no file: where it was looked for
+    let (code, err) = build(&project, &[]);
+    assert_eq!(code, Some(125), "{err}");
+    let want = format!("no .sekimore/Dockerfile in {}: ", project.display());
+    assert!(err.contains(&want), "{err}");
+    // the file a link
+    let file = project.join(".sekimore/Dockerfile");
+    std::os::unix::fs::symlink(&secret, &file).unwrap();
+    let (code, err) = build(&project, &[]);
+    assert_eq!(code, Some(125), "{err}");
+    let want = format!("{}: a link, which build does not follow", file.display());
+    assert!(err.contains(&want), "{err}");
+    let f = file.to_str().unwrap();
+    let (code, err) = build(&h.0, &["--file", f]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(err.contains(&want), "{err}");
+    // the folder a link, to a folder with a regular file
+    let other = h.0.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(&secret, other.join("Dockerfile")).unwrap();
+    let second = h.0.join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    std::os::unix::fs::symlink(&other, second.join(".sekimore")).unwrap();
+    let (code, err) = build(&second, &[]);
+    assert_eq!(code, Some(125), "{err}");
+    let want = format!(
+        "{}: a link, which build does not follow",
+        second.join(".sekimore").display()
+    );
+    assert!(err.contains(&want), "{err}");
+    // nor a FIFO, which would hang
+    let fifo = h.0.join("fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let (code, err) = build(&h.0, &["--file", fifo.to_str().unwrap()]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(err.contains("not a regular file"), "{err}");
+    // none of it got to the VM
+    assert!(!sums.exists());
+    // the control: a regular file there is built
+    std::fs::remove_file(&file).unwrap();
+    std::fs::copy(&secret, &file).unwrap();
+    let (code, err) = build(&project, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(sums.exists());
+}
+
+/// A zone VM whose image is older than the client: the person is told to build it again.
+#[test]
+fn an_old_zone_image_is_named() {
+    let h = Home::agent("bold");
+    let script = Home::build("bold");
+    // ct-build.sh before --live and --log
+    let old = "#!/bin/bash\necho 'usage: ct-build.sh [--cancel] sandbox [<name>=<value> ...] < Dockerfile' >&2\nexit 2\n";
+    std::fs::write(&script, old).unwrap();
+    let again = "the zone VM has no build of this version: build the zone VM's image again";
+    for args in [
+        &["build", "sandbox", "--file", "-"][..],
+        &["build", "sandbox", "--log"],
+    ] {
+        let o = h.run(args, b"FROM x\n");
+        assert_eq!(o.status.code(), Some(125), "{args:?}");
+        assert!(text(&o.stderr).contains(again), "{}", text(&o.stderr));
+    }
+    // and before ct-build.sh
+    std::fs::remove_file(&script).unwrap();
+    let o = h.run(&["build", "sandbox", "--file", "-"], b"FROM x\n");
+    assert_eq!(o.status.code(), Some(125));
+    assert!(text(&o.stderr).contains(again), "{}", text(&o.stderr));
 }

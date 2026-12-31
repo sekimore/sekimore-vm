@@ -20,6 +20,7 @@ sekimore-vm-vmm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sekimore-vm-proto.workspace = true
+sekimore-vm-sync.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -30,7 +31,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 sekimore-gw-signing.workspace = true
 sekimore-vm-guest-agent.workspace = true
-sekimore-vm-sync.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [

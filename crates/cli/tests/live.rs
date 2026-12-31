@@ -622,7 +622,7 @@ fn build_ends_early() -> [Result<String, String>; 2] {
     let fails = check(
         o.code == Some(1)
             && o.err.contains("[2/2] RUN echo this-step-fails")
-            && o.err.contains("sandbox stays as it is")
+            && o.err.contains("the sandbox in use stays as it is")
             && log.contains("this-step-fails")
             && before != "none"
             && before == after,

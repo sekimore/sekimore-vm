@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use sekimore_vm_api::enter::{build_path, BuildRequest};
 use sekimore_vm_proto::enter::{is_build_arg, Zone};
 use sekimore_vm_service::config::Paths;
+use sekimore_vm_sync::os::Dir;
 
 use crate::{enter, tty};
 
@@ -19,6 +20,9 @@ pub const USAGE: &str =
 const FILE: &str = ".sekimore/Dockerfile";
 /// What `ct-build.sh` takes.
 const FILE_MAX: u64 = 1024 * 1024;
+/// How `ct-build.sh` refuses its arguments: those of a newer client, as the client checks them.
+const USAGE_CODE: u8 = 2;
+const OLD_IMAGE: &str = "the zone VM has no build of this version: build the zone VM's image again";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -53,18 +57,62 @@ fn parse(args: &[String]) -> Option<Args> {
     })
 }
 
+/// The file's bytes. Only a regular file is read, and no link is followed to it: a link in a project,
+/// which anybody may have written, could lead to a secret of the person's, and the bytes go into
+/// sandbox. A path given with `--file` is the person's own up to its last part; the default one is
+/// the project's from the folder on, so `.sekimore` must not be a link either.
 fn read(file: &Path) -> Result<Vec<u8>, String> {
     let mut b = Vec::new();
     let r: io::Result<usize> = if file == Path::new("-") {
         io::stdin().take(FILE_MAX + 1).read_to_end(&mut b)
     } else {
-        std::fs::File::open(file).and_then(|f| f.take(FILE_MAX + 1).read_to_end(&mut b))
+        open(file)?.take(FILE_MAX + 1).read_to_end(&mut b)
     };
     r.map_err(|e| format!("{}: {e}", file.display()))?;
     match b.len() as u64 {
         0 => Err(format!("{} is empty", file.display())),
         n if n > FILE_MAX => Err(format!("{} is larger than 1 MiB", file.display())),
         _ => Ok(b),
+    }
+}
+
+fn open(file: &Path) -> Result<std::fs::File, String> {
+    if file != Path::new(FILE) {
+        let parent = match file.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = file.file_name().and_then(|n| n.to_str());
+        let name = name.ok_or_else(|| format!("{}: not the name of a file", file.display()))?;
+        let d = Dir::open_path(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        return d
+            .open_file(name)
+            .map(|(f, _)| f)
+            .map_err(|e| refused(file, &[file], e));
+    }
+    let here = std::env::current_dir().map_err(|e| format!("the current folder: {e}"))?;
+    let (sekimore, at) = (here.join(".sekimore"), here.join(FILE));
+    let why = |e: io::Error| match e.kind() {
+        io::ErrorKind::NotFound => format!(
+            "no {FILE} in {}: write one there, or name one with --file",
+            here.display()
+        ),
+        _ => refused(&at, &[&sekimore, &at], e),
+    };
+    let d = Dir::open_path(&here).map_err(|e| format!("{}: {e}", here.display()))?;
+    let d = d.open_dir(".sekimore").map_err(why)?;
+    d.open_file("Dockerfile").map(|(f, _)| f).map_err(why)
+}
+
+/// Why `path` was not read, with a link among `links` named as such.
+fn refused(path: &Path, links: &[&Path], e: io::Error) -> String {
+    let link = |p: &&&Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    match links.iter().find(link) {
+        Some(l) => format!(
+            "{}: a link, which build does not follow; give the file itself",
+            l.display()
+        ),
+        None => format!("{}: {e}", path.display()),
     }
 }
 
@@ -84,11 +132,22 @@ pub fn main(args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        // what ct-build.sh says when it does not know --live or --log
+        Ok(USAGE_CODE) => {
+            eprintln!("sekimore-vm: build: {OLD_IMAGE}");
+            ExitCode::from(enter::FAILED)
+        }
         Ok(c) => {
             if !a.req.log {
-                eprintln!("sekimore-vm: {} stays as it is", a.zone.as_str());
+                let z = a.zone.as_str();
+                eprintln!("sekimore-vm: no new {z} from this build; the {z} in use stays as it is");
             }
             ExitCode::from(c)
+        }
+        // a zone VM from before ct-build.sh
+        Err(e) if e.contains("the build: ") && e.contains("(os error 2)") => {
+            eprintln!("sekimore-vm: build: {OLD_IMAGE}");
+            ExitCode::from(enter::FAILED)
         }
         Err(e) => {
             eprintln!("sekimore-vm: build: {e}");
