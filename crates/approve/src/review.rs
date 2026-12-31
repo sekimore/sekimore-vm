@@ -3,6 +3,7 @@
 
 use std::fmt::Write;
 
+use crate::groups::OfMany;
 use crate::{Change, Checked, Cut, NOT_YET};
 
 /// Printable ASCII as it is, anything else by its number. A name that looks like another one
@@ -177,16 +178,19 @@ pub struct Review {
     /// What opens in numbers, to stand directly before the question: the text may be longer than
     /// the screen, and one line in it may be the one that matters.
     pub count: String,
+    /// Rules for a forge are put together, and can be shown one by one.
+    pub together: bool,
 }
 
 /// The review: every line that opens or closes something, what is cut off, and the keys that do
 /// nothing. `Err` when the gateway refuses the file: why, line by line. `key` is the fingerprint the
-/// settings name for git's signatures.
+/// settings name for git's signatures. `each`: every rule for a forge by itself, not put together.
 pub fn review(
     config: &[u8],
     c: &Checked,
     others: &[String],
     key: Option<&str>,
+    each: bool,
 ) -> Result<Review, String> {
     let text = String::from_utf8_lossy(config);
     if !c.ok {
@@ -199,6 +203,9 @@ pub fn review(
     let Some(ch) = &c.changes else {
         return Err("the gateway did not say what changes".into());
     };
+    let Some(forges) = ch.forges.as_ref().filter(|f| f.whole()) else {
+        return Err("the gateway did not say what changes on forges".into());
+    };
     let lines = Lines::of(&text);
     let mut out = String::new();
     if let Some(e) = &c.approved_error {
@@ -208,12 +215,18 @@ pub fn review(
             safe(e)
         );
     }
+    let harmful = forges.count(OfMany::harm);
+    if harmful > 0 {
+        out.push_str("opens on a forge, and can do harm:\n");
+        forges.write(&mut out, each, OfMany::harm);
+    }
     for (title, effect) in [("opens", "opens"), ("closes", "closes")] {
+        let here = |l: &OfMany| l.effect == effect && !l.harm();
         let of = |v: &[Change]| -> Vec<Change> {
             v.iter().filter(|c| c.effect == effect).cloned().collect()
         };
         let (added, removed) = (of(&ch.added), of(&ch.removed));
-        if added.is_empty() && removed.is_empty() {
+        if added.is_empty() && removed.is_empty() && forges.count(here) == 0 {
             continue;
         }
         let _ = writeln!(out, "{title}:");
@@ -223,18 +236,25 @@ pub fn review(
         removed
             .iter()
             .for_each(|c| change(&mut out, &lines, c, false, key));
+        forges.write(&mut out, each, here);
     }
     let opening = |v: &[Change]| v.iter().filter(|c| c.effect == "opens").count();
-    let (new, gone) = (opening(&ch.added), opening(&ch.removed));
+    let on_forges = |added: bool| forges.count(|l| l.opens() && l.added == added);
+    let new = opening(&ch.added) + on_forges(true);
+    let gone = opening(&ch.removed) + on_forges(false);
     let wild = ch
         .added
         .iter()
         .chain(&ch.removed)
         .filter(|c| c.effect == "opens" && is_wildcard(&c.entry))
-        .count();
+        .count()
+        + forges.count(|l| l.opens() && l.wildcard());
     let mut count = format!("opens {} (wildcards {wild})", new + gone);
     if gone > 0 {
         let _ = write!(count, ": {new} by new lines, {gone} by lines taken out");
+    }
+    if harmful > 0 {
+        let _ = write!(count, "; {harmful} on a forge can do harm");
     }
     if ch.opens && new + gone == 0 {
         count = "opens something, and the gateway did not say by which line".into();
@@ -245,7 +265,8 @@ pub fn review(
         .chain(&ch.removed)
         .filter(|c| c.effect != "opens" && c.effect != "closes")
         .collect();
-    if !rest.is_empty() {
+    let neither = |l: &OfMany| l.effect == "none";
+    if !rest.is_empty() || forges.count(neither) > 0 {
         out.push_str("changes nothing now:\n");
         for c in rest {
             let how = if ch.added.iter().any(|a| std::ptr::eq(a, c)) {
@@ -255,6 +276,7 @@ pub fn review(
             };
             let _ = writeln!(out, "  {} {}  ({how})", safe(&c.key), safe(&c.entry));
         }
+        forges.write(&mut out, each, neither);
     }
     // before the question, as nothing asks again when it opens
     let signing = |c: &Cut| c.key == SIGNING;
@@ -278,7 +300,7 @@ pub fn review(
             }
         }
     }
-    if ch.added.is_empty() && ch.removed.is_empty() {
+    if ch.added.is_empty() && ch.removed.is_empty() && forges.lines.is_empty() {
         out.push_str("no rule changes against what was approved\n");
     }
     if !others.is_empty() {
@@ -293,12 +315,17 @@ pub fn review(
             );
         }
     }
-    Ok(Review { text: out, count })
+    Ok(Review {
+        text: out,
+        count,
+        together: !each && forges.lines.iter().any(|l| l.of.len() > 1),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::groups::Forges;
 
     #[test]
     fn nothing_in_the_file_reaches_the_terminal_as_it_is() {
@@ -346,6 +373,7 @@ mod tests {
                         c("trusted.add", ".x.example", "none"),
                     ],
                     removed: vec![c("trusted.remove", "a.example", "opens")],
+                    forges: Some(Forges::default()),
                 }),
                 over_ceiling: None,
                 held_back: None,
@@ -353,6 +381,7 @@ mod tests {
             },
             &[],
             None,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -380,7 +409,7 @@ mod tests {
             approved_error: None,
         };
         assert_eq!(
-            review(FILE.as_bytes(), &c, &[], None).unwrap_err(),
+            review(FILE.as_bytes(), &c, &[], None, false).unwrap_err(),
             "line 4: config: allow_domains: \"pypi.org\": why\\u{1b}"
         );
     }
@@ -399,13 +428,21 @@ mod tests {
                     effect: effect.into(),
                 }],
                 removed: vec![],
+                forges: Some(Forges::default()),
             }),
             over_ceiling: None,
             held_back: Some(held),
             approved_error: None,
         };
         let file = b"allow_domains: [pypi.org]\ngit_signing: true\n";
-        let r = review(file, &checked("opens", vec![]), &[], Some("SHA256:abc")).unwrap();
+        let r = review(
+            file,
+            &checked("opens", vec![]),
+            &[],
+            Some("SHA256:abc"),
+            false,
+        )
+        .unwrap();
         let line = r.text.lines().find(|l| l.contains("git_signing")).unwrap();
         assert!(line.trim_start().starts_with("sandbox "), "{line}");
         assert!(
@@ -422,7 +459,7 @@ mod tests {
             by: vec!["no git_signing.key in the settings".into()],
             by_count: 1,
         };
-        let r = review(file, &checked("none", vec![held]), &[], None).unwrap();
+        let r = review(file, &checked("none", vec![held]), &[], None, false).unwrap();
         let line = r
             .text
             .lines()
@@ -452,12 +489,15 @@ mod tests {
             ok: true,
             errors: vec![],
             others_keys: None,
-            changes: Some(crate::Changes::default()),
+            changes: Some(crate::Changes {
+                forges: Some(Forges::default()),
+                ..Default::default()
+            }),
             over_ceiling: Some(vec![cut(".org")]),
             held_back: Some(vec![cut("pypi.org")]),
             approved_error: None,
         };
-        let r = review(b"allow_domains: [pypi.org]\n", &c, &[], None).unwrap();
+        let r = review(b"allow_domains: [pypi.org]\n", &c, &[], None, false).unwrap();
         for want in [
             "\n  both zones  allow_domains pypi.org: stays closed, by .org\n",
             "\n  trusted     allow_domains pypi.org: stays closed, by pypi.org\n",

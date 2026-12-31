@@ -104,6 +104,8 @@ struct Args {
     file: Option<PathBuf>,
     id: Option<String>,
     withdraw: bool,
+    /// Every rule for a forge by itself
+    all: bool,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
@@ -114,11 +116,12 @@ fn parse(args: &[String]) -> Option<Args> {
             "--file" => a.file = Some(it.next()?.into()),
             "--id" => a.id = Some(it.next()?.clone()),
             "--withdraw" => a.withdraw = true,
+            "--all" => a.all = true,
             p if !p.starts_with('-') && a.project.is_none() => a.project = Some(p.into()),
             _ => return None,
         }
     }
-    (!a.withdraw || (a.file.is_none() && a.id.is_none())).then_some(a)
+    (!a.withdraw || (a.file.is_none() && a.id.is_none() && !a.all)).then_some(a)
 }
 
 pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
@@ -207,7 +210,8 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     };
     let look_at = |approved| -> Result<_, String> {
         let (c, others) = check(&gw, &req, &project, approved, &settings.document)?;
-        let r = review(&req.bytes, &c, &others, settings.signing_key.as_deref())
+        let key = settings.signing_key.as_deref();
+        let r = review(&req.bytes, &c, &others, key, a.all)
             .map_err(|e| format!("the gateway refuses {}:\n{e}", shown(&file)))?;
         Ok((r, others))
     };
@@ -248,6 +252,9 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         r = look_at(None)?.0;
     }
     print!("{}", r.text);
+    if r.together {
+        println!("each rule for a forge by itself: --all");
+    }
     println!();
     // last, directly before the question: what a long list above may have scrolled away
     if let Some(c) = same {

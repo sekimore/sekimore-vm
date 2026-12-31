@@ -16,7 +16,7 @@
 //! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
-//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
@@ -51,7 +51,7 @@ mod tty;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
        sekimore-vm approve [<project>] --withdraw
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
        sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid> --kernel-sha256 <hex> --initrd-sha256 <hex>";

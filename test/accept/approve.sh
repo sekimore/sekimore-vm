@@ -157,8 +157,15 @@ row rules.withdraw-failed "$(verdict_of $?)" "a withdrawal that does not reach t
 
 # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
 # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
-printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}]}]\n' "$ALLOW" > "$AP_FILE"
+printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]\n' "$ALLOW" > "$AP_FILE"
 _r=$(svm approve accept --file "$AP_FILE" </dev/null); _r2=$(svm approve accept --file "$AP_FILE" --id "$(ap_id "$_r")"); _c=$?; _s=$(svm status)
+_a=$(svm approve accept --file "$AP_FILE" --all </dev/null)
+ap_has "$_r" '^opens on a forge, and can do harm:' && ap_has "$_r" 'the credential goes to github\.com and api\.github\.com' \
+  && ap_has "$_r" '^  github\.com, 2 repositories, 2 rules:' && ap_has "$_r" '^    sekimore/sekimore-gw, sekimore/sekimore-vm$' \
+  && ap_has "$_r" '^each rule for a forge by itself: --all$' && ap_has "$_r" '^opens [0-9]+ .*; [0-9]+ on a forge can do harm$'
+_c1=$?
+[ $_c1 = 0 ] && ap_has "$_a" '^  github\.com sekimore/sekimore-gw git-fetch  \(' && ap_has "$_a" '^  github\.com sekimore/sekimore-vm git-fetch  \('
+row rules.forge "$(verdict_of $?)" "rules for two repositories of a forge: $_r"
 for _i in 1 2 3 4 5 6; do
   _g=$(ex zone 'incus exec sandbox -- timeout 30 git -c http.sslVerify=false ls-remote https://github.com/sekimore/sekimore-vm.git; echo "exit $?"' 60)
   _l=$(ex gw "journalctl -b --no-pager -o cat -u sekimore-gw | grep 'secret tenant=sandbox name=github' | tail -n 1" 20)
