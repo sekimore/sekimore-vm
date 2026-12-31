@@ -27,6 +27,7 @@ exec >> /var/log/sekivm-gw-image.log 2>&1
 log() { echo "gw-image: $*"; }
 # shellcheck source=/dev/null
 . /usr/local/lib/sekivm/again.sh
+export AGAIN_LOG=/var/log/sekivm-gw-image.log
 fail() { set -- "$*$(no_network)"; log "FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
 t0=$(date +%s)
 pin() { sed -n "s/^$1=//p" "$here/pin.env"; }
@@ -46,16 +47,17 @@ fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | pas
 
 b=/var/tmp/sekimore-gw-build
 rm -rf "$b"; mkdir -p "$b"
-again 3 curl -fsSL --proto '=https' --retry 3 --connect-timeout 20 -m 300 -o "$b/src.tar.gz" "$TARBALL_URL" || fail "download $TARBALL_URL"
+again 3 curl -fsSL --proto '=https' --retry 3 --retry-max-time 300 --connect-timeout 20 -m 300 -o "$b/src.tar.gz" "$TARBALL_URL" || fail "download $TARBALL_URL"
 echo "$TARBALL_SHA256  $b/src.tar.gz" | sha256sum -c --quiet || fail "the source archive is not the pinned one (sha256 $(sha256sum "$b/src.tar.gz" | cut -d' ' -f1))"
 tar -xzf "$b/src.tar.gz" -C "$b" || fail "unpack the source"
 src=$b/sekimore-gw-$COMMIT
 [ -f "$src/packaging/deb/build.sh" ] || fail "no packaging/deb/build.sh in the source"
 log "building sekimore-gw $COMMIT with $(rustc --version)"
 # the service, and the command for the containers, which the package has too
-# twice: cargo gets the crates from the network
-build() ( set -o pipefail; cd "$src" && CARGO_HOME=$b/cargo bash packaging/deb/build.sh | tail -n 1 )
-deb=$(again 2 build) || fail "packaging/deb/build.sh ($(rustc --version))"
+export CARGO_HOME=$b/cargo
+crates() ( cd "$src" && cargo fetch -q --locked --target "$(rustc -vV | sed -n 's/^host: //p')" )
+again 3 crates || fail "cargo fetch"
+deb=$(set -o pipefail; cd "$src" && bash packaging/deb/build.sh | tail -n 1) || fail "packaging/deb/build.sh ($(rustc --version))"
 t_build=$(date +%s)
 [ -f "$src/$deb" ] || fail "no package from build.sh ($deb)"
 # apt installs the package's dependencies (iproute2, nftables) as well

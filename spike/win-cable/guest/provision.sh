@@ -12,33 +12,36 @@ fail() { log "FAIL $*"; echo "FAIL $*" > /var/lib/sekivm/provisioned; exit 1; }
 # For this script and the images' (image/*/provision.sh, boot.sh): the host's way out can be gone for
 # minutes, and what needs it then fails at once, as a name can come back as not found.
 #   again <tries> <command...>   until it succeeds. While Debian's mirror cannot be reached it waits, and
-#                                that counts as no try; after 10 minutes in all it gives up
+#                                that counts as no try; after 10 minutes of waiting it gives up.
+#                                It says so in AGAIN_LOG, or on stderr
 #   no_network                   for the reason of a failure: since when there is no network, or nothing
 install -d /usr/local/lib/sekivm
 cat > /usr/local/lib/sekivm/again.sh <<'EOF'
+again_says() { if [ -n "${AGAIN_LOG:-}" ]; then echo "sekivm: $*" >> "$AGAIN_LOG"; else echo "sekivm: $*" >&2; fi; }
 again() {
-  local left=$1 end=$((SECONDS + 600)) since
+  local left=$1 waited=0 since from
   shift
   while :; do
     if "$@"; then return 0; fi
-    since=
+    since= from=$SECONDS
     until timeout 10 bash -c 'exec 3<>/dev/tcp/deb.debian.org/443' 2>/dev/null; do
       if [ -z "$since" ]; then
         since=$(date -u +%T)
-        echo "sekivm: no network since $since UTC: waiting for deb.debian.org" >&2
+        again_says "no network since $since UTC: waiting for deb.debian.org"
         echo "$since" > /run/sekivm-no-network
       fi
-      [ $SECONDS -lt $end ] || return 1
+      [ $((waited + SECONDS - from)) -lt 600 ] || return 1
       sleep 5
     done
     if [ -n "$since" ]; then
       rm -f /run/sekivm-no-network
-      echo "sekivm: the network is back at $(date -u +%T) UTC" >&2
+      waited=$((waited + SECONDS - from))
+      again_says "the network is back at $(date -u +%T) UTC"
     else
       left=$((left - 1))
     fi
-    [ $left -gt 0 ] && [ $SECONDS -lt $end ] || return 1
-    echo "sekivm: again: $1" >&2
+    [ $left -gt 0 ] || return 1
+    again_says "again: $1"
     sleep 5
   done
 }
