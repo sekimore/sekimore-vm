@@ -1,9 +1,13 @@
 //! `sekimore-vm`: the CLI and the daemon, one binary.
 //!
 //! ```text
-//! sekimore-vm up [-v]              start the daemon if needed, boot the gw VM and the zone VM
+//! sekimore-vm up [-v] [--fresh]    start the daemon if needed, boot the gw VM and the zone VM; a
+//!                                  suspended zone VM is restored (--fresh: booted from its disk)
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
+//! sekimore-vm suspend [<zone>] [-v] [--json]
+//!                                  save the zone VM's state to the disk; the gw VM powers off,
+//!                                  never saved; the daemon exits. The next up restores the zone
 //! sekimore-vm restart gw [-v]      boot the gw VM again; the zone VM and the wires stay up
 //! sekimore-vm ls [--json]          the zone VMs: the default one (zone) and those created by name
 //! sekimore-vm create <name> [--memory <16G>] [--cpus <n>] [--disk <160G>]
@@ -40,8 +44,8 @@ use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    ErrorBody, Status, VmState, VmStatus, Wait, PATH_DOWN, PATH_READY, PATH_RESTART_GW,
-    PATH_STATUS, PATH_UP, PATH_WIRES,
+    ErrorBody, Status, Up, VmState, VmStatus, Wait, DEFAULT_VM, PATH_DOWN, PATH_READY,
+    PATH_RESTART_GW, PATH_STATUS, PATH_UP, PATH_WIRES,
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
@@ -60,6 +64,8 @@ mod tty;
 mod vms;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
+       sekimore-vm up --fresh [-v] [--json]
+       sekimore-vm suspend [<zone>] [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
        sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
        sekimore-vm approve [<project>] --withdraw
@@ -69,6 +75,8 @@ const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
 struct Opts {
     verbose: bool,
     json: bool,
+    /// `up`: boot the zone VM from its disk, its saved state discarded.
+    fresh: bool,
 }
 
 fn fail(cmd: &str, msg: impl std::fmt::Display) -> ExitCode {
@@ -137,6 +145,13 @@ fn main() -> ExitCode {
         };
     }
     let mut rest = &args[1..];
+    let mut zone = DEFAULT_VM;
+    if cmd == "suspend" {
+        if let Some(z) = rest.first().filter(|a| !a.starts_with('-')) {
+            zone = z;
+            rest = &rest[1..];
+        }
+    }
     if cmd == "restart" {
         // only the gw VM restarts on its own: the zone VM's wires end at the gateway
         if rest.first().map(String::as_str) != Some("gw") {
@@ -148,11 +163,13 @@ fn main() -> ExitCode {
     let mut o = Opts {
         verbose: false,
         json: false,
+        fresh: false,
     };
     for a in rest {
         match a.as_str() {
             "-v" | "--verbose" => o.verbose = true,
             "--json" => o.json = true,
+            "--fresh" if cmd == "up" => o.fresh = true,
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -187,6 +204,7 @@ fn main() -> ExitCode {
         "up" => up(&paths, &o),
         "status" => status(&paths, &o),
         "down" => down(&paths, &o),
+        "suspend" => suspend(&paths, zone, &o),
         "restart" => restart_gw(&paths, &o),
         _ => {
             eprintln!("{USAGE}");
@@ -297,24 +315,28 @@ fn stopped(paths: &Paths) -> Status {
             .as_ref()
             .and_then(|s| sizes::host_note(paths, s.disk_mib)),
     );
+    let mut vms: Vec<VmStatus> = VMS
+        .iter()
+        .map(|d| VmStatus {
+            name: d.name.into(),
+            state: VmState::Stopped,
+            pid: None,
+            ctl: false,
+            boot: None,
+            kernel: None,
+            newer_kernel: None,
+            kernel_checked: None,
+            error: None,
+            disk: paths.disk(d.name).display().to_string(),
+            console: paths.console(d.name).display().to_string(),
+            saved: None,
+            resumed: None,
+        })
+        .collect();
+    sekimore_vm_service::runtime::suspended(paths, &mut vms);
     Status {
         daemon: None,
-        vms: VMS
-            .iter()
-            .map(|d| VmStatus {
-                name: d.name.into(),
-                state: VmState::Stopped,
-                pid: None,
-                ctl: false,
-                boot: None,
-                kernel: None,
-                newer_kernel: None,
-                kernel_checked: None,
-                error: None,
-                disk: paths.disk(d.name).display().to_string(),
-                console: paths.console(d.name).display().to_string(),
-            })
-            .collect(),
+        vms,
         wires: WIRES
             .iter()
             .map(|w| relay::wire_status(w.name, w.port, false, None))
@@ -412,11 +434,23 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
             return fail("up", e);
         }
     }
+    // the options only when there are any: a daemon of an older version takes no body
+    let body = match o.fresh {
+        true => serde_json::to_vec(&Up { fresh: true }).unwrap_or_default(),
+        false => Vec::new(),
+    };
     // up to 40s for a VM that is ending; the boot waits up to 300s for the control channels, 240s
-    // for the sizes; a failed one adds the shutdown
-    match call(paths, "POST", PATH_UP, Duration::from_secs(700)) {
+    // for the sizes; a failed one adds the shutdown; a restore that fails, 120s more
+    match call_with(paths, "POST", PATH_UP, &body, Duration::from_secs(820)) {
         Ok(Some(st)) => {
-            let (code, st) = rules_then_wait("up", paths, st, PATH_READY, o);
+            let lost = not_restored(&st);
+            let (mut code, st) = rules_then_wait("up", paths, st, PATH_READY, o);
+            if let Some(why) = lost {
+                code = fail(
+                    "up",
+                    format!("the saved state of the zone VM was not used ({why}): it booted from its disk; what was in its memory is lost, its files are kept"),
+                );
+            }
             if st.not_ready.is_empty() {
                 return code;
             }
@@ -432,6 +466,35 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
         }
         Ok(None) => fail("up", "the daemon went away"),
         Err(e) => fail("up", e),
+    }
+}
+
+/// Why `up` could not restore the zone VM's saved state, when it could not; not when it was told
+/// to boot it from its disk.
+fn not_restored(st: &Status) -> Option<String> {
+    let r = st.vms.iter().find_map(|v| v.resumed.as_ref())?;
+    (!r.restored).then(|| r.why.clone()).flatten()
+}
+
+fn suspend(paths: &Paths, zone: &str, o: &Opts) -> ExitCode {
+    let path = sekimore_vm_api::suspend_path(zone);
+    // the guest's page cache dropped (60s), the save (600s), the gw VM's poweroff and the rest's
+    // down (180s)
+    match call(paths, "POST", &path, Duration::from_secs(900)) {
+        Ok(Some(st)) => {
+            print(&st, None, o);
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            let st = stopped(paths);
+            let saved = st.vms.iter().any(|v| v.state == VmState::Suspended);
+            if saved && zone == DEFAULT_VM {
+                print(&st, None, o);
+                return ExitCode::SUCCESS;
+            }
+            fail("suspend", "nothing runs: there is nothing to suspend")
+        }
+        Err(e) => fail("suspend", e),
     }
 }
 

@@ -5,6 +5,11 @@
 //! channel, waits for the VMM to exit (then asks the VMM itself to quit, then kills it), stops
 //! the relays and removes the sockets. Disks stay. `restart` boots one VM again (the gw VM
 //! after a poweroff or a crash) while the other VM and the relays keep running.
+//!
+//! `suspend` saves the zone VM's state to the disk ([`crate::saves`]), then takes the rest down as
+//! `down` does: the gw VM is powered off, never saved. The next `up` boots the gw VM anew and
+//! restores the zone VM, whose wires then connect to the new relays; a state it cannot use, or
+//! whose restore fails, is discarded and the zone VM boots from its disk.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
     Bundles, CreateVm, DaemonInfo, Destroyed, FolderAnswer, GatewayAnswer, GatewayCall,
-    GatewayKeys, Status, VmState, VmStatus, Wait, ZoneFiles, ZoneSizes, ZoneVm, ZoneVms,
-    DEFAULT_VM,
+    GatewayKeys, Resumed, Saved, Status, Up, VmState, VmStatus, Wait, ZoneFiles, ZoneSizes, ZoneVm,
+    ZoneVms, DEFAULT_VM,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::{is_newer, Boot};
@@ -23,6 +28,7 @@ use crate::config::{VMS, WIRES};
 use crate::folders::Folders;
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
+use crate::saves;
 use crate::secrets::Secrets;
 use crate::signing::Signing;
 use crate::sizes;
@@ -37,6 +43,9 @@ const SIZES_TIMEOUT: Duration = Duration::from_secs(240);
 const READY_LIMIT: Duration = Duration::from_secs(120);
 /// The script's last look at each container comes on top.
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// For a restored zone VM to answer; one that does not is booted from its disk.
+const RESTORE_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -68,6 +77,14 @@ pub trait Api: Send + Sync {
         self.status()
     }
     fn down(&self) -> Result<Status, ApiError>;
+    /// [`Api::up`] with these options.
+    fn up_with(&self, _o: Up) -> Result<Status, ApiError> {
+        self.up()
+    }
+    /// Saves the zone VM's state to the disk, then takes everything down as [`Api::down`] does.
+    fn suspend(&self, vm: &str) -> Result<Status, ApiError> {
+        Err(ApiError::Failed(format!("suspend {vm}: not supported")))
+    }
     /// Powers `vm` off when it runs and boots it again. The other VM and the relays keep
     /// running, so it needs them up.
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
@@ -268,6 +285,8 @@ struct Inner {
     sizes: Option<(ZoneSizes, ZoneSizes)>,
     /// What its start had to say.
     notes: Vec<String>,
+    /// What the start of the running zone VM did with its saved state.
+    resumed: Option<Resumed>,
 }
 
 pub struct Service<H: Host> {
@@ -314,6 +333,7 @@ impl<H: Host> Service<H> {
                 verified: None,
                 sizes: None,
                 notes: Vec::new(),
+                resumed: None,
             }),
             exit: AtomicBool::new(false),
             info,
@@ -373,7 +393,7 @@ impl<H: Host> Service<H> {
         Release(self)
     }
 
-    fn bring_up(&self) -> Result<(), String> {
+    fn bring_up(&self, fresh: bool) -> Result<(), String> {
         let verified = self.host.verify()?;
         // a VMM left by a daemon that was killed is still ending: its sockets and disk first
         let specs: Vec<VmSpec> = self.lock().vms.iter().map(|v| v.spec.clone()).collect();
@@ -382,6 +402,8 @@ impl<H: Host> Service<H> {
             self.host.wait_free(s)?;
         }
         let said = self.host.disk_note();
+        // before the disk may grow: a state saved with another disk is no state
+        let saved = self.usable_save(&verified, sizes.as_ref(), fresh);
         if let Some(s) = &sizes {
             self.host.fit_disk(s)?;
             let mut g = self.lock();
@@ -397,21 +419,308 @@ impl<H: Host> Service<H> {
             let r = self.host.start_relay(w)?;
             self.lock().relays[i] = Some(r);
         }
+        // used once: taken away before the restore, whatever it does
+        let restoring = saved
+            .as_ref()
+            .and_then(|s| self.take_save(s).map(|f| (f, s.at)));
         {
             let mut g = self.lock();
             for i in 0..g.vms.len() {
-                let spec = &g.vms[i].spec;
-                let direct = self.host.prepare_boot(spec)?;
-                let p = self.host.start_vm(&verified, spec, direct)?;
+                let mut spec = g.vms[i].spec.clone();
+                if spec.name == DEFAULT_VM {
+                    spec.restore = restoring.as_ref().map(|(f, _)| f.clone());
+                }
+                let direct = self.host.prepare_boot(&spec)?;
+                let p = self.host.start_vm(&verified, &spec, direct)?;
                 g.vms[i].proc = Some(p);
             }
             g.verified = Some(verified);
         }
-        self.wait_ctl(None)?;
+        if let Some((file, at)) = restoring {
+            self.restored(&file, at)?;
+        }
+        self.wait_ctl(None, self.timing.ctl)?;
         if let Some(s) = sizes {
             self.apply_sizes(s)?;
         }
         self.lock().notes.extend(said);
+        Ok(())
+    }
+
+    /// The zone VM's saved state when the next start may restore it. Any other is discarded, and
+    /// the zone VM boots from its disk: then [`Inner::resumed`] says why.
+    fn usable_save(
+        &self,
+        verified: &Verified,
+        sizes: Option<&ZoneSizes>,
+        fresh: bool,
+    ) -> Option<saves::Saved> {
+        let paths = self.host.paths()?;
+        let spec = self
+            .lock()
+            .vms
+            .iter()
+            .find(|v| v.name == DEFAULT_VM)?
+            .spec
+            .clone();
+        // a VMM that cannot restore has never saved
+        spec.machine_id.as_ref()?;
+        let saved = match saves::read(paths, DEFAULT_VM) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                // what a save or a restore cut short left
+                let _ = saves::forget(paths, DEFAULT_VM);
+                return None;
+            }
+            Err(e) => {
+                self.lock().resumed = Some(Resumed {
+                    saved_at: 0,
+                    restored: false,
+                    why: Some(e),
+                });
+                let _ = saves::forget(paths, DEFAULT_VM);
+                return None;
+            }
+        };
+        let why = if fresh {
+            None
+        } else {
+            let (memory, cpus) = sizes.map_or_else(
+                || {
+                    let mib = sekimore_vm_vmm::vfkit::mem_mib(&spec.mem).unwrap_or_default();
+                    (mib, spec.cpus)
+                },
+                |s| (s.memory_mib, s.cpus),
+            );
+            match saves::binding(paths, DEFAULT_VM, &verified.sha256, memory, cpus) {
+                Ok(now) => saves::mismatch(&saved.binding, &now),
+                Err(e) => Some(e),
+            }
+        };
+        if fresh || why.is_some() {
+            let gone = saves::forget(paths, DEFAULT_VM).err();
+            self.lock().resumed = Some(Resumed {
+                saved_at: saved.at,
+                restored: false,
+                why: match (why, gone) {
+                    (Some(w), Some(g)) => Some(format!("{w}; and it could not be removed: {g}")),
+                    (w, g) => w.or(g),
+                },
+            });
+            return None;
+        }
+        Some(saved)
+    }
+
+    /// Takes the saved state away to restore it from where it then is; `None`: it could not be
+    /// taken, and the zone VM boots from its disk.
+    fn take_save(&self, s: &saves::Saved) -> Option<std::path::PathBuf> {
+        let paths = self.host.paths()?;
+        match saves::take(paths, &s.vm) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                let _ = saves::forget(paths, &s.vm);
+                self.lock().resumed = Some(Resumed {
+                    saved_at: s.at,
+                    restored: false,
+                    why: Some(e),
+                });
+                None
+            }
+        }
+    }
+
+    /// The zone VM was started from its saved state at `file`: once it answers, its clock is set,
+    /// which stood still since the save. One that does not answer in time is booted from its disk.
+    /// The state is removed either way. An error: the zone VM did not start at all.
+    fn restored(&self, file: &std::path::Path, at: u64) -> Result<(), String> {
+        let r = self.wait_ctl(Some(DEFAULT_VM), RESTORE_LIMIT.min(self.timing.ctl));
+        let gone = saves::remove_any(file).err();
+        let mut resumed = Resumed {
+            saved_at: at,
+            restored: r.is_ok(),
+            why: None,
+        };
+        match r {
+            Ok(()) => {
+                if let Err(e) = self.set_clock() {
+                    let mut g = self.lock();
+                    g.notes.push(format!(
+                        "the zone VM's clock was not set after its resume: {e}"
+                    ));
+                }
+            }
+            Err(e) => {
+                resumed.why = Some(format!("it could not be restored: {e}"));
+                self.boot_zone_again()?;
+            }
+        }
+        if let Some(g) = gone {
+            self.lock().notes.push(format!(
+                "the saved state of the zone VM was not removed: {}: {g}",
+                file.display()
+            ));
+        }
+        self.lock().resumed = Some(resumed);
+        Ok(())
+    }
+
+    /// Sets the restored zone VM's clock to the host's.
+    fn set_clock(&self) -> Result<(), String> {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        let cmd = format!(
+            "date -u -s @{}.{:09} >/dev/null",
+            t.as_secs(),
+            t.subsec_nanos()
+        );
+        match self.host.exec(DEFAULT_VM, &cmd, Duration::from_secs(10)) {
+            Ok((_, 0)) => Ok(()),
+            Ok((out, code)) => Err(format!("exit {code}: {}", out.trim())),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Ends the zone VM whose restore failed and boots it from its disk; the gw VM and the relays
+    /// stay.
+    fn boot_zone_again(&self) -> Result<(), String> {
+        let i = self
+            .lock()
+            .vms
+            .iter()
+            .position(|v| v.name == DEFAULT_VM)
+            .ok_or("no zone VM")?;
+        self.lock().vms[i].kill()?;
+        let spec = self.lock().vms[i].spec.clone();
+        self.host.wait_free(&spec)?;
+        self.host
+            .clean_vm(DEFAULT_VM)
+            .map_err(|e| format!("clearing the zone VM's socket: {e}"))?;
+        let direct = self.host.prepare_boot(&spec)?;
+        let mut g = self.lock();
+        let g = &mut *g;
+        let v = &mut g.vms[i];
+        v.error = None;
+        if v.state != VmState::Failed {
+            v.state = VmState::Stopped;
+        }
+        v.on(Event::Start);
+        let verified = g.verified.as_ref().ok_or("the VMM is not verified")?;
+        v.proc = Some(self.host.start_vm(verified, &v.spec, direct)?);
+        Ok(())
+    }
+
+    /// Saves the running zone VM's state. An error: nothing is saved, and the zone VM runs on
+    /// unless the error says otherwise.
+    fn save_zone(&self) -> Result<(), ApiError> {
+        let failed = |e: String| ApiError::Failed(e);
+        let paths = self
+            .host
+            .paths()
+            .ok_or_else(|| failed("no home folder".into()))?;
+        let (i, spec, sha) = {
+            let mut g = self.lock();
+            for vm in g.vms.iter_mut() {
+                let name = vm.name;
+                vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
+            }
+            let i = g
+                .vms
+                .iter()
+                .position(|v| v.name == DEFAULT_VM)
+                .ok_or_else(|| failed("no zone VM".into()))?;
+            let v = &g.vms[i];
+            if v.state != VmState::Running || v.proc.is_none() {
+                return Err(ApiError::Busy(
+                    "the zone VM does not run: there is nothing to suspend".into(),
+                ));
+            }
+            if v.spec.machine_id.is_none() {
+                return Err(failed(format!(
+                    "{} cannot save a VM yet on this system",
+                    self.host.vmm_name()
+                )));
+            }
+            let sha = g.verified.as_ref().map(|v| v.sha256.clone());
+            let sha = sha.ok_or_else(|| failed("the VMM is not verified: run up".into()))?;
+            (i, v.spec.clone(), sha)
+        };
+        let memory = sekimore_vm_vmm::vfkit::mem_mib(&spec.mem).unwrap_or_default();
+        let writing = saves::prepare(paths, DEFAULT_VM).map_err(failed)?;
+        let need = memory + saves::MARGIN_MIB;
+        let dir = saves::dir(paths, DEFAULT_VM);
+        match crate::sys::free_mib(&dir) {
+            Ok(free) if free < need => {
+                return Err(failed(format!(
+                    "{free} MiB are free at {}, and the saved state may take {need} MiB: nothing was changed",
+                    dir.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(e) => return Err(failed(format!("{}: {e}", dir.display()))),
+        }
+        // less to write: the guest's page cache; and its own writes on their way to the disk
+        let _ = self.host.exec(
+            DEFAULT_VM,
+            "sync; echo 3 > /proc/sys/vm/drop_caches",
+            Duration::from_secs(60),
+        );
+        // no file of the synced folders in flight across the save
+        if let Some(f) = &self.folders {
+            f.stop();
+        }
+        let mut p = {
+            let mut g = self.lock();
+            let v = &mut g.vms[i];
+            v.on(Event::Stop);
+            v.proc.take().ok_or_else(|| failed("no zone VM".into()))?
+        };
+        if let Err(e) = p.save(&writing) {
+            {
+                let mut g = self.lock();
+                let v = &mut g.vms[i];
+                v.proc = Some(p);
+                v.state = VmState::Running;
+            }
+            let _ = saves::remove_any(&writing);
+            self.start_folders();
+            return Err(failed(format!("the zone VM was not saved: {e}")));
+        }
+        // the VMM stops the saved VM and exits
+        let end = Instant::now() + self.timing.poweroff;
+        let ended = loop {
+            match p.try_wait() {
+                Ok(Some(_)) => break Ok(()),
+                _ if Instant::now() >= end => break p.kill(),
+                _ => std::thread::sleep(self.timing.poll.min(Duration::from_millis(100))),
+            }
+        };
+        let mut g = self.lock();
+        let v = &mut g.vms[i];
+        if let Err(e) = ended {
+            v.proc = Some(p);
+            v.state = VmState::Failed;
+            v.error = Some(format!("{}: {e}", v.name));
+            drop(g);
+            let _ = saves::remove_any(&writing);
+            return Err(failed(format!(
+                "the zone VM was saved, but its VMM did not end: {e}. The state is not kept"
+            )));
+        }
+        v.note = p.note();
+        drop(p);
+        v.on(Event::Exited);
+        drop(g);
+        // the disk as the saved memory knows it, now that nothing writes it any more
+        saves::binding(paths, DEFAULT_VM, &sha, memory, spec.cpus)
+            .and_then(|b| saves::keep(paths, DEFAULT_VM, saves::now(), &b))
+            .map_err(|e| {
+                let _ = saves::remove_any(&writing);
+                failed(format!(
+                    "the zone VM's state was saved but cannot be kept: {e}. The next up boots it from its disk"
+                ))
+            })?;
         Ok(())
     }
 
@@ -554,8 +863,8 @@ impl<H: Host> Service<H> {
     /// Waits until every starting VM (`only`: that one) answers on its control channel; an error
     /// when one of them fails or the time is up. With `only`, another VM failing meanwhile is
     /// not this wait's business (it shows in the status).
-    fn wait_ctl(&self, only: Option<&'static str>) -> Result<(), String> {
-        let end = Instant::now() + self.timing.ctl;
+    fn wait_ctl(&self, only: Option<&'static str>, limit: Duration) -> Result<(), String> {
+        let end = Instant::now() + limit;
         // one VM restarting: look more often, the others are not waited for
         let poll = match only {
             Some(_) => self.timing.poll.min(Duration::from_millis(250)),
@@ -599,7 +908,7 @@ impl<H: Host> Service<H> {
                 let hints: String = self.lock().vms.iter().map(Vm::direct_hint).collect();
                 return Err(format!(
                     "no control channel within {}s{hints}",
-                    self.timing.ctl.as_secs()
+                    limit.as_secs()
                 ));
             }
             std::thread::sleep(poll);
@@ -679,6 +988,7 @@ impl<H: Host> Service<H> {
         g.verified = None;
         g.sizes = None;
         g.notes.clear();
+        g.resumed = None;
         drop(g);
         let _ = self.host.clean();
         if left.is_empty() {
@@ -830,7 +1140,8 @@ impl<H: Host> Service<H> {
             v.proc = Some(p);
         }
         let name = self.lock().vms[i].name;
-        self.wait_ctl(Some(name)).map_err(|e| (true, e))?;
+        self.wait_ctl(Some(name), self.timing.ctl)
+            .map_err(|e| (true, e))?;
         Ok(forced)
     }
 
@@ -931,6 +1242,8 @@ impl<H: Host> Api for Service<H> {
                     error: v.error.clone(),
                     disk: v.spec.disks[0].display().to_string(),
                     console: v.spec.console.display().to_string(),
+                    saved: None,
+                    resumed: (v.name == DEFAULT_VM).then(|| g.resumed.clone()).flatten(),
                 })
                 .collect();
             let relays = g
@@ -940,6 +1253,9 @@ impl<H: Host> Api for Service<H> {
                 .collect();
             (vms, relays)
         };
+        if let Some(paths) = self.host.paths() {
+            suspended(paths, &mut vms);
+        }
         for v in vms.iter_mut() {
             if matches!(v.state, VmState::Running | VmState::Starting) {
                 let cmd = if v.kernel.is_some() {
@@ -986,6 +1302,38 @@ impl<H: Host> Api for Service<H> {
     }
 
     fn up(&self) -> Result<Status, ApiError> {
+        self.up_with(Up::default())
+    }
+
+    fn suspend(&self, vm: &str) -> Result<Status, ApiError> {
+        if vm == "gw" {
+            return Err(ApiError::Bad(
+                "the gw VM is never saved: it keeps the person's tokens in memory only".into(),
+            ));
+        }
+        if vm != DEFAULT_VM {
+            return Err(ApiError::Bad(format!(
+                "{vm}: only the zone VM {DEFAULT_VM} runs yet"
+            )));
+        }
+        drop(self.claim()?);
+        let release = self.release_on_drop();
+        self.save_zone()?;
+        // the rest as with down: the gw VM powers off, the relays stop, the daemon exits
+        self.tear_down(true).map_err(|e| {
+            ApiError::Failed(format!(
+                "the zone VM is saved, but not all else is down: {e}. Run down"
+            ))
+        })?;
+        self.lock().phase = Phase::Exiting;
+        drop(release);
+        self.exit.store(true, Ordering::SeqCst);
+        let mut st = self.status();
+        st.daemon = None;
+        Ok(st)
+    }
+
+    fn up_with(&self, o: Up) -> Result<Status, ApiError> {
         let ends: Vec<Option<String>>;
         {
             drop(self.claim()?);
@@ -1021,7 +1369,7 @@ impl<H: Host> Api for Service<H> {
             }
         }
         let _release = self.release_on_drop();
-        let r = self.bring_up();
+        let r = self.bring_up(o.fresh);
         if let Err(e) = &r {
             {
                 let mut g = self.lock();
@@ -1146,6 +1494,23 @@ impl<H: Host> Api for Service<H> {
         let mut st = self.status();
         st.daemon = None;
         Ok(st)
+    }
+}
+
+/// Marks a stopped zone VM with a saved state as suspended, with when and how large. What the
+/// daemon's status and the CLI's without a daemon both show.
+pub fn suspended(paths: &crate::config::Paths, vms: &mut [VmStatus]) {
+    for v in vms.iter_mut() {
+        if v.name != DEFAULT_VM || v.state != VmState::Stopped {
+            continue;
+        }
+        if let Ok(Some(s)) = saves::read(paths, DEFAULT_VM) {
+            v.state = VmState::Suspended;
+            v.saved = Some(Saved {
+                at: s.at,
+                bytes: s.bytes,
+            });
+        }
     }
 }
 

@@ -120,9 +120,12 @@ pub fn args(
             ),
         ]);
     }
+    // vz does not save a VM with an entropy device (the spike's zone VM went without, as tart's
+    // suspendable VMs do); the guest's kernel has entropy of its own
+    if spec.machine_id.is_none() {
+        a.extend(["--device".into(), "virtio-rng".into()]);
+    }
     a.extend([
-        "--device".into(),
-        "virtio-rng".into(),
         "--device".into(),
         // a pipe the guard makes and takes to spec.console
         format!("virtio-serial,logFilePath={}", crate::guard::CONSOLE),
@@ -156,6 +159,21 @@ pub fn args(
         )));
     }
     a.extend(["--restful-uri".into(), format!("unix://{api}")]);
+    if let Some(m) = &spec.machine_id {
+        a.extend([
+            "--machine-id".into(),
+            arg_path(m, "machine identifier")?.into(),
+        ]);
+    }
+    if let Some(r) = &spec.restore {
+        if spec.machine_id.is_none() {
+            return Err(VmmError::Spec(format!(
+                "{}: a restore needs the machine identifier of the save",
+                spec.name
+            )));
+        }
+        a.extend(["--restore-from".into(), arg_path(r, "saved state")?.into()]);
+    }
     Ok(a)
 }
 
@@ -473,7 +491,8 @@ mod run {
                 }
             }
             self.wait_free(spec)?;
-            let create_vars = !spec.firmware.exists();
+            // a restore takes the variable store of the save: never a new one
+            let create_vars = spec.restore.is_none() && !spec.firmware.exists();
             let nat_sock = spec
                 .nic_mac
                 .as_ref()
@@ -508,6 +527,7 @@ mod run {
                 nat,
                 api: spec.api.clone(),
                 direct,
+                saveable: spec.machine_id.is_some(),
             }))
         }
     }
@@ -519,6 +539,8 @@ mod run {
         api: std::path::PathBuf,
         /// The kernel and initrd it booted: their copies go with it.
         direct: Option<Direct>,
+        /// Started with a machine identifier: its state may be saved.
+        saveable: bool,
     }
 
     /// `POST /vm/state` on vfkit's REST socket.
@@ -543,6 +565,48 @@ mod run {
                 line.trim()
             )))
         }
+    }
+
+    /// How long vfkit may take to save a VM: its memory goes to the disk (the spike: 0.7 s for
+    /// 750 MiB).
+    const SAVE_TIMEOUT: Duration = Duration::from_secs(600);
+
+    /// `POST /vm/save` on vfkit's REST socket (vfkit-suspend.patch): pauses the VM, saves it to
+    /// `path` and, after the answer, stops it, so vfkit exits. A failed save resumes the VM.
+    fn rest_save(api: &Path, path: &Path) -> io::Result<()> {
+        let path = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("the saved state's path is not valid Unicode"))?;
+        let mut s = UnixStream::connect(api)?;
+        s.set_read_timeout(Some(SAVE_TIMEOUT))?;
+        s.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let body = serde_json::json!({ "path": path }).to_string();
+        write!(
+            s,
+            "POST /vm/save HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut answer = Vec::new();
+        s.take(65536).read_to_end(&mut answer)?;
+        let answer = String::from_utf8_lossy(&answer);
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+        let code = head.split_whitespace().nth(1).unwrap_or("");
+        if code.starts_with('2') {
+            return Ok(());
+        }
+        let v: serde_json::Value = serde_json::from_str(body.trim()).unwrap_or_default();
+        let why = match v["error"].as_str() {
+            Some(e) => e.to_string(),
+            None if code.is_empty() => "no answer".into(),
+            None => format!("it answered {code}"),
+        };
+        let runs = match v["resumed"].as_bool() {
+            Some(false) => "; the VM stays paused",
+            _ => "",
+        };
+        Err(io::Error::other(format!(
+            "vfkit did not save the VM: {why}{runs}"
+        )))
     }
 
     impl VmProcess for VfkitProcess {
@@ -570,6 +634,17 @@ mod run {
                 // no REST answer: vfkit's own signal handler stops the VM and exits
                 Err(_) => self.vm.terminate(),
             }
+        }
+
+        fn save(&mut self, path: &Path) -> io::Result<()> {
+            if !self.saveable {
+                // the gw VM: what it keeps in memory never goes to a disk
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this VM was not started to be saved",
+                ));
+            }
+            rest_save(&self.api, path)
         }
 
         fn kill(&mut self) -> io::Result<()> {
@@ -633,6 +708,8 @@ mod tests {
             api: PathBuf::from("/h/run/gw-vfkit.sock"),
             console: PathBuf::from("/h/log/gw-com1.log"),
             console_sock: PathBuf::from("/h/run/gw-com1.sock"),
+            machine_id: None,
+            restore: None,
         }
     }
 
@@ -744,6 +821,51 @@ mod tests {
             .push((1025, PathBuf::from("/h/run/gw.sock_1025")));
         assert!(matches!(
             args(&s, Some(Path::new("/n")), true, None),
+            Err(VmmError::Spec(_))
+        ));
+    }
+
+    /// The zone VM, whose state may be saved: its machine identifier on every start, no entropy
+    /// device (vz would not save it), and a restore only with the identifier.
+    #[test]
+    fn a_vm_that_may_be_saved_keeps_its_machine_identifier() {
+        let plain = args(&spec(), Some(Path::new("/n")), false, None)
+            .unwrap()
+            .join(" ");
+        assert!(plain.contains("virtio-rng"), "{plain}");
+        assert!(
+            !plain.contains("--machine-id") && !plain.contains("--restore-from"),
+            "{plain}"
+        );
+        let mut s = spec();
+        s.machine_id = Some(PathBuf::from("/h/vm/zone/saved/machine-id"));
+        let boot = args(&s, Some(Path::new("/n")), false, None).unwrap();
+        let j = boot.join(" ");
+        assert!(
+            j.ends_with("--machine-id /h/vm/zone/saved/machine-id"),
+            "{j}"
+        );
+        assert!(
+            !j.contains("virtio-rng") && !j.contains("--restore-from"),
+            "{j}"
+        );
+        s.restore = Some(PathBuf::from("/h/vm/zone/saved/state.restoring"));
+        let restore = args(&s, Some(Path::new("/n")), false, None).unwrap();
+        // the same VM as at the save, only told where its state is
+        assert_eq!(&restore[..boot.len()], &boot[..]);
+        assert_eq!(
+            &restore[boot.len()..],
+            ["--restore-from", "/h/vm/zone/saved/state.restoring"]
+        );
+        s.machine_id = None;
+        assert!(matches!(
+            args(&s, Some(Path::new("/n")), false, None),
+            Err(VmmError::Spec(_))
+        ));
+        let mut s = spec();
+        s.machine_id = Some(PathBuf::from("/h/a,b/machine-id"));
+        assert!(matches!(
+            args(&s, Some(Path::new("/n")), false, None),
             Err(VmmError::Spec(_))
         ));
     }

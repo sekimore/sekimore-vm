@@ -15,7 +15,8 @@
 //! Writes are transactions (`BEGIN IMMEDIATE`), so CLIs and the daemon may write at once. The table
 //! refuses what would give two names one disk (`UNIQUE`, `CHECK`), and every read checks the rows
 //! once more: the file is the person's, and a hand can change it past its checks. Later state (a
-//! rename's record, a suspended VM's mark) goes into the same file, as new tables and columns;
+//! rename's record, a suspended VM's mark: [`crate::saves`]) goes into the same file, as new tables
+//! and columns;
 //! the queries name their columns, so a column added by a later version does not disturb.
 
 use std::fs;
@@ -29,8 +30,12 @@ use sekimore_vm_api::{CreateVm, Destroyed, VmState, ZoneVm, ZoneVms, DEFAULT_VM}
 use crate::config::Paths;
 use crate::sizes;
 
+/// What each schema adds to the one before: `STEPS[0]` makes schema 1, `STEPS[1]` schema 2, and so
+/// on. Later state appends a step of its own (a new table, in a module of its own), so that the
+/// file of an older version is brought up to date step by step.
+const STEPS: &[&str] = &[TABLES, crate::saves::TABLE];
 /// The schema this version makes (`PRAGMA user_version`), and the newest it reads.
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = STEPS.len() as i64;
 /// Names nobody can create: the gw VM's and the default zone VM's.
 const RESERVED: [&str; 2] = ["gw", DEFAULT_VM];
 /// How long a write waits for another one (another CLI, the daemon) to end.
@@ -123,8 +128,8 @@ fn folder(id: i64) -> String {
 }
 
 /// Opens the state, making it (and the home) when `make`; `None` when it is not there and not to
-/// be made. A newer schema is refused, not written.
-fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsError> {
+/// be made. A newer schema is refused, not written; an older one is brought up to this one.
+pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsError> {
     let f = file(paths);
     let io_failed = |e: io::Error| VmsError::Failed(format!("{}: {e}", f.display()));
     if !make && !f.exists() {
@@ -183,7 +188,7 @@ fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsError> {
         )));
     }
     if v < SCHEMA {
-        if !make {
+        if v == 0 && !make {
             // nothing was ever written: as no file
             return Ok(None);
         }
@@ -196,7 +201,9 @@ fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsError> {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(failed(paths))?;
         if v < SCHEMA {
-            t.execute_batch(TABLES).map_err(failed(paths))?;
+            for step in &STEPS[v.max(0) as usize..] {
+                t.execute_batch(step).map_err(failed(paths))?;
+            }
             t.pragma_update(None, "user_version", SCHEMA)
                 .map_err(failed(paths))?;
         }
@@ -690,7 +697,7 @@ mod tests {
     fn a_newer_schema_is_not_written() {
         let (_d, p) = home();
         create(&p, &named("a")).unwrap();
-        by_hand(&p, "PRAGMA user_version = 2");
+        by_hand(&p, &format!("PRAGMA user_version = {}", SCHEMA + 1));
         assert_eq!(create(&p, &named("b")).unwrap_err().code(), 500);
         assert!(list(&p, VmState::Stopped)
             .unwrap_err()
@@ -701,6 +708,29 @@ mod tests {
             .query_row("SELECT count(*) FROM vms", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// The file of a version before the saved states: its zone VMs stay, read or written, and the
+    /// new table is added.
+    #[test]
+    fn a_file_of_the_first_schema_is_brought_up_to_date() {
+        let (_d, p) = home();
+        create(&p, &named("a")).unwrap();
+        by_hand(&p, "DROP TABLE saves; PRAGMA user_version = 1");
+        let names = |p: &Paths| {
+            let l = list(p, VmState::Stopped).unwrap();
+            l.vms.into_iter().map(|v| v.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&p), ["zone", "a"]);
+        let c = Connection::open(file(&p)).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA);
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM saves", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     /// Several CLIs and the daemon at once: each its own id, none lost.

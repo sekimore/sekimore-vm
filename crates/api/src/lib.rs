@@ -6,7 +6,8 @@
 //! | Method | Path | Answer |
 //! |---|---|---|
 //! | GET | `/v1/status` | [`Status`] |
-//! | POST | `/v1/up` | [`Status`] once both VMs answer on their control channel |
+//! | POST | `/v1/up` | [`Status`] once both VMs answer on their control channel; takes [`Up`] (no body: the defaults). A zone VM with a saved state is restored, see [`Resumed`] |
+//! | POST | `/v1/vms/{zone}/suspend` | [`Status`] once the zone VM's state is on the disk and the rest is down; the daemon exits after answering. 400: not a zone VM that runs here (the gw VM is never saved); 409: it does not run |
 //! | POST | `/v1/down` | [`Status`]; the daemon exits after answering |
 //! | POST | `/v1/folders` | [`Status`] once the synced folders are those of the settings again |
 //! | POST | `/v1/folders/answer` | `{}` once a [`FolderAnswer`] is taken |
@@ -44,6 +45,27 @@ pub struct Wait {
     pub closed: bool,
 }
 pub const PATH_DOWN: &str = "/v1/down";
+
+/// The body of [`PATH_UP`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Up {
+    /// Boot the zone VM from its disk and discard its saved state, if it has one.
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+/// The path that saves a zone VM's state and stops it.
+pub fn suspend_path(zone: &str) -> String {
+    format!("{PATH_VMS}/{zone}/suspend")
+}
+
+/// The zone of a [`suspend_path`]; `None` for any other path. The name is not checked here.
+pub fn suspend_of(path: &str) -> Option<&str> {
+    path.strip_prefix(PATH_VMS)?
+        .strip_prefix('/')?
+        .strip_suffix("/suspend")
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+}
 pub const PATH_FOLDERS: &str = "/v1/folders";
 pub const PATH_FOLDER_ANSWER: &str = "/v1/folders/answer";
 pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
@@ -79,6 +101,8 @@ pub enum VmState {
     Running,
     Stopping,
     Failed,
+    /// Not running, with its state saved on the disk: the next `up` restores it ([`Saved`]).
+    Suspended,
 }
 
 impl VmState {
@@ -89,6 +113,7 @@ impl VmState {
             VmState::Running => "running",
             VmState::Stopping => "stopping",
             VmState::Failed => "failed",
+            VmState::Suspended => "suspended",
         }
     }
 }
@@ -123,6 +148,34 @@ pub struct VmStatus {
     pub disk: String,
     /// The serial console's log file.
     pub console: String,
+    /// A suspended zone VM: its saved state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<Saved>,
+    /// What the `up` that started this zone VM did with its saved state, if it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<Resumed>,
+}
+
+/// A zone VM's saved state, which the next `up` restores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    /// When it was saved, Unix time.
+    pub at: u64,
+    /// Its size on the disk.
+    pub bytes: u64,
+}
+
+/// What `up` did with a zone VM's saved state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resumed {
+    /// When the state was saved, Unix time.
+    pub saved_at: u64,
+    /// `true`: restored, what ran in the VM runs on. `false`: the VM booted from its disk, what was
+    /// in its memory is lost, its files are kept; the state is gone either way.
+    pub restored: bool,
+    /// Why it was not restored. Absent when `up` was asked to boot from the disk (`fresh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// One wire: a cable between the gw VM and the zone VM, carried by a relay on the host.
@@ -559,6 +612,7 @@ mod tests {
             VmState::Running,
             VmState::Stopping,
             VmState::Failed,
+            VmState::Suspended,
         ] {
             let j = serde_json::to_string(&s).unwrap();
             assert_eq!(j, format!("\"{}\"", s.as_str()));
@@ -582,6 +636,8 @@ mod tests {
                 error: None,
                 disk: "d".into(),
                 console: "c".into(),
+                saved: None,
+                resumed: None,
             }],
             wires: vec![],
             folders: vec![],
@@ -595,6 +651,8 @@ mod tests {
                 && !j.contains("boot")
                 && !j.contains("error")
                 && !j.contains("daemon")
+                && !j.contains("saved")
+                && !j.contains("resumed")
         );
         assert_eq!(serde_json::from_str::<Status>(&j).unwrap(), st);
     }
@@ -610,6 +668,21 @@ mod tests {
             "/v1/vms//a",
         ] {
             assert_eq!(vm_of(p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn a_zone_is_suspended_by_its_own_path() {
+        assert_eq!(suspend_path("zone"), "/v1/vms/zone/suspend");
+        assert_eq!(suspend_of("/v1/vms/zone/suspend"), Some("zone"));
+        for p in [
+            "/v1/vms/suspend",
+            "/v1/vms//suspend",
+            "/v1/vms/a/b/suspend",
+            "/v1/vms/zone/suspended",
+            "/v1/vms/zone",
+        ] {
+            assert_eq!(suspend_of(p), None, "{p}");
         }
     }
 

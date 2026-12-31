@@ -707,6 +707,9 @@ try {
   $ok = $r.Code -eq 0 -and $rd -eq 'ok' -and $h -match '^ok [23]\d\d' -and $h2 -match '^ok [23]\d\d' -and $e2 -match '/24 default via .*/24 default via ' -and $e1 -eq $e2
   Row 'zones.reboot' $(if ($ok) { 'PASS' } else { 'FAIL' }) "down and up: containers $rd, sandbox $h, trusted $h2, ${secs}s after up began; eth0 $(if ($e1 -eq $e2) { "the same: $e2" } else { "$e1 -> $e2" })"
 
+  # suspend and resume of the zone VM (Issue #204): accept-gw.sh has these on the Mac
+  foreach ($sr in 'suspend.save', 'resume.restore', 'resume.gw-fresh', 'resume.stale-refused') { Row $sr 'INFO' 'not yet on Windows (Issue #204)' }
+
   # what a container makes the kernel say stays in the VM: its console is a file here
   $f = Join-Path $VmHome 'log\zone-com1.log'
   # something else may write there (a login prompt after a boot): a little of that is no fault

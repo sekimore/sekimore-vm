@@ -654,6 +654,10 @@ _j=${_k#journal }; _j=${_j%% *}
 [ "${_n:-0}" -gt 0 ] && [ "$_kl" = 0 ] && [ $(( _n1 - _n )) -ge 0 ] && [ $(( _n1 - _n )) -le 2000 ] && [ "${_j:-0}" -ge 100 ] 2>/dev/null && [ "${_k##* }" = 3 ] && grep -q "$_o" "$_f" && [ -n "$_a" ] && case " $_a " in *" hvc0 "*) grep -q "$_w" "$_f" ;; esac
 row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; new in the zone VM's console file here: $(( _n1 - _n )) bytes, kernel lines among them: $([ "$_kl" = 0 ] && echo none || echo yes)${_new:+ ($(printf '%s' "$_new" | cut -c1-300))}; the kernel prints on: $_a; there of a critical line: $(grep -c "$_w" "$_f") (want 1 only with hvc0), of a program's line (control): $(grep -c "$_o" "$_f")"
 
+# --- suspend and resume of the zone VM (Issue #204) -------------------------------------------------
+# shellcheck source=SCRIPTDIR/suspend.sh
+. "$HERE/suspend.sh"
+
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
 _n=$(echo $_b | wc -w | tr -d ' ')

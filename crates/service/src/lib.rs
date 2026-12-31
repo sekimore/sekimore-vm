@@ -13,6 +13,7 @@ pub mod host;
 pub mod http;
 pub mod relay;
 pub mod runtime;
+pub mod saves;
 pub mod secrets;
 mod settings;
 pub mod signing;
