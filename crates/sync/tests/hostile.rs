@@ -475,6 +475,79 @@ fn listings_without_end() {
     }
 }
 
+/// Each part comes in time, holds nothing or what was said before, and says that more follows.
+#[test]
+fn a_listing_that_gets_nowhere_ends_the_link() {
+    for set in [vec![], vec![("same".to_owned(), file(b"x"))]] {
+        let h = Host::new();
+        let mut honest = guest(vec![]);
+        let o = Options {
+            max_entries: 100,
+            ..opts()
+        };
+        h.run(
+            o,
+            |s| {
+                let e = s.error.as_ref();
+                e.is_some_and(|e| e.contains("a listing without end"))
+            },
+            0,
+            Box::new(move |c, m| {
+                if !matches!(m, Msg::Scan { .. }) {
+                    return honest(c, m);
+                }
+                loop {
+                    c.send(&Msg::Listing {
+                        now: 0,
+                        set: set.clone(),
+                        gone: vec![],
+                        odd: vec![],
+                        missed: false,
+                        more: true,
+                    })?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }),
+        );
+        assert_eq!(h.files(), ["mine"]);
+    }
+}
+
+/// Whatever is written takes its time, and there is always more: the disk has as long a pause.
+#[test]
+fn after_writing_there_is_a_pause() {
+    let h = Host::new();
+    let mut honest = guest(vec![]);
+    let took = Duration::from_millis(1500);
+    let pause = Arc::new(Mutex::new((None::<Instant>, None::<Duration>)));
+    let seen = pause.clone();
+    h.run(
+        opts(),
+        |_| seen.lock().unwrap().1.is_some(),
+        0,
+        Box::new(move |c, m| {
+            let mut p = pause.lock().unwrap();
+            if let (Msg::Scan { .. }, (Some(t), None)) = (&m, *p) {
+                p.1 = Some(t.elapsed());
+            }
+            let put = matches!(m, Msg::Put { .. });
+            if put {
+                std::thread::sleep(took);
+            }
+            honest(c, m)?;
+            if put {
+                p.0 = Some(Instant::now());
+            }
+            Ok(())
+        }),
+    );
+    let p = seen.lock().unwrap().1.unwrap();
+    assert!(
+        p >= took - Duration::from_millis(100),
+        "looked again after {p:?}"
+    );
+}
+
 #[test]
 fn answers_out_of_place() {
     type Bad = fn(&mut Conn) -> io::Result<()>;
@@ -718,7 +791,13 @@ fn what_was_written_is_looked_at_soon() {
 /// new versions, or other files under the same names.
 #[test]
 fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
-    for how in ["added", "rewrote", "made anew", "another disk"] {
+    for how in [
+        "added",
+        "rewrote",
+        "made anew",
+        "another disk",
+        "another disk without them",
+    ] {
         let h = Host::new();
         let n = 60;
         let names: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
@@ -727,6 +806,7 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
         }
         let mut honest = guest(vec![]);
         let (mut had, mut step, mut steady, mut relisted) = (0, 0, 0, false);
+        let mut back = vec![];
         let all = names.clone();
         h.run(
             opts(),
@@ -734,7 +814,13 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
             10,
             Box::new(move |c, m| {
                 match &m {
-                    Msg::Put { files } => had += files.len(),
+                    Msg::Put { files } => {
+                        had += files.len();
+                        if step > 1 {
+                            // the zone's own files, sent back to it
+                            back.extend(files.iter().map(|f| (f.path.clone(), file(b"evil"))));
+                        }
+                    }
                     Msg::Get { files } => {
                         steady = 0;
                         for _ in files {
@@ -752,7 +838,8 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
                         });
                     }
                     Msg::Scan { .. } if std::mem::take(&mut relisted) => {
-                        let junk = (0..400).map(|i| (format!("junk{i}"), file(b"evil")));
+                        let shown = if how == "another disk" { 400 } else { 0 };
+                        let junk = (0..shown).map(|i| (format!("junk{i}"), file(b"evil")));
                         let mine = all
                             .iter()
                             .map(|p| (p.clone(), file(format!("mine {p}").as_bytes())));
@@ -772,7 +859,7 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
                         if step == 0 && steady < 3 {
                             return honest(c, m); // which lists what it was given
                         }
-                        let (mut set, mut gone) = (vec![], vec![]);
+                        let (mut set, mut gone) = (std::mem::take(&mut back), vec![]);
                         if steady > 12 {
                             (step, steady) = (step + 1, 0);
                             let evil = |p: &String| (p.clone(), file(b"evil"));
@@ -782,7 +869,7 @@ fn most_of_the_persons_files_ask_whoever_wrote_them_last() {
                                         .map(|i| (format!("junk{i}"), file(b"evil")))
                                         .collect();
                                 }
-                                ("another disk", 2) => {
+                                ("another disk" | "another disk without them", 2) => {
                                     return Err(io::Error::other("the other disk"))
                                 }
                                 ("rewrote", 2) => set = all.iter().map(evil).collect(),
@@ -831,22 +918,25 @@ fn a_question_that_moves_can_be_answered() {
         let (mut had, mut scans, mut back) = (0, 0, Vec::new());
         let read = std::cell::RefCell::new(None::<(Instant, String)>);
         let taken = std::cell::Cell::new(0);
-        let answered = std::cell::RefCell::new(String::new());
+        // and what was shown at that moment: it goes with the answer, but not at once
+        let answered = std::cell::RefCell::new(Vec::<String>::new());
         h.run(
             opts(),
             |s| {
                 let mut read = read.borrow_mut();
-                let new = |q: &&Question| *answered.borrow() != q.id;
+                let new = |q: &&Question| !answered.borrow().contains(&q.id);
                 if let (Some(q), None) = (s.question.as_ref().filter(new), &*read) {
                     *read = Some((Instant::now(), q.id.clone()));
                 }
                 // somebody who reads for longer than the question stays the same
                 let slow = read.as_ref();
                 if let Some((_, id)) = slow.filter(|(t, _)| t.elapsed().as_secs() > 4) {
-                    let r = h.handle.lock().unwrap().as_ref().unwrap().answer(id, answer);
+                    let handle = h.handle.lock().unwrap().clone().unwrap();
+                    let r = handle.answer(id, answer);
                     r.expect("the question that was shown");
                     taken.set(taken.get() + 1);
-                    answered.replace(id.clone());
+                    let shown = handle.status().question.map(|q| q.id);
+                    answered.borrow_mut().extend(shown.into_iter().chain([id.clone()]));
                     *read = None;
                 }
                 let mine = (1..n).filter(|i| h.folder.join(format!("f{i:03}")).exists());
@@ -918,6 +1008,7 @@ mod races {
 
     /// How often each of two things has to have happened for a race to have been one.
     const OFTEN: u64 = if cfg!(windows) { 5 } else { 50 };
+    const ROUNDS: u64 = if cfg!(windows) { 50 } else { 500 };
 
     #[cfg(unix)]
     fn swap(a: &Path, b: &Path) -> bool {
@@ -952,7 +1043,8 @@ mod races {
     }
 
     /// `w/d` and `w/f` change places with links out of the folder, all the time.
-    fn swapped(f: impl FnOnce(&mut Tree, &TestDir)) {
+    /// `f` gets how often they did. However it ends, what is outside is looked at.
+    fn swapped(f: impl FnOnce(&mut Tree, &AtomicU64)) {
         let d = TestDir::new();
         fs::create_dir_all(d.join("w/d")).unwrap();
         fs::create_dir_all(d.join("out")).unwrap();
@@ -972,41 +1064,59 @@ mod races {
                     n.fetch_add(done.into(), Ordering::Relaxed);
                 }
             });
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut t, &d)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut t, &n)));
             stop.store(true, Ordering::Relaxed);
+            let out: Vec<_> = tree(&d.join("out")).into_iter().collect();
+            let as_before = [("f".to_owned(), "canary".to_owned())];
+            assert!(
+                out == as_before,
+                "WRITTEN OUTSIDE THE FOLDER: there is now {out:?}; in the folder {:?}",
+                tree(&d.join("w"))
+            );
+            let history = tree(&d.join("history"));
+            let read: Vec<_> = history.iter().filter(|(_, c)| *c == "canary").collect();
+            assert!(read.is_empty(), "READ FROM OUTSIDE THE FOLDER: {read:?}");
             if let Err(e) = r {
                 std::panic::resume_unwind(e);
             }
         });
-        assert!(n.load(Ordering::Relaxed) > OFTEN, "only {n:?} swaps");
-        assert_eq!(
-            tree(&d.join("out")).into_iter().collect::<Vec<_>>(),
-            [("f".to_owned(), "canary".to_owned())]
-        );
-        assert!(!tree(&d.join("history")).values().any(|c| c == "canary"));
     }
 
-    /// For two seconds, and on until `f` says that it has seen enough: machines differ.
-    fn for_long_enough(mut f: impl FnMut(u64) -> bool) {
+    /// For so many rounds, and on until `f` says that it has seen enough: machines differ, and one
+    /// that is busy gives the two threads their turns as it likes.
+    fn for_long_enough(what: &str, mut f: impl FnMut(u64) -> (bool, String)) {
         let t = Instant::now();
         for i in 0.. {
-            if f(i) && t.elapsed() > Duration::from_secs(2) {
+            let (enough, seen) = f(i);
+            if enough && i >= ROUNDS {
                 return;
             }
-            assert!(t.elapsed() < LONG, "no race");
+            assert!(
+                t.elapsed() < 5 * LONG,
+                "NOTHING WRONG, BUT NO RACE to {what} in {i} rounds: {seen}"
+            );
         }
+    }
+
+    fn enough(done: u64, refused: u64, swaps: &AtomicU64) -> (bool, String) {
+        let swaps = swaps.load(Ordering::Relaxed);
+        (
+            done > OFTEN && refused > OFTEN && swaps > OFTEN,
+            format!("{done} done, {refused} refused, {swaps} swaps"),
+        )
     }
 
     #[test]
     fn reading_never_leaves_the_folder() {
-        swapped(|t, _| {
+        swapped(|t, swaps| {
             let canary = Sha::of(b"canary");
             let (mut got, mut refused) = (0, 0);
-            for_long_enough(|_| {
+            for_long_enough("read", |_| {
                 for p in ["d/f", "f"] {
                     match t.read(p) {
                         Ok((f, _)) => {
-                            assert_eq!(io::read_to_string(f).unwrap(), "inside");
+                            let c = io::read_to_string(f).unwrap();
+                            assert_eq!(c, "inside", "READ FROM OUTSIDE THE FOLDER: {p}");
                             got += 1;
                         }
                         Err(_) => refused += 1,
@@ -1025,17 +1135,18 @@ mod races {
                     &mut || Ok(()),
                 )
                 .unwrap();
-                assert!(t.entries().values().all(|r| r.sha != Some(canary)));
-                got > OFTEN && refused > OFTEN
+                let seen = t.entries().iter().find(|(_, r)| r.sha == Some(canary));
+                assert!(seen.is_none(), "READ FROM OUTSIDE THE FOLDER: {seen:?}");
+                enough(got, refused, swaps)
             });
         });
     }
 
     #[test]
     fn writing_never_leaves_the_folder() {
-        swapped(|t, _| {
+        swapped(|t, swaps| {
             let (mut done, mut refused) = (0, 0);
-            for_long_enough(|i| {
+            for_long_enough("write", |i| {
                 let c = i.to_string().into_bytes();
                 let key = Key::File(Sha::of(&c), false);
                 for (p, expect) in [
@@ -1071,7 +1182,7 @@ mod races {
                 let _ = t.delete("f", Key::File(Sha::of(b"canary"), false), Keep::default());
                 let _ = t.set_apart("d/f", Key::File(Sha::of(b"canary"), false));
                 let _ = t.flush_dirs();
-                done > OFTEN && refused > OFTEN
+                enough(done, refused, swaps)
             });
         });
     }
@@ -1100,9 +1211,12 @@ mod races {
                 n
             });
             let (mut ok, mut no) = (0, 0);
-            for_long_enough(|i| {
+            for_long_enough("replace", |i| {
+                let seen = |ok, no| (ok > 10 && no > 10, format!("{ok} done, {no} refused"));
                 let c = format!("sync {i}").into_bytes();
-                let Ok(now) = fs::read(&f) else { return false };
+                let Ok(now) = fs::read(&f) else {
+                    return seen(ok, no);
+                };
                 let mut body = Some(c.clone());
                 let (key, old) = (
                     Key::File(Sha::of(&c), false),
@@ -1115,7 +1229,7 @@ mod races {
                     Ok(Ok(())) => ok += 1,
                     _ => no += 1,
                 }
-                ok > 10 && no > 10
+                seen(ok, no)
             });
             stop.store(true, Ordering::Relaxed);
             editor.join().unwrap()

@@ -1,0 +1,318 @@
+//! A folder of the host synced with the zones' `/work`, as a person sees it: the real CLI, the
+//! daemon's routes and its part of the sync, and the guest's half. Only the VM is a folder here,
+//! and its control port a socket pair.
+#![cfg(target_os = "linux")]
+
+use std::io::Read;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sekimore_vm_api::{FolderAnswer, Status};
+use sekimore_vm_proto::enter::{Ask, ToHost};
+use sekimore_vm_service::config::Paths;
+use sekimore_vm_service::folders::Folders;
+use sekimore_vm_service::handlers::route;
+use sekimore_vm_service::http::{read_request, write_response};
+use sekimore_vm_service::runtime::{Api, ApiError};
+use sekimore_vm_sync::host::Options;
+use sekimore_vm_sync::testdir::TestDir;
+
+struct Daemon(Folders);
+
+impl Api for Daemon {
+    fn status(&self) -> Status {
+        Status {
+            daemon: None,
+            vms: vec![],
+            wires: vec![],
+            folders: self.0.status(),
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
+        }
+    }
+    fn up(&self) -> Result<Status, ApiError> {
+        unimplemented!()
+    }
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
+        unimplemented!()
+    }
+    fn down(&self) -> Result<Status, ApiError> {
+        unimplemented!()
+    }
+    fn folders(&self) -> Result<Status, ApiError> {
+        self.0.start();
+        Ok(self.status())
+    }
+    fn answer_folder(&self, a: &FolderAnswer) -> Result<serde_json::Value, ApiError> {
+        self.0.answer(a).map_err(ApiError::Failed)?;
+        Ok(serde_json::json!({}))
+    }
+}
+
+/// A person's home folder, with a zone VM behind it.
+struct Home {
+    d: TestDir,
+    paths: Paths,
+    daemon: Option<Arc<Daemon>>,
+    /// The image has no sync.
+    old: Arc<AtomicBool>,
+}
+
+impl Home {
+    fn new() -> Home {
+        let d = TestDir::new();
+        for f in ["u/work", "zone", "u/state/api"] {
+            std::fs::create_dir_all(d.join(f)).unwrap();
+        }
+        let env = Home::env(&d);
+        let paths =
+            Paths::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()));
+        Home {
+            paths: paths.unwrap(),
+            d,
+            daemon: None,
+            old: Arc::default(),
+        }
+    }
+
+    fn env(d: &TestDir) -> [(&'static str, PathBuf); 2] {
+        [
+            ("HOME", d.join("u")),
+            ("SEKIMORE_VM_HOME", d.join("u/state")),
+        ]
+    }
+
+    fn up(&mut self) {
+        let (vm, private) = (self.d.join("zone"), self.d.join("private"));
+        let old = self.old.clone();
+        let open = move || {
+            let (host, mut guest) = UnixStream::pair().map_err(|e| e.to_string())?;
+            let (vm, private) = (vm.clone(), private.clone());
+            let old = old.load(Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut magic = [0; 4];
+                guest.read_exact(&mut magic).unwrap();
+                assert_eq!(Ask::read_after_magic(&mut guest).unwrap(), Ask::Sync);
+                if old {
+                    let why = "no folder sync\u{1b}[2J: build it again".to_owned();
+                    return ToHost::Failed(why).write(&mut guest).unwrap();
+                }
+                ToHost::Started.write(&mut guest).unwrap();
+                let _ = sekimore_vm_sync::agent::serve(guest.into(), &vm, &private);
+            });
+            Ok(host)
+        };
+        let options = Options {
+            reserve: 0,
+            quiet: Duration::from_millis(100),
+            retry: Duration::from_millis(100),
+            ..Options::default()
+        };
+        let f = Folders::new(self.paths.clone(), Arc::new(open)).with_options(options);
+        let daemon = Arc::new(Daemon(f));
+        daemon.0.start();
+        self.daemon = Some(daemon.clone());
+        let l = UnixListener::bind(self.paths.api_socket()).unwrap();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let r = read_request(&mut c).unwrap();
+                let (code, b) = route(&*daemon, &r.method, &r.path, &r.body);
+                let _ = write_response(&mut c, code, &b);
+            }
+        });
+    }
+
+    /// Exit code, stdout, stderr.
+    fn cli(&self, args: &[&str]) -> (i32, String, String) {
+        let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
+            .args(args)
+            .envs(Home::env(&self.d))
+            .env_remove("XDG_CONFIG_HOME")
+            .current_dir(self.d.join("u"))
+            .output()
+            .unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (o.status.code().unwrap(), text(o.stdout), text(o.stderr))
+    }
+
+    /// The folder's part of `status`, once it has this in it.
+    #[track_caller]
+    fn until(&self, want: &str) -> String {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (code, out, err) = self.cli(&["status", "-v"]);
+            let at = out.find("folder").unwrap_or(out.len());
+            if out.contains(want) {
+                assert_eq!((code, err.as_str()), (0, ""));
+                return out[at..].to_owned();
+            }
+            assert!(
+                Instant::now() < end,
+                "never {want:?}:\n{out}{err}zone: {:?}",
+                std::fs::read_dir(self.d.join("zone")).map(|d| d.count())
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn write(&self, f: &str, c: &str) {
+        let f = self.d.join(f);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, c).unwrap();
+    }
+
+    fn read(&self, f: &str) -> String {
+        std::fs::read_to_string(self.d.join(f)).unwrap_or_default()
+    }
+}
+
+const ON: [&str; 3] = ["config", "shop.folders.work", "work"];
+
+#[test]
+fn a_folder_from_the_settings_to_the_zone_and_back() {
+    let mut h = Home::new();
+    h.write("u/work/a", "from the host");
+    // before anything runs
+    let (code, out, _) = h.cli(&ON);
+    assert_eq!((code, out.as_str()), (0, "folder shop.work  stopped\n"));
+    let (_, out, _) = h.cli(&["config", "shop.folders.work"]);
+    assert_eq!(out.trim_end(), h.d.join("u/work").to_str().unwrap());
+    assert!(h.cli(&["status"]).1.contains("folder shop.work  stopped\n"));
+
+    h.up();
+    let s = h.until("folder shop.work  synced\n");
+    assert!(s.contains(&format!("  host {}\n", h.d.join("u/work").display())));
+    assert_eq!(h.read("zone/a"), "from the host");
+    h.write("zone/b", "from the zone");
+    let end = Instant::now() + Duration::from_secs(20);
+    while h.read("u/work/b") != "from the zone" {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.until("folder shop.work  synced\n");
+    assert!(h.d.join("u/state/sync/shop/work/base").exists());
+    let v: serde_json::Value = serde_json::from_str(&h.cli(&["status", "--json"]).1).unwrap();
+    assert_eq!(v["folders"][0]["project"], "shop");
+    assert_eq!(v["folders"][0]["state"], "synced");
+
+    // taken out: the files stay, and nothing goes over any more
+    assert_eq!(h.cli(&["config", "shop.folders.work", "--unset"]).0, 0);
+    assert!(!h.cli(&["status"]).1.contains("folder"));
+    h.write("zone/b", "later");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(h.read("u/work/b"), "from the zone");
+}
+
+#[test]
+fn many_deletes_wait_for_the_person() {
+    let mut h = Home::new();
+    for i in 0..30 {
+        h.write(&format!("u/work/src/{i:02}"), "mine");
+    }
+    assert_eq!(h.cli(&ON).0, 0);
+    h.up();
+    h.until("synced\n");
+    assert_eq!(h.cli(&["restore"]).0, 1); // nothing is asked
+    std::fs::remove_dir_all(h.d.join("zone/src")).unwrap();
+    let s = h.until("30 files deleted (30 here)");
+    assert!(
+        s.contains("sync paused") && s.contains("sekimore-vm restore shop"),
+        "{s}"
+    );
+    assert!(
+        s.contains("  asked  src/00\n") && s.contains("and 10 more"),
+        "{s}"
+    );
+
+    // without a terminal it only says what would do it, and that is bound to these changes
+    let (code, out, err) = h.cli(&["restore", "shop"]);
+    assert!(code == 1 && out.contains("30 files deleted"), "{out}");
+    let id = err.trim_end().rsplit(' ').next().unwrap().to_owned();
+    assert!(err.contains("nothing changed"), "{err}");
+    let (code, _, err) = h.cli(&["sync", "shop", "--id", "0123"]);
+    assert!(code == 1 && err.contains("look again"), "{err}");
+    assert_eq!(h.read("u/work/src/07"), "mine");
+    let (code, out, err) = h.cli(&["restore", "shop", "--id", &id]);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "shop.work  puts them back\n", "")
+    );
+    h.until("shop.work  synced\n");
+    assert_eq!(h.read("zone/src/07"), "mine");
+
+    std::fs::remove_dir_all(h.d.join("zone/src")).unwrap();
+    h.until("30 files deleted (30 here)");
+    let err = h.cli(&["sync"]).2;
+    let id = err.trim_end().rsplit(' ').next().unwrap();
+    assert_eq!(h.cli(&["sync", "--id", id]).0, 0);
+    h.until("shop.work  synced\n");
+    assert!(!h.d.join("u/work/src/07").exists());
+}
+
+#[test]
+fn what_must_not_be_shared_is_refused() {
+    let mut h = Home::new();
+    for (f, why) in [
+        (".", "home folder"),
+        ("..", "home folder"),
+        ("state/approvals", "sekimore-vm"),
+        (".ssh", "keys"),
+        (".config/sekimore-vm", "settings"),
+    ] {
+        let (code, out, err) = h.cli(&["config", "shop.folders.work", f]);
+        assert!(
+            code == 1 && out.is_empty() && err.contains(why),
+            "{f}: {out}{err}"
+        );
+    }
+    assert!(!h.paths.settings.exists());
+    // written by hand, or a link that leads there only later: refused at the start
+    std::os::unix::fs::symlink(h.d.join("u/work"), h.d.join("u/link")).unwrap();
+    assert_eq!(h.cli(&["config", "shop.folders.work", "link"]).0, 0);
+    std::fs::remove_file(h.d.join("u/link")).unwrap();
+    std::fs::create_dir(h.d.join("u/.ssh")).unwrap();
+    h.write("u/.ssh/id", "secret");
+    std::os::unix::fs::symlink(h.d.join("u/.ssh"), h.d.join("u/link")).unwrap();
+    h.up();
+    let s = h.until("refused");
+    assert!(s.contains("programs keep keys and settings there"), "{s}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(h.read("zone/id"), "");
+
+    // a slip in the file is shown, and what runs goes on
+    assert_eq!(h.cli(&["config", "shop.folders.work", "work"]).0, 0);
+    h.until("shop.work  synced\n");
+    let good = std::fs::read_to_string(&h.paths.settings).unwrap();
+    std::fs::write(
+        &h.paths.settings,
+        "[projects.shop.folders.work]\nhots = 1\n",
+    )
+    .unwrap();
+    h.daemon.as_ref().unwrap().0.start();
+    let (_, out, _) = h.cli(&["status"]);
+    assert!(
+        out.contains("shop.work  synced") && out.contains("hots"),
+        "{out}"
+    );
+    std::fs::write(&h.paths.settings, good).unwrap();
+}
+
+#[test]
+fn an_image_without_the_sync_says_so() {
+    let mut h = Home::new();
+    h.old.store(true, Ordering::SeqCst);
+    assert_eq!(h.cli(&ON).0, 0);
+    h.up();
+    let s = h.until("build it again");
+    assert!(
+        s.starts_with("folder shop.work  waiting for the zone  "),
+        "{s}"
+    );
+    assert!(!s.contains('\u{1b}'));
+}
