@@ -42,6 +42,9 @@ def beat():
         buf[:] = json.dumps({"n": n, "up": time.monotonic(), "consoles": con}).encode().ljust(4096, b"\0")
         os.pwrite(fd, buf, 0)
         time.sleep(0.5)
+        if time.monotonic() > 300:  # nobody on the host ended this VM
+            with open("/proc/sysrq-trigger", "w") as f:
+                f.write("o")
 
 
 def flood(mode):

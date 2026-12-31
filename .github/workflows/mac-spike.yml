@@ -101,8 +101,8 @@ jobs:
                 export CABLE=vsock CABLE_MTU="$WIRE_MTU_INPUT"
                 if [ "$MTU_SWEEP_INPUT" = true ]; then export CABLE_MTUS="1500 9000 16384 65520"; fi
               fi ;;
-            # a run of its own (Issue #160)
-            console) spike/vz-wiring/console.sh </dev/null; exit ;;
+            # a run of its own (Issue #160); exec: a cancel reaches it, and it ends its VM
+            console) exec spike/vz-wiring/console.sh </dev/null ;;
             *) echo "bad mode" >&2; exit 1 ;;
           esac
           # No terminal here, so run.sh does not wait for Enter at the end.
