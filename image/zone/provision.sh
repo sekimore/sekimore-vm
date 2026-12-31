@@ -152,10 +152,11 @@ LC_ALL=C awk -v names="$names" 'BEGIN { split(names, a, " "); for (i in a) ok[a[
 }
 END { if (bad) exit 1; printf "%s", out }' "$f" || no "a line that is not for it to set"
 EOF
-# each try has a log of its own; why one failed goes into this script's log
+# in /var/tmp: /tmp is in memory, half of what the VM has, and the tree does not fit there on amd64.
+# Each try has a log of its own; why one failed goes into this script's log
 # shellcheck disable=SC2016 # "$1" in a hook is mmdebstrap's, the root of the new tree
 rootfs() {
-  mmdebstrap --variant=minbase \
+  TMPDIR=/var/tmp mmdebstrap --variant=minbase \
   --include=systemd,systemd-sysv,dbus,iproute2,iputils-ping,netcat-openbsd,curl,ca-certificates,procps,git,openssh-client,docker.io,docker-cli,apparmor,python3,busybox-static,openssh-server \
   --customize-hook='du -cm "$1"/var/cache/apt/archives/*.deb | tail -n 1 | cut -f1 > /tmp/sekivm-debs; date +%s >> /tmp/sekivm-debs' \
   --customize-hook='chroot "$1" useradd -m -u 1000 -U -s /bin/bash -G docker dev' \
