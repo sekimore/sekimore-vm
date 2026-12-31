@@ -1,45 +1,37 @@
 //! When each kept version of a project's rules was approved, and what it changes in a zone against
-//! the version before it. Worked out here from the approved copies and the project's file with the
-//! gateway's own reader, never asked of the gateway: what it says is not what the person approved.
+//! the version before it. The change is the one `approve` shows: sekimore-gw's own
+//! `request::changes`, run here on the approved copies and the project's file with the person's
+//! settings. The gateway is not asked: what it says is not what the person approved.
 //!
-//! What a zone reaches is a set of host and port: a domain entry is its pattern at 80 and 443, an
-//! entry of `allow_tcp` its host and port, a host at a private address each of its ports with its
-//! range. A name `trusted.remove` takes out of a wildcard that stays is kept as a cut: it closes
-//! when it comes and opens when it goes. The person's settings do not count, nor forges' repositories,
-//! secrets or signing: what is counted is the hosts the project's file opens.
+//! A changed line that opens or closes hosts becomes items of host and port, in the zones where it
+//! does so: a domain at 80 and 443, `host:port`, a host at a private address at its ports with its
+//! range, a forge's `log_hosts` at 443, a forge's host that its ceiling no longer closes at 80 and
+//! 443. Secrets, a forge's repositories and permissions, and `git_signing` are only marked as
+//! changed: what they hold is not shown.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sekimore_gw_config::rules::{effective, Added, Project, Settings};
-use sekimore_gw_core::{AllowList, Pattern};
+use sekimore_gw_config::request::{changes, Change, Effect, Request};
+/// The person's settings as sekimore-gw reads them.
+pub use sekimore_gw_config::rules::Settings;
+use sekimore_gw_config::rules::{effective, forges_of, Project};
+use sekimore_gw_core::{parse_cidr, Pattern, RuleSet};
 use serde::Serialize;
 
-use crate::store::{Approval, Store};
+use crate::store::{sha256_hex, Approval, Store};
 
 /// Earlier versions shown, newest first.
 pub const EARLIER_MAX: usize = 10;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Reach {
-    host: String,
-    port: u16,
-    /// Of a host at a private address.
-    range: Option<String>,
-    /// Taken out of a wildcard that stays: `trusted.remove: [a.x.example]` under `.x.example`.
-    cut: bool,
-}
-
-type Reaches = BTreeSet<Reach>;
-
 /// One host at one port that a version opens (`+`) or closes (`-`) in a zone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Item {
-    pub op: &'static str,
+    pub zone: String,
     pub host: String,
     pub port: u16,
-    pub zone: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<String>,
+    pub op: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,6 +45,9 @@ pub struct Version {
     pub opens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closes: Option<usize>,
+    /// Of `secrets`, `repos` and `git_signing`, those that differ.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -62,9 +57,12 @@ pub struct Waiting {
     pub opens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closes: Option<usize>,
-    /// Ordered by host, port, range and op. None: the file or the approved copy does not read.
+    /// Each once, ordered by host, port, range and op. None: the file or the approved copy does
+    /// not read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<Item>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,114 +76,215 @@ pub struct ZoneVersions {
     pub waiting: Option<Waiting>,
 }
 
-/// What `config` lets a zone reach.
-fn reach(config: &[u8], caller_keys: &[String], trusted: bool) -> Option<Reaches> {
-    let p = Project::read(config, caller_keys).ok()?;
-    let set = effective(&p, &Settings::default(), "", trusted).ok()?;
-    let names = |v: &[&String]| -> Option<AllowList> {
-        let v: Vec<&String> = v.iter().copied().filter(|e| !e.contains(':')).collect();
-        AllowList::parse(&v).ok()
-    };
-    let base = names(&p.allow_domains.iter().collect::<Vec<_>>())?;
-    let mut web: Vec<Pattern> = base.patterns().to_vec();
-    let mut cuts: Vec<Pattern> = Vec::new();
-    if trusted {
-        let remove = names(&p.trusted.remove.iter().collect::<Vec<_>>())?;
-        web.retain(|w| !remove.patterns().iter().any(|r| r.covers(w)));
-        cuts = remove.patterns().to_vec();
-        cuts.retain(|r| web.iter().any(|w| w.meets(r)));
-        let added: Vec<&String> = p
-            .trusted
-            .add
-            .iter()
-            .filter_map(|a| match a {
-                Added::Text(t) => Some(t),
-                Added::Private(_) => None,
-            })
-            .collect();
-        let added = names(&added)?;
-        cuts.retain(|r| !added.patterns().iter().any(|a| a.covers(r)));
-        web.extend(added.patterns().iter().cloned());
-    }
-    // a name the rules close after all, as a forge's other host was cut away
-    web.retain(|w| !matches!(w, Pattern::Exact(n) if !set.allows_public_name(n)));
-    let mut out = Reaches::new();
-    let both = web
+/// What `of_zones` needs besides the store: as `approve` has it.
+pub struct Context<'a> {
+    pub settings: &'a Settings,
+    /// (name, trusted), in their order.
+    pub zones: &'a [(String, bool)],
+}
+
+/// A copy read as `approve` reads it: with the keys named at the approval, and those of the file
+/// that sekimore-gw does not have yet (`crate::NOT_YET`).
+fn read(bytes: &[u8], caller_keys: &[String]) -> Option<Project> {
+    let first = Request::read(bytes, caller_keys);
+    let more: Vec<String> = first
+        .others_keys
         .iter()
-        .map(|w| (w, false))
-        .chain(cuts.iter().map(|c| (c, true)));
-    for (w, cut) in both {
-        for port in [80, 443] {
-            out.insert(Reach {
-                host: w.to_string(),
-                port,
-                range: None,
-                cut,
-            });
-        }
+        .flatten()
+        .filter(|k| crate::NOT_YET.iter().any(|(n, _)| *n == k.key))
+        .filter(|k| !caller_keys.contains(&k.key))
+        .map(|k| k.key.clone())
+        .collect();
+    if more.is_empty() {
+        return first.project.ok();
     }
-    for (host, port) in set.tcp() {
-        out.insert(Reach {
-            host: host.clone(),
-            port: *port,
-            range: None,
-            cut: false,
+    Project::read(bytes, &[caller_keys, &more].concat()).ok()
+}
+
+/// What `new` changes against `old`, in every zone.
+#[derive(Debug, Default)]
+struct Compared {
+    items: BTreeSet<Item>,
+    changed: BTreeSet<&'static str>,
+}
+
+impl Compared {
+    fn of(&self, zone: &str) -> Vec<Item> {
+        self.items
+            .iter()
+            .filter(|i| i.zone == zone)
+            .cloned()
+            .collect()
+    }
+
+    /// Hosts opened and hosts closed in `zone`.
+    fn count(&self, zone: &str) -> (usize, usize) {
+        let hosts = |op| {
+            let of = self.items.iter().filter(|i| i.zone == zone && i.op == op);
+            of.map(|i| &i.host).collect::<BTreeSet<_>>().len()
+        };
+        (hosts("+"), hosts("-"))
+    }
+
+    fn changed(&self) -> Vec<&'static str> {
+        self.changed.iter().copied().collect()
+    }
+}
+
+/// The rules of one zone before and after.
+struct Sides<'a> {
+    zone: &'a str,
+    trusted: bool,
+    before: RuleSet,
+    after: RuleSet,
+}
+
+/// A private range as it is written, and as a network.
+type Range = (String, (std::net::Ipv4Addr, u8));
+
+/// Where an entry of the hosts' lists points: (host, ports, range).
+fn target(entry: &str) -> Option<(String, Vec<u16>, Option<Range>)> {
+    if let Some((host, rest)) = entry.split_once(" in ") {
+        let (range, ports) = rest.split_once(" on port").unwrap_or((rest, ""));
+        let ports: Vec<u16> = ports
+            .trim_start_matches('s')
+            .split(',')
+            .filter_map(|p| p.trim().parse().ok())
+            .collect();
+        let ports = if ports.is_empty() {
+            vec![80, 443]
+        } else {
+            ports
+        };
+        let net = parse_cidr(range)?;
+        return Some((host.into(), ports, Some((range.into(), net))));
+    }
+    match entry.rsplit_once(':') {
+        Some((host, port)) => Some((host.into(), vec![port.parse().ok()?], None)),
+        None => Some((entry.into(), vec![80, 443], None)),
+    }
+}
+
+/// Whether the entry opens (`+`) or closes in this zone.
+fn works(entry: &str, op: &str, z: &Sides) -> bool {
+    let (with, without) = match op {
+        "+" => (&z.after, &z.before),
+        _ => (&z.before, &z.after),
+    };
+    let Some((host, ports, range)) = target(entry) else {
+        return false;
+    };
+    if let Some((_, net)) = range {
+        let open = |s: &RuleSet, p: &u16| s.opens_range(&host, *p, net);
+        return ports.iter().any(|p| open(with, p) && !open(without, p));
+    }
+    if !entry.contains(':') {
+        let Ok(p) = Pattern::parse(&host) else {
+            return false;
+        };
+        // a name of the entry and one under it stand for all, as sekimore-gw judges it
+        let names = [p.base().to_string(), format!("?.{}", p.base())];
+        let mut names = names.iter().filter(|n| p.matches(n));
+        return names.any(|n| with.allows_public_name(n) && !without.allows_public_name(n));
+    }
+    ports
+        .iter()
+        .any(|p| with.allows_public_tcp(&host, *p) && !without.allows_public_tcp(&host, *p))
+}
+
+fn compare(old: Option<&Project>, new: &Project, project: &str, c: &Context) -> Option<Compared> {
+    let s = c.settings;
+    let found = changes(old, new, s, project).ok()?;
+    let mut sides = Vec::new();
+    for (zone, trusted) in c.zones {
+        sides.push(Sides {
+            zone,
+            trusted: *trusted,
+            before: match old {
+                Some(p) => effective(p, s, project, *trusted).ok()?,
+                None => RuleSet::default(),
+            },
+            after: effective(new, s, project, *trusted).ok()?,
         });
     }
-    for e in set.private() {
-        let (net, prefix) = e.range();
-        for port in e.ports() {
-            out.insert(Reach {
-                host: e.host().into(),
-                port: *port,
-                range: Some(format!("{net}/{prefix}")),
-                cut: false,
-            });
-        }
+    let mut out = Compared::default();
+    for ch in found.added.iter().chain(&found.removed) {
+        one(ch, old, new, &sides, &mut out);
     }
     Some(out)
 }
 
-/// What `new` changes against `old`; with no `old`, all of it opens. A cut that comes closes, and
-/// one that goes opens, where the other side opens the names around it.
-fn diff(old: Option<&Reaches>, new: &Reaches, zone: &str) -> Vec<Item> {
-    let empty = Reaches::new();
-    let old = old.unwrap_or(&empty);
-    let around = |side: &Reaches, cut: &Reach| {
-        let Ok(c) = Pattern::parse(&cut.host) else {
-            return false;
-        };
-        let web = side.iter().filter(|r| !r.cut && r.range.is_none());
-        web.filter_map(|r| Pattern::parse(&r.host).ok())
-            .any(|w| w.meets(&c))
+fn one(ch: &Change, old: Option<&Project>, new: &Project, sides: &[Sides], out: &mut Compared) {
+    let mark = match ch.line.key {
+        "secrets" => Some("secrets"),
+        "git_signing" => Some("git_signing"),
+        "forges" => Some("repos"),
+        _ => None,
     };
-    let item = |op: &'static str, r: &Reach| Item {
-        op,
-        host: r.host.clone(),
-        port: r.port,
-        zone: zone.into(),
-        range: r.range.clone(),
+    let op = match ch.effect {
+        Effect::Opens => "+",
+        Effect::Closes => "-",
+        Effect::None => {
+            out.changed.extend(mark);
+            return;
+        }
     };
-    let came = new.difference(old).filter_map(|r| match r.cut {
-        false => Some(item("+", r)),
-        true => around(old, r).then(|| item("-", r)),
-    });
-    let went = old.difference(new).filter_map(|r| match r.cut {
-        false => Some(item("-", r)),
-        true => around(new, r).then(|| item("+", r)),
-    });
-    let mut out: Vec<Item> = came.chain(went).collect();
-    out.sort_by(|a, b| (&a.host, a.port, &a.range, a.op).cmp(&(&b.host, b.port, &b.range, b.op)));
-    out
-}
-
-/// Hosts opened and hosts closed.
-fn count(items: &[Item]) -> (usize, usize) {
-    let hosts = |op| {
-        let of = items.iter().filter(|i| i.op == op).map(|i| &i.host);
-        of.collect::<BTreeSet<_>>().len()
+    let entry = ch.line.entry.as_str();
+    let mut put = |z: &Sides, host: &str, ports: &[u16], range: Option<String>| {
+        for port in ports {
+            out.items.insert(Item {
+                zone: z.zone.into(),
+                host: host.into(),
+                port: *port,
+                range: range.clone(),
+                op,
+            });
+        }
     };
-    (hosts("+"), hosts("-"))
+    match (ch.line.key, &ch.forge) {
+        ("secrets" | "git_signing", _) => out.changed.extend(mark),
+        ("forges", Some(a)) if a.what == "log_hosts" => {
+            let Some((_, host)) = entry.split_once(" log_hosts ") else {
+                return;
+            };
+            let project = if op == "+" { Some(new) } else { old };
+            for z in sides {
+                let set = if op == "+" { &z.after } else { &z.before };
+                let reached = project
+                    .and_then(|p| forges_of(p, set).ok())
+                    .is_some_and(|f| f.iter().any(|f| f.host == a.host));
+                if reached {
+                    put(z, host, &[443], None);
+                }
+            }
+        }
+        ("forges", Some(a)) if a.what == "closed_in" => {
+            for z in sides
+                .iter()
+                .filter(|z| entry.contains(&format!(" in the {} zone", z.zone)))
+            {
+                put(z, &a.host, &[80, 443], None);
+            }
+        }
+        ("forges", _) => out.changed.extend(mark),
+        (key, _) => {
+            let Some((host, ports, range)) = target(entry) else {
+                return;
+            };
+            let range = range.map(|r| r.0);
+            let of_zone = |z: &&Sides| z.trusted || !key.starts_with("trusted.");
+            let zones: Vec<&Sides> = sides.iter().filter(of_zone).collect();
+            let working: Vec<&&Sides> = zones.iter().filter(|z| works(entry, op, z)).collect();
+            // it works by a way not looked at here (a name removed also for TCP): where it can
+            let zones: Vec<&Sides> = match working.is_empty() {
+                true => zones,
+                false => working.into_iter().copied().collect(),
+            };
+            for z in zones {
+                put(z, &host, &ports, range.clone());
+            }
+        }
+    }
 }
 
 /// Unix seconds as UTC in RFC 3339.
@@ -209,13 +308,13 @@ pub fn rfc3339(unix: u64) -> String {
     )
 }
 
-/// For each zone (name, trusted): the approved version `a`, the ones approved before it that the
-/// history names, and `waiting`, the project's file when it is another version. Reads only.
+/// For each zone: the approved version `a`, the ones approved before it that the history names,
+/// and `waiting`, the project's file when it is another version. Reads only.
 pub fn of_zones(
     store: &Store,
     a: &Approval,
     waiting: Option<&[u8]>,
-    zones: &[(String, bool)],
+    c: &Context,
 ) -> Vec<ZoneVersions> {
     // one entry for each approval, the same version again in a row being one
     let mut chain: Vec<(u64, String)> = Vec::new();
@@ -230,51 +329,56 @@ pub fn of_zones(
     }
     // those shown, and the one before the oldest of them, which it is counted against
     let chain = chain.split_off(chain.len().saturating_sub(EARLIER_MAX + 2));
-    let copies: BTreeMap<&str, Option<Vec<u8>>> = chain
+    let read_copy = |s: &str| store.copy_of(s).ok().and_then(|b| read(&b, &a.caller_keys));
+    let projects: BTreeMap<&str, Option<Project>> = chain
         .iter()
-        .map(|(_, s)| (s.as_str(), store.copy_of(s).ok()))
+        .map(|(_, s)| (s.as_str(), read_copy(s)))
         .collect();
-    let keys = &a.caller_keys;
-    zones
+    let of = |i: usize| projects.get(chain[i].1.as_str()).and_then(Option::as_ref);
+    // what each one changes against the one before it
+    let compared: Vec<Option<Compared>> = (0..chain.len())
+        .map(|i| match (i.checked_sub(1).map(of), of(i)) {
+            (Some(None), _) | (_, None) => None,
+            (old, Some(new)) => compare(old.flatten(), new, &a.project, c),
+        })
+        .collect();
+    let last = chain.len() - 1;
+    let waiting = waiting.map(|b| {
+        let new = read(b, &a.caller_keys);
+        let found = match (of(last), &new) {
+            (Some(old), Some(new)) => compare(Some(old), new, &a.project, c),
+            _ => None,
+        };
+        (sha256_hex(b), found)
+    });
+    c.zones
         .iter()
-        .map(|(zone, trusted)| {
-            let reaches: BTreeMap<&str, Option<Reaches>> = copies
-                .iter()
-                .map(|(s, b)| (*s, b.as_ref().and_then(|b| reach(b, keys, *trusted))))
-                .collect();
-            let of = |i: usize| reaches.get(chain[i].1.as_str()).and_then(Option::as_ref);
+        .map(|(zone, _)| {
             let version = |i: usize| {
-                let counts = match (i.checked_sub(1).map(of), of(i)) {
-                    (Some(None), _) | (_, None) => None,
-                    (Some(Some(old)), Some(new)) => Some(count(&diff(Some(old), new, zone))),
-                    (None, Some(new)) => Some(count(&diff(None, new, zone))),
-                };
+                let x = compared[i].as_ref();
+                let counts = x.map(|x| x.count(zone));
                 Version {
                     version: chain[i].1.clone(),
                     approved_at: rfc3339(chain[i].0),
                     opens: counts.map(|c| c.0),
                     closes: counts.map(|c| c.1),
+                    changed: x.map(Compared::changed).unwrap_or_default(),
                 }
             };
-            let last = chain.len() - 1;
-            let waiting = waiting.map(|b| {
-                let changes = match (of(last), reach(b, keys, *trusted)) {
-                    (Some(old), Some(new)) => Some(diff(Some(old), &new, zone)),
-                    _ => None,
-                };
-                let counts = changes.as_deref().map(count);
-                Waiting {
-                    version: crate::store::sha256_hex(b),
-                    opens: counts.map(|c| c.0),
-                    closes: counts.map(|c| c.1),
-                    changes,
-                }
-            });
             ZoneVersions {
                 zone: zone.clone(),
                 approved: version(last),
                 earlier: (0..last).rev().take(EARLIER_MAX).map(version).collect(),
-                waiting,
+                waiting: waiting.as_ref().map(|(sha, found)| {
+                    let counts = found.as_ref().map(|x| x.count(zone));
+                    Waiting {
+                        version: sha.clone(),
+                        opens: counts.map(|c| c.0),
+                        closes: counts.map(|c| c.1),
+                        changes: found.as_ref().map(|x| x.of(zone)),
+                        changed: found.as_ref().map(Compared::changed).unwrap_or_default(),
+                    }
+                }),
             }
         })
         .collect()
@@ -292,10 +396,25 @@ mod tests {
         assert_eq!(rfc3339(4_107_542_400), "2100-03-01T00:00:00Z");
     }
 
-    fn items(old: &str, new: &str, trusted: bool) -> Vec<String> {
-        let r = |c: &str| reach(c.as_bytes(), &[], trusted).unwrap();
-        let old = r(old);
-        diff(Some(&old), &r(new), "z")
+    const ZONES: [(&str, bool); 2] = [("sandbox", false), ("trusted", true)];
+
+    fn compared(old: &str, new: &str, settings: &str) -> Compared {
+        let s = match settings {
+            "" => Settings::default(),
+            t => Settings::read(t.as_bytes()).unwrap(),
+        };
+        let zones: Vec<(String, bool)> = ZONES.iter().map(|(z, t)| (z.to_string(), *t)).collect();
+        let c = Context {
+            settings: &s,
+            zones: &zones,
+        };
+        let old = read(old.as_bytes(), &[]).unwrap();
+        compare(Some(&old), &read(new.as_bytes(), &[]).unwrap(), "shop", &c).unwrap()
+    }
+
+    fn items(old: &str, new: &str, settings: &str, zone: &str) -> Vec<String> {
+        compared(old, new, settings)
+            .of(zone)
             .iter()
             .map(|i| match &i.range {
                 Some(n) => format!("{} {} {} {n}", i.op, i.host, i.port),
@@ -308,18 +427,89 @@ mod tests {
     fn a_change_is_host_and_port_in_a_stable_order() {
         let old = "allow_domains: [pypi.org, .old.example]\nallow_tcp: [\"git.example:22\"]\n";
         let new = "allow_domains: [\"*.cloud.example\", pypi.org]\nallow_private:\n  - { host: db.example, range: 10.20.0.0/16, ports: [22] }\n";
+        let want = [
+            "+ *.cloud.example 80",
+            "+ *.cloud.example 443",
+            "- .old.example 80",
+            "- .old.example 443",
+            "+ db.example 22 10.20.0.0/16",
+            "- git.example 22",
+        ];
+        assert_eq!(items(old, new, "", "sandbox"), want);
+        assert_eq!(items(old, new, "", "trusted"), want);
+        assert!(items(old, old, "", "sandbox").is_empty());
+    }
+
+    #[test]
+    fn the_same_host_from_two_lines_is_one_item() {
+        let old = "allow_domains: []\n";
+        let new = "allow_domains: [pypi.org]\ntrusted:\n  add: [pypi.org]\n";
         assert_eq!(
-            items(old, new, false),
-            [
-                "+ *.cloud.example 80",
-                "+ *.cloud.example 443",
-                "- .old.example 80",
-                "- .old.example 443",
-                "+ db.example 22 10.20.0.0/16",
-                "- git.example 22",
-            ]
+            items(old, new, "", "trusted"),
+            ["+ pypi.org 80", "+ pypi.org 443"]
         );
-        assert!(items(old, old, false).is_empty());
+        // both lines open it there
+        let (o, n) = (
+            read(old.as_bytes(), &[]),
+            read(new.as_bytes(), &[]).unwrap(),
+        );
+        let found = changes(o.as_ref(), &n, &Settings::default(), "shop").unwrap();
+        let opening = found.added.iter().filter(|c| c.effect == Effect::Opens);
+        assert_eq!(opening.count(), 2);
+    }
+
+    #[test]
+    fn a_name_taken_out_of_a_wildcard_opens_when_it_goes_and_closes_when_it_comes() {
+        let cut = "allow_domains: [.x.example]\ntrusted:\n  remove: [a.x.example]\n";
+        let whole = "allow_domains: [.x.example]\n";
+        assert_eq!(
+            items(cut, whole, "", "trusted"),
+            ["+ a.x.example 80", "+ a.x.example 443"]
+        );
+        assert_eq!(
+            items(whole, cut, "", "trusted"),
+            ["- a.x.example 80", "- a.x.example 443"]
+        );
+        assert!(items(cut, whole, "", "sandbox").is_empty());
+    }
+
+    #[test]
+    fn log_hosts_of_a_forge_open() {
+        let old = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com, repos: [{name: o/r}]}]\n";
+        let new = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com, log_hosts: [.logs.example], repos: [{name: o/r}]}]\n";
+        for zone in ["sandbox", "trusted"] {
+            assert_eq!(items(old, new, "", zone), ["+ .logs.example 443"]);
+        }
+        assert!(compared(old, new, "").changed.is_empty());
+    }
+
+    #[test]
+    fn a_forge_dropped_under_a_ceiling_opens_its_host() {
+        let old = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com, repos: [{name: o/r}]}]\n";
+        let new = "allow_domains: [github.com, api.github.com]\n";
+        let ceiling = "ceiling: {deny_domains: [api.github.com]}\n";
+        for zone in ["sandbox", "trusted"] {
+            let got = items(old, new, ceiling, zone);
+            assert_eq!(got, ["+ github.com 80", "+ github.com 443"], "{zone}");
+            // without the ceiling the host was open before as well
+            assert!(items(old, new, "", zone).is_empty(), "{zone}");
+        }
+    }
+
+    #[test]
+    fn secrets_repositories_and_signing_are_marked_not_shown() {
+        let old = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com, repos: [{name: o/r}]}]\n";
+        let new = "allow_domains: [github.com, api.github.com]\nforges: [{host: github.com, repos: [{name: o/r, mode: read-write}]}]\ngit_signing: true\n";
+        let c = compared(old, new, "");
+        assert_eq!(c.changed(), ["git_signing", "repos"]);
+        assert!(c.items.is_empty());
+    }
+
+    #[test]
+    fn a_key_sekimore_gw_does_not_have_yet_is_read_past() {
+        let p = read(b"name: shop\nallow_domains: [pypi.org]\n", &[]).unwrap();
+        assert_eq!(p.allow_domains, ["pypi.org"]);
+        assert!(read(b"unknown_key: 1\n", &[]).is_none());
     }
 
     #[test]
@@ -343,13 +533,19 @@ mod tests {
             .append(true)
             .open(d.join("history.jsonl"))
             .unwrap();
-        std::io::Write::write_all(&mut f, b"{\"at_unix\": 1, \"event\": \"appr\n").unwrap();
+        std::io::Write::write_all(&mut f, b"{\"at_unix\": 1, \"event\": \"appr\n\xff\xfe\n")
+            .unwrap();
         let new = "allow_domains: [a.example, b.example]\n";
         let a = store
             .approve("shop", path, &req(new), vec![], vec![])
             .unwrap();
+        let s = Settings::default();
         let zones = [("sandbox".to_string(), false)];
-        let z = &of_zones(&store, &a, None, &zones)[0];
+        let c = Context {
+            settings: &s,
+            zones: &zones,
+        };
+        let z = &of_zones(&store, &a, None, &c)[0];
         assert_eq!((z.approved.opens, z.approved.closes), (Some(1), Some(0)));
         assert_eq!(z.earlier.len(), 1);
         assert_eq!(
@@ -357,46 +553,10 @@ mod tests {
             (Some(1), Some(0))
         );
         std::fs::remove_file(d.join("approved").join(&old.sha256).join("config.yml")).unwrap();
-        let z = &of_zones(&store, &a, None, &zones)[0];
+        let z = &of_zones(&store, &a, None, &c)[0];
         assert_eq!((z.approved.opens, z.approved.closes), (None, None));
         assert_eq!(z.earlier[0].version, old.sha256);
         assert_eq!(z.earlier[0].opens, None);
         std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn the_trusted_zone_has_its_difference() {
-        let c = "allow_domains: [pypi.org, .x.example]\ntrusted:\n  add: [deploy.example, \"ssh.example:22\"]\n  remove: [pypi.org, a.x.example]\n";
-        let none = "allow_domains: []\n";
-        assert_eq!(
-            items(none, c, true),
-            [
-                "+ .x.example 80",
-                "+ .x.example 443",
-                "+ deploy.example 80",
-                "+ deploy.example 443",
-                "+ ssh.example 22",
-            ]
-        );
-        assert_eq!(items(none, c, false).len(), 4);
-    }
-
-    #[test]
-    fn a_name_taken_out_of_a_wildcard_opens_when_it_goes_and_closes_when_it_comes() {
-        let cut =
-            "allow_domains: [.x.example]\ntrusted:\n  remove: [a.x.example, \"*.y.x.example\"]\n";
-        let whole = "allow_domains: [.x.example]\n";
-        let ports = |op: &str, h: &str| [format!("{op} {h} 80"), format!("{op} {h} 443")];
-        let opened = [ports("+", "*.y.x.example"), ports("+", "a.x.example")].concat();
-        assert_eq!(items(cut, whole, true), opened);
-        let closed = [ports("-", "*.y.x.example"), ports("-", "a.x.example")].concat();
-        assert_eq!(items(whole, cut, true), closed);
-        assert!(items(cut, whole, false).is_empty());
-        // added back in the same difference: nothing is taken out
-        let back = "allow_domains: [.x.example]\ntrusted:\n  add: [.a.x.example]\n  remove: [a.x.example]\n";
-        assert_eq!(items(whole, back, true), ports("+", ".a.x.example"));
-        // the first version cuts nothing out of what was before it
-        let first = reach(cut.as_bytes(), &[], true).unwrap();
-        assert!(diff(None, &first, "z").iter().all(|i| i.op == "+"));
     }
 }

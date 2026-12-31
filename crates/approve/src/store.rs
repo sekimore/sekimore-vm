@@ -206,11 +206,13 @@ impl Store {
             project: Option<String>,
             sha256: Option<String>,
         }
-        let Ok(text) = std::fs::read_to_string(self.dir.join("history.jsonl")) else {
+        let Ok(f) = std::fs::File::open(self.dir.join("history.jsonl")) else {
             return Vec::new();
         };
-        text.lines()
-            .filter_map(|l| serde_json::from_str::<Line>(l).ok())
+        // each line by itself: one that is broken, or not even text, takes no other with it
+        io::BufRead::split(io::BufReader::new(f), b'\n')
+            .map_while(Result::ok)
+            .filter_map(|l| serde_json::from_slice::<Line>(&l).ok())
             .filter(|l| l.event == "approved" && l.project.as_deref() == Some(project))
             .filter_map(|l| Some((l.at_unix, l.sha256?)))
             .collect()

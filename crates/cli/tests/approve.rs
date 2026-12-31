@@ -1797,3 +1797,110 @@ fn a_waiting_version_that_opens_nothing_new_has_no_changes_and_one_that_does_not
         "{text}"
     );
 }
+
+#[test]
+fn status_keeps_ten_earlier_versions_newest_first() {
+    let h = Host::new("versions-ten");
+    let mut ids = Vec::new();
+    for n in 0..12 {
+        std::fs::write(h.file(), format!("{CONFIG}# {n}\n")).unwrap();
+        ids.push(h.approve());
+    }
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        assert!(z["approved"]["version"]
+            .as_str()
+            .unwrap()
+            .starts_with(&ids[11]));
+        let e = z["earlier"].as_array().unwrap();
+        let shown: Vec<String> = e
+            .iter()
+            .map(|e| e["version"].as_str().unwrap()[..12].to_string())
+            .collect();
+        let want: Vec<String> = ids[1..11].iter().rev().cloned().collect();
+        assert_eq!(shown, want, "{z}");
+        // the oldest one shown is counted against the one before it, which is not shown
+        assert_eq!(
+            (&e[9]["opens"], &e[9]["closes"]),
+            (&json!(0), &json!(0)),
+            "{z}"
+        );
+    }
+    assert_eq!(
+        text.matches("rules sandbox  earlier  ").count(),
+        10,
+        "{text}"
+    );
+    assert!(!text.contains(&ids[0]), "{text}");
+}
+
+#[test]
+fn status_gives_a_private_range_and_a_name_cut_out_of_a_wildcard() {
+    let h = Host::new("versions-private");
+    let cut = "name: shop\nallow_domains: [.x.example]\ntrusted:\n  remove: [a.x.example]\n";
+    std::fs::write(h.file(), cut).unwrap();
+    h.approve();
+    let new = "name: shop\nallow_domains: [.x.example]\nallow_private:\n  - { host: db.example, range: 10.20.0.0/16, ports: [22] }\n";
+    std::fs::write(h.file(), new).unwrap();
+    let (v, text) = versions(&h);
+    let db = |zone: &str| json!({"op": "+", "host": "db.example", "port": 22, "zone": zone, "range": "10.20.0.0/16"});
+    let a = |port: u16| json!({"op": "+", "host": "a.x.example", "port": port, "zone": "trusted"});
+    assert_eq!(v[0]["waiting"]["changes"], json!([db("sandbox")]));
+    assert_eq!(
+        v[1]["waiting"]["changes"],
+        json!([a(80), a(443), db("trusted")])
+    );
+    assert_eq!(v[1]["waiting"]["opens"], json!(2));
+    for line in [
+        "rules sandbox    + db.example in 10.20.0.0/16 22\n",
+        "rules trusted    + a.x.example 80 443\n",
+        "rules trusted    + db.example in 10.20.0.0/16 22\n",
+    ] {
+        assert!(text.contains(line), "{line}\n--\n{text}");
+    }
+}
+
+#[test]
+fn status_marks_what_changes_besides_hosts_and_reads_the_persons_ceiling() {
+    let h = Host::new("versions-marks");
+    let forge = "name: shop\nallow_domains: [github.com, api.github.com]\nforges: [{host: github.com, repos: [{name: o/r}]}]\n";
+    std::fs::write(h.file(), forge).unwrap();
+    std::fs::write(
+        h.dir.join("sekimore-vm/config.toml"),
+        "[ceiling]\ndeny_domains = [\"api.github.com\"]\n",
+    )
+    .unwrap();
+    h.approve();
+    // the forge goes: under this ceiling github.com was closed with it, and opens
+    let plain = "name: shop\nallow_domains: [github.com, api.github.com]\ngit_signing: true\n";
+    std::fs::write(h.file(), plain).unwrap();
+    let (v, text) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let w = &z["waiting"];
+        let zone = z["zone"].as_str().unwrap();
+        let gh = |port: u16| json!({"op": "+", "host": "github.com", "port": port, "zone": zone});
+        assert_eq!(w["changes"], json!([gh(80), gh(443)]), "{w}");
+        assert_eq!(w["changed"], json!(["git_signing", "repos"]), "{w}");
+    }
+    assert!(
+        text.contains(" opens 1 closes 0 changed git_signing repos\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_waiting_version_with_a_key_the_gateway_does_not_have_yet_still_has_its_change() {
+    let h = Host::new("versions-not-yet");
+    h.approve();
+    std::fs::write(
+        h.file(),
+        format!("{CONFIG}description: a shop\nallow_tcp: [\"git.example:22\"]\n"),
+    )
+    .unwrap();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let zone = z["zone"].as_str().unwrap();
+        let want = json!([{"op": "+", "host": "git.example", "port": 22, "zone": zone}]);
+        assert_eq!(z["waiting"]["changes"], want, "{z}");
+    }
+}

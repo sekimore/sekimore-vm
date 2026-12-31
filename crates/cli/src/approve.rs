@@ -612,8 +612,10 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
         r.errors.push(e);
         None
     });
+    let mut gw_settings = None;
     match settings::load(&paths.settings) {
         Ok(s) => {
+            gw_settings = versions::Settings::read(&s.document).ok();
             if let Some(a) = &a {
                 r.ceiling = Some(s.describe(&paths.settings));
                 r.limits_gone = limits_gone(a, &s);
@@ -636,8 +638,16 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
             Ok(_) => {}
             Err(e) => r.errors.push(format!("{}: {e}", shown(&a.file))),
         }
-        let zs: Vec<(String, bool)> = zones().into_iter().map(|z| (z.name, z.trusted)).collect();
-        r.versions = versions::of_zones(&store, a, waiting.as_deref(), &zs);
+        // as `approve` judges it: with the person's settings, or not at all
+        if let Some(settings) = &gw_settings {
+            let zs: Vec<(String, bool)> =
+                zones().into_iter().map(|z| (z.name, z.trusted)).collect();
+            let c = versions::Context {
+                settings,
+                zones: &zs,
+            };
+            r.versions = versions::of_zones(&store, a, waiting.as_deref(), &c);
+        }
     }
     let runs = st.is_none_or(|s| {
         s.vms
@@ -800,7 +810,7 @@ pub fn render(r: &Rules, verbose: bool) -> String {
 }
 
 fn render_versions(out: &mut String, z: &ZoneVersions) {
-    let counts = |opens: Option<usize>, closes: Option<usize>| {
+    let counts = |opens: Option<usize>, closes: Option<usize>, changed: &[&str]| {
         let mut s = String::new();
         if let Some(n) = opens {
             let _ = write!(s, " opens {n}");
@@ -808,11 +818,14 @@ fn render_versions(out: &mut String, z: &ZoneVersions) {
         if let Some(n) = closes {
             let _ = write!(s, " closes {n}");
         }
+        if !changed.is_empty() {
+            let _ = write!(s, " changed {}", changed.join(" "));
+        }
         s
     };
     let zone = safe(&z.zone);
     let version = |word: &str, v: &Version| {
-        let c = counts(v.opens, v.closes);
+        let c = counts(v.opens, v.closes, &v.changed);
         let (v, at) = (short(&v.version), &v.approved_at);
         format!("rules {zone:<8} {word:<8} {v} {at}{c}\n")
     };
@@ -823,7 +836,7 @@ fn render_versions(out: &mut String, z: &ZoneVersions) {
     let Some(w) = &z.waiting else {
         return;
     };
-    let c = counts(w.opens, w.closes);
+    let c = counts(w.opens, w.closes, &w.changed);
     let _ = writeln!(
         out,
         "rules {zone:<8} {:<8} {}{c}",
