@@ -10,7 +10,7 @@ $ApOldConfig = $env:SEKIMORE_VM_CONFIG
 $ApSettings = [IO.Path]::GetFullPath((Join-Path $ApDir 'settings.toml'))
 # these rows write and delete it: only ever in the acceptance's own folder
 $ApRoot = [IO.Path]::GetFullPath($Work).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-if (-not $ApSettings.StartsWith($ApRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "approve.ps1: $ApSettings is not below $ApRoot" }
+if (-not $ApSettings.StartsWith($ApRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "rows-rules.ps1: $ApSettings is not below $ApRoot" }
 $env:SEKIMORE_VM_CONFIG = $ApSettings
 [IO.File]::Delete($ApSettings)   # what an earlier run, perhaps of another version, left
 $ApSmall = [IO.File]::ReadAllText((Join-Path $Here 'small.toml'))
