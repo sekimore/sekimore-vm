@@ -320,7 +320,14 @@ impl Host for Fake {
             let after: u64 = url
                 .split_once("after=")
                 .map_or(0, |(_, a)| a.split('&').next().unwrap().parse().unwrap());
-            let page = serde_json::json!({"records": [{"seq": after + 1}], "next": after + 1});
+            // a full page: as much of its 1 MiB of lines as the gateway may fill, and more
+            let pad = if url.contains("limit=1000") {
+                "x".repeat(1 << 20)
+            } else {
+                String::new()
+            };
+            let page =
+                serde_json::json!({"records": [{"seq": after + 1, "pad": pad}], "next": after + 1});
             return Ok((format!("200\n{page}"), 0));
         }
         if cmd.contains("'http://localhost/v1/upstream-proxy'") {
@@ -1466,6 +1473,40 @@ fn a_page_of_the_gateways_records_goes_with_its_query() {
         records(&f),
         ["records http://localhost/v1/records/tenant/sandbox/dns?after=41&limit=2"]
     );
+    // a page beyond 1 MiB reaches a client of the daemon whole
+    let body = serde_json::json!({"method": "GET", "path": "/v1/records/a/b?after=0&limit=1000"});
+    let (code, raw) = crate::handlers::route(
+        &s,
+        "POST",
+        "/v1/vms/gw/gateway",
+        body.to_string().as_bytes(),
+    );
+    assert!(code == 200 && raw.len() > 1 << 20, "{code} {}", raw.len());
+    let mut answer = Vec::new();
+    crate::http::write_response(&mut answer, code, &raw).unwrap();
+    struct Daemon(io::Cursor<Vec<u8>>);
+    impl io::Read for Daemon {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            io::Read::read(&mut self.0, b)
+        }
+    }
+    impl io::Write for Daemon {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut d = Daemon(io::Cursor::new(answer));
+    let (code, got) = crate::http::roundtrip(&mut d, "POST", "/v1/vms/gw/gateway", b"").unwrap();
+    let got: sekimore_vm_api::GatewayAnswer = serde_json::from_slice(&got).unwrap();
+    assert_eq!((code, got.code), (200, 200));
+    assert_eq!(
+        got.body["records"][0]["pad"].as_str().unwrap().len(),
+        1 << 20
+    );
+    f.w().calls.clear();
     // without a query as before
     assert_eq!(
         call("GET", "/v1/records/tenant/sandbox/dns").1["body"]["next"],
@@ -1488,7 +1529,7 @@ fn a_page_of_the_gateways_records_goes_with_its_query() {
         ("POST", "/v1/requests:check?limit=1"),
     ] {
         let (code, e) = call(method, path);
-        assert_eq!(code, 500, "{path:?}");
+        assert_eq!(code, 400, "{path:?}");
         let e = e["error"].as_str().unwrap();
         assert!(
             e.starts_with("not a query of the gateway's API"),

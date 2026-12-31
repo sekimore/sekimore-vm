@@ -40,13 +40,15 @@ const READY_TIMEOUT: Duration = Duration::from_secs(180);
 pub enum ApiError {
     /// Another `up` or `down` is under way.
     Busy(String),
+    /// The request is not one the daemon takes.
+    Bad(String),
     Failed(String),
 }
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ApiError::Busy(s) | ApiError::Failed(s) => f.write_str(s),
+            ApiError::Busy(s) | ApiError::Bad(s) | ApiError::Failed(s) => f.write_str(s),
         }
     }
 }
@@ -1077,6 +1079,7 @@ impl<H: Host> Api for Service<H> {
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        gateway::check(call).map_err(ApiError::Bad)?;
         self.pass_on(call).map_err(ApiError::Failed)
     }
 

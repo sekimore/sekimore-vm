@@ -320,7 +320,7 @@ pub(crate) fn open_kind(
 ) -> Result<crate::sock::Stream, Option<String>> {
     let mut s = api.open_gw().map_err(|e| match e {
         ApiError::Busy(_) => None,
-        ApiError::Failed(m) => Some(one_line(&m)),
+        ApiError::Bad(m) | ApiError::Failed(m) => Some(one_line(&m)),
     })?;
     let failed = |e: String| Some(one_line(&e));
     let mut d = Deadline {

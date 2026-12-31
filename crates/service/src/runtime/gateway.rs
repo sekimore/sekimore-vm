@@ -35,8 +35,9 @@ fn valid_path(p: &str) -> bool {
 
 /// Bytes of a query: `after` and `limit` of a records page need some 50.
 const QUERY_MAX: usize = 256;
-/// What a page of the gateway's records may take: 1 MiB of lines and what it says of the stream.
-const RECORDS_MAX: usize = 2 << 20;
+/// What a page of the gateway's records may take: what the client takes but the frame of the
+/// daemon's answer (`{"code": 200, "body": ...}`).
+const RECORDS_MAX: usize = crate::http::RESPONSE_MAX - (64 << 10);
 
 /// A query of the gateway's API, without its `?`: `name=digits` joined by `&`, which is all the
 /// API reads (`after=N&limit=N` of a page of records). The gateway decodes no `%`, so nothing in
@@ -51,6 +52,24 @@ fn valid_query(q: &str) -> bool {
                     && v.bytes().all(|b| b.is_ascii_digit())
             })
         })
+}
+
+/// Whether `c` is a request the gateway's API takes: its method, its path and its query. Nothing
+/// else goes into the gw VM's shell.
+pub(super) fn check(c: &GatewayCall) -> Result<(), String> {
+    let (path, query) = match c.path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (c.path.as_str(), None),
+    };
+    if !matches!(c.method.as_str(), "GET" | "PUT" | "POST" | "DELETE") || !valid_path(path) {
+        return Err("not a request to the gateway's API".into());
+    }
+    match query {
+        Some(q) if c.method != "GET" || !valid_query(q) => Err(
+            "not a query of the gateway's API: only a GET has one, name=digits joined by &, as in ?after=10&limit=100".into(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// `ed25519:` and the base64 of 32 bytes.
@@ -175,20 +194,7 @@ impl<H: Host> Service<H> {
 
     /// The code and the body of the gateway's answer, which has at most `max` bytes.
     fn ask(&self, c: &GatewayCall, max: usize) -> Result<(u16, String), String> {
-        let (path, query) = match c.path.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (c.path.as_str(), None),
-        };
-        if !matches!(c.method.as_str(), "GET" | "PUT" | "POST" | "DELETE") || !valid_path(path) {
-            return Err("not a request to the gateway's API".into());
-        }
-        if let Some(q) = query {
-            if c.method != "GET" || !valid_query(q) {
-                return Err(
-                    "not a query of the gateway's API: only a GET has one, name=digits joined by &, as in ?after=10&limit=100".into(),
-                );
-            }
-        }
+        check(c)?;
         let mut data = String::new();
         // a folder of its own, which the last command removes; /run is gone with the next boot
         let dir = self.in_gw(&format!("{START}mktemp -d /run/sekivm-api.XXXXXX\n"))?;
