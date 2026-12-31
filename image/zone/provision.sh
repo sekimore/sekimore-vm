@@ -457,7 +457,8 @@ c=$1 img=${2:-} new=$1-next
 if [ -n "$built" ]; then img=--empty; fi
 . "/etc/sekivm/ct-$c.env"
 fail() { echo "ERROR: $*" >&2; exit 1; }
-quiet() { local o; o=$("$@" </dev/null 2>&1) || fail "$(echo "$o" | grep -m 1 . | cut -c1-300)"; }
+# the reason: Incus's "Error: ..." line, which may come after its progress ("Creating ...")
+quiet() { local o; o=$("$@" </dev/null 2>&1) || fail "$({ echo "$o" | grep -m 1 '^Error' || echo "$o" | grep -m 1 .; } | cut -c1-300)"; }
 mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock -n 9 || fail "$c is being made or started already"
 [ -z "$policy" ] || new=$c-policy
