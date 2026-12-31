@@ -931,14 +931,14 @@ check_docker_devices() {
   o=$(timeout 60 incus exec $S -t -- docker run --rm -t sv-plain sh -c 'tty; echo on-the-tty > /dev/tty' </dev/null 2>&1 | tr -d '\r' | one); [[ $o == *"/dev/pts/"*on-the-tty* ]] || bad="$bad a terminal: $o;"
   o=$(printf 'FROM sv-plain\nRUN echo built > /file && ls -l /dev/null\nCMD ["cat", "/file"]\n' | into build -t sv-built - | one); o2=$(nested $S sv-built | one); [ "$o2" = built ] || bad="$bad build: $o, $o2;"
   o=$(nested $S --privileged sv-plain sh -c 'mkdir -p /m && mount -t tmpfs none /m && echo fine' | one); [ "$o" = fine ] || bad="$bad --privileged: $o;"
-  cx $S sh -c 'mkdir -p /root/sv-compose; printf "services:\n  one:\n    image: sv-plain\n    network_mode: none\n    command: [sh, -c, \"echo kept > /v/f && cat /v/f\"]\n    volumes: [\"data:/v\"]\nvolumes:\n  data: {}\n" > /root/sv-compose/compose.yml' </dev/null
-  o=$(cx $S timeout 90 docker compose -f /root/sv-compose/compose.yml run --rm one </dev/null 2>&1 | tail -n 1 | tr -d '\r'); [ "$o" = kept ] || bad="$bad compose: $o;"
-  o=$(cx $S docker run --rm -v sv-compose_data:/v sv-plain cat /v/f </dev/null 2>&1); [ "$o" = kept ] || bad="$bad compose's volume: $o;"
+  cx $S sh -c 'mkdir -p /root/sv-compose; printf "FROM sv-plain\nRUN echo made > /made\n" > /root/sv-compose/Dockerfile; printf "services:\n  one:\n    build: .\n    image: sv-composed\n    network_mode: none\n    command: [sh, -c, \"cp /made /v/f && cat /v/f\"]\n    volumes: [\"data:/v\"]\nvolumes:\n  data: {}\n" > /root/sv-compose/compose.yml' </dev/null
+  o=$(cx $S timeout 90 docker compose -f /root/sv-compose/compose.yml run --build --rm one </dev/null 2>&1 | tail -n 3 | tr -d '\r' | one); [[ " $o" == *" made" ]] || bad="$bad compose: $o;"
+  o=$(cx $S docker run --rm -v sv-compose_data:/v sv-plain cat /v/f </dev/null 2>&1); [ "$o" = made ] || bad="$bad compose's volume: $o;"
   cx $S sh -c 'docker compose -f /root/sv-compose/compose.yml down -v; rm -r /root/sv-compose' </dev/null >/dev/null 2>&1
   dr=$(cx $S docker info --format '{{.Driver}}' </dev/null 2>&1)
-  [ -z "$bad" ]; row container.docker $? "docker ($dr) in $S does its usual work: run with null, zero and urandom, a terminal, build, a tmpfs in --privileged, compose with a volume" "$bad"
+  [ -z "$bad" ]; row container.docker $? "docker ($dr) in $S does its usual work: run with null, zero and urandom, a terminal, build, a tmpfs in --privileged, compose with a build and a volume" "$bad"
   compose_is; row container.compose $? "$S as it comes: $said" "$wrong"
-  cx $S docker image rm -f sv-plain sv-load sv-import sv-build sv-built </dev/null >/dev/null 2>&1; rm -rf "${t:?}"
+  cx $S docker image rm -f sv-composed sv-plain sv-load sv-import sv-build sv-built </dev/null >/dev/null 2>&1; rm -rf "${t:?}"
 }
 check_restarts() {
   was=$(eth0_is $S); f0=$(fwd_pid a); tp=$(cpid $T)
