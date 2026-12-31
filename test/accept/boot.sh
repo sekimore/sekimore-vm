@@ -131,7 +131,7 @@ boot_rows() {
   _unit='[Unit]\nDefaultDependencies=no\nAfter=systemd-remount-fs.service\nBefore=systemd-modules-load.service systemd-udevd.service\nConditionPathExists=/usr/lib/modules.away\n[Service]\nType=oneshot\nExecStart=/bin/mv /usr/lib/modules.away /usr/lib/modules\n[Install]\nWantedBy=sysinit.target\n'
   _o=$(ex gw "printf '$_unit' > /etc/systemd/system/sekivm-accept-modules.service && systemctl enable sekivm-accept-modules.service && mv /usr/lib/modules /usr/lib/modules.away && sync && echo moved")
   case $_o in *moved) ;; *) row gw.boot.no-modules FAIL "could not move the modules away: $(echo "$_o" | oneline)"; return ;; esac
-  # vfkit empties the console's file at each start; so a line found later is this boot's
+  # each start empties the console's file; so a line found later is this boot's
   _com=$VMHOME/log/gw-com1.log; _said='sekivm: this disk has no modules'
   _old=$(grep -c "$_said" "$_com")
   _t=$(now)

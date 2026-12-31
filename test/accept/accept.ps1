@@ -72,6 +72,7 @@ foreach ($f in @($Rows, $MetaFile, $NotesFile)) { [IO.File]::WriteAllText($f, ''
 Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 
 . (Join-Path $PSScriptRoot 'lib.ps1')
+. (Join-Path $PSScriptRoot 'console.ps1')
 
 $exitCode = 0
 try {
@@ -191,7 +192,7 @@ try {
       $u = Ex $vm.Name 'uname -rm' 10
       Row "$($vm.Name).ctl" 'PASS' "control channel over vsock; up took ${upSecs}s; $($u.Out)"
       $up++
-    } else { Row "$($vm.Name).ctl" 'FAIL' "no control channel; serial: $(Tail (Join-Path $VmHome "log\$($vm.Name)-com1.log"))" }
+    } else { Row "$($vm.Name).ctl" 'FAIL' "no control channel; serial: $(Con-Tail $vm.Name)" }
   }
   if ($up -lt 2) { Die 'the VMs did not both come up' }
   Row 'status.cli' 'INFO' ((Svm @('status')).Out -replace "`r?`n", '; ')
@@ -335,7 +336,7 @@ try {
     }
   }
   $files = @(Run-Files)
-  $stray = @($files | Where-Object { $_ -notmatch '^(gw|zone)\.sock(_\d+)?$' })
+  $stray = @($files | Where-Object { $_ -notmatch '^(gw|zone)(\.sock(_\d+)?|-com1\.sock)$' })
   if ($bad.Count -eq 0 -and $stray.Count -eq 0) { Row 'host.run-dir' 'PASS' "run\, api\ and log\ open to this user only (protected DACL, one entry); run\ holds only $($files -join ' ')" }
   else { Row 'host.run-dir' 'FAIL' "open to others: $($bad -join '; '); not ours in run\: $($stray -join ' ')" }
   $st = Get-Status
@@ -344,6 +345,9 @@ try {
   foreach ($w in $st.wires) { $badFrames += $w.bad[0] + $w.bad[1] }
   Row 'relay.bad-frames' $(if ($badFrames -eq 0) { 'PASS' } else { 'FAIL' }) "malformed frames on both wires: $badFrames"
   Row 'relay.counters' 'INFO' (($st.wires | ForEach-Object { "wire $($_.name): gw>zone $($_.frames[0]) zone>gw $($_.frames[1]) frames, dropped $($_.dropped[0]) $($_.dropped[1])" }) -join '; ')
+
+  # --- a console written without end ------------------------------------------------------------------
+  Console-Rows
 
   # --- down.clean: nothing left after down, disks kept, a second up works ----------------------------
   $before = @(Ours | ForEach-Object { [int]$_.ProcessId }); $dp = Daemon-Pid
@@ -386,7 +390,7 @@ try {
   if ($SekimoreVm -and (Test-Path $SekimoreVm)) { Native $SekimoreVm @('down') | Out-Null }
 } finally {
   foreach ($vm in $Vms) {
-    foreach ($f in @("$($vm.Name)-com1.log", "$($vm.Name)-openvmm.err")) {
+    foreach ($f in @("$($vm.Name)-com1.log", "$($vm.Name)-com1-old.log", "$($vm.Name)-com1-new.log", "$($vm.Name)-openvmm.err")) {
       Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f)
     }
   }
