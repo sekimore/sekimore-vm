@@ -281,7 +281,8 @@ cat > /usr/local/lib/sekivm/gateway-in.sh <<'EOF'
 # certificate is trusted (ca.sh of the app layer, which also takes the one before out), git reads
 # its settings, and sekimore is a command. The guest agent runs it after each new set, ct-start.sh for
 # a container that was made since. Nothing to do for one that is stopped.
-# It runs programs of the container, as the container's root: whoever calls it sets it a time.
+# It runs programs of the container, as the container's root: whoever calls it sets it a time, and
+# keeps little of what it says.
 c=$1
 is=$(timeout 20 incus list "^$c\$" -c s -f csv </dev/null 2>/dev/null) || { echo "Incus does not say whether it runs"; exit 1; }
 case $is in RUNNING) ;; STOPPED) exit 0 ;; *) echo "it is ${is:-not there}"; exit 1 ;; esac
@@ -486,7 +487,8 @@ while [ $i -lt 50 ]; do
   case $aa in "incus-$1_<"*"(enforce)") [ "$sc" = 2 ] && { dev=$(/usr/local/lib/sekivm/no-device.sh "$pid"); d=$?; [ $d != 0 ] || exit 0; [ $d != 2 ] || break; } ;; esac
   sleep 0.2; i=$((i + 1))
 done
-echo "$1 is not confined, stopping it: AppArmor '${aa:-none}', seccomp mode '${sc:-none}', devices '${dev:-limited}'" >&2
+# the names of its profile and its cgroup can be the container's
+echo "$1 is not confined, stopping it: AppArmor '${aa:-none}', seccomp mode '${sc:-none}', devices '${dev:-limited}'" | LC_ALL=C tr -c '\n -~' ' ' >&2
 incus stop -f "$1" </dev/null
 exit 1
 EOF
@@ -582,7 +584,10 @@ case $1 in --policy) policy=1; shift ;; --layer) layer=1; shift ;; esac
 c=$1 img=$2 new=$1-next
 . "/etc/sekivm/ct-$c.env"
 fail() { echo "ERROR: $*" >&2; exit 1; }
-quiet() { local o; o=$("$@" </dev/null 2>&1) || fail "$(echo "$o" | grep -m 1 . | cut -c1-300)"; }
+# what programs say can hold names and words of an image or a container, without end: cut while it is
+# read, the rest is let go by, and no control characters
+said() { { head -c 2048; cat > /dev/null; } | LC_ALL=C tr -c '\n -~' ' '; }
+quiet() { local o; o=$("$@" </dev/null 2>&1 | said; exit "${PIPESTATUS[0]}") || fail "$(grep -m 1 '[^ ]' <<<"$o" | cut -c1-300)"; }
 mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock -n 9 || fail "$c is being made or started already"
 [ -z "$policy" ] || new=$c-policy
@@ -653,7 +658,10 @@ cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
 set -u
 c=$1 say=
 fail() { echo "ERROR: $*" >&2; exit 1; }
-run() { local o; o=$("$@" </dev/null 2>&1) || { say=$(echo "$o" | grep -m 1 . | cut -c1-300); return 1; }; }
+# what programs say can be the container's words, without end: cut while it is read, the rest is let
+# go by, and no control characters
+said() { { head -c 2048; cat > /dev/null; } | LC_ALL=C tr -c '\n -~' ' '; }
+run() { local o r; o=$("$@" </dev/null 2>&1 | said; exit "${PIPESTATUS[0]}") || { r=$?; say=$(grep -m 1 '[^ ]' <<<"$o" | cut -c1-300); return $r; }; }
 has() { grep -qx "$1" <<<"$all"; }
 look() { all=$(incus list -c n -f csv </dev/null) || fail "Incus does not answer"; }
 running() { [ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ]; }
@@ -676,7 +684,7 @@ homes() {
     while IFS= read -r -d '' f; do
       n=${f##*/}; { [ ! -e "$to/$n" ] && [ ! -L "$to/$n" ]; } || continue
       { t=$(mktemp -d "$to/.sekivm-new.XXXXXXXX" 2>&1) || { say=$t t=; false; }; } && run cp -a --reflink=auto "$f" "$t/new" && run find "$t/new" '(' -type b -o -type c ')' -delete && run mv -T "$t/new" "$to/$n" \
-        || { r=1; echo "/home/$n of the new $c is left out: $say" >&2; }
+        || { r=1; echo "/home/$n of the new $c is left out: $say" | said >&2; }
       [ -z "$t" ] || rm -rf "${t:?}"
     done < <(find "$from" -mindepth 1 -maxdepth 1 -print0)
   fi
@@ -697,7 +705,10 @@ up() {
 # until the host hands them over
 files_in() {
   [ -L "/run/sekivm/gateway/$c/.now" ] || return 0
-  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || echo "$c runs, but not with its gateway's files: ${say:-not done after 90 s}" >&2
+  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || {
+    case $? in 124 | 137) say="not done after 90 s" ;; esac
+    echo "$c runs, but not with its gateway's files: ${say:-no reason given}" >&2
+  }
 }
 next() { has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; }
 # settle: starts <container> and checks it; one on trial that fails gives way to the one before
