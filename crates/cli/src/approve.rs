@@ -565,6 +565,12 @@ struct ZoneRules {
     in_force: bool,
     /// What the gateway has.
     rules: String,
+    /// The hosts at private addresses it reaches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    private: Vec<String>,
+    /// Those of them that open nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    private_closed: Vec<String>,
     #[serde(skip)]
     has: InForce,
 }
@@ -617,6 +623,8 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
                     zone: z.name.clone(),
                     in_force: a.as_ref().is_some_and(|a| is(&f, a)),
                     rules: word(&f),
+                    private: f.private().0.to_vec(),
+                    private_closed: f.private().1.to_vec(),
                     has: f,
                 })
                 .collect();
@@ -650,6 +658,17 @@ pub fn render(r: &Rules) -> String {
                     z.zone, z.rules
                 )
             };
+            for p in &z.private {
+                let _ = if z.private_closed.contains(p) {
+                    writeln!(
+                        out,
+                        "rules {:<8} does not reach {p}: the gateway's own networks have all of this range",
+                        z.zone
+                    )
+                } else {
+                    writeln!(out, "rules {:<8} reaches {p}, a private address", z.zone)
+                };
+            }
         }
         if let Some(c) = &r.ceiling {
             let _ = writeln!(out, "rules  {c}");

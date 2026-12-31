@@ -108,6 +108,13 @@ trusted:                      # what differs for the trusted zone
 - Rules for a forge are put together: what is equal for several repositories is there once, with all of
   them named. What can do harm (merge, delete, push to `main`, ...) comes first, each in a line of its
   own. `--all` shows every rule by itself.
+- A host at a private address (your office's network, a VPN) needs its own entry, with its range:
+  `allow_private: [{ host: git.corp.example, range: 10.20.0.0/16 }]`. `allow_domains` never opens one.
+  `approve` shows it first, as it lets the AI in sandbox into your own network; `status` lists it,
+  and says when it opens nothing as the gateway's own networks have all of the range.
+  Write the range as narrow as you can: who answers for the name chooses the host in it.
+  **The gateway cannot tell the address of this computer in your network**: inside the range, it is reached
+  like any other host there. Leave it out of the range.
 - Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
   sha256; the 12 digits elsewhere are only for reading.
 - `restart gw` returns when both zones can use their network again. One that cannot within 20 seconds: exit 1 and its name.
@@ -141,6 +148,7 @@ is gone (or the whole file), `up` closes both zones and asks you to approve agai
 ```toml
 [ceiling]
 deny_domains = ["gist.example"]
+deny_private = true                   # no host at a private address, whatever is approved
 
 [projects.shop]
 trusted.add = ["status.example"]

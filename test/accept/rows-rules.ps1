@@ -18,7 +18,7 @@ $ApSmall = [IO.File]::ReadAllText((Join-Path $Here 'small.toml'))
 
 # the whole version, as the command that is printed has it; status shows its first 12 digits
 function Ap-Id([string]$out) { if ($out -match '--id ([0-9a-f]{64})(\s|$)') { return $Matches[1] }; return 'none' }
-function Ap-Force([string]$v) { return "rules sandbox +accept $v in force\nrules trusted +accept $v in force" }
+function Ap-Force([string]$v) { return "rules sandbox +accept $v in force\n(?:rules sandbox .*\n)*rules trusted +accept $v in force" }
 # what the gateway itself has, not what the CLI says: tenant, state, allowed names, approved version
 function Ap-Tenants {
   $o = (Ex 'gw' 'curl -sS -m 20 --unix-socket /run/sekimore-gw/api.sock http://localhost/v1/tenants' 30).Out
@@ -180,6 +180,20 @@ try {
   $dns2 = Ap-Net
   $ok = $r.Code -eq 1 -and $r.Out -match 'but not closed' -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no') -and $s1.Out -match "sandbox +accept $short is still in force, and not approved" -and $u.Code -eq 0 -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns2 -eq $ApNone
   Row 'rules.withdraw-failed' $(if ($ok) { 'PASS' } else { 'FAIL' }) "a withdrawal that does not reach the gateway: exit $($r.Code), $($r.Out); status: $($s1.Out); up closes: exit $($u.Code), $t, $dns2"
+
+  # hosts at private addresses: nothing is there. What the real gateway makes of the entries, not a connection
+  $priv = "name: accept`nallow_domains: [$AllowHost]`nallow_private: [{host: inside.example, range: 10.254.7.0/24}]`ntrusted: {add: [{host: only.example, range: 10.254.8.9, ports: [22]}]}`n"
+  [IO.File]::WriteAllText($ApFile, $priv, $Utf8)
+  $r = Svm @('approve', 'accept', '--file', $ApFile)
+  $idPriv = Ap-Id $r.Out
+  $r2 = Svm @('approve', 'accept', '--file', $ApFile, '--id', $idPriv)
+  $s1 = Svm @('status')
+  $o = (Ex 'gw' 'curl -sS -m 20 --unix-socket /run/sekimore-gw/api.sock http://localhost/v1/tenants' 30).Out
+  try { $g = (@(($o | ConvertFrom-Json).tenants) | Sort-Object name | ForEach-Object { "$($_.name): $($_.allow_private -join ', ')" }) -join '; ' } catch { $g = "not known: $o" }
+  $ok = $r.Out -match 'opens in your own network, and can do harm:' -and $r.Out -match '\n  both zones +allow_private +inside\.example in 10\.254\.7\.0/24: the AI in sandbox, and trusted, reach ' -and $r.Out -match '\n  trusted +trusted\.add +only\.example in 10\.254\.8\.9/32 on port 22' -and $r.Out -match '\nopens \d+ .*; 2 in your own network can do harm'
+  $ok = $ok -and $r2.Code -eq 0 -and $s1.Out -match (Ap-Force ($idPriv.Substring(0, [Math]::Min(12, $idPriv.Length)))) -and $s1.Out -match 'rules sandbox +reaches inside\.example in 10\.254\.7\.0/24, a private address' -and $s1.Out -match 'rules trusted +reaches only\.example in 10\.254\.8\.9/32 on port 22, a private address' -and $s1.Out -notmatch 'rules sandbox .*only\.example'
+  $ok = $ok -and $g -match '^sandbox: inside\.example in 10\.254\.7\.0/24; trusted: .*only\.example'
+  Row 'rules.private' $(if ($ok) { 'PASS' } else { 'FAIL' }) "one host at a private address for both zones, one for trusted: $($r.Out); approved: exit $($r2.Code); status: $($s1.Out); the gateway: $g"
 
   # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
   # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
