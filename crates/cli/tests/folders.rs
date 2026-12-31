@@ -21,6 +21,10 @@ use sekimore_vm_service::runtime::{Api, ApiError};
 use sekimore_vm_sync::host::Options;
 use sekimore_vm_sync::testdir::TestDir;
 
+// for the rows below: a program of its own, too, for the acceptance on Windows and macOS
+#[path = "live_sync.rs"]
+mod live_sync;
+
 struct Daemon(Folders);
 
 impl Api for Daemon {
@@ -341,23 +345,8 @@ fn the_acceptance_rows_pass_here() {
     );
     std::fs::write(&exe, text).unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // this program's neighbour, built by the same `cargo test`
-    let me = std::env::current_exe().unwrap();
-    let rows = std::fs::read_dir(me.parent().unwrap())
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_none())
-        .filter(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("live_sync-")
-        })
-        .max_by_key(|p| p.metadata().unwrap().modified().unwrap())
-        .expect("live_sync is not built: cargo test -p sekimore-vm");
-    let o = Command::new(rows)
-        .args(["--ignored", "--nocapture"])
+    let o = Command::new(std::env::current_exe().unwrap())
+        .args(["live_sync::rows", "--exact", "--ignored", "--nocapture"])
         .envs(env)
         .env("SEKIMORE_VM_EXE", &exe)
         .env("SVM_SYNC_FILES", "500")
