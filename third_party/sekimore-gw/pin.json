@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/sekimore/sekimore-gw",
-  "commit": "9934804cfa76be46e49e0a708b2db46d2afb1e09",
-  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/9934804cfa76be46e49e0a708b2db46d2afb1e09.tar.gz",
-  "tarball_sha256": "8757b1c55ed9668f12384baf0e9807dbea5aaeeebc0317462400175f4c080655",
+  "commit": "ca63167b4c4569363a100d99b633b87f35c84df6",
+  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/ca63167b4c4569363a100d99b633b87f35c84df6.tar.gz",
+  "tarball_sha256": "1eb3566cf3fb190ef214a9ce511df6bcb4546c9c8ced2b02428074f2100b7576",
   "note": "sekimore-gw with the upstream proxy. Cargo.toml has the filter of signatures, the reader of rules and that of a proxy's URL from the same commit"
 }

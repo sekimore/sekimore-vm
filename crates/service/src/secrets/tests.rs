@@ -988,8 +988,25 @@ fn a_mistake_in_the_settings_is_said_with_its_line_and_not_quoted() {
             "whole path",
         ),
         ("user = \"me\"", "url"),
+        ("url = 5", "line 2"),
+        ("url = \"http://me:hunter2@proxy.example:8080", "not TOML"),
+        (
+            "\"http://me:hunter2@proxy.example\" = 1",
+            "a section with url",
+        ),
+        // the string in place of the section, and the like
+        ("proxy = \"http://me:hunter2@proxy.example:8080\"", "line 1"),
+        ("proxy = http://me:hunter2@proxy.example:8080", "line 1"),
+        (
+            "proxy = [\"http://me:hunter2@proxy.example:8080\"]",
+            "line 1",
+        ),
     ] {
-        let e = read(&format!("[proxy]\n{bad}\n")).unwrap_err();
+        let form = match bad.starts_with("proxy") {
+            true => format!("{bad}\n"),
+            false => format!("[proxy]\n{bad}\n"),
+        };
+        let e = read(&form).unwrap_err();
         assert!(e.contains(why) && !e.contains("hunter2"), "{bad}: {e}");
         assert!(!e.contains('\n'), "{e}");
     }

@@ -161,7 +161,12 @@ pub fn load(file: &Path) -> Result<Settings, String> {
 }
 
 fn parse(text: &str, there: bool) -> Result<Settings, String> {
-    let f: File = toml::from_str(text).map_err(|e| e.to_string())?;
+    let f: File = toml::from_str(text).map_err(|e| {
+        // without the line itself, which toml would show: there can be a password in it
+        let at = e.span().map_or(0, |s| s.start);
+        let line = text.bytes().take(at).filter(|b| *b == b'\n').count() + 1;
+        format!("line {line}: {}", e.message())
+    })?;
     let mut v = serde_json::to_value(&f).map_err(|e| e.to_string())?;
     v["schema"] = 1.into();
     Ok(Settings {
@@ -233,6 +238,18 @@ mod tests {
         ] {
             let e = parse(bad, true).unwrap_err();
             assert!(e.contains("line 2") || e.contains("line 3"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_mistake_does_not_show_what_is_in_the_file() {
+        for bad in [
+            "[proxy]\nurl = \"http://gw:hunter2@proxy.example:8080\n",
+            "\nproxy = http://gw:hunter2@proxy.example:8080\n",
+            "[proxy]\nurl = \"http://gw:hunter2@proxy.example:8080\" x\n",
+        ] {
+            let e = parse(bad, true).unwrap_err();
+            assert!(e.contains("line 2") && !e.contains("hunter2"), "{e}");
         }
     }
 

@@ -23,10 +23,12 @@ use sekimore_vm_api::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value as Json};
+use toml::Spanned;
 
 use super::store::Value;
 use super::{Asked, Inner, Secrets, CANNOT_READ, NOT_RUNNING, STORE_PAUSE};
 use crate::runtime::Api;
+use crate::settings;
 use crate::term::one_line;
 
 /// The gateway's question for the password.
@@ -48,36 +50,14 @@ struct File {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Section {
-    url: Url,
-    user: Option<User>,
+    url: Spanned<String>,
+    user: Option<Spanned<String>>,
     ca: Option<PathBuf>,
 }
 
-/// Read here, so that a mistake is reported with its line.
-#[derive(Deserialize)]
-#[serde(try_from = "String")]
-struct Url(ProxyUrl);
-
-impl TryFrom<String> for Url {
-    type Error = &'static str;
-    fn try_from(s: String) -> Result<Url, &'static str> {
-        ProxyUrl::parse(&s).map(Url)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(try_from = "String")]
-struct User(String);
-
-impl TryFrom<String> for User {
-    type Error = &'static str;
-    fn try_from(s: String) -> Result<User, &'static str> {
-        match is_proxy_user(&s) {
-            true => Ok(User(s)),
-            false => Err("1 to 256 bytes without `:`; the password has a place of its own"),
-        }
-    }
-}
+/// For any other form of the section: what serde says of one has the values and the keys in it.
+const FORM: &str =
+    "[proxy] is a section with url, and user and ca if they are needed, each a text in quotes; the password has a place of its own: sekimore-vm proxy password";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proxy {
@@ -95,19 +75,24 @@ pub fn read(file: &Path) -> Result<Option<Proxy>, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         r => r.map_err(|e| at(e.to_string()))?,
     };
+    let in_line = |s: std::ops::Range<usize>, why: &str| {
+        at(format!("line {}: {why}", settings::line(&text, s.start)))
+    };
     let f: File = toml::from_str(&text).map_err(|e| {
-        let line = e.span().map_or(0, |s| {
-            text[..s.start.min(text.len())]
-                .bytes()
-                .filter(|b| *b == b'\n')
-                .count()
-                + 1
-        });
-        at(format!("line {line}: {}", e.message()))
+        let span = e.span().unwrap_or_default();
+        match toml::from_str::<toml::Table>(&text) {
+            Ok(_) => in_line(span, FORM),
+            Err(_) => in_line(span, "this is not TOML"),
+        }
     })?;
     let Some(s) = f.proxy else { return Ok(None) };
+    let url = ProxyUrl::parse(s.url.as_ref()).map_err(|why| in_line(s.url.span(), why))?;
+    if let Some(u) = s.user.as_ref().filter(|u| !is_proxy_user(u.as_ref())) {
+        let why = "user: 1 to 256 bytes without `:`; the password has a place of its own";
+        return Err(in_line(u.span(), why));
+    }
     if let Some(ca) = &s.ca {
-        if !s.url.0.tls {
+        if !url.tls {
             return Err(at("[proxy] ca: only for a proxy at https://".into()));
         }
         if !ca.is_absolute() {
@@ -115,8 +100,8 @@ pub fn read(file: &Path) -> Result<Option<Proxy>, String> {
         }
     }
     Ok(Some(Proxy {
-        url: s.url.0.to_string(),
-        user: s.user.map(|u| u.0),
+        url: url.to_string(),
+        user: s.user.map(Spanned::into_inner),
         ca: s.ca,
     }))
 }

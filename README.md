@@ -366,9 +366,9 @@ sekimore-vm proxy password --forget
 - The password is where the tokens are: the Keychain, the Credential Manager, elsewhere the daemon's
   memory. The gateway gets it for the proxy and the user of your settings only, and has it in memory only.
   One for another proxy or user is another one.
-- **Where only the proxy knows a name, its address is not checked.** It can be a host inside that
-  network; a wildcard in the rules is the likely way there. `status` says so, and `approve` when a
-  wildcard opens.
+- **The proxy looks every name up itself, and where it connects to is not checked.** The gateway checks
+  only its own DNS's answer. A name can be a host inside the proxy's network, most likely one that only
+  the proxy knows, by a wildcard in the rules. `status` says so, and `approve` when a wildcard opens.
 - `up` before anything is approved closes the zones too: the image's own rules know no proxy.
 - What this computer itself does, such as building the images, does not use it.
 - Not supported: a proxy on this computer (`127.0.0.1`), one that opens TLS itself, Kerberos, NTLM, PAC.

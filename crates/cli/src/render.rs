@@ -53,7 +53,7 @@ fn proxy_line(p: &ProxyStatus) -> String {
         Some(w) => write!(s, "  {}", safe(w)),
         None => write!(
             s,
-            "  where only it knows a name, the address is not checked"
+            "  it looks the names up itself, and where they lead is not checked"
         ),
     };
     s

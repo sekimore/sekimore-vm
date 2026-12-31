@@ -1396,7 +1396,7 @@ fn the_gateway_knows_the_way_out_before_it_has_rules() {
     let (code, out, err) = h.run(&["up"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(order(&h), ["proxy", "keys", "proxy", "rules", "rules"]);
-    let line = "proxy  http://proxy.example:8080 as gateway  where only it knows a name, the address is not checked\n";
+    let line = "proxy  http://proxy.example:8080 as gateway  it looks the names up itself, and where they lead is not checked\n";
     assert_eq!(out.matches(line).count(), 1, "{out}");
     // the settings changed, and nobody ran up
     h.world.lock().unwrap().proxy["url"] = "http://other.example:8080".into();
