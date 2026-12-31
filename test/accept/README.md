@@ -110,6 +110,16 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
 
   A boot of the zone VM takes it too; `incus start` and `incus restart` do not.
+- `sandbox` can be made from a Dockerfile, built in its own dockerd: what the file runs has the wire, the rules and the limits of `sandbox`. In the zone VM:
+
+  ```
+  /usr/local/lib/sekivm/ct-build.sh sandbox VERSION=3 < Dockerfile    # VERSION=3: a build argument
+  /usr/local/lib/sekivm/ct-build.sh --cancel sandbox
+  ```
+
+  - A good build is taken like any other new container, with the image's ENV and USER. A failed one names the step; the container in use stays. The log is in `/var/lib/sekivm/build/sandbox/log`.
+  - Nothing is sent along with the Dockerfile, so COPY and ADD of local files fail. ENTRYPOINT and CMD do not run.
+  - It ends after an hour, or when less than 512 MiB are free in the pool. An image is in the pool up to three times: allow 16 GiB for one of 4 GiB.
 - With `ct-make.sh --layer sandbox <image>` the image can be another Linux, without systemd and docker. The app layer (`image/zone/layer.sh`) is mounted read-only at `/opt/sekimore`; its init runs instead of the image's `ENTRYPOINT`, `CMD` or systemd. By hand, on other images, in docker only:
 
   ```
@@ -198,18 +208,28 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.restart.reboot` | `reboot` by root in sandbox: a new init, confined, on its wire, with dockerd; trusted untouched |
 | `zones.restart.unconfined`, `zones.restart.no-seccomp`, `zones.restart.no-profile`, `zones.restart.profile-gone` | sandbox set to run without its AppArmor profile, without a seccomp filter, under an incusd that loads no profile, or with its own profile named but no longer loaded: `incus start` fails and the hook says why; as it was before, it runs again (the control) |
 | `zones.restart.no-devices`, `zones.restart.bad-devices` | sandbox without its device limit does not start (the hook tries the zone VM's disk from the container's cgroup), nor with one that lets the disk through; as it was before, it does |
-| `zones.restart.frozen` | sandbox's root freezes its own init: the check of what runs ends all the same, sandbox is stopped, and trusted starts after it in time |
+| `zones.restart.frozen` | sandbox's root freezes its own init: the check of what runs does not wait for it, and trusted starts in time |
 | `zones.escape.devices`, `zones.escape.devices.both` | device nodes of the zone VM's disk, memory and console, put into sandbox's root and a docker volume by the zone VM's root: sandbox's root, a nested and a privileged nested container are refused each one, also after restarts of incusd and sandbox; both containers have the limit |
 | `zones.escape.devices.console` | the zone VM's console (5:1), a node that a container's root can make itself: not opened in sandbox, in trusted, in a nested or a privileged nested container |
 | `zones.escape.devices.docker` | docker in sandbox gets at none of them: images that carry such nodes (`docker load`, `import`, `ADD` in a build), a build step and `--privileged` containers that make one or mount devtmpfs, `--device` |
-| `zones.container.docker` | docker's usual work in sandbox: run, a terminal, build, a tmpfs in a `--privileged` container, compose with a volume where the image has it |
+| `zones.container.docker` | docker's usual work in sandbox: run, a terminal, build, a tmpfs in a `--privileged` container, compose with a build and a volume |
+| `zones.container.compose` | Docker Compose and buildx in sandbox are the versions of `image/zone/layer/plugins.sh`, and `docker compose config --no-env-resolution` works |
 | `zones.restart.unconfined.forwarder`, `zones.restart.unconfined.boot` | sandbox started without the hook and without its profile is stopped by the second check, from the wire's forwarder and from the unit that starts both at boot; as it was before, it runs again (the control) |
 | `zones.container.new` | a new sandbox is made while the one in use works on, and taken at its next start: `/home`, `/work` and docker's images are there, a file elsewhere in the old root is not; confined and on its wire, trusted untouched |
 | `zones.container.back` | a new sandbox whose init ends at once, and one without an init: the one before runs again with all its files, and the reason is given |
 | `zones.container.layer` | a new sandbox from an image that holds one static program and no libc, a link for `/run` and an `apparmor_parser` that does nothing: init and docker come from the app layer (`/opt/sekimore`, ro,nosuid,nodev); confined; nested containers with a limit, an AppArmor profile, `docker exec` and the wire's network; a killed dockerd is started again; then sandbox is ours again |
 | `zones.container.layer.link` | an image whose `/opt` is a link: the new sandbox does not start, and the one before runs again |
+| `zones.container.layer.compose` | the same as `zones.container.compose`, from the app layer in an image without docker |
+| `zones.container.layer.compose.own` | an image that brings a Compose and a buildx of its own: docker takes those before the layer's |
+| `zones.container.hostile-git` | a `git` in sandbox that prints control characters, and one that prints without end, while sandbox starts and takes the gateway's files: the program that starts it stays under 200 MiB, says what is wrong in plain characters and gives up after 90 s, and sandbox runs on its wire; control: with its own git nothing is said; trusted untouched |
 | `zones.container.cut` | the change to a new sandbox killed after each of its steps, then two more: one that does not start brings the sandbox in use back, never an older one, and a good one is taken; no other is left |
 | `zones.container.home-blocked` | read-only btrfs subvolumes that sandbox's root left in `/home` and in its root, and all of `/home` read-only: the new sandbox is taken all the same, and a home that cannot be copied is told |
+| `zones.container.build.fails` | a Dockerfile with a step that fails: the step is named and its output is in the log; a download from a name that is not allowed fails; trusted is not built. sandbox works on |
+| `zones.container.build.cancel` | a build cancelled while a step runs: that step ends, sandbox works on and no new one waits |
+| `zones.container.build.devices` | a build's output with device nodes, as sandbox's docker could be made to give: none is in the new sandbox. Nor is a FIFO, on which reading `/etc/group` would hang |
+| `zones.container.build.hostile` | a `docker` in sandbox that answers without end or never: the build fails, in time, and the zone VM keeps its memory; `--cancel` ends one that waits for it |
+| `zones.container.build` | sandbox from a Dockerfile: the file's sha256, a build argument, ENV, USER and a home of the image are there; confined, limited and on its wire as before, and docker runs a nested container |
+| `zones.container.build.compose` | the same as `zones.container.compose`, in that sandbox from a Dockerfile |
 | `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
 | `zones.container.setuid` | an image's setuid-root program and one with file capabilities: the first is sandbox's own root, never the zone VM's, the second has them in sandbox's user namespace alone; neither opens those devices |
 | `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
@@ -337,7 +357,7 @@ How the runtime differs from Windows:
 |---|---|
 | `admin.elevated`, `admin.none` | not root; `admin.none` from `admin.elevated` and the users of the processes checked (`host.users`) |
 | `vfkit.pin`, `vfkit.pin.mismatch`, `vfkit.exec`, `vmm.locks` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing; the copies in `exe/` run; each vfkit holds its disk's lock and gvproxy its NAT's |
-| `gw.network`, `zone.network` | in the provisioning boot only, before the long part: the VM fetches a file from Debian's mirror. A FAIL says what did not work (address, name, connection, certificate, answer), whether this Mac gets there itself, and what to look at. When a provisioning boot fails, `<vm>-provision.log` and `<vm>-provision-gvproxy.log` are in the results |
+| `gw.network`, `zone.network` | in the provisioning boot only, before the long part: the VM fetches a file from Debian's mirror. A FAIL says what did not work (address, name, connection, certificate, answer), whether this Mac gets there itself, and what to look at. When a provisioning boot fails, the VM's log is in the results as `<vm>-provision.log`, if the VM still answered. `<vm>-provision-gvproxy.log` is there always; it can name this Mac's addresses and its DNS server, so read it before you pass it on |
 | `gw.start`, `zone.start`, `*.ctl` | both VMs run (vfkit as this user, its parent the guard, the guard's the daemon) and answer on the control channel; `up.time` says how long `up` took |
 | `*.cable.a`, `*.cable.b`, `relay.a.link`, `relay.b.link` | both wires connected at both ends |
 | `cable.ping.*`, `cable.tcp.*`, `cable.mtu` | ping and TCP (iperf3) cross each wire both ways; the wires' MTU is 65520 |
@@ -369,6 +389,7 @@ The rows are slice 2's, by the same names. What differs:
 | `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
 | `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
 | `zones.deny.host`, `zones.deny.lan` | on macOS also: nothing arrives at a listener on this Mac's LAN address, the LAN's gateway does not answer, and the gateway's records give the address as the reason each time (not the port or the name); the gw VM itself reaches both (the control) |
+| `gw.way-out` | only here: a connection of the gw VM leaves this Mac from the same address as one of this Mac's own to the same host. It does not show a VPN: for that a person runs [`test/vpn`](../vpn/README.md) |
 | `gw.panic` | only here: a kernel panic in the gw VM. vfkit boots it again by itself, under the same pid; sandbox is cut off meanwhile and gets through again |
 | `by-hand.images-only`, `by-hand.readme` | the commands below, taken from this file and run in a new shell (only `W` is this run's work folder): `--images-only` and each other one exits 0, sandbox reaches github.com, and nothing is left running |
 | `cleanup.down` | only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks |

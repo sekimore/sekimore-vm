@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -105,7 +106,7 @@ class Provisioning(Stubbed):
         (work / "bin/sekivm-cable").write_text("#!/bin/sh\n")
         (work / "bin/sekivm-cable").chmod(0o755)
         env.update(ANSWERS=json.dumps(answers))
-        self.d, self.prov = d, work / "prov"
+        self.d, self.prov, self.env = d, work / "prov", env
         args = ["--images-only"] if script == "accept-gw.sh" else []
         p = subprocess.Popen(["/bin/bash", str(HERE / script), "--results", str(d / "results"), *args], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -159,14 +160,50 @@ class Provisioning(Stubbed):
                 self.assertNotIn("Get:1 fine", out)
                 self.nothing_is_left()
 
+    def test_a_failed_image_has_the_logs_too(self):
+        p = self.start("accept-gw.sh", {"sha256sum": pinned("gvproxy") + "  x", "python3 -": "ok fetched", "provisioned": "ok",
+                                        "sekivm-provision.log": "the whole log", "gw-image": "FAIL the build"})
+        out = p.communicate(timeout=60)[0].decode()
+        self.assertRegex(out, r"FAIL +gw\.image .*FAIL the build")
+        self.assertEqual(self.result("gw-provision.log"), "the whole log")
+        for vm in "gw", "zone":
+            self.assertEqual(self.result(vm + "-provision-gvproxy.log"), "stub gvproxy\n")
+        self.nothing_is_left()
+
+    def test_a_proxy_that_only_the_mac_has_is_named(self):
+        for proxy in "", "http://proxy.example:3128":
+            with self.subTest(proxy), unittest.mock.patch.dict(os.environ, https_proxy=proxy):
+                p = self.start("accept-gw.sh", {"base64 -d": "FAIL connection: x"})
+                out = p.communicate(timeout=60)[0].decode()
+                self.assertEqual("by the proxy that your environment names" in out, bool(proxy), out)
+                self.assertNotIn("proxy.example", out)
+
+    def test_what_a_killed_run_left_is_ended_by_the_next(self):
+        p = self.start("accept-gw.sh", {"base64 -d": "ok fetched"})
+        self.wait_for_both()
+        p.kill()
+        p.wait(10)
+        old = self.pids("gvproxy") + self.pids("vfkit")
+        for x in old:
+            os.kill(x, 0)   # they are there
+        env = dict(self.env, ANSWERS=json.dumps({"base64 -d": "FAIL connection: x"}))
+        q = subprocess.run(p.args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        self.assertIn("gw.network", q.stdout.decode())
+        for x in old:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(x, 0)
+
+    def wait_for_both(self):
+        end = time.monotonic() + 30
+        while len(self.pids("vfkit")) < 2 and time.monotonic() < end:
+            time.sleep(0.05)
+
     def test_stopped_in_the_middle(self):
         for script in "accept-gw.sh", "accept.sh":
             for sig in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
                 with self.subTest(script=script, sig=sig.name):
                     p = self.start(script, {"base64 -d": "ok fetched"})
-                    end = time.monotonic() + 30
-                    while len(self.pids("vfkit")) < 2 and time.monotonic() < end:
-                        time.sleep(0.05)
+                    self.wait_for_both()
                     # each has the lease for its own VM's MAC, and no port of the host is forwarded
                     cs = [json.loads(x) for x in (self.d / "gvproxy.json").read_text().splitlines()]
                     self.assertEqual([c["stack"]["dhcpStaticLeases"] for c in cs],
@@ -273,6 +310,43 @@ class Interrupted(Stubbed):
         self.assertEqual((rc, calls), (1, ["down"]))
         self.assertRegex(summary, r"\| cleanup\.down \| FAIL \| .*stub down")
         self.assertTrue(disks)
+
+
+class Again(unittest.TestCase):
+    """again() of the images' scripts, taken from the file that has it. The network is a stand-in: `timeout`
+    is the look at the mirror, one letter of LOOKS each (y: reached); time passes by SECONDS alone."""
+
+    def again(self, tries, works_at, looks, seconds=0, takes=0):
+        text = (ROOT / "spike/win-cable/guest/provision.sh").read_text()
+        text = text.split("cat > /usr/local/lib/sekivm/again.sh <<'EOF'\n")[1].split("\nEOF\n")[0]
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.run(["bash", "-euc", text.replace("/run/", d + "/") + """
+n=0 at=$2 looks=$3
+sleep() { SECONDS=$((SECONDS + $4)); }
+timeout() { local l=${looks:0:1}; looks=${looks:1}; [ "${l:-n}" = y ]; }
+work() { n=$((n + 1)) SECONDS=$((SECONDS + $5)); [ $n -ge $at ]; }
+if again $1 work; then echo "ok $n"; else echo "no $n$(no_network)"; fi""".replace("$4", str(seconds)).replace("$5", str(takes)),
+                                "x", str(tries), str(works_at), looks], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        return p.stdout.decode().strip(), p.stderr.decode()
+
+    def test_a_network_that_is_gone_costs_no_try(self):
+        self.assertEqual(self.again(2, 1, ""), ("ok 1", ""))
+        self.assertEqual(self.again(2, 2, "y")[0], "ok 2")
+        self.assertEqual(self.again(2, 9, "yy")[0], "no 2")
+        out, err = self.again(1, 3, "nnnnynny")
+        self.assertEqual(out, "ok 3")
+        self.assertEqual((err.count("no network since"), err.count("the network is back")), (2, 2), err)
+
+    def test_a_long_step_has_all_of_the_wait(self):
+        self.assertEqual(self.again(2, 2, "nnnnnny", 60, 700)[0], "ok 2")
+        self.assertEqual(self.again(2, 3, "nnnnnyy", 60, 700)[0], "ok 3")
+
+    def test_it_ends_and_says_why(self):
+        out, _ = self.again(2, 99, "", 60)
+        self.assertRegex(out, r"^no 1; the VM has no network since \d\d:\d\d:\d\d UTC: does this computer reach .* run the same command again")
+        # it comes and goes, and the command never works: an end all the same
+        self.assertRegex(self.again(2, 99, "ny" * 50, 60)[0], r"^no \d+; the VM has no network since ")
+        self.assertRegex(self.again(2, 99, "ny" * 5 + "yy", 60)[0], r"^no \d$")
 
 
 if __name__ == "__main__":
