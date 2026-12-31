@@ -13,10 +13,12 @@ use sekimore_vm_api::{
     Status, VmState, ZoneFiles, PATH_BUNDLES, PATH_GATEWAY, PATH_GATEWAY_KEYS,
     PATH_SECRETS_APPROVED, PATH_STATUS,
 };
+use sekimore_vm_api::{ProxyStatus, ProxyTold, PATH_PROXY};
 use sekimore_vm_approve::key::Key;
 use sekimore_vm_approve::review::{review, safe};
 use sekimore_vm_approve::settings::Settings;
 use sekimore_vm_approve::store::{short, Approval, Request, Store};
+use sekimore_vm_approve::way_out;
 use sekimore_vm_approve::{
     apply, check, close, closed_by_choice, in_force, settings, Gateway, InForce, Zone,
 };
@@ -72,6 +74,20 @@ impl Gateway for Rest<'_> {
     fn manage(&self, keys: &[String]) -> Result<(), String> {
         self.post::<Value>(PATH_GATEWAY_KEYS, &GatewayKeys { keys: keys.into() })
             .map(|_| ())
+    }
+
+    fn way_out(&self) -> Result<bool, String> {
+        match self.post(PATH_PROXY, &Value::Null) {
+            Ok(ProxyTold { taken }) => Ok(taken),
+            // the daemon is an older one, and so was told of no proxy
+            Err(e) if e.contains("no such path") => match settings::load(&self.0.settings)?.proxy {
+                true => Err(
+                    "the daemon knows no upstream proxy: down, then up, brings the new one".into(),
+                ),
+                false => Ok(true),
+            },
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -274,6 +290,9 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         println!("{l}");
     }
     println!("{}", r.count);
+    if settings.proxy && r.wildcards {
+        println!("behind a wildcard: where only your upstream proxy knows a name, its address is not checked, and it can be a host inside that network");
+    }
     // the command again as it was given, for a caller without a terminal
     let mut again = format!("sekimore-vm approve {project}");
     if a.file.is_some() {
@@ -295,7 +314,8 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         .approve(&project, &file, &req, others, settings.limits(&project))
         .map_err(|e| format!("keeping the approval: {e}"))?;
     let named = name_secrets(paths, &approval, &req.bytes);
-    let applied = apply(&gw, &zs, &key, &approval, &req.bytes, &settings.document);
+    let applied = way_out(&gw, &zs, &key, settings.proxy)
+        .and_then(|()| apply(&gw, &zs, &key, &approval, &req.bytes, &settings.document));
     applied.map_err(|e| {
         format!(
             "approved {}, but not in force (up tries again): {e}",
@@ -556,6 +576,9 @@ pub struct Rules {
     /// The key for signatures of git that the settings name now.
     #[serde(skip_serializing_if = "Option::is_none")]
     signing_key: Option<String>,
+    /// What the gateway says of the upstream proxy. None: not known.
+    #[serde(skip)]
+    way: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -631,7 +654,58 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
         }
         Err(e) => r.unknown = Some(e),
     }
+    r.way = way(paths).ok();
     r
+}
+
+/// What the gateway says of the way out. One that knows no upstream proxy has none.
+pub fn way(paths: &Paths) -> Result<Value, String> {
+    match Rest(paths).call("GET", "/v1/upstream-proxy", None)? {
+        (200, v) => Ok(v),
+        (404, _) => Ok(serde_json::json!({"state": "none"})),
+        (code, _) => Err(format!("the gateway answered {code}")),
+    }
+}
+
+/// What the daemon says of the upstream proxy is the host's side only: here is the gateway's, too.
+pub fn proxy(st: &mut Status, r: &Rules) {
+    let (Some(d), Some(way)) = (st.daemon.as_mut(), &r.way) else {
+        return;
+    };
+    let text = |v: &Value| v.as_str().map(safe);
+    let state = way["state"].as_str().unwrap_or_default();
+    match &mut d.proxy {
+        // a mistake in the settings, or no password: the first thing to mend
+        Some(p) if p.why.is_some() => {}
+        Some(p) if state == "proxy" => {
+            p.why = match way["url"] == p.url.as_str() && way["user"].as_str() == p.user.as_deref()
+            {
+                true => {
+                    text(&way["error"]["why"]).map(|w| match way["error"]["kind"] == "password" {
+                        true => format!("{w}: sekimore-vm proxy password"),
+                        false => w,
+                    })
+                }
+                false => Some(format!(
+                    "counts after the next up, the gateway has {}",
+                    text(&way["url"]).unwrap_or_default()
+                )),
+            }
+        }
+        Some(p) => p.why = Some("the gateway was not told of it: run up".into()),
+        None => {
+            let why = match state {
+                "proxy" => "not in your settings, and the gateway has it until the next up",
+                "none" => return,
+                _ => "the gateway was not told whether there is one, so nothing goes out: run up",
+            };
+            d.proxy = Some(ProxyStatus {
+                url: text(&way["url"]).unwrap_or_default(),
+                user: None,
+                why: Some(why.into()),
+            })
+        }
+    }
 }
 
 pub fn render(r: &Rules) -> String {
@@ -791,7 +865,9 @@ pub fn again(paths: &Paths, say: impl Fn(&str)) -> Result<Option<String>, String
     let has = || in_force(&gw, &zs, &key.public());
     let before = has().unwrap_or_default();
     let named = name_secrets(paths, &a, &config);
-    if let Err(e) = apply(&gw, &zs, &key, &a, &config, &settings.document) {
+    let applied = way_out(&gw, &zs, &key, settings.proxy)
+        .and_then(|()| apply(&gw, &zs, &key, &a, &config, &settings.document));
+    if let Err(e) = applied {
         return Err(not(match named {
             Ok(()) => e,
             Err(n) => format!("{e}. And the daemon was not told which secrets they have: {n}"),
@@ -861,6 +937,16 @@ fn bring(paths: &Paths, approved: bool) -> Result<(), String> {
 fn close_leftovers(paths: &Paths, store: &Store) -> Result<(), String> {
     let (gw, zs) = (Rest(paths), zones());
     let left = |e: String| format!("nothing is approved, but the zones may be open: {e}");
+    if settings::load(&paths.settings)?.proxy {
+        let key = Key::load_or_create(&store.key_file())
+            .map_err(|e| format!("{}: {e}", store.key_file().display()))?;
+        way_out(&gw, &zs, &key, true)?;
+    } else if let Err(e) = gw.way_out() {
+        // as below
+        if store.used() {
+            return Err(e);
+        }
+    }
     let v = match in_force(&gw, &zs, "") {
         Ok(v) => v,
         // no gateway in this VM, or one without the API: `status` says so. It has no rules from

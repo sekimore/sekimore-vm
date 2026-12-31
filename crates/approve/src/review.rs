@@ -256,6 +256,8 @@ pub struct Review {
     pub count: String,
     /// Rules for a forge are put together, and can be shown one by one.
     pub together: bool,
+    /// Something opens by a wildcard.
+    pub wildcards: bool,
 }
 
 /// The review: every line that opens or closes something, what is cut off, and the keys that do
@@ -408,6 +410,7 @@ pub fn review(
     Ok(Review {
         text: out,
         count,
+        wildcards: wild > 0,
         together: !each && forges.lines.iter().any(|l| l.of.len() > 1),
     })
 }

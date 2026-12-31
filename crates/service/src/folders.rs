@@ -104,7 +104,7 @@ pub fn settings(paths: &Paths) -> Result<Vec<Folder>, String> {
 }
 
 pub fn parse(text: &str, user: Option<&Path>) -> Result<Vec<Folder>, String> {
-    let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
+    let file: File = toml::from_str(text).map_err(|e| crate::settings::mistake(text, &e))?;
     let mut out: Vec<Folder> = Vec::new();
     for (project, p) in file.projects {
         for (name, t) in p.folders {

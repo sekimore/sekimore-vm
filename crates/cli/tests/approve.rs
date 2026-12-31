@@ -67,6 +67,18 @@ struct World {
     old_gateway: bool,
     /// A daemon from before the wait for the wires.
     old: bool,
+    /// The proxy of the settings, as the daemon would read it, and what the gateway has: `None`
+    /// is one that starts and was not told yet.
+    proxy: Value,
+    way: Option<Value>,
+    /// Its own file leaves the proxy to the host.
+    from_host: bool,
+    /// What is wrong when the gateway is told of the proxy.
+    no_way: Option<&'static str>,
+    /// The last one that was given for the proxy.
+    password: Value,
+    /// What came in which order.
+    order: Vec<&'static str>,
 }
 
 impl World {
@@ -132,6 +144,7 @@ impl World {
                 row["allow_private"] = self.private.clone();
                 row["git_signing"] = self.signing.filter(|_| *t == "sandbox").into();
                 self.applied.push(body.clone());
+                self.order.push("rules");
                 (200, json!({"name": t, "token": token}))
             }
             ("POST", ["tenants", t, "stop"]) => {
@@ -142,6 +155,14 @@ impl World {
                 row["allow_domains"] = 0.into();
                 (200, row.clone())
             }
+            ("GET", ["upstream-proxy"]) => match &self.way {
+                None => (200, json!({"state": "not said"})),
+                Some(Value::Null) => (200, json!({"state": "none"})),
+                Some(p) => (
+                    200,
+                    json!({"state": "proxy", "url": p["url"], "user": p["user"], "error": p["error"]}),
+                ),
+            },
             _ => (404, json!({"error": "not found"})),
         }
     }
@@ -149,8 +170,8 @@ impl World {
     fn daemon(&mut self, path: &str, body: &[u8]) -> Value {
         let vm = |n: &str| json!({"name": n, "state": "running", "ctl": true, "disk": "d", "console": "c"});
         // it has a key and an agent, and does not know what the gateway has
-        let daemon =
-            json!({"pid": 7, "version": "0", "openvmm_commit": "", "signing": {"on": true}});
+        let daemon = json!({"pid": 7, "version": "0", "openvmm_commit": "", "signing": {"on": true},
+                "proxy": if self.proxy.is_null() { Value::Null } else { json!({"url": self.proxy["url"], "user": self.proxy["user"]}) }});
         match path {
             "/v1/status" | "/v1/up" | "/v1/vms/gw/restart" => {
                 let mut gw = vm("gw");
@@ -194,7 +215,22 @@ impl World {
                 let k: Value = serde_json::from_slice(body).unwrap();
                 self.managed = Some(k["keys"].clone());
                 self.tenants.clear();
+                self.from_host = true;
+                self.way = None;
+                self.order.push("keys");
                 json!({})
+            }
+            "/v1/proxy/password" => {
+                self.password = serde_json::from_slice(body).unwrap();
+                json!({"url": self.proxy["url"], "user": self.proxy["user"], "place": "a test", "before": false})
+            }
+            "/v1/proxy" => {
+                self.order.push("proxy");
+                let taken = self.from_host || self.proxy.is_null();
+                if taken {
+                    self.way = Some(self.proxy.clone());
+                }
+                json!({ "taken": taken })
             }
             "/v1/secrets/approved" => {
                 self.secrets = serde_json::from_slice(body).unwrap();
@@ -244,6 +280,12 @@ impl Host {
             zone_stopped: false,
             old_gateway: false,
             old: false,
+            proxy: Value::Null,
+            way: None,
+            from_host: false,
+            no_way: None,
+            password: Value::Null,
+            order: vec![],
             applied: vec![],
             checks: vec![],
             secrets: Value::Null,
@@ -279,6 +321,10 @@ impl Host {
                         (500, json!({"error": "unread"}))
                     } else if w.old && r.path == "/v1/wires" {
                         (404, json!({"error": "no such path: /v1/wires"}))
+                    } else if (w.old || w.old_daemon) && r.path == "/v1/proxy" {
+                        (404, json!({"error": "no such path: /v1/proxy"}))
+                    } else if w.no_way.is_some() && r.path == "/v1/proxy" {
+                        (500, json!({"error": w.no_way}))
                     } else if w.old_daemon && r.path == "/v1/secrets/approved" {
                         (404, json!({"error": "not found"}))
                     } else {
@@ -358,7 +404,8 @@ impl Host {
         // the read fails when the program has closed its end
         while let Ok(n @ 1..) = tty.read(&mut buf) {
             screen.extend_from_slice(&buf[..n]);
-            if !asked && String::from_utf8_lossy(&screen).contains("[y/N] ") {
+            let text = String::from_utf8_lossy(&screen);
+            if !asked && (text.contains("[y/N] ") || text.contains("password of ")) {
                 asked = true;
                 tty.write_all(late.as_bytes()).unwrap();
             }
@@ -1428,4 +1475,154 @@ fn the_key_is_told_before_the_wait_also_when_the_secrets_do_not_come() {
     let _ = p.kill();
     let _ = p.wait();
     assert!(told && waits, "told: {told}, during the wait: {waits}");
+}
+
+const PROXY: &str = "[proxy]\nurl = \"http://proxy.example:8080\"\nuser = \"gateway\"\n";
+
+fn with_proxy(name: &str) -> Host {
+    let h = Host::new(name);
+    std::fs::write(h.dir.join("sekimore-vm/config.toml"), PROXY).unwrap();
+    h.world.lock().unwrap().proxy = json!({"url": "http://proxy.example:8080", "user": "gateway"});
+    h
+}
+
+#[test]
+fn the_gateway_knows_the_way_out_before_it_has_rules() {
+    let h = with_proxy("proxy-order");
+    h.approve();
+    let order = |h: &Host| std::mem::take(&mut h.world.lock().unwrap().order);
+    assert_eq!(order(&h), ["keys", "proxy", "rules", "rules"]);
+    // a file from before the proxy: written again, once
+    h.world.lock().unwrap().from_host = false;
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(order(&h), ["proxy", "keys", "proxy", "rules", "rules"]);
+    let line = "proxy  http://proxy.example:8080 as gateway  it looks the names up itself, and where they lead is not checked\n";
+    assert_eq!(out.matches(line).count(), 1, "{out}");
+    // the settings changed, and nobody ran up
+    h.world.lock().unwrap().proxy["url"] = "http://other.example:8080".into();
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains("proxy  http://other.example:8080 as gateway  counts after the next up, the gateway has http://proxy.example:8080\n"),
+        "{out}"
+    );
+    // the gateway's reason, and none of its escape sequences
+    {
+        let mut w = h.world.lock().unwrap();
+        w.way = Some(
+            json!({"url": "http://other.example:8080", "user": "gateway",
+            "error": {"kind": "connect", "why": "no answer; is the VPN up?\u{1b}[2J"}}),
+        );
+    }
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains("other.example:8080 as gateway  no answer; is the VPN up?"),
+        "{out}"
+    );
+    assert!(!out.contains('\u{1b}'));
+    h.world.lock().unwrap().way.as_mut().unwrap()["error"] =
+        json!({"kind": "password", "why": "refused"});
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains("as gateway  refused: sekimore-vm proxy password\n"),
+        "{out}"
+    );
+    // taken out of the settings
+    h.world.lock().unwrap().proxy = Value::Null;
+    let (_, out, _) = h.run(&["status"]);
+    assert!(out.contains("proxy  http://other.example:8080  not in your settings, and the gateway has it until the next up\n"), "{out}");
+    std::fs::write(h.dir.join("sekimore-vm/config.toml"), "").unwrap();
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("proxy  "), "{out}");
+}
+
+#[test]
+fn a_gateway_that_does_not_take_the_proxy_leaves_no_zone_open() {
+    let h = with_proxy("proxy-refused");
+    h.approve();
+    let before = h.applied();
+    h.world.lock().unwrap().no_way = Some("the upstream proxy: ca_pem: no certificate");
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("ca_pem: no certificate (both zones are closed)"),
+        "{err}"
+    );
+    assert_eq!(out.matches("closed; shop").count(), 2, "{out}");
+    let w = h.world.lock().unwrap();
+    assert_eq!(w.applied.len(), before);
+    assert!(w.tenants.iter().all(|t| t["state"] == "stopped"));
+}
+
+#[test]
+fn with_a_proxy_the_images_own_rules_go_also_before_any_approval() {
+    let h = with_proxy("proxy-first");
+    h.world.lock().unwrap().tenants = vec![
+        json!({"name": "sandbox", "state": "up", "applied": null, "allow_domains": 1, "allow_tcp": 0}),
+    ];
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("rules  nothing approved\n"), "{out}");
+    let w = h.world.lock().unwrap();
+    assert!(w.tenants.is_empty() && w.told_closed);
+    assert_eq!(w.order, ["keys", "proxy"]);
+}
+
+#[test]
+fn without_a_proxy_a_start_tells_that_there_is_none_and_older_daemons_do() {
+    let h = Host::new("proxy-none");
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(h.world.lock().unwrap().order, ["proxy"]);
+    assert!(h.world.lock().unwrap().managed.is_none());
+    h.approve();
+    h.world.lock().unwrap().old = true;
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    // a proxy it knows nothing of
+    std::fs::write(h.dir.join("sekimore-vm/config.toml"), PROXY).unwrap();
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("the daemon knows no upstream proxy: down, then up, brings the new one (both zones are closed)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_wildcard_with_a_proxy_says_what_it_can_open() {
+    let h = with_proxy("proxy-wild");
+    let note = "behind a wildcard: where only your upstream proxy knows a name, its address is not checked";
+    let args = ["approve", "shop", "--file", &h.file()];
+    let (_, out, _) = h.run(&args);
+    assert!(!out.contains(note), "{out}");
+    h.world.lock().unwrap().check["changes"]["added"][0]["entry"] = "*.pypi.org".into();
+    let (_, out, _) = h.run(&args);
+    assert!(out.contains(note), "{out}");
+    std::fs::write(h.dir.join("sekimore-vm/config.toml"), "").unwrap();
+    let (_, out, _) = h.run(&args);
+    assert!(!out.contains(note), "{out}");
+}
+
+#[test]
+fn a_password_typed_at_a_terminal_is_not_on_the_screen() {
+    let h = with_proxy("proxy-typed");
+    let args = ["proxy", "password"];
+    // with a mistake that is taken back
+    let (code, screen) = h.at_terminal(&args, "", "s3x\u{7f}cret\r");
+    assert_eq!(code, 0, "{screen}");
+    assert_eq!(
+        screen,
+        "password of gateway at http://proxy.example:8080: \nkept in a test\nthe proxy counts from the next up\n"
+    );
+    let given = std::mem::take(&mut h.world.lock().unwrap().password);
+    assert_eq!(given, json!({"value_base64": "czNjcmV0"}));
+    let (code, screen) = h.at_terminal(&args, "", "s3\u{3}");
+    assert_eq!(code, 1);
+    assert!(
+        screen.contains("stopped, nothing changed") && !screen.contains("s3"),
+        "{screen}"
+    );
+    assert!(h.world.lock().unwrap().password.is_null());
 }

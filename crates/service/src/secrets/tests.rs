@@ -4,7 +4,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
-use sekimore_vm_api::{ApprovedSecret, Login, Status};
+use sekimore_vm_api::{ApprovedSecret, GatewayAnswer, GatewayCall, Login, ProxyPassword, Status};
 use sekimore_vm_proto::enter::{ToHost, MAGIC};
 use sekimore_vm_proto::signing::{asked, HEADER};
 use serde_json::Value as Json;
@@ -30,6 +30,9 @@ struct Gw {
     holds: Arc<AtomicBool>,
     /// From where on a short request gets one byte in 100 ms and never an end.
     trickles: Mutex<Option<&'static str>>,
+    /// The code it answers to what it is told of the upstream proxy, and why.
+    proxy: Mutex<(u16, &'static str)>,
+    told: Mutex<Vec<Json>>,
 }
 
 fn trickle(vm: &mut Stream) {
@@ -50,6 +53,18 @@ impl Api for Gw {
     }
     fn down(&self) -> Result<Status, ApiError> {
         unimplemented!()
+    }
+    fn gateway(&self, c: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        assert_eq!(
+            (c.method.as_str(), c.path.as_str()),
+            ("PUT", "/v1/upstream-proxy")
+        );
+        self.told.lock().unwrap().push(c.body.clone().unwrap());
+        let (code, why) = *self.proxy.lock().unwrap();
+        Ok(GatewayAnswer {
+            code: if code == 0 { 200 } else { code },
+            body: json!({ "error": why }),
+        })
     }
     fn open_gw(&self) -> Result<Stream, ApiError> {
         if !self.up.load(Ordering::SeqCst) {
@@ -158,6 +173,10 @@ struct Stage {
 }
 
 fn stage_with(store: Box<dyn Store>, file: PathBuf) -> Stage {
+    stage_of(store, file, PathBuf::new())
+}
+
+fn stage_of(store: Box<dyn Store>, file: PathBuf, settings: PathBuf) -> Stage {
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
     let l = log.clone();
     let say = move |m: &str| l.lock().unwrap().push(m.into());
@@ -165,7 +184,7 @@ fn stage_with(store: Box<dyn Store>, file: PathBuf) -> Stage {
     gw.up.store(true, Ordering::SeqCst);
     Stage {
         gw,
-        s: Arc::new(Secrets::with_log(store, file, Box::new(say))),
+        s: Arc::new(Secrets::with_log(store, file, settings, Box::new(say))),
         log,
     }
 }
@@ -239,8 +258,15 @@ impl Stage {
 
     /// The gateway's question, and the answer it gets.
     fn question(&self, zone: &str, project: &str, name: &str, reason: &str) -> Json {
+        self.asks(json!({"event": "secret", "id": "5f", "tenant": zone, "project": project, "name": name, "reason": reason, "answer_secs": 20}))
+    }
+
+    fn proxy_question(&self, proxy: &str, user: &str) -> Json {
+        self.asks(json!({"event": "proxy_password", "id": "5f", "proxy": proxy, "user": user, "answer_secs": 20}))
+    }
+
+    fn asks(&self, q: Json) -> Json {
         self.gw.got.lock().unwrap().clear();
-        let q = json!({"event": "secret", "id": "5f", "tenant": zone, "project": project, "name": name, "reason": reason, "answer_secs": 20});
         let g = self.gw.events.lock().unwrap();
         writeln!(g.as_ref().unwrap(), "{{\"event\":\"later\"}}\n{q}").unwrap();
         drop(g);
@@ -773,4 +799,237 @@ fn a_code_is_shown_as_good_for_15_minutes_at_most() {
         let first: Json = serde_json::from_str(lines.lines().next().unwrap()).unwrap();
         assert_eq!(first["expires_secs"], shown);
     }
+}
+
+const URL: &str = "http://proxy.example:8080";
+const PASSWORD: &str = "pr0xy-Pass";
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!("svm-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+    fn settings(&self, t: &str) -> PathBuf {
+        let f = self.0.join("config.toml");
+        std::fs::write(&f, t).unwrap();
+        f
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn of_url(url: &str) -> String {
+    format!("[ceiling]\ndeny_domains = []\n[proxy]\nurl = \"{url}\"\nuser = \"gateway\"\n")
+}
+
+fn password(v: Option<&str>) -> ProxyPassword {
+    ProxyPassword {
+        value_base64: v.map(|v| b64(v).into()),
+    }
+}
+
+#[test]
+fn the_password_goes_only_to_the_proxy_the_gateway_was_told_of() {
+    let d = Dir::new("proxy-password");
+    let note = d.0.join("secrets.json");
+    let s = stage_of(
+        Box::new(Lasting(Arc::default())),
+        note.clone(),
+        d.settings(&of_url(URL)),
+    );
+    let api = &*s.gw;
+    assert_eq!(
+        s.s.proxy_status().unwrap().why.as_deref(),
+        Some("no password: sekimore-vm proxy password")
+    );
+    // no rules are approved: the stream is there for the proxy
+    assert!(s.s.tell_proxy(api).unwrap().taken);
+    assert_eq!(
+        *s.gw.told.lock().unwrap(),
+        [json!({"proxy": {"url": URL, "user": "gateway"}})]
+    );
+    s.listens();
+    let a = s.proxy_question(URL, "gateway");
+    assert_eq!(
+        a,
+        json!({"proxy": URL, "missing": true, "hint": "on the host, run sekimore-vm proxy password"})
+    );
+    let r = s.s.proxy_password(api, password(Some(PASSWORD))).unwrap();
+    assert_eq!((r.before, r.gateway), (false, None));
+    let forgot = |p: &(String, Json)| p.0 == "/v1/upstream-proxy/forget";
+    assert!(s.gw.got.lock().unwrap().iter().any(forgot));
+    assert_eq!(s.s.proxy_status().unwrap().why, None);
+    let given = json!({"proxy": URL, "value_base64": b64(PASSWORD)});
+    assert_eq!(s.proxy_question(URL, "gateway"), given);
+    // a gateway that was taken over asks for more
+    for (url, user) in [
+        ("http://evil.example:8080", "gateway"),
+        ("https://proxy.example:8080", "gateway"),
+        (URL, "other"),
+        (URL, ""),
+    ] {
+        let a = s.proxy_question(url, user);
+        assert_eq!(a["missing"], true, "{url} {user}");
+        assert!(a.get("value_base64").is_none());
+    }
+    // it is no secret of the rules
+    assert_eq!(s.s.status(), []);
+    s.s.approve(ApprovedSecrets {
+        project: "shop".into(),
+        secrets: vec![],
+    })
+    .unwrap();
+    let a = s.question(
+        "sandbox",
+        "shop",
+        &format!("upstream-proxy gateway@{URL}"),
+        "needed",
+    );
+    assert_eq!(a["missing"], true);
+
+    // another proxy in the settings: what is kept is for the one before
+    let new = "http://new.example:8080";
+    d.settings(&of_url(new));
+    assert!(s.s.proxy_status().unwrap().why.is_some());
+    assert_eq!(s.proxy_question(new, "gateway")["missing"], true);
+    s.s.tell_proxy(api).unwrap();
+    assert_eq!(s.proxy_question(new, "gateway")["missing"], true);
+    assert_eq!(s.proxy_question(URL, "gateway")["missing"], true);
+    d.settings(&of_url(URL));
+    s.s.tell_proxy(api).unwrap();
+    assert_eq!(s.proxy_question(URL, "gateway"), given);
+
+    assert!(s.s.proxy_password(api, password(None)).unwrap().before);
+    assert_eq!(s.proxy_question(URL, "gateway")["missing"], true);
+    let seen = s.log.lock().unwrap().join("\n") + &std::fs::read_to_string(note).unwrap();
+    assert!(
+        !seen.contains(PASSWORD) && !seen.contains(&b64(PASSWORD)),
+        "{seen}"
+    );
+    assert!(!seen.contains("evil"), "{seen}");
+}
+
+#[test]
+fn what_cannot_be_a_password_is_not_kept() {
+    let d = Dir::new("proxy-bad");
+    let s = stage_of(
+        Box::<Memory>::default(),
+        PathBuf::new(),
+        d.settings(&of_url(URL)),
+    );
+    for bad in ["", "a\nb", "a\0", &"x".repeat(1025)] {
+        assert!(s.s.proxy_password(&*s.gw, password(Some(bad))).is_err());
+    }
+    s.s.proxy_password(&*s.gw, password(Some(&"x".repeat(1024))))
+        .unwrap();
+    // without a user there is nobody whose it is
+    d.settings(&format!("[proxy]\nurl = \"{URL}\"\n"));
+    let e = s.s.proxy_password(&*s.gw, password(Some("x")));
+    assert!(e.unwrap_err().contains("no [proxy] with a user"));
+}
+
+#[test]
+fn a_gateway_that_knows_no_proxy_is_fine_only_without_one() {
+    let d = Dir::new("proxy-old");
+    let s = stage_of(Box::<Memory>::default(), PathBuf::new(), d.settings(""));
+    let tell = |code: u16| {
+        *s.gw.proxy.lock().unwrap() = (code, "ca_pem: not PEM");
+        s.s.tell_proxy(&*s.gw)
+    };
+    for (code, with_one) in [(404, None), (409, Some(false)), (200, Some(true))] {
+        d.settings("");
+        assert!(tell(code).unwrap().taken, "{code}");
+        assert_eq!(
+            s.gw.told.lock().unwrap().pop(),
+            Some(json!({"proxy": null}))
+        );
+        assert_eq!(s.s.proxy_status(), None);
+        d.settings(&of_url(URL));
+        let r = tell(code);
+        assert_eq!(r.as_ref().ok().map(|t| t.taken), with_one, "{r:?}");
+        if with_one.is_none() {
+            assert!(r.unwrap_err().contains("build the gw image again"));
+        }
+    }
+    assert_eq!(
+        tell(422).unwrap_err(),
+        "the upstream proxy: ca_pem: not PEM"
+    );
+}
+
+#[test]
+fn a_mistake_in_the_settings_is_said_with_its_line_and_not_quoted() {
+    let d = Dir::new("proxy-settings");
+    let read = |t: &str| proxy::read(&d.settings(t));
+    assert_eq!(proxy::read(&d.0.join("none")).unwrap(), None);
+    assert_eq!(read("[ceiling]\n").unwrap(), None);
+    for (bad, why) in [
+        ("url = \"http://me:hunter2@proxy.example:8080\"", "line 2"),
+        ("url = \"proxy.example\"", "line 2"),
+        ("url = \"http://127.0.0.1:3128\"", "loopback"),
+        (
+            "url = \"http://p.example:1\"\nuser = \"me:hunter2\"",
+            "line 3",
+        ),
+        (
+            "url = \"http://p.example:1\"\npassword = \"hunter2\"",
+            "line 3",
+        ),
+        ("url = \"http://p.example:1\"\nca = \"/ca.pem\"", "https://"),
+        (
+            "url = \"https://p.example:1\"\nca = \"ca.pem\"",
+            "whole path",
+        ),
+        ("user = \"me\"", "url"),
+        ("url = 5", "line 2"),
+        ("url = \"http://me:hunter2@proxy.example:8080", "not TOML"),
+        (
+            "\"http://me:hunter2@proxy.example\" = 1",
+            "a section with url",
+        ),
+        // the string in place of the section, and the like
+        ("proxy = \"http://me:hunter2@proxy.example:8080\"", "line 1"),
+        ("proxy = http://me:hunter2@proxy.example:8080", "line 1"),
+        (
+            "proxy = [\"http://me:hunter2@proxy.example:8080\"]",
+            "line 1",
+        ),
+    ] {
+        let form = match bad.starts_with("proxy") {
+            true => format!("{bad}\n"),
+            false => format!("[proxy]\n{bad}\n"),
+        };
+        let e = read(&form).unwrap_err();
+        assert!(e.contains(why) && !e.contains("hunter2"), "{bad}: {e}");
+        assert!(!e.contains('\n'), "{e}");
+    }
+}
+
+#[test]
+fn the_ca_goes_to_the_gateway_but_never_a_key() {
+    let d = Dir::new("proxy-ca");
+    let ca = d.0.join("ca.pem");
+    let f = d.settings(&format!(
+        "[proxy]\nurl = \"https://p.example:443\"\nca = {:?}\n",
+        ca.display().to_string()
+    ));
+    let s = stage_of(Box::<Memory>::default(), PathBuf::new(), f);
+    assert!(s.s.tell_proxy(&*s.gw).unwrap_err().contains("[proxy] ca"));
+    std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\n").unwrap();
+    s.s.tell_proxy(&*s.gw).unwrap();
+    assert_eq!(
+        s.gw.told.lock().unwrap().pop().unwrap()["proxy"]["ca_pem"],
+        "-----BEGIN CERTIFICATE-----\n"
+    );
+    std::fs::write(&ca, "-----BEGIN EC PRIVATE KEY-----\n").unwrap();
+    let e = s.s.tell_proxy(&*s.gw).unwrap_err();
+    assert!(e.contains("private key"), "{e}");
+    assert!(s.gw.told.lock().unwrap().is_empty());
 }

@@ -151,18 +151,12 @@ impl Settings {
         let Some(file) = &self.file else {
             return Ok(None);
         };
-        // of several lines the first says where, the last what
-        let at = |e: String| {
-            let mut l = e.trim_end().lines();
-            let first = l.next().unwrap_or_default();
-            let last = l.next_back().map(|l| format!(": {l}")).unwrap_or_default();
-            one_line(&format!("{}: {first}{last}", file.display()))
-        };
+        let at = |e: String| one_line(&format!("{}: {e}", file.display()));
         let text = match std::fs::read_to_string(file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             r => r.map_err(|e| at(e.to_string()))?,
         };
-        let f: File = toml::from_str(&text).map_err(|e| at(e.to_string()))?;
+        let f: File = toml::from_str(&text).map_err(|e| at(crate::settings::mistake(&text, &e)))?;
         match f.git_signing {
             Some(_) if self.no_log => {
                 Err("the daemon has no log: its stderr is closed or goes nowhere".into())

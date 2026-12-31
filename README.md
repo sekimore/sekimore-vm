@@ -368,6 +368,41 @@ For administrators:
 - An organisation that restricts OAuth apps has to approve the app once. Until then its private
   repositories are refused or not found, though the sign-in worked.
 
+### An upstream proxy
+
+For a network that lets nothing out but through its proxy, also one behind a VPN of this computer. In
+`~/.config/sekimore-vm/config.toml`:
+
+```toml
+[proxy]
+url = "http://proxy.example:8080"      # https:// for one that is spoken to over TLS
+user = "gateway"                       # if it wants a name and a password (Basic)
+ca = "/path/to/proxy-ca.pem"           # with https://, if no public CA signed its certificate
+```
+
+```
+sekimore-vm proxy password             # asks for it; or give it on stdin
+sekimore-vm up                         # puts the proxy in force
+sekimore-vm proxy check                # whether the gateway reaches it
+sekimore-vm proxy password --forget
+```
+
+- **What the zones, the forge relay and `login` send goes through it**, and nothing around it. If the
+  gateway does not take it, both zones are closed. While it cannot be reached nothing goes out; `status`
+  says why. The one exception: a host that an approved `allow_private` opens at a private address. The
+  gateway connects to that itself, also while the proxy cannot be reached.
+- Only you name it, on the host. No project can set or see it, and a zone is told only that there is no
+  way out.
+- The password is where the tokens are: the Keychain, the Credential Manager, elsewhere the daemon's
+  memory. The gateway gets it for the proxy and the user of your settings only, and has it in memory only.
+  One for another proxy or user is another one.
+- **The proxy looks every name up itself, and where it connects to is not checked.** The gateway checks
+  only its own DNS's answer. A name can be a host inside the proxy's network, most likely one that only
+  the proxy knows, by a wildcard in the rules. `status` says so, and `approve` when a wildcard opens.
+- `up` before anything is approved closes the zones too: the image's own rules know no proxy.
+- What this computer itself does, such as building the images, does not use it.
+- Not supported: a proxy on this computer (`127.0.0.1`), one that opens TLS itself, Kerberos, NTLM, PAC.
+
 ## Spikes
 
 - [spike/wiring](spike/wiring/) — one gateway per wire, emulated with containers on Linux

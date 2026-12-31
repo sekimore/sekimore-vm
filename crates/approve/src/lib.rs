@@ -27,6 +27,9 @@ pub trait Gateway {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String>;
     /// Makes it take its rules over the API, signed by one of `keys`, and nothing else.
     fn manage(&self, keys: &[String]) -> Result<(), String>;
+    /// Tells it which upstream proxy the person's settings have, or that there is none. `false`:
+    /// its own file does not leave that to the host; [`Gateway::manage`] writes one that does.
+    fn way_out(&self) -> Result<bool, String>;
 }
 
 /// A zone as the gateway has to have it: from the host's own definition, never from the gateway.
@@ -283,6 +286,39 @@ fn is_managed(gw: &dyn Gateway, key: &str) -> Result<bool, String> {
     Ok(v["mode"] == "managed" && v["approval_keys"] == json!([key]))
 }
 
+fn managed(gw: &dyn Gateway, key: &String) -> Result<(), String> {
+    if !is_managed(gw, key)? {
+        gw.manage(std::slice::from_ref(key))?;
+        if !is_managed(gw, key)? {
+            return Err("the gateway did not take the approval key".into());
+        }
+    }
+    Ok(())
+}
+
+/// Has the gateway go out as the settings say, before any rules. `proxy`: through one. If that does
+/// not work, both zones are closed: nothing may go around it.
+pub fn way_out(gw: &dyn Gateway, zones: &[Zone], key: &Key, proxy: bool) -> Result<(), String> {
+    let key = key.public();
+    let told = || {
+        // the image's own rules know no proxy, so they go also when nothing is approved
+        managed(gw, &key)?;
+        if gw.way_out()? {
+            return Ok(());
+        }
+        gw.manage(std::slice::from_ref(&key))?;
+        match gw.way_out()? {
+            true => Ok(()),
+            false => Err("the gateway does not take the upstream proxy from here".to_string()),
+        }
+    };
+    told().map_err(|e| match proxy.then(|| close(gw, zones)) {
+        None => e,
+        Some(Ok(())) => format!("{e} (both zones are closed)"),
+        Some(Err(c)) => format!("{e} (and the zones may be open: {c})"),
+    })
+}
+
 /// Puts the approved copy in force in every zone, each with a new signature: the gateway keeps
 /// nothing over a restart, and a signature is good once.
 pub fn apply(
@@ -298,12 +334,7 @@ pub fn apply(
         return Err(OLD_GATEWAY.into());
     }
     let public = key.public();
-    if !is_managed(gw, &public)? {
-        gw.manage(std::slice::from_ref(&public))?;
-        if !is_managed(gw, &public)? {
-            return Err("the gateway did not take the approval key".into());
-        }
-    }
+    managed(gw, &public)?;
     for z in zones {
         apply_one(gw, z, key, a, config, settings)?;
     }

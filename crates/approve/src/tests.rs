@@ -86,6 +86,10 @@ impl Gateway for Tenants {
     fn manage(&self, _: &[String]) -> Result<(), String> {
         unreachable!()
     }
+
+    fn way_out(&self) -> Result<bool, String> {
+        unreachable!()
+    }
 }
 
 #[test]

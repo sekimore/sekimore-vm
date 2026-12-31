@@ -180,6 +180,22 @@ ap_has "$_r" '^opens in your own network, and can do harm:$' && ap_has "$_r" '^ 
   && ap_has "$_g" '^sandbox: inside\.example in 10\.254\.7\.0/24; trusted: .*only\.example'
 row rules.private "$(verdict_of $?)" "one host at a private address for both zones, one for trusted: $_r; approved: exit $_c; status: $_s; the gateway: $_g"
 
+# an upstream proxy, with the rules just approved. It runs in the gw VM itself and wants no password, so
+# nothing gets into this user's keychain
+_o=$(gw 'proxy on')
+printf '\n[proxy]\nurl = "http://10.253.0.1:3128"\n' >> "$SEKIMORE_VM_CONFIG"
+_r=$(svm up); _c=$?; _n=$(ap_net); _p=$(gw 'proxy seen'); _s=$(svm status); _k=$(svm proxy check); _c2=$?
+[ "$_o" = on ] && [ $_c = 0 ] && [ "$_n" = "$(ap_want yes no no no)" ] && ap_has "$_p" "^ *([2-9]|[1-9][0-9]+) CONNECT ${ALLOW//./\\.}:443\$" \
+  && ap_has "$_s" '^proxy +http://10\.253\.0\.1:3128 +it looks the names up itself' && [ $_c2 = 0 ]
+row proxy.on "$(verdict_of $?)" "[proxy] in the settings, then up (exit $_c): $_n; the proxy was asked for: $_p; proxy check: exit $_c2, $_k; status: $_s"
+_o=$(gw 'proxy off'); _n=$(ap_net); _s=$(svm status); _k=$(svm proxy check); _c=$?
+! ap_has "$_n" "(sandbox|trusted) $ALLOW yes" && ap_has "$_n" 'wires ok, gw VM ok' && ap_has "$_s" '^proxy .*no connection to the upstream proxy' && [ $_c != 0 ]
+row proxy.away "$(verdict_of $?)" "the proxy is gone: $_n; proxy check: exit $_c, $_k; status: $_s"
+cp "$HERE/small.toml" "$SEKIMORE_VM_CONFIG"
+_r=$(svm up); _c=$?; _n=$(ap_net); _s=$(svm status)
+[ $_c = 0 ] && [ "$_n" = "$(ap_want yes no no no)" ] && ! ap_has "$_s" '^proxy '
+row proxy.none "$(verdict_of $?)" "without [proxy] again, then up (exit $_c): $_n; status: $_s"
+
 # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
 # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
 printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]\n' "$ALLOW" > "$AP_FILE"

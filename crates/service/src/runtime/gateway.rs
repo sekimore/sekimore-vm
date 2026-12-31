@@ -187,6 +187,16 @@ impl<H: Host> Service<H> {
         if k.keys.is_empty() || k.keys.len() > 4 || !k.keys.iter().all(|k| valid_key(k)) {
             return Err("approval keys: 1 to 4 of ed25519:<base64 of 32 bytes>".into());
         }
+        // one that does not know the line would refuse the file
+        let c = GatewayCall {
+            method: "GET".into(),
+            path: "/v1/upstream-proxy".into(),
+            body: None,
+        };
+        let proxy = match self.ask(&c, EXEC_OUTPUT_MAX)? {
+            (404, _) => "",
+            _ => "upstream_proxy: {from_api: true}\n",
+        };
         let keys: Vec<String> = k.keys.iter().map(|k| format!("\"{k}\"")).collect();
         self.in_gw(&format!(
             "{START}f=/etc/sekimore-gw/gateway.yml
@@ -195,7 +205,7 @@ cat > $f.new <<'E'
 mode: managed
 approval:
   keys: [{}]
-E
+{proxy}E
 chmod 0644 $f.new
 sekimore-gw config check $f.new 2>&1
 mv $f.new $f
