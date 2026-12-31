@@ -127,7 +127,7 @@ pub fn args(spec: &VmSpec, direct: Option<&Direct>) -> Result<Vec<String>, VmmEr
 /// How long the worker may outlive openvmm.exe before it is ended.
 const LINGER: Duration = Duration::from_secs(20);
 /// How long processes that were ended may take to be gone.
-const GONE: Duration = Duration::from_secs(15);
+const GONE: Duration = Duration::from_secs(10);
 /// How long an earlier VMM may still hold a VM's disk, before its next start is refused.
 const FREE: Duration = Duration::from_secs(30);
 
@@ -213,23 +213,28 @@ impl Vmm for OpenVmm {
     }
 }
 
-/// Waits until no process has one of `disks` open, up to `limit` for all.
+/// Waits until no process can write one of `disks`, up to `limit` for all. One that only reads (a
+/// backup, a scanner) may take long, and does not stop a VM.
 #[cfg(windows)]
 fn wait_free(disks: &[PathBuf], limit: Duration) -> Result<(), String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
     let end = Instant::now() + limit;
     for d in disks {
         loop {
-            // sharing nothing: refused while anyone has it open
-            let r = std::fs::OpenOptions::new().read(true).share_mode(0).open(d);
+            // not sharing writes: refused while anyone has it open for writing, or shares nothing
+            let r = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(d);
             // any other error is for the start to tell
             if !r.is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)) {
                 break;
             }
             if Instant::now() >= end {
                 return Err(format!(
-                    "in use: another process still has {} open after {} s (openvmm.exe left from an earlier run?)",
+                    "in use: another process still uses {} after {} s (openvmm.exe left from an earlier run?)",
                     d.display(),
                     limit.as_secs()
                 ));
@@ -326,6 +331,10 @@ impl VmProcess for OpenVmmProcess {
             self.tree.kill();
         }
         Ok(None)
+    }
+
+    fn ending(&self) -> bool {
+        self.exited.is_some()
     }
 
     fn quit(&mut self) -> io::Result<()> {
@@ -716,6 +725,7 @@ mod tree_tests {
         p.linger = Duration::from_secs(1);
         let t = Instant::now();
         assert!(p.note().is_none());
+        assert!(p.try_wait().unwrap().is_none() && p.ending());
         while p.try_wait().unwrap().is_none() {
             assert!(t.elapsed() < Duration::from_secs(15), "never ended");
             std::thread::sleep(Duration::from_millis(20));
@@ -738,6 +748,21 @@ mod tree_tests {
         assert!(free(&disk));
         drop(p);
         std::fs::remove_dir_all(disk.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn who_only_reads_a_disk_is_not_waited_for_and_who_writes_is() {
+        let disk = std::env::temp_dir().join(format!("svm-read-{}.raw", std::process::id()));
+        std::fs::write(&disk, b"disk").unwrap();
+        let disks = [disk.clone()];
+        let reads = std::fs::File::open(&disk).unwrap();
+        wait_free(&disks, Duration::ZERO).unwrap();
+        drop(reads);
+        // sharing everything, as a VMM may
+        let writes = OpenOptions::new().write(true).open(&disk).unwrap();
+        wait_free(&disks, Duration::ZERO).unwrap_err();
+        drop(writes);
+        std::fs::remove_file(&disk).unwrap();
     }
 
     #[test]
