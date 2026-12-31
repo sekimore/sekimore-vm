@@ -4,11 +4,12 @@
 use sekimore_vm_api::{
     ErrorBody, Status, Wait, PATH_BUNDLES, PATH_DOWN, PATH_FOLDERS, PATH_FOLDER_ANSWER,
     PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY, PATH_PROXY_PASSWORD, PATH_READY,
-    PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP, PATH_WIRES,
+    PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP, PATH_VMS, PATH_WIRES,
 };
 use serde::Serialize;
 
 use crate::runtime::{Api, ApiError};
+use crate::vms::VmsError;
 
 fn json<T: Serialize>(code: u16, v: &T) -> (u16, Vec<u8>) {
     (
@@ -40,6 +41,33 @@ fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
     }
 }
 
+fn vms_answer<T: Serialize>(r: Result<T, VmsError>) -> (u16, Vec<u8>) {
+    match r {
+        Ok(v) => json(200, &v),
+        Err(e) => error(e.code(), e.message()),
+    }
+}
+
+/// `/v1/vms` and `/v1/vms/{name}`; `None` for another path.
+fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
+    if path == PATH_VMS {
+        return Some(match method {
+            "GET" => vms_answer(api.zone_vms()),
+            "POST" => match serde_json::from_slice(body) {
+                Ok(c) => vms_answer(api.create_vm(&c)),
+                Err(e) => error(400, format!("body: {e}")),
+            },
+            _ => error(405, format!("{method} {path}: GET or POST")),
+        });
+    }
+    let name = sekimore_vm_api::vm_of(path)?;
+    // the gw VM's own routes are below /v1/vms/gw/
+    Some(match method {
+        "DELETE" => vms_answer(api.destroy_vm(name)),
+        _ => error(405, format!("{method} {path}: DELETE")),
+    })
+}
+
 /// Without a body, as an older program asks: for all.
 fn waits(body: &[u8], f: impl FnOnce(Wait) -> Status) -> (u16, Vec<u8>) {
     match body {
@@ -49,6 +77,9 @@ fn waits(body: &[u8], f: impl FnOnce(Wait) -> Status) -> (u16, Vec<u8>) {
 }
 
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    if let Some(r) = vms_route(api, method, path, body) {
+        return r;
+    }
     let want = match path {
         PATH_STATUS => "GET",
         PATH_UP
@@ -218,6 +249,19 @@ mod tests {
             up,
             calls: Mutex::new(vec![]),
         }
+    }
+
+    #[test]
+    fn zone_vms_have_routes_of_their_own() {
+        let a = api(Ok(()));
+        // a daemon without them says so; the gw VM's routes stay as they are
+        assert_eq!(route(&a, "GET", "/v1/vms", b"").0, 500);
+        assert_eq!(route(&a, "DELETE", "/v1/vms/shop", b"").0, 500);
+        assert_eq!(route(&a, "POST", "/v1/vms", b"{").0, 400);
+        assert_eq!(route(&a, "PUT", "/v1/vms", b"").0, 405);
+        assert_eq!(route(&a, "GET", "/v1/vms/shop", b"").0, 405);
+        assert_eq!(route(&a, "DELETE", "/v1/vms/gw/restart", b"").0, 405);
+        assert_eq!(route(&a, "POST", "/v1/vms/gw/restart", b"").0, 200);
     }
 
     #[test]

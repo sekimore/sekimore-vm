@@ -45,6 +45,7 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 | `down.left` | (slice 2 too) the moment `down` returns, none of the VMs' processes is there any more: openvmm and the worker of each VM, which holds its memory and disk |
 | `down.clean` | after `down` there are no openvmm or daemon processes (the relays run in the daemon), no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | killing the daemon takes openvmm and its workers with it (and the relays, its threads); the next `up` boots from the disks |
+| `vms.ls`, `vms.create`, `vms.destroy`, `vms.default-kept` | (Issue #101, also in `accept.sh`) while both VMs run: `ls` lists the default zone VM `zone` as running; `create accept-a --memory 4G --cpus 1` records a zone VM that `ls` shows stopped with those sizes and no disk yet, and a second `create accept-a`, `create gw` and `create Bad_Name` are refused; `destroy accept-a` without a terminal deletes nothing, with `--yes` it goes, a second one and `destroy zone` are refused; afterwards both VMs still run with their control channel and both wires are linked |
 
 ## Slice 2: the gw VM image with sekimore-gw, the zone VM image with Incus (Issues #62, #78)
 

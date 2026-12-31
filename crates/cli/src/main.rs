@@ -5,6 +5,11 @@
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
 //! sekimore-vm restart gw [-v]      boot the gw VM again; the zone VM and the wires stay up
+//! sekimore-vm ls [--json]          the zone VMs: the default one (zone) and those created by name
+//! sekimore-vm create <name> [--memory <16G>] [--cpus <n>] [--disk <160G>]
+//!                                  record a zone VM; its disk is made at its first start
+//! sekimore-vm destroy <name> [--yes]
+//!                                  delete a zone VM that does not run, and its disk
 //! sekimore-vm shell sandbox|trusted [--root]
 //!                                  a terminal in the zone's container
 //! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
@@ -51,6 +56,7 @@ mod proxy;
 mod render;
 mod ssh;
 mod tty;
+mod vms;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
@@ -114,6 +120,12 @@ fn main() -> ExitCode {
     if cmd == "ssh-proxy" {
         return ssh::ssh_proxy(&args[1..]);
     }
+    if matches!(cmd, "ls" | "create" | "destroy") {
+        return match Paths::from_env() {
+            Some(p) => vms::main(cmd, &p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
+    }
     if cmd == "approve" {
         return match Paths::from_env() {
             Some(p) => approve::main(&p, &args[1..]),
@@ -149,7 +161,8 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!(
-            "{USAGE}\n{}\n{}\n{}\n{}\n{}",
+            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}",
+            vms::USAGE,
             login::USAGE,
             proxy::USAGE,
             enter::USAGE,

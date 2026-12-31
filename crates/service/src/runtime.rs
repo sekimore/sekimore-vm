@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    Bundles, DaemonInfo, FolderAnswer, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState,
-    VmStatus, Wait, ZoneFiles, ZoneSizes,
+    Bundles, CreateVm, DaemonInfo, Destroyed, FolderAnswer, GatewayAnswer, GatewayCall,
+    GatewayKeys, Status, VmState, VmStatus, Wait, ZoneFiles, ZoneSizes, ZoneVm, ZoneVms,
+    DEFAULT_VM,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::{is_newer, Boot};
@@ -27,6 +28,7 @@ use crate::signing::Signing;
 use crate::sizes;
 use crate::sock::Stream;
 use crate::state::{next, Event};
+use crate::vms::{self, VmsError};
 
 /// Incus's start, the containers' start, then pools that grow while their files move.
 const SIZES_TIMEOUT: Duration = Duration::from_secs(240);
@@ -101,6 +103,18 @@ pub trait Api: Send + Sync {
     /// Has sekimore-gw take its rules over its API, signed by one of these keys.
     fn gateway_keys(&self, _keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
         Err(ApiError::Failed("gateway: not supported".into()))
+    }
+    /// Every zone VM ([`crate::vms::list`]).
+    fn zone_vms(&self) -> Result<ZoneVms, VmsError> {
+        Err(VmsError::Failed("zone VMs: not supported".into()))
+    }
+    /// Records a new zone VM ([`crate::vms::create`]).
+    fn create_vm(&self, _c: &CreateVm) -> Result<ZoneVm, VmsError> {
+        Err(VmsError::Failed("zone VMs: not supported".into()))
+    }
+    /// Deletes a zone VM that does not run ([`crate::vms::destroy`]).
+    fn destroy_vm(&self, _name: &str) -> Result<Destroyed, VmsError> {
+        Err(VmsError::Failed("zone VMs: not supported".into()))
     }
 }
 
@@ -856,6 +870,34 @@ impl<H: Host> Service<H> {
 }
 
 impl<H: Host> Api for Service<H> {
+    fn zone_vms(&self) -> Result<ZoneVms, VmsError> {
+        let paths = self
+            .host
+            .paths()
+            .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
+        let state = self
+            .status()
+            .vms
+            .iter()
+            .find(|v| v.name == DEFAULT_VM)
+            .map_or(VmState::Stopped, |v| v.state);
+        vms::list(paths, state)
+    }
+    fn create_vm(&self, c: &CreateVm) -> Result<ZoneVm, VmsError> {
+        let paths = self
+            .host
+            .paths()
+            .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
+        vms::create(paths, c)
+    }
+    fn destroy_vm(&self, name: &str) -> Result<Destroyed, VmsError> {
+        let paths = self
+            .host
+            .paths()
+            .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
+        // none but the default one runs yet, and that one is not deleted
+        vms::destroy(paths, name)
+    }
     fn status(&self) -> Status {
         let (mut vms, relays): (Vec<VmStatus>, Vec<Option<Stats>>) = {
             let mut g = self.lock();
