@@ -57,9 +57,9 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: python3 .github/scripts/tests/test_vfkit_pin.py
       # with macOS's own bash 3.2 there
-      - name: accept.sh and accept-gw.sh, interrupted; sign.sh and another agent
+      - name: accept.sh and accept-gw.sh, interrupted; sign.sh and another agent; the console row
         if: matrix.os != 'windows-latest'
-        run: python3 test/accept/test_interrupt.py && python3 test/accept/test_sign.py
+        run: python3 test/accept/test_interrupt.py && python3 test/accept/test_sign.py && python3 test/accept/test_console.py
 
   accept-ps-check:
     name: accept.ps1 static check
