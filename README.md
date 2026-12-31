@@ -124,14 +124,19 @@ With a checkout on the host that has to stay one:
   pushed, bring the host's git up to date with the zone's branch. This changes no file:
 
   ```
-  git fetch
-  git symbolic-ref HEAD refs/heads/<branch>    # the zone's branch; not needed if it is checked out here
-  git reset origin/<branch>
+  git fetch &&
+  git update-ref refs/heads/<branch> origin/<branch> &&
+  git symbolic-ref HEAD refs/heads/<branch> &&
+  git reset &&
+  git branch -u origin/<branch>
   ```
 
-  Without the second line, the reset moves the branch that is checked out on the host to the zone's
-  commits, and its next push publishes them there. Commits of `<branch>` on the host that were not
-  pushed are no longer on it.
+  Keep the `&&`: without a branch of that name on the remote, nothing after the second line may run.
+
+  What was staged on the host is no longer staged; the files stay as they are. Commits of `<branch>` on
+  the host that were not pushed are no longer on it. A plain `git reset origin/<branch>` would move the
+  branch that is checked out on the host instead, and its next push would publish the zone's commits
+  there.
 - Do not `pull`, `switch`, `stash` or `reset --hard` on the host: that rewrites the files in the zone while
   it works. A switch of the branch in the zone does the same to the host's, and may ask first.
 - Hooks that lie in the repository itself (`core.hooksPath`, as husky sets it) are files that the zone can
