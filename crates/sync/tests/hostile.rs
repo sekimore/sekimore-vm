@@ -918,22 +918,25 @@ fn a_question_that_moves_can_be_answered() {
         let (mut had, mut scans, mut back) = (0, 0, Vec::new());
         let read = std::cell::RefCell::new(None::<(Instant, String)>);
         let taken = std::cell::Cell::new(0);
-        let answered = std::cell::RefCell::new(String::new());
+        // and what was shown at that moment: it goes with the answer, but not at once
+        let answered = std::cell::RefCell::new(Vec::<String>::new());
         h.run(
             opts(),
             |s| {
                 let mut read = read.borrow_mut();
-                let new = |q: &&Question| *answered.borrow() != q.id;
+                let new = |q: &&Question| !answered.borrow().contains(&q.id);
                 if let (Some(q), None) = (s.question.as_ref().filter(new), &*read) {
                     *read = Some((Instant::now(), q.id.clone()));
                 }
                 // somebody who reads for longer than the question stays the same
                 let slow = read.as_ref();
                 if let Some((_, id)) = slow.filter(|(t, _)| t.elapsed().as_secs() > 4) {
-                    let r = h.handle.lock().unwrap().as_ref().unwrap().answer(id, answer);
+                    let handle = h.handle.lock().unwrap().clone().unwrap();
+                    let r = handle.answer(id, answer);
                     r.expect("the question that was shown");
                     taken.set(taken.get() + 1);
-                    answered.replace(id.clone());
+                    let shown = handle.status().question.map(|q| q.id);
+                    answered.borrow_mut().extend(shown.into_iter().chain([id.clone()]));
                     *read = None;
                 }
                 let mine = (1..n).filter(|i| h.folder.join(format!("f{i:03}")).exists());
@@ -1005,6 +1008,7 @@ mod races {
 
     /// How often each of two things has to have happened for a race to have been one.
     const OFTEN: u64 = if cfg!(windows) { 5 } else { 50 };
+    const ROUNDS: u64 = if cfg!(windows) { 50 } else { 500 };
 
     #[cfg(unix)]
     fn swap(a: &Path, b: &Path) -> bool {
@@ -1039,7 +1043,8 @@ mod races {
     }
 
     /// `w/d` and `w/f` change places with links out of the folder, all the time.
-    fn swapped(f: impl FnOnce(&mut Tree, &TestDir)) {
+    /// `f` gets how often they did. However it ends, what is outside is looked at.
+    fn swapped(f: impl FnOnce(&mut Tree, &AtomicU64)) {
         let d = TestDir::new();
         fs::create_dir_all(d.join("w/d")).unwrap();
         fs::create_dir_all(d.join("out")).unwrap();
@@ -1059,41 +1064,59 @@ mod races {
                     n.fetch_add(done.into(), Ordering::Relaxed);
                 }
             });
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut t, &d)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut t, &n)));
             stop.store(true, Ordering::Relaxed);
+            let out: Vec<_> = tree(&d.join("out")).into_iter().collect();
+            let as_before = [("f".to_owned(), "canary".to_owned())];
+            assert!(
+                out == as_before,
+                "WRITTEN OUTSIDE THE FOLDER: there is now {out:?}; in the folder {:?}",
+                tree(&d.join("w"))
+            );
+            let history = tree(&d.join("history"));
+            let read: Vec<_> = history.iter().filter(|(_, c)| *c == "canary").collect();
+            assert!(read.is_empty(), "READ FROM OUTSIDE THE FOLDER: {read:?}");
             if let Err(e) = r {
                 std::panic::resume_unwind(e);
             }
         });
-        assert!(n.load(Ordering::Relaxed) > OFTEN, "only {n:?} swaps");
-        assert_eq!(
-            tree(&d.join("out")).into_iter().collect::<Vec<_>>(),
-            [("f".to_owned(), "canary".to_owned())]
-        );
-        assert!(!tree(&d.join("history")).values().any(|c| c == "canary"));
     }
 
-    /// For two seconds, and on until `f` says that it has seen enough: machines differ.
-    fn for_long_enough(mut f: impl FnMut(u64) -> bool) {
+    /// For so many rounds, and on until `f` says that it has seen enough: machines differ, and one
+    /// that is busy gives the two threads their turns as it likes.
+    fn for_long_enough(what: &str, mut f: impl FnMut(u64) -> (bool, String)) {
         let t = Instant::now();
         for i in 0.. {
-            if f(i) && t.elapsed() > Duration::from_secs(2) {
+            let (enough, seen) = f(i);
+            if enough && i >= ROUNDS {
                 return;
             }
-            assert!(t.elapsed() < LONG, "no race");
+            assert!(
+                t.elapsed() < 5 * LONG,
+                "NOTHING WRONG, BUT NO RACE to {what} in {i} rounds: {seen}"
+            );
         }
+    }
+
+    fn enough(done: u64, refused: u64, swaps: &AtomicU64) -> (bool, String) {
+        let swaps = swaps.load(Ordering::Relaxed);
+        (
+            done > OFTEN && refused > OFTEN && swaps > OFTEN,
+            format!("{done} done, {refused} refused, {swaps} swaps"),
+        )
     }
 
     #[test]
     fn reading_never_leaves_the_folder() {
-        swapped(|t, _| {
+        swapped(|t, swaps| {
             let canary = Sha::of(b"canary");
             let (mut got, mut refused) = (0, 0);
-            for_long_enough(|_| {
+            for_long_enough("read", |_| {
                 for p in ["d/f", "f"] {
                     match t.read(p) {
                         Ok((f, _)) => {
-                            assert_eq!(io::read_to_string(f).unwrap(), "inside");
+                            let c = io::read_to_string(f).unwrap();
+                            assert_eq!(c, "inside", "READ FROM OUTSIDE THE FOLDER: {p}");
                             got += 1;
                         }
                         Err(_) => refused += 1,
@@ -1112,17 +1135,18 @@ mod races {
                     &mut || Ok(()),
                 )
                 .unwrap();
-                assert!(t.entries().values().all(|r| r.sha != Some(canary)));
-                got > OFTEN && refused > OFTEN
+                let seen = t.entries().iter().find(|(_, r)| r.sha == Some(canary));
+                assert!(seen.is_none(), "READ FROM OUTSIDE THE FOLDER: {seen:?}");
+                enough(got, refused, swaps)
             });
         });
     }
 
     #[test]
     fn writing_never_leaves_the_folder() {
-        swapped(|t, _| {
+        swapped(|t, swaps| {
             let (mut done, mut refused) = (0, 0);
-            for_long_enough(|i| {
+            for_long_enough("write", |i| {
                 let c = i.to_string().into_bytes();
                 let key = Key::File(Sha::of(&c), false);
                 for (p, expect) in [
@@ -1158,7 +1182,7 @@ mod races {
                 let _ = t.delete("f", Key::File(Sha::of(b"canary"), false), Keep::default());
                 let _ = t.set_apart("d/f", Key::File(Sha::of(b"canary"), false));
                 let _ = t.flush_dirs();
-                done > OFTEN && refused > OFTEN
+                enough(done, refused, swaps)
             });
         });
     }
@@ -1187,9 +1211,12 @@ mod races {
                 n
             });
             let (mut ok, mut no) = (0, 0);
-            for_long_enough(|i| {
+            for_long_enough("replace", |i| {
+                let seen = |ok, no| (ok > 10 && no > 10, format!("{ok} done, {no} refused"));
                 let c = format!("sync {i}").into_bytes();
-                let Ok(now) = fs::read(&f) else { return false };
+                let Ok(now) = fs::read(&f) else {
+                    return seen(ok, no);
+                };
                 let mut body = Some(c.clone());
                 let (key, old) = (
                     Key::File(Sha::of(&c), false),
@@ -1202,7 +1229,7 @@ mod races {
                     Ok(Ok(())) => ok += 1,
                     _ => no += 1,
                 }
-                ok > 10 && no > 10
+                seen(ok, no)
             });
             stop.store(true, Ordering::Relaxed);
             editor.join().unwrap()
