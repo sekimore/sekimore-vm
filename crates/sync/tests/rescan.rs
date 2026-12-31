@@ -154,7 +154,7 @@ fn a_look_at_the_noticed_places_finds_the_same() {
                 break;
             }
             late += 1;
-            if began.elapsed() > Duration::from_secs(20) {
+            if began.elapsed() > common::LONG {
                 assert_eq!(tree.entries(), other.entries(), "round {round}: no notice");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -162,7 +162,10 @@ fn a_look_at_the_noticed_places_finds_the_same() {
         if round % 20 == 19 {
             let d = tree.scan(&exclude, LIMITS, &mut watch, true, &mut || Ok(()));
             let d = d.unwrap();
-            assert!(d.set.is_empty() && d.gone.is_empty(), "{d:?}");
+            assert!(
+                d.set.is_empty() && d.gone.is_empty() && !tree.missed,
+                "{d:?}"
+            );
         }
         if !watch.ok() {
             eprintln!("not run: this file system gives no notices");
@@ -196,9 +199,62 @@ fn a_look_at_the_noticed_places_finds_the_same() {
             if now != n {
                 (n, last) = (now, Instant::now());
             }
-            assert!(t.elapsed() < Duration::from_secs(20));
+            assert!(t.elapsed() < common::LONG);
         }
     }
     println!("looks that came before their notice: {late}");
     assert!(some * 2 < all, "{some} names looked at, {all} are there");
+}
+
+#[test]
+fn a_change_without_a_notice_is_told_apart() {
+    let d = TestDir::new();
+    fs::create_dir_all(d.join("w/a/b")).unwrap();
+    let mut tree = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+    let mut scan = |what: &str| {
+        // no notices at all
+        let (mut w, e) = (Watch::default(), Exclude::default());
+        if !what.is_empty() {
+            fs::write(d.join("w/a/b").join(what), "x").unwrap();
+        }
+        tree.scan(&e, LIMITS, &mut w, true, &mut || Ok(())).unwrap();
+        tree.missed
+    };
+    assert_eq!(
+        [scan(""), scan(""), scan("new"), scan("")],
+        [false, false, true, false]
+    );
+}
+
+/// A program with the file mapped into its memory: its writes after the first change no time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_write_through_memory_is_found() {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, at: i64) -> *mut u8;
+    }
+    let d = TestDir::new();
+    let f = d.join("w/db");
+    fs::create_dir(d.join("w")).unwrap();
+    fs::write(&f, [b'a'; 4096]).unwrap();
+    let mut tree = Tree::open(&d.join("w"), &d.join("h")).unwrap();
+    tree.mapped = Duration::from_millis(500);
+    let mut scan = |full| {
+        let mut w = Watch::default();
+        let e = Exclude::default();
+        tree.scan(&e, LIMITS, &mut w, full, &mut || Ok(())).unwrap();
+        tree.entries()["db"].sha.unwrap()
+    };
+    let file = fs::OpenOptions::new().read(true).write(true).open(&f);
+    let file = file.unwrap();
+    // SAFETY: a shared mapping of one page of a file that stays that long, used through `m` alone.
+    let m = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 1, file.as_raw_fd(), 0) };
+    assert_ne!(m as isize, -1);
+    unsafe { m.write_volatile(b'b') };
+    scan(true);
+    unsafe { m.write_volatile(b'c') };
+    let real = || sekimore_vm_sync::model::Sha::of(&fs::read(&f).unwrap());
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(scan(true), real());
 }

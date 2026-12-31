@@ -99,6 +99,46 @@ foreach ($t in @(@('no disk', @(), 'new', $false), @('an unfinished one', @('dis
   if (($said -match 'deletes everything in the zone.*disk\.raw.*-Reprovision') -eq $t[3] -and $after -eq $before) { Write-Host "ok    Keep-Zone: $($t[0])" }
   else { Write-Host "FAIL  Keep-Zone: $($t[0]): '$said', files $before, then $after"; $bad++ }
 }
+# a rows file runs in a scope of its own (Rows-File's &): $script: there is not accept-gw.ps1's
+foreach ($n in @($asts.Keys | Where-Object { $_ -like 'rows-*.ps1' } | Sort-Object)) {
+  $s = @($asts[$n].FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.VariablePath.UserPath -match '^script:' }, $true) | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" })
+  if ($s.Count -gt 0) { Write-Host "FAIL  $n uses its own scope for accept-gw.ps1's: $($s -join ', ')"; $bad++ } else { Write-Host "ok    $n uses no `$script:" }
+}
+# with accept-gw.ps1's own lines: the addresses that rows-deny.ps1 adds get to the tool that masks them
+$gw = $asts['accept-gw.ps1']
+$parts = @(
+  $gw.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Rows-File' }, $true)
+  $gw.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$Masks' }, $true)
+  $gw.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -eq '$m' -and $a.Right.Extent.Text -match '<profile>' }, $true)
+  $asts['rows-deny.ps1'].Find({ param($a) $a -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $a.Expression.Extent.Text -eq '$Masks' }, $true)
+)
+if (@($parts | Where-Object { $_ }).Count -ne 4) { Write-Host 'FAIL  masks: accept-gw.ps1 or rows-deny.ps1 changed, this check does not find its lines'; $bad++ }
+else {
+  $null = New-Item -ItemType Directory /tmp/masks
+  $added = '$denyHost = "192.0.2.7"; $denyLan = "192.0.2.1"; ' + $parts[3].Extent.Text + '; Row "x" "PASS" "x"'
+  [IO.File]::WriteAllText('/tmp/masks/rows-x.ps1', $added)
+  $main = 'Set-StrictMode -Version 2; $ErrorActionPreference = "Stop"; $Rows = "/tmp/masks/rows"; Set-Content $Rows "head"; function Row($a, $b, $c) { Add-Content $Rows "$a $b $c" }' + "`n" +
+    (($parts[0..1] | ForEach-Object { $_.Extent.Text }) -join "`n") + "`nRows-File 'rows-x.ps1'`n" + $parts[2].Extent.Text + "`n" + '($m -join " ") + " | " + ((Get-Content $Rows) -join ", ")'
+  [IO.File]::WriteAllText('/tmp/masks/main.ps1', $main)
+  $said = @(& /tmp/masks/main.ps1) -join ' / '
+  if ($said -match '-mask 192\.0\.2\.7=<host-lan> -mask 192\.0\.2\.1=<lan-gateway> \| head, x PASS x$') { Write-Host 'ok    the addresses a rows file adds are masked' }
+  else { Write-Host "FAIL  the addresses a rows file adds are not masked: $said"; $bad++ }
+}
+# sizes.ps1's copy of a VM has the disk's record, and an `up` that failed is told in its own words
+Set-StrictMode -Version Latest
+foreach ($f in $asts['sizes.ps1'].FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -in 'Sz-Copy', 'Sz-Status' }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }
+$Disks = '/tmp/disks'; $SzDisks = '/tmp/sizes'; $Tool = 'tool'
+function Native($exe, $argv) { return [pscustomobject]@{ Code = 0; Out = '' } }
+$null = New-Item -ItemType Directory "$Disks/zone/boot", "$Disks/gw"
+[IO.File]::WriteAllText("$Disks/zone/sizes.json", 'record'); [IO.File]::WriteAllText("$Disks/zone/boot/kernel", 'k')
+foreach ($v in 'gw', 'zone') { Sz-Copy ([pscustomobject]@{ Name = $v; Disk = '20G' }) }
+$got = @(Get-ChildItem -Recurse -File $SzDisks | ForEach-Object { $_.FullName.Substring(11) } | Sort-Object) -join ' '
+if ($got -eq 'zone/boot/kernel zone/sizes.json') { Write-Host 'ok    Sz-Copy: the record of the disk and the boot files go with it' }
+else { Write-Host "FAIL  Sz-Copy: '$got'"; $bad++ }
+function Get-Status { return [pscustomobject]@{ vms = @() } }
+$said = ''; try { $null = Sz-Status ([pscustomobject]@{ Code = 1; Out = 'why not' }) } catch { $said = "$_" }
+if ($said -match 'exited 1: why not') { Write-Host 'ok    Sz-Status: a failed up is told in its own words' }
+else { Write-Host "FAIL  Sz-Status: '$said'"; $bad++ }
 exit $bad
 PS
 docker run --rm -v "$here:/k:ro" -v "$ctx/check.ps1:/check.ps1:ro" sekimore-vm-pwsh /opt/pwsh/pwsh -NoProfile -File /check.ps1 || fails=$((fails + $?))

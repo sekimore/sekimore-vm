@@ -2,6 +2,9 @@
 //! and runs sessions in the containers ([`sekimore_vm_proto::enter`]) with `incus exec`. Any other
 //! request goes on to the control channel of the guest provisioning, on a Unix socket.
 //!
+//! For the folder sync it starts that program, as the owner of `/work` and with nothing else in its
+//! reach, and hands it the connection.
+//!
 //! The gw VM can run it too, for the stream of signatures ([`sekimore_vm_proto::signing`]): there
 //! the host's connection goes on to the socket where sekimore-gw waits for it.
 //!
@@ -12,6 +15,7 @@
 mod env;
 mod login;
 mod session;
+pub mod sync;
 mod sys;
 
 use std::io::{self, Read, Write};
@@ -21,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sekimore_vm_proto::enter::{Start, ToHost, MAGIC};
+use sekimore_vm_proto::enter::{Ask, ToHost, MAGIC};
 use sekimore_vm_proto::signing;
 
 pub struct Config {
@@ -33,6 +37,8 @@ pub struct Config {
     pub control: PathBuf,
     /// `<zone>.env` in here: the variables of the zone's gateway ([`env`]).
     pub env: PathBuf,
+    /// The command for the guest's half of the folder sync, on stdin and stdout.
+    pub sync: Vec<String>,
     /// Where sekimore-gw takes the stream of signatures; none in the zone VM.
     pub signing: Option<PathBuf>,
 }
@@ -81,8 +87,12 @@ pub fn serve(mut conn: UnixStream, cfg: &Config) {
             let _ = conn.shutdown(Shutdown::Both);
             return;
         }
-        match Start::read_after_magic(&mut header.chain(&conn)) {
-            Ok(start) => {
+        match Ask::read_after_magic(&mut header.chain(&conn)) {
+            Ok(Ask::Sync) => {
+                let _ = conn.set_read_timeout(None);
+                sync::run(&conn, &cfg.sync);
+            }
+            Ok(Ask::Exec(start)) => {
                 let _ = conn.set_read_timeout(None);
                 session::run(&conn, &start, cfg);
             }

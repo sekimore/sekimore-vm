@@ -9,6 +9,10 @@
 //!                                  a terminal in the zone's container
 //! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
 //!                                  a command in it: stdin, stdout, stderr and the exit code
+//! sekimore-vm config <project>.folders.work [<folder> | --unset]
+//!                                  the folder of the host that is synced with the zones' /work
+//! sekimore-vm sync|restore [<project>] [--id <question>]
+//!                                  the answer to a paused folder: go on, or put the files back
 //! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
@@ -28,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
     ErrorBody, Status, VmState, VmStatus, PATH_DOWN, PATH_READY, PATH_RESTART_GW, PATH_STATUS,
-    PATH_UP,
+    PATH_UP, PATH_WIRES,
 };
 use sekimore_vm_service::config::{Paths, VMS, WIRES};
 use sekimore_vm_service::gwconf::{self, Allow};
@@ -38,6 +42,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 mod approve;
 mod build;
 mod enter;
+mod folders;
 mod render;
 mod ssh;
 mod tty;
@@ -82,6 +87,12 @@ fn main() -> ExitCode {
     }
     if cmd == "build" {
         return build::main(&args[1..]);
+    }
+    if matches!(cmd, "config" | "sync" | "restore") {
+        return match Paths::from_env() {
+            Some(p) => folders::main(cmd, &p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
     }
     if cmd == "ssh-config" {
         return ssh::ssh_config(&args[1..]);
@@ -129,6 +140,7 @@ fn main() -> ExitCode {
             build::USAGE,
             ssh::USAGE
         );
+        println!("{}", folders::USAGE);
         return ExitCode::SUCCESS;
     }
     let Some(paths) = Paths::from_env() else {
@@ -150,7 +162,23 @@ fn main() -> ExitCode {
     }
 }
 
+/// The approved rules again. What they newly let git sign is said at once, not after a wait that a
+/// person may interrupt; and not into the JSON.
+fn rules_again(paths: &Paths, o: &Opts) -> Result<(), String> {
+    match approve::again(paths)? {
+        Some(l) if o.json => eprintln!("{l}"),
+        Some(l) => println!("{l}"),
+        None => {}
+    }
+    Ok(())
+}
+
 fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
+    let mut st = st.clone();
+    if let Some(r) = rules {
+        approve::signing(&mut st, r);
+    }
+    let st = &st;
     if o.json {
         let mut v = serde_json::to_value(st).unwrap_or_default();
         if let Some(r) = rules {
@@ -165,15 +193,43 @@ fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
     }
 }
 
-/// The gateway has just started or was running: the approved rules again, then the status. The
-/// VMs run also when the rules do not get there; the exit code says so.
-fn with_rules(cmd: &str, paths: &Paths, st: &Status, o: &Opts) -> ExitCode {
-    let r = approve::again(paths);
-    print(st, Some(&approve::look(paths, Some(st))), o);
-    match r {
+/// The gateway has just started or was running: the approved rules again, then the wait at `path`,
+/// then the status. The rules first: nobody in a container can delay them, and an interrupted wait
+/// leaves them in force. The VMs run also when the rules do not get there; the exit code says so.
+fn rules_then_wait(
+    cmd: &str,
+    paths: &Paths,
+    st: Status,
+    path: &str,
+    o: &Opts,
+) -> (ExitCode, Status) {
+    let rules = rules_again(paths, o);
+    // the daemon's limits: 20s for the wires, 180s for the containers
+    let (st, late) = match call(paths, "POST", path, Duration::from_secs(220)) {
+        Ok(Some(st)) => (st, None),
+        Ok(None) => (st, Some("the daemon went away".to_string())),
+        Err(e) => (st, Some(e)),
+    };
+    print(&st, Some(&approve::look(paths, Some(&st))), o);
+    let mut code = match rules {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(cmd, e),
+    };
+    if let Some(e) = late {
+        code = fail(
+            cmd,
+            format!("whether the zones can be used is not known: {e}"),
+        );
     }
+    (code, st)
+}
+
+/// What `up` does unless [`all_run`]; then it only waits.
+const STARTS_BOTH: &str = "it starts both VMs again, what runs in the containers ends";
+
+/// Both VMs and both relays: what is missing may still come.
+fn all_run(st: &Status) -> bool {
+    st.vms.iter().all(|v| v.state == VmState::Running) && st.wires.iter().all(|w| w.relay)
 }
 
 /// What `status` shows when no daemon runs: everything stopped.
@@ -212,6 +268,7 @@ fn stopped(paths: &Paths) -> Status {
             .iter()
             .map(|w| relay::wire_status(w.name, w.port, false, None))
             .collect(),
+        folders: folders::stopped(paths),
         sizes,
         notes,
         not_ready: vec![],
@@ -242,9 +299,14 @@ fn call(
             .map(Some)
             .map_err(|e| format!("bad answer from the daemon: {e}"));
     }
-    Err(serde_json::from_slice::<ErrorBody>(&body)
+    let e = serde_json::from_slice::<ErrorBody>(&body)
         .map(|b| b.error)
-        .unwrap_or_else(|_| format!("the daemon answered {code}")))
+        .unwrap_or_else(|_| format!("the daemon answered {code}"));
+    Err(match code {
+        // it was started by an older sekimore-vm
+        404 => format!("{e}. The daemon is an older one: down, then up, brings the new daemon"),
+        _ => e,
+    })
 }
 
 fn start_daemon(paths: &Paths) -> Result<(), String> {
@@ -280,6 +342,10 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
 }
 
 fn up(paths: &Paths, o: &Opts) -> ExitCode {
+    // this terminal's settings, which the rules use; the daemon checks its own
+    if let Err(e) = paths.check_settings() {
+        return fail("up", e);
+    }
     if !daemon::running(paths) {
         if let Err(e) = start_daemon(paths) {
             return fail("up", e);
@@ -289,31 +355,18 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
     // shutdown
     match call(paths, "POST", PATH_UP, Duration::from_secs(660)) {
         Ok(Some(st)) => {
-            // the rules first: nobody in a container can delay them, and an interrupted wait
-            // leaves them in force
-            let rules = approve::again(paths);
-            let (st, late) = match call(paths, "POST", PATH_READY, Duration::from_secs(200)) {
-                Ok(Some(st)) => (st, None),
-                Ok(None) => (st, Some("the daemon went away".to_string())),
-                Err(e) => (st, Some(e)),
-            };
-            print(&st, Some(&approve::look(paths, Some(&st))), o);
-            let code = match rules {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fail("up", e),
-            };
-            if let Some(e) = late {
-                return fail("up", format!("the containers were not asked: {e}"));
-            }
+            let (code, st) = rules_then_wait("up", paths, st, PATH_READY, o);
             if st.not_ready.is_empty() {
                 return code;
             }
+            let but = st.not_ready.join("; ");
             fail(
                 "up",
-                format!(
-                    "the VMs run, but not all in them does: {}. Run up again to wait longer, or down and up",
-                    st.not_ready.join("; ")
-                ),
+                if all_run(&st) {
+                    format!("the VMs run, but not all in them does: {but}. Run up again to wait longer, or down and up")
+                } else {
+                    format!("{but}. Run up again: {STARTS_BOTH}")
+                },
             )
         }
         Ok(None) => fail("up", "the daemon went away"),
@@ -335,7 +388,21 @@ fn status(paths: &Paths, o: &Opts) -> ExitCode {
 fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {
     // a poweroff (up to 60s), then a boot (up to 300s for the control channel)
     match call(paths, "POST", PATH_RESTART_GW, Duration::from_secs(420)) {
-        Ok(Some(st)) => with_rules("restart", paths, &st, o),
+        Ok(Some(st)) => {
+            let (code, st) = rules_then_wait("restart", paths, st, PATH_WIRES, o);
+            if st.not_ready.is_empty() {
+                return code;
+            }
+            let but = st.not_ready.join("; ");
+            fail(
+                "restart",
+                if all_run(&st) {
+                    format!("{but}. Run sekimore-vm up to wait once more")
+                } else {
+                    format!("{but}. Run sekimore-vm up: {STARTS_BOTH}")
+                },
+            )
+        }
         Ok(None) => fail("restart", "no daemon runs: run up"),
         Err(e) => fail("restart", e),
     }

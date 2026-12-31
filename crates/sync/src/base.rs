@@ -5,7 +5,7 @@
 //! `base`: a first line that says what it is, then one JSON line per change, appended. It is
 //! rewritten when it has grown to a few times its contents. A line cut by a crash is dropped.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,19 +24,28 @@ struct Head {
     tree: String,
     #[serde(default)]
     fresh: bool,
+    #[serde(default)]
+    lost: bool,
 }
 
 /// What a line says about its path and key.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Note {
     /// Both sides have it; the host's side wrote it.
     Host,
     /// Both sides have it; the VM's side wrote it.
     Vm,
+    /// Both sides have it; the VM's side wrote it over one that the host's side had.
+    VmOver,
+    /// The VM's side made it, before its folder was another one than now; whether it is still
+    /// there is not known.
+    Made,
     /// It is about to be written there.
     ToHost,
     ToVm,
+    /// It is whole on the host, under this temporary name next to its own.
+    Staged(String),
     /// Nothing is about to be written any more.
     Not,
 }
@@ -44,20 +53,36 @@ enum Note {
 type Line = (String, Option<Key>, Note);
 
 /// The host's version, on its way to the VM, or the VM's on its way to the host.
-pub type Coming = (Option<Key>, By);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Coming {
+    pub key: Option<Key>,
+    pub by: By,
+    pub staged: Option<String>,
+}
 
 pub struct Base {
     path: PathBuf,
     pub tree: String,
-    /// The VM's folder is another one than before, and the two were not the same yet.
+    /// What both sides had is not known, though they were synced once: the VM's folder is another
+    /// one than before, or this record could not be read. Until the two were the same again.
     pub fresh: bool,
+    /// It is the record.
+    pub lost: bool,
     map: BTreeMap<String, Key>,
     /// Whose version is the VM's.
     vm: HashSet<String>,
+    /// Those of them that the host's side had before.
+    over: HashSet<String>,
+    /// The versions that the VM's side had made when all else was forgotten: they do not become the
+    /// person's by that.
+    made: HashMap<String, Key>,
     coming: BTreeMap<String, Coming>,
     pending: Vec<Line>,
     file: Option<File>,
     lines: usize,
+    /// Nothing can be saved.
+    #[cfg(test)]
+    pub broken: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Writes a file whole or not at all.
@@ -75,6 +100,14 @@ pub fn write_new(path: &Path, b: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Whatever the executable bit is: some hosts have none, and the zone can change it.
+fn same_contents(a: Option<&Key>, b: Option<&Key>) -> bool {
+    match (a, b) {
+        (Some(Key::File(a, _)), Some(Key::File(b, _))) => a == b,
+        _ => a.is_some() && a == b,
+    }
+}
+
 impl Base {
     /// The second value: why the one that was there is not used. It is kept next to the new one.
     pub fn open(path: &Path) -> io::Result<(Base, Option<String>)> {
@@ -82,12 +115,17 @@ impl Base {
             path: path.to_owned(),
             tree: String::new(),
             fresh: false,
+            lost: false,
             map: BTreeMap::new(),
             vm: HashSet::new(),
+            over: HashSet::new(),
+            made: HashMap::new(),
             coming: BTreeMap::new(),
             pending: Vec::new(),
             file: None,
             lines: 0,
+            #[cfg(test)]
+            broken: Default::default(),
         };
         let text = match std::fs::read(path) {
             Ok(t) => t,
@@ -100,8 +138,10 @@ impl Base {
                 std::fs::rename(path, path.with_extension("unreadable"))?;
                 b.map.clear();
                 b.vm.clear();
+                b.over.clear();
+                b.made.clear();
                 b.coming.clear();
-                b.fresh = false;
+                (b.fresh, b.lost) = (true, true);
                 b.tree.clear();
                 Ok((b, Some(why)))
             }
@@ -120,7 +160,7 @@ impl Base {
             return Err(format!("its format is {}, not {FORMAT}", head.format));
         }
         self.tree = head.tree;
-        self.fresh = head.fresh;
+        (self.fresh, self.lost) = (head.fresh, head.lost);
         for l in lines {
             let (p, k, note): Line =
                 serde_json::from_slice(l).map_err(|e| format!("a bad line: {e}"))?;
@@ -130,23 +170,33 @@ impl Base {
     }
 
     fn apply(&mut self, p: String, k: Option<Key>, note: Note) {
-        let by = match note {
-            Note::ToHost => Some(By::Vm),
-            Note::ToVm => Some(By::Host),
-            Note::Host | Note::Vm | Note::Not => None,
+        if note == Note::Made {
+            self.made.extend(k.map(|k| (p, k)));
+            return;
+        }
+        let (by, staged) = match &note {
+            Note::ToHost => (Some(By::Vm), None),
+            Note::Staged(tmp) => (Some(By::Vm), Some(tmp.clone())),
+            Note::ToVm => (Some(By::Host), None),
+            Note::Host | Note::Vm | Note::VmOver | Note::Made | Note::Not => (None, None),
         };
         if let Some(by) = by {
-            self.coming.insert(p, (k, by));
+            self.coming.insert(p, Coming { key: k, by, staged });
             return;
         }
         self.coming.remove(&p);
         if note == Note::Not {
             return;
         }
-        if note == Note::Vm && k.is_some() {
+        self.made.remove(&p);
+        let over = note == Note::VmOver || self.map.contains_key(&p) && self.persons(&p);
+        self.vm.remove(&p);
+        self.over.remove(&p);
+        if note != Note::Host && k.is_some() {
             self.vm.insert(p.clone());
-        } else {
-            self.vm.remove(&p);
+            if over {
+                self.over.insert(p.clone());
+            }
         }
         match k {
             Some(k) => drop(self.map.insert(p, k)),
@@ -171,16 +221,27 @@ impl Base {
         }
     }
 
+    /// Whether the host's side ever had it, whoever wrote the version of now.
+    pub fn persons(&self, p: &str) -> bool {
+        !self.vm.contains(p) || self.over.contains(p)
+    }
+
+    /// Both sides have it now. A version that the VM's side made stays the VM's when it is only
+    /// written there again, or found the same: the zone could make its files the person's otherwise.
     pub fn set(&mut self, p: &str, k: Option<Key>, by: By) {
+        let vms = match self.vm.contains(p) {
+            true => self.map.get(p),
+            false => self.made.get(p),
+        };
         let note = match by {
-            By::Host => Note::Host,
-            By::Vm => Note::Vm,
+            By::Host if !same_contents(vms, k.as_ref()) => Note::Host,
+            _ => Note::Vm,
         };
         self.note(p, k, note);
     }
 
     fn note(&mut self, p: &str, k: Option<Key>, note: Note) {
-        self.pending.push((p.to_owned(), k, note));
+        self.pending.push((p.to_owned(), k, note.clone()));
         self.apply(p.to_owned(), k, note);
     }
 
@@ -192,6 +253,13 @@ impl Base {
             By::Vm => Note::ToHost,
         };
         self.note(p, k, note);
+    }
+
+    /// What is coming to the host is whole there, and about to get its name.
+    pub fn staged(&mut self, p: &str, tmp: &str) {
+        if let Some(c) = self.coming.get(p) {
+            self.note(p, c.key, Note::Staged(tmp.to_owned()));
+        }
     }
 
     pub fn not_coming(&mut self, p: &str) {
@@ -207,24 +275,37 @@ impl Base {
 
     /// Forgets everything: the VM's folder is another one now.
     pub fn restart(&mut self, tree: &str) -> io::Result<()> {
-        self.fresh |= !self.map.is_empty() || !self.coming.is_empty();
+        if !self.map.is_empty() || !self.coming.is_empty() {
+            (self.fresh, self.lost) = (true, false);
+        }
+        let made = self.vm.difference(&self.over);
+        let made = made.filter_map(|p| Some((p.clone(), *self.map.get(p)?)));
+        self.made.extend(made);
         self.map.clear();
         self.coming.clear();
         self.vm.clear();
+        self.over.clear();
         self.tree = tree.to_owned();
         self.rewrite()
     }
 
     /// Both sides are the same: from here on it is known what each had.
-    pub fn settled(&mut self) {
+    /// `there`: whether the host has it, though it is not the same on both.
+    pub fn settled(&mut self, there: impl Fn(&str) -> bool) {
         if self.fresh {
-            self.fresh = false;
+            (self.fresh, self.lost) = (false, false);
+            self.made.retain(|p, _| there(p));
             self.file = None;
         }
     }
 
     /// Makes every note durable. After an error the next call writes everything anew.
     pub fn save(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            self.file = None;
+            return Err(io::Error::other("broken by the test"));
+        }
         if self.pending.is_empty() && self.file.is_some() {
             return Ok(());
         }
@@ -255,27 +336,34 @@ impl Base {
             format: FORMAT,
             tree: self.tree.clone(),
             fresh: self.fresh,
+            lost: self.lost,
         })?;
         b.push(b'\n');
         for (p, k) in &self.map {
             let note = match self.by(p) {
                 By::Host => Note::Host,
+                By::Vm if self.persons(p) => Note::VmOver,
                 By::Vm => Note::Vm,
             };
             serde_json::to_writer(&mut b, &(p, Some(k), note))?;
             b.push(b'\n');
         }
-        for (p, (k, by)) in &self.coming {
-            let note = match by {
-                By::Host => Note::ToVm,
-                By::Vm => Note::ToHost,
+        for (p, k) in &self.made {
+            serde_json::to_writer(&mut b, &(p, Some(k), Note::Made))?;
+            b.push(b'\n');
+        }
+        for (p, c) in &self.coming {
+            let note = match (c.by, &c.staged) {
+                (By::Host, _) => Note::ToVm,
+                (By::Vm, None) => Note::ToHost,
+                (By::Vm, Some(tmp)) => Note::Staged(tmp.clone()),
             };
-            serde_json::to_writer(&mut b, &(p, k, note))?;
+            serde_json::to_writer(&mut b, &(p, c.key, note))?;
             b.push(b'\n');
         }
         write_new(&self.path, &b)?;
         self.file = Some(OpenOptions::new().append(true).open(&self.path)?);
-        self.lines = self.map.len() + self.coming.len();
+        self.lines = self.map.len() + self.made.len() + self.coming.len();
         self.pending.clear();
         Ok(())
     }
@@ -331,6 +419,8 @@ mod tests {
         ] {
             b.coming(p, k(p), by);
         }
+        b.staged("got", "tmp-1");
+        b.staged("unknown", "tmp-2");
         b.save().unwrap();
         b.not_coming("refused");
         b.set("done", k("done"), By::Vm);
@@ -343,11 +433,14 @@ mod tests {
             let c: Vec<_> = b
                 .all_coming()
                 .iter()
-                .map(|(p, c)| (p.as_str(), *c))
+                .map(|(p, c)| (p.as_str(), c.key, c.by, c.staged.as_deref()))
                 .collect();
             assert_eq!(
                 c,
-                [("got", (k("got"), By::Vm)), ("sent", (k("sent"), By::Host))]
+                [
+                    ("got", k("got"), By::Vm, Some("tmp-1")),
+                    ("sent", k("sent"), By::Host, None)
+                ]
             );
             assert_eq!((b.get("done"), b.get("sent")), (k("done"), None));
         }
@@ -355,9 +448,80 @@ mod tests {
         b.restart("v").unwrap();
         let (mut b, _) = Base::open(&f).unwrap();
         assert!(b.fresh && b.map().is_empty() && b.all_coming().is_empty());
-        b.settled();
+        b.settled(|_| false);
         b.save().unwrap();
         assert!(!Base::open(&f).unwrap().0.fresh);
+    }
+
+    #[test]
+    fn what_the_person_had_is_known_when_the_vm_wrote_over_it() {
+        let d = TestDir::new();
+        let f = d.join("base");
+        let (mut b, _) = Base::open(&f).unwrap();
+        b.restart("t").unwrap();
+        for p in ["theirs", "again"] {
+            b.set(p, k("1"), By::Host);
+            b.set(p, k("2"), By::Vm);
+            b.set(p, k("3"), By::Vm);
+        }
+        b.set("again", None, By::Vm);
+        b.set("again", k("4"), By::Vm);
+        b.set("the-vms", k("1"), By::Vm);
+        b.set("the-vms", k("2"), By::Vm);
+        b.save().unwrap();
+        for rewritten in [false, true] {
+            if rewritten {
+                b.rewrite().unwrap();
+            }
+            let (b, _) = Base::open(&f).unwrap();
+            for (p, persons) in [("theirs", true), ("again", false), ("the-vms", false)] {
+                assert_eq!(
+                    (b.by(p), b.persons(p)),
+                    (By::Vm, persons),
+                    "{p} {rewritten}"
+                );
+            }
+        }
+    }
+
+    /// The zone can say at any time that its folder is another one.
+    #[test]
+    fn the_vms_files_stay_the_vms_in_another_folder() {
+        let d = TestDir::new();
+        let f = d.join("base");
+        let (mut b, _) = Base::open(&f).unwrap();
+        b.restart("t").unwrap();
+        b.set("mine", k("1"), By::Host);
+        b.set("over", k("1"), By::Host);
+        b.set("over", k("2"), By::Vm);
+        b.set("junk", k("1"), By::Vm);
+        b.set("edited", k("1"), By::Vm);
+        b.set("sent", k("1"), By::Vm);
+        b.set("refused", k("1"), By::Vm);
+        b.set("nowhere", k("1"), By::Vm);
+        // the zone lost it and got it again
+        b.set("sent", k("1"), By::Host);
+        b.restart("u").unwrap();
+        b.restart("v").unwrap();
+        // over a restart of the process as well
+        let (mut b, _) = Base::open(&f).unwrap();
+        b.set("edited", k("2"), By::Host);
+        for (p, v) in [("mine", "1"), ("over", "2"), ("new", "1"), ("junk", "1")] {
+            b.set(p, k(v), By::Host);
+        }
+        // as a host without an executable bit has it
+        b.set("sent", Some(Key::File(Sha::of(b"1"), false)), By::Host);
+        let persons = |b: &Base| {
+            ["mine", "over", "edited", "new", "junk", "sent", "refused"].map(|p| b.persons(p))
+        };
+        b.settled(|p| p == "refused");
+        assert_eq!(b.made.len(), 1);
+        b.save().unwrap();
+        let (mut b, _) = Base::open(&f).unwrap();
+        b.set("refused", k("1"), By::Host);
+        assert_eq!(persons(&b), [true, true, true, true, false, false, false]);
+        b.save().unwrap();
+        assert_eq!(persons(&Base::open(&f).unwrap().0), persons(&b));
     }
 
     #[test]
@@ -373,7 +537,7 @@ mod tests {
             std::fs::write(&f, text).unwrap();
             let (b, why) = Base::open(&f).unwrap();
             assert!(why.is_some(), "{text:?}");
-            assert!(b.map().is_empty() && b.tree.is_empty());
+            assert!(b.map().is_empty() && b.tree.is_empty() && b.fresh && b.lost);
             assert_eq!(
                 std::fs::read_to_string(d.join("base.unreadable")).unwrap(),
                 text

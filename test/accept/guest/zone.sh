@@ -7,6 +7,7 @@
 #   zone.sh push                        the scripts next to this one into both containers
 #   zone.sh setup                       each container's eth0 and routes
 #   zone.sh dns <server> <name>         probe.py's DNS query: ok rcode=<n> answers=<ip,...>
+#   zone.sh first <net's arguments>     the first DNS answer of each container, and net, at the same time
 #   zone.sh ports <server> <port...>    probe.py's TCP connects to the gateway: a line per port
 #   zone.sh https <src> <name> <ip>     curl https://<name>/ to <ip>: "ok <code>" or "fail <why>"
 #   zone.sh httpsk <src> <name> <ip>    the same without checking the certificate: only the gateway
@@ -41,6 +42,10 @@
 #   zone.sh unwatch <src>               ends the watch
 #   zone.sh wire <src>                  what a restart must keep: the forwarder's PID and connects,
 #                                       eth0's ifindex, MAC, MTU, address and default route
+#   zone.sh kernel-lines <n>            sandbox's root mounts an overlay that cannot be, <n> times: "journal
+#                                       <the kernel's lines about it>", and what the console takes
+#   zone.sh kernel-crit <word> [<own>]  a kernel line with <word>, at the level "critical"; <own> written to
+#                                       hvc0 by a program. Prints the consoles that the kernel prints on
 #   zone.sh diag                        for the notes when the containers do not run (many lines)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -61,6 +66,17 @@ case ${1:-} in
     done
     if [ -z "$why" ]; then echo ok; else echo "fail:$why"; fi
     ;;
+  kernel-lines)
+    n() { journalctl -k -b --no-pager -o cat | grep -c overlay; }
+    a=$(n)
+    # shellcheck disable=SC2016 # expanded in the container
+    incus exec sandbox -- sh -c 'mkdir -p /root/sv-o; i=0; while [ $i -lt "$1" ]; do mount -t overlay overlay -o lowerdir=/root/sv-o/none,upperdir=/root/sv-o/u,workdir=/root/sv-o/w /root/sv-o; i=$((i + 1)); done; rmdir /root/sv-o' sh "$2" </dev/null >/dev/null 2>&1
+    sleep 2; echo "journal $(($(n) - a)) printk $(cut -f1 /proc/sys/kernel/printk)"
+    ;;
+  kernel-crit)
+    echo "<2>$2" > /dev/kmsg; [ -z "${3:-}" ] || echo "$3" > /dev/hvc0
+    sleep 2; cat /sys/class/tty/console/active
+    ;;
   push)
     r=
     for c in sandbox trusted; do
@@ -78,6 +94,12 @@ case ${1:-} in
     ;;
   dns)
     incus exec "$(ct "$2")" -- python3 "$IN/probe.py" dns "$2" "$3" --timeout 3
+    ;;
+  first) # <the arguments of net>: each container's first DNS answer | what net says, looked at together
+    exec 21< <(incus exec sandbox -- python3 "$IN/probe.py" first 10.100.1.1 "$2" </dev/null 2>&1 | one; echo) \
+      22< <(incus exec trusted -- python3 "$IN/probe.py" first 10.100.2.1 "$2" </dev/null 2>&1 | one; echo) \
+      23< <(bash "$0" net "${@:2}")
+    IFS= read -r a <&21; IFS= read -r b <&22; IFS= read -r l <&23; echo "sandbox $a, trusted $b | $l"
     ;;
   ports)
     s=$2; shift 2

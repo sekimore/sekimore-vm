@@ -1,6 +1,6 @@
 //! The host's half: compares both sides with what they last agreed on, and decides.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::receive;
-use crate::base::{write_new, Base};
-use crate::history::{weight, By, Keep};
+use crate::base::{write_new, Base, Coming};
+use crate::history::{cost, By, Keep};
 use crate::model::{adopt_exec, decide, Key, Rec, RecKind, Sha, Verdict};
 use crate::names::{
     collision_kind, collisions, path_problem, printable, split, Exclude, DEFAULT_EXCLUDE,
@@ -24,12 +24,24 @@ use crate::{BATCH_BYTES, BATCH_FILES, HISTORY_DAYS, STAGE_FILES};
 
 /// Two scans are at least this far apart.
 const MIN_GAP: Duration = Duration::from_millis(100);
+/// After writing there is a pause as long as that took, up to this.
+const REST: Duration = Duration::from_secs(2);
 /// Deletes and rewrites add up over this time toward [`Options::mass`].
 const WINDOW: u64 = 600;
+/// Deletes and conflicts from this number on also pause the folder when they are more than half of
+/// its files: in a small project [`Options::mass`] is all of it.
+const SHARE_FROM: usize = 10;
 /// How much a listing may hold in all, so that the zone cannot fill the host's memory.
 const LISTING_MAX: usize = 256 << 20;
+/// While what is asked about goes on changing, the question that is shown stays for this long, and
+/// twice as long each time, up to the second: whoever reads it has to be able to answer it.
+const HOLD: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(60));
+/// So many questions that were shown can still be answered, with so many changes in all.
+const PAST: (usize, usize) = (16, 1_000_000);
 /// Entries of a list in [`Status`].
 const SHOWN: usize = 100;
+/// Characters of a text in it.
+const SHOWN_CHARS: usize = 300;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -47,7 +59,8 @@ pub struct Options {
     pub interval: Duration,
     /// Between scans of everything, where both sides do: what notices miss is found by them.
     pub poll: Duration,
-    /// As long as such scans find nothing, each comes later than the one before, up to this.
+    /// As long as such scans find nothing that notices missed, each comes later than the one
+    /// before, up to this.
     pub poll_max: Duration,
     /// Bytes of replaced and removed files that are kept on the host.
     pub history_max: u64,
@@ -102,12 +115,15 @@ pub enum State {
 /// file is replaced as well, and kept next to the VM's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
-    /// Names exactly these changes. An answer to another question is refused.
+    /// Names exactly these changes. An answer counts for them alone: what changed since is asked anew.
     pub id: String,
     pub on_host: usize,
     pub in_vm: usize,
     /// Done without asking in the last minutes; they count as well.
     pub lately: usize,
+    /// How many of both are deletes.
+    #[serde(default)]
+    pub deleted: usize,
     /// How many of those on the host are conflicts.
     #[serde(default)]
     pub conflicts: usize,
@@ -115,6 +131,9 @@ pub struct Question {
     /// is not known.
     #[serde(default)]
     pub new_in_vm: bool,
+    /// The record of what both sides had could not be read.
+    #[serde(default)]
+    pub record_lost: bool,
     /// One side has lost all its files.
     pub all_gone: bool,
     /// The history has no room for these versions but by dropping older ones of the host's.
@@ -151,6 +170,9 @@ pub struct Status {
     /// What stays on its side, and why.
     pub skipped: Vec<(String, String)>,
     pub skipped_count: usize,
+    /// Names that [`Options::exclude`] leaves out on the host, and how often each is there.
+    #[serde(default)]
+    pub left_out: Vec<(String, usize)>,
     /// Bytes in the host's history.
     #[serde(default)]
     pub history: u64,
@@ -163,9 +185,17 @@ pub struct Status {
 struct Control {
     status: Status,
     answer: Option<(String, Answer)>,
+    /// Questions that can be answered: the one in `status`, and those shown before it.
+    ids: Vec<String>,
+    /// Since when something is waited for, and what. It can lie ahead.
+    waits: Option<(Instant, &'static str)>,
+    /// So long nobody is told about it.
+    patience: Duration,
     stop: bool,
     /// Everything is to be looked at.
     look: bool,
+    /// Rounds that came to their end, also those that found a side that cannot be looked at.
+    rounds: u64,
     remote: Option<Remote>,
 }
 
@@ -179,7 +209,21 @@ impl Handle {
     }
 
     pub fn status(&self) -> Status {
-        self.lock().status.clone()
+        let c = self.lock();
+        let mut s = c.status.clone();
+        if let (State::Synced, Some((since, what))) = (s.state, c.waits) {
+            let t = since.elapsed();
+            if t > c.patience {
+                // what was so then need not be so now
+                s.state = State::Syncing;
+                s.error = Some(format!("{what} has not answered for {} s", t.as_secs()));
+            }
+        }
+        s
+    }
+
+    fn waits(&self, what: Option<(Instant, &'static str)>) {
+        self.lock().waits = what;
     }
 
     /// Ends [`Folder::run`]. What is half done is undone or finished at the next start.
@@ -196,7 +240,9 @@ impl Handle {
         let mut c = self.lock();
         match &c.status.question {
             None => return Err("nothing is asked".into()),
-            Some(q) if q.id != id => return Err(format!("the question is {} now, not {id}", q.id)),
+            Some(q) if !c.ids.iter().any(|i| i == id) => {
+                return Err(format!("the question is {} now, not {id}", q.id))
+            }
             Some(_) => {}
         }
         c.answer = Some((id.to_owned(), a));
@@ -213,6 +259,14 @@ impl Handle {
         if let Some(r) = &c.remote {
             r.wake();
         }
+    }
+
+    /// For tests: how often both sides were looked at, or that this failed, and what was found was
+    /// told. One that ends may have begun before anything that was done just now; the second from
+    /// here on did not.
+    #[doc(hidden)]
+    pub fn rounds(&self) -> u64 {
+        self.lock().rounds
     }
 
     fn stopped(&self) -> bool {
@@ -271,14 +325,45 @@ struct Seen {
     why: Option<String>,
 }
 
+/// What is to be there instead.
+type Changes = BTreeMap<(Side, String), Option<Key>>;
+
 struct Asked {
     q: Question,
-    changes: BTreeMap<(Side, String), Option<Key>>,
-    answer: Option<Answer>,
+    changes: Changes,
+    since: Instant,
+    /// Asked only because an answer left it open, though it is few. When it changes once more it is
+    /// a change like any other: a log that is written all the time does not keep the folder waiting.
+    rest: bool,
 }
 
-/// Paths deleted or replaced lately, per side, and when.
-type Lately = BTreeMap<String, u64>;
+/// An answer that is being carried out.
+struct Given {
+    answer: Answer,
+    changes: Changes,
+    /// It has begun, and some of it was still to be done.
+    any: bool,
+}
+
+impl Given {
+    fn is_about(&self, a: &Act) -> bool {
+        let same = |side, k| self.changes.get(&(side, a.path.clone())) == Some(&k);
+        // what a restore puts back was asked about the other way round
+        same(a.side, a.new) || self.answer == Answer::Restore && same(other(a.side), a.old)
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Late {
+    at: u64,
+    /// The person's side had it before.
+    persons: bool,
+    /// No file came in its place.
+    gone: bool,
+}
+
+/// Paths deleted or replaced lately, per side.
+type Lately = BTreeMap<String, Late>;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Window {
@@ -303,8 +388,8 @@ pub struct Folder {
     host: BTreeMap<String, Rec>,
     host_odd: Vec<(String, String)>,
     scans: u64,
-    /// The last scan found a change.
-    found: bool,
+    /// The last scan found a change that had given no notice.
+    missed: bool,
     /// What changed since the last comparison. None: everything has to be compared, because names
     /// came or went, which concerns other names as well.
     changed: Option<BTreeSet<String>>,
@@ -313,12 +398,22 @@ pub struct Folder {
     dirty: bool,
     since: HashMap<String, Seen>,
     next_due: Option<Instant>,
+    /// How long the last round wrote.
+    wrote: Duration,
     asked: Option<Asked>,
+    given: Option<Given>,
+    /// Questions that were shown before that one.
+    past: VecDeque<Asked>,
+    /// How often the question changed, and when it did last.
+    moves: (u32, Instant),
     window: Window,
     skipped: BTreeMap<String, String>,
     done: HashSet<String>,
     trouble: Option<String>,
     base_lost: Option<String>,
+    /// What got its name on the host before the last link or process ended, though it was not
+    /// recorded: another version there is an edit of it.
+    placed: HashSet<String>,
     /// Why the last link ended, until everything is synced again.
     broken: Option<String>,
 }
@@ -395,6 +490,8 @@ impl Folder {
         let window = std::fs::read(state.join("window"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
+        let handle = Handle::default();
+        handle.lock().patience = opts.timeout / 4;
         Ok(Folder {
             exclude: Exclude::new(&opts.exclude),
             folder,
@@ -402,7 +499,7 @@ impl Folder {
             opts,
             tree,
             base,
-            handle: Handle::default(),
+            handle,
             _lock: lock,
             vm: BTreeMap::new(),
             vm_odd: Vec::new(),
@@ -411,18 +508,23 @@ impl Folder {
             host: BTreeMap::new(),
             host_odd: Vec::new(),
             scans: 0,
-            found: false,
+            missed: false,
             changed: None,
             copies: Vec::new(),
             dirty: true,
             since: HashMap::new(),
             next_due: None,
+            wrote: Duration::ZERO,
             asked: None,
+            given: None,
+            past: VecDeque::new(),
+            moves: (0, Instant::now()),
             window: window.unwrap_or_default(),
             skipped: BTreeMap::new(),
             done: HashSet::new(),
             trouble: None,
             base_lost,
+            placed: HashSet::new(),
             broken: None,
         })
     }
@@ -434,24 +536,51 @@ impl Folder {
     /// Syncs until [`Handle::stop`], over one link after the other.
     pub fn run(&mut self, connect: &mut dyn FnMut() -> io::Result<Link>) {
         while !self.handle.stopped() {
-            let r = match connect() {
-                Ok(l) => self.session(l),
-                Err(e) => Err(Broken(e.to_string())),
+            let r = match self.look_what_was_placed() {
+                Ok(()) => connect().map_err(Broken::from),
+                Err(e) => Err(e),
             };
-            self.handle.lock().remote = None;
+            let r = r.and_then(|l| self.session(l));
+            let mut c = self.handle.lock();
+            // both at once: in between it would be "synced"
+            (c.remote, c.waits) = (None, None);
             if let Err(Broken(why)) = r {
                 self.broken = Some(why.clone());
-                let mut c = self.handle.lock();
                 if c.status.state != State::Failed {
                     c.status.state = State::Waiting;
-                    c.status.error = Some(printable(&why));
+                    c.status.error = Some(shown(&why));
                 }
             }
+            drop(c);
             if !self.handle.sleep(self.opts.retry) {
                 break;
             }
         }
         self.handle.lock().status.state = State::Stopped;
+    }
+
+    /// Before a scan clears up.
+    fn look_what_was_placed(&mut self) -> Result<(), Broken> {
+        self.placed.clear();
+        if !self.base.all_coming().values().any(|c| c.staged.is_some()) {
+            return Ok(());
+        }
+        for (p, c) in self.base.all_coming().clone() {
+            if let (Some(tmp), Some(key)) = (&c.staged, c.key) {
+                if self.tree.placed(&p, tmp, key) {
+                    self.placed.insert(p);
+                } else {
+                    self.base.not_coming(&p);
+                }
+            }
+        }
+        self.host_flushed()?;
+        self.base
+            .save()
+            .map_err(|e| Broken(format!("what is synced cannot be noted: {e}")))?;
+        // not before: the next time nothing would be left to tell it by
+        self.tree.clear_failed();
+        Ok(())
     }
 
     fn session(&mut self, link: Link) -> Result<(), Broken> {
@@ -495,10 +624,11 @@ impl Folder {
         let mut nap = Duration::ZERO;
         let mut scanned = Instant::now();
         let mut full = true;
-        let mut quiet = false; // since the last one
+        let mut quiet = false; // it is one by the clock
         loop {
             let began = Instant::now();
             let worked = self.round(&mut conn, &mut watch, full)?;
+            self.handle.lock().rounds += 1;
             let noticed = watch.ok() && self.vm_watching;
             let (least, most) = if noticed {
                 (self.opts.poll, self.opts.poll_max)
@@ -509,17 +639,24 @@ impl Folder {
             };
             if full {
                 scanned = began;
-                nap = if quiet && !self.found { 2 * nap } else { least };
+                nap = if quiet && !self.missed {
+                    2 * nap
+                } else {
+                    least
+                };
             }
             nap = nap.clamp(least, most.max(least));
             let look = scanned + nap;
             // looking takes at most half of the time, however often a side says it changed
             let gap = began + (2 * worked).max(MIN_GAP);
+            // nor does a side that writes the same files again and again keep the disk busy
+            let wrote = std::mem::take(&mut self.wrote);
+            let gap = gap.max(Instant::now() + wrote.min(REST));
             let until = self.next_due.map_or(look, |d| d.min(look)).max(gap);
             self.wait(&mut conn, until)?;
             let asked = std::mem::take(&mut self.handle.lock().look);
             full = asked || Instant::now() >= look;
-            quiet = full && !asked && self.next_due.is_none();
+            quiet = full && !asked;
             if !self
                 .handle
                 .sleep(gap.saturating_duration_since(Instant::now()))
@@ -535,7 +672,9 @@ impl Folder {
         conn.send(&Msg::Wait {
             ms: left.as_millis() as u64,
         })?;
-        let limit = until.max(Instant::now()) + self.opts.timeout;
+        const ZONE: &str = "the zone's side";
+        let mut limit = until.max(Instant::now()) + self.opts.timeout;
+        self.handle.waits(Some((until, ZONE)));
         loop {
             match conn.recv_or_wake(Some(limit))? {
                 Some(Msg::Waited { watching }) => {
@@ -544,7 +683,15 @@ impl Folder {
                 }
                 Some(Msg::Busy) => {}
                 Some(_) => return Err(conn.refuse("not an answer to a wait").into()),
-                None => conn.send(&Msg::Cancel)?,
+                None => {
+                    conn.send(&Msg::Cancel)?;
+                    // from now on it is waited for, however often somebody wakes this up
+                    let now = Instant::now();
+                    if now + self.opts.timeout < limit {
+                        limit = now + self.opts.timeout;
+                        self.handle.waits(Some((now, ZONE)));
+                    }
+                }
             }
         }
     }
@@ -560,6 +707,8 @@ impl Folder {
         let mut heard = Heard::default();
         let max = limits.entries;
         let mut size = None;
+        // each name can be set, gone or odd once
+        let mut left = max.saturating_mul(3);
         loop {
             match conn.recv()? {
                 Msg::Listing {
@@ -567,8 +716,15 @@ impl Folder {
                     set,
                     gone,
                     odd,
+                    missed,
                     more,
                 } => {
+                    let n = set.len() + gone.len() + odd.len();
+                    if n == 0 && more || n > left {
+                        return Err(conn.refuse("a listing without end").into());
+                    }
+                    left -= n;
+                    heard.missed |= missed;
                     heard.now = now;
                     // only counted when something came: it takes a walk through all names
                     let quiet = set.is_empty() && gone.is_empty() && odd.is_empty();
@@ -629,10 +785,17 @@ impl Folder {
             self.fail("the folder on the host is gone or was moved".into());
             return Err(Broken("no folder".into()));
         }
+        // the scan removes every temporary file it finds
+        if !self.clear_failed() {
+            let why = self.trouble.take().unwrap_or_default();
+            self.fail(why);
+            return Ok(began.elapsed());
+        }
         let limits = Limits {
             entries: self.opts.max_entries,
             file: self.opts.max_file,
         };
+        self.handle.waits(Some((began, "the zone's side")));
         conn.send(&Msg::Scan {
             exclude: self.opts.exclude.clone(),
             entries: limits.entries,
@@ -657,6 +820,9 @@ impl Folder {
                 })
             });
             let heard = Self::listing(conn, vm, changed, limits);
+            if heard.is_ok() {
+                self.handle.waits(Some((began, "the host's folder")));
+            }
             (
                 mine.join()
                     .unwrap_or_else(|_| Err(io::Error::other("the scan failed"))),
@@ -680,8 +846,9 @@ impl Folder {
             self.dirty = true; // also when the other side's listing did not get here
         }
         let heard = heard?;
+        self.handle.waits(None);
         let worked = began.elapsed();
-        self.found = heard.changed || self.dirty;
+        self.missed = heard.missed || self.tree.missed;
         match (host, &heard.failed) {
             (Ok(_), None) => {}
             (Err(e), _) => {
@@ -705,7 +872,7 @@ impl Folder {
         self.vm_odd = heard.odd;
         self.host_odd = self.tree.odd().to_vec();
         self.trouble = None;
-        if odd || answered || self.asked.is_some() {
+        if odd || answered || self.asked.is_some() || self.given.is_some() {
             self.changed = None;
         }
         if same {
@@ -721,13 +888,22 @@ impl Folder {
         let Some((id, a)) = self.handle.lock().answer.take() else {
             return false;
         };
-        match &mut self.asked {
-            Some(q) if q.q.id == id => {
-                q.answer = Some(a);
-                true
-            }
-            _ => false,
-        }
+        let is = |q: &Asked| q.q.id == id;
+        let q = match self.past.iter().position(is) {
+            _ if self.asked.as_ref().is_some_and(is) => self.asked.take(),
+            Some(i) => self.past.remove(i),
+            None => None,
+        };
+        let Some(q) = q else {
+            return false;
+        };
+        (self.asked, self.past) = (None, VecDeque::new());
+        self.given = Some(Given {
+            answer: a,
+            changes: q.changes,
+            any: false,
+        });
+        true
     }
 
     fn fail(&mut self, why: String) {
@@ -735,7 +911,7 @@ impl Folder {
         self.next_due = None;
         let mut c = self.handle.lock();
         c.status.state = State::Failed;
-        c.status.error = Some(printable(&why));
+        c.status.error = Some(shown(&why));
     }
 
     fn skip(&mut self, p: &str, why: impl Into<String>) {
@@ -831,7 +1007,7 @@ impl Folder {
     /// What was on its way when the last link or process ended. Where it arrived, it is what both
     /// sides had: an edit of the other side since then is one edit, not two.
     fn what_came(&mut self) {
-        for (p, (key, by)) in self.base.all_coming().clone() {
+        for (p, Coming { key, by, .. }) in self.base.all_coming().clone() {
             let side = match by {
                 By::Host => &self.vm,
                 By::Vm => &self.host,
@@ -844,12 +1020,17 @@ impl Folder {
             if by == By::Vm && !self.opts.exec {
                 now = adopt_exec(now, key, None);
             }
-            // a link or what cannot be read is there, and has no key
-            if now == key && there.is_some() == key.is_some() {
+            let old = self.base.get(&p);
+            // a link or what cannot be read is there, and has no key. What both had before is no
+            // edit of what came: somebody put it back
+            let edited =
+                self.placed.contains(&p) && (now.is_some() || there.is_none()) && now != old;
+            if edited || now == key && there.is_some() == key.is_some() {
                 self.base.set(&p, key, by);
             } else {
                 self.base.not_coming(&p);
             }
+            self.placed.remove(&p);
         }
     }
 
@@ -915,6 +1096,7 @@ impl Folder {
         for (p, k) in agreed {
             self.base.set(&p, k, By::Host);
         }
+        clash.extend(self.in_the_way(&acts));
         if !clash.is_empty() {
             for p in clash {
                 self.skip(&p, "a file on one side and a directory on the other");
@@ -947,24 +1129,58 @@ impl Folder {
         // a change that is still pending is in `since`; one that is being written is not
         self.changed = later.is_empty().then(|| changing.iter().cloned().collect());
 
-        if self.ask(&acts) {
-            self.save();
-            self.dirty = true;
-            self.next_due = None;
-            self.publish(acts.len() + changing.len());
-            return Ok(began.elapsed());
+        let mut held = 0;
+        if let Some(open) = self.ask(&acts) {
+            if self.given.is_none() {
+                self.save();
+                self.dirty = true;
+                self.next_due = self.asked.as_ref().and_then(|a| {
+                    // the question that is shown is not quite the one of now
+                    (a.changes != changes_of(&acts)).then(|| a.since + self.hold())
+                });
+                self.publish(acts.len() + changing.len());
+                return Ok(began.elapsed());
+            }
+            held = acts.len();
+            acts = without(acts, &open);
+            held -= acts.len();
+        }
+        let mut ready: Vec<bool> = acts
+            .iter()
+            .map(|a| self.stable(&a.path, now, host_now))
+            .collect();
+        // a file takes its directories along: made without a note, they would come back when
+        // somebody deletes them
+        let mut above: HashSet<(Side, &str)> = HashSet::new();
+        for (a, _) in acts.iter().zip(&ready).filter(|(_, r)| **r) {
+            let mut p = split(&a.path).0;
+            while a.new.is_some() && !p.is_empty() && above.insert((a.side, p)) {
+                p = split(p).0;
+            }
+        }
+        for (a, r) in acts.iter().zip(&mut ready) {
+            let made = a.new == Some(Key::Dir) && a.old.is_none();
+            *r |= made && above.contains(&(a.side, a.path.as_str()));
         }
         let ready: Vec<Act> = acts
             .iter()
-            .filter(|a| self.stable(&a.path, now, host_now))
-            .cloned()
+            .zip(ready)
+            .filter(|(_, r)| *r)
+            .map(|(a, _)| a.clone())
             .collect();
         self.done.clear();
+        let persons: HashSet<String> = ready
+            .iter()
+            .filter(|a| self.base.persons(&a.path))
+            .map(|a| a.path.clone())
+            .collect();
         let decided = began.elapsed();
+        let writing = Instant::now();
         let r = self.apply(conn, &ready);
-        self.note_lately(&ready);
+        self.wrote = writing.elapsed();
+        self.note_lately(&ready, &persons);
         if self.base.fresh && self.all_known() {
-            self.base.settled();
+            self.base.settled(|p| self.host.contains_key(p));
         }
         self.save();
         let r = r.and_then(|()| Ok(conn.check()?));
@@ -999,11 +1215,44 @@ impl Folder {
             let t = now + self.opts.interval;
             self.next_due = Some(self.next_due.map_or(t, |d| d.min(t)));
         }
-        let pending = left.len() + changing.len();
+        let pending = left.len() + changing.len() + held;
+        // What was written has been in no listing yet: it is compared once more, as it is in
+        // `since`, and nothing is said to be the same before that. No notice may come of it.
+        if !self.done.is_empty() {
+            self.next_due = Some(now);
+        }
+        let pending = pending + self.done.len();
         self.dirty = pending > 0;
         self.answered(&acts);
         self.publish(pending);
         r.map(|()| decided)
+    }
+
+    /// Files where the other side goes on working in a directory of that name: what changed in there
+    /// has no place on the side of the file.
+    fn in_the_way(&self, acts: &[Act]) -> BTreeSet<String> {
+        let made: HashSet<(Side, &str)> = acts
+            .iter()
+            .filter(|a| a.new == Some(Key::Dir))
+            .map(|a| (a.side, a.path.as_str()))
+            .collect();
+        let mut out = BTreeSet::new();
+        for a in acts.iter().filter(|a| a.new.is_some()) {
+            let there = match a.side {
+                Side::Host => &self.host,
+                Side::Vm => &self.vm,
+            };
+            let mut p = split(&a.path).0;
+            while !p.is_empty() {
+                if there.get(p).is_some_and(|r| r.kind != RecKind::Dir)
+                    && !made.contains(&(a.side, p))
+                {
+                    out.insert(p.to_owned());
+                }
+                p = split(p).0;
+            }
+        }
+        out
     }
 
     /// What every file of the host was when both sides had it is noted, but for those that are
@@ -1021,7 +1270,8 @@ impl Folder {
     // ---- when to act
 
     /// Older than the quiet time by the clock of its side; what is gone has no age, unless it
-    /// never was there.
+    /// never was there. The zone can say what it likes about its clock, but not about the host's
+    /// file: one that was just written is not replaced again before that time.
     fn settled(&self, p: &str, host_now: i64) -> bool {
         let quiet = self.opts.quiet.as_nanos() as i64;
         let Some(s) = self.since.get(p) else {
@@ -1057,27 +1307,24 @@ impl Folder {
     // ---- asking
 
     fn answer_for(&self, side: Side, p: &str, new: Option<Key>) -> Option<Answer> {
-        let a = self.asked.as_ref()?;
-        let k = a.changes.get(&(side, p.to_owned()))?;
-        a.answer.filter(|_| *k == new)
+        let g = self.given.as_ref()?;
+        let k = g.changes.get(&(side, p.to_owned()))?;
+        (*k == new).then_some(g.answer)
     }
 
-    /// Whether the folder has to wait for an answer.
-    fn ask(&mut self, acts: &[Act]) -> bool {
+    /// How long the question that is shown stays.
+    fn hold(&self) -> Duration {
+        (HOLD.0 * (1 << self.moves.0.min(10))).min(HOLD.1)
+    }
+
+    /// The changes that have to wait for an answer.
+    fn ask(&mut self, acts: &[Act]) -> Option<HashSet<String>> {
         let now = unix_now();
         for w in [&mut self.window.host, &mut self.window.vm] {
-            w.retain(|_, t| now.saturating_sub(*t) < WINDOW);
+            w.retain(|_, l| now.saturating_sub(l.at) < WINDOW);
         }
-        let restoring = self
-            .asked
-            .as_ref()
-            .is_some_and(|a| a.answer == Some(Answer::Restore));
         let hits: Vec<&Act> = acts.iter().filter(|a| destroys(a)).collect();
-        let open = |a: &&&Act| {
-            self.answer_for(a.side, &a.path, a.new).is_none()
-                // what a restore puts back was asked about the other way round
-                && !(restoring && self.asked.as_ref().is_some_and(|q| q.changes.contains_key(&(other(a.side), a.path.clone()))))
-        };
+        let open = |a: &&&Act| !self.given.as_ref().is_some_and(|g| g.is_about(a));
         let count = |side: Side, lately: &Lately| {
             // each path once, however often it changed
             let new = hits
@@ -1104,32 +1351,44 @@ impl Folder {
             > 1;
         let all_gone =
             had && (!files(&self.vm) || !files(&self.host)) && hits.iter().filter(open).count() > 0;
+        let share = [Side::Host, Side::Vm].iter().any(|side| {
+            let lost =
+                |a: &&&Act| a.side == *side && (a.conflict || !a.new.is_some_and(|k| k.is_file()));
+            let lost: Vec<&Act> = hits.iter().filter(lost).filter(open).copied().collect();
+            self.most_of_it(*side, &lost)
+        });
         // whoever forgets what both had turns every change into a conflict
-        let new_in_vm = self.base.fresh && hits.iter().filter(open).count() > 0;
+        let unknown = self.base.fresh && hits.iter().filter(open).count() > 0;
         let need = hits
             .iter()
             .filter(|a| a.side == Side::Host && !a.conflict && self.base.by(&a.path) == By::Host)
             .filter(open)
-            .filter_map(|a| self.host.get(&a.path))
-            .map(|r| weight(r.size))
+            .filter_map(|a| self.host.get_key_value(&a.path))
+            .map(|(p, r)| cost(p, r.size))
             .sum();
         let history_full = need > 0 && !self.tree.history.fits(need);
-        if most <= self.opts.mass && !all_gone && !history_full && !new_in_vm {
-            if self.asked.as_ref().is_some_and(|a| a.answer.is_none()) {
-                self.asked = None; // whoever did it has undone it
-            }
-            return false;
+        let left = self.given.as_ref().is_some_and(|g| !g.any);
+        let stands = |a: &&Act| {
+            let asked = self.asked.as_ref().filter(|q| q.rest);
+            asked.is_some_and(|q| q.changes.get(&(a.side, a.path.clone())) == Some(&a.new))
+        };
+        let rest = hits.iter().filter(open).any(|a| left || stands(a));
+        let few = most <= self.opts.mass && !share && !all_gone && !history_full && !unknown;
+        if few && !rest {
+            let undone = self.asked.take(); // by whoever did it
+            self.no_longer_shown(undone);
+            return None;
         }
-        let changes: BTreeMap<(Side, String), Option<Key>> = hits
-            .iter()
-            .map(|a| ((a.side, a.path.clone()), a.new))
-            .collect();
-        if self
-            .asked
-            .as_ref()
-            .is_some_and(|a| a.changes == changes && a.answer.is_none())
-        {
-            return true;
+        let hits: Vec<&Act> = hits.iter().filter(open).copied().collect();
+        let held = hits.iter().map(|a| a.path.clone()).collect();
+        let changes = changes_of(hits.iter().copied());
+        if let Some(a) = &self.asked {
+            let stands = || a.changes.iter().any(|(p, k)| changes.get(p) == Some(k));
+            if a.changes == changes || a.since.elapsed() < self.hold() && stands() {
+                return Some(held);
+            }
+            let calm = self.moves.1.elapsed() > 10 * HOLD.1;
+            self.moves = (if calm { 0 } else { self.moves.0 + 1 }, Instant::now());
         }
         let id =
             Sha::of(&serde_json::to_vec(&changes.iter().collect::<Vec<_>>()).unwrap_or_default())
@@ -1140,42 +1399,93 @@ impl Folder {
             on_host: n(Side::Host),
             in_vm: n(Side::Vm),
             lately: self.window.host.len() + self.window.vm.len(),
+            deleted: hits.iter().filter(|a| a.new.is_none()).count(),
             conflicts: hits.iter().filter(|a| a.conflict).count(),
-            new_in_vm,
+            new_in_vm: unknown && !self.base.lost,
+            record_lost: unknown && self.base.lost,
             all_gone,
             history_full,
-            paths: changes
-                .keys()
-                .take(SHOWN)
-                .map(|(_, p)| printable(p))
-                .collect(),
+            paths: changes.keys().take(SHOWN).map(|(_, p)| shown(p)).collect(),
         };
-        self.asked = Some(Asked {
+        let before = self.asked.replace(Asked {
             q,
             changes,
-            answer: None,
+            since: Instant::now(),
+            rest: few,
         });
-        true
+        self.no_longer_shown(before);
+        Some(held)
+    }
+
+    /// It can still be answered for a while: it may be the one that somebody is reading.
+    fn no_longer_shown(&mut self, q: Option<Asked>) {
+        let Some(q) = q else { return };
+        self.past.retain(|p| p.q.id != q.q.id);
+        self.past.push_front(q);
+        let mut n = 0;
+        let mut fits = |p: &Asked| {
+            n += p.changes.len();
+            n <= PAST.1
+        };
+        let many = self
+            .past
+            .iter()
+            .map_while(|p| fits(p).then_some(()))
+            .count();
+        self.past.truncate(many.clamp(1, PAST.0));
+    }
+
+    /// Whether these are more than half of the files both sides had; or of those the person's side
+    /// had, which the VM's side cannot add to, nor take from by writing them anew.
+    fn most_of_it(&self, side: Side, lost: &[&Act]) -> bool {
+        if lost.is_empty() {
+            return false;
+        }
+        let lately = match side {
+            Side::Host => &self.window.host,
+            Side::Vm => &self.window.vm,
+        };
+        let known = |p: &str| self.base.get(p).is_some();
+        let of = |mine: bool| {
+            let counts = |p: &str| !mine || self.base.persons(p);
+            // a file that the VM's side made in its place is no longer the person's
+            let gone = lately
+                .iter()
+                .filter(|(p, l)| l.gone && (l.persons || !mine) && !(known(p) && counts(p)));
+            let gone = gone.count();
+            let lost: Vec<&&Act> = lost.iter().filter(|a| counts(&a.path)).collect();
+            let n = lost.len() + gone;
+            let files = self.base.map().iter();
+            let files = || {
+                files
+                    .clone()
+                    .filter(|(p, k)| k.is_file() && counts(p))
+                    .count()
+            };
+            // in conflict from the start: neither side's list of what both had knows them
+            let new = lost.iter().filter(|a| !known(&a.path)).count();
+            n >= SHARE_FROM && !lost.is_empty() && 2 * n > files() + new + gone
+        };
+        of(false) || of(true)
     }
 
     /// The question is closed once everything it was about is done.
     fn answered(&mut self, acts: &[Act]) {
-        let Some(q) = self.asked.as_ref().filter(|q| q.answer.is_some()) else {
+        let Some(g) = &mut self.given else {
             return;
         };
-        let about = |a: &&Act| {
-            [Side::Host, Side::Vm]
-                .iter()
-                .any(|s| q.changes.contains_key(&(*s, a.path.clone())))
-        };
-        if acts
-            .iter()
-            .filter(about)
-            .all(|a| self.done.contains(&a.path))
-        {
-            self.asked = None;
-            self.window = Window::default();
-            self.save_window();
+        let mut about = acts.iter().filter(|a| g.is_about(a)).peekable();
+        let any = g.any || about.peek().is_some();
+        if about.all(|a| self.done.contains(&a.path)) {
+            self.given = None;
+            // an answer to what was no longer so changes nothing
+            if any {
+                self.moves.0 = 0;
+                self.window = Window::default();
+                self.save_window();
+            }
+        } else {
+            g.any = any;
         }
     }
 
@@ -1209,25 +1519,43 @@ impl Folder {
         ok
     }
 
+    /// Removes what did not get its name, once that is noted: before, it would look as if it had
+    /// arrived. False: it is still to be done.
+    fn clear_failed(&mut self) -> bool {
+        if self.tree.has_failed() {
+            if !self.save() {
+                return false;
+            }
+            self.tree.clear_failed();
+        }
+        true
+    }
+
     // ---- acting
 
-    fn note_lately(&mut self, acts: &[Act]) {
+    /// `persons`: those that the person's side had until now.
+    fn note_lately(&mut self, acts: &[Act], persons: &HashSet<String>) {
         let mut any = false;
         for a in acts
             .iter()
             .filter(|a| destroys(a) && self.done.contains(&a.path))
         {
-            let asked = self.asked.as_ref().is_some_and(|q| {
-                q.changes.contains_key(&(a.side, a.path.clone()))
-                    || q.changes.contains_key(&(other(a.side), a.path.clone()))
-            });
-            if !asked {
-                any = true;
-                match a.side {
-                    Side::Host => self.window.host.insert(a.path.clone(), unix_now()),
-                    Side::Vm => self.window.vm.insert(a.path.clone(), unix_now()),
-                };
+            if self.given.as_ref().is_some_and(|g| g.is_about(a)) {
+                continue;
             }
+            any = true;
+            let w = match a.side {
+                Side::Host => &mut self.window.host,
+                Side::Vm => &mut self.window.vm,
+            };
+            let l = w.entry(a.path.clone()).or_insert(Late {
+                at: 0,
+                persons: false,
+                gone: false,
+            });
+            l.at = unix_now();
+            l.persons |= persons.contains(&a.path);
+            l.gone |= !a.new.is_some_and(|k| k.is_file());
         }
         if any {
             self.save_window();
@@ -1244,6 +1572,7 @@ impl Folder {
         Keep {
             by: self.base.by(&a.path),
             force: self.answer_for(a.side, &a.path, a.new) == Some(Answer::Apply),
+            apart: a.conflict && a.side == Side::Host,
         }
     }
 
@@ -1466,21 +1795,12 @@ impl Folder {
             let mut files = Vec::with_capacity(batch.len());
             let mut ready = Vec::with_capacity(batch.len());
             for (a, size) in batch {
-                let (Some(key), mut expect) = (a.new, a.old) else {
-                    continue;
-                };
-                if let (true, Some(old)) = (a.conflict, expect) {
-                    if let Err(e) = self.tree.set_apart(&a.path, old) {
-                        self.host_result(&a, Err(e));
-                        continue;
-                    }
-                    expect = None;
-                }
+                let Some(key) = a.new else { continue };
                 files.push(PutFile {
                     path: a.path.clone(),
                     size,
                     key,
-                    expect,
+                    expect: a.old,
                 });
                 ready.push(a);
             }
@@ -1492,12 +1812,17 @@ impl Folder {
             })?;
             for (group, acts) in files.chunks(STAGE_FILES).zip(ready.chunks(STAGE_FILES)) {
                 let keep: Vec<Keep> = acts.iter().map(|a| self.keep(a)).collect();
-                let r = receive(conn, &mut self.tree, group, &keep);
+                let base = &mut self.base;
+                let r = receive(conn, &mut self.tree, group, &keep, &mut |names| {
+                    names.iter().for_each(|(p, tmp)| base.staged(p, tmp));
+                    base.save()
+                });
                 // also of a link that broke: what came before it is in place
                 self.host_flushed()?;
                 for (a, r) in acts.iter().zip(r?) {
                     self.host_result(a, r);
                 }
+                self.clear_failed();
             }
             self.save();
         }
@@ -1554,11 +1879,11 @@ impl Folder {
     // ---- telling
 
     fn publish(&mut self, pending: usize) {
-        let question = self
-            .asked
-            .as_ref()
-            .filter(|a| a.answer.is_none())
-            .map(|a| a.q.clone());
+        let question = self.asked.as_ref().map(|a| a.q.clone());
+        let ids = self.asked.iter().chain(&self.past).map(|a| a.q.id.clone());
+        let ids = ids.collect();
+        let left_out = self.tree.left_out().into_iter().take(SHOWN);
+        let left_out = left_out.map(|(n, c)| (shown(&n), c)).collect();
         let mut skipped: Vec<(String, String)> = self
             .skipped
             .iter()
@@ -1572,11 +1897,11 @@ impl Folder {
         );
         let skipped_count = skipped.len();
         skipped.truncate(SHOWN);
-        let cut = |s: &str| printable(&s.chars().take(300).collect::<String>());
         if pending == 0 && question.is_none() {
             self.broken = None;
         }
         let mut c = self.handle.lock();
+        c.ids = ids;
         let last_sync = if pending == 0 && question.is_none() {
             Some(unix_now())
         } else {
@@ -1588,20 +1913,48 @@ impl Folder {
                 (_, 0) => State::Synced,
                 _ => State::Syncing,
             },
-            error: self.trouble.as_deref().or(self.broken.as_deref()).map(printable).or_else(|| {
-                self.base_lost.as_ref().map(|w| format!("the record of what was synced could not be read ({}); both sides were compared anew", printable(w)))
+            error: self.trouble.as_deref().or(self.broken.as_deref()).map(shown).or_else(|| {
+                self.base_lost.as_ref().map(|w| format!("the record of what was synced could not be read ({}); both sides were compared anew", shown(w)))
             }),
             synced: self.base.map().len(),
             pending,
             question,
-            conflicts: self.copies.iter().take(SHOWN).map(|p| cut(p)).collect(),
+            conflicts: self.copies.iter().take(SHOWN).map(|p| shown(p)).collect(),
             conflict_count: self.copies.len(),
-            skipped: skipped.into_iter().map(|(p, w)| (cut(&p), cut(&w))).collect(),
+            skipped: skipped.into_iter().map(|(p, w)| (shown(&p), shown(&w))).collect(),
             skipped_count,
+            left_out,
             history: self.tree.history.size(),
             last_sync,
         };
     }
+}
+
+fn changes_of<'a>(acts: impl IntoIterator<Item = &'a Act>) -> Changes {
+    let hits = acts.into_iter().filter(|a| destroys(a));
+    hits.map(|a| ((a.side, a.path.clone()), a.new)).collect()
+}
+
+/// `acts` but for those in `held`, what is to come below them, and the directories they are in.
+fn without(acts: Vec<Act>, held: &HashSet<String>) -> Vec<Act> {
+    let mut above: HashSet<&str> = HashSet::new();
+    for p in held {
+        let mut p = split(p).0;
+        while !p.is_empty() && above.insert(p) {
+            p = split(p).0;
+        }
+    }
+    let goes = |a: &Act| {
+        let mut p = a.path.as_str();
+        while !p.is_empty() {
+            if held.contains(p) {
+                return false;
+            }
+            p = split(p).0;
+        }
+        a.old != Some(Key::Dir) || !above.contains(a.path.as_str())
+    };
+    acts.into_iter().filter(goes).collect()
 }
 
 /// Takes a changed name in, and notes what has to be compared for it.
@@ -1625,10 +1978,20 @@ fn update(
 struct Heard {
     now: i64,
     changed: bool,
+    missed: bool,
     odd: Vec<(String, String)>,
     failed: Option<String>,
     /// The rest of the listing is still on its way.
     cut: bool,
+}
+
+/// A text of the zone's, short and harmless enough for a terminal.
+fn shown(s: &str) -> String {
+    let mut out: String = s.chars().take(SHOWN_CHARS).collect();
+    if out.len() < s.len() {
+        out.push_str("...");
+    }
+    printable(&out)
 }
 
 /// Whose version it is that is written on this side.
@@ -1661,4 +2024,181 @@ fn private_dir(p: &Path) -> io::Result<()> {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testdir::TestDir;
+    use std::sync::atomic::Ordering;
+
+    const TREE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn key(c: &str) -> Key {
+        // as a file here is found that nobody made executable
+        Key::File(Sha::of(c.as_bytes()), false)
+    }
+
+    /// `f` is "old" on both sides, and "new" in the VM; the record says that "new" was about to get
+    /// its name on the host, from under `tmp`.
+    fn half_way(d: &TestDir, tmp: &str) -> Folder {
+        for (side, c) in [("host", "old"), ("vm", "new")] {
+            std::fs::create_dir(d.join(side)).unwrap();
+            std::fs::write(d.join(side).join("f"), c).unwrap();
+        }
+        let o = Options {
+            quiet: Duration::from_millis(50),
+            interval: Duration::from_millis(50),
+            poll: Duration::from_millis(100),
+            retry: Duration::from_millis(20),
+            exec: false,
+            reserve: 0,
+            ..Options::default()
+        };
+        let mut f = Folder::open(&d.join("host"), &d.join("state"), o).unwrap();
+        std::fs::create_dir_all(d.join("private")).unwrap();
+        std::fs::write(d.join("private/tree-id"), TREE).unwrap();
+        f.base.restart(TREE).unwrap();
+        f.base.set("f", Some(key("old")), By::Host);
+        f.base.coming("f", Some(key("new")), By::Vm);
+        f.base.staged("f", tmp);
+        f.base.save().unwrap();
+        f
+    }
+
+    fn read(d: &TestDir, p: &str) -> Option<String> {
+        std::fs::read_to_string(d.join(p)).ok()
+    }
+
+    /// Runs with the real agent while `during` looks on.
+    fn run(mut f: Folder, d: &TestDir, during: impl FnOnce(&Handle)) {
+        let h = f.handle();
+        let (vm, private) = (d.join("vm"), d.join("private"));
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                f.run(&mut || {
+                    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+                    let a = std::net::TcpStream::connect(l.local_addr()?)?;
+                    let b = l.accept()?.0;
+                    let (vm, private) = (vm.clone(), private.clone());
+                    std::thread::spawn(move || {
+                        drop(crate::agent::serve(b.into(), &vm, &private));
+                    });
+                    Ok(a.into())
+                })
+            });
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| during(&h)));
+            h.stop();
+            r.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        });
+    }
+
+    fn until(h: &Handle, what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(
+                t.elapsed() < Duration::from_secs(120),
+                "{what}: {:#?}",
+                h.status()
+            );
+            h.wake();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn rounds(h: &Handle, n: u64) {
+        let end = h.rounds() + n;
+        until(h, "it stands still", || h.rounds() >= end);
+    }
+
+    /// What a kill left is looked at once: afterwards it is gone, and the record says that nothing
+    /// is under way. As long as that cannot be noted the file stays, and tells it again.
+    #[test]
+    fn what_a_kill_left_goes_only_when_that_is_noted() {
+        let d = TestDir::new();
+        let tmp = ".sekimore-sync-tmp-1";
+        let mut f = half_way(&d, tmp);
+        std::fs::write(d.join("host").join(tmp), "new").unwrap();
+        f.base.broken.store(true, Ordering::SeqCst);
+        assert!(f.look_what_was_placed().is_err());
+        // what a scan does first
+        assert!(!f.clear_failed());
+        assert!(f.placed.is_empty());
+        assert!(d.join("host").join(tmp).exists());
+        f.base.broken.store(false, Ordering::SeqCst);
+        assert!(f.look_what_was_placed().is_ok() && f.clear_failed());
+        assert!(!d.join("host").join(tmp).exists());
+        let (b, _) = Base::open(&d.join("state/base")).unwrap();
+        assert!(b.all_coming().is_empty());
+    }
+
+    /// The same for one that did not get its name while the process goes on.
+    #[test]
+    fn what_got_no_name_goes_only_when_that_is_noted() {
+        let d = TestDir::new();
+        let mut f = half_way(&d, ".sekimore-sync-gone");
+        f.base.not_coming("f");
+        let mut body = Some(b"new".to_vec());
+        let s = f
+            .tree
+            .stage("f", key("new"), Some(key("old")), &mut || Ok(body.take()));
+        let s = s.unwrap_or_else(|e| panic!("{e}"));
+        let r = f
+            .tree
+            .commit(vec![s], &[], &mut |_| Err(io::Error::other("full")));
+        assert!(r[0].is_err());
+        let files = || std::fs::read_dir(d.join("host")).unwrap().count();
+        f.base.broken.store(true, Ordering::SeqCst);
+        assert!(!f.clear_failed());
+        assert_eq!(files(), 2);
+        f.base.broken.store(false, Ordering::SeqCst);
+        assert!(f.clear_failed());
+        assert_eq!(files(), 1);
+        let (b, _) = Base::open(&d.join("state/base")).unwrap();
+        assert!(b.all_coming().is_empty());
+    }
+
+    #[test]
+    fn what_cannot_be_noted_is_not_written() {
+        let d = TestDir::new();
+        let mut f = half_way(&d, ".sekimore-sync-gone");
+        f.base.not_coming("f");
+        let broken = f.base.broken.clone();
+        run(f, &d, |h| {
+            until(h, "the first sync", || h.status().state == State::Synced);
+            broken.store(true, Ordering::SeqCst);
+            std::fs::write(d.join("host/mine"), "1").unwrap();
+            std::fs::create_dir(d.join("host/dir")).unwrap();
+            std::fs::write(d.join("vm/theirs"), "1").unwrap();
+            until(h, "it is told", || {
+                h.status().error.is_some_and(|e| e.contains("noted"))
+            });
+            rounds(h, 10);
+            assert_eq!(read(&d, "host/theirs"), None);
+            assert!(read(&d, "vm/mine").is_none() && !d.join("vm/dir").exists());
+            broken.store(false, Ordering::SeqCst);
+            until(h, "they go over", || {
+                read(&d, "host/theirs").is_some() && read(&d, "vm/mine").is_some()
+            });
+        });
+    }
+
+    /// The new version had got its name before the kill. Then an edit of it is the person's, and
+    /// goes to the VM; the version from before is not one: somebody put it back, and it is replaced.
+    #[test]
+    fn after_a_kill_an_edit_is_told_from_the_old_version() {
+        for (now, want) in [("edited", "edited"), ("old", "new"), ("new", "new")] {
+            let d = TestDir::new();
+            let f = half_way(&d, ".sekimore-sync-arrived");
+            std::fs::write(d.join("host/f"), now).unwrap();
+            run(f, &d, |h| {
+                rounds(h, 2);
+                until(h, now, || h.status().state == State::Synced);
+                assert_eq!(h.status().conflict_count, 0, "{now}");
+            });
+            for side in ["host/f", "vm/f"] {
+                assert_eq!(read(&d, side).as_deref(), Some(want), "{now}: {side}");
+            }
+        }
+    }
 }

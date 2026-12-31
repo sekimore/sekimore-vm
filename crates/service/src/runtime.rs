@@ -11,13 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    DaemonInfo, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus, ZoneSizes,
+    DaemonInfo, FolderAnswer, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
+    ZoneSizes,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::{is_newer, Boot};
 use sekimore_vm_vmm::{Verified, VmSpec};
 
 use crate::config::{VMS, WIRES};
+use crate::folders::Folders;
 use crate::host::{Host, Proc, Relay};
 use crate::relay;
 use crate::signing::Signing;
@@ -56,6 +58,10 @@ pub trait Api: Send + Sync {
     fn up(&self) -> Result<Status, ApiError>;
     /// Waits until the containers can be used; one that cannot in time is in `not_ready`.
     fn ready(&self) -> Status;
+    /// Waits until every wire is connected at both ends; one that is not in time is in `not_ready`.
+    fn wires(&self) -> Status {
+        self.status()
+    }
     fn down(&self) -> Result<Status, ApiError>;
     /// Powers `vm` off when it runs and boots it again. The other VM and the relays keep
     /// running, so it needs them up.
@@ -65,6 +71,14 @@ pub trait Api: Send + Sync {
     /// A new connection to the zone VM's control port, for a session ([`crate::enter`]).
     fn open_zone(&self) -> Result<Stream, ApiError> {
         Err(ApiError::Failed("no zone VM".into()))
+    }
+    /// Has the synced folders be those of the settings.
+    fn folders(&self) -> Result<Status, ApiError> {
+        Err(ApiError::Failed("folders: not supported".into()))
+    }
+    /// Answers the question of a paused folder.
+    fn answer_folder(&self, _a: &FolderAnswer) -> Result<serde_json::Value, ApiError> {
+        Err(ApiError::Failed("folders: not supported".into()))
     }
     /// The same for the gw VM, for the stream of signatures ([`crate::signing`]).
     fn open_gw(&self) -> Result<Stream, ApiError> {
@@ -91,6 +105,8 @@ pub struct Timing {
     pub poll: Duration,
     /// One control-channel probe in `status`.
     pub probe: Duration,
+    /// For both ends of the wires to connect, once the VMs answer.
+    pub wires: Duration,
 }
 
 impl Default for Timing {
@@ -101,6 +117,8 @@ impl Default for Timing {
             quit: Duration::from_secs(10),
             poll: Duration::from_secs(2),
             probe: Duration::from_secs(3),
+            // the gw VM waits up to 10 s for the gateway to take a wire, then tries again
+            wires: Duration::from_secs(20),
         }
     }
 }
@@ -202,6 +220,8 @@ pub struct Service<H: Host> {
     inner: Mutex<Inner>,
     exit: AtomicBool,
     info: DaemonInfo,
+    /// Synced while the zone VM runs.
+    folders: Option<Folders>,
     signing: Arc<Signing>,
 }
 
@@ -237,7 +257,15 @@ impl<H: Host> Service<H> {
             }),
             exit: AtomicBool::new(false),
             info,
+            folders: None,
             signing: Arc::default(),
+        }
+    }
+
+    pub fn with_folders(self, folders: Folders) -> Self {
+        Service {
+            folders: Some(folders),
+            ..self
         }
     }
 
@@ -254,6 +282,12 @@ impl<H: Host> Service<H> {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_folders(&self) {
+        if let Some(f) = &self.folders {
+            f.start();
+        }
     }
 
     /// Takes the service for `up` or `down`, or says who has it.
@@ -281,6 +315,7 @@ impl<H: Host> Service<H> {
         for s in &specs {
             self.host.wait_free(s)?;
         }
+        let said = self.host.disk_note();
         if let Some(s) = &sizes {
             self.host.fit_disk(s)?;
             let mut g = self.lock();
@@ -307,7 +342,11 @@ impl<H: Host> Service<H> {
             g.verified = Some(verified);
         }
         self.wait_ctl(None)?;
-        sizes.map_or(Ok(()), |s| self.apply_sizes(s))
+        if let Some(s) = sizes {
+            self.apply_sizes(s)?;
+        }
+        self.lock().notes.extend(said);
+        Ok(())
     }
 
     /// Gives the containers in the zone VM that just started their parts. An error when a limit
@@ -328,7 +367,8 @@ impl<H: Host> Service<H> {
             ));
         }
         let (is, mut notes) = sizes::applied(&want, &out);
-        if let Err(e) = self.host.remember(&is) {
+        let want = sizes::settled(&want, &is);
+        if let Err(e) = self.host.remember(&want, &is) {
             notes.push(format!("the zone VM's sizes were not kept: {e}"));
         }
         let mut g = self.lock();
@@ -337,10 +377,65 @@ impl<H: Host> Service<H> {
         Ok(())
     }
 
+    /// Waits until every wire is connected at both ends, or `timing.wires`: what a zone sends before
+    /// is lost, and a DNS query is not sent again for seconds. The wires that are not, each with why.
+    /// Without a VM or a relay there is nothing to wait for.
+    fn wait_wires(&self) -> Vec<String> {
+        let end = Instant::now() + self.timing.wires;
+        loop {
+            let (open, vain): (Vec<String>, bool) = {
+                let mut g = self.lock();
+                if g.phase == Phase::Idle {
+                    for vm in g.vms.iter_mut() {
+                        let name = vm.name;
+                        vm.reap(self.host.vmm_name(), || self.host.vm_logs(name));
+                    }
+                }
+                let gone: Vec<String> = g
+                    .vms
+                    .iter()
+                    .filter(|v| v.state != VmState::Running)
+                    .map(|v| format!("the {} VM does not run", v.name))
+                    .collect();
+                if !gone.is_empty() {
+                    return gone;
+                }
+                let vain = g
+                    .relays
+                    .iter()
+                    .any(|r| !r.as_ref().is_some_and(|r| r.running()));
+                let open = WIRES
+                    .iter()
+                    .zip(&g.relays)
+                    .filter_map(|(w, r)| {
+                        let st = r.as_ref().filter(|r| r.running()).map(|r| r.stats());
+                        let s = relay::wire_status(w.name, w.port, st.is_some(), st.as_ref());
+                        let why = match (s.relay, s.gw, s.zone) {
+                            (true, true, true) => return None,
+                            (false, ..) => "its relay does not run",
+                            (_, false, _) => "the gw VM is not connected to it",
+                            _ => "the zone VM is not connected to it",
+                        };
+                        Some(format!(
+                            "{} has no network: wire {}, {why}",
+                            w.tenant, w.name
+                        ))
+                    })
+                    .collect();
+                (open, vain)
+            };
+            if open.is_empty() || vain || Instant::now() >= end {
+                return open;
+            }
+            std::thread::sleep(self.timing.poll.min(Duration::from_millis(20)));
+        }
+    }
+
     /// The status once the containers can be used. One that cannot in time is said, not an
     /// error: the VMs keep running, so a person can look into it.
     fn when_ready(&self) -> Status {
-        let not_ready =
+        let mut not_ready = self.wait_wires();
+        not_ready.extend(
             match self
                 .host
                 .exec("zone", &sizes::ready_script(READY_LIMIT), READY_TIMEOUT)
@@ -348,7 +443,8 @@ impl<H: Host> Service<H> {
                 Ok((out, 0)) => sizes::not_ready(&out),
                 Ok((_, code)) => vec![format!("the containers were not asked: exit {code}")],
                 Err(e) => vec![format!("the containers were not asked: {e}")],
-            };
+            },
+        );
         Status {
             not_ready,
             ..self.status()
@@ -445,6 +541,9 @@ impl<H: Host> Service<H> {
 
     /// Stops everything: guests (poweroff, then quit, then kill), relays, sockets.
     fn tear_down(&self, mark_stopped: bool) {
+        if let Some(f) = &self.folders {
+            f.stop();
+        }
         let running: Vec<&'static str> = {
             let mut g = self.lock();
             for vm in g.vms.iter_mut() {
@@ -737,6 +836,11 @@ impl<H: Host> Api for Service<H> {
             }),
             vms,
             wires,
+            folders: self
+                .folders
+                .as_ref()
+                .map(Folders::status)
+                .unwrap_or_default(),
             sizes,
             notes,
             not_ready: Vec::new(),
@@ -757,6 +861,7 @@ impl<H: Host> Api for Service<H> {
             if relays_up && g.vms.iter().all(|v| v.state == VmState::Running) {
                 g.phase = Phase::Idle;
                 drop(g);
+                self.start_folders();
                 return Ok(self.status());
             }
             let leftovers =
@@ -786,6 +891,8 @@ impl<H: Host> Api for Service<H> {
                 }
             }
             self.tear_down(false);
+        } else {
+            self.start_folders();
         }
         drop(_release);
         r.map(|_| self.status()).map_err(ApiError::Failed)
@@ -793,6 +900,13 @@ impl<H: Host> Api for Service<H> {
 
     fn ready(&self) -> Status {
         self.when_ready()
+    }
+
+    fn wires(&self) -> Status {
+        Status {
+            not_ready: self.wait_wires(),
+            ..self.status()
+        }
     }
 
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
@@ -825,6 +939,29 @@ impl<H: Host> Api for Service<H> {
 
     fn open_gw(&self) -> Result<Stream, ApiError> {
         self.open("gw")
+    }
+
+    fn folders(&self) -> Result<Status, ApiError> {
+        // with the VMs down they are read at the next up
+        let up = self
+            .claim()?
+            .vms
+            .iter()
+            .all(|v| v.state == VmState::Running);
+        let release = self.release_on_drop();
+        if up {
+            self.start_folders();
+        }
+        drop(release);
+        Ok(self.status())
+    }
+
+    fn answer_folder(&self, a: &FolderAnswer) -> Result<serde_json::Value, ApiError> {
+        let f = self.folders.as_ref();
+        f.ok_or_else(|| "no folder is synced".to_string())
+            .and_then(|f| f.answer(a))
+            .map_err(ApiError::Failed)?;
+        Ok(serde_json::json!({}))
     }
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {

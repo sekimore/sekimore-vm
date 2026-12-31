@@ -146,6 +146,7 @@ impl Home {
                     control: "/nonexistent".into(),
                     build: build.clone(),
                     env: env.clone(),
+                    sync: Vec::new(),
                     signing: None,
                 },
             )
@@ -532,6 +533,7 @@ fn the_agent_passes_the_control_channel_on() {
         incus: "incus".into(),
         control: Path::new(&control).into(),
         env: "/nonexistent".into(),
+        sync: Vec::new(),
         signing: None,
     };
     let t = std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));

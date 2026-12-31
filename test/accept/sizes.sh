@@ -4,6 +4,7 @@
 # shellcheck disable=SC2154,SC2016,SC2086,SC2319,SC2034
 
 SZ_CONFIG=$WORK/sizes.toml
+SZ_ROUNDS=2
 SZ_WAS=$SEKIMORE_VM_CONFIG
 sz_num() { _v=$(ex zone "$1" 40 | tr -dc 0-9); echo "${_v:-0}"; }
 # sz_is: what the zone VM and its containers have, asked in there (MiB)
@@ -70,25 +71,59 @@ sz_defaults() {
 }
 sz_get() { printf '%s' "$1" | json_get "s['sizes']$2"; }
 
+# the end of a text of at most <n> characters, in one line without control characters. From a whole
+# word on: half an address would not be masked
+sz_cut() { LC_ALL=C sed "s/$(printf '\033')\\[[0-9;?]*[A-Za-z]//g" | LC_ALL=C tr -cs '\040-\176' ' ' | awk -v n="$1" '{ if (length($0) > n) { $0 = substr($0, length($0) - n + 1); sub(/^[^ ]* */, ""); $0 = "... " $0 } print }'; }
+# sz_up: up. _r what it said, _c its exit code, SZ_SAID that code and, of one that failed, what is
+# needed to know why (the next start writes the VMs' logs anew)
+sz_up() {
+  _n0=$(awk 'END { print NR }' "$VMHOME/log/daemon.log" 2>/dev/null); _t1=$(date +%s)
+  _r=$(svm up); _c=$?; SZ_SECS=$(( $(date +%s) - _t1 )); SZ_SAID="exit $_c"
+  [ $_c = 0 ] && return
+  SZ_SAID="$SZ_SAID after ${SZ_SECS}s: $(printf '%s' "$_r" | sz_cut 600); the zone VM $(ex zone true 10 >/dev/null && echo answers || echo does not answer); daemon.log since: $(tail -n +$(( ${_n0:-0} + 1 )) "$VMHOME/log/daemon.log" 2>/dev/null | sz_cut 900)"
+  for _v in zone gw; do SZ_SAID="$SZ_SAID; $_v console: $(tail -n 12 "$VMHOME/log/$_v-com1.log" 2>/dev/null | sz_cut 900)"; done
+}
+
 rm -rf "${WORK:?}/vm-sizes"
 cp -Rc "$DISKS" "$WORK/vm-sizes" 2>/dev/null || cp -R "$DISKS" "$WORK/vm-sizes" || die "no copy of the disks"
 export SEKIMORE_VM_DISKS=$WORK/vm-sizes
-_r=$(svm up); _c=$?
+sz_up
 ex zone 'incus exec sandbox -- sh -c "echo kept > /root/sizes; echo work > /work/sizes-mark"' 40 >/dev/null
 SZ0=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ0" "$_is"); _f=$(sz_files); [ "$_f" = 'kept work' ] && SZ_WRITTEN=yes
-[ $_c = 0 ] && [ -z "$_b" ] && [ $SZ_WRITTEN = yes ]; row sizes.given "$(verdict_of $?)" "the sizes of small.toml: $_is${_b:+; not as wanted: $_b}; two files to keep written: $SZ_WRITTEN$([ $SZ_WRITTEN = yes ] || echo " ($_f)"); exit $_c$([ $_c = 0 ] || echo ": $_r")"
+[ $_c = 0 ] && [ -z "$_b" ] && [ $SZ_WRITTEN = yes ]; row sizes.given "$(verdict_of $?)" "the sizes of small.toml: $_is${_b:+; not as wanted: $_b}; two files to keep written: $SZ_WRITTEN$([ $SZ_WRITTEN = yes ] || echo " ($_f)"); $SZ_SAID"
 svm down >/dev/null
 
-# no settings: this Mac's defaults
+# settings without sizes: the disk stays as it is, memory follows. Then a file that is not there
+: > "$SZ_CONFIG"; SEKIMORE_VM_CONFIG=$SZ_CONFIG
+sz_up; _s1=$(status_json); _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); _k=$(sz_kept)
+_p=$(printf '%s' "$_s1" | json_get '"%s %s %s %s" % (s["sizes"]["disk_mib"], s["sizes"]["work_mib"], s["sizes"]["sandbox"]["disk_mib"], s["sizes"]["trusted"]["disk_mib"])')
+read -r _dm _dk < <(sz_defaults)
+[ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ "$_p" = '20480 4096 4096 4096' ] && [ "$(sz_get "$_s1" '["memory_mib"]')" = "$_dm" ]
+row sizes.keep "$(verdict_of $?)" "the sizes gone from the settings: the disk (all, /work, sandbox, trusted) keeps 20480 4096 4096 4096, is $_p; memory by default $_dm, is $(sz_get "$_s1" '["memory_mib"]'); inside: $_is${_b:+; not as wanted: $_b}; files: $_k; $SZ_SAID"
+svm down >/dev/null
+# its record gone, too: the same, and `up` says what to write
+rm -f "$WORK/vm-sizes/zone/sizes.json"
+sz_up; _s1=$(status_json); _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); _k=$(sz_kept)
+_p=$(printf '%s' "$_s1" | json_get '"%s %s %s %s" % (s["sizes"]["disk_mib"], s["sizes"]["work_mib"], s["sizes"]["sandbox"]["disk_mib"], s["sizes"]["trusted"]["disk_mib"])')
+[ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ "$_p" = '20480 4096 4096 4096' ] && [[ $_r == *'nothing is recorded of the zone VM'*'disk = "60G"'* ]]
+row sizes.no-record "$(verdict_of $?)" "no sizes in the settings and no record: the disk keeps 20480 4096 4096 4096, is $_p; inside: $_is${_b:+; not as wanted: $_b}; files: $_k; $SZ_SAID, $(printf '%s\n' "$_r" | grep '^note')"
+svm down >/dev/null
 SEKIMORE_VM_CONFIG=$WORK/no-such.toml
-_t0=$(date +%s); _r=$(svm up); _c=$?; _s=$(( $(date +%s) - _t0 ))
+sz_up; _p=$(SEKIMORE_VM_CONFIG=$SZ_CONFIG svm status --json | json_get "len([v for v in s['vms'] if v.get('pid')])")
+[ $_c = 1 ] && [[ $_r == *'no-such.toml is not there'* ]] && [ "$_p" = 0 ]
+row sizes.no-file "$(verdict_of $?)" "SEKIMORE_VM_CONFIG names a file that is not there: up exits $_c, VMs running: $_p; $_r"
+
+# this Mac's defaults, on a disk marked as new, as the image build leaves it
+SEKIMORE_VM_CONFIG=$SZ_CONFIG
+echo '{"new": true, "disk_mib": 20480}' > "$WORK/vm-sizes/zone/sizes.json"
+_t0=$(date +%s); sz_up; _s=$(( $(date +%s) - _t0 ))
 SZ1=$(status_json); SZ_D=$(sz_get "$SZ1" '["disk_mib"]'); SZ_M=$(sz_get "$SZ1" '["memory_mib"]')
 read -r _dm _dk < <(sz_defaults); _w=$(sz_want "$SZ_D" "$_dm"); _p=$(sz_parts "$SZ1")
 # the free space moves while this runs: 2 GiB either way, when it is what decides
 _dok=no; [ "$SZ_M" = "$_dm" ] && [ $(( SZ_D - _dk )) -le 2048 ] && [ $(( _dk - SZ_D )) -le 2048 ] && _dok=yes
 _is=$(sz_is); _b=$(sz_bad "$SZ1" "$_is"); _k=$(sz_kept)
 [ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ $_dok = yes ] && [ "$_p" = "$_w" ] && [ -z "$(sz_notes "$SZ1")" ]
-row sizes.default "$(verdict_of $?)" "the same disk with this Mac's sizes ($(( $(sz_get "$SZ1" '["memory_mib"]') / 1024 )) GiB memory for the zone VM, disk $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 )) GiB), up in ${_s}s: $_is; files from before: $_k${_b:+; not as wanted: $_b}; wanted: memory $_dm, disk $_dk or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) $_w, got $_p; exit $_c; notes: $(printf '%s' "$SZ1" | json_get "' | '.join(s.get('notes', []))"); the disk takes $(du -m "$WORK/vm-sizes/zone/disk.raw" | cut -f1) MiB on the Mac"
+row sizes.default "$(verdict_of $?)" "the disk as new, with this Mac's sizes ($(( $(sz_get "$SZ1" '["memory_mib"]') / 1024 )) GiB memory for the zone VM, disk $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 )) GiB), up in ${_s}s: $_is; files from before: $_k${_b:+; not as wanted: $_b}; wanted: memory $_dm, disk $_dk or so, /work, sandbox, trusted (disk), sandbox, trusted (memory) $_w, got $_p; $SZ_SAID; notes: $(printf '%s' "$SZ1" | json_get "' | '.join(s.get('notes', []))"); the disk takes $(du -m "$WORK/vm-sizes/zone/disk.raw" | cut -f1) MiB on the Mac"
 for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
 ok23 "$_h"; row sizes.default.net "$(verdict_of $?)" "sandbox reaches https://$ALLOW/ with those sizes: $_h"
 # --- what the zone VM takes of the Mac: idle, during work like a large build, and after it. The memory
@@ -112,29 +147,29 @@ else row sizes.memory INFO "not measured: no process of the Virtualization frame
 _h=$(zn full 300); _h2=$(https $SB)
 [[ $_h == ok* ]] && ok23 "$_h2"; row sizes.both-full "$(verdict_of $?)" "$_h; sandbox reaches https://$ALLOW/ after it: $_h2"
 
-# two more starts: the same sizes, no note
-_same=yes _p0=$_p
-for _i in 1 2; do
-  svm down >/dev/null; _r=$(svm up); _c=$?; _s1=$(status_json); _p=$(sz_parts "$_s1")
-  [ $_c = 0 ] && [ "$_p" = "$_p0" ] && [ -z "$(sz_notes "$_s1")" ] || _same=no
-  _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); [ -z "$_b" ] || _same=no
+# two more starts: the same sizes, no note. A failed one is told, and the next is made all the same
+_same=yes _p0=$_p _each=
+for _i in $(seq "$SZ_ROUNDS"); do
+  svm down >/dev/null; sz_up; _s1=$(status_json); _p=$(sz_parts "$_s1"); _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); _n=$(sz_notes "$_s1")
+  if [ $_c = 0 ] && [ "$_p" = "$_p0" ] && [ -z "$_n$_b" ]; then _each="$_each; round $_i: exit 0 after ${SZ_SECS}s"
+  else _same=no; _each="$_each; round $_i: $SZ_SAID; sizes $_p; notes: $_n; not as wanted: $_b"; fi
 done
-[ $_same = yes ]; row sizes.again "$(verdict_of $?)" "down and up twice: the same sizes: $_p0 -> $_p; exit $_c; notes: $(sz_notes "$_s1")${_b:+; not as wanted: $_b}"
+[ $_same = yes ]; row sizes.again "$(verdict_of $?)" "down and up $SZ_ROUNDS times: the same sizes: $_p0$_each"
 svm down >/dev/null
 
 SEKIMORE_VM_CONFIG=$SZ_CONFIG
 printf '[vm]\ndisk = "20G"\n' > "$SZ_CONFIG"
-_r=$(svm up); _c=$?; _p=$(status_json | json_get "len([v for v in s['vms'] if v.get('pid')])")
+sz_up; _p=$(status_json | json_get "len([v for v in s['vms'] if v.get('pid')])")
 [ $_c = 1 ] && [[ $_r == *'a disk does not shrink'* ]] && [ "$_p" = 0 ]
 row sizes.shrink "$(verdict_of $?)" "a smaller disk is refused and no VM starts: exit $_c, $_r"
 svm down >/dev/null
 
 # larger again by the settings, less memory: at the next start, nothing lost
 printf '[vm]\nmemory = "3G"\ndisk = "%sG"\nwork = "%sG"\n' $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 + 10 )) $(( $(sz_get "$SZ1" '["work_mib"]') / 1024 + 6 )) > "$SZ_CONFIG"
-_r=$(svm up); _c=$?
+sz_up
 SZ2=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ2" "$_is"); _k=$(sz_kept)
 [ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ "$(sz_get "$SZ2" '["memory_mib"]')" = 3072 ] && [ "$(sz_get "$SZ2" '["work_mib"]')" -gt "$(sz_get "$SZ1" '["work_mib"]')" ] && [ -z "$(sz_notes "$SZ2")" ]
-row sizes.grow "$(verdict_of $?)" "new settings at the next start: $_is; files from before: $_k${_b:+; not as wanted: $_b}; exit $_c; notes: $(sz_notes "$SZ2")${_b:+; $_r}"
+row sizes.grow "$(verdict_of $?)" "new settings at the next start: $_is; files from before: $_k${_b:+; not as wanted: $_b}; $SZ_SAID; notes: $(sz_notes "$SZ2")"
 svm down >/dev/null || DOWN_FAILED=1
 [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"
 rm -f "$SZ_CONFIG"
