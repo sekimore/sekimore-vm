@@ -195,6 +195,21 @@ try {
   $ok = $ok -and $g -match '^sandbox: inside\.example in 10\.254\.7\.0/24; trusted: .*only\.example'
   Row 'rules.private' $(if ($ok) { 'PASS' } else { 'FAIL' }) "one host at a private address for both zones, one for trusted: $($r.Out); approved: exit $($r2.Code); status: $($s1.Out); the gateway: $g"
 
+  # an upstream proxy, with the rules just approved. It runs in the gw VM itself and wants no password, so
+  # nothing gets into this user's Credential Manager
+  $o = "$(Gw 'proxy on')".Trim()
+  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, "$ApSmall`n[proxy]`nurl = `"http://10.253.0.1:3128`"`n", $Utf8)
+  $r = Svm @('up'); $n = Ap-Net; $p = "$(Gw 'proxy seen')".Trim(); $s1 = Svm @('status'); $k = Svm @('proxy', 'check')
+  $ok = $o -eq 'on' -and $r.Code -eq 0 -and $n -eq (Ap-Want 'yes' 'no' 'no' 'no') -and $p -match "^([2-9]|[1-9][0-9]+) CONNECT $([regex]::Escape($AllowHost)):443$" -and $s1.Out -match 'proxy +http://10\.253\.0\.1:3128 +it looks the names up itself' -and $k.Code -eq 0
+  Row 'proxy.on' $(if ($ok) { 'PASS' } else { 'FAIL' }) "[proxy] in the settings, then up (exit $($r.Code)): $n; the proxy was asked for: $p; proxy check: exit $($k.Code), $($k.Out); status: $($s1.Out)"
+  $o = Gw 'proxy off'; $n = Ap-Net; $s1 = Svm @('status'); $k = Svm @('proxy', 'check')
+  $ok = $n -notmatch "(sandbox|trusted) $([regex]::Escape($AllowHost)) yes" -and $n -match 'wires ok, gw VM ok' -and $s1.Out -match 'proxy .*no connection to the upstream proxy' -and $k.Code -ne 0
+  Row 'proxy.away' $(if ($ok) { 'PASS' } else { 'FAIL' }) "the proxy is gone: $n; proxy check: exit $($k.Code), $($k.Out); status: $($s1.Out)"
+  [IO.File]::WriteAllText($env:SEKIMORE_VM_CONFIG, $ApSmall, $Utf8)
+  $r = Svm @('up'); $n = Ap-Net; $s1 = Svm @('status')
+  $ok = $r.Code -eq 0 -and $n -eq (Ap-Want 'yes' 'no' 'no' 'no') -and $s1.Out -notmatch '(?m)^proxy '
+  Row 'proxy.none' $(if ($ok) { 'PASS' } else { 'FAIL' }) "without [proxy] again, then up (exit $($r.Code)): $n; status: $($s1.Out)"
+
   # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
   # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
   $forge = "name: accept`nallow_domains: [$AllowHost, github.com, api.github.com]`nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}`nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]`n"
