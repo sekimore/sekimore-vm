@@ -58,7 +58,7 @@ pub fn run(paths: Paths) -> io::Result<()> {
         vmm,
     };
     let folders = Folders::new(paths.clone(), host.zone_opener());
-    let signing = Arc::new(Signing::from_env());
+    let signing = Arc::new(Signing::from_env(paths.settings.clone()));
     let svc = Service::new(host, Timing::default())
         .with_folders(folders)
         .with_signing(signing.clone());

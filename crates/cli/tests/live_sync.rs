@@ -7,8 +7,8 @@
 //! ```
 //!
 //! SEKIMORE_VM_HOME and SEKIMORE_VM_CONFIG are the running daemon's; the second must lie next to the
-//! first, so these are never a person's settings. The folder is a new one in the home folder,
-//! deleted at the end: next to the VMs' files the CLI refuses it.
+//! first, so these are never a person's settings. The folder is a new one in cargo's target folder,
+//! deleted at the end; a run that was cut off leaves it to the runner's next checkout.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -292,7 +292,7 @@ fn question(dir: &Path) -> Res {
     state(FolderState::Synced, 60)?;
     let del = format!("find {TOP}/many -type f -delete");
     zone("sandbox", &del);
-    state_paused()?;
+    asked(300)?;
     let kept = fs::read_dir(&many).unwrap().count();
     // the person has to have seen it: without a terminal and its number nothing is done
     let blind = svm(&["sync", "accept"]).0;
@@ -311,7 +311,7 @@ fn question(dir: &Path) -> Res {
         "sandbox",
         &format!("find {TOP}/many -type f ! -name 0.txt -delete"),
     );
-    state_paused()?;
+    asked(299)?;
     let old = svm(&["sync", "accept", "--id", &first]).0;
     let (c, t) = svm(&["sync", "accept", "--id", &id(status()?)]);
     until(&format!("the deletes here (exit {c}: {t})"), 60, || {
@@ -325,9 +325,10 @@ fn question(dir: &Path) -> Res {
     )
 }
 
-fn state_paused() -> Result<(), String> {
-    until("a question", 60, || {
-        matches!(status(), Ok(Some(f)) if f.state == FolderState::Paused && f.question.is_some())
+/// All of them: it asks as soon as there are enough, and the zone may still be deleting.
+fn asked(n: usize) -> Result<(), String> {
+    until(&format!("a question about {n} files"), 60, || {
+        matches!(status(), Ok(Some(f)) if f.state == FolderState::Paused && f.question.as_ref().is_some_and(|q| q.deleted == n))
     })
     .map(|_| ())
 }
@@ -396,8 +397,9 @@ fn rows() {
         "not the acceptance's own settings"
     );
     let home = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    let dir = home.join(format!("sekimore-vm-accept-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let dir = dir.join(format!("sync-accept-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
     let mine = Mine(dir.clone());
     println!();
     row("refused", refused(&home, &vms));
