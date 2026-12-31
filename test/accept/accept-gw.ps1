@@ -239,6 +239,7 @@ try {
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run
+  Reset-State
   # the images' sizes, not those this computer would give, in place of what an earlier run set
   $c = Native $SekimoreVm @('config', '--import', (Join-Path $Here 'small.toml'))
   if ($c.Code -ne 0) { throw "config --import small.toml: $($c.Out)" }

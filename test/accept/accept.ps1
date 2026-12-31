@@ -94,6 +94,7 @@ try {
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run of this script
+  Reset-State
   # the VM's memory and CPUs, not those this computer would give; no parts of the disk: slice 1's
   # zone VM has no containers (slice1.toml). In place of what an earlier run set
   $c = Native $SekimoreVm @('config', '--import', (Join-Path $Here 'slice1.toml'))

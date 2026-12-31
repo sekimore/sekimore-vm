@@ -300,6 +300,11 @@ init_kit() {
   # --- the runtime's environment ------------------------------------------------------------------
   export SEKIMORE_VM_HOME=$VMHOME SEKIMORE_VM_DISKS=$DISKS SEKIMORE_VM_VFKIT=$VFKIT SEKIMORE_VM_GVPROXY=$GVPROXY
   "$SVM" down >/dev/null 2>&1   # a daemon left by an earlier run of this script
+  # the runtime's state of an earlier run goes: a build of another branch may have written a schema
+  # this one refuses ("written by a newer sekimore-vm"), and the host config is imported anew below.
+  # Only this kit's own home, below its work folder, and only after the down
+  [ "$VMHOME" = "$WORK/home" ] || die "the kit's home is not $WORK/home: $VMHOME"
+  rm -f "${VMHOME:?}/state.sqlite3" "${VMHOME:?}/state.sqlite3-wal" "${VMHOME:?}/state.sqlite3-shm"
   # the images' sizes, not those this Mac would give, in place of what an earlier run set
   "$SVM" config --import "$HERE/${KIT_SETTINGS:-small.toml}" || die "config --import ${KIT_SETTINGS:-small.toml} failed"
 }

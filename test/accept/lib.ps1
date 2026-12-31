@@ -59,6 +59,16 @@ function Native([string]$exe, [string[]]$argv) {
   return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 function Svm([string[]]$argv) { return Native $SekimoreVm $argv }
+# Reset-State: the runtime's state of an earlier run goes, after the down: a build of another branch
+# may have written a schema this one refuses ("written by a newer sekimore-vm"), and the host config
+# is imported anew. Only this kit's own home, below its work folder
+function Reset-State {
+  $want = [IO.Path]::GetFullPath((Join-Path $Work 'home'))
+  if ([IO.Path]::GetFullPath($VmHome) -ne $want) { throw "the kit's home is not ${want}: $VmHome" }
+  foreach ($n in @('state.sqlite3', 'state.sqlite3-wal', 'state.sqlite3-shm')) {
+    Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath (Join-Path $want $n)
+  }
+}
 function Get-Status {
   $r = Svm @('status', '--json')
   if ($r.Code -ne 0) { return $null }
