@@ -19,6 +19,7 @@ sekimore-vm-service.workspace = true
 sekimore-vm-vmm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 sekimore-vm-proto.workspace = true
 sekimore-vm-sync.workspace = true
 

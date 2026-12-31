@@ -21,6 +21,7 @@ Work in progress.
 | `third_party/sekimore-gw` | the pinned sekimore-gw source the gw VM image is built from |
 | `image/` | the guest images' second provisioning stage: `gw` (sekimore-gw as a .deb and systemd service, no Docker), `zone` |
 | `test/accept` | acceptance on a real machine ([README](test/accept/README.md)) |
+| `test/vpn` | on a Mac with a VPN: which way the zones' traffic takes ([README](test/vpn/README.md)) |
 | `test/walk` | a person's first day with the zones, command by command (macOS) |
 | `spike/` | frozen evidence; its Go code is the specification the crates port |
 
@@ -116,6 +117,13 @@ trusted:                      # what differs for the trusted zone
 - Rules for a forge are put together: what is equal for several repositories is there once, with all of
   them named. What can do harm (merge, delete, push to `main`, ...) comes first, each in a line of its
   own. `--all` shows every rule by itself.
+- A host at a private address (your office's network, a VPN) needs its own entry, with its range:
+  `allow_private: [{ host: git.corp.example, range: 10.20.0.0/16 }]`. `allow_domains` never opens one.
+  `approve` shows it first, as it lets the AI in sandbox into your own network; `status` lists it,
+  and says when it opens nothing as the gateway's own networks have all of the range.
+  Write the range as narrow as you can: who answers for the name chooses the host in it.
+  **The gateway cannot tell the address of this computer in your network**: inside the range, it is reached
+  like any other host there. Leave it out of the range.
 - Without a terminal it only shows, with the command that approves this version. `--id` takes the whole
   sha256; the 12 digits elsewhere are only for reading.
 - `restart gw` returns when both zones can use their network again. One that cannot within 20 seconds: exit 1 and its name.
@@ -149,6 +157,7 @@ is gone (or the whole file), `up` closes both zones and asks you to approve agai
 ```toml
 [ceiling]
 deny_domains = ["gist.example"]
+deny_private = true                   # no host at a private address, whatever is approved
 
 [projects.shop]
 trusted.add = ["status.example"]
@@ -157,6 +166,19 @@ trusted.add = ["status.example"]
 The approval key, the approved copies and their history are in `approvals/` of sekimore-vm's state folder
 (`SEKIMORE_VM_APPROVALS` for another one). No VM reaches it; any program of the same user does.
 Do not put it in a folder a zone can write to. On macOS and Linux a key that others can read is refused.
+
+### With a VPN (macOS)
+
+What the zones reach leaves the Mac as the Mac's own connections do: by the VPN when that is the Mac's way
+to the host, else not. Names come from the Mac's resolver, also from one that a VPN sets for a single
+domain. This follows from how it is built; `test/vpn` shows it on your Mac, and it has not been run with a
+VPN yet.
+
+- A proxy that is set on the Mac is not used.
+- A host whose address is private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`) stays
+  closed, also behind a VPN, until you approve a rule with its name and range (`allow_private`).
+  `allow_domains` does not open it.
+- A connection that is open when the VPN comes on is not ended by sekimore-vm.
 
 ### SSH, for VS Code Remote-SSH
 
@@ -353,6 +375,41 @@ For administrators:
   Without it `login` stops and says so. A GitHub App will not do: its tokens end after hours.
 - An organisation that restricts OAuth apps has to approve the app once. Until then its private
   repositories are refused or not found, though the sign-in worked.
+
+### An upstream proxy
+
+For a network that lets nothing out but through its proxy, also one behind a VPN of this computer. In
+`~/.config/sekimore-vm/config.toml`:
+
+```toml
+[proxy]
+url = "http://proxy.example:8080"      # https:// for one that is spoken to over TLS
+user = "gateway"                       # if it wants a name and a password (Basic)
+ca = "/path/to/proxy-ca.pem"           # with https://, if no public CA signed its certificate
+```
+
+```
+sekimore-vm proxy password             # asks for it; or give it on stdin
+sekimore-vm up                         # puts the proxy in force
+sekimore-vm proxy check                # whether the gateway reaches it
+sekimore-vm proxy password --forget
+```
+
+- **What the zones, the forge relay and `login` send goes through it**, and nothing around it. If the
+  gateway does not take it, both zones are closed. While it cannot be reached nothing goes out; `status`
+  says why. The one exception: a host that an approved `allow_private` opens at a private address. The
+  gateway connects to that itself, also while the proxy cannot be reached.
+- Only you name it, on the host. No project can set or see it, and a zone is told only that there is no
+  way out.
+- The password is where the tokens are: the Keychain, the Credential Manager, elsewhere the daemon's
+  memory. The gateway gets it for the proxy and the user of your settings only, and has it in memory only.
+  One for another proxy or user is another one.
+- **The proxy looks every name up itself, and where it connects to is not checked.** The gateway checks
+  only its own DNS's answer. A name can be a host inside the proxy's network, most likely one that only
+  the proxy knows, by a wildcard in the rules. `status` says so, and `approve` when a wildcard opens.
+- `up` before anything is approved closes the zones too: the image's own rules know no proxy.
+- What this computer itself does, such as building the images, does not use it.
+- Not supported: a proxy on this computer (`127.0.0.1`), one that opens TLS itself, Kerberos, NTLM, PAC.
 
 ## Spikes
 

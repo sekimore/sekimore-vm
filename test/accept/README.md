@@ -163,6 +163,9 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
 | `rules.forge` | rules for two repositories of a forge: `approve` names them once, says first what can do harm, and `--all` has a line for each |
 | `secrets.not-signed-in` | rules with a forge and a secret that nobody signed in for: `status` has the command, git in sandbox, which trusts the gateway's certificate by the files it got, is refused and shows the same command, which is the host's own answer; the gateway's log has it too. So the question went to the host and back; nothing goes to the forge, and there is no token |
+| `rules.private` | hosts at private addresses, one for both zones and one for trusted: `approve` says first what they open and counts them, then they are in the gateway's own list and in `status`, each only for its zone. No host is there: that a connection gets through is tested in sekimore-gw |
+| `proxy.on` | an upstream proxy in the settings, running in the gw VM itself: after `up` both zones reach the allowed host, and the proxy was asked for that and nothing else. It wants no password: the keychain is not tried here |
+| `proxy.away`, `proxy.none` | the proxy is stopped: nothing gets out another way, and `status` and `proxy check` say why; with `[proxy]` taken out, `up` makes the way straight again |
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `rules.withdraw.start` | with nothing approved `down` and `up`, and `restart gw`, end with 0 and both zones stay closed; `approve` then opens them without another `up` |
@@ -358,7 +361,7 @@ How the runtime differs from Windows:
 |---|---|
 | `admin.elevated`, `admin.none` | not root; `admin.none` from `admin.elevated` and the users of the processes checked (`host.users`) |
 | `vfkit.pin`, `vfkit.pin.mismatch`, `vfkit.exec`, `vmm.locks` | vfkit matches the pin (INFO while no build is pinned); `up` refuses a modified copy and starts nothing; the copies in `exe/` run; each vfkit holds its disk's lock and gvproxy its NAT's |
-| `gw.network`, `zone.network` | in the provisioning boot only, before the long part: the VM fetches a file from Debian's mirror. A FAIL says what did not work (address, name, connection, certificate, answer), whether this Mac gets there itself, and what to look at. When a provisioning boot fails, `<vm>-provision.log` and `<vm>-provision-gvproxy.log` are in the results |
+| `gw.network`, `zone.network` | in the provisioning boot only, before the long part: the VM fetches a file from Debian's mirror. A FAIL says what did not work (address, name, connection, certificate, answer), whether this Mac gets there itself, and what to look at. When a provisioning boot fails, the VM's log is in the results as `<vm>-provision.log`, if the VM still answered. `<vm>-provision-gvproxy.log` is there always; it can name this Mac's addresses and its DNS server, so read it before you pass it on |
 | `gw.start`, `zone.start`, `*.ctl` | both VMs run (vfkit as this user, its parent the guard, the guard's the daemon) and answer on the control channel; `up.time` says how long `up` took |
 | `*.cable.a`, `*.cable.b`, `relay.a.link`, `relay.b.link` | both wires connected at both ends |
 | `cable.ping.*`, `cable.tcp.*`, `cable.mtu` | ping and TCP (iperf3) cross each wire both ways; the wires' MTU is 65520 |
@@ -390,6 +393,7 @@ The rows are slice 2's, by the same names. What differs:
 | `gw.boot.no-copy` | the copies for the next boot cannot be made (as with a full disk): `restart gw` is refused and the running VM stays |
 | `gw.boot.time.*`, `gw.restart.*` | INFO, from vfkit's start and exit |
 | `zones.deny.host`, `zones.deny.lan` | on macOS also: nothing arrives at a listener on this Mac's LAN address, the LAN's gateway does not answer, and the gateway's records give the address as the reason each time (not the port or the name); the gw VM itself reaches both (the control) |
+| `gw.way-out` | only here: a connection of the gw VM leaves this Mac from the same address as one of this Mac's own to the same host. It does not show a VPN: for that a person runs [`test/vpn`](../vpn/README.md) |
 | `gw.panic` | only here: a kernel panic in the gw VM. vfkit boots it again by itself, under the same pid; sandbox is cut off meanwhile and gets through again |
 | `by-hand.images-only`, `by-hand.readme` | the commands below, taken from this file and run in a new shell (only `W` is this run's work folder): `--images-only` and each other one exits 0, sandbox reaches github.com, and nothing is left running |
 | `cleanup.down` | only as a FAIL: the `down` at the end of the run failed, so VMs may still run, and `--remove-disks` keeps the disks |

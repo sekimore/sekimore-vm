@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use sekimore_vm_api::enter::{build_zone, exec_zone};
 use sekimore_vm_api::PATH_LOGIN;
+use zeroize::Zeroize;
 
 use crate::config::Paths;
 use crate::enter;
@@ -68,6 +69,7 @@ pub fn run(paths: Paths) -> io::Result<()> {
     let secrets = Arc::new(Secrets::new(
         store::system(),
         paths.home.join("secrets.json"),
+        paths.settings.clone(),
     ));
     let svc = Service::new(host, Timing::default())
         .with_folders(folders)
@@ -163,8 +165,10 @@ fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) -> bool {
             let b = serde_json::to_vec(&sekimore_vm_api::ErrorBody { error });
             (code, b.unwrap_or_default())
         }
-        Ok(req) => {
+        Ok(mut req) => {
             let r = route(svc, &req.method, &req.path, &req.body);
+            // it can have been a password
+            req.body.zeroize();
             down = req.path == sekimore_vm_api::PATH_DOWN && r.0 == 200;
             r
         }

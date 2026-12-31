@@ -97,20 +97,24 @@ impl Secrets {
     }
 
     fn keep(&self, id: &SecretId, v: &Value) -> Result<(), String> {
+        self.keep_as(key(id), v)
+    }
+
+    pub(super) fn keep_as(&self, entry: String, v: &Value) -> Result<(), String> {
         if v.is_empty() || v.len() > MAX {
             return Err(format!(
                 "a token has 1 to {MAX} bytes, this one {}",
                 v.len()
             ));
         }
-        self.store.put(&key(id), v)?;
+        self.store.put(&entry, v)?;
         let mut g = self.lock();
         g.last += 1;
         let new = Kept {
             number: g.last,
             ..Kept::default()
         };
-        g.kept.insert(key(id), new);
+        g.kept.insert(entry, new);
         // without the note it is not known after the next start, but it works until then
         if let Err(e) = self.note(&g) {
             (self.log)(&e);

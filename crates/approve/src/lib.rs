@@ -27,6 +27,9 @@ pub trait Gateway {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value), String>;
     /// Makes it take its rules over the API, signed by one of `keys`, and nothing else.
     fn manage(&self, keys: &[String]) -> Result<(), String>;
+    /// Tells it which upstream proxy the person's settings have, or that there is none. `false`:
+    /// its own file does not leave that to the host; [`Gateway::manage`] writes one that does.
+    fn way_out(&self) -> Result<bool, String>;
 }
 
 /// A zone as the gateway has to have it: from the host's own definition, never from the gateway.
@@ -161,6 +164,18 @@ pub struct Change {
     /// `opens`, `closes` or `none`
     #[serde(deserialize_with = "effect")]
     pub effect: String,
+    /// `harm` with a line that opens a host at a private address, nothing with the others
+    #[serde(default)]
+    pub weight: Option<String>,
+}
+
+impl Change {
+    /// Opens a host in the person's own network. A weight this program does not know is one to
+    /// look at, and an entry with a range (`host in range`) is one without a weight too.
+    pub(crate) fn harm(&self) -> bool {
+        let weight = self.weight.as_ref().is_some_and(|w| w != "ordinary");
+        self.effect == "opens" && (weight || self.entry.contains(" in "))
+    }
 }
 
 /// One that this program does not know counts as opening.
@@ -271,6 +286,39 @@ fn is_managed(gw: &dyn Gateway, key: &str) -> Result<bool, String> {
     Ok(v["mode"] == "managed" && v["approval_keys"] == json!([key]))
 }
 
+fn managed(gw: &dyn Gateway, key: &String) -> Result<(), String> {
+    if !is_managed(gw, key)? {
+        gw.manage(std::slice::from_ref(key))?;
+        if !is_managed(gw, key)? {
+            return Err("the gateway did not take the approval key".into());
+        }
+    }
+    Ok(())
+}
+
+/// Has the gateway go out as the settings say, before any rules. `proxy`: through one. If that does
+/// not work, both zones are closed: nothing may go around it.
+pub fn way_out(gw: &dyn Gateway, zones: &[Zone], key: &Key, proxy: bool) -> Result<(), String> {
+    let key = key.public();
+    let told = || {
+        // the image's own rules know no proxy, so they go also when nothing is approved
+        managed(gw, &key)?;
+        if gw.way_out()? {
+            return Ok(());
+        }
+        gw.manage(std::slice::from_ref(&key))?;
+        match gw.way_out()? {
+            true => Ok(()),
+            false => Err("the gateway does not take the upstream proxy from here".to_string()),
+        }
+    };
+    told().map_err(|e| match proxy.then(|| close(gw, zones)) {
+        None => e,
+        Some(Ok(())) => format!("{e} (both zones are closed)"),
+        Some(Err(c)) => format!("{e} (and the zones may be open: {c})"),
+    })
+}
+
 /// Puts the approved copy in force in every zone, each with a new signature: the gateway keeps
 /// nothing over a restart, and a signature is good once.
 pub fn apply(
@@ -286,12 +334,7 @@ pub fn apply(
         return Err(OLD_GATEWAY.into());
     }
     let public = key.public();
-    if !is_managed(gw, &public)? {
-        gw.manage(std::slice::from_ref(&public))?;
-        if !is_managed(gw, &public)? {
-            return Err("the gateway did not take the approval key".into());
-        }
-    }
+    managed(gw, &public)?;
     for z in zones {
         apply_one(gw, z, key, a, config, settings)?;
     }
@@ -447,6 +490,10 @@ pub enum InForce {
         entries: u64,
         /// The fingerprint of the key that git there can sign with.
         signing: Option<String>,
+        /// The hosts at private addresses that the zone reaches.
+        private: Vec<String>,
+        /// Those of them that open nothing: the gateway or a zone is in all of the range itself.
+        private_closed: Vec<String>,
     },
 }
 
@@ -455,6 +502,18 @@ impl InForce {
         match self {
             InForce::Approved { signing, .. } => signing.as_deref(),
             _ => None,
+        }
+    }
+
+    /// The hosts at private addresses, and those of them that open nothing.
+    pub fn private(&self) -> (&[String], &[String]) {
+        match self {
+            InForce::Approved {
+                private,
+                private_closed,
+                ..
+            } => (private, private_closed),
+            _ => (&[], &[]),
         }
     }
 }
@@ -471,7 +530,14 @@ pub fn in_force(gw: &dyn Gateway, zones: &[Zone], key: &str) -> Result<Vec<InFor
             let entries = ["allow_domains", "allow_tcp"]
                 .iter()
                 .filter_map(|k| r[*k].as_u64())
-                .sum();
+                .sum::<u64>();
+            // a gateway from before them has none
+            let list = |k: &str| -> Vec<String> {
+                let l = r[k].as_array().into_iter().flatten();
+                l.filter_map(|e| e.as_str().map(review::safe)).collect()
+            };
+            let private = list("allow_private");
+            let entries = entries + private.len() as u64;
             let a = &r["applied"];
             if let (Some(p), Some(id)) = (a["project"].as_str(), a["approval_id"].as_str()) {
                 InForce::Approved {
@@ -480,6 +546,8 @@ pub fn in_force(gw: &dyn Gateway, zones: &[Zone], key: &str) -> Result<Vec<InFor
                     ours: a["key"] == key && a["trusted"] == z.trusted,
                     entries,
                     signing: r["git_signing"].as_str().map(review::safe),
+                    private,
+                    private_closed: list("allow_private_closed"),
                 }
             } else if r["state"] != "stopped" && r["state"] != "failed" && entries > 0 {
                 InForce::OwnFile { entries }

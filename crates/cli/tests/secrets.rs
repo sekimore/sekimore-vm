@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    ApprovedSecret, ApprovedSecrets, DaemonInfo, Login, SecretId, Status, PATH_LOGIN,
-    PATH_SECRETS_APPROVED,
+    ApprovedSecret, ApprovedSecrets, DaemonInfo, GatewayAnswer, GatewayCall, Login, SecretId,
+    Status, PATH_LOGIN, PATH_PROXY, PATH_SECRETS_APPROVED,
 };
 use sekimore_vm_guest_agent::Config;
 use sekimore_vm_service::handlers::route;
@@ -34,8 +34,13 @@ impl Api for Vm {
                 vmm: String::new(),
                 signing: Default::default(),
                 secrets: self.1.status(),
+                proxy: self.1.proxy_status(),
             }),
-            vms: vec![],
+            // as it says what the gateway has, too
+            vms: vec![serde_json::from_value(serde_json::json!({
+                "name": "gw", "state": "running", "ctl": true, "disk": "", "console": ""
+            }))
+            .unwrap()],
             wires: vec![],
             sizes: None,
             notes: vec![],
@@ -54,6 +59,15 @@ impl Api for Vm {
     }
     fn down(&self) -> Result<Status, ApiError> {
         unimplemented!()
+    }
+    fn gateway(&self, c: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
+        let body = c.body.as_ref().map_or(String::new(), |b| b.to_string());
+        let mut s = UnixStream::connect(&self.0).unwrap();
+        let (code, b) = roundtrip(&mut s, &c.method, &c.path, body.as_bytes()).unwrap();
+        Ok(GatewayAnswer {
+            code,
+            body: serde_json::from_slice(&b).unwrap(),
+        })
     }
     fn open_gw(&self) -> Result<UnixStream, ApiError> {
         let (host, vm) = UnixStream::pair().unwrap();
@@ -104,6 +118,7 @@ fn daemon() {
     let secrets = Arc::new(Secrets::new(
         Box::<Lasting>::default(),
         home.join("secrets.json"),
+        home.join("config.toml"),
     ));
     let vm = Arc::new(Vm(home.join("gw.sock"), secrets.clone()));
     let api: Arc<dyn Api> = vm.clone();
@@ -151,6 +166,33 @@ fn gateway(home: &Path) {
                             "{{\"event\":\"who\",\"login\":\"octocat\",\"note\":null}}"
                         )
                         .unwrap();
+                    }
+                    "/v1/upstream-proxy" => {
+                        let there = home.join("proxied").exists();
+                        if r.method == "PUT" {
+                            let b = String::from_utf8_lossy(&r.body).into_owned();
+                            assert_eq!(
+                                b,
+                                format!(
+                                    "{{\"proxy\":{{\"url\":\"{PROXY}\",\"user\":\"gateway\"}}}}"
+                                )
+                            );
+                            std::fs::write(home.join("proxied"), "").unwrap();
+                        }
+                        let s = match there {
+                            true => format!("{{\"state\":\"proxy\",\"url\":\"{PROXY}\",\"user\":\"gateway\",\"error\":null}}"),
+                            false => "{\"state\":\"not said\"}".into(),
+                        };
+                        write_response(&mut c, 200, s.as_bytes()).unwrap();
+                    }
+                    "/v1/upstream-proxy/check" => {
+                        let s = match home.join("refuse").exists() {
+                            true => {
+                                "{\"ok\":false,\"error\":\"no connection to the upstream proxy\"}"
+                            }
+                            false => "{\"ok\":true,\"error\":null}",
+                        };
+                        write_response(&mut c, 200, s.as_bytes()).unwrap();
                     }
                     "/v1/events" => {
                         writeln!(c, "{head}{{\"event\":\"listening\"}}").unwrap();
@@ -200,6 +242,26 @@ impl Home {
         c
     }
 
+    /// The daemon, a process of its own; its number.
+    fn starts(&mut self) -> u32 {
+        let d = &self.0;
+        let log = std::fs::File::create(d.join("log/daemon.log")).unwrap();
+        let daemon = Command::new(std::env::current_exe().unwrap())
+            .args(["daemon", "--exact", "--ignored", "--nocapture"])
+            .env("SEKIMORE_VM_HOME", d)
+            // whatever it would leave behind is searched, too
+            .env("TMPDIR", d.join("log"))
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let pid = daemon.id();
+        self.1 = Some(daemon);
+        let socket = d.join("api/api.sock");
+        until("a daemon", || UnixStream::connect(&socket).is_ok());
+        pid
+    }
+
     fn says(&self, args: &[&str]) -> String {
         let o = self.cli(args).output().unwrap();
         let t = [o.stdout, o.stderr].concat();
@@ -230,20 +292,8 @@ fn the_token_is_in_no_file_no_log_no_argument_and_no_output_of_the_host() {
     let settings = "[forges.\"github.com\"]\noauth_client_id = \"test-id\"\nscopes = [\"repo\"]\n";
     std::fs::write(d.join("config.toml"), settings).unwrap();
     gateway(&d);
-    let log = std::fs::File::create(d.join("log/daemon.log")).unwrap();
-    let daemon = Command::new(std::env::current_exe().unwrap())
-        .args(["daemon", "--exact", "--ignored", "--nocapture"])
-        .env("SEKIMORE_VM_HOME", &d)
-        // whatever it would leave behind is searched, too
-        .env("TMPDIR", d.join("log"))
-        .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    let pid = daemon.id();
-    h.1 = Some(daemon);
+    let pid = h.starts();
     let socket = d.join("api/api.sock");
-    until("a daemon", || UnixStream::connect(&socket).is_ok());
     let approved = ApprovedSecrets {
         project: "shop".into(),
         secrets: vec![ApprovedSecret {
@@ -327,6 +377,100 @@ fn the_token_is_in_no_file_no_log_no_argument_and_no_output_of_the_host() {
     }
 }
 
+const PROXY: &str = "http://proxy.example:8080";
+const PASSWORD: &str = "pr0xy-Pass word";
+const PASSWORD_64: &str = "cHIweHktUGFzcyB3b3Jk";
+
+#[test]
+fn the_password_of_the_proxy_is_kept_checked_and_shown_nowhere() {
+    let d = std::env::temp_dir().join(format!("svm-proxy-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("api")).unwrap();
+    std::fs::create_dir_all(d.join("log")).unwrap();
+    let mut h = Home(d.clone(), None);
+    std::fs::write(d.join("config.toml"), "").unwrap();
+    gateway(&d);
+    let pid = h.starts();
+    let t = h.says(&["proxy", "check"]);
+    assert!(
+        t.contains("no upstream proxy in ") && t.contains("[proxy]\n"),
+        "{t}"
+    );
+    let settings = format!("[proxy]\nurl = \"{PROXY}\"\nuser = \"gateway\"\n");
+    std::fs::write(d.join("config.toml"), settings).unwrap();
+    let t = h.says(&["status"]);
+    let line = format!("proxy  {PROXY} as gateway");
+    assert!(
+        t.contains(&format!(
+            "{line}  no password: sekimore-vm proxy password\n"
+        )),
+        "{t}"
+    );
+    let mut seen = vec![("status".into(), t.into_bytes())];
+    let give = |v: &str| {
+        let mut c = h
+            .cli(&["proxy", "password"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(v.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        let t = String::from_utf8([o.stdout, o.stderr].concat()).unwrap();
+        (o.status.success(), t)
+    };
+    assert_eq!(
+        give("\n"),
+        (
+            false,
+            "sekimore-vm: proxy: no password, nothing changed\n".into()
+        )
+    );
+    let (ok, t) = give(&format!("{PASSWORD}\n"));
+    assert!(ok, "{t}");
+    assert_eq!(t, "kept in a test\nthe proxy counts from the next up\n");
+    let t = h.says(&["proxy", "check"]);
+    assert!(
+        t.contains("was not told of the proxy in your settings: sekimore-vm up"),
+        "{t}"
+    );
+
+    // as `up` does it
+    let mut s = UnixStream::connect(d.join("api/api.sock")).unwrap();
+    let r = roundtrip(&mut s, "POST", PATH_PROXY, b"null").unwrap();
+    assert_eq!((r.0, r.1.as_slice()), (200, &b"{\"taken\":true}"[..]));
+    let takes = format!("the gateway reaches {PROXY}\nwhether it takes the password: sekimore-vm status, after something went out\n");
+    assert_eq!(h.says(&["proxy", "check"]), takes);
+    let (ok, t) = give(PASSWORD);
+    assert!(ok && t == format!("kept in a test\n{takes}"), "{t}");
+    std::fs::write(d.join("refuse"), "").unwrap();
+    let (ok, t) = give(PASSWORD);
+    assert!(
+        !ok && t.ends_with("no connection to the upstream proxy\n"),
+        "{t}"
+    );
+    seen.push(("password".into(), t.into_bytes()));
+
+    for f in ["cmdline", "environ"] {
+        let f = PathBuf::from(format!("/proc/{pid}/{f}"));
+        seen.push((f.clone(), std::fs::read(f).unwrap()));
+    }
+    for args in [&["status"][..], &["status", "--json"], &["status", "-v"]] {
+        seen.push((args.join(" ").into(), h.says(args).into_bytes()));
+    }
+    files(&d, &mut seen);
+    assert!(seen.iter().any(|(p, _)| p.ends_with("secrets.json")));
+    let forget = ["proxy", "password", "--forget"];
+    assert_eq!(h.says(&forget), "the password is no longer in a test\n");
+    assert_eq!(h.says(&forget), "no password was kept\n");
+    for (what, b) in &seen {
+        for t in [PASSWORD, PASSWORD_64] {
+            let there = b.windows(t.len()).any(|w| w == t.as_bytes());
+            assert!(!there, "the password is in {}", what.display());
+        }
+    }
+}
+
 /// Against a real sekimore-gw with `mode: managed` and a forge that is none, never a real one.
 ///
 /// ```text
@@ -343,7 +487,11 @@ fn a_real_gateway_signs_in_and_is_answered() {
         name: "npm".into(),
         host: var("FORGE"),
     };
-    let s = Arc::new(Secrets::new(Box::<Memory>::default(), PathBuf::new()));
+    let s = Arc::new(Secrets::new(
+        Box::<Memory>::default(),
+        PathBuf::new(),
+        PathBuf::new(),
+    ));
     let api: Arc<dyn Api> = Arc::new(Vm(var("SEKIMORE_GW_API").into(), s.clone()));
     s.approve(ApprovedSecrets {
         project: var("PROJECT"),

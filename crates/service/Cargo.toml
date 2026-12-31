@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 base64.workspace = true
 httparse.workspace = true
+sekimore-gw-config.workspace = true
+sekimore-gw-core.workspace = true
 sekimore-gw-signing.workspace = true
 sekimore-vm-api.workspace = true
 sekimore-vm-cable.workspace = true

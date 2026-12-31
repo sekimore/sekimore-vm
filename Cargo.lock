@@ -492,7 +492,7 @@ dependencies = [
 [[package]]
 name = "sekimore-gw-approval"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=c81b7e85d407459a66f082b962ad7bb9d8034fda#c81b7e85d407459a66f082b962ad7bb9d8034fda"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
 dependencies = [
  "base64",
  "ring",
@@ -501,7 +501,7 @@ dependencies = [
 [[package]]
 name = "sekimore-gw-config"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=c81b7e85d407459a66f082b962ad7bb9d8034fda#c81b7e85d407459a66f082b962ad7bb9d8034fda"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
 dependencies = [
  "sekimore-gw-approval",
  "sekimore-gw-core",
@@ -514,12 +514,12 @@ dependencies = [
 [[package]]
 name = "sekimore-gw-core"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=c81b7e85d407459a66f082b962ad7bb9d8034fda#c81b7e85d407459a66f082b962ad7bb9d8034fda"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
 
 [[package]]
 name = "sekimore-gw-forge"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=c81b7e85d407459a66f082b962ad7bb9d8034fda#c81b7e85d407459a66f082b962ad7bb9d8034fda"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
 dependencies = [
  "base64",
  "flate2",
@@ -533,7 +533,7 @@ dependencies = [
 [[package]]
 name = "sekimore-gw-signing"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=c81b7e85d407459a66f082b962ad7bb9d8034fda#c81b7e85d407459a66f082b962ad7bb9d8034fda"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
 dependencies = [
  "base64",
  "ring",
@@ -556,6 +556,7 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -564,6 +565,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -611,6 +613,8 @@ dependencies = [
  "libc",
  "ring",
  "security-framework",
+ "sekimore-gw-config",
+ "sekimore-gw-core",
  "sekimore-gw-signing",
  "sekimore-vm-api",
  "sekimore-vm-cable",

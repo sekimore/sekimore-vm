@@ -74,3 +74,41 @@ fn the_secrets_of_a_copy_are_for_the_forge_its_rules_name() {
     // rules the gateway's reader refuses are no rules here
     assert!(of("secrets: 5\n").is_err());
 }
+
+/// A gateway with these tenants.
+struct Tenants(Value);
+
+impl Gateway for Tenants {
+    fn call(&self, _: &str, _: &str, _: Option<&Value>) -> Result<(u16, Value), String> {
+        Ok((200, json!({ "tenants": self.0 })))
+    }
+
+    fn manage(&self, _: &[String]) -> Result<(), String> {
+        unreachable!()
+    }
+
+    fn way_out(&self) -> Result<bool, String> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_zone_open_by_private_hosts_alone_is_open_and_what_the_gateway_says_is_made_safe() {
+    let zone = Zone {
+        name: "sandbox".into(),
+        trusted: false,
+        mac: String::new(),
+        address: String::new(),
+        peer_mac: String::new(),
+        peer_address: String::new(),
+    };
+    let of = |applied: Value| {
+        let row = json!({"name": "sandbox", "state": "up", "allow_domains": 0, "allow_tcp": 0, "applied": applied,
+            "allow_private": ["a\u{1b}[2K in 10.0.0.0/24"], "allow_private_closed": ["a\u{1b}[2K in 10.0.0.0/24"]});
+        in_force(&Tenants(json!([row])), std::slice::from_ref(&zone), "k").unwrap()
+    };
+    assert_eq!(of(Value::Null), [InForce::OwnFile { entries: 1 }]);
+    let r = of(json!({"project": "p", "approval_id": "1", "key": "k", "trusted": false}));
+    let safe = ["a\\u{1b}[2K in 10.0.0.0/24".to_string()];
+    assert_eq!(r[0].private(), (&safe[..], &safe[..]));
+}

@@ -21,6 +21,8 @@
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
 //! sekimore-vm logout <name> [--host <forge>]   forget that token
+//! sekimore-vm proxy password [--forget]        keep the password for the upstream proxy
+//! sekimore-vm proxy check                      whether the gateway reaches it
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
 //!                                  print the gw VM's gateway.yml: one tenant per wire
 //! sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid>
@@ -46,6 +48,7 @@ mod build;
 mod enter;
 mod folders;
 mod login;
+mod proxy;
 mod render;
 mod ssh;
 mod tty;
@@ -97,6 +100,12 @@ fn main() -> ExitCode {
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
         };
     }
+    if cmd == "proxy" {
+        return match Paths::from_env() {
+            Some(p) => proxy::main(&p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
+    }
     if matches!(cmd, "config" | "sync" | "restore") {
         return match Paths::from_env() {
             Some(p) => folders::main(cmd, &p, &args[1..]),
@@ -144,8 +153,9 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!(
-            "{USAGE}\n{}\n{}\n{}\n{}\n{}",
+            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}",
             login::USAGE,
+            proxy::USAGE,
             enter::USAGE,
             build::USAGE,
             ssh::USAGE,
@@ -188,6 +198,7 @@ fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {
     let mut st = st.clone();
     if let Some(r) = rules {
         approve::signing(&mut st, r);
+        approve::proxy(&mut st, r);
     }
     let st = &st;
     if o.json {
