@@ -32,7 +32,9 @@
 //! ```
 //!
 //! The settings file of earlier versions, which the host config takes in once:
-//! ~/.config/sekimore-vm/config.toml (SEKIMORE_VM_CONFIG for another file).
+//! ~/.config/sekimore-vm/config.toml (SEKIMORE_VM_CONFIG for another file). A home named by
+//! SEKIMORE_VM_HOME takes it only when SEKIMORE_VM_CONFIG names it: the person's own file belongs
+//! to the default home.
 //!
 //! The directories `api`, `run`, `net`, `log` and `exe` are open to the user only; on Unix also
 //! the home and the disks' folder.
@@ -129,6 +131,9 @@ pub struct Paths {
     pub approvals: PathBuf,
     /// The settings file of earlier versions ([`crate::hostconfig`] moves it in).
     pub settings: PathBuf,
+    /// Whether that file is this home's to move in: named by `SEKIMORE_VM_CONFIG`, or the home is
+    /// the default one. Another home leaves the person's own file alone.
+    pub take_settings: bool,
     /// The person's own folder.
     pub user: Option<PathBuf>,
 }
@@ -159,6 +164,8 @@ impl Paths {
         })?;
         let bin = home.join("bin");
         let user = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        let take_settings =
+            get("SEKIMORE_VM_CONFIG").is_some() || get("SEKIMORE_VM_HOME").is_none();
         let settings = get("SEKIMORE_VM_CONFIG").unwrap_or_else(|| {
             get("XDG_CONFIG_HOME")
                 .or_else(|| user.as_ref().map(|h| h.join(".config")))
@@ -174,6 +181,7 @@ impl Paths {
             disks: get("SEKIMORE_VM_DISKS").unwrap_or_else(|| home.join("vm")),
             approvals: get("SEKIMORE_VM_APPROVALS").unwrap_or_else(|| home.join("approvals")),
             settings,
+            take_settings,
             user,
             home,
         })
@@ -457,12 +465,17 @@ mod tests {
             p.settings,
             PathBuf::from("/u/.config/sekimore-vm/config.toml")
         );
+        // another home leaves the person's own file alone
+        assert!(!p.take_settings);
+        let p = paths(&[(home, "/u")]).unwrap();
+        assert!(p.take_settings);
         let p = paths(&[
             ("SEKIMORE_VM_HOME", "/h"),
             ("SEKIMORE_VM_CONFIG", "/c.toml"),
         ])
         .unwrap();
         assert_eq!(p.settings, PathBuf::from("/c.toml"));
+        assert!(p.take_settings);
     }
 
     /// A person's home with everything where it is by default.

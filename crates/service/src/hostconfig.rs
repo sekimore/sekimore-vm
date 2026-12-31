@@ -18,7 +18,9 @@
 //! The settings file of earlier versions (`~/.config/sekimore-vm/config.toml`, `SEKIMORE_VM_CONFIG`
 //! for another one) is moved in by the first command that reads the host config: in one
 //! transaction, after which it is renamed `config.toml.migrated`. A line that is not right stops
-//! the move, names the line, and leaves nothing half-written.
+//! the move, names the line, and leaves nothing half-written. A home named by `SEKIMORE_VM_HOME`
+//! moves it in only when `SEKIMORE_VM_CONFIG` names it; else the file stays where it is, and
+//! `status` says how to load it (`config --import`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -561,6 +563,38 @@ fn checked(paths: &Paths, new: &BTreeMap<String, Json>) -> Result<(), ConfigErro
     readers(&text, paths.user.as_deref()).map_err(|e| ConfigError::Invalid(of_key(&e, &keys)))
 }
 
+/// Refuses a folder to sync that a change sets (`touched`; all for an import) and that the zones
+/// must not have: one that holds sekimore-vm's state, the approvals, the disks, the person's home or
+/// what programs believe ([`Paths::not_shareable`]), or that `up` would not follow.
+fn shareable(
+    paths: &Paths,
+    new: &BTreeMap<String, Json>,
+    touched: Option<&[String]>,
+) -> Result<(), ConfigError> {
+    let (text, keys) = render(new);
+    let all = crate::folders::parse(&text, paths.user.as_deref())
+        .map_err(|e| ConfigError::Invalid(of_key(&e, &keys)))?;
+    for f in all {
+        let key = join_key(&[
+            "projects".into(),
+            f.project.clone(),
+            "folders".into(),
+            f.name.clone(),
+        ]);
+        let prefix = format!("{key}.");
+        if !touched.is_none_or(|t| t.iter().any(|k| k.starts_with(&prefix))) {
+            continue;
+        }
+        if let Some(why) = paths.not_shareable(&f.host).or(f.wrong) {
+            return Err(ConfigError::Invalid(format!(
+                "{prefix}host: {} is not synced: {why}",
+                f.host.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// One change of the rows, in one transaction that no other writer shares. An import does not
 /// move the settings file in first: it is what is done when both are there.
 fn change(
@@ -590,6 +624,7 @@ fn change(
         old.insert(k, Json::Null);
     }
     checked(paths, &new)?;
+    shareable(paths, &new, touched)?;
     let changed = write(paths, &t, &old, &new, how)?;
     t.commit().map_err(failed(paths))?;
     Ok(changed)
@@ -888,10 +923,23 @@ fn sha256(text: &str) -> String {
         .collect()
 }
 
+/// When the person's settings file of earlier versions is there but not this home's to move in: what
+/// to do with it.
+pub fn untaken(paths: &Paths) -> Option<String> {
+    let file = &paths.settings;
+    (!paths.take_settings && matches!(file.try_exists(), Ok(true))).then(|| {
+        format!(
+            "{} is not taken into this home (SEKIMORE_VM_HOME): sekimore-vm config --import {} loads it",
+            file.display(),
+            file.display()
+        )
+    })
+}
+
 /// Moves the settings file of earlier versions in, when there is one; see the module's text.
 fn moved_in(paths: &Paths) -> Result<(), ConfigError> {
     let file = &paths.settings;
-    if !matches!(file.try_exists(), Ok(true)) {
+    if !paths.take_settings || !matches!(file.try_exists(), Ok(true)) {
         return Ok(());
     }
     let shown = file.display();
@@ -902,12 +950,10 @@ fn moved_in(paths: &Paths) -> Result<(), ConfigError> {
         ))
     };
     let done = migrated(file);
-    if done.exists() {
-        return Err(both(&format!("{} too", done.display())));
-    }
     let mut db = vms::open(paths, true)
         .map_err(from_vms)?
         .ok_or_else(|| ConfigError::Failed("no state".into()))?;
+    // the lock is held until the file is renamed: no other command moves it or looks at it meanwhile
     let t = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failed(paths))?;
@@ -927,8 +973,10 @@ fn moved_in(paths: &Paths) -> Result<(), ConfigError> {
         .map_err(failed(paths))?;
     if moved.as_deref() == Some(hash.as_str()) {
         // moved in before; only the rename did not happen
-        drop(t);
         return rename(file, &done);
+    }
+    if done.exists() {
+        return Err(both(&format!("{} too", done.display())));
     }
     let old = rows(paths, &t)?;
     if !old.is_empty() || moved.is_some() {
@@ -946,14 +994,18 @@ fn moved_in(paths: &Paths) -> Result<(), ConfigError> {
     rename(file, &done)
 }
 
+/// Renames the file that was moved in. One gone already, with its new name there, was renamed by
+/// another command.
 fn rename(file: &Path, done: &Path) -> Result<(), ConfigError> {
-    std::fs::rename(file, done).map_err(|e| {
-        ConfigError::Failed(format!(
+    match std::fs::rename(file, done) {
+        Ok(()) => Ok(()),
+        Err(_) if !matches!(file.try_exists(), Ok(true)) && done.exists() => Ok(()),
+        Err(e) => Err(ConfigError::Failed(format!(
             "{} was moved into the host config, but not renamed {}: {e}",
             file.display(),
             done.display()
-        ))
-    })
+        ))),
+    }
 }
 
 #[cfg(test)]

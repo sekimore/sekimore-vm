@@ -292,8 +292,8 @@ fn the_settings_file_of_before_is_moved_in_once() {
     assert!(h.log().iter().all(|(c, _)| c == "migrate"));
     assert_eq!(h.log().len(), want.len());
 
-    // the file again beside the one it became: neither is taken, and both are named
-    std::fs::copy(&moved, h.old()).unwrap();
+    // another file beside the one it became: neither is taken, and both are named
+    std::fs::write(h.old(), "[vm]\ncpus = 2\n").unwrap();
     let err = h.refused(&["config", "vm.memory"]);
     assert!(
         err.contains("config.toml is there, and ") && err.contains("config.toml.migrated too"),
@@ -301,6 +301,7 @@ fn the_settings_file_of_before_is_moved_in_once() {
     );
     assert!(err.contains("Take ") && err.contains("away"), "{err}");
     // the very file, not renamed yet (a move cut off after its commit): the rename is finished
+    std::fs::copy(&moved, h.old()).unwrap();
     std::fs::remove_file(&moved).unwrap();
     assert_eq!(h.set(), want);
     assert!(!h.old().exists() && moved.exists());
@@ -315,6 +316,129 @@ fn the_settings_file_of_before_is_moved_in_once() {
     );
     std::fs::remove_file(h.old()).unwrap();
     assert_eq!(h.set(), want);
+}
+
+/// Commands at once, each the first after an upgrade: the file is moved in once, and none fails.
+#[test]
+fn the_file_is_moved_in_once_by_commands_at_once() {
+    let h = Home::new();
+    std::fs::write(h.old(), "[vm]\ncpus = 4\n").unwrap();
+    let children: Vec<_> = (0..8)
+        .map(|_| {
+            h.command(&["config", "vm.cpus"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for c in children {
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success());
+        assert_eq!(String::from_utf8(o.stdout).unwrap(), "4\n");
+    }
+    assert!(!h.old().exists() && hostconfig::migrated(&h.old()).exists());
+    assert_eq!(h.log(), [("migrate".to_owned(), "vm.cpus".to_owned())]);
+}
+
+/// A home of its own (SEKIMORE_VM_HOME, as a test or a second runtime has) leaves the person's own
+/// settings file alone, and says how to load it; the default home takes it.
+#[test]
+fn another_home_does_not_take_the_persons_own_file() {
+    let h = Home::new();
+    let own = h.d.join("u/.config/sekimore-vm/config.toml");
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    let text = "[ceiling]\ndeny_domains = [\"gist.example\"]\n";
+    std::fs::write(&own, text).unwrap();
+    let run = |home: bool, args: &[&str]| {
+        let mut c = h.command(args);
+        c.env_remove("SEKIMORE_VM_CONFIG")
+            .env_remove("XDG_STATE_HOME");
+        if !home {
+            c.env_remove("SEKIMORE_VM_HOME");
+        }
+        let o = c.output().unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        (o.status.code().unwrap(), text(o.stdout), text(o.stderr))
+    };
+    let (code, out, err) = run(true, &["config", "vm.cpus", "2"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let note = format!(
+        "{} is not taken into this home (SEKIMORE_VM_HOME): sekimore-vm config --import {} loads it",
+        own.display(),
+        own.display()
+    );
+    assert!(err.contains(&note), "{err}");
+    let (_, out, _) = run(true, &["config", "ceiling.deny_domains"]);
+    assert_eq!(out, "");
+    let (code, out, _) = run(true, &["status"]);
+    assert_eq!(code, 0);
+    assert!(out.contains(&note), "{out}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
+    assert!(!hostconfig::migrated(&own).exists());
+
+    // the default home is the one it belongs to
+    let (code, out, err) = run(false, &["config", "ceiling.deny_domains"]);
+    assert_eq!((code, out.as_str()), (0, "[\"gist.example\"]\n"), "{err}");
+    assert!(!own.exists() && hostconfig::migrated(&own).exists());
+    assert!(h
+        .d
+        .join("u/.local/state/sekimore-vm/state.sqlite3")
+        .exists());
+}
+
+/// A folder to sync that the zones must not have is refused when its key is set, by any key and by
+/// the daemon's route, not only by the folder's shortcut.
+#[test]
+fn a_folder_the_zones_must_not_have_is_refused_by_any_key() {
+    let h = Home::new();
+    let u = h.d.join("u");
+    std::fs::create_dir_all(u.join("state")).unwrap();
+    std::fs::create_dir_all(u.join("shop")).unwrap();
+    std::os::unix::fs::symlink(&u, h.d.join("link")).unwrap();
+    let key = "projects.shop.folders.work.host";
+    for (f, why) in [
+        (
+            u.join("state"),
+            "it is or contains the folder of sekimore-vm",
+        ),
+        (u.clone(), "it is or contains your home folder"),
+        (h.d.join("link"), "it is or contains your home folder"),
+        (u.join(".ssh"), "is not synced"),
+    ] {
+        let f = f.to_str().unwrap();
+        let err = h.refused(&["config", key, f]);
+        assert!(
+            err.contains(&format!("{key}: {f} is not synced")) && err.contains(why),
+            "{f}: {err}"
+        );
+    }
+    let d = Daemon(h.paths());
+    let (code, b) = route(
+        &d,
+        "POST",
+        "/v1/config",
+        json!({"key": key, "value": u.to_str().unwrap()})
+            .to_string()
+            .as_bytes(),
+    );
+    assert_eq!(code, 400);
+    assert!(String::from_utf8_lossy(&b).contains("your home folder"));
+    assert!(h.set().is_empty());
+    h.ok(&["config", key, u.join("shop").to_str().unwrap()]);
+    // another key of the same folder checks it again; an unrelated key does not
+    h.ok(&["config", "vm.cpus", "2"]);
+}
+
+#[test]
+fn a_proxy_user_without_its_url_says_what_to_set_first() {
+    let h = Home::new();
+    let err = h.refused(&["config", "proxy.user", "gateway"]);
+    assert!(
+        err.contains("proxy.user: it goes with a proxy.url, which is not set: set that first (sekimore-vm config proxy.url "),
+        "{err}"
+    );
+    h.ok(&["config", "proxy.url", "http://proxy.example:8080"]);
+    h.ok(&["config", "proxy.user", "gateway"]);
 }
 
 #[test]

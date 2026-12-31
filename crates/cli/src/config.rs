@@ -39,6 +39,10 @@ pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
         };
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    // the person's own settings file, left alone by another home: said, not taken
+    if let Some(n) = hostconfig::untaken(paths).filter(|_| a.first() != Some(&"--import")) {
+        eprintln!("note: {}", safe(&n));
+    }
     let r = match a[..] {
         ["--list"] => list(paths, false),
         ["--list", "--json"] | ["--json", "--list"] => list(paths, true),

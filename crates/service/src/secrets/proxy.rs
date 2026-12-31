@@ -49,7 +49,7 @@ struct File {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Section {
-    url: Spanned<String>,
+    url: Option<Spanned<String>>,
     user: Option<Spanned<String>>,
     ca: Option<Spanned<String>>,
 }
@@ -88,7 +88,15 @@ pub fn parse(text: &str) -> Result<Option<Proxy>, String> {
         }
     })?;
     let Some(s) = f.proxy else { return Ok(None) };
-    let url = ProxyUrl::parse(s.url.as_ref()).map_err(|why| in_line(s.url.span(), why))?;
+    let Some(url_of) = &s.url else {
+        let why = "it goes with a proxy.url, which is not set: set that first (sekimore-vm config proxy.url http://proxy.example:8080)";
+        let first = s.user.as_ref().or(s.ca.as_ref()).map(Spanned::span);
+        return Err(match first {
+            Some(span) => in_line(span, why),
+            None => at(format!("[proxy] has no url: {FORM}")),
+        });
+    };
+    let url = ProxyUrl::parse(url_of.as_ref()).map_err(|why| in_line(url_of.span(), why))?;
     if let Some(u) = s.user.as_ref().filter(|u| !is_proxy_user(u.as_ref())) {
         let why = "user: 1 to 256 bytes without `:`; the password has a place of its own";
         return Err(in_line(u.span(), why));

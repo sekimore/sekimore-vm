@@ -352,8 +352,10 @@ impl Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"));
         c.args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env_remove("SEKIMORE_VM_CONFIG")
-            .env("XDG_CONFIG_HOME", &self.dir)
+            .env(
+                "SEKIMORE_VM_CONFIG",
+                self.dir.join("sekimore-vm/config.toml"),
+            )
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(Stdio::null());
         c
@@ -405,8 +407,10 @@ impl Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
             .args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env_remove("SEKIMORE_VM_CONFIG")
-            .env("XDG_CONFIG_HOME", &self.dir)
+            .env(
+                "SEKIMORE_VM_CONFIG",
+                self.dir.join("sekimore-vm/config.toml"),
+            )
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(end.try_clone().unwrap())
             .stdout(end.try_clone().unwrap())

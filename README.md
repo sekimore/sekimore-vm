@@ -70,9 +70,12 @@ sekimore-vm config --log                        # when each key changed; never a
   it is written, also against the others: `proxy.ca` needs a `proxy.url` at `https://`. An unknown key is
   refused with its name. Nothing is changed by a command that is refused.
 - `~/.config/sekimore-vm/config.toml` of an earlier version (`SEKIMORE_VM_CONFIG` for another file) is
-  taken in by the first command, all of it or nothing, and renamed `config.toml.migrated`. A line that is
-  not right stops it and is named; put it right and run the command again. If both the file and keys set
-  here are there, nothing starts until you take the file away.
+  taken in by the first command, all of it or nothing, and renamed `config.toml.migrated`. A home named
+  by `SEKIMORE_VM_HOME` takes it only when `SEKIMORE_VM_CONFIG` names it; else `status` says how to
+  load it. A line that is not right stops it and is named; put it right and run the command again. If
+  both the file and keys set here are there, nothing starts until you take the file away.
+- A folder to sync that holds sekimore-vm's state, the approvals, the disks, your home or the settings of
+  programs is refused when it is set, by any key.
 - `config --import <file>` puts the keys of such a file in place of all that are set. It is for tests and
   the evaluation kit.
 

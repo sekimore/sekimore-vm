@@ -307,6 +307,7 @@ fn stopped(paths: &Paths) -> Status {
             .as_ref()
             .and_then(|s| sizes::host_note(paths, s.disk_mib)),
     );
+    notes.extend(sekimore_vm_service::hostconfig::untaken(paths));
     Status {
         daemon: None,
         vms: VMS

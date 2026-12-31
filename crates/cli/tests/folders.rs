@@ -386,11 +386,23 @@ fn what_must_not_be_shared_is_refused() {
     std::fs::remove_file(h.d.join("u/link")).unwrap();
     for f in [".ssh", "state/approvals"] {
         let host = format!("~/nothing/../{f}");
-        assert_eq!(
-            h.cli(&["config", "projects.shop.folders.work.host", &host])
-                .0,
-            0
+        let key = "projects.shop.folders.work.host";
+        let (code, _, err) = h.cli(&["config", key, &host]);
+        assert!(
+            code == 1 && err.contains("a folder that is not there"),
+            "{err}"
         );
+        // in the state file past the checks: up refuses it all the same
+        rusqlite::Connection::open(h.d.join("u/state/state.sqlite3"))
+            .unwrap()
+            .execute(
+                "UPDATE config SET value = ?1 WHERE key = ?2",
+                [
+                    serde_json::Value::from(host.as_str()).to_string(),
+                    key.into(),
+                ],
+            )
+            .unwrap();
         h.daemon.as_ref().unwrap().0.start();
         let s = h.until("a folder that is not there");
         assert!(s.contains("refused"), "{s}");
