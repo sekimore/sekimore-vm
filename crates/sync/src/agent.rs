@@ -19,12 +19,15 @@ use crate::{BATCH_FILES, HISTORY_DAYS, STAGE_FILES};
 
 /// How long a stalled host is waited for in the middle of something.
 const TIMEOUT: Duration = Duration::from_secs(600);
+/// How long the host has for its first message.
+const FIRST: Duration = Duration::from_secs(60);
 /// How long the program of the last link has to end.
 const LAST_ONE: Duration = Duration::from_secs(10);
 /// A listing is cut into messages of about this many bytes.
 const PART: usize = 256 * 1024;
-/// The history on this side. Only what the host does fills it, so the oldest simply goes.
-const HISTORY_MAX: u64 = 1 << 30;
+/// The history on this side. The oldest simply goes. What the host does fills it, and whoever makes
+/// files in the folder that look like left ones; it lies on the VM's own disk, which has little room.
+const HISTORY_MAX: u64 = 256 << 20;
 const WAIT_MAX: Duration = Duration::from_secs(300);
 
 const OLDEST_GOES: Keep = Keep {
@@ -45,8 +48,11 @@ struct Agent {
 /// folder: the history, and the folder's id.
 pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
     let mut conn = Conn::new(link, TIMEOUT)?;
+    // not a byte before the host's first message: until then others may write on this stream (the
+    // guest agent says that this program started)
+    let first = conn.recv_until(Instant::now() + FIRST)?;
     conn.keep_alive();
-    match conn.recv_or_wake(None)? {
+    match first {
         Some(Msg::Hello {
             protocol: PROTOCOL,
             kind,
@@ -116,16 +122,15 @@ fn alone(private: &Path) -> io::Result<File> {
     let lock = File::create(private.join("lock"))?;
     let until = Instant::now() + LAST_ONE;
     loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
-            Err(_) if Instant::now() > until => {
+        match crate::os::try_lock(&lock)? {
+            true => return Ok(lock),
+            false if Instant::now() > until => {
                 return Err(io::Error::new(
                     io::ErrorKind::ResourceBusy,
                     "another one still works in it",
                 ))
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            false => std::thread::sleep(Duration::from_millis(20)),
         }
     }
 }

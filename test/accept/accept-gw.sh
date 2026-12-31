@@ -70,6 +70,8 @@ WA="python3 $GUEST/wire-attack.py"   # in the gw VM; the zone's side is zone.sh 
 . "$HERE/boot.sh"
 # shellcheck source=SCRIPTDIR/enter.sh
 . "$HERE/enter.sh"
+# shellcheck source=SCRIPTDIR/sync.sh
+. "$HERE/sync.sh"
 # shellcheck source=SCRIPTDIR/deny.sh
 . "$HERE/deny.sh"
 # shellcheck source=SCRIPTDIR/by-hand.sh
@@ -173,6 +175,7 @@ printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$GW_COMMIT" "$(pin_get 
 recipe() {
   _x="$(sha256 "$SPIKE/guest/provision.sh") $(sha256 "$REPO/image/$1/provision.sh") $(vm_wires "$1") mtu $WIRE_MTU disk $(vm_disk_gb "$1")"
   [ "$1" = gw ] && _x="$_x $(sha256 "$GW_YML") $(sha256 "$PIN_ENV") $(sha256 "$REPO/image/gw/boot.sh")"
+  [ "$1" = zone ] && _x="$_x $(sync_hash)"
   _x="$_x $(agent_hash)"
   echo "$_x"
 }
@@ -209,6 +212,7 @@ start_image() {
       push_file "$_s" "$PIN_ENV" $_dir/pin.env 0644
       push_file "$_s" "$REPO/image/gw/boot.sh" $_dir/boot.sh 0755
     fi
+    if [ "$1" = zone ]; then push_sync "$_s"; fi
     push_agent "$_s")
   [ -z "$_e" ] || { echo "$_e"; return; }
   _e=$(prov_ex "$1" "systemd-run --quiet --collect --unit=sekivm-image bash $_dir/provision.sh" 20) || echo "systemd-run: $_e"
@@ -525,13 +529,14 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   sandbox.work trusted.work work.owner escape.suid-in-work work.remount escape.mknod escape.work-mount work.git work.nested-root-files \
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
-zones_rows restarts "$ALLOW" 3600 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
-  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.layer.compose container.layer.compose.own container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker container.compose \
+zones_rows restarts "$ALLOW $TRUSTED_ONLY $DENIED" 3600 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
+  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.layer.compose container.layer.compose.own container.build.fails container.build.cancel container.build.devices container.build.hostile container.build container.build.compose container.hostile-git container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker container.compose \
   restart.unconfined restart.no-seccomp restart.no-devices restart.bad-devices restart.frozen restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.pool-full.close-room restart.pool-full.close-given-back \
   restart.root-full restart.root-full.close-in-use restart.root-full.close-room
 
 enter_rows
+sync_rows
 
 # --- rows in files of their own, one line each: . "$HERE/<name>.sh". Both VMs and containers run, and must again after it ---
 # shellcheck source=SCRIPTDIR/kernel.sh
@@ -646,8 +651,10 @@ row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; new 
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
 _n=$(echo $_b | wc -w | tr -d ' ')
+_dp=$(status_json | json_get "s['daemon']['pid']"); _vz=$(vz_pids "$DISKS")
 enter_open
-_r=$(svm down); _c=$?
+{ _r=$(svm down); _c=$?; _now=$(left_now "$_dp" $_b $_vz); }
+down_left_row "$_now" "$_vz"
 _l=$(wait_gone 30 $_b)
 # the daemon, two vfkit, gvproxy and their guards at least: fewer means the process match is broken
 [ $_c = 0 ] && [ -z "$_l" ] && [ "$_n" -ge 7 ]

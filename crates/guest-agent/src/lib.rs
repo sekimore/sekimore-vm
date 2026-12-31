@@ -16,6 +16,7 @@
 
 mod env;
 mod files;
+mod login;
 mod session;
 pub mod sync;
 mod sys;
