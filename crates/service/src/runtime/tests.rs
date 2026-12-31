@@ -270,7 +270,8 @@ impl Host for Fake {
         t: Duration,
         max: usize,
     ) -> Result<(String, i32), String> {
-        assert_eq!(cmd.contains("/bundle"), max > crate::host::EXEC_OUTPUT_MAX);
+        let long = cmd.contains("/bundle") || cmd.contains("X GET") && cmd.contains("/v1/records/");
+        assert_eq!(long, max > crate::host::EXEC_OUTPUT_MAX, "{cmd}");
         self.exec(vm, cmd, t)
     }
     /// The agent in the zone VM, for one request.
@@ -312,7 +313,17 @@ impl Host for Fake {
             let (code, body) = w.bundles[zone].clone();
             return Ok((format!("{code}\n{body}"), 0));
         }
-        if cmd.contains("http://localhost/v1/upstream-proxy ") {
+        if let Some(at) = cmd.find("'http://localhost/v1/records/") {
+            assert_eq!(vm, "gw");
+            let url = cmd[at + 1..].split('\'').next().unwrap().to_string();
+            w.calls.push(format!("records {url}"));
+            let after: u64 = url
+                .split_once("after=")
+                .map_or(0, |(_, a)| a.split('&').next().unwrap().parse().unwrap());
+            let page = serde_json::json!({"records": [{"seq": after + 1}], "next": after + 1});
+            return Ok((format!("200\n{page}"), 0));
+        }
+        if cmd.contains("'http://localhost/v1/upstream-proxy'") {
             let code = if w.knows_proxy { 200 } else { 404 };
             return Ok((format!("{code}\n{{}}"), 0));
         }
@@ -1420,4 +1431,83 @@ fn the_file_leaves_the_proxy_to_the_host_if_the_gateway_knows_of_one() {
         };
         assert!(file.contains(end), "{file}");
     }
+}
+
+/// A client pages the gateway's records through the daemon: the query reaches the gateway as it
+/// was asked, and one that is more than a query never reaches the gw VM.
+#[test]
+fn a_page_of_the_gateways_records_goes_with_its_query() {
+    let f = Fake::new(|_| {});
+    let s = Service::new(f.clone(), fast());
+    s.up().unwrap();
+    let call = |method: &str, path: &str| {
+        let body = serde_json::json!({"method": method, "path": path}).to_string();
+        let (code, body) =
+            crate::handlers::route(&s, "POST", "/v1/vms/gw/gateway", body.as_bytes());
+        (
+            code,
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        )
+    };
+    let records = |f: &Fake| -> Vec<String> {
+        let w = f.w();
+        w.calls
+            .iter()
+            .filter(|c| c.starts_with("records "))
+            .cloned()
+            .collect()
+    };
+    let (code, page) = call("GET", "/v1/records/tenant/sandbox/dns?after=41&limit=2");
+    assert_eq!(code, 200, "{page}");
+    assert_eq!(page["code"], 200);
+    assert_eq!(page["body"]["records"][0]["seq"], 42);
+    assert_eq!(page["body"]["next"], 42);
+    assert_eq!(
+        records(&f),
+        ["records http://localhost/v1/records/tenant/sandbox/dns?after=41&limit=2"]
+    );
+    // without a query as before
+    assert_eq!(
+        call("GET", "/v1/records/tenant/sandbox/dns").1["body"]["next"],
+        1
+    );
+    f.w().calls.clear();
+    for (method, path) in [
+        ("GET", "/v1/records/a/b?after=1;id"),
+        ("GET", "/v1/records/a/b?after=$(id)"),
+        ("GET", "/v1/records/a/b?after=`id`"),
+        ("GET", "/v1/records/a/b?after=1'&limit=2"),
+        ("GET", "/v1/records/a/b?after=1 &limit=2"),
+        ("GET", "/v1/records/a/b?after=1\r\nX-A: b"),
+        ("GET", "/v1/records/a/b?after=%0d%0a"),
+        ("GET", "/v1/records/a/b?after=1&&limit=2"),
+        ("GET", "/v1/records/a/b?after=1#x"),
+        ("GET", "/v1/records/a/b?"),
+        ("GET", "/v1/records/a/b?after=1?limit=2"),
+        ("PUT", "/v1/tenants/sandbox?after=1"),
+        ("POST", "/v1/requests:check?limit=1"),
+    ] {
+        let (code, e) = call(method, path);
+        assert_eq!(code, 500, "{path:?}");
+        let e = e["error"].as_str().unwrap();
+        assert!(
+            e.starts_with("not a query of the gateway's API"),
+            "{path:?}: {e}"
+        );
+    }
+    let long = format!("/v1/records/a/b?after=1{}", "&limit=1".repeat(40));
+    assert!(call("GET", &long).1["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("not a query"));
+    for path in [
+        "/v1/../x?after=1",
+        "/v1/a b?after=1",
+        "/v2/records/a/b?after=1",
+    ] {
+        let e = call("GET", path).1;
+        assert_eq!(e["error"], "not a request to the gateway's API", "{path:?}");
+    }
+    // nothing of it was sent to the gw VM
+    assert!(f.w().calls.is_empty(), "{:?}", f.w().calls);
 }
