@@ -41,6 +41,8 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 | `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the host's LAN address, the LAN gateway nor a public address over either wire |
 | `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. `run\`, `api\` and `log\` are open to the user only, and `run\` holds only the VMs' sockets |
 | `relay.bad-frames` | no malformed frame on either wire |
+| `console.bound` | (slice 2 too) the zone VM writes on its console without end: its files in `log\` stay under 5 MiB together, the VM answers, the start of its boot stays, and a line it writes afterwards is on the disk within a second; the CPU that reading costs the PC |
+| `down.left` | (slice 2 too) the moment `down` returns, none of the VMs' processes is there any more: openvmm and the worker of each VM, which holds its memory and disk |
 | `down.clean` | after `down` there are no openvmm or daemon processes (the relays run in the daemon), no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | killing the daemon takes openvmm and its workers with it (and the relays, its threads); the next `up` boots from the disks |
 
@@ -160,7 +162,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `sizes.default`, `sizes.default.net` | the same copy marked as new, as the image build leaves it, and without sizes in the settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
 | `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
 | `sizes.both-full` | with the defaults, sandbox and trusted at their memory limits at the same time, then over them: each is stopped by its own limit, the VM as a whole does not run out of memory, sandbox has its network after it |
-| `sizes.again` | `down` and `up` twice more: the same sizes, no note |
+| `sizes.again` | `down` and `up` twice more: the same sizes, no note, and no process of the VMs left as `down` returns |
 | `sizes.shrink` | a smaller disk in the settings: `up` refuses it and starts nothing |
 | `sizes.grow` | larger sizes in the settings are there after the next start, with the files |
 | `files.approve` | each container uses the files of its own gateway in `/opt/sekimore/gateway`: it trusts that certificate alone (in the one file and by the folder), git reads its settings, `sekimore` runs; its root cannot change them, also not after a remount |
@@ -335,6 +337,7 @@ How the runtime differs from Windows:
 | `zone.links`, `*.routes`, `zone.deny.*` | the zone VM has no NIC and reaches neither the Mac's LAN address (a listener this script opens), the LAN gateway nor a public address over either wire. Each destination is first reached from the gw VM (else FAIL, or SKIP for the LAN gateway when no port answers), and each probe first reaches iperf3 on the gw VM's wire address |
 | `*.vsock.scan`, `host.run-dir` | a guest can connect to no host vsock port but the wires'. The home, `api/`, `run/`, `net/`, `log/`, `exe/` and the disks' folder are mode 700 and the user's; `run/` and `net/` hold only the VMs' sockets and the NAT's files |
 | `relay.bad-frames`, `relay.counters` | no malformed frame on either wire; the counters (INFO) |
+| `down.left` | (slice 2 too) the moment `down` returns, none of the VMs' processes is there any more: guards, vfkit, gvproxy, and Apple's process of each VM |
 | `down.clean` | after `down` there are no daemon, guard, vfkit or gvproxy processes, no sockets, and the disks are kept; a second `up` works |
 | `daemon.crash` | SIGKILL to the daemon alone takes the guards, vfkit and gvproxy with it; the next `up` boots from the disks |
 | `disk.lock` | SIGKILL to the daemon and `up` at once, while the old vfkit still runs: never two vfkit on one disk; both VMs come back with a writable root and no disk errors |

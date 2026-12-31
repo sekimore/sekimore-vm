@@ -24,6 +24,14 @@ function Tail([string]$path, [int]$n = 3) {
   if (Test-Path $path) { return ((Get-Content -Tail $n $path) -join ' | ') }
   return ''
 }
+# the last lines of a VM's console; past its first MiB they are in -new. The VM chooses what is in
+# them, so printable ASCII only (an escape would act on the terminal)
+function Con-Tail([string]$vm, [int]$n = 3) {
+  $p = Join-Path $VmHome "log\$vm-com1.log"; $new = Join-Path $VmHome "log\$vm-com1-new.log"
+  if ((Test-Path $new) -and (Get-Item $new).Length -gt 0) { $p = $new }
+  $t = (Tail $p $n) -replace '[^\x20-\x7e]', ''
+  return $t.Substring([Math]::Max(0, $t.Length - 600))
+}
 function Download([string]$url, [string]$out) {
   if (Test-Path $out) { return }
   Note "downloading $url"
@@ -77,6 +85,21 @@ function Wait-Gone([int[]]$ids, [int]$secs) {
     Start-Sleep -Milliseconds 500
   } while ((Get-Date) -lt $end)
   return $left
+}
+# Left-Now: which of these processes are there at this moment, but the daemon, which ends right after
+# its answer. For the moment `down` returns: Wait-Gone would hide what `down` did not wait for
+function Left-Now([int[]]$ids, [int]$daemon) {
+  return @($ids | Where-Object { $_ -ne $daemon } | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } |
+      ForEach-Object { "$($_.ProcessName) $($_.Id) ($([int]($_.WorkingSet64 / 1MB)) MiB)" })
+}
+function Daemon-Pid {
+  $st = Get-Status
+  if ($st -and $st.PSObject.Properties['daemon'] -and $st.daemon) { return [int]$st.daemon.pid }
+  return 0
+}
+# Down-Left-Row: right after `down`; $count is how many openvmm processes there were (two a VM)
+function Down-Left-Row([string[]]$leftNow, [int]$count) {
+  Row 'down.left' $(if ($leftNow.Count -eq 0 -and $count -ge 4) { 'PASS' } else { 'FAIL' }) "the moment down returns, of $count processes of the VMs (openvmm and its worker each) still there: $(if ($leftNow) { $leftNow -join ', ' } else { 'none' })"
 }
 # Cpu-Snap: CPU seconds (user + kernel) of this run's processes by role: openvmm-gw, openvmm-zone
 # (the VM processes from status and their workers), openvmm-other, daemon (the relays are its threads)

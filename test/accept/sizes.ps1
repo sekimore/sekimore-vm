@@ -185,8 +185,11 @@ try {
   # two more starts: the same sizes, no note. A failed one is told, and the next is made all the same
   $same = $true; $now = ''; $each = @()
   foreach ($i in 1..$SzRounds) {
-    $null = Svm @('down'); $r = Sz-Up; $st = Get-Status; $now = 'none'; $why = @()
-    if ($st -and $st.PSObject.Properties['sizes']) { $now = Sz-Parts $st.sizes; $why = @(@(Sz-Bad $st.sizes (Sz-Is)) + @(Sz-Notes $st) | Where-Object { $_ }) }
+    $ids = @(Ours | ForEach-Object { [int]$_.ProcessId }); $dp = Daemon-Pid
+    $null = Svm @('down'); $leftNow = @(Left-Now $ids $dp)
+    $r = Sz-Up; $st = Get-Status; $now = 'none'; $why = @()
+    if ($leftNow.Count) { $why += "still there as down returned: $($leftNow -join ', ')" }
+    if ($st -and $st.PSObject.Properties['sizes']) { $now = Sz-Parts $st.sizes; $why += @(@(Sz-Bad $st.sizes (Sz-Is)) + @(Sz-Notes $st) | Where-Object { $_ }) }
     $ok = $r.Code -eq 0 -and $now -eq $got -and $why.Count -eq 0
     if (-not $ok) { $same = $false }
     $each += "round $i`: $(if ($ok) { $r.Round } else { "$($r.Said); sizes $now; $($why -join ' | ')" })"

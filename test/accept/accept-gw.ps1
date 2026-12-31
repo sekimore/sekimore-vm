@@ -82,6 +82,7 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 
 . (Join-Path $PSScriptRoot 'lib.ps1')
 . (Join-Path $PSScriptRoot 'boot.ps1')
+. (Join-Path $PSScriptRoot 'console.ps1')
 . (Join-Path $PSScriptRoot 'records.ps1')
 . (Join-Path $PSScriptRoot 'enter.ps1')
 # addresses of this machine's network, once a row uses them. A list that is added to, never assigned:
@@ -384,7 +385,7 @@ try {
     if ($s -and $s.state -eq 'running' -and $s.ctl) { Row "$($vm.Name).start" 'PASS' "running (pid $($s.pid)), control channel answers; up took ${upSecs}s"; $up++ }
     else {
       $why = if ($s) { "$($s.state) $(if ($s.PSObject.Properties['error']) { $s.error })" } else { 'no status' }
-      Row "$($vm.Name).start" 'FAIL' "$why; up: $($r.Out); serial: $(Tail (Join-Path $VmHome "log\$($vm.Name)-com1.log"))"
+      Row "$($vm.Name).start" 'FAIL' "$why; up: $($r.Out); serial: $(Con-Tail $vm.Name)"
     }
   }
   if ($up -lt 2) { Die 'the VMs did not both come up' }
@@ -598,6 +599,7 @@ try {
     'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.pool-full.close-room', 'restart.pool-full.close-given-back',
     'restart.root-full', 'restart.root-full.close-in-use', 'restart.root-full.close-room') 3600
 
+  Console-Rows
   Boot-Rows
   Enter-Rows
 
@@ -711,8 +713,9 @@ try {
 
   # --- down ------------------------------------------------------------------------------------------------
   Enter-Open
-  $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
-  $r = Svm @('down')
+  $before = @(Ours | ForEach-Object { [int]$_.ProcessId }); $dp = Daemon-Pid
+  $r = Svm @('down'); $leftNow = @(Left-Now $before $dp)
+  Down-Left-Row $leftNow ($before.Count - 1)
   $left = @(Wait-Gone $before 30)
   Enter-Closed $r.Out
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
@@ -728,7 +731,7 @@ try {
   # after the last `down`: it has [vm], which an older build in a later run cannot read
   Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Work 'approve\settings.toml')
   foreach ($vm in $Vms) {
-    foreach ($f in @("$($vm.Name)-com1.log", "$($vm.Name)-openvmm.err")) {
+    foreach ($f in @("$($vm.Name)-com1.log", "$($vm.Name)-com1-old.log", "$($vm.Name)-com1-new.log", "$($vm.Name)-openvmm.err")) {
       Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f)
     }
   }
