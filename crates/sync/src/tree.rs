@@ -102,7 +102,8 @@ pub struct Staged {
 /// One that did not get its name. It is not removed by itself: as long as the note says that it was
 /// about to get there, its absence would mean that it did.
 struct Unnamed {
-    dir: Arc<Dir>,
+    /// By its path: there may be more of them than a process has open files.
+    dir: String,
     tmp: String,
 }
 
@@ -110,7 +111,7 @@ impl Staged {
     fn unnamed(mut self) -> Unnamed {
         self.file = None;
         Unnamed {
-            dir: self.dir.clone(),
+            dir: split(&self.path).0.to_owned(),
             tmp: std::mem::take(&mut self.tmp),
         }
     }
@@ -157,6 +158,8 @@ pub struct Tree {
     /// Received files that did not get their name.
     failed: Vec<Unnamed>,
     unsynced: HashMap<String, Arc<Dir>>,
+    /// How it went with those that were not left for the end of the batch.
+    synced: io::Result<()>,
 }
 
 fn unique() -> String {
@@ -209,6 +212,7 @@ impl Tree {
             parent: None,
             failed: Vec::new(),
             unsynced: HashMap::new(),
+            synced: Ok(()),
         })
     }
 
@@ -268,11 +272,26 @@ impl Tree {
     /// (it may be moved or removed before the next batch).
     pub fn flush_dirs(&mut self) -> io::Result<()> {
         self.parent = None;
-        let mut r = Ok(());
+        self.sync_open();
+        std::mem::replace(&mut self.synced, Ok(()))
+    }
+
+    fn sync_open(&mut self) {
         for (_, d) in self.unsynced.drain() {
-            r = r.and(d.sync());
+            let r = d.sync();
+            if self.synced.is_ok() {
+                self.synced = r;
+            }
         }
-        r
+    }
+
+    /// To be made durable by the next [`Tree::flush_dirs`]. A batch can have any number of
+    /// directories, and a process only so many open files (256 on macOS).
+    fn sync_later(&mut self, path: &str, dir: Arc<Dir>) {
+        if self.unsynced.len() >= OPEN_DIRS && !self.unsynced.contains_key(path) {
+            self.sync_open();
+        }
+        self.unsynced.insert(path.to_owned(), dir);
     }
 
     // ---- reading
@@ -843,9 +862,12 @@ impl Tree {
     /// Removes the received files that did not get their name: once that is noted, where
     /// [`Tree::placed`] is used. Without this they stay, also when the process ends.
     pub fn clear_failed(&mut self) {
-        self.failed
-            .drain(..)
-            .for_each(|s| drop(s.dir.remove_file(&s.tmp)));
+        for s in std::mem::take(&mut self.failed) {
+            // in a directory that was moved the next scan finds it
+            if let Ok(d) = self.walk(&s.dir, false) {
+                let _ = d.remove_file(&s.tmp);
+            }
+        }
     }
 
     /// Whether a file got its name before the process ended: then its temporary name is gone, or
@@ -874,11 +896,11 @@ impl Tree {
                     let name = split(path).1;
                     if matches!(dir.stat(name), Ok(None)) && dir.rename_new(n, &dir, name).is_ok() {
                         self.touched(path);
-                        self.unsynced.insert(split(path).0.to_owned(), dir);
+                        self.sync_later(split(path).0, dir);
                         return true;
                     }
                     self.failed.push(Unnamed {
-                        dir,
+                        dir: split(path).0.to_owned(),
                         tmp: n.to_owned(),
                     });
                     return false;
@@ -947,8 +969,7 @@ impl Tree {
                     .insert(s.path.clone(), Hashed { meta: m, sha, late });
             }
         }
-        self.unsynced
-            .insert(split(&s.path).0.to_owned(), s.dir.clone());
+        self.sync_later(split(&s.path).0, s.dir.clone());
         Ok(())
     }
 
@@ -979,7 +1000,7 @@ impl Tree {
         let fits = self.history.room(path, was.size, keep)?;
         let old = self.set_aside(&dir, split(path).1, &was)?;
         let _ = self.history.take(&dir, &old, path, keep.by, fits);
-        self.unsynced.insert(split(path).0.to_owned(), dir);
+        self.sync_later(split(path).0, dir);
         Ok(())
     }
 
@@ -1010,7 +1031,7 @@ impl Tree {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 r => {
                     r?;
-                    self.unsynced.insert(parent.to_owned(), dir);
+                    self.sync_later(parent, dir);
                     return Ok(if parent.is_empty() {
                         new
                     } else {
@@ -1027,7 +1048,7 @@ impl Tree {
         self.parent = None;
         self.walk(path, true)?;
         let dir = self.parent(path, false)?;
-        self.unsynced.insert(split(path).0.to_owned(), dir);
+        self.sync_later(split(path).0, dir);
         Ok(())
     }
 
@@ -1066,7 +1087,7 @@ impl Tree {
             drop(d);
             done = gone(dir.remove_dir(name))?;
         }
-        self.unsynced.insert(split(path).0.to_owned(), dir);
+        self.sync_later(split(path).0, dir);
         Ok(done)
     }
 }

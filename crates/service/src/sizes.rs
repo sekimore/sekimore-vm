@@ -102,7 +102,7 @@ pub struct Asked {
 }
 
 /// `16G`, `512M`, also with `iB`: in MiB.
-fn parse_size(key: &str, s: &str) -> Result<u64, String> {
+pub fn parse_size(key: &str, s: &str) -> Result<u64, String> {
     let t = s.trim();
     let t = t.strip_suffix("iB").unwrap_or(t);
     let (n, unit) = if let Some(n) = t.strip_suffix('G') {
