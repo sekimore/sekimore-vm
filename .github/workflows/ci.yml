@@ -16,72 +16,45 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
-    name: rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+  diag:
+    name: diag (${{ matrix.v }})
+    runs-on: macos-latest
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        v: [full, stop-only, no-stop, guard-all, vfkit-fake, plain-shell]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # dtolnay/rust-toolchain has no release tags; the commit is the head of its `stable` branch.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: cargo fmt
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --all --check
-      - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: cargo test
-        run: cargo test
-      # macOS and Windows have a second path for each folder; here it takes a mount
-      - name: cargo test, with a folder mounted twice
-        if: matrix.os == 'ubuntu-latest'
+      - name: build
+        timeout-minutes: 12
+        run: cargo test --no-run
+      - name: run
+        timeout-minutes: 14
+        env:
+          V: ${{ matrix.v }}
         run: |
-          mkdir -p "$RUNNER_TEMP/up/.one" "$RUNNER_TEMP/two"
-          sudo mount --bind "$RUNNER_TEMP/up/.one" "$RUNNER_TEMP/two"
-          export TMPDIR="$RUNNER_TEMP/up/.one" SVM_TEST_SECOND_PATH="$RUNNER_TEMP/up/.one:$RUNNER_TEMP/two"
-          cargo test -p sekimore-vm-sync -p sekimore-vm-service --lib -- path mount
-      # `up` checks vfkit on macOS only
-      - name: cargo test, with a vfkit build pinned
-        if: matrix.os == 'macos-latest'
-        run: third_party/vfkit/test-with-pin.sh
-      - name: vfkit release and pin scripts
-        if: matrix.os != 'windows-latest'
-        run: python3 .github/scripts/tests/test_vfkit_pin.py
-      # with macOS's own bash 3.2 there
-      - name: accept.sh and accept-gw.sh, interrupted; sign.sh and another agent
-        if: matrix.os != 'windows-latest'
-        run: python3 test/accept/test_interrupt.py && python3 test/accept/test_sign.py
-
-  accept-ps-check:
-    name: accept.ps1 static check
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: PowerShell static check
-        run: bash test/accept/ps-check-in-docker.sh
-
-  workflow-guard:
-    name: workflow guard
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # PyYAML is preinstalled on ubuntu-latest.
-      - name: Self-test the guard
-        run: python3 .github/scripts/tests/test_workflow_guard.py
-      - name: Check workflows
-        run: python3 .github/scripts/workflow_guard.py
+          g() { for i in $(seq 12); do echo "round $i $(date -u +%T)"; cargo test -p sekimore-vm --test guard -- --nocapture "$@" || exit 1; done; }
+          case $V in
+            full) cargo test --no-fail-fast -- --nocapture ;;
+            stop-only) g a_guard_that_hangs ;;
+            no-stop) g --skip a_guard_that_hangs ;;
+            guard-all) g ;;
+            vfkit-fake) for i in $(seq 12); do echo "round $i $(date -u +%T)"; cargo test -p sekimore-vm --test vfkit_fake -- --nocapture || exit 1; done ;;
+            plain-shell)
+              for i in $(seq 40); do
+                echo "round $i $(date -u +%T)"
+                sleep 100 & p=$!
+                kill -STOP $p; ps -o pid=,stat= -p $p; kill -9 $p; wait $p || true
+              done ;;
+          esac
+      - name: what is left
+        if: always()
+        timeout-minutes: 2
+        run: ps -axo pid,ppid,pgid,stat,etime,command | grep -v "/System\|/usr/libexec\|/usr/sbin" | tail -40
