@@ -42,6 +42,9 @@ CMD cat /x
 E
   ck "a build with buildx" "$(d build -q -t t /tmp/b >/dev/null; d run --rm t)" built
   ck "compose" "$(d compose -f /tmp/b/compose.yaml run --rm s | tail -n 1)" built
+  # --pull: buildx asks Docker Hub for a token, by the image's authorities or, where it has none, the layer's
+  ck "a build asks the registry itself" "$(d build --pull -q -t p /tmp/b 2>&1 | grep -c '^sha256:')" 1
+  ck "and compose" "$(d compose -f /tmp/b/compose.yaml build --pull -q >/dev/null 2>&1; echo $?)" 0
   ck "compose is the pinned one" "$(d compose version --short)" "$(r awk '$1 == "docker-compose" { print $2 }' /opt/sekimore/VERSIONS)"
   ck "and buildx" "$(d buildx version | cut -d' ' -f2)" "v$(r awk '$1 == "docker-buildx" { print $2 }' /opt/sekimore/VERSIONS)"
   # shellcheck disable=SC2016 # for the shell in the container
