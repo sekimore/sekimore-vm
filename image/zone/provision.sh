@@ -25,7 +25,8 @@
 #   - no device of this VM: a container's cgroup may open the standard ones only (raw.lxc), whatever node
 #     gets into its root or a mount; without that limit it does not start (wire-ct.sh)
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
-# port and runs what the host asks for in the containers.
+# port and runs what the host asks for in the containers. It starts the guest's half of the folder
+# sync (sync.sh, its source in sync/).
 # Disk: the pools and /work are loop files whose sizes, with a reserve for the VM, fit on the disk
 # (disk-room.sh). So none of them can take the space of another, or the VM's. A container that filled
 # its pool may not start again (Incus writes there at each start): pool-spare.sh lends it the rest.
@@ -164,6 +165,7 @@ TMPDIR=/var/tmp mmdebstrap --variant=minbase \
   --customize-hook='mkdir -p "$1/etc/docker" && echo "{\"default-address-pools\": [{\"base\": \"172.29.0.0/16\", \"size\": 24}], \"bip\": \"172.30.0.1/24\"}" > "$1/etc/docker/daemon.json"' \
   --customize-hook='mkdir -p "$1/usr/libexec/docker/cli-plugins" && cp '"$plugins"'/docker-buildx '"$plugins"'/docker-compose "$1/usr/libexec/docker/cli-plugins/" && cp -r '"$plugins"'/doc/. "$1/usr/share/doc/"' \
   --customize-hook='rm -f "$1/etc/resolv.conf" "$1/etc/hostname"' \
+  --customize-hook='mkdir -p "$1/opt/sekimore/libexec" && ln -s /usr/bin/busybox "$1/opt/sekimore/libexec/busybox"' \
   --customize-hook="install -D -m 0755 '$img/gateway-env' \"\$1/etc/systemd/system-environment-generators/50-sekimore-gateway\"" \
   --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; mkdir -p "$1/etc/systemd/system-generators"; ln -s /dev/null "$1/etc/systemd/system-generators/systemd-ssh-generator"; ln -s /dev/null "$1/etc/tmpfiles.d/systemd-nologin.conf"; rm -f "$1"/etc/ssh/ssh_host_*' \
   --customize-hook='for n in trixie trixie-security trixie-updates; do chroot "$1" apt-cache policy | grep -q ",n=$n," || { echo "no $n among the package sources"; exit 1; }; done' \
@@ -279,17 +281,19 @@ cat > /usr/local/lib/sekivm/gateway-in.sh <<'EOF'
 # certificate is trusted (ca.sh of the app layer, which also takes the one before out), git reads
 # its settings, and sekimore is a command. The guest agent runs it after each new set, ct-start.sh for
 # a container that was made since. Nothing to do for one that is stopped.
-# It runs programs of the container, as the container's root: whoever calls it sets it a time.
+# It runs programs of the container, as the container's root: whoever calls it sets it a time, and
+# keeps little of what it says.
 c=$1
 is=$(timeout 20 incus list "^$c\$" -c s -f csv </dev/null 2>/dev/null) || { echo "Incus does not say whether it runs"; exit 1; }
 case $is in RUNNING) ;; STOPPED) exit 0 ;; *) echo "it is ${is:-not there}"; exit 1 ;; esac
-if incus config device get "$c" app source </dev/null >/dev/null 2>&1; then sh='/opt/sekimore/libexec/busybox sh'; else sh=sh; fi
+# our own image has a busybox at the layer's place too (for ssh): this alone tells the two apart
+if incus config device get "$c" app source </dev/null >/dev/null 2>&1; then layer=1 sh='/opt/sekimore/libexec/busybox sh'; else layer='' sh=sh; fi
 # shellcheck disable=SC2016 # expanded in the container
 in='
 g=/opt/sekimore/gateway to=/usr/local/bin/sekimore
 bb=/opt/sekimore/libexec/busybox; [ -x $bb ] || bb=busybox
 # its start makes /run new, and in one with the app layer trusts the certificate too
-if [ $bb = busybox ]; then systemctl is-system-running --wait >/dev/null 2>&1
+if [ -z "$2" ]; then systemctl is-system-running --wait >/dev/null 2>&1
 else n=0; until [ -e /run/sekimore/ca.crt ] || [ $n -ge 30 ]; do n=$((n + 1)); $bb sleep 1; done; fi
 r=0
 $bb sh -c "$1" ca.sh || { echo "the certificates it trusts are not as they should be"; r=1; }
@@ -311,10 +315,10 @@ else
   fi
 fi || { echo "$to is not the program of the gateway"; r=1; }
 # services that start from now on get the variables of today (env, by a generator of the image)
-[ $bb != busybox ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }
+[ -n "$2" ] || systemctl daemon-reload || { echo "systemd does not read its variables again"; r=1; }
 exit $r'
 # shellcheck disable=SC2086 # $sh is one word or two
-exec incus exec "$c" --cwd / -- $sh -c "$in" gateway-in "$(cat /opt/sekimore/ca.sh)" </dev/null 2>&1
+exec incus exec "$c" --cwd / -- $sh -c "$in" gateway-in "$(cat /opt/sekimore/ca.sh)" "$layer" </dev/null 2>&1
 EOF
 chmod 0755 /usr/local/lib/sekivm/gateway-in.sh
 
@@ -487,7 +491,8 @@ while [ $i -lt 50 ]; do
   case $aa in "incus-$1_<"*"(enforce)") [ "$sc" = 2 ] && { dev=$(/usr/local/lib/sekivm/no-device.sh "$pid"); d=$?; [ $d != 0 ] || exit 0; [ $d != 2 ] || break; } ;; esac
   sleep 0.2; i=$((i + 1))
 done
-echo "$1 is not confined, stopping it: AppArmor '${aa:-none}', seccomp mode '${sc:-none}', devices '${dev:-limited}'" >&2
+# the names of its profile and its cgroup can be the container's
+echo "$1 is not confined, stopping it: AppArmor '${aa:-none}', seccomp mode '${sc:-none}', devices '${dev:-limited}'" | LC_ALL=C tr -c '\n -~' ' ' >&2
 incus stop -f "$1" </dev/null
 exit 1
 EOF
@@ -586,8 +591,11 @@ c=$1 img=${2:-} new=$1-next
 if [ -n "$built" ]; then img=--empty; fi
 . "/etc/sekivm/ct-$c.env"
 fail() { echo "ERROR: $*" >&2; exit 1; }
+# what programs say can hold names and words of an image or a container, without end: cut while it is
+# read, the rest is let go by, and no control characters
+said() { { head -c 2048; cat > /dev/null; } | LC_ALL=C tr -c '\n -~' ' '; }
 # the reason: Incus's "Error: ..." line, which may come after its progress ("Creating ...")
-quiet() { local o; o=$("$@" </dev/null 2>&1) || fail "$({ echo "$o" | grep -m 1 '^Error' || echo "$o" | grep -m 1 .; } | cut -c1-300)"; }
+quiet() { local o; o=$("$@" </dev/null 2>&1 | said; exit "${PIPESTATUS[0]}") || fail "$({ grep -m 1 '^Error' <<<"$o" || grep -m 1 '[^ ]' <<<"$o"; } | cut -c1-300)"; }
 mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock -n 9 || fail "$c is being made or started already"
 [ -z "$policy" ] || new=$c-policy
@@ -695,7 +703,10 @@ cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
 set -u
 c=$1 say=
 fail() { echo "ERROR: $*" >&2; exit 1; }
-run() { local o; o=$("$@" </dev/null 2>&1) || { say=$(echo "$o" | grep -m 1 . | cut -c1-300); return 1; }; }
+# what programs say can be the container's words, without end: cut while it is read, the rest is let
+# go by, and no control characters
+said() { { head -c 2048; cat > /dev/null; } | LC_ALL=C tr -c '\n -~' ' '; }
+run() { local o r; o=$("$@" </dev/null 2>&1 | said; exit "${PIPESTATUS[0]}") || { r=$?; say=$(grep -m 1 '[^ ]' <<<"$o" | cut -c1-300); return $r; }; }
 has() { grep -qx "$1" <<<"$all"; }
 look() { all=$(incus list -c n -f csv </dev/null) || fail "Incus does not answer"; }
 running() { [ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ]; }
@@ -718,7 +729,7 @@ homes() {
     while IFS= read -r -d '' f; do
       n=${f##*/}; { [ ! -e "$to/$n" ] && [ ! -L "$to/$n" ]; } || continue
       { t=$(mktemp -d "$to/.sekivm-new.XXXXXXXX" 2>&1) || { say=$t t=; false; }; } && run cp -a --reflink=auto "$f" "$t/new" && run find "$t/new" '(' -type b -o -type c ')' -delete && run mv -T "$t/new" "$to/$n" \
-        || { r=1; echo "/home/$n of the new $c is left out: $say" >&2; }
+        || { r=1; echo "/home/$n of the new $c is left out: $say" | said >&2; }
       [ -z "$t" ] || rm -rf "${t:?}"
     done < <(find "$from" -mindepth 1 -maxdepth 1 -print0)
   fi
@@ -739,7 +750,10 @@ up() {
 # until the host hands them over
 files_in() {
   [ -L "/run/sekivm/gateway/$c/.now" ] || return 0
-  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || echo "$c runs, but not with its gateway's files: ${say:-not done after 90 s}" >&2
+  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || {
+    case $? in 124 | 137) say="not done after 90 s" ;; esac
+    echo "$c runs, but not with its gateway's files: ${say:-no reason given}" >&2
+  }
 }
 next() { has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; }
 # settle: starts <container> and checks it; one on trial that fails gives way to the one before
@@ -970,6 +984,9 @@ EOF
   [ -z "$(ip -o link show type tun)" ] || fail "a TAP in the VM after $name stopped: $(ip -o link show type tun | head -n 1)"
   checks="$checks $name: eth0 $a$m, /work nosuid,nodev, vsock refused, dockerd up;"
 done
+
+# the guest's half of the folder sync; it needs the compiler, which the guest agent's part removes
+bash "$(dirname "$0")/sync.sh" || fail "building the folder sync"
 
 # the guest agent, from the next boot on; the compiler was for it alone
 agent=$(dirname "$0")/agent.sh

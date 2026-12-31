@@ -84,6 +84,7 @@ Start-Transcript -Path (Join-Path $ResDir 'run.log') | Out-Null
 . (Join-Path $PSScriptRoot 'boot.ps1')
 . (Join-Path $PSScriptRoot 'records.ps1')
 . (Join-Path $PSScriptRoot 'enter.ps1')
+. (Join-Path $PSScriptRoot 'sync.ps1')
 # addresses of this machine's network, once a row uses them. A list that is added to, never assigned:
 # a rows file has its own scope
 $Masks = New-Object System.Collections.ArrayList
@@ -232,8 +233,9 @@ try {
   # --- the runtime's environment -----------------------------------------------------------------
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
-  # the images' sizes, not those this computer would give
-  $env:SEKIMORE_VM_CONFIG = Join-Path $Here 'small.toml'
+  # the images' sizes, not those this computer would give. A copy: sync.ps1 has the CLI write a folder in it
+  $env:SEKIMORE_VM_CONFIG = Join-Path $Work 'settings.toml'
+  Copy-Item -Force (Join-Path $Here 'small.toml') $env:SEKIMORE_VM_CONFIG
   $env:SEKIMORE_VM_FIRMWARE = $Firmware
   $env:SEKIMORE_VM_OPENVMM = $OpenVmm
   Native $SekimoreVm @('down') | Out-Null   # a daemon left by an earlier run
@@ -249,7 +251,7 @@ try {
     # the guest provisioning (the forwarder units the image builds on) and the image stage
     $recipe = (Sha256-Hex (Lf-Bytes (Join-Path $Spike 'guest\provision.sh'))) + ' ' + (Sha256-Hex (Lf-Bytes (Join-Path $Repo $vm.Image))) + " $($vm.Wires) mtu $WireMtu"
     if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256) $(Sha256-Hex (Lf-Bytes (Join-Path $Repo 'image\gw\boot.sh')))" }
-    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk)" }
+    if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk) $(Sync-Hash)" }
     $recipe += " $(Agent-Hash)"
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
@@ -309,6 +311,7 @@ try {
               if (-not $e) { $e = Push-File $sock (Join-Path $Repo 'image\gw\boot.sh') '/opt/sekivm/image/boot.sh' '0755' }
             }
             if (-not $e) { $e = Push-Agent $sock }
+            if (-not $e -and $n -eq 'zone') { $e = Push-Sync $sock }
             $s = if (-not $e) { Exec-Guest $sock 'systemd-run --quiet --collect --unit=sekivm-image bash /opt/sekivm/image/provision.sh' 20 } else { $null }
             if ($e -or $s.Code -ne 0) { Row "$n.image" 'FAIL' "could not start the image stage: $e $(if ($s) { $s.Out })"; $failed = $n; break }
           } else {
@@ -593,13 +596,14 @@ try {
     'sandbox.work', 'trusted.work', 'work.owner', 'escape.suid-in-work', 'work.remount', 'escape.mknod', 'escape.work-mount', 'work.git', 'work.nested-root-files',
     'escape.pids', 'escape.hog', 'vm.memory', 'sandbox.apt-sources', 'trusted.apt-sources',
     'escape.disk-full', 'escape.disk-full.subvolume', 'work.full', 'vm.reserve', 'work.grow', 'work.grow.interrupted', 'vm.disk') 2400
-  Zones-Rows 'restarts' "$AllowHost $TrustedOnlyHost $DeniedHost" @('work.size', 'restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.reboot', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec', 'container.new', 'container.back', 'container.layer', 'container.layer.link', 'container.layer.compose', 'container.layer.compose.own', 'container.build.fails', 'container.build.cancel', 'container.build.devices', 'container.build.hostile', 'container.build', 'container.build.compose', 'container.cut', 'container.home-blocked', 'container.devices', 'container.setuid', 'escape.devices', 'escape.devices.console', 'escape.devices.both', 'escape.devices.docker', 'container.docker', 'container.compose',
+  Zones-Rows 'restarts' "$AllowHost $TrustedOnlyHost $DeniedHost" @('work.size', 'restart.sandbox', 'restart.sandbox.others', 'restart.forwarder', 'restart.nic-deleted', 'restart.reboot', 'restart.tainted.sandbox', 'restart.tainted.trusted', 'restart.incusd', 'restart.incusd.exec', 'container.new', 'container.back', 'container.layer', 'container.layer.link', 'container.layer.compose', 'container.layer.compose.own', 'container.build.fails', 'container.build.cancel', 'container.build.devices', 'container.build.hostile', 'container.build', 'container.build.compose', 'container.hostile-git', 'container.cut', 'container.home-blocked', 'container.devices', 'container.setuid', 'escape.devices', 'escape.devices.console', 'escape.devices.both', 'escape.devices.docker', 'container.docker', 'container.compose',
     'restart.unconfined', 'restart.no-seccomp', 'restart.no-devices', 'restart.bad-devices', 'restart.frozen', 'restart.no-profile', 'restart.unconfined.forwarder', 'restart.unconfined.boot', 'restart.profile-gone',
     'restart.pool-full', 'restart.pool-full.close-in-use', 'restart.pool-full.close-room', 'restart.pool-full.close-given-back',
     'restart.root-full', 'restart.root-full.close-in-use', 'restart.root-full.close-room') 3600
 
   Boot-Rows
   Enter-Rows
+  Sync-Rows
 
   # --- rows in files of their own: every rows-*.ps1 here, by name; no list, so that two branches with
   # a new file each merge. Both VMs and both containers run, and must again after each file ---
@@ -711,8 +715,9 @@ try {
 
   # --- down ------------------------------------------------------------------------------------------------
   Enter-Open
-  $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
-  $r = Svm @('down')
+  $before = @(Ours | ForEach-Object { [int]$_.ProcessId }); $dp = Daemon-Pid
+  $r = Svm @('down'); $leftNow = @(Left-Now $before $dp)
+  Down-Left-Row $leftNow ($before.Count - 1)
   $left = @(Wait-Gone $before 30)
   Enter-Closed $r.Out
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"
