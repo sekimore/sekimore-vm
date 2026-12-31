@@ -197,7 +197,7 @@ fn rules_then_wait(
     let rules = rules_again(paths, o);
     // the daemon's limits: 20s for the wires, 180s for the containers
     let (st, late) = match call(paths, "POST", path, Duration::from_secs(220)) {
-        Ok(Some(st)) => (st, None),
+        Ok(Some(now)) => (with_told_once(now, &st), None),
         Ok(None) => (st, Some("the daemon went away".to_string())),
         Err(e) => (st, Some(e)),
     };
@@ -213,6 +213,17 @@ fn rules_then_wait(
         );
     }
     (code, st)
+}
+
+/// `now`, with what the answer before it said of a VM's last end: the daemon tells that once.
+fn with_told_once(mut now: Status, before: &Status) -> Status {
+    for v in &mut now.vms {
+        if v.error.is_none() {
+            let b = before.vms.iter().find(|b| b.name == v.name);
+            v.error = b.and_then(|b| b.error.clone());
+        }
+    }
+    now
 }
 
 /// What `up` does unless [`all_run`]; then it only waits.
@@ -342,9 +353,9 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
             return fail("up", e);
         }
     }
-    // the boot waits up to 300s for the control channels, 240s for the sizes; a failed one adds the
-    // shutdown
-    match call(paths, "POST", PATH_UP, Duration::from_secs(660)) {
+    // up to 40s for a VM that is ending; the boot waits up to 300s for the control channels, 240s
+    // for the sizes; a failed one adds the shutdown
+    match call(paths, "POST", PATH_UP, Duration::from_secs(700)) {
         Ok(Some(st)) => {
             let (code, st) = rules_then_wait("up", paths, st, PATH_READY, o);
             if st.not_ready.is_empty() {
