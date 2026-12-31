@@ -661,6 +661,33 @@ check_layer() {
   [ -z "$bad" ]
   row container.layer $? "$S from an image with nothing but one static program: init and docker ($d) are the app layer's (ro, nosuid, nodev), for the image's user, confined; a nested container has its limit, its AppArmor profile, docker exec, and $ALLOWED by the wire; a killed dockerd is started again; it stops in ${st}s; then it is ours again, $T untouched" "not as wanted:$bad"
 }
+# a git in sandbox that ends its words with control characters, and one that never ends them, when
+# ct-start.sh has sandbox take the gateway's files. ct-start.sh gets 200 MiB, so that one that keeps it
+# all fails here and does not take the VM's memory
+check_hostile_git() {
+  tp=$(cpid $T); g=/usr/local/bin/git; bad=
+  # begin <git's script, none for its own>: sandbox stopped and started with that git; what is said, and the exit code
+  begin() {
+    if [ -n "$1" ]; then printf '%s\n' '#!/bin/sh' "$1" | incus exec $S -- sh -c "cat > $g; chmod 0755 $g"; else cx $S rm -f $g </dev/null; fi
+    stop_ct $S
+    timeout 300 systemd-run --quiet --scope -p MemoryMax=200M -p MemorySwapMax=0 /usr/local/lib/sekivm/ct-start.sh $S </dev/null 2>&1 | head -c 65536; r=${PIPESTATUS[0]}
+    echo " exit $r"
+  }
+  [ -L /run/sekivm/gateway/$S/.now ] || bad=" not measured: the gateway's files are not here;"
+  cx $S test ! -e $g </dev/null || bad="$bad not measured: $S has a $g;"
+  if [ -z "$bad" ]; then
+    a=$(begin 'printf "sv-\033[31mred\007\r\302\233sv-end\n"; exit 1'); wait_for 60 reaches $S; ab=$?
+    [[ $a == *"not with its gateway's files: sv-"*sv-end*"$S runs"*" exit 0" ]] && [ $ab = 0 ] || bad="$bad control characters: https $ab, said '$(echo "$a" | tr -c '\n -~' '?')';"
+    [ "$(printf %s "$a" | LC_ALL=C tr -d '\n -~' | wc -c)" = 0 ] || bad="$bad control characters came through: $(printf %s "$a" | od -An -c | one | cut -c1-200);"
+    e=$(begin 'exec yes "sv-$(printf "\033")[31m-without-end"'); wait_for 60 reaches $S; eb=$?
+    [ "${#e}" -lt 1000 ] && [[ $e == *"not with its gateway's files: not done after 90 s"*"$S runs"*" exit 0" ]] && [ $eb = 0 ] || bad="$bad without end: https $eb, ${#e} bytes: '$(echo "$e" | cut -c1-200 | tr -c '\n -~' '?')';"
+  fi
+  o=$(begin ''); wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
+  [ "$o" = "$S runs
+ exit 0" ] && [ $b = 0 ] || bad="$bad with its own git: https $b, said '$o';"
+  [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
+  row container.hostile-git $? "a git in $S that prints control characters, and one that prints without end, as $S starts and takes the gateway's files: ct-start.sh stays under 200 MiB, says so in plain characters ($(echo "$a" | head -n 1)), gives up after 90 s, and $S runs on its wire; with its own git nothing is said (control); $T untouched" "$bad $T init $tp -> $(cpid $T)"
+}
 # ct-start.sh cut off after each of its steps, and two more swaps after that: one that does not work, so
 # the container in use has to come back, and one that does
 check_cut() {
@@ -951,7 +978,7 @@ check_restarts() {
 
 case $MODE in
   checks) check_unpriv; check_wires; check_dind; check_nested; check_vsock; check_confinement; check_kernel; check_isolation; check_sources; check_work; check_limits; check_disk ;;
-  restarts) check_work_size; check_restarts; check_new; check_layer; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root
+  restarts) check_work_size; check_restarts; check_new; check_layer; check_hostile_git; check_cut; check_image_devices; check_devices; check_docker_devices; check_unconfined; check_full restart.pool-full pool; check_full restart.root-full root
     # a new container comes without the rows' helpers, which the rows after these run in it
     o=$(bash "$here/zone.sh" push </dev/null 2>&1); [ "$o" = ok ] || res helpers FAIL "not copied into $S and $T again: $o" ;;
   *) echo "usage: zones-check.sh checks <allowed> <trusted-only> <denied> | restarts <allowed>" >&2; exit 2 ;;
