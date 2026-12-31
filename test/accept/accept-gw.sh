@@ -627,13 +627,15 @@ _d="$_e1 -> $_e2"; [ "$_e1" = "$_e2" ] && _d="the same: $_e2"
 [ $_c = 0 ] && [ "$_rd" = ok ] && ok23 "$_h" && ok23 "$_h2" && [[ $_e2 == *'/24 default via '*'/24 default via '* ]] && [ "$_e1" = "$_e2" ]
 row zones.reboot "$(verdict_of $?)" "down and up: containers $_rd, sandbox $_h, trusted $_h2, ${_s}s after up began; eth0 $_d"
 
-# what a container makes the kernel say stays in the VM: its console is a file here
+# what a container makes the kernel say stays in the VM: its hvc0 is a file here. The zone's kernel does
+# not print on hvc0 when it boots with its disk's own settings: then a program's line there is
+# the control, and of the limit on what the kernel prints only the setting (printk 3) is seen
 _f=$VMHOME/log/zone-com1.log; _n=$(wc -c < "$_f" | tr -d ' ')
 _k=$(zn 'kernel-lines 100' 60); _n1=$(wc -c < "$_f" | tr -d ' ')
-_w=sekivm-crit-$$; zn "kernel-crit $_w" >/dev/null
+_w=sekivm-crit-$$; _o=sekivm-own-$$; _a=$(zn "kernel-crit $_w $_o")
 _j=${_k#journal }; _j=${_j%% *}
-[ "$_n" = "$_n1" ] && [ "${_j:-0}" -ge 100 ] 2>/dev/null && grep -q "$_w" "$_f"
-row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; the zone VM's console file here $_n -> $_n1 bytes; a critical line still gets there: $(grep -c "$_w" "$_f")"
+[ "$_n" = "$_n1" ] && [ "${_j:-0}" -ge 100 ] 2>/dev/null && [ "${_k##* }" = 3 ] && grep -q "$_o" "$_f" && [ -n "$_a" ] && case " $_a " in *" hvc0 "*) grep -q "$_w" "$_f" ;; esac
+row zones.console "$(verdict_of $?)" "100 mounts that fail in sandbox: $_k; the zone VM's console file here $_n -> $_n1 bytes; the kernel prints on: $_a; there of a critical line: $(grep -c "$_w" "$_f") (want 1 only with hvc0), of a program's line (control): $(grep -c "$_o" "$_f")"
 
 # --- down ------------------------------------------------------------------------------------------
 _b=$( { ours; vm_get gw pid; status_json | json_get "s['daemon']['pid']"; } | tr ' ' '\n' | grep . | sort -un | tr '\n' ' ')
