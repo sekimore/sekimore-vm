@@ -147,20 +147,21 @@ pub fn write_response<W: Write>(w: &mut W, code: u16, json: &[u8]) -> io::Result
     w.flush()
 }
 
-/// The client's side: sends one request and reads the status code and body.
-pub fn roundtrip<S: Read + Write>(
+/// Sends one request and reads the head of the answer: the status code, the length it gives for the
+/// body (0 also when it gives none) and what came of the body already.
+pub fn ask<S: Read + Write>(
     s: &mut S,
     method: &str,
     path: &str,
     body: &[u8],
-) -> Result<(u16, Vec<u8>), HttpError> {
-    let mut req = format!(
+) -> Result<(u16, usize, Vec<u8>), HttpError> {
+    let req = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )
-    .into_bytes();
-    req.extend_from_slice(body);
-    s.write_all(&req)?;
+    );
+    // not joined: a body can have a secret, and this would be one more copy
+    s.write_all(req.as_bytes())?;
+    s.write_all(body)?;
     s.flush()?;
     let mut code = 0;
     let mut len = 0;
@@ -177,10 +178,23 @@ pub fn roundtrip<S: Read + Write>(
             Err(e) => Err(HttpError::Malformed(e.to_string())),
         }
     })?;
+    let mut rest = buf;
+    rest.drain(..head);
+    Ok((code, len, rest))
+}
+
+/// The client's side: sends one request and reads the status code and body.
+pub fn roundtrip<S: Read + Write>(
+    s: &mut S,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), HttpError> {
+    let (code, len, rest) = ask(s, method, path, body)?;
     if len > RESPONSE_MAX {
         return Err(HttpError::TooLarge);
     }
-    Ok((code, read_body(s, buf[head..].to_vec(), len)?))
+    Ok((code, read_body(s, rest, len)?))
 }
 
 #[cfg(test)]

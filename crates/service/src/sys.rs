@@ -13,6 +13,41 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
     restrict(dir)
 }
 
+/// No picture of this process is written when it crashes: it can have a person's token. On Unix
+/// neither of the VMs' processes it starts; on Linux no other process of the user reads its memory
+/// then, either. On Windows a report of the crash is without the heap. There a full dump is written
+/// only where an administrator set that up.
+pub fn no_core_dumps() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a struct that lives during the call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: a call with constants. A program that takes the dumps gets none either.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ErrorReporting::{
+            WerSetFlags, WER_FAULT_REPORTING_FLAG_NOHEAP,
+        };
+        // SAFETY: a call with a constant.
+        let r = unsafe { WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP) };
+        if r < 0 {
+            return Err(io::Error::other(format!("WerSetFlags: {r:#x}")));
+        }
+    }
+    Ok(())
+}
+
 /// Drops what was typed on the terminal and not read yet: a question is answered by what is typed
 /// after it. An error when stdin is not a terminal.
 pub fn drop_typed() -> io::Result<()> {
@@ -420,5 +455,32 @@ mod tests {
             assert_eq!(mode, 0o700, "{}", p.display());
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nobody_gets_a_core_dump() {
+        // in a process of its own: the limit does not come back
+        let me = std::env::current_exe().unwrap();
+        let test = "sys::tests::nobody_gets_a_core_dump";
+        if std::env::var_os("SVM_NO_DUMP").is_none() {
+            let r = Command::new(me)
+                .args([test, "--exact"])
+                .env("SVM_NO_DUMP", "1")
+                .output();
+            let r = r.unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stdout));
+            return;
+        }
+        no_core_dumps().unwrap();
+        let mut l = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: a struct that lives during the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut l) }, 0);
+        assert_eq!((l.rlim_cur, l.rlim_max), (0, 0));
+        #[cfg(target_os = "linux")]
+        // SAFETY: a call with constants.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
     }
 }

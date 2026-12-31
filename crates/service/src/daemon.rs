@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sekimore_vm_api::enter::exec_zone;
+use sekimore_vm_api::PATH_LOGIN;
 
 use crate::config::Paths;
 use crate::enter;
@@ -15,7 +16,8 @@ use crate::folders::Folders;
 use crate::handlers::route;
 use crate::host::{Host, RealHost};
 use crate::http::{read_request, roundtrip, write_response, HttpError};
-use crate::runtime::{Service, Timing};
+use crate::runtime::{Api, Service, Timing};
+use crate::secrets::{store, Secrets};
 use crate::signing::Signing;
 use crate::sock::{self, Listener, Stream};
 use crate::sys;
@@ -26,6 +28,7 @@ fn ctx(what: &str, e: impl std::fmt::Display) -> io::Error {
 
 /// Runs the daemon until `down`. Returns an error when it cannot start.
 pub fn run(paths: Paths) -> io::Result<()> {
+    sys::no_core_dumps().map_err(|e| ctx("no core dumps", e))?;
     for d in paths.private_dirs() {
         sys::private_dir(&d).map_err(|e| ctx(&d.display().to_string(), e))?;
     }
@@ -59,10 +62,18 @@ pub fn run(paths: Paths) -> io::Result<()> {
     };
     let folders = Folders::new(paths.clone(), host.zone_opener());
     let signing = Arc::new(Signing::from_env(paths.settings.clone()));
+    let secrets = Arc::new(Secrets::new(
+        store::system(),
+        paths.home.join("secrets.json"),
+    ));
     let svc = Service::new(host, Timing::default())
         .with_folders(folders)
         .with_signing(signing.clone());
-    let svc = Arc::new(svc);
+    let svc = Arc::new(svc.with_secrets(secrets.clone()));
+    {
+        let api: Arc<dyn Api> = svc.clone();
+        std::thread::spawn(move || secrets.run(&api));
+    }
     {
         let svc = svc.clone();
         std::thread::spawn(move || signing.run(&*svc));
@@ -129,6 +140,19 @@ fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) -> bool {
             let zone = exec_zone(&req.path).unwrap_or_default();
             enter::serve(svc, conn, &req.method, zone, &req.body);
             return false;
+        }
+        Ok(req) if req.path == PATH_LOGIN && req.method == "POST" => {
+            let _ = conn.set_write_timeout(Some(Duration::from_secs(10)));
+            let r = match (serde_json::from_slice(&req.body), svc.secrets()) {
+                (Ok(l), Some(s)) => s.login(svc, &l, &mut conn),
+                (Err(e), _) => Err((400, format!("body: {e}"))),
+                (_, None) => Err((500, "no store".into())),
+            };
+            let Err((code, error)) = r else {
+                return false;
+            };
+            let b = serde_json::to_vec(&sekimore_vm_api::ErrorBody { error });
+            (code, b.unwrap_or_default())
         }
         Ok(req) => {
             let r = route(svc, &req.method, &req.path, &req.body);

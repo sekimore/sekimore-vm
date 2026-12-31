@@ -12,6 +12,10 @@
 //!
 //! [git_signing]
 //! key = "SHA256:..."                     # git in the sandbox can sign with this key of your agent
+//!
+//! [forges."ghes.example"]                # not for the gateway: who signs in there (`login`)
+//! oauth_client_id = "..."
+//! scopes = ["repo", "project", "security_events"]
 //! ```
 //!
 //! What else is in it is passed over here: `[projects.<name>.folders]`.
@@ -33,8 +37,18 @@ struct File {
     vm: serde::de::IgnoredAny,
     #[serde(default)]
     projects: std::collections::BTreeMap<String, Project>,
+    #[serde(default, skip_serializing)]
+    forges: std::collections::BTreeMap<String, Forge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_signing: Option<GitSigning>,
+}
+
+/// How the person signs in to a forge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forge {
+    pub oauth_client_id: Option<String>,
+    pub scopes: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -93,6 +107,8 @@ pub struct Settings {
     pub ceiling: Vec<String>,
     /// What a project's trusted zone does not get on this computer.
     removed: std::collections::BTreeMap<String, Vec<String>>,
+    /// By the forge's host.
+    pub forges: std::collections::BTreeMap<String, Forge>,
     /// The fingerprint of the key that git in a sandbox can sign with.
     pub signing_key: Option<String>,
     /// There is a file.
@@ -149,6 +165,7 @@ fn parse(text: &str, there: bool) -> Result<Settings, String> {
             .into_iter()
             .map(|(n, p)| (n, p.trusted.remove))
             .collect(),
+        forges: f.forges,
         signing_key: f.git_signing.map(|g| g.key.0),
         there,
     })
@@ -162,12 +179,19 @@ mod tests {
     fn the_ceiling_and_the_projects_reach_the_gateway() {
         let s = parse(
             "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.add = [\"a.example\"]\n\
-             [projects.shop.folders.work]\nhost = \"~/shop\"\n",
+             [projects.shop.folders.work]\nhost = \"~/shop\"\n\
+             [forges.\"ghes.example\"]\noauth_client_id = \"x\"\n",
             true,
         )
         .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&s.document).unwrap();
         assert_eq!(v["schema"], 1);
+        // the gateway does not know this section and would refuse it
+        assert!(v.get("forges").is_none());
+        assert_eq!(
+            s.forges["ghes.example"].oauth_client_id.as_deref(),
+            Some("x")
+        );
         assert_eq!(s.ceiling, ["gist.example"]);
         assert_eq!(v["ceiling"]["deny_domains"][0], "gist.example");
         assert_eq!(v["projects"]["shop"]["trusted"]["add"][0], "a.example");

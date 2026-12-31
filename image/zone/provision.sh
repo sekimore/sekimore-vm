@@ -15,6 +15,8 @@
 #   - everything a container needs at start is its config, not set at run time: the hooks that make
 #     its wire's eth0 with address and default route (raw.lxc), and /etc/resolv.conf in its root
 #     before its first start, so its dockerd starts with the gateway as DNS
+#   - no device of this VM: a container's cgroup may open the standard ones only (raw.lxc), whatever node
+#     gets into its root or a mount; without that limit it does not start (wire-ct.sh)
 # And the guest agent (agent.sh next to this, with its source in agent/): it takes over the control
 # port and runs what the host asks for in the containers. It starts the guest's half of the folder
 # sync (sync.sh, its source in sync/).
@@ -281,20 +283,55 @@ head -n 1 "/var/lib/incus/security/seccomp/$first" 2>/dev/null | grep -qx 2 || f
 incus stop -f "$first" </dev/null
 for c in $CONTAINERS; do incus config set "${c%%:*}" raw.seccomp="$(cat /var/lib/sekivm/zone-seccomp)" </dev/null || fail "raw.seccomp on ${c%%:*}"; done
 
+# what any process in a container, nested ones too, may open. LXC sets it on the container's cgroup, above
+# what the container can write, before its first process; the hook (wire-ct.sh) refuses the start when it
+# does not hold. A node on a mount without nodev is a real one otherwise. null zero full random urandom;
+# what is the opener's own whatever node names it: tty (its terminal), ptmx and pts (its devpts), net/tun
+# (its network), fuse. Not 5:1: that is this VM's console, and a container's root can make the node (a
+# container's /dev/console is a pts)
+{ echo 'lxc.cgroup2.devices.deny = a'
+  for d in 1:3 1:5 1:7 1:8 1:9 5:0 5:2 '136:*' 10:200 10:229; do echo "lxc.cgroup2.devices.allow = c $d rwm"; done; } > /etc/sekivm/devices.lxc
+cat > /usr/local/lib/sekivm/no-device.sh <<'EOF'
+#!/bin/sh
+# no-device.sh <pid>: succeeds when a process in <pid>'s cgroup may open neither this VM's disk nor the
+# containers' disks nor its memory, although it is root here, which opens them from its own. Otherwise
+# prints why not: exit 1, or 2 when the try did not end. A container's root can freeze its init's cgroup,
+# and what is put there with it: hence the time, and KILL, which a frozen process takes
+opens() { timeout -s KILL 5 sh -c 'exec 3<"$1"' sh "$1" >/dev/null 2>&1; }
+disk=$(findmnt -no SOURCE /); all=$disk
+for f in /var/lib/incus/disks/*.img; do all="$all $(losetup -nO NAME -j "$f" | head -n 1)"; done
+for d in $all; do opens "$d" || { echo "its device limit is not checked: this VM's root does not open $d"; exit 1; }; done
+# a kernel may keep its memory from everybody
+! opens /dev/mem || all="$all /dev/mem"
+cg=$(sed -n 's/^0:://p' "/proc/$1/cgroup" 2>/dev/null)
+[ "${cg:-/}" != / ] || { echo "it has no cgroup of its own"; exit 1; }
+for d in $all; do
+  # shellcheck disable=SC2016 # expanded inside
+  e=$(timeout -s KILL 5 sh -c 'echo 0 > "$1/cgroup.procs" || exit 9; exec 3<"$2"' sh "/sys/fs/cgroup$cg" "$d" 2>&1)
+  case $?,$e in
+    0,*) echo "its cgroup may open this VM's $d: no device limit"; exit 1 ;;
+    137,*) echo "its device limit is not checked: a process in its cgroup does not go on (frozen?)"; exit 2 ;;
+    9,*) echo "its device limit is not checked: $e"; exit 1 ;;
+    *"Operation not permitted"*) ;;
+    *) echo "its device limit is not checked: $e"; exit 1 ;;
+  esac
+done
+EOF
 cat > /usr/local/lib/sekivm/confined.sh <<'EOF'
 #!/bin/sh
 # confined.sh <container> [<pid of its init>]: the second check, after the hook's (wire-ct.sh), of
 # what really runs: stops the container unless its init runs under Incus's
-# AppArmor profile, enforced, and a seccomp filter. Without AppArmor Incus only warns, and AppArmor
-# is all that keeps 32-bit calls and io_uring from AF_VSOCK. Waits for LXC to become the init (10 s).
-i=0
+# AppArmor profile, enforced, a seccomp filter and the device limit. Without AppArmor Incus only warns,
+# and AppArmor is all that keeps 32-bit calls and io_uring from AF_VSOCK. Waits for LXC to become the
+# init (10 s).
+i=0 dev=unknown
 while [ $i -lt 50 ]; do
   pid=${2:-$(incus list "^$1\$" -c p -f csv </dev/null)}
   aa=$(tr -d '\0' 2>/dev/null < "/proc/$pid/attr/current"); sc=$(sed -n 's/^Seccomp:[^0-9]*//p' "/proc/$pid/status" 2>/dev/null)
-  case $aa in "incus-$1_<"*"(enforce)") [ "$sc" = 2 ] && exit 0 ;; esac
+  case $aa in "incus-$1_<"*"(enforce)") [ "$sc" = 2 ] && { dev=$(/usr/local/lib/sekivm/no-device.sh "$pid"); d=$?; [ $d != 0 ] || exit 0; [ $d != 2 ] || break; } ;; esac
   sleep 0.2; i=$((i + 1))
 done
-echo "$1 is not confined, stopping it: AppArmor '${aa:-none}', seccomp mode '${sc:-none}'" >&2
+echo "$1 is not confined, stopping it: AppArmor '${aa:-none}', seccomp mode '${sc:-none}', devices '${dev:-limited}'" >&2
 incus stop -f "$1" </dev/null
 exit 1
 EOF
@@ -325,6 +362,8 @@ if [ "$1" = up ]; then
   case $own in "incus-${CT}_<"*">") ;; *) refuse "its AppArmor profile is '${aa:-none}', not its own (seccomp mode ${sc:-none})" ;; esac
   grep -qxF "$own (enforce)" /sys/kernel/security/apparmor/profiles || refuse "its AppArmor profile $own is not loaded and enforced"
   [ "$sc" = 2 ] || refuse "no seccomp filter (mode ${sc:-none}; AppArmor '$aa')"
+  # LXC has set the limit by now
+  why=$(/usr/local/lib/sekivm/no-device.sh "$LXC_PID") || refuse "$why"
   [ "$(readlink "/proc/$LXC_PID/ns/net")" != "$(readlink /proc/self/ns/net)" ] || refuse "it has no network namespace of its own"
   # shellcheck disable=SC2016 # expanded inside
   nsenter -t "$LXC_PID" -n sh -ec 'ip tuntap add dev eth0 mode tap
@@ -357,7 +396,7 @@ while :; do
   sleep 1
 done
 EOF
-chmod 0755 /usr/local/lib/sekivm/confined.sh /usr/local/lib/sekivm/wire-ct.sh /usr/local/lib/sekivm/wire-fwd.sh
+chmod 0755 /usr/local/lib/sekivm/no-device.sh /usr/local/lib/sekivm/confined.sh /usr/local/lib/sekivm/wire-ct.sh /usr/local/lib/sekivm/wire-fwd.sh
 install -d /etc/systemd/system/sekivm-fwd@.service.d
 cat > /etc/systemd/system/sekivm-fwd@.service.d/sekivm-zone.conf <<'EOF'
 # sekimore-vm zone VM: wire %i's TAP is eth0 in its container
@@ -379,7 +418,7 @@ for c in $CONTAINERS; do
 $c
 EOF
   mac=$(sed -n 's/^MAC=//p' "/etc/sekivm/wire-$w.env"); mtu=$(sed -n 's/^MTU=//p' "/etc/sekivm/wire-$w.env")
-  incus config set "$name" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s 10.100.%s.2/24 10.100.%s.1\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n' "$w" "$n" "$n" "$w")" \
+  incus config set "$name" raw.lxc="$(printf 'lxc.hook.start-host = /usr/local/lib/sekivm/wire-ct.sh up %s 10.100.%s.2/24 10.100.%s.1\nlxc.hook.stop = /usr/local/lib/sekivm/wire-ct.sh down %s\n%s\n' "$w" "$n" "$n" "$w" "$(cat /etc/sekivm/devices.lxc)")" \
     >/tmp/sekivm-nic.err 2>&1 || fail "raw.lxc (the wire's hooks) on $name: $(tail -n 1 /tmp/sekivm-nic.err | cut -c1-160)"
   incus start "$name" </dev/null 2>/tmp/sekivm-start.err || { start_log "$name"; fail "$name did not start with the vsock rules: $(tail -n 1 /tmp/sekivm-start.err | cut -c1-160)"; }
   ok=
