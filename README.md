@@ -50,6 +50,8 @@ environment goes in except the terminal's kind.
   uncleaned.
 - A container can make its prompt look like your own. `shell` says on a line of its own which zone it
   enters, and when it ended.
+- `exec` gives the command no terminal, so a shell shows no prompt there. Programs that draw on the
+  screen (`claude`, `vim`, `top`) need `shell`: start them in it.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
 - The gateway may name variables for all programs of a zone. `exec`, `shell` and SSH set them when they start; a
   value of your own that is set later, in a profile or a shell, stays.
@@ -114,9 +116,23 @@ trusted:                      # what differs for the trusted zone
 - `approve --withdraw` says "closed" only when the gateway confirms it. If it does not get there, `status`
   shows what is still in force, and `up` or another `--withdraw` closes it. While nothing was ever
   approved, the image's own rules are in force; `status` says that, too.
+- After a withdrawal `up` and `restart gw` end with 0: the zones stay closed until you approve something.
 - One project at a time: approving another one replaces it.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
+
+The containers get the files of their gateway, each only its own, read-only in `/opt/sekimore/gateway`:
+
+- they trust the gateway's certificate, git reads the gateway's settings, and `sekimore` is a command there
+- `approve`, `up` and `restart gw` bring them, also while the containers run; `approve --withdraw` takes them away
+- if a container does not take them, the command says why and ends with 1. The rules are in force all
+  the same; run `up` again
+- with nothing approved, `up` and `restart gw` leave the containers with none of them
+- a `/usr/local/bin/sekimore` of your own is kept as `sekimore.own` while the gateway's is there
+
+> **Known risk.** The program and the settings for git come from the gw VM as they are. Somebody who takes
+> over the gw VM can run commands with them in both containers, `trusted` too. The zones do not check who
+> made them.
 
 What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
 (`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed
@@ -248,9 +264,6 @@ cargo test
 
 ## Signed commits
 
-Not usable yet without work by hand: `up` does not put the gateway's bundle, with the command that signs,
-into the containers. `test/accept/sign.sh` shows how.
-
 Git in the sandbox can sign commits and tags with your SSH key, which stays in your ssh-agent. It is off
 until both of these are there:
 
@@ -310,8 +323,6 @@ sekimore-vm logout github    # forgets it here, and says where to revoke it
   an hour a zone does not get that token until you sign in again, or until the hour is over.
 - `logout` does not cut a transfer that is under way: it already has the token. `sekimore-vm approve
   --withdraw` cuts it.
-- After a withdrawal and a new approval git in the zone fails (`certificate signer not trusted`) until
-  the gateway's files are brought into it again. sekimore-vm does not do that yet.
 - `log/daemon.log` has when a token was given to which zone, at most one line a minute; never the token.
 
 The sign-in runs as an OAuth app. On github.com it is the GitHub CLI's, unless you name another one in

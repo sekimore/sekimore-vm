@@ -6,11 +6,9 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use sekimore_vm_proto::enter::{GATEWAY_VARS, GIT_VAR};
+use sekimore_vm_proto::files::{ENV_MAX, VALUE_MAX};
 
 pub type Vars = Vec<(String, String)>;
-
-const VALUE_MAX: usize = 4 * 1024;
-const FILE_MAX: usize = 16 * 1024;
 
 /// All of the file or, when anything in it is wrong, nothing. No file: no variables.
 pub fn read(file: &Path) -> Result<Vars, String> {
@@ -20,11 +18,11 @@ pub fn read(file: &Path) -> Result<Vars, String> {
         Err(e) => return Err(e.to_string()),
     };
     let mut b = Vec::new();
-    f.take(FILE_MAX as u64 + 1)
+    f.take(ENV_MAX as u64 + 1)
         .read_to_end(&mut b)
         .map_err(|e| e.to_string())?;
-    if b.len() > FILE_MAX {
-        return Err(format!("more than {FILE_MAX} bytes"));
+    if b.len() > ENV_MAX {
+        return Err(format!("more than {ENV_MAX} bytes"));
     }
     parse(std::str::from_utf8(&b).map_err(|_| "not UTF-8")?)
 }
@@ -107,7 +105,7 @@ mod tests {
         let list = format!("names=\"{}\"\n", GATEWAY_VARS.join(" "));
         assert!(provision.contains(&list), "{list}");
         assert!(provision.contains(&format!("length(value) > {VALUE_MAX}")));
-        assert!(provision.contains(&format!("-le {FILE_MAX}")));
+        assert!(provision.contains(&format!("-le {ENV_MAX}")));
     }
 
     #[test]
@@ -117,7 +115,7 @@ mod tests {
         std::fs::write(&f, "GIT_CONFIG_PARAMETERS=2\n").unwrap();
         assert_eq!(read(&f).unwrap().len(), 1);
         for bad in [
-            vec![b'A'; FILE_MAX + 1],
+            vec![b'A'; ENV_MAX + 1],
             b"GIT_CONFIG_PARAMETERS=\xff".to_vec(),
         ] {
             std::fs::write(&f, bad).unwrap();

@@ -19,7 +19,7 @@ use sekimore_vm_service::signing::Signing;
 struct Vm(PathBuf);
 
 impl Api for Vm {
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn status(&self) -> Status {
@@ -36,8 +36,9 @@ impl Api for Vm {
         let cfg = Config {
             incus: "incus".into(),
             control: "/nonexistent".into(),
-            env: "/nonexistent".into(),
             signing: Some(self.0.clone()),
+            files: "/nonexistent".into(),
+            hook: "/nonexistent".into(),
             api: None,
             sync: Vec::new(),
         };

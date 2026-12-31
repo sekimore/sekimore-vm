@@ -42,7 +42,7 @@ impl Api for Gw {
     fn status(&self) -> Status {
         unimplemented!()
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn up(&self) -> Result<Status, ApiError> {

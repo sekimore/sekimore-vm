@@ -24,7 +24,8 @@ fn main() -> std::process::ExitCode {
         Config {
             incus: "incus".into(),
             control: control.into(),
-            env: "/run/sekivm/gateway".into(),
+            files: "/run/sekivm/gateway".into(),
+            hook: "/usr/local/lib/sekivm/gateway-in.sh".into(),
             sync: sync::command(),
             signing,
             api,
