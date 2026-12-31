@@ -407,6 +407,7 @@ mod tests {
                 vmm: "vfkit v0.6.4".into(),
                 signing: Default::default(),
                 secrets: vec![],
+                proxy: None,
             }),
             folders: vec![],
             vms: vec![
