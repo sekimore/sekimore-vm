@@ -33,6 +33,45 @@ fn valid_path(p: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"/_:.-".contains(&b))
 }
 
+/// Bytes of a query: `after` and `limit` of a records page need some 50.
+const QUERY_MAX: usize = 256;
+/// What a page of the gateway's records may take: what the client takes but the frame of the
+/// daemon's answer (`{"code": 200, "body": ...}`).
+const RECORDS_MAX: usize = crate::http::RESPONSE_MAX - (64 << 10);
+
+/// A query of the gateway's API, without its `?`: `name=digits` joined by `&`, which is all the
+/// API reads (`after=N&limit=N` of a page of records). The gateway decodes no `%`, so nothing in
+/// it needs one; whether it knows a name is for the gateway to say.
+fn valid_query(q: &str) -> bool {
+    q.len() <= QUERY_MAX
+        && q.split('&').all(|p| {
+            p.split_once('=').is_some_and(|(k, v)| {
+                (1..=32).contains(&k.len())
+                    && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    && (1..=20).contains(&v.len())
+                    && v.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+}
+
+/// Whether `c` is a request the gateway's API takes: its method, its path and its query. Nothing
+/// else goes into the gw VM's shell.
+pub(super) fn check(c: &GatewayCall) -> Result<(), String> {
+    let (path, query) = match c.path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (c.path.as_str(), None),
+    };
+    if !matches!(c.method.as_str(), "GET" | "PUT" | "POST" | "DELETE") || !valid_path(path) {
+        return Err("not a request to the gateway's API".into());
+    }
+    match query {
+        Some(q) if c.method != "GET" || !valid_query(q) => Err(
+            "not a query of the gateway's API: only a GET has one, name=digits joined by &, as in ?after=10&limit=100".into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// `ed25519:` and the base64 of 32 bytes.
 fn valid_key(k: &str) -> bool {
     k.strip_prefix("ed25519:").is_some_and(|b| {
@@ -88,7 +127,12 @@ impl<H: Host> Service<H> {
     }
 
     pub(super) fn pass_on(&self, c: &GatewayCall) -> Result<GatewayAnswer, String> {
-        let (code, body) = self.ask(c, EXEC_OUTPUT_MAX)?;
+        let max = if c.method == "GET" && c.path.starts_with("/v1/records/") {
+            RECORDS_MAX
+        } else {
+            EXEC_OUTPUT_MAX
+        };
+        let (code, body) = self.ask(c, max)?;
         let body = serde_json::from_str(&body)
             .map_err(|e| format!("the gateway answered {code}, not JSON: {e}"))?;
         Ok(GatewayAnswer { code, body })
@@ -150,9 +194,7 @@ impl<H: Host> Service<H> {
 
     /// The code and the body of the gateway's answer, which has at most `max` bytes.
     fn ask(&self, c: &GatewayCall, max: usize) -> Result<(u16, String), String> {
-        if !matches!(c.method.as_str(), "GET" | "PUT" | "POST" | "DELETE") || !valid_path(&c.path) {
-            return Err("not a request to the gateway's API".into());
-        }
+        check(c)?;
         let mut data = String::new();
         // a folder of its own, which the last command removes; /run is gone with the next boot
         let dir = self.in_gw(&format!("{START}mktemp -d /run/sekivm-api.XXXXXX\n"))?;
@@ -170,7 +212,7 @@ impl<H: Host> Service<H> {
             data = format!(" -H 'Content-Type: application/json' --data-binary @{dir}/body");
         }
         let out = self.in_gw_long(&format!(
-            "r=0\ncurl -sS -m 60 --unix-socket /run/sekimore-gw/api.sock -X {}{data} -o {dir}/answer -w '%{{http_code}}\\n' http://localhost{} 2>&1 || r=$?\n[ $r != 0 ] || cat {dir}/answer\nrm -rf {dir}\nexit $r\n",
+            "r=0\ncurl -sS -m 60 --unix-socket /run/sekimore-gw/api.sock -X {}{data} -o {dir}/answer -w '%{{http_code}}\\n' 'http://localhost{}' 2>&1 || r=$?\n[ $r != 0 ] || cat {dir}/answer\nrm -rf {dir}\nexit $r\n",
             c.method, c.path
         ), max)?;
         let (code, body) = out.split_once('\n').unwrap_or((&out, ""));
@@ -240,6 +282,35 @@ mod tests {
         ] {
             assert!(!valid_path(p), "{p:?}");
         }
+        assert!(valid_query("after=10&limit=100") && valid_query("limit=1"));
+        let long = format!("after={}", "1".repeat(21));
+        for q in [
+            "",
+            "after",
+            "after=",
+            "=1",
+            "after=1&",
+            "&after=1",
+            "after=-1",
+            "after=1 ",
+            "after=%31",
+            "after=1;id",
+            "after=$(id)",
+            "after=`id`",
+            "after='1'",
+            "after=1\r\nX: y",
+            "after=1#x",
+            "after=1&&limit=2",
+            "after=1?limit=2",
+            "After=1",
+            "a.b=1",
+            &long,
+        ] {
+            assert!(!valid_query(q), "{q:?}");
+        }
+        // within QUERY_MAX and over it
+        assert!(valid_query(&"a=1&".repeat(64)[..255]));
+        assert!(!valid_query(&"a=1&".repeat(65)[..259]));
         assert!(valid_key(
             "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
         ));

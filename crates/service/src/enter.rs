@@ -71,6 +71,7 @@ fn begin(
     .map_err(|e| (400, e.to_string()))?;
     let mut guest = api.open_zone().map_err(|e| match e {
         ApiError::Busy(m) => (409, m),
+        ApiError::Bad(m) => (400, m),
         ApiError::Failed(m) => (500, m),
     })?;
     let silent = |e: String| (500, format!("the zone VM does not answer: {e}"));

@@ -25,6 +25,7 @@ fn answer<T: Serialize>(r: Result<T, ApiError>) -> (u16, Vec<u8>) {
     match r {
         Ok(v) => json(200, &v),
         Err(ApiError::Busy(m)) => error(409, m),
+        Err(ApiError::Bad(m)) => error(400, m),
         Err(ApiError::Failed(m)) => error(500, m),
     }
 }
@@ -314,6 +315,7 @@ mod tests {
     fn errors_map_to_codes_with_a_message() {
         for (e, code) in [
             (ApiError::Busy("busy".into()), 409),
+            (ApiError::Bad("query".into()), 400),
             (ApiError::Failed("pin".into()), 500),
         ] {
             let (c, body) = route(&api(Err(e.clone())), "POST", "/v1/up", b"");
