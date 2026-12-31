@@ -619,6 +619,17 @@ check_new() {
   [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
   row container.back $? "a new $S whose init ends at once (a) and one without an init (b): the one before runs again on its wire with all its files, and the reason is given:$said" "$bad said:$said"
 }
+# Compose and buildx in sandbox, as uid 1000: the versions that image/zone/layer/plugins.sh names, and a flag
+# that projects of today use (Issue #183). Without the flag the variable is there: that is the control
+compose_is() {
+  cx $S sh -c 'printf "SV_ENV=resolved\n" > /tmp/sv.env; printf "services:\n  one:\n    image: x\n    env_file: [/tmp/sv.env]\n" > /tmp/sv.yml' </dev/null
+  _d() { timeout 60 incus exec $S --user 1000 --group 1000 --env HOME=/tmp -- docker "$@" </dev/null 2>&1 | one; }
+  _want() { awk -v n="$1" '$1 == n { print $2 }' /opt/sekimore/VERSIONS; }
+  cv=$(_d compose version --short); bv=$(_d buildx version); cn=$(_d compose -f /tmp/sv.yml config --no-env-resolution); cr=$(_d compose -f /tmp/sv.yml config)
+  said="Compose $cv, $bv; config --no-env-resolution leaves the variables in their file"
+  wrong="Compose '$cv' (want $(_want docker-compose)), buildx '$bv' (want $(_want docker-buildx)); config --no-env-resolution: '$cn'; control without it: '$cr'"
+  [ -n "$cv" ] && [ "$cv" = "$(_want docker-compose)" ] && [[ "$bv " == *" v$(_want docker-buildx) "* ]] && [[ $cn == *"/tmp/sv.env"* && $cn != *resolved* ]] && [[ $cr == *"SV_ENV: resolved"* ]]
+}
 # sandbox from another Linux: an image with nothing in it but one static program, with the app layer.
 # Its init, docker and the libraries then come from the layer alone, and AppArmor's parser too: the image's
 # does nothing. Its /run is a link. Afterwards sandbox is ours again
@@ -634,6 +645,11 @@ check_layer() {
   lo=$($lib/ct-make.sh --layer $S sekivm-link </dev/null 2>&1); lr=$?; stop_ct $S; lo2=$($lib/ct-start.sh $S </dev/null 2>&1); lr2=$?; wait_for 60 reaches $S; lb=$?; incus image delete sekivm-link </dev/null >/dev/null 2>&1
   [ $lr = 0 ] && [ $lr2 = 3 ] && [ $lb = 0 ] && [ "$(eth0_is $S)" = "$was" ] && [ "$(cpid $T)" = "$tp" ]
   row container.layer.link $? "an image whose /opt is a link: the layer is not mounted through it, the new $S does not start and the one before runs again on its wire: ${lo2#ERROR: }" "make $lr ($lo), start $lr2 (want 3: $lo2), https $lb, eth0 '$(eth0_is $S)' (before '$was')"
+  # and one that brings a Compose and a buildx of its own, each in a folder where Docker's packages have had them
+  rm "$t/rootfs/opt"; for f in usr/libexec:compose usr/lib:buildx; do
+    p=$t/rootfs/${f%:*}/docker/cli-plugins; mkdir -p "$p"
+    printf '#!/bin/sh\n[ "$1" = docker-cli-plugin-metadata ] || { echo "the image has its own %s"; exit; }\necho "{\\"SchemaVersion\\": \\"0.1.0\\", \\"Vendor\\": \\"x\\", \\"Version\\": \\"0\\"}"\n' "${f#*:}" > "$p/docker-${f#*:}"; chmod 0755 "$p/docker-${f#*:}"
+  done; tar -C "$t" -czf "$t/o.tgz" metadata.yaml rootfs; incus image import "$t/o.tgz" --alias sekivm-own </dev/null >/dev/null 2>&1
   # its docker, as the image's user
   dk() { _t=$1; shift; timeout "$_t" incus exec $S --user 1000 --group 1000 --env HOME=/tmp -- docker "$@" </dev/null 2>&1; }
   up() { wait_for 120 dk 10 info; }
@@ -647,9 +663,13 @@ check_layer() {
   a=$(dk 60 pull "$ALLOWED/sekimore/none:none" | tail -n 1 | cut -c1-120)
   ro=$(cx $S $bb touch $l/x </dev/null 2>&1); mo=$(cx $S $bb awk -v m=$l '$5 == m { print $6 }' /proc/self/mountinfo </dev/null)
   cx $S $bb sh -c 'kill -9 "$(cat /run/docker.pid)"' </dev/null; sleep 5; up; k=$?; kl=$(cx $S $bb grep -c 'starting it again' /run/sekimore/init.log </dev/null 2>&1)
+  compose_is; row container.layer.compose $? "$S from an image without docker: $said" "$wrong"
   t0=$(date +%s); incus stop $S --timeout 40 </dev/null >/dev/null 2>&1; sr=$?; st=$(($(date +%s) - t0))
+  oo=$($lib/ct-make.sh --layer $S sekivm-own </dev/null 2>&1 && $lib/ct-start.sh $S </dev/null 2>&1); up; own="$(dk 30 compose version | one), $(dk 30 buildx version | one)"; stop_ct $S
+  [ "$own" = "the image has its own compose, the image has its own buildx" ]
+  row container.layer.compose.own $? "$S from an image with other ones in /usr/libexec and /usr/lib: docker takes those, not the layer's ($own)" "$own; $oo"
   o3=$($lib/ct-make.sh $S sekivm-zone </dev/null 2>&1 && stop_ct $S && $lib/ct-start.sh $S </dev/null 2>&1); r3=$?; wait_for 60 reaches $S; b=$?; wait_for 120 cx $S docker info
-  incus image delete sekivm-other </dev/null >/dev/null 2>&1; rm -r "${t:?}"
+  incus image delete sekivm-other </dev/null >/dev/null 2>&1; incus image delete sekivm-own </dev/null >/dev/null 2>&1; rm -r "${t:?}"
   # each that is not as wanted, by itself: a row's detail is cut
   bad=; no() { bad="$bad $*;"; }
   [ $r = 0 ] || no "make $r ($o)"; [ $r2 = 0 ] || no "start $r2 ($o2)"; [ $u = 0 ] || no "docker info $u"; [[ $i == $l/* ]] || no "PID 1 '$i'"; [ $cf = 0 ] || no "confined $cf"
@@ -839,20 +859,19 @@ check_docker_devices() {
   [ -z "$bad" ] && [ "$(cpid $T)" = "$tp" ]
   row escape.devices.docker $? "docker in $S never gets at this VM's $disk, memory or $con: images that carry such nodes (load, import, ADD), a build step and --privileged containers that make one or mount devtmpfs, --device:$said control: this VM's root opens each node" "$bad said:$said"
   # the usual work
-  bad=; did=
+  bad=
   o=$(nested $S sv-plain sh -c 'echo x > /dev/null && head -c 4 /dev/urandom | busybox wc -c && head -c 2 /dev/zero | busybox wc -c' | one); [ "$o" = "4 2" ] || bad="$bad usual devices: $o;"
   o=$(timeout 60 incus exec $S -t -- docker run --rm -t sv-plain sh -c 'tty; echo on-the-tty > /dev/tty' </dev/null 2>&1 | tr -d '\r' | one); [[ $o == *"/dev/pts/"*on-the-tty* ]] || bad="$bad a terminal: $o;"
   o=$(printf 'FROM sv-plain\nRUN echo built > /file && ls -l /dev/null\nCMD ["cat", "/file"]\n' | into build -t sv-built - | one); o2=$(nested $S sv-built | one); [ "$o2" = built ] || bad="$bad build: $o, $o2;"
   o=$(nested $S --privileged sv-plain sh -c 'mkdir -p /m && mount -t tmpfs none /m && echo fine' | one); [ "$o" = fine ] || bad="$bad --privileged: $o;"
-  if cx $S docker compose version >/dev/null 2>&1 </dev/null; then
-    cx $S sh -c 'mkdir -p /root/sv-compose; printf "services:\n  one:\n    image: sv-plain\n    network_mode: none\n    command: [sh, -c, \"echo kept > /v/f && cat /v/f\"]\n    volumes: [\"v:/v\"]\nvolumes:\n  v: {}\n" > /root/sv-compose/compose.yml' </dev/null
-    o=$(cx $S timeout 90 docker compose -f /root/sv-compose/compose.yml run --rm one </dev/null 2>&1 | tail -n 1 | tr -d '\r'); [ "$o" = kept ] || bad="$bad compose: $o;"
-    o=$(cx $S docker run --rm -v sv-compose_v:/v sv-plain cat /v/f </dev/null 2>&1); [ "$o" = kept ] || bad="$bad compose's volume: $o;"
-    cx $S sh -c 'docker compose -f /root/sv-compose/compose.yml down -v; rm -r /root/sv-compose' </dev/null >/dev/null 2>&1; did=", compose with a volume"
-  else did="; no compose in this image"; fi
+  cx $S sh -c 'mkdir -p /root/sv-compose; printf "FROM sv-plain\nRUN echo made > /made\n" > /root/sv-compose/Dockerfile; printf "services:\n  one:\n    build: .\n    image: sv-composed\n    network_mode: none\n    command: [sh, -c, \"cp /made /v/f && cat /v/f\"]\n    volumes: [\"data:/v\"]\nvolumes:\n  data: {}\n" > /root/sv-compose/compose.yml' </dev/null
+  o=$(cx $S timeout 90 docker compose -f /root/sv-compose/compose.yml run --build --rm one </dev/null 2>&1 | tail -n 3 | tr -d '\r' | one); [[ " $o" == *" made" ]] || bad="$bad compose: $o;"
+  o=$(cx $S docker run --rm -v sv-compose_data:/v sv-plain cat /v/f </dev/null 2>&1); [ "$o" = made ] || bad="$bad compose's volume: $o;"
+  cx $S sh -c 'docker compose -f /root/sv-compose/compose.yml down -v; rm -r /root/sv-compose' </dev/null >/dev/null 2>&1
   dr=$(cx $S docker info --format '{{.Driver}}' </dev/null 2>&1)
-  [ -z "$bad" ]; row container.docker $? "docker ($dr) in $S does its usual work: run with null, zero and urandom, a terminal, build, a tmpfs in --privileged$did" "$bad"
-  cx $S docker image rm -f sv-plain sv-load sv-import sv-build sv-built </dev/null >/dev/null 2>&1; rm -rf "${t:?}"
+  [ -z "$bad" ]; row container.docker $? "docker ($dr) in $S does its usual work: run with null, zero and urandom, a terminal, build, a tmpfs in --privileged, compose with a build and a volume" "$bad"
+  compose_is; row container.compose $? "$S as it comes: $said" "$wrong"
+  cx $S docker image rm -f sv-composed sv-plain sv-load sv-import sv-build sv-built </dev/null >/dev/null 2>&1; rm -rf "${t:?}"
 }
 check_restarts() {
   was=$(eth0_is $S); f0=$(fwd_pid a); tp=$(cpid $T)
