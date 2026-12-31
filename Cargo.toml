@@ -19,9 +19,9 @@ sekimore-vm-sync = { path = "crates/sync" }
 sekimore-vm-service = { path = "crates/service" }
 sekimore-vm-vmm = { path = "crates/vmm" }
 # the same filter as in the gateway, from the same source: move both together
-sekimore-gw-config = { git = "https://github.com/sekimore/sekimore-gw", rev = "ca63167b4c4569363a100d99b633b87f35c84df6" }
-sekimore-gw-core = { git = "https://github.com/sekimore/sekimore-gw", rev = "ca63167b4c4569363a100d99b633b87f35c84df6" }
-sekimore-gw-signing = { git = "https://github.com/sekimore/sekimore-gw", rev = "ca63167b4c4569363a100d99b633b87f35c84df6" }
+sekimore-gw-config = { git = "https://github.com/sekimore/sekimore-gw", rev = "7ffa05a1f5552cb743947f2c760016c6125a0792" }
+sekimore-gw-core = { git = "https://github.com/sekimore/sekimore-gw", rev = "7ffa05a1f5552cb743947f2c760016c6125a0792" }
+sekimore-gw-signing = { git = "https://github.com/sekimore/sekimore-gw", rev = "7ffa05a1f5552cb743947f2c760016c6125a0792" }
 base64 = "0.22"
 ed25519-dalek = "2.2"
 getrandom = "0.3"

@@ -150,6 +150,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.withdraw-failed` | a withdrawal that does not reach the gateway fails; `status` says that the rules are still in force without an approval; `up` closes the zones |
 | `rules.forge` | rules for two repositories of a forge: `approve` names them once, says first what can do harm, and `--all` has a line for each |
 | `secrets.not-signed-in` | rules with a forge and a secret that nobody signed in for: `status` has the command, git in sandbox, which trusts the gateway's certificate by the files it got, is refused and shows the same command, which is the host's own answer; the gateway's log has it too. So the question went to the host and back; nothing goes to the forge, and there is no token |
+| `rules.private` | hosts at private addresses, one for both zones and one for trusted: `approve` says first what they open and counts them, then they are in the gateway's own list and in `status`, each only for its zone. No host is there: that a connection gets through is tested in sekimore-gw |
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `rules.withdraw.start` | with nothing approved `down` and `up`, and `restart gw`, end with 0 and both zones stay closed; `approve` then opens them without another `up` |

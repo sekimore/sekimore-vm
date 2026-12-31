@@ -5,6 +5,7 @@
 //! ```toml
 //! [ceiling]
 //! deny_domains = ["gist.example"]        # no project opens these
+//! deny_private = true                    # nor any host at a private address
 //!
 //! [projects.shop]
 //! trusted.add = ["status.example"]
@@ -83,7 +84,13 @@ impl TryFrom<String> for Key {
 struct Ceiling {
     #[serde(default)]
     deny_domains: Vec<String>,
+    /// Said only when set: a gateway that does not know it would refuse the document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deny_private: bool,
 }
+
+/// How the ceiling on every private address is named among its entries.
+const PRIVATE: &str = "hosts at private addresses";
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -99,9 +106,29 @@ struct Project {
 #[serde(deny_unknown_fields)]
 struct Trusted {
     #[serde(default)]
-    add: Vec<String>,
+    add: Vec<Added>,
     #[serde(default)]
     remove: Vec<String>,
+}
+
+/// A name, or a host at a private address.
+#[derive(Deserialize, Serialize)]
+#[serde(
+    untagged,
+    expecting = "a name, or { host = \"...\", range = \"...\" } and perhaps ports = [22, 443]"
+)]
+enum Added {
+    Name(String),
+    Private(Private),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Private {
+    host: String,
+    range: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ports: Option<Vec<u16>>,
 }
 
 /// The person's settings, read once.
@@ -169,10 +196,14 @@ fn parse(text: &str, there: bool) -> Result<Settings, String> {
     })?;
     let mut v = serde_json::to_value(&f).map_err(|e| e.to_string())?;
     v["schema"] = 1.into();
+    let mut ceiling = f.ceiling.deny_domains;
+    if f.ceiling.deny_private {
+        ceiling.push(PRIVATE.into());
+    }
     Ok(Settings {
         // JSON is YAML, which is what the gateway reads
         document: serde_json::to_vec(&v).map_err(|e| e.to_string())?,
-        ceiling: f.ceiling.deny_domains,
+        ceiling,
         removed: f
             .projects
             .into_iter()
@@ -212,6 +243,34 @@ mod tests {
         assert_eq!(v["ceiling"]["deny_domains"][0], "gist.example");
         assert_eq!(v["projects"]["shop"]["trusted"]["add"][0], "a.example");
         assert!(v["projects"]["shop"].get("folders").is_none(), "{v}");
+    }
+
+    #[test]
+    fn private_addresses_under_the_ceiling_and_for_the_trusted_zone() {
+        let of = |t: &str| {
+            let s = parse(t, true).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&s.document).unwrap();
+            (s, v)
+        };
+        let (s, v) = of("[ceiling]\ndeny_private = true\n[projects.shop]\ntrusted.add = [\"a.example\", { host = \"db.example\", range = \"10.20.0.0/16\" }]\n");
+        assert_eq!(v["ceiling"]["deny_private"], true);
+        // so that its going away closes, as with a name
+        assert_eq!(s.limits("shop"), [PRIVATE]);
+        assert_eq!(
+            v["projects"]["shop"]["trusted"]["add"],
+            serde_json::json!(["a.example", {"host": "db.example", "range": "10.20.0.0/16"}])
+        );
+        let (s, v) = of("[ceiling]\ndeny_private = false\n");
+        assert!(s.ceiling.is_empty() && v["ceiling"].get("deny_private").is_none());
+        for bad in [
+            "{ host = \"db.example\" }",
+            "{ host = \"a.example\", range = \"10.2.0.0/16\", port = 22 }",
+            "1",
+        ] {
+            let e = parse(&format!("\n[projects.shop]\ntrusted.add = [{bad}]\n"), true);
+            let e = e.err().unwrap();
+            assert!(e.contains("line 3") && e.contains("range = "), "{bad}: {e}");
+        }
     }
 
     #[test]
