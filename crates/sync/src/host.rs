@@ -131,6 +131,9 @@ pub struct Question {
     /// is not known.
     #[serde(default)]
     pub new_in_vm: bool,
+    /// The same for the host's folder.
+    #[serde(default)]
+    pub new_on_host: bool,
     /// The record of what both sides had could not be read.
     #[serde(default)]
     pub record_lost: bool,
@@ -463,7 +466,7 @@ impl Folder {
             ));
         }
         let lock = Locked(lock);
-        let (base, base_lost) = Base::open(&state.join("base"))?;
+        let (mut base, base_lost) = Base::open(&state.join("base"))?;
         if !folder.exists() {
             // only a folder that never held anything is made: a missing one may be a disk that is
             // not there, and an empty one in its place would mean "all deleted"
@@ -487,6 +490,9 @@ impl Folder {
         tree.exec = opts.exec;
         tree.history.max = opts.history_max;
         tree.history.prune(HISTORY_DAYS);
+        // by both: a number is given again, and another folder can come to be at the same place.
+        // Not the disk's number, which a restart of the host can change
+        base.of_host(&format!("{} {}", tree.id()?, folder.display()))?;
         let window = std::fs::read(state.join("window"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
@@ -1401,7 +1407,8 @@ impl Folder {
             lately: self.window.host.len() + self.window.vm.len(),
             deleted: hits.iter().filter(|a| a.new.is_none()).count(),
             conflicts: hits.iter().filter(|a| a.conflict).count(),
-            new_in_vm: unknown && !self.base.lost,
+            new_in_vm: unknown && !self.base.lost && !self.base.moved,
+            new_on_host: unknown && self.base.moved,
             record_lost: unknown && self.base.lost,
             all_gone,
             history_full,

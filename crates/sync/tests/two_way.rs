@@ -620,6 +620,62 @@ fn a_host_folder_that_is_gone_is_not_an_empty_one() {
     p.same();
 }
 
+/// The person points the project at another folder of theirs, or puts one in the same place.
+#[test]
+fn another_folder_on_the_host_deletes_nothing() {
+    for same_place in [false, true] {
+        let was = [("a", "0"), ("b", "0"), ("same", "0")];
+        let mut p = Pair::synced(opts(), &was);
+        p.write("vm", "zones", "vm");
+        p.settle();
+        p.stop();
+        fs::rename(p.dir.join("host"), p.dir.join("first")).unwrap();
+        let place = if same_place { "host" } else { "second" };
+        fs::create_dir(p.dir.join(place)).unwrap();
+        p.host = place;
+        for (f, c) in [("a", "other"), ("same", "0"), ("x", "x")] {
+            fs::write(p.dir.join(place).join(f), c).unwrap();
+        }
+        p.start();
+        // both have an `a`, and nobody knows whose is newer
+        let q = p.until("a question", |s| s.question.is_some()).question;
+        let q = q.unwrap();
+        assert!(q.new_on_host && !q.new_in_vm && !q.record_lost, "{q:#?}");
+        assert_eq!((q.deleted, q.conflicts, q.paths.len()), (0, 1, 1), "{q:#?}");
+        p.handle.answer(&q.id, Answer::Apply).unwrap();
+        let s = p.settle();
+        assert_eq!(s.conflicts.len(), 1);
+        assert_eq!(p.tree(place).get("b"), Some(&"0".into()));
+        assert_eq!(p.tree(place), p.tree("vm"));
+        for (f, c) in [("a", "0"), ("same", "0"), ("x", "x"), ("zones", "vm")] {
+            assert_eq!(p.read("vm", f), c);
+        }
+        assert_eq!(p.read(place, &s.conflicts[0]), "other");
+        // and the first one is as it was
+        assert_eq!(p.tree("first").len(), 4);
+
+        // from here on a delete is one again
+        fs::remove_file(p.path(place, "b")).unwrap();
+        p.settle();
+        assert!(!p.path("vm", "b").exists());
+    }
+}
+
+/// A question about very much that has become one about little is none any more.
+#[test]
+fn a_question_that_shrinks_goes_away() {
+    let files: Vec<String> = (0..60).map(|i| format!("f{i}")).collect();
+    let files: Vec<_> = files.iter().map(|f| (f.as_str(), "0")).collect();
+    let o = Options { mass: 20, ..opts() };
+    let mut p = Pair::synced(o, &files);
+    p.at_once(|p| (0..25).for_each(|i| fs::remove_file(p.path("vm", &format!("f{i}"))).unwrap()));
+    p.until("a question", |s| s.question.is_some());
+    (3..25).for_each(|i| p.write("vm", &format!("f{i}"), "0"));
+    assert_eq!(p.settle().question, None);
+    p.same();
+    assert_eq!(p.tree("host").len(), 57);
+}
+
 #[test]
 fn a_lost_record_loses_no_file() {
     let mut p = Pair::synced(opts(), &[("a", "0"), ("b", "0"), ("c", "0")]);
