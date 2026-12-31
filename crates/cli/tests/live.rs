@@ -660,11 +660,15 @@ fn build_ends_early() -> [Result<String, String>; 2] {
 
 const DOCKERFILE: &str = "FROM svm-build-base
 ARG GREETING
-RUN mkdir -p /home/tester && echo \"tester:x:1234:1235::/home/tester:/bin/sh\" > /etc/passwd
-RUN echo \"$GREETING\" > /home/tester/greeting && chown -R 1234:1235 /home/tester
+RUN mkdir -p /home/builder && echo \"builder:x:1234:1235::/home/builder:/bin/sh\" > /etc/passwd
+RUN echo \"$GREETING\" > /home/builder/greeting && chown -R 1234:1235 /home/builder
 ENV COLOUR=\"dark blue\" PATH=\"/opt/svm-tool/bin:/usr/bin:/bin\"
-USER tester
+USER builder
 ";
+/// The home of [`DOCKERFILE`]'s user. /home is kept from one container to the next, and a home that
+/// is there already is not taken from the image: so not `tester`, which zones-check.sh builds with a
+/// home of root's, and none left from an earlier run.
+const BUILT_HOME: &str = "/home/builder";
 /// The image's own directory on the PATH of [`DOCKERFILE`].
 const TOOL_DIR: &str = "/opt/svm-tool/bin";
 
@@ -672,8 +676,10 @@ const TOOL_DIR: &str = "/opt/svm-tool/bin";
 fn build_works() -> Result<String, String> {
     let work = "echo kept > /work/svm-kept; echo kept > /home/dev/svm-kept";
     let kept = exec(&["sandbox", "--", "sh", "-c", work], b"");
+    let gone = exec(&["sandbox", "--root", "--", "rm", "-rf", BUILT_HOME], b"");
     let o = build(DOCKERFILE, &["--build-arg", "GREETING=hello there"]);
     let ok = kept.code == Some(0)
+        && gone.code == Some(0)
         && o.code == Some(0)
         && o.text().contains("RUN mkdir")
         && o.err.contains("the new sandbox is ready")
@@ -711,7 +717,7 @@ fn ssh_built(home: &std::path::Path) -> Result<String, String> {
         "id -u; id -un; pwd; echo $HOME $COLOUR; cat ~/greeting /work/svm-kept; echo oops >&2; exit 7",
     );
     let s = t.elapsed().as_secs_f32();
-    let want = "1234\ntester\n/home/tester\n/home/tester dark blue\nhello there\nkept\n";
+    let want = "1234\nbuilder\n/home/builder\n/home/builder dark blue\nhello there\nkept\n";
     check(
         o.text() == want && o.code == Some(7) && o.err.ends_with("oops\n"),
         format!("without a question, {s:.1} s: {}", o.all()),
@@ -757,10 +763,21 @@ fn same_path(home: &std::path::Path) -> Result<String, String> {
 }
 
 fn in_the_built_one(home: &std::path::Path) -> Result<String, String> {
-    let sh = "id -u; id -g; id -un; pwd; echo $HOME $COLOUR; cat ~/greeting /work/svm-kept /home/dev/svm-kept; echo mine > ~/new && cat ~/new";
+    let sh = "id -u; id -g; id -un; pwd; echo $HOME $COLOUR; cat ~/greeting /work/svm-kept; echo mine > ~/new && cat ~/new";
     let o = exec(&["sandbox", "--", "sh", "-c", sh], b"");
-    let want = "1234\n1235\ntester\n/work\n/home/tester dark blue\nhello there\nkept\nkept\nmine\n";
-    let root = exec(&["sandbox", "--root", "--", "id", "-u"], b"");
+    let want = "1234\n1235\nbuilder\n/work\n/home/builder dark blue\nhello there\nkept\nmine\n";
+    // dev's home is dev's: the image's user may not look into it, root does
+    let root = exec(
+        &[
+            "sandbox",
+            "--root",
+            "--",
+            "sh",
+            "-c",
+            "id -u; cat /home/dev/svm-kept",
+        ],
+        b"",
+    );
     let mut t = Terminal::start(home, &["shell", "sandbox"]);
     t.see("$ ", 30)?;
     t.send("echo $((40+2)) $COLOUR\r");
@@ -768,7 +785,7 @@ fn in_the_built_one(home: &std::path::Path) -> Result<String, String> {
     t.send("exit\r");
     let code = t.exit_code(20);
     check(
-        o.text() == want && root.text() == "0\n" && code == Some(0),
+        o.text() == want && root.text() == "0\nkept\n" && code == Some(0),
         format!(
             "exec: {}; as root: {}; shell ended with {code:?}",
             o.all(),

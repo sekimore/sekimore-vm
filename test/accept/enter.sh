@@ -20,7 +20,7 @@ agent_hash() { agent_files | while read -r _f _to; do echo "$_to $(sha256 "$_f")
 push_agent() { agent_files | while read -r _f _to; do push_file "$1" "$_f" "/opt/sekivm/image/$_to" 0644 < /dev/null; done; }
 
 BUILT_IN='incus stop sandbox --timeout 30; /usr/local/lib/sekivm/ct-start.sh sandbox'
-BUILT_OUT="/usr/local/lib/sekivm/ct-make.sh sandbox sekivm-zone; $BUILT_IN; for i in \$(seq 60); do incus exec sandbox -- docker info > /dev/null 2>&1 && break; sleep 2; done; incus exec sandbox -- rm -f /work/svm-kept /home/dev/svm-kept; incus exec sandbox -- docker image rm svm-build-base"
+BUILT_OUT="/usr/local/lib/sekivm/ct-make.sh sandbox sekivm-zone; $BUILT_IN; for i in \$(seq 60); do incus exec sandbox -- docker info > /dev/null 2>&1 && break; sleep 2; done; incus exec sandbox -- rm -rf /work/svm-kept /home/dev/svm-kept /home/builder; incus exec sandbox -- docker image rm svm-build-base"
 # enter_rows: crates/cli/tests/live.rs runs the CLI under test against the running VMs, shell in a
 # pseudo terminal, and prints the rows
 enter_rows() {
@@ -37,6 +37,8 @@ enter_rows() {
     { svm down; svm up && zn ready 110; } > "$R/enter-build.txt" 2>&1
     (cd "$REPO" && SEKIMORE_VM_EXE=$SVM "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture rebuilt) >> "$_out" 2>&1
     ex zone "$BUILT_OUT" 300 >> "$R/enter-build.txt"
+    # the image's own sandbox is a new container, without the rows' helpers that the rows after these use
+    _o=$(zn push 60); [ "$_o" = ok ] || row enter.helpers FAIL "not copied into the containers again: $_o"
     ex zone '[ ! -e /run/svm-env-of-test ] || rm -f /run/sekivm/gateway/sandbox.env /run/svm-env-of-test' > /dev/null
   else
     echo 'no cargo to build the test with' > "$_out"

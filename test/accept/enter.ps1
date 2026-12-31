@@ -47,7 +47,10 @@ function Enter-Rows {
       $builtIn = 'incus stop sandbox --timeout 30; /usr/local/lib/sekivm/ct-start.sh sandbox'
       $null = Svm @('down'); $upAgain = Svm @('up'); if ($upAgain.Code -eq 0) { $null = Zn 'ready' 110 }
       $built = Native $cargo.Source @('test', '--locked', '-p', 'sekimore-vm', '--test', 'live', '--', '--ignored', '--nocapture', 'rebuilt')
-      $null = Ex 'zone' "/usr/local/lib/sekivm/ct-make.sh sandbox sekivm-zone; $builtIn; for i in `$(seq 60); do incus exec sandbox -- docker info > /dev/null 2>&1 && break; sleep 2; done; incus exec sandbox -- rm -f /work/svm-kept /home/dev/svm-kept; incus exec sandbox -- docker image rm svm-build-base" 300
+      $null = Ex 'zone' "/usr/local/lib/sekivm/ct-make.sh sandbox sekivm-zone; $builtIn; for i in `$(seq 60); do incus exec sandbox -- docker info > /dev/null 2>&1 && break; sleep 2; done; incus exec sandbox -- rm -rf /work/svm-kept /home/dev/svm-kept /home/builder; incus exec sandbox -- docker image rm svm-build-base" 300
+      # the image's own sandbox is a new container, without the rows' helpers that the rows after these use
+      $pu = Zn 'push' 60
+      if ($pu -ne 'ok') { Row 'enter.helpers' 'FAIL' "not copied into the containers again: $pu" }
     } finally { Pop-Location; $env:SEKIMORE_VM_EXE = $null }
     $null = Ex 'zone' '[ ! -e /run/svm-env-of-test ] || rm -f /run/sekivm/gateway/sandbox.env /run/svm-env-of-test'
     $o = "$($r.Out)`n$($built.Out)"
