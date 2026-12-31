@@ -317,6 +317,21 @@ pub fn close(gw: &dyn Gateway, zones: &[Zone]) -> Result<(), String> {
     }
 }
 
+/// Whether the gateway has every zone closed because nobody opened it. More than [`InForce::Closed`],
+/// which a zone also is that failed; and one that has its rules from its own file lists no zone
+/// while it starts.
+pub fn closed_by_choice(gw: &dyn Gateway, zones: &[Zone]) -> Result<bool, String> {
+    let (code, v) = gw.call("GET", "/v1/status", None)?;
+    if code != 200 || v["mode"] != "managed" {
+        return Ok(false);
+    }
+    let rows = tenants(gw)?;
+    Ok(zones.iter().all(|z| {
+        let mut its = rows.iter().filter(|r| r["name"] == z.name.as_str());
+        its.all(|r| r["state"] == "stopped")
+    }))
+}
+
 fn stop(gw: &dyn Gateway, z: &Zone) -> Result<(), String> {
     let rows = tenants(gw)?;
     let Some(row) = rows.iter().find(|r| r["name"] == z.name.as_str()) else {

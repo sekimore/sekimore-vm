@@ -34,8 +34,10 @@ struct World {
     /// The key the gateway takes from the settings with the next rules, for the sandbox.
     signing: Option<&'static str>,
     applied_at_ready: usize,
-    /// The gateway has no network for a zone that it knows nothing of, as after its start.
+    /// The gateway has no network for a zone that is not up, as after its start.
     wires_need_rules: bool,
+    /// The last wait was told that the zones are closed.
+    told_closed: bool,
     /// The gw VM is gone by the time of the wait.
     gw_gone: bool,
     /// A daemon from before the wait for the wires.
@@ -120,7 +122,9 @@ impl World {
                 }
                 let w: Value = serde_json::from_slice(body).unwrap();
                 let mut not_ready = self.not_ready.clone();
-                if self.wires_need_rules && self.tenants.is_empty() && w["closed"] != true {
+                self.told_closed = w["closed"] == true;
+                let up = self.tenants.iter().any(|t| t["state"] == "up");
+                if self.wires_need_rules && !up && !self.told_closed {
                     not_ready.push("sandbox has no network: wire a".into());
                 }
                 json!({"daemon": daemon, "vms": [gw, vm("zone")], "wires": [], "not_ready": not_ready})
@@ -169,6 +173,7 @@ impl Host {
             signing: None,
             applied_at_ready: 0,
             wires_need_rules: false,
+            told_closed: false,
             gw_gone: false,
             old: false,
             applied: vec![],
@@ -632,6 +637,32 @@ fn after_a_withdrawal_a_start_ends_well_and_an_approval_opens_the_zones_again() 
     // approved: no network is a failure again
     h.world.lock().unwrap().not_ready = vec!["sandbox has no network: wire a".into()];
     assert_eq!(h.run(&["up"]).0, 1);
+}
+
+/// No zone is open here either, but nobody chose that.
+#[test]
+fn zones_that_are_not_open_for_another_reason_are_waited_for() {
+    let row = |n: &str, state: &str| json!({"name": n, "state": state, "applied": null, "allow_domains": 1, "allow_tcp": 0});
+    let failed = || vec![row("sandbox", "failed"), row("trusted", "failed")];
+    let half = || vec![row("sandbox", "stopped"), row("trusted", "failed")];
+    let keys = || Some(json!(["ed25519:x"]));
+    for (what, managed, tenants) in [
+        ("the image's own rules, still starting", None, vec![]),
+        ("the image's own rules, failed", None, failed()),
+        ("managed, one failed", keys(), half()),
+    ] {
+        let h = Host::new("not-chosen");
+        {
+            let mut w = h.world.lock().unwrap();
+            (w.managed, w.tenants, w.wires_need_rules) = (managed, tenants, true);
+        }
+        for args in [&["up"][..], &["restart", "gw"]] {
+            let (code, out, err) = h.run(args);
+            assert_eq!(code, 1, "{what}: {out}{err}");
+            assert!(err.contains("has no network"), "{what}: {err}");
+            assert!(!h.world.lock().unwrap().told_closed, "{what}");
+        }
+    }
 }
 
 /// `up` then powers off the VM that still runs, too: it is said before a person types it.
