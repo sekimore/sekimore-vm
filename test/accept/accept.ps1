@@ -380,36 +380,8 @@ try {
     Row 'daemon.crash' $(if ($left.Count -eq 0 -and $kids.Count -ge 2 -and $back) { 'PASS' } else { 'FAIL' }) $d
   } else { Row 'daemon.crash' 'FAIL' 'no daemon in status after the second up' }
 
-  # --- vms.*: named zone VMs are recorded, listed and deleted; the running ones are not touched -------
-  Svm @('destroy', 'accept-a', '--yes') | Out-Null # left by a run that stopped half-way
-  $vmsLs = Svm @('ls', '--json')
-  $vmsFirst = ''
-  try { $v0 = @(($vmsLs.Out | ConvertFrom-Json).vms)[0]; $vmsFirst = "$($v0.name) $($v0.default) $($v0.state)" } catch { $vmsFirst = $vmsLs.Out }
-  Row 'vms.ls' $(if ($vmsLs.Code -eq 0 -and $vmsFirst -eq 'zone True running') { 'PASS' } else { 'FAIL' }) "ls exit $($vmsLs.Code): $vmsFirst"
-  $vc1 = Svm @('create', 'accept-a', '--memory', '4G', '--cpus', '1')
-  $vmsSeen = ''
-  try { $vmsSeen = (@(((Svm @('ls', '--json')).Out | ConvertFrom-Json).vms | Where-Object { $_.name -eq 'accept-a' }) | ForEach-Object { "$($_.state) $($_.memory_mib) $($_.cpus) $($_.disk_made)" }) -join '; ' } catch { }
-  $vc2 = Svm @('create', 'accept-a')
-  $vc3 = Svm @('create', 'gw')
-  $vc4 = Svm @('create', 'Bad_Name')
-  $vmsDetail = "create: exit $($vc1.Code) $($vc1.Out); listed: $vmsSeen; again: exit $($vc2.Code) $($vc2.Out); gw: exit $($vc3.Code); Bad_Name: exit $($vc4.Code)"
-  Row 'vms.create' $(if ($vc1.Code -eq 0 -and $vmsSeen -eq 'stopped 4096 1 False' -and $vc2.Code -eq 1 -and $vc3.Code -eq 1 -and $vc4.Code -eq 1) { 'PASS' } else { 'FAIL' }) $vmsDetail
-  $vd1 = Svm @('destroy', 'accept-a')
-  $vd2 = Svm @('destroy', 'accept-a', '--yes')
-  $vmsGone = $false
-  try { $vmsGone = -not (@(((Svm @('ls', '--json')).Out | ConvertFrom-Json).vms | Where-Object { $_.name -eq 'accept-a' }).Count -gt 0) } catch { }
-  $vd3 = Svm @('destroy', 'accept-a', '--yes')
-  $vd4 = Svm @('destroy', 'zone', '--yes')
-  $vmsDetail = "without a terminal: exit $($vd1.Code); --yes: exit $($vd2.Code) $($vd2.Out); gone from ls: $vmsGone; again: exit $($vd3.Code) $($vd3.Out); zone: exit $($vd4.Code) $($vd4.Out)"
-  Row 'vms.destroy' $(if ($vd1.Code -eq 1 -and $vd2.Code -eq 0 -and $vmsGone -and $vd3.Code -eq 1 -and $vd4.Code -eq 1) { 'PASS' } else { 'FAIL' }) $vmsDetail
-  $st = Get-Status
-  $vmsRunning = 0; $vmsLinked = 0
-  if ($st) {
-    $vmsRunning = @($st.vms | Where-Object { $_.state -eq 'running' -and $_.ctl }).Count
-    $vmsLinked = @($st.wires | Where-Object { $_.relay -and $_.gw -and $_.zone }).Count
-  }
-  $vmsKept = Test-Path (Join-Path $Disks 'zone\disk.raw')
-  Row 'vms.default-kept' $(if ($vmsRunning -eq 2 -and $vmsLinked -eq 2 -and $vmsKept) { 'PASS' } else { 'FAIL' }) "running with ctl: $vmsRunning; wires linked: $vmsLinked; zone disk kept: $vmsKept"
+  # --- vms.*: named zone VMs beside the running ones (lib.ps1) --------------------------------------
+  Vms-Rows
 
   $r = Svm @('down')
   if ($r.Code -ne 0) { Row 'down' 'FAIL' $r.Out }

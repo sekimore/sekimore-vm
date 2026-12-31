@@ -469,33 +469,6 @@ else
   row disk.lock FAIL "no daemon in status"
 fi
 
-# --- vms.*: named zone VMs are recorded, listed and deleted; the running ones are not touched ----
-vms_rows() {
-  svm destroy accept-a --yes >/dev/null # left by a run that stopped half-way
-  _l=$("$SVM" ls --json 2>&1); _c=$?
-  _first=$(echo "$_l" | json_get "'%s %s %s' % (s['vms'][0]['name'], s['vms'][0]['default'], s['vms'][0]['state'])")
-  if [ "$_c" = 0 ] && [ "$_first" = "zone True running" ]; then row vms.ls PASS "ls: $_first"; else row vms.ls FAIL "ls exit $_c: ${_first:-$_l}"; fi
-  _r1=$(svm create accept-a --memory 4G --cpus 1); _c1=$?
-  _seen=$("$SVM" ls --json 2>/dev/null | json_get "[(v['state'], v.get('memory_mib'), v.get('cpus'), v['disk_made']) for v in s['vms'] if v['name'] == 'accept-a']")
-  _r2=$(svm create accept-a); _c2=$?
-  _r3=$(svm create gw); _c3=$?
-  _r4=$(svm create Bad_Name); _c4=$?
-  _d="create: exit $_c1 $_r1; listed: $_seen; again: exit $_c2 $_r2; gw: exit $_c3; Bad_Name: exit $_c4"
-  if [ "$_c1" = 0 ] && [ "$_seen" = "[('stopped', 4096, 1, False)]" ] && [ "$_c2" = 1 ] && [ "$_c3" = 1 ] && [ "$_c4" = 1 ]; then
-    row vms.create PASS "$_d"; else row vms.create FAIL "$_d"; fi
-  _r1=$(svm destroy accept-a < /dev/null); _c1=$?
-  _r2=$(svm destroy accept-a --yes); _c2=$?
-  _gone=$("$SVM" ls --json 2>/dev/null | json_get "'accept-a' not in [v['name'] for v in s['vms']]")
-  _r3=$(svm destroy accept-a --yes); _c3=$?
-  _r4=$(svm destroy zone --yes); _c4=$?
-  _d="without a terminal: exit $_c1; --yes: exit $_c2 $_r2; gone from ls: $_gone; again: exit $_c3 $_r3; zone: exit $_c4 $_r4"
-  if [ "$_c1" = 1 ] && [ "$_c2" = 0 ] && [ "$_gone" = True ] && [ "$_c3" = 1 ] && [ "$_c4" = 1 ]; then
-    row vms.destroy PASS "$_d"; else row vms.destroy FAIL "$_d"; fi
-  _st=$(status_json | json_get "'%d %d' % (len([v for v in s['vms'] if v['state'] == 'running' and v['ctl']]), len([w for w in s['wires'] if w['relay'] and w['gw'] and w['zone']]))")
-  _kept=no; [ -f "$DISKS/zone/disk.raw" ] && _kept=yes
-  if [ "$_st" = "2 2" ] && [ $_kept = yes ]; then row vms.default-kept PASS "both VMs running with ctl, both wires linked, the zone disk kept"
-  else row vms.default-kept FAIL "running with ctl, wires linked: ${_st:-?}; zone disk kept: $_kept"; fi
-}
 vms_rows
 
 _r=$(svm down) || row down FAIL "$_r"

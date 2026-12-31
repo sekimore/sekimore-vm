@@ -3,30 +3,58 @@
 //! runs) both call these functions, so both give the same answers.
 //!
 //! ```text
-//! <home>/vms.json   {"format": 1, "next": 3, "vms": [{"name": "shop", "id": "z2", "memory_mib": 8192}]}
-//! <home>/vms.lock   held while the file is read and replaced
-//! <disks>/<id>/     the zone VM's disk and boot files, as vm/zone/ is the default one's
+//! <home>/state.sqlite3   the runtime's state (0600; WAL): table vms, and meta with the next id
+//! <disks>/z<id>/         a zone VM's disk and boot files, as vm/zone/ is the default one's
 //! ```
 //!
-//! The default zone VM ([`DEFAULT_VM`]) is not in the file: it is there without being created, with
-//! the id `zone`, and its sizes are the settings' `[vm]`. An id is short and never used twice, so a
-//! socket path stays short whatever the name, and a name (letter case, a device name on Windows)
-//! never becomes a path. A rename changes the name only.
+//! The default zone VM ([`DEFAULT_VM`]) is not in the table: it is there without being created,
+//! with the folder `zone`, and its sizes are the settings' `[vm]`. An id is a number that is never
+//! used twice, so a socket path stays short whatever the name, and a name (letter case, a device
+//! name on Windows) never becomes a path. A rename changes the name only.
+//!
+//! Writes are transactions (`BEGIN IMMEDIATE`), so CLIs and the daemon may write at once. The table
+//! refuses what would give two names one disk (`UNIQUE`, `CHECK`), and every read checks the rows
+//! once more: the file is the person's, and a hand can change it past its checks. Later state (a
+//! rename's record, a suspended VM's mark) goes into the same file, as new tables and columns;
+//! the queries name their columns, so a column added by a later version does not disturb.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
 
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sekimore_vm_api::{CreateVm, Destroyed, VmState, ZoneVm, ZoneVms, DEFAULT_VM};
-use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
 use crate::sizes;
 
-/// The format of `vms.json` this version writes, and the newest it reads.
-const FORMAT: u32 = 1;
+/// The schema this version makes (`PRAGMA user_version`), and the newest it reads.
+const SCHEMA: i64 = 1;
 /// Names nobody can create: the gw VM's and the default zone VM's.
 const RESERVED: [&str; 2] = ["gw", DEFAULT_VM];
+/// How long a write waits for another one (another CLI, the daemon) to end.
+const BUSY: Duration = Duration::from_secs(10);
+/// The first id: `z2`, beside the default `zone`.
+const FIRST_ID: i64 = 2;
+
+const TABLES: &str = "
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value INTEGER NOT NULL
+) STRICT;
+CREATE TABLE vms (
+    name TEXT NOT NULL UNIQUE CHECK (
+        length(name) BETWEEN 1 AND 64 AND name NOT GLOB '*[^a-z0-9-]*'
+        AND substr(name, 1, 1) <> '-' AND name NOT IN ('gw', 'zone')),
+    id INTEGER NOT NULL UNIQUE CHECK (id >= 2),
+    memory_mib INTEGER CHECK (memory_mib > 0),
+    cpus INTEGER CHECK (cpus > 0),
+    disk_mib INTEGER CHECK (disk_mib > 0),
+    created INTEGER NOT NULL
+) STRICT;
+INSERT INTO meta (key, value) VALUES ('next_id', 2);
+";
 
 /// Why a request about zone VMs is not done. Each says it in a sentence for a person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,185 +95,199 @@ impl std::fmt::Display for VmsError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Entry {
-    name: String,
-    id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    memory_mib: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cpus: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    disk_mib: Option<u64>,
-    /// What a later version of the same format wrote: kept as it is when the file is written again.
-    #[serde(flatten)]
-    other: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Registry {
-    format: u32,
-    /// The number of the next id: ids are never used twice.
-    next: u64,
-    vms: Vec<Entry>,
-    #[serde(flatten)]
-    other: serde_json::Map<String, serde_json::Value>,
-}
-
-impl Default for Registry {
-    fn default() -> Self {
-        Registry {
-            format: FORMAT,
-            next: 2,
-            vms: Vec::new(),
-            other: Default::default(),
-        }
-    }
-}
-
 /// A zone VM's name: `a-z 0-9 -`, 64 at most, not starting with `-` (as a project's name).
 pub fn valid_name(n: &str) -> bool {
     crate::folders::valid_name(n)
 }
 
-/// An id this module gave: `z` and a number. Anything else in the file is not deleted.
-fn valid_id(id: &str) -> bool {
-    id.strip_prefix('z').is_some_and(|n| {
-        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
-    })
+fn file(paths: &Paths) -> std::path::PathBuf {
+    paths.home.join("state.sqlite3")
 }
 
-/// The number of an id this module gave.
-fn id_number(id: &str) -> Option<u64> {
-    valid_id(id).then(|| id[1..].parse().ok()).flatten()
+fn failed(paths: &Paths) -> impl Fn(rusqlite::Error) -> VmsError + '_ {
+    move |e| VmsError::Failed(format!("{}: {e}", file(paths).display()))
 }
 
-fn file(paths: &Paths) -> PathBuf {
-    paths.home.join("vms.json")
+/// One row, as it was read.
+struct Row {
+    name: String,
+    id: i64,
+    memory_mib: Option<u64>,
+    cpus: Option<u32>,
+    disk_mib: Option<u64>,
 }
 
-/// Holds the lock on the registry while it lives.
-struct Locked(File);
-
-impl Drop for Locked {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
+/// The folder of a zone VM's disk: never anything but `z` and a number from 2.
+fn folder(id: i64) -> String {
+    format!("z{id}")
 }
 
-fn lock(paths: &Paths) -> Result<Locked, VmsError> {
-    let failed = |e: io::Error| VmsError::Failed(format!("{}: {e}", paths.home.display()));
-    if cfg!(unix) {
-        crate::sys::private_dir(&paths.home).map_err(failed)?;
-    } else {
-        fs::create_dir_all(&paths.home).map_err(failed)?;
-    }
-    let f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(paths.home.join("vms.lock"))
-        .map_err(failed)?;
-    f.lock().map_err(failed)?;
-    Ok(Locked(f))
-}
-
-fn read(paths: &Paths) -> Result<Registry, VmsError> {
+/// Opens the state, making it (and the home) when `make`; `None` when it is not there and not to
+/// be made. A newer schema is refused, not written.
+fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsError> {
     let f = file(paths);
-    let bytes = match fs::read(&f) {
-        Ok(b) => b,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Registry::default()),
-        Err(e) => return Err(VmsError::Failed(format!("{}: {e}", f.display()))),
-    };
-    let r: Registry = serde_json::from_slice(&bytes)
-        .map_err(|e| VmsError::Failed(format!("{}: {e}", f.display())))?;
-    if r.format > FORMAT {
+    let io_failed = |e: io::Error| VmsError::Failed(format!("{}: {e}", f.display()));
+    if !make && !f.exists() {
+        return Ok(None);
+    }
+    if make {
+        if cfg!(unix) {
+            crate::sys::private_dir(&paths.home).map_err(io_failed)?;
+        } else {
+            fs::create_dir_all(&paths.home).map_err(io_failed)?;
+        }
+        // made 0600 before SQLite opens it; its -wal and -shm files take the same mode
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .open(&f)
+                .map_err(io_failed)?;
+        }
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | if make {
+            OpenFlags::SQLITE_OPEN_CREATE
+        } else {
+            OpenFlags::empty()
+        };
+    let c = Connection::open_with_flags(&f, flags).map_err(failed(paths))?;
+    c.busy_timeout(BUSY).map_err(failed(paths))?;
+    // SQLite does not wait on its own for this one: another connection may be making the file
+    let end = std::time::Instant::now() + BUSY;
+    loop {
+        match c.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < end =>
+            {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            r => break r.map_err(failed(paths))?,
+        }
+    }
+    c.pragma_update(None, "foreign_keys", true)
+        .map_err(failed(paths))?;
+    let v: i64 = c
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(failed(paths))?;
+    if v > SCHEMA {
         return Err(VmsError::Failed(format!(
-            "{}: written by a newer sekimore-vm (format {}): use that one",
-            f.display(),
-            r.format
+            "{}: written by a newer sekimore-vm (schema {v}): use that one",
+            f.display()
         )));
     }
-    // a name is printed as it is, and an id names the folder that destroy deletes: a file edited
-    // by hand that could have two names on one disk, or a new one on an old disk, is not taken
+    if v < SCHEMA {
+        if !make {
+            // nothing was ever written: as no file
+            return Ok(None);
+        }
+        let mut c = c;
+        let t = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed(paths))?;
+        // another one may have made it while this one waited
+        let v: i64 = t
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(failed(paths))?;
+        if v < SCHEMA {
+            t.execute_batch(TABLES).map_err(failed(paths))?;
+            t.pragma_update(None, "user_version", SCHEMA)
+                .map_err(failed(paths))?;
+        }
+        t.commit().map_err(failed(paths))?;
+        return Ok(Some(c));
+    }
+    Ok(Some(c))
+}
+
+/// Every row, checked once more, and the next id. The table's checks hold for what this program
+/// writes; a file changed by hand past them (or with them off) is refused whole, before an id
+/// can name another VM's disk.
+fn rows(paths: &Paths, c: &Connection) -> Result<(Vec<Row>, i64), VmsError> {
     let broken = |why: String| {
         Err(VmsError::Failed(format!(
             "{}: {why}: nothing is changed; put it right by hand",
-            f.display()
+            file(paths).display()
         )))
     };
-    let mut names = std::collections::HashSet::new();
-    let mut ids = std::collections::HashSet::new();
-    for e in &r.vms {
-        if !valid_name(&e.name) {
-            return broken(format!("{:?} is not a name this program gave", e.name));
+    let next: Option<i64> = c
+        .query_row("SELECT value FROM meta WHERE key = 'next_id'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(failed(paths))?;
+    let Some(next) = next else {
+        return broken("no next id".into());
+    };
+    let mut q = c
+        .prepare("SELECT name, id, memory_mib, cpus, disk_mib FROM vms ORDER BY name")
+        .map_err(failed(paths))?;
+    let read = q
+        .query_map([], |r| {
+            Ok(Row {
+                name: r.get(0)?,
+                id: r.get(1)?,
+                memory_mib: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                cpus: r.get(3)?,
+                disk_mib: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+            })
+        })
+        .map_err(failed(paths))?;
+    let mut out: Vec<Row> = Vec::new();
+    for r in read {
+        let r = r.map_err(failed(paths))?;
+        if !valid_name(&r.name) || RESERVED.contains(&r.name.as_str()) {
+            return broken(format!("{:?} is not a name this program gave", r.name));
         }
-        let Some(n) = id_number(&e.id) else {
+        // the table's CHECK keeps them above 0; past it, a negative one would read as huge
+        if [r.memory_mib, r.disk_mib]
+            .iter()
+            .flatten()
+            .any(|v| *v > i64::MAX as u64)
+            || r.cpus == Some(0)
+        {
+            return broken(format!("{} has a size that is not one", r.name));
+        }
+        if r.id < FIRST_ID {
             return broken(format!(
-                "{} has the id {:?}, which this program did not give",
-                e.name, e.id
+                "{} has the id {}, which this program did not give",
+                r.name, r.id
             ));
-        };
-        if !names.insert(e.name.as_str()) {
-            return broken(format!("{} is in it twice", e.name));
         }
-        if !ids.insert(n) {
-            return broken(format!("the id {} is in it twice", e.id));
+        if let Some(o) = out.iter().find(|o| o.id == r.id || o.name == r.name) {
+            return broken(format!("{} and {} share a name or an id", o.name, r.name));
         }
-        if n >= r.next {
-            return broken(format!("the id {} is not below next ({})", e.id, r.next));
+        if r.id >= next {
+            return broken(format!(
+                "the id of {} is not below the next id ({next})",
+                r.name
+            ));
         }
+        out.push(r);
     }
-    if r.next < 2 {
-        return broken(format!("next is {}, below the first id", r.next));
+    if next < FIRST_ID {
+        return broken(format!("the next id is {next}, below the first"));
     }
-    Ok(r)
+    Ok((out, next))
 }
 
-fn write(paths: &Paths, r: &Registry) -> Result<(), VmsError> {
-    let f = file(paths);
-    let tmp = f.with_extension("json.new");
-    let failed = |e: io::Error| VmsError::Failed(format!("{}: {e}", f.display()));
-    let body = serde_json::to_vec_pretty(r).map_err(|e| VmsError::Failed(e.to_string()))?;
-    let mut t = File::create(&tmp).map_err(failed)?;
-    t.write_all(&body)
-        .and_then(|_| t.sync_all())
-        .map_err(failed)?;
-    drop(t);
-    replace(&tmp, &f).map_err(failed)?;
-    // the rename itself on the disk, too (Unix; Windows has no handle for a folder to flush)
-    #[cfg(unix)]
-    File::open(&paths.home)
-        .and_then(|d| d.sync_all())
-        .map_err(failed)?;
-    Ok(())
+/// A size as SQLite keeps it (a signed integer).
+fn mib(v: Option<u64>) -> Result<Option<i64>, VmsError> {
+    v.map(|v| i64::try_from(v).map_err(|_| VmsError::Invalid(format!("{v} MiB: not a size"))))
+        .transpose()
 }
 
-/// `rename`, tried again for a moment on Windows while another program (a virus scanner, an
-/// indexer) has the file open without sharing it.
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
-    let mut tries = 0;
-    loop {
-        match fs::rename(from, to) {
-            Err(e) if cfg!(windows) && tries < 20 && sharing(&e) => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            r => return r,
-        }
-    }
-}
-
-/// ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
-fn sharing(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 32))
-}
-
-fn zone_vm(paths: &Paths, name: &str, id: &str, state: VmState) -> ZoneVm {
-    let disk = paths.disk(id);
+fn zone_vm(paths: &Paths, name: &str, folder: &str, state: VmState) -> ZoneVm {
+    let disk = paths.disk(folder);
     ZoneVm {
         name: name.into(),
-        default: id == DEFAULT_VM,
+        default: folder == DEFAULT_VM,
         state,
         memory_mib: None,
         cpus: None,
@@ -255,11 +297,23 @@ fn zone_vm(paths: &Paths, name: &str, id: &str, state: VmState) -> ZoneVm {
     }
 }
 
+fn row_vm(paths: &Paths, r: &Row) -> ZoneVm {
+    ZoneVm {
+        memory_mib: r.memory_mib,
+        cpus: r.cpus,
+        disk_mib: r.disk_mib,
+        ..zone_vm(paths, &r.name, &folder(r.id), VmState::Stopped)
+    }
+}
+
 /// Every zone VM, the default one first and the others by name. `default` is the default one's
-/// state, as the daemon knows it (stopped when none runs). None of the others runs yet.
+/// state, as the daemon knows it (stopped when none runs). None of the others runs yet. A list
+/// makes no file.
 pub fn list(paths: &Paths, default: VmState) -> Result<ZoneVms, VmsError> {
-    // no lock: the file is only ever replaced whole, and a list makes no folder
-    let r = read(paths)?;
+    let rows = match open(paths, false)? {
+        Some(c) => rows(paths, &c)?.0,
+        None => Vec::new(),
+    };
     let mut first = zone_vm(paths, DEFAULT_VM, DEFAULT_VM, default);
     // the settings' [vm]; what cannot be read there, `status` and `up` say
     if let Ok(s) = sizes::wanted(paths) {
@@ -268,18 +322,7 @@ pub fn list(paths: &Paths, default: VmState) -> Result<ZoneVms, VmsError> {
         first.disk_mib = Some(s.disk_mib);
     }
     let mut vms = vec![first];
-    let mut rest: Vec<ZoneVm> = r
-        .vms
-        .iter()
-        .map(|e| ZoneVm {
-            memory_mib: e.memory_mib,
-            cpus: e.cpus,
-            disk_mib: e.disk_mib,
-            ..zone_vm(paths, &e.name, &e.id, VmState::Stopped)
-        })
-        .collect();
-    rest.sort_by(|a, b| a.name.cmp(&b.name));
-    vms.extend(rest);
+    vms.extend(rows.iter().map(|r| row_vm(paths, r)));
     Ok(ZoneVms { vms })
 }
 
@@ -289,8 +332,7 @@ pub fn create(paths: &Paths, c: &CreateVm) -> Result<ZoneVm, VmsError> {
     let n = &c.name;
     if !valid_name(n) {
         return Err(VmsError::Invalid(format!(
-            "{:?}: a name is a-z 0-9 -, 64 at most, not starting with -",
-            n
+            "{n:?}: a name is a-z 0-9 -, 64 at most, not starting with -"
         )));
     }
     if RESERVED.contains(&n.as_str()) {
@@ -304,29 +346,38 @@ pub fn create(paths: &Paths, c: &CreateVm) -> Result<ZoneVm, VmsError> {
             .map_err(|e| VmsError::Failed(format!("this computer's size: {e}")))?;
         sizes::check_new(&computer, c.memory_mib, c.cpus, c.disk_mib).map_err(VmsError::Invalid)?;
     }
-    let _l = lock(paths)?;
-    let mut r = read(paths)?;
-    if r.vms.iter().any(|e| e.name == *n) {
+    let mut db = open(paths, true)?.ok_or_else(|| VmsError::Failed("no state".into()))?;
+    let t = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failed(paths))?;
+    let (rows, id) = rows(paths, &t)?;
+    if rows.iter().any(|r| r.name == *n) {
         return Err(VmsError::Conflict(format!("{n} is there already")));
     }
-    let id = format!("z{}", r.next);
-    let e = Entry {
-        name: n.clone(),
-        id: id.clone(),
-        memory_mib: c.memory_mib,
-        cpus: c.cpus,
-        disk_mib: c.disk_mib,
-        other: Default::default(),
-    };
-    r.next += 1;
-    r.vms.push(e);
-    write(paths, &r)?;
-    Ok(ZoneVm {
-        memory_mib: c.memory_mib,
-        cpus: c.cpus,
-        disk_mib: c.disk_mib,
-        ..zone_vm(paths, n, &id, VmState::Stopped)
-    })
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    t.execute(
+        "INSERT INTO vms (name, id, memory_mib, cpus, disk_mib, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![n, id, mib(c.memory_mib)?, c.cpus, mib(c.disk_mib)?, created],
+    )
+    .map_err(failed(paths))?;
+    t.execute(
+        "UPDATE meta SET value = ?1 WHERE key = 'next_id'",
+        params![id + 1],
+    )
+    .map_err(failed(paths))?;
+    t.commit().map_err(failed(paths))?;
+    Ok(row_vm(
+        paths,
+        &Row {
+            name: n.clone(),
+            id,
+            memory_mib: c.memory_mib,
+            cpus: c.cpus,
+            disk_mib: c.disk_mib,
+        },
+    ))
 }
 
 /// Removes `p` if it is there; what stays, with why.
@@ -355,25 +406,24 @@ pub fn destroy(paths: &Paths, name: &str) -> Result<Destroyed, VmsError> {
             "{name} is the default zone VM: this version does not delete it"
         )));
     }
+    let missing = || VmsError::Missing(format!("{name}: no zone VM of that name"));
     if !valid_name(name) {
         return Err(VmsError::Missing(format!(
             "{name:?}: no zone VM of that name"
         )));
     }
-    let _l = lock(paths)?;
-    let mut r = read(paths)?;
-    let Some(i) = r.vms.iter().position(|e| e.name == name) else {
-        return Err(VmsError::Missing(format!(
-            "{name}: no zone VM of that name"
-        )));
+    let Some(mut db) = open(paths, false)? else {
+        return Err(missing());
     };
-    let id = r.vms[i].id.clone();
-    if !valid_id(&id) {
-        return Err(VmsError::Failed(format!(
-            "{}: {name} has the id {id:?}, which this program did not give: nothing is deleted",
-            file(paths).display()
-        )));
-    }
+    // the files go while no other write can give the name or the id to another VM
+    let t = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failed(paths))?;
+    let (rows, _) = rows(paths, &t)?;
+    let Some(r) = rows.iter().find(|r| r.name == name) else {
+        return Err(missing());
+    };
+    let id = folder(r.id);
     let mut removed = Vec::new();
     let mut stays = Vec::new();
     let log = |name: String| paths.log_dir().join(name);
@@ -395,8 +445,9 @@ pub fn destroy(paths: &Paths, name: &str) -> Result<Destroyed, VmsError> {
             stays.join("; ")
         )));
     }
-    r.vms.remove(i);
-    write(paths, &r)?;
+    t.execute("DELETE FROM vms WHERE name = ?1", params![name])
+        .map_err(failed(paths))?;
+    t.commit().map_err(failed(paths))?;
     Ok(Destroyed {
         name: name.into(),
         removed,
@@ -427,29 +478,55 @@ mod tests {
         }
     }
 
-    fn home() -> TestDir {
-        TestDir::new()
+    fn home() -> (TestDir, Paths) {
+        let d = TestDir::new();
+        let p = paths(&d.join("state"));
+        (d, p)
+    }
+
+    /// The state as a person's hand would change it: past the table's checks.
+    fn by_hand(p: &Paths, sql: &str) {
+        let c = Connection::open(file(p)).unwrap();
+        c.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        c.execute_batch(sql).unwrap();
+    }
+
+    fn next_id(p: &Paths) -> i64 {
+        let c = Connection::open(file(p)).unwrap();
+        c.query_row("SELECT value FROM meta WHERE key = 'next_id'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
     }
 
     #[test]
     fn ids_are_never_used_twice() {
-        let h = home();
-        let p = paths(&h.join("state"));
+        let (_d, p) = home();
         assert_eq!(
             create(&p, &named("a")).unwrap().disk,
             p.disk("z2").display().to_string()
         );
         destroy(&p, "a").unwrap();
+        let again = create(&p, &named("a")).unwrap();
+        assert_eq!(again.disk, p.disk("z3").display().to_string());
+        assert_eq!(next_id(&p), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, p) = home();
         create(&p, &named("a")).unwrap();
-        let r = read(&p).unwrap();
-        assert_eq!(r.vms[0].id, "z3");
-        assert_eq!(r.next, 4);
+        let mode = |f: &Path| fs::metadata(f).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file(&p)), 0o600);
+        assert_eq!(mode(&p.home), 0o700);
     }
 
     #[test]
     fn a_name_is_never_a_path() {
-        let h = home();
-        let p = paths(&h.join("state"));
+        let (_d, p) = home();
         for n in [
             "",
             "../x",
@@ -459,6 +536,7 @@ mod tests {
             "a b",
             "gw",
             "zone",
+            "é",
             &"a".repeat(65),
         ] {
             assert!(
@@ -470,9 +548,26 @@ mod tests {
     }
 
     #[test]
+    fn the_table_itself_refuses_what_could_share_a_disk() {
+        let (_d, p) = home();
+        create(&p, &named("a")).unwrap();
+        let c = Connection::open(file(&p)).unwrap();
+        for sql in [
+            "INSERT INTO vms (name, id, created) VALUES ('b', 2, 0)",
+            "INSERT INTO vms (name, id, created) VALUES ('a', 9, 0)",
+            "INSERT INTO vms (name, id, created) VALUES ('c', 1, 0)",
+            "INSERT INTO vms (name, id, created) VALUES ('zone', 9, 0)",
+            "INSERT INTO vms (name, id, created) VALUES ('B', 9, 0)",
+            "INSERT INTO vms (name, id, created) VALUES ('x', 'z9', 0)",
+            "INSERT INTO vms (name, id, created, memory_mib) VALUES ('y', 9, 0, 0)",
+        ] {
+            assert!(c.execute(sql, []).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
     fn destroy_removes_the_folder_and_the_logs() {
-        let h = home();
-        let p = paths(&h.join("state"));
+        let (_d, p) = home();
         create(&p, &named("shop")).unwrap();
         fs::create_dir_all(p.disks.join("z2")).unwrap();
         fs::write(p.disk("z2"), b"x").unwrap();
@@ -491,8 +586,7 @@ mod tests {
     #[test]
     fn a_destroy_cut_short_is_finished_by_the_next() {
         use std::os::unix::fs::PermissionsExt;
-        let h = home();
-        let p = paths(&h.join("state"));
+        let (_d, p) = home();
         create(&p, &named("shop")).unwrap();
         let inner = p.disks.join("z2").join("boot");
         fs::create_dir_all(&inner).unwrap();
@@ -515,45 +609,40 @@ mod tests {
         assert_eq!(list(&p, VmState::Stopped).unwrap().vms.len(), 1);
     }
 
-    /// A file put together by hand: destroy must not take another VM's disk for this one's.
+    /// A state changed by hand: destroy must not take another VM's disk for this one's.
     #[test]
-    fn a_file_whose_ids_do_not_add_up_deletes_nothing() {
-        let h = home();
-        let p = paths(&h.join("state"));
-        for d in ["zone", "z2", "z3"] {
-            fs::create_dir_all(p.disks.join(d)).unwrap();
-        }
-        let entry = |name: &str, id: &str| format!(r#"{{"name": "{name}", "id": "{id}"}}"#);
-        let cases = [
-            ("an id not given", 4, vec![entry("x", "zone")]),
-            ("a path as id", 4, vec![entry("x", "z2/../zone")]),
-            ("z0", 4, vec![entry("x", "z0")]),
-            ("z", 4, vec![entry("x", "z")]),
-            ("z02", 4, vec![entry("x", "z02")]),
+    fn a_state_whose_ids_do_not_add_up_deletes_nothing() {
+        for (what, sql) in [
             (
-                "one disk, two names",
-                4,
-                vec![entry("x", "z2"), entry("y", "z2")],
+                "an id below the first",
+                "UPDATE vms SET id = 1 WHERE name = 'x'",
             ),
             (
-                "one name twice",
-                4,
-                vec![entry("x", "z2"), entry("x", "z3")],
+                "a name not given",
+                "UPDATE vms SET name = 'X' WHERE name = 'y'",
+            ),
+            (
+                "a reserved name",
+                "UPDATE vms SET name = 'zone' WHERE name = 'y'",
             ),
             // the next create would get the disk of y
             (
                 "next not above the ids",
-                3,
-                vec![entry("x", "z2"), entry("y", "z3")],
+                "UPDATE meta SET value = 3 WHERE key = 'next_id'",
             ),
-            ("next below the first", 1, vec![]),
-        ];
-        for (what, next, vms) in cases {
-            let body = format!(
-                r#"{{"format": 1, "next": {next}, "vms": [{}]}}"#,
-                vms.join(",")
-            );
-            fs::write(file(&p), &body).unwrap();
+            (
+                "next below the first",
+                "UPDATE meta SET value = 1 WHERE key = 'next_id'",
+            ),
+            ("no next", "DELETE FROM meta"),
+        ] {
+            let (_d, p) = home();
+            create(&p, &named("x")).unwrap();
+            create(&p, &named("y")).unwrap();
+            for d in ["zone", "z2", "z3"] {
+                fs::create_dir_all(p.disks.join(d)).unwrap();
+            }
+            by_hand(&p, sql);
             assert_eq!(destroy(&p, "x").unwrap_err().code(), 500, "{what}");
             assert_eq!(create(&p, &named("new")).unwrap_err().code(), 500, "{what}");
             assert_eq!(
@@ -561,31 +650,63 @@ mod tests {
                 500,
                 "{what}"
             );
-            assert_eq!(fs::read_to_string(file(&p)).unwrap(), body, "{what}");
-        }
-        for d in ["zone", "z2", "z3"] {
-            assert!(p.disks.join(d).exists(), "{d}");
+            for d in ["zone", "z2", "z3"] {
+                assert!(p.disks.join(d).exists(), "{what}: {d}");
+            }
         }
     }
 
     #[test]
-    fn what_a_later_version_wrote_stays() {
-        let h = home();
-        let p = paths(&h.join("state"));
-        let body = r#"{"format": 1, "next": 3, "later": [1],
-            "vms": [{"name": "a", "id": "z2", "label": "kept"}]}"#;
-        fs::write(file(&p), body).unwrap();
-        create(&p, &named("b")).unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&fs::read(file(&p)).unwrap()).unwrap();
-        assert_eq!(v["later"], serde_json::json!([1]));
-        assert_eq!(v["vms"][0]["label"], "kept");
-        assert_eq!(v["vms"][1]["id"], "z3");
+    fn a_name_put_in_by_hand_is_not_printed() {
+        let (_d, p) = home();
+        create(&p, &named("x")).unwrap();
+        by_hand(
+            &p,
+            "UPDATE vms SET name = char(27) || '[2J' WHERE name = 'x'",
+        );
+        let e = list(&p, VmState::Stopped).unwrap_err();
+        assert_eq!(e.code(), 500);
+        assert!(!e.message().contains('\u{1b}'), "{e}");
     }
 
+    #[test]
+    fn a_column_a_later_version_added_is_kept() {
+        let (_d, p) = home();
+        create(&p, &named("a")).unwrap();
+        by_hand(
+            &p,
+            "ALTER TABLE vms ADD COLUMN label TEXT; UPDATE vms SET label = 'kept';",
+        );
+        create(&p, &named("b")).unwrap();
+        assert_eq!(list(&p, VmState::Stopped).unwrap().vms.len(), 3);
+        let c = Connection::open(file(&p)).unwrap();
+        let l: String = c
+            .query_row("SELECT label FROM vms WHERE name = 'a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(l, "kept");
+    }
+
+    #[test]
+    fn a_newer_schema_is_not_written() {
+        let (_d, p) = home();
+        create(&p, &named("a")).unwrap();
+        by_hand(&p, "PRAGMA user_version = 2");
+        assert_eq!(create(&p, &named("b")).unwrap_err().code(), 500);
+        assert!(list(&p, VmState::Stopped)
+            .unwrap_err()
+            .message()
+            .contains("newer"));
+        let c = Connection::open(file(&p)).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM vms", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    /// Several CLIs and the daemon at once: each its own id, none lost.
     #[test]
     fn creates_at_once_get_ids_of_their_own() {
-        let h = home();
-        let p = paths(&h.join("state"));
+        let (_d, p) = home();
         let threads: Vec<_> = (0..8)
             .map(|i| {
                 let p = p.clone();
@@ -595,32 +716,7 @@ mod tests {
         let disks: std::collections::HashSet<String> =
             threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(disks.len(), 8);
-        let r = read(&p).unwrap();
-        assert_eq!((r.vms.len(), r.next), (8, 10));
-    }
-
-    #[test]
-    fn a_name_edited_in_is_not_printed() {
-        let h = home();
-        let p = paths(&h.join("state"));
-        let bad = "\u{1b}[2J";
-        let name = serde_json::to_string(bad).unwrap();
-        let body =
-            format!(r#"{{"format": 1, "next": 3, "vms": [{{"name": {name}, "id": "z2"}}]}}"#);
-        fs::write(file(&p), body).unwrap();
-        let e = list(&p, VmState::Stopped).unwrap_err();
-        assert_eq!(e.code(), 500);
-        assert!(!e.message().contains('\u{1b}'), "{e}");
-    }
-
-    #[test]
-    fn a_newer_format_is_not_overwritten() {
-        let h = home();
-        let p = paths(&h.join("state"));
-        fs::write(file(&p), br#"{"format": 2, "next": 9, "vms": []}"#).unwrap();
-        assert_eq!(create(&p, &named("a")).unwrap_err().code(), 500);
-        assert!(fs::read_to_string(file(&p))
-            .unwrap()
-            .contains("\"format\": 2"));
+        assert_eq!(list(&p, VmState::Stopped).unwrap().vms.len(), 9);
+        assert_eq!(next_id(&p), 10);
     }
 }

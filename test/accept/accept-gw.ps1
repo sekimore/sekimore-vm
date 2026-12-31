@@ -685,6 +685,9 @@ try {
   foreach ($w in $st.wires) { $badFrames += $w.bad[0] + $w.bad[1] }
   Row 'relay.bad-frames' $(if ($badFrames -eq 0) { 'PASS' } else { 'FAIL' }) "malformed frames on both wires: $badFrames"
 
+  # --- vms.*: named zone VMs beside the running ones (lib.ps1) --------------------------------------
+  Vms-Rows
+
   # --- the zone VM boots again from its disk: the containers come back on their wires by themselves ------------
   $r = Svm @('down')
   $t0 = Get-Date

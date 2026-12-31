@@ -135,7 +135,7 @@ fn none_created_lists_the_default_one_only() {
     // the sizes the settings' [vm] gives it (none: from this computer)
     assert!(l.vms[0].memory_mib.is_some_and(|m| m >= 2048));
     // ls keeps nothing behind but its lock
-    assert!(!h.paths.home.join("vms.json").exists());
+    assert!(!h.paths.home.join("state.sqlite3").exists());
 }
 
 #[test]
@@ -336,5 +336,26 @@ fn an_older_daemon_is_named() {
             "{args:?}: {err}"
         );
     }
-    assert!(!h.paths.home.join("vms.json").exists());
+    assert!(!h.paths.home.join("state.sqlite3").exists());
+}
+
+/// CLIs at once, as several terminals and scripts: each its own zone VM and id, none lost.
+#[test]
+fn creates_from_several_clis_at_once() {
+    let h = std::sync::Arc::new(Home::new());
+    let runs: Vec<_> = (0..6)
+        .map(|i| {
+            let h = h.clone();
+            std::thread::spawn(move || h.cli(&["create", &format!("vm{i}"), "--json"]))
+        })
+        .collect();
+    let mut disks = std::collections::HashSet::new();
+    for r in runs {
+        let (code, out, err) = r.join().unwrap();
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        let v: ZoneVm = serde_json::from_str(&out).unwrap();
+        disks.insert(v.disk);
+    }
+    assert_eq!(disks.len(), 6);
+    assert_eq!(h.names().len(), 7);
 }
