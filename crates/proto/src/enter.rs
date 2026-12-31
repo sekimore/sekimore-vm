@@ -55,6 +55,13 @@ pub const WINDOW: usize = 256 * 1024;
 /// The longest body of a [`Start`].
 pub const START_MAX: usize = 128 * 1024;
 
+/// Settings for git, as `git -c` hands them to its own children: `'name=value'`, separated by spaces.
+/// All of them hold, and the last one wins.
+pub const GIT_VAR: &str = "GIT_CONFIG_PARAMETERS";
+/// The variables that a gateway may set for all programs of its zone: who writes them and who reads
+/// them take no other. `image/zone/provision.sh` has the list again, for the container's services.
+pub const GATEWAY_VARS: &[&str] = &[GIT_VAR];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
     Sandbox,

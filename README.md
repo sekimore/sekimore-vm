@@ -51,6 +51,8 @@ environment goes in except the terminal's kind.
 - A container can make its prompt look like your own. `shell` says on a line of its own which zone it
   enters, and when it ended.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
+- The gateway may name variables for all programs of a zone. `exec`, `shell` and SSH set them when they start; a
+  value of your own that is set later, in a profile or a shell, stays.
 - A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
   `docker run`) goes on until `down`.
 - `down` gives each container 25 s for a clean stop, then kills it: what was not written by then can be

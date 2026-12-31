@@ -12,6 +12,7 @@ fn ask(command: &[&str]) -> UnixStream {
     let cfg = Config {
         incus: "/nonexistent".into(),
         control: "/nonexistent".into(),
+        env: "/nonexistent".into(),
         sync: command.iter().map(|s| s.to_string()).collect(),
         signing: None,
         api: None,

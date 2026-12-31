@@ -13,6 +13,8 @@
 //! on, never looked into.
 #![cfg(target_os = "linux")]
 
+mod env;
+mod login;
 mod session;
 pub mod sync;
 mod sys;
@@ -32,6 +34,8 @@ pub struct Config {
     pub incus: PathBuf,
     /// Where the control channel's own server listens.
     pub control: PathBuf,
+    /// `<zone>.env` in here: the variables of the zone's gateway ([`env`]).
+    pub env: PathBuf,
     /// The command for the guest's half of the folder sync, on stdin and stdout.
     pub sync: Vec<String>,
     /// Where sekimore-gw takes the stream of signatures; none in the zone VM.
