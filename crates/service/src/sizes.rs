@@ -457,6 +457,32 @@ pub fn wanted(paths: &Paths) -> Result<ZoneSizes, String> {
         .map_err(|e| format!("{}: {e}", paths.settings.display()))
 }
 
+/// Whether sizes given for a new zone VM can be had on this computer: as `[vm]` would be checked for
+/// a disk not made yet. Said with the CLI's words (`memory`, not `vm.memory`).
+pub fn check_new(
+    c: &Computer,
+    memory_mib: Option<u64>,
+    cpus: Option<u32>,
+    disk_mib: Option<u64>,
+) -> Result<(), String> {
+    // as a person would write it: in G when it is whole, which takes the larger numbers
+    let written = |m: u64| match m % GIB {
+        0 => format!("{}G", m / GIB),
+        _ => format!("{m}M"),
+    };
+    let v = Vm {
+        memory: memory_mib.map(written),
+        cpus,
+        disk: disk_mib.map(written),
+        ..Default::default()
+    };
+    compute(&v, c, &Have::default()).map(|_| ()).map_err(|e| {
+        e.replace("vm.memory", "memory")
+            .replace("vm.cpus", "cpus")
+            .replace("vm.disk", "disk")
+    })
+}
+
 /// What is to be said of a disk whose record does not tell all. Before `fit_disk`, which changes it.
 pub fn disk_note(paths: &Paths) -> Option<String> {
     let v = read(&paths.settings).ok()?;

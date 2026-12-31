@@ -38,6 +38,7 @@ toml = { version = "1.2", default-features = false, features = ["parse", "serde"
 unicode-normalization = "0.1"
 uds_windows = "1.2"
 windows-sys = "0.61"
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [profile.release]
 strip = "debuginfo"

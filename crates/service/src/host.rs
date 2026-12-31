@@ -116,6 +116,11 @@ pub trait Host: Send + Sync {
     fn space_note(&self, _disk_mib: u64) -> Option<String> {
         None
     }
+    /// Where things are kept, for the zone VMs' names ([`crate::vms`]); `None` in tests that have
+    /// no folder.
+    fn paths(&self) -> Option<&crate::config::Paths> {
+        None
+    }
 }
 
 pub struct RealHost {
@@ -125,6 +130,9 @@ pub struct RealHost {
 }
 
 impl Host for RealHost {
+    fn paths(&self) -> Option<&crate::config::Paths> {
+        Some(&self.paths)
+    }
     fn vmm_commit(&self) -> String {
         self.commit.clone()
     }

@@ -380,6 +380,9 @@ try {
     Row 'daemon.crash' $(if ($left.Count -eq 0 -and $kids.Count -ge 2 -and $back) { 'PASS' } else { 'FAIL' }) $d
   } else { Row 'daemon.crash' 'FAIL' 'no daemon in status after the second up' }
 
+  # --- vms.*: named zone VMs beside the running ones (lib.ps1) --------------------------------------
+  Vms-Rows
+
   $r = Svm @('down')
   if ($r.Code -ne 0) { Row 'down' 'FAIL' $r.Out }
   Row 'admin.none' 'PASS' 'the daemon, OpenVMM (both VMs), the relays and every check ran from this non-elevated PowerShell (admin.elevated)'

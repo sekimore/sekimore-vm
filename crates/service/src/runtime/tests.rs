@@ -155,7 +155,8 @@ fn sizes_of(memory: u64) -> ZoneSizes {
 }
 
 #[derive(Clone)]
-struct Fake(Arc<StdMutex<World>>);
+/// The world of the VMs, and where things are kept (the zone VMs' names), if anywhere.
+struct Fake(Arc<StdMutex<World>>, Option<crate::config::Paths>);
 
 impl Fake {
     fn new(f: impl FnOnce(&mut World)) -> Fake {
@@ -165,7 +166,7 @@ impl Fake {
             ..Default::default()
         };
         f(&mut w);
-        Fake(Arc::new(StdMutex::new(w)))
+        Fake(Arc::new(StdMutex::new(w)), None)
     }
     fn w(&self) -> std::sync::MutexGuard<'_, World> {
         self.0.lock().unwrap()
@@ -402,6 +403,9 @@ impl Host for Fake {
     }
     fn space_note(&self, _: u64) -> Option<String> {
         self.w().space.clone()
+    }
+    fn paths(&self) -> Option<&crate::config::Paths> {
+        self.1.as_ref()
     }
 }
 
@@ -1438,6 +1442,45 @@ fn the_file_leaves_the_proxy_to_the_host_if_the_gateway_knows_of_one() {
         };
         assert!(file.contains(end), "{file}");
     }
+}
+
+#[test]
+fn the_zone_vms_list_the_default_one_as_the_daemon_runs_it() {
+    let d = sekimore_vm_sync::testdir::TestDir::new();
+    let home = d.join("state");
+    let paths = crate::config::Paths::from_lookup(|k| match k {
+        "SEKIMORE_VM_HOME" => Some(home.clone()),
+        "HOME" => Some(d.join("u")),
+        _ => None,
+    })
+    .unwrap();
+    let mut f = Fake::new(|_| {});
+    f.1 = Some(paths);
+    let svc = Service::new(f, fast());
+    let shown = |svc: &Service<Fake>| -> Vec<(String, VmState)> {
+        let l = svc.zone_vms().unwrap();
+        l.vms.into_iter().map(|v| (v.name, v.state)).collect()
+    };
+    assert_eq!(shown(&svc), [("zone".to_string(), VmState::Stopped)]);
+    svc.create_vm(&CreateVm {
+        name: "shop".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    svc.up().unwrap();
+    assert_eq!(
+        shown(&svc),
+        [
+            ("zone".to_string(), VmState::Running),
+            ("shop".to_string(), VmState::Stopped)
+        ]
+    );
+    assert_eq!(svc.destroy_vm("zone").unwrap_err().code(), 409);
+    svc.destroy_vm("shop").unwrap();
+    assert_eq!(svc.destroy_vm("shop").unwrap_err().code(), 404);
+    // a host without a home folder says so
+    let bare = Service::new(Fake::new(|_| {}), fast());
+    assert_eq!(bare.zone_vms().unwrap_err().code(), 500);
 }
 
 /// A client pages the gateway's records through the daemon: the query reaches the gateway as it
