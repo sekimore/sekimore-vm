@@ -80,6 +80,8 @@ pub struct Pair {
     pub dir: TestDir,
     pub handle: Handle,
     pub opts: Options,
+    /// The name of the host's folder.
+    pub host: &'static str,
     /// Bytes each new link lives for.
     pub life: Arc<AtomicU64>,
     run: Option<JoinHandle<()>>,
@@ -100,6 +102,7 @@ impl Pair {
             dir,
             handle: Handle::default(),
             opts,
+            host: "host",
             life: Arc::new(AtomicU64::new(u64::MAX)),
             run: None,
         }
@@ -121,7 +124,7 @@ impl Pair {
 
     pub fn start(&mut self) {
         let mut f = Folder::open(
-            &self.dir.join("host"),
+            &self.dir.join(self.host),
             &self.dir.join("state"),
             self.opts.clone(),
         )
