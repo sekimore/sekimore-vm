@@ -22,7 +22,9 @@ use crate::model::{Key, Rec};
 use crate::tree::CHUNK;
 
 /// The first message names it; another one is refused.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
+/// How an agent refuses another version of it, before its own number.
+pub const SPEAKS: &str = "this side speaks sync, protocol ";
 const JSON_MAX: usize = 1 << 20;
 /// Bytes that wait in each direction.
 const QUEUE_MAX: usize = 1 << 20;
@@ -35,6 +37,8 @@ pub enum Msg {
     Hello {
         protocol: u32,
         kind: String,
+        /// Which one below the agent's own folder; empty: that one itself.
+        folder: String,
     },
     Scan {
         exclude: Vec<String>,

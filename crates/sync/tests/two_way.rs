@@ -1316,6 +1316,7 @@ fn the_agent_ends_after_a_host_that_left_without_a_word() {
         c.send(&Msg::Hello {
             protocol: PROTOCOL,
             kind: "sync".into(),
+            folder: String::new(),
         })
         .unwrap();
         // not "still in use"

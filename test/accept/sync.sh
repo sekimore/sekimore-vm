@@ -28,7 +28,7 @@ sync_rows() {
   while read -r _k _s _r _d; do
     [ "$_k" = ROW ] && case $_r in PASS|FAIL|INFO) row "$_s" "$_r" "$_d" ;; esac
   done < "$_out"
-  for _k in refused start both-ways conflict hostile question many stop; do
+  for _k in refused start both-ways conflict hostile question many stop zone-folder; do
     grep -qE "^ROW sync\.$_k (PASS|FAIL|INFO) " "$_out" || row "sync.$_k" FAIL "not checked: $(tail_of "$_out" 5)"
   done
 }

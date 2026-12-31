@@ -12,9 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::history::{By, Keep};
 use crate::model::Key;
 use crate::names::{path_problem, Exclude};
-use crate::tree::{Ahead, Fail, Limits, Tree, CHUNK};
+use crate::os::{Dir, Kind};
+use crate::tree::{join, Ahead, Fail, Limits, Tree, CHUNK};
 use crate::watch::Watch;
-use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, PROTOCOL};
+use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, PROTOCOL, SPEAKS};
 use crate::{BATCH_FILES, HISTORY_DAYS, STAGE_FILES};
 
 /// How long a stalled host is waited for in the middle of something.
@@ -29,6 +30,8 @@ const PART: usize = 256 * 1024;
 /// files in the folder that look like left ones; it lies on the VM's own disk, which has little room.
 const HISTORY_MAX: u64 = 256 << 20;
 const WAIT_MAX: Duration = Duration::from_secs(300);
+/// Between looks whether the folder is still in its place: no notice tells that.
+const IN_PLACE: Duration = Duration::from_secs(2);
 
 const OLDEST_GOES: Keep = Keep {
     by: By::Host,
@@ -36,35 +39,69 @@ const OLDEST_GOES: Keep = Keep {
     apart: false,
 };
 
-struct Agent {
+/// The folder that is synced: `below` the one this program is for, which nobody can replace. What is
+/// on the way there is the zone's, to rename and to turn into links.
+struct Place<'a> {
+    folder: &'a Path,
+    below: String,
+}
+
+impl Place<'_> {
+    /// Part by part, never through a link.
+    fn open(&self) -> io::Result<Dir> {
+        let mut dir = Dir::open_path(self.folder)?;
+        let mut at = String::new();
+        for part in self.below.split('/').filter(|p| !p.is_empty()) {
+            at = join(&at, part);
+            let no = |why: &str| Err(io::Error::other(format!("{at}: {why}")));
+            dir = match dir.stat(part)?.map(|m| m.kind) {
+                None => return no("there is no such folder in the zone"),
+                Some(Kind::Link) => return no("a link, which is not followed"),
+                Some(Kind::File | Kind::Other) => return no("not a folder"),
+                // it may be another thing by now: then this fails
+                Some(Kind::Dir) => dir.open_dir(part)?,
+            };
+        }
+        Ok(dir)
+    }
+
+    fn holds(&self, tree: &Tree) -> bool {
+        self.below.is_empty() || self.open().is_ok_and(|d| tree.is_of(&d))
+    }
+}
+
+struct Agent<'a> {
     conn: Conn,
+    place: Place<'a>,
     tree: Tree,
     watch: Watch,
     /// Something changed after the last scan began.
     changed: bool,
 }
 
-/// Serves `folder` until the link ends. `private` is a directory of the agent's own, outside the
-/// folder: the history, and the folder's id.
+/// Serves `folder`, or the one below it that the host names, until the link ends. `private` is a
+/// directory of the agent's own, outside the folder: the history, and the folder's id.
 pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
     let mut conn = Conn::new(link, TIMEOUT)?;
     // not a byte before the host's first message: until then others may write on this stream (the
     // guest agent says that this program started)
     let first = conn.recv_until(Instant::now() + FIRST)?;
     conn.keep_alive();
-    match first {
+    let below = match first {
         Some(Msg::Hello {
             protocol: PROTOCOL,
             kind,
-        }) if kind == "sync" => {}
+            folder,
+        }) if kind == "sync" && (folder.is_empty() || path_problem(&folder).is_none()) => folder,
         _ => {
             conn.send(&Msg::Failed {
-                why: format!("this side speaks sync, protocol {PROTOCOL}"),
+                why: format!("{SPEAKS}{PROTOCOL}"),
             })?;
             return conn.drain();
         }
-    }
-    let opened = open(folder, private);
+    };
+    let place = Place { folder, below };
+    let opened = place.open().and_then(|top| open(top, private));
     let (tree, id, _lock) = match opened {
         Ok(r) => r,
         Err(e) => {
@@ -80,20 +117,21 @@ pub fn serve(link: Link, folder: &Path, private: &Path) -> io::Result<()> {
     })?;
     let mut a = Agent {
         conn,
+        place,
         tree,
         watch: Watch::default(),
         changed: false,
     };
-    let r = a.run(folder);
+    let r = a.run();
     match a.conn.check() {
         Err(_) => Ok(()), // the host went away: the usual end
         Ok(()) => r,
     }
 }
 
-fn open(folder: &Path, private: &Path) -> io::Result<(Tree, String, File)> {
+fn open(top: Dir, private: &Path) -> io::Result<(Tree, String, File)> {
     let lock = alone(private)?;
-    let mut tree = Tree::open(folder, &private.join("history"))?;
+    let mut tree = Tree::of(top, &private.join("history"))?;
     tree.history.max = HISTORY_MAX;
     tree.history.prune(HISTORY_DAYS);
     // anybody in the zone can make a file that looks like one
@@ -147,8 +185,8 @@ fn outcome(r: Result<(), Fail>) -> Outcome {
     }
 }
 
-impl Agent {
-    fn run(&mut self, folder: &Path) -> io::Result<()> {
+impl Agent<'_> {
+    fn run(&mut self) -> io::Result<()> {
         let mut watching = false;
         loop {
             let m = match self.conn.recv_or_wake(None)? {
@@ -169,7 +207,8 @@ impl Agent {
                     if !watching {
                         let r = self.conn.remote();
                         self.watch = Watch::new(
-                            folder,
+                            // for notices alone: what they lead to goes through the open one
+                            &self.place.folder.join(&self.place.below),
                             exclude.clone(),
                             std::sync::Arc::new(move || r.wake()),
                         );
@@ -204,6 +243,13 @@ impl Agent {
             Ok(())
         };
         self.changed = false;
+        if !self.place.holds(&self.tree) {
+            let why = format!("{}: moved or replaced in the zone", self.place.below);
+            self.conn.send(&Msg::Failed { why: why.clone() })?;
+            // the next link opens what is there then
+            self.conn.drain()?;
+            return Err(io::Error::other(why));
+        }
         let r = self
             .tree
             .scan(exclude, limits, &mut self.watch, full, &mut tick);
@@ -262,7 +308,18 @@ impl Agent {
     fn wait(&mut self, t: Duration) -> io::Result<()> {
         let until = Instant::now() + if self.changed { Duration::ZERO } else { t };
         // a link that ends here is an end like any other
-        let r = self.conn.recv_until(until)?;
+        let r = loop {
+            let look = until.min(Instant::now() + IN_PLACE);
+            let r = self.conn.recv_until(look)?;
+            // a notice ends it before its time
+            if r.is_some()
+                || Instant::now() < look
+                || look == until
+                || !self.place.holds(&self.tree)
+            {
+                break r;
+            }
+        };
         self.conn.send(&Msg::Waited {
             watching: self.watch.ok(),
         })?;

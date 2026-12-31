@@ -223,6 +223,41 @@ fn a_folder_from_the_settings_to_the_zone_and_back() {
     assert_eq!(h.read("u/work/b"), "from the zone");
 }
 
+/// The zone's folder is named with the host's, and only that one is synced.
+#[test]
+fn a_folder_in_the_zones_work() {
+    let mut h = Home::new();
+    h.write("u/work/a", "from the host");
+    h.write("zone/.cache/big", "x");
+    h.write("zone/workspace/shop/b", "from the zone");
+    h.write("zone/workspace/shop/logs/1", "x");
+    let set = |vm: &str| h.cli(&[&ON[..], &["--vm", vm]].concat());
+    for bad in ["/work/../etc", "/etc", "workspace", "/work/shop/.git"] {
+        let (code, out, err) = set(bad);
+        assert!(code == 1 && out.is_empty(), "{bad}: {out}");
+        assert!(err.contains(&format!("is not synced: {bad}: ")), "{err}");
+    }
+    let (code, out, _) = set("/work/workspace/shop");
+    assert_eq!((code, out.as_str()), (0, "folder shop.work  stopped\n"));
+    let f = h.paths.settings.clone();
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text + "options = { exclude = [\"logs\"] }\n").unwrap();
+    h.up();
+    let s = h.until("folder shop.work  synced\n");
+    assert!(s.contains("\n  zone /work/workspace/shop\n"), "{s}");
+    assert_eq!(h.read("zone/workspace/shop/a"), "from the host");
+    let mut here: Vec<_> = std::fs::read_dir(h.d.join("u/work"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    here.sort();
+    assert_eq!(here, ["a", "b"]);
+    // moved away in the zone: said, and nothing is deleted
+    std::fs::rename(h.d.join("zone/workspace"), h.d.join("zone/w")).unwrap();
+    h.until("workspace/shop: moved or replaced in the zone");
+    assert_eq!(h.read("u/work/b"), "from the zone");
+}
+
 /// The person's mistake or wish: the first folder's files stay in the zone, and its own work too.
 #[test]
 fn another_folder_for_the_same_project() {
@@ -422,7 +457,7 @@ fn the_acceptance_rows_pass_here() {
     let out = String::from_utf8_lossy(&o.stdout);
     println!("{out}");
     let rows: Vec<_> = out.lines().filter(|l| l.starts_with("ROW ")).collect();
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 9);
     let bad = rows.iter().filter(|l| !l.contains(" PASS "));
     assert_eq!(bad.count(), 0);
     // nothing is left behind
