@@ -52,6 +52,7 @@ fn a_stream_of_signatures_ends_when_the_host_went() {
             control: "/nonexistent".into(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
+            sync: Vec::new(),
             signing: Some(path.clone()),
             api: None,
         };
@@ -125,6 +126,7 @@ fn unread_input_does_not_keep_a_session() {
             control: "/nonexistent".into(),
             files: "/nonexistent".into(),
             hook: "/nonexistent".into(),
+            sync: Vec::new(),
             signing: None,
             api: None,
         };

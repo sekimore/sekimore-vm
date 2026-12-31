@@ -3,6 +3,9 @@
 //! gateway's files where a container finds them ([`sekimore_vm_proto::files`]). Any other
 //! request goes on to the control channel of the guest provisioning, on a Unix socket.
 //!
+//! For the folder sync it starts that program, as the owner of `/work` and with nothing else in its
+//! reach, and hands it the connection.
+//!
 //! The gw VM can run it too, for the stream of signatures ([`sekimore_vm_proto::signing`]): there
 //! the host's connection goes on to the socket where sekimore-gw waits for it. The same for
 //! sekimore-gw's API.
@@ -14,6 +17,7 @@
 mod env;
 mod files;
 mod session;
+pub mod sync;
 mod sys;
 
 use std::io::{self, Read, Write};
@@ -35,6 +39,8 @@ pub struct Config {
     pub files: PathBuf,
     /// Has a container take them in: `<hook> <zone>`.
     pub hook: PathBuf,
+    /// The command for the guest's half of the folder sync, on stdin and stdout.
+    pub sync: Vec<String>,
     /// Where sekimore-gw takes the stream of signatures; none in the zone VM.
     pub signing: Option<PathBuf>,
     /// The API of sekimore-gw; none in the zone VM.
@@ -90,7 +96,11 @@ pub fn serve(mut conn: UnixStream, cfg: &Config) {
             return;
         }
         match Ask::read_after_magic(&mut header.chain(&conn)) {
-            Ok(Ask::Session(start)) => {
+            Ok(Ask::Sync) => {
+                let _ = conn.set_read_timeout(None);
+                sync::run(&conn, &cfg.sync);
+            }
+            Ok(Ask::Exec(start)) => {
                 let _ = conn.set_read_timeout(None);
                 session::run(&conn, &start, cfg);
             }

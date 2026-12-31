@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
-    use sekimore_vm_guest_agent::{listen, Config};
+    use sekimore_vm_guest_agent::{listen, sync, Config};
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (port, control, signing, api) = match args[..] {
@@ -26,6 +26,7 @@ fn main() -> std::process::ExitCode {
             control: control.into(),
             files: "/run/sekivm/gateway".into(),
             hook: "/usr/local/lib/sekivm/gateway-in.sh".into(),
+            sync: sync::command(),
             signing,
             api,
         },

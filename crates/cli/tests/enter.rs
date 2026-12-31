@@ -119,6 +119,7 @@ impl Home {
                     control: "/nonexistent".into(),
                     files: env.clone(),
                     hook: "/nonexistent".into(),
+                    sync: Vec::new(),
                     signing: None,
                     api: None,
                 },
@@ -506,6 +507,7 @@ fn the_agent_passes_the_control_channel_on() {
         control: Path::new(&control).into(),
         files: "/nonexistent".into(),
         hook: "/nonexistent".into(),
+        sync: Vec::new(),
         signing: None,
         api: None,
     };

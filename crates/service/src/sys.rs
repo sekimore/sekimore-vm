@@ -48,6 +48,38 @@ pub fn no_core_dumps() -> io::Result<()> {
     Ok(())
 }
 
+/// Lets this process, and those it starts, have more open files than the 256 of macOS or the 1024
+/// of most Linux systems: every program in a zone holds some for as long as it runs, and a synced
+/// folder up to a hundred while files go. Never more than the system lets the user have.
+#[cfg(unix)]
+pub fn more_open_files() -> io::Result<()> {
+    // the most that macOS takes on every version (its OPEN_MAX)
+    const ENOUGH: libc::rlim_t = 10240;
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a struct that lives during the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let to = l.rlim_max.min(ENOUGH);
+    if l.rlim_cur < to {
+        l.rlim_cur = to;
+        // SAFETY: a struct that lives during the call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Windows has no such limit.
+#[cfg(windows)]
+pub fn more_open_files() -> io::Result<()> {
+    Ok(())
+}
+
 /// Drops what was typed on the terminal and not read yet: a question is answered by what is typed
 /// after it. An error when stdin is not a terminal.
 pub fn drop_typed() -> io::Result<()> {
@@ -482,5 +514,41 @@ mod tests {
         #[cfg(target_os = "linux")]
         // SAFETY: a call with constants.
         assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }, 0);
+    }
+
+    /// The soft limit of open files is raised, the hard one kept, for what is started later too.
+    #[test]
+    fn a_daemon_has_enough_open_files() {
+        // in a process of its own: the limit is one for all tests
+        if let Ok(hard) = std::env::var("SVM_FEW_FILES") {
+            more_open_files().unwrap();
+            let r = Command::new("sh")
+                .args(["-c", "ulimit -n; ulimit -Hn"])
+                .output();
+            let want = hard.parse::<u32>().unwrap().min(10240);
+            let out = String::from_utf8(r.unwrap().stdout).unwrap();
+            assert_eq!(out, format!("{want}\n{hard}\n"));
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        for hard in ["2000", "12000"] {
+            let r = Command::new("sh")
+                .args([
+                    "-c",
+                    "ulimit -Sn 256 && ulimit -Hn $1 && exec \"$2\" \"$3\" --exact",
+                    "sh",
+                    hard,
+                ])
+                .arg(&me)
+                .arg("sys::tests::a_daemon_has_enough_open_files")
+                .env("SVM_FEW_FILES", hard)
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&r.stdout);
+            assert!(
+                r.status.success() && out.contains("1 passed"),
+                "{hard}: {out}"
+            );
+        }
     }
 }

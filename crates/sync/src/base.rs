@@ -5,7 +5,7 @@
 //! `base`: a first line that says what it is, then one JSON line per change, appended. It is
 //! rewritten when it has grown to a few times its contents. A line cut by a crash is dropped.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -73,9 +73,9 @@ pub struct Base {
     vm: HashSet<String>,
     /// Those of them that the host's side had before.
     over: HashSet<String>,
-    /// What only the VM's side had when all else was forgotten: its files do not become the
-    /// person's by that. Until both sides were the same again.
-    made: HashSet<String>,
+    /// The versions that the VM's side had made when all else was forgotten: they do not become the
+    /// person's by that.
+    made: HashMap<String, Key>,
     coming: BTreeMap<String, Coming>,
     pending: Vec<Line>,
     file: Option<File>,
@@ -100,6 +100,14 @@ pub fn write_new(path: &Path, b: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Whatever the executable bit is: some hosts have none, and the zone can change it.
+fn same_contents(a: Option<&Key>, b: Option<&Key>) -> bool {
+    match (a, b) {
+        (Some(Key::File(a, _)), Some(Key::File(b, _))) => a == b,
+        _ => a.is_some() && a == b,
+    }
+}
+
 impl Base {
     /// The second value: why the one that was there is not used. It is kept next to the new one.
     pub fn open(path: &Path) -> io::Result<(Base, Option<String>)> {
@@ -111,7 +119,7 @@ impl Base {
             map: BTreeMap::new(),
             vm: HashSet::new(),
             over: HashSet::new(),
-            made: HashSet::new(),
+            made: HashMap::new(),
             coming: BTreeMap::new(),
             pending: Vec::new(),
             file: None,
@@ -163,7 +171,7 @@ impl Base {
 
     fn apply(&mut self, p: String, k: Option<Key>, note: Note) {
         if note == Note::Made {
-            self.made.insert(p);
+            self.made.extend(k.map(|k| (p, k)));
             return;
         }
         let (by, staged) = match &note {
@@ -218,16 +226,16 @@ impl Base {
         !self.vm.contains(p) || self.over.contains(p)
     }
 
-    /// Both sides have the same, without a word of who wrote it.
-    pub fn agree(&mut self, p: &str, k: Option<Key>) {
-        let vms = self.made.contains(p);
-        self.set(p, k, if vms { By::Vm } else { By::Host });
-    }
-
+    /// Both sides have it now. A version that the VM's side made stays the VM's when it is only
+    /// written there again, or found the same: the zone could make its files the person's otherwise.
     pub fn set(&mut self, p: &str, k: Option<Key>, by: By) {
+        let vms = match self.vm.contains(p) {
+            true => self.map.get(p),
+            false => self.made.get(p),
+        };
         let note = match by {
-            By::Host => Note::Host,
-            By::Vm => Note::Vm,
+            By::Host if !same_contents(vms, k.as_ref()) => Note::Host,
+            _ => Note::Vm,
         };
         self.note(p, k, note);
     }
@@ -270,7 +278,8 @@ impl Base {
         if !self.map.is_empty() || !self.coming.is_empty() {
             (self.fresh, self.lost) = (true, false);
         }
-        let made = self.vm.difference(&self.over).cloned();
+        let made = self.vm.difference(&self.over);
+        let made = made.filter_map(|p| Some((p.clone(), *self.map.get(p)?)));
         self.made.extend(made);
         self.map.clear();
         self.coming.clear();
@@ -281,10 +290,11 @@ impl Base {
     }
 
     /// Both sides are the same: from here on it is known what each had.
-    pub fn settled(&mut self) {
+    /// `there`: whether the host has it, though it is not the same on both.
+    pub fn settled(&mut self, there: impl Fn(&str) -> bool) {
         if self.fresh {
             (self.fresh, self.lost) = (false, false);
-            self.made.clear();
+            self.made.retain(|p, _| there(p));
             self.file = None;
         }
     }
@@ -338,8 +348,8 @@ impl Base {
             serde_json::to_writer(&mut b, &(p, Some(k), note))?;
             b.push(b'\n');
         }
-        for p in &self.made {
-            serde_json::to_writer(&mut b, &(p, None::<Key>, Note::Made))?;
+        for (p, k) in &self.made {
+            serde_json::to_writer(&mut b, &(p, Some(k), Note::Made))?;
             b.push(b'\n');
         }
         for (p, c) in &self.coming {
@@ -438,7 +448,7 @@ mod tests {
         b.restart("v").unwrap();
         let (mut b, _) = Base::open(&f).unwrap();
         assert!(b.fresh && b.map().is_empty() && b.all_coming().is_empty());
-        b.settled();
+        b.settled(|_| false);
         b.save().unwrap();
         assert!(!Base::open(&f).unwrap().0.fresh);
     }
@@ -486,17 +496,30 @@ mod tests {
         b.set("over", k("2"), By::Vm);
         b.set("junk", k("1"), By::Vm);
         b.set("edited", k("1"), By::Vm);
+        b.set("sent", k("1"), By::Vm);
+        b.set("refused", k("1"), By::Vm);
+        b.set("nowhere", k("1"), By::Vm);
+        // the zone lost it and got it again
+        b.set("sent", k("1"), By::Host);
         b.restart("u").unwrap();
         b.restart("v").unwrap();
         // over a restart of the process as well
         let (mut b, _) = Base::open(&f).unwrap();
         b.set("edited", k("2"), By::Host);
-        for p in ["mine", "over", "junk", "new"] {
-            b.agree(p, k("2"));
+        for (p, v) in [("mine", "1"), ("over", "2"), ("new", "1"), ("junk", "1")] {
+            b.set(p, k(v), By::Host);
         }
-        let persons = |b: &Base| ["mine", "over", "edited", "new", "junk"].map(|p| b.persons(p));
-        assert_eq!(persons(&b), [true, true, true, true, false]);
-        b.settled();
+        // as a host without an executable bit has it
+        b.set("sent", Some(Key::File(Sha::of(b"1"), false)), By::Host);
+        let persons = |b: &Base| {
+            ["mine", "over", "edited", "new", "junk", "sent", "refused"].map(|p| b.persons(p))
+        };
+        b.settled(|p| p == "refused");
+        assert_eq!(b.made.len(), 1);
+        b.save().unwrap();
+        let (mut b, _) = Base::open(&f).unwrap();
+        b.set("refused", k("1"), By::Host);
+        assert_eq!(persons(&b), [true, true, true, true, false, false, false]);
         b.save().unwrap();
         assert_eq!(persons(&Base::open(&f).unwrap().0), persons(&b));
     }
