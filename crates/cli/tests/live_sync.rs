@@ -6,8 +6,9 @@
 //! ROW sync.<step> PASS|FAIL|INFO <detail>
 //! ```
 //!
-//! SEKIMORE_VM_HOME and SEKIMORE_VM_CONFIG are the running daemon's; the second must lie next to the
-//! first, so these are never a person's settings. The folder is a new one in cargo's target folder,
+//! SEKIMORE_VM_HOME and SEKIMORE_VM_CONFIG are the running daemon's; the second (a settings file of
+//! before, which the host config would take in) must lie next to the first, so these are never a
+//! person's settings. The folder is a new one in cargo's target folder,
 //! deleted at the end; a run that was cut off leaves it to the runner's next checkout.
 
 use std::fs;

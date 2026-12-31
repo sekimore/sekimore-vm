@@ -151,8 +151,10 @@ fn a_zone_gets_signatures_of_git_with_the_one_key_and_nothing_else() {
     p.gateway();
     let line = ok(p.cmd("ssh-keygen", "agent").args(["-lf", "key.pub"]));
     let key = line.split(' ').nth(1).unwrap();
-    let settings = p.dir.join("config.toml");
-    std::fs::write(&settings, format!("[git_signing]\nkey = \"{key}\"\n")).unwrap();
+    let settings = sekimore_vm_service::hostconfig::test_home(
+        &p.dir.join("config"),
+        &format!("[git_signing]\nkey = \"{key}\"\n"),
+    );
     let (vm, agent) = (Vm(p.dir.join("gateway")), p.dir.join("agent"));
     std::thread::spawn(move || Signing::new(settings, Some(agent)).run(&vm));
 

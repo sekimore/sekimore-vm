@@ -239,9 +239,8 @@ fn a_folder_in_the_zones_work() {
     }
     let (code, out, _) = set("/work/workspace/shop");
     assert_eq!((code, out.as_str()), (0, "folder shop.work  stopped\n"));
-    let f = h.paths.settings.clone();
-    let text = std::fs::read_to_string(&f).unwrap();
-    std::fs::write(&f, text + "options = { exclude = [\"logs\"] }\n").unwrap();
+    let exclude = "projects.shop.folders.work.options.exclude";
+    assert_eq!(h.cli(&["config", exclude, "[\"logs\"]"]).0, 0);
     h.up();
     let s = h.until("folder shop.work  synced\n");
     assert!(s.contains("\n  zone /work/workspace/shop\n"), "{s}");
@@ -362,7 +361,14 @@ fn what_must_not_be_shared_is_refused() {
             "{f}: {out}{err}"
         );
     }
-    assert!(!h.paths.settings.exists());
+    let (code, _, err) = h.cli(&["config", "projects.shop.folders.work.host"]);
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            1,
+            "sekimore-vm: config: projects.shop.folders.work.host: not set\n"
+        )
+    );
     // written by hand, or a link that leads there only later: refused at the start
     std::os::unix::fs::symlink(h.d.join("u/work"), h.d.join("u/link")).unwrap();
     assert_eq!(h.cli(&["config", "shop.folders.work", "link"]).0, 0);
@@ -379,9 +385,11 @@ fn what_must_not_be_shared_is_refused() {
     // the folder before ".." is made by nobody, and so leads nowhere
     std::fs::remove_file(h.d.join("u/link")).unwrap();
     for f in [".ssh", "state/approvals"] {
-        h.write(
-            "u/.config/sekimore-vm/config.toml",
-            &format!("[projects.shop.folders.work]\nhost = '~/nothing/../{f}'\n"),
+        let host = format!("~/nothing/../{f}");
+        assert_eq!(
+            h.cli(&["config", "projects.shop.folders.work.host", &host])
+                .0,
+            0
         );
         h.daemon.as_ref().unwrap().0.start();
         let s = h.until("a folder that is not there");
@@ -391,22 +399,14 @@ fn what_must_not_be_shared_is_refused() {
         assert_eq!(h.read("zone/id"), "");
     }
 
-    // a slip in the file is shown, and what runs goes on
+    // a slip is refused when it is written, and what runs goes on
     assert_eq!(h.cli(&["config", "shop.folders.work", "work"]).0, 0);
     h.until("shop.work  synced\n");
-    let good = std::fs::read_to_string(&h.paths.settings).unwrap();
-    std::fs::write(
-        &h.paths.settings,
-        "[projects.shop.folders.work]\nhots = 1\n",
-    )
-    .unwrap();
+    let (code, _, err) = h.cli(&["config", "projects.shop.folders.work.hots", "1"]);
+    assert!(code == 1 && err.contains("hots: no such key"), "{err}");
     h.daemon.as_ref().unwrap().0.start();
     let (_, out, _) = h.cli(&["status"]);
-    assert!(
-        out.contains("shop.work  synced") && out.contains("hots"),
-        "{out}"
-    );
-    std::fs::write(&h.paths.settings, good).unwrap();
+    assert!(out.contains("shop.work  synced"), "{out}");
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn an_image_without_the_sync_says_so() {
 fn the_acceptance_rows_pass_here() {
     use std::os::unix::fs::PermissionsExt;
     let mut h = Home::new();
-    // the settings lie next to the state, as in the acceptance
+    // the settings file of before would lie next to the state, as in the acceptance
     let env = [
         ("HOME", h.d.join("u")),
         ("SEKIMORE_VM_HOME", h.d.join("accept/state")),

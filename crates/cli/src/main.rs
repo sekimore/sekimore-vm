@@ -14,6 +14,8 @@
 //!                                  a terminal in the zone's container
 //! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
 //!                                  a command in it: stdin, stdout, stderr and the exit code
+//! sekimore-vm config <key> [<value> | --unset] | --list [--json] | --log [--json]
+//!                                  the host config, kept in <home>/state.sqlite3
 //! sekimore-vm config <project>.folders.work [<folder> [--vm <the zone's>] | --unset]
 //!                                  the folder of the host that is synced with the zones' /work
 //! sekimore-vm sync|restore [<project>] [--id <question>]
@@ -50,6 +52,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
 mod build;
+mod config;
 mod enter;
 mod folders;
 mod login;
@@ -112,7 +115,13 @@ fn main() -> ExitCode {
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
         };
     }
-    if matches!(cmd, "config" | "sync" | "restore") {
+    if cmd == "config" {
+        return match Paths::from_env() {
+            Some(p) => config::main(&p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
+    }
+    if matches!(cmd, "sync" | "restore") {
         return match Paths::from_env() {
             Some(p) => folders::main(cmd, &p, &args[1..]),
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
@@ -165,8 +174,9 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!(
-            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             vms::USAGE,
+            config::USAGE,
             login::USAGE,
             proxy::USAGE,
             enter::USAGE,
@@ -403,8 +413,8 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
 }
 
 fn up(paths: &Paths, o: &Opts) -> ExitCode {
-    // this terminal's settings, which the rules use; the daemon checks its own
-    if let Err(e) = paths.check_settings() {
+    // the host config, which the rules use: moved in from a settings file of before, or refused
+    if let Err(e) = sekimore_vm_service::hostconfig::text(paths) {
         return fail("up", e);
     }
     if !daemon::running(paths) {

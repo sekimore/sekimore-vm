@@ -10,6 +10,7 @@ pub mod folders;
 pub mod gwconf;
 pub mod handlers;
 pub mod host;
+pub mod hostconfig;
 pub mod http;
 pub mod relay;
 pub mod runtime;

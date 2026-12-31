@@ -82,7 +82,7 @@ impl Gateway for Rest<'_> {
         match self.post(PATH_PROXY, &Value::Null) {
             Ok(ProxyTold { taken }) => Ok(taken),
             // the daemon is an older one, and so was told of no proxy
-            Err(e) if e.contains("no such path") => match settings::load(&self.0.settings)?.proxy {
+            Err(e) if e.contains("no such path") => match host_settings(self.0)?.proxy {
                 true => Err(
                     "the daemon knows no upstream proxy: down, then up, brings the new one".into(),
                 ),
@@ -114,6 +114,12 @@ fn valid_project(p: &str) -> bool {
         && !p.starts_with('-')
         && p.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The person's own part of the rules, from the host config.
+pub fn host_settings(paths: &Paths) -> Result<Settings, String> {
+    let text = sekimore_vm_service::hostconfig::text(paths)?;
+    settings::from_text(text.as_deref()).map_err(|e| format!("the host config: {e}"))
 }
 
 fn shown(p: &Path) -> String {
@@ -217,8 +223,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     // read once: from here on only these bytes
     let req = Request::read(&file).map_err(|e| format!("{}: {e}", shown(&file)))?;
     let version = req.version();
-    paths.check_settings()?;
-    let settings = settings::load(&paths.settings)?;
+    let settings = host_settings(paths)?;
     let gw = Rest(paths);
     // a copy that is damaged or gone is nothing to compare with: all of the file is new then
     let before = same.map(|c| (c, store.approved(c)));
@@ -256,7 +261,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     if let Some(e) = damaged {
         println!("        all of the file counts as new: {e}");
     }
-    println!("{}", settings.describe(&paths.settings));
+    println!("{}", settings.describe());
     println!();
     let (mut r, others) = look_at(approved)?;
     // what is approved but closed opens as well: then all of it is shown, not the difference
@@ -614,11 +619,11 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
         None
     });
     let mut gw_settings = None;
-    match settings::load(&paths.settings) {
+    match host_settings(paths) {
         Ok(s) => {
             gw_settings = versions::Settings::read(&s.document).ok();
             if let Some(a) = &a {
-                r.ceiling = Some(s.describe(&paths.settings));
+                r.ceiling = Some(s.describe());
                 r.limits_gone = limits_gone(a, &s);
             }
             r.signing_key = s.signing_key;
@@ -921,13 +926,12 @@ pub fn again(paths: &Paths, say: impl Fn(&str)) -> Result<Option<String>, String
         .approved(&a)
         .map_err(|e| not(format!("{e}: approve again")))?;
     // the settings first: closing the zones needs no key
-    let settings = settings::load(&paths.settings).map_err(not)?;
+    let settings = host_settings(paths).map_err(not)?;
     let gone = limits_gone(&a, &settings);
     if !gone.is_empty() {
         // the gateway may still have them from before, with the settings of then
         let why = format!(
-            "{} no longer keeps {} closed, as it did when you approved. Put it back and run up, or: sekimore-vm approve {}",
-            shown(&paths.settings),
+            "the host config no longer keeps {} closed, as it did when you approved. Put it back (sekimore-vm config) and run up, or: sekimore-vm approve {}",
             gone.join(", "),
             a.project
         );
@@ -1031,7 +1035,7 @@ fn never_had(paths: &Paths, z: &ZoneFiles) -> bool {
 fn close_leftovers(paths: &Paths, store: &Store) -> Result<(), String> {
     let (gw, zs) = (Rest(paths), zones());
     let left = |e: String| format!("nothing is approved, but the zones may be open: {e}");
-    if settings::load(&paths.settings)?.proxy {
+    if host_settings(paths)?.proxy {
         let key = Key::load_or_create(&store.key_file())
             .map_err(|e| format!("{}: {e}", store.key_file().display()))?;
         way_out(&gw, &zs, &key, true)?;
