@@ -17,6 +17,8 @@ caller judges).
   probe.py keep HOST PORT --sni NAME                 one connection: a request, its answer, three
                                                      seconds of waiting, over and over. "open <epoch>" after
                                                      the first answer, "at <epoch>" after each other one, "cut <epoch> <why>" at its end
+  probe.py proxy HOST PORT                           an upstream proxy that knows CONNECT only and wants no
+                                                     password; a line with the target for each connection
 """
 
 import argparse
@@ -25,6 +27,7 @@ import socket
 import ssl
 import struct
 import sys
+import threading
 import time
 
 TIMEOUT = 3.0
@@ -291,6 +294,60 @@ def cmd_keep(a):
     return 0
 
 
+def cmd_proxy(a):
+    def copy(src, dst):
+        try:
+            while True:
+                b = src.recv(65536)
+                if not b:
+                    break
+                dst.sendall(b)
+        except OSError:
+            pass
+        for s in (src, dst):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def serve(c):
+        try:
+            c.settimeout(10)
+            head = b""
+            while not head.endswith(b"\r\n\r\n") and len(head) < 8192:
+                b = c.recv(1)
+                if not b:
+                    return
+                head += b
+            words = head.split(b"\r\n")[0].decode(errors="replace").split(" ")
+            print(" ".join(words[:2]), flush=True)
+            if words[0] != "CONNECT":
+                c.sendall(b"HTTP/1.1 405 no\r\nContent-Length: 0\r\n\r\n")
+                return
+            host, port = words[1].rsplit(":", 1)
+            try:
+                u = socket.create_connection((host, int(port)), 10)
+            except OSError:
+                c.sendall(b"HTTP/1.1 503 no\r\nContent-Length: 0\r\n\r\n")
+                return
+            c.sendall(b"HTTP/1.1 200 ok\r\n\r\n")
+            for s in (c, u):
+                s.settimeout(None)
+            t = threading.Thread(target=copy, args=(u, c), daemon=True)
+            t.start()
+            copy(c, u)
+            t.join()
+            u.close()
+        except (OSError, ValueError, IndexError):
+            pass
+        finally:
+            c.close()
+
+    s = socket.create_server((a.host, a.port), backlog=64)
+    while True:
+        threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -303,7 +360,7 @@ def main():
     f = sub.add_parser("first")
     f.add_argument("server")
     f.add_argument("name")
-    for n in ("tls", "http", "tcp", "talk", "hold", "keep", "pipeline", "raw"):
+    for n in ("tls", "http", "tcp", "talk", "hold", "keep", "pipeline", "raw", "proxy"):
         p = sub.add_parser(n)
         p.add_argument("host")
         p.add_argument("port", type=int)

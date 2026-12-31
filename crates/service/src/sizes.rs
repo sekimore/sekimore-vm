@@ -400,7 +400,7 @@ fn read(settings: &Path) -> Result<Vm, String> {
     };
     toml::from_str::<File>(&text)
         .map(|f| f.vm)
-        .map_err(|e| e.to_string().trim_end().to_string())
+        .map_err(|e| crate::settings::mistake(&text, &e))
 }
 
 /// What `sizes.sh` last said the disk has.

@@ -36,6 +36,7 @@ use crate::term::one_line;
 use store::{Store, Value};
 
 pub mod login;
+pub mod proxy;
 pub mod store;
 
 /// For the gw VM to take a connection.
@@ -66,6 +67,8 @@ pub struct Secrets {
     store: Box<dyn Store>,
     /// What is kept, without the values: nobody is asked to open the key store for a `status`.
     file: Option<PathBuf>,
+    /// The person's settings, which name the upstream proxy.
+    settings: PathBuf,
     inner: Mutex<Inner>,
     /// The approved names changed.
     changed: Condvar,
@@ -80,6 +83,8 @@ pub struct Secrets {
 #[derive(Default)]
 struct Inner {
     approved: ApprovedSecrets,
+    /// The upstream proxy the gateway was told of: only for this one it gets a password.
+    proxy: Option<proxy::Proxy>,
     kept: BTreeMap<String, Kept>,
     /// Why there is no stream to the gateway.
     stream: Option<String>,
@@ -146,19 +151,24 @@ struct Asked {
     name: String,
     #[serde(default)]
     reason: String,
+    /// Of the event `proxy_password`
+    #[serde(default)]
+    proxy: String,
+    #[serde(default)]
+    user: String,
 }
 
 impl Secrets {
     /// `file`: where to note what is kept, if the store lasts.
-    pub fn new(store: Box<dyn Store>, file: PathBuf) -> Secrets {
+    pub fn new(store: Box<dyn Store>, file: PathBuf, settings: PathBuf) -> Secrets {
         let log = |m: &str| {
             // not eprintln!, which panics when it cannot write
             let _ = writeln!(io::stderr(), "secrets: {m}");
         };
-        Secrets::with_log(store, file, Box::new(log))
+        Secrets::with_log(store, file, settings, Box::new(log))
     }
 
-    fn with_log(store: Box<dyn Store>, file: PathBuf, log: Log) -> Secrets {
+    fn with_log(store: Box<dyn Store>, file: PathBuf, settings: PathBuf, log: Log) -> Secrets {
         let file = store.lasts().then_some(file);
         let kept = file.as_ref().map(std::fs::read);
         let kept = match kept {
@@ -171,6 +181,7 @@ impl Secrets {
         Secrets {
             store,
             file,
+            settings,
             inner: Mutex::new(Inner {
                 kept,
                 stream: Some("no stream to the gateway yet".into()),
@@ -245,7 +256,9 @@ impl Secrets {
             });
         }
         for (k, v) in &g.kept {
-            let Some(id) = unkey(k) else { continue };
+            let Some(id) = unkey(k).filter(is_id) else {
+                continue; // the password of a proxy
+            };
             let host = Some(id.host);
             if !rows.iter().any(|r| r.name == id.name && r.host == host) {
                 rows.push(SecretStatus {
@@ -293,7 +306,15 @@ impl Secrets {
         Ok((id, k.number))
     }
 
-    /// The value for a question, and the number `find` had for it.
+    /// The entry of the store for a question, and the number of what is in it.
+    fn entry(&self, g: &Inner, q: &Asked) -> Result<(String, u64), String> {
+        match q.event == proxy::EVENT {
+            true => g.find_proxy(q),
+            false => self.find(g, q).map(|(id, n)| (key(&id), n)),
+        }
+    }
+
+    /// The value for a question, and the number `entry` had for it.
     fn answer(&self, q: &Asked) -> Result<(Value, u64), String> {
         let came = Instant::now();
         if q.reason == "rejected" {
@@ -307,21 +328,21 @@ impl Secrets {
                 }
             }
         }
-        self.find(&self.lock(), q)?;
+        self.entry(&self.lock(), q)?;
         let _one = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
         if came.elapsed() > ANSWER {
             return Err("the host was busy".into());
         }
         // the one before may have been refused
-        let (id, number) = self.find(&self.lock(), q)?;
+        let (entry, number) = self.entry(&self.lock(), q)?;
         // without that lock: the system may ask the person first
-        let got = self.store.get(&key(&id));
+        let got = self.store.get(&entry);
         let error = match got {
             Ok(Some(v)) => return Ok((v, number)),
             Ok(None) => format!("no longer in {}", self.store.place()),
             Err(e) => one_line(&e),
         };
-        if let Some(k) = self.lock().kept.get_mut(&key(&id)) {
+        if let Some(k) = self.lock().kept.get_mut(&entry) {
             if k.number == number {
                 k.error = Some((error, Instant::now()));
             }
@@ -343,17 +364,23 @@ impl Secrets {
         let answer = self.answer(q);
         let giving = self.giving.lock().unwrap_or_else(PoisonError::into_inner);
         // the store may have asked the person for long: signed out or withdrawn meanwhile
-        let answer = answer.and_then(|(v, number)| match self.find(&self.lock(), q)? {
+        let answer = answer.and_then(|(v, number)| match self.entry(&self.lock(), q)? {
             (_, n) if n == number => Ok(v),
             _ => Err("it has just changed on the host: send it again".into()),
         });
         let what = answer.as_ref().map_or_else(|e| e.as_str(), |_| "given");
-        match what == NOT_APPROVED {
-            // the VM chose the name: no line of its own for each
-            true => self.seldom("asked for a name the approved rules do not have"),
-            false => self.seldom(&format!("{} for {}: {what}", q.name, q.tenant)),
+        let proxy = q.event == proxy::EVENT;
+        // the VM chose the name: no line of its own for each
+        match what {
+            NOT_APPROVED => self.seldom("asked for a name the approved rules do not have"),
+            proxy::NOT_THIS => self.seldom("asked for the password of a proxy it was not told of"),
+            _ if proxy => self.seldom(&format!("the password of the upstream proxy: {what}")),
+            _ => self.seldom(&format!("{} for {}: {what}", q.name, q.tenant)),
         }
-        let mut b = json!({"tenant": q.tenant, "name": q.name});
+        let mut b = match proxy {
+            true => json!({"proxy": q.proxy}),
+            false => json!({"tenant": q.tenant, "name": q.name}),
+        };
         let path = format!("/v1/events/{}/answer", q.id);
         let sent = match &answer {
             Err(hint) => {
@@ -430,13 +457,13 @@ impl Secrets {
     }
 
     /// Keeps the stream open and answers what comes over it, for good. Only while there are
-    /// approved names: without, there is nothing to answer.
+    /// approved names or a proxy that wants a password: without, there is nothing to answer.
     pub fn run(self: &Arc<Self>, api: &Arc<dyn Api>) {
         let mut wait = Duration::from_secs(1);
         let mut said = String::new();
         loop {
             let mut g = self.lock();
-            while g.approved.secrets.is_empty() {
+            while g.approved.secrets.is_empty() && !g.wants_password() {
                 g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
             }
             drop(g);
@@ -489,7 +516,7 @@ impl Secrets {
             };
             match q.event.as_str() {
                 "listening" => self.lock().stream = None,
-                "secret" if is_hex(&q.id) => self.reply_beside(api, q),
+                "secret" | proxy::EVENT if is_hex(&q.id) => self.reply_beside(api, q),
                 _ => {}
             }
         };

@@ -3,8 +3,8 @@
 
 use sekimore_vm_api::{
     ErrorBody, Status, Wait, PATH_BUNDLES, PATH_DOWN, PATH_FOLDERS, PATH_FOLDER_ANSWER,
-    PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_READY, PATH_RESTART_GW,
-    PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP, PATH_WIRES,
+    PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY, PATH_PROXY_PASSWORD, PATH_READY,
+    PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP, PATH_WIRES,
 };
 use serde::Serialize;
 
@@ -62,6 +62,8 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         | PATH_GATEWAY_KEYS
         | PATH_BUNDLES
         | PATH_SECRETS_APPROVED
+        | PATH_PROXY
+        | PATH_PROXY_PASSWORD
         | PATH_LOGOUT => "POST",
         _ => return error(404, format!("no such path: {path}")),
     };
@@ -82,6 +84,15 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         PATH_SECRETS_APPROVED => with_body(body, |a| {
             let r = api.secrets().map_or(Ok(()), |s| s.approve(a));
             r.map(|()| serde_json::json!({})).map_err(ApiError::Failed)
+        }),
+        PATH_PROXY => answer(match api.secrets() {
+            Some(s) => s.tell_proxy(api).map_err(ApiError::Failed),
+            None => Err(ApiError::Failed("no store".into())),
+        }),
+        PATH_PROXY_PASSWORD => with_body(body, |p| {
+            let s = api.secrets().ok_or_else(|| "no store".to_string());
+            s.and_then(|s| s.proxy_password(api, p))
+                .map_err(ApiError::Failed)
         }),
         PATH_LOGOUT => with_body(body, |id| {
             let s = api.secrets().ok_or_else(|| "no store".to_string());
