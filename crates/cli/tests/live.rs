@@ -721,20 +721,20 @@ fn ssh_built(home: &std::path::Path) -> Result<String, String> {
 /// `exec`, `shell`, ssh and the login shell that VS Code asks for the environment see one PATH in
 /// that container: the image's, with its own directory on it.
 fn same_path(home: &std::path::Path) -> Result<String, String> {
-    let by_exec = exec(&["sandbox", "--", "sh", "-c", "printf %s \"$PATH\""], b"");
-    let path = by_exec.text();
-    let by_ssh = ssh(home, &[], "sekimore-vm.sandbox", "printf %s \"$PATH\"");
+    let by_exec = exec(&["sandbox", "--", "sh", "-c", "echo \"$PATH\""], b"");
+    let path = by_exec.text().trim_end_matches('\n').to_owned();
+    let by_ssh = ssh(home, &[], "sekimore-vm.sandbox", "echo \"$PATH\"");
     let by_login = ssh(
         home,
         &[],
         "sekimore-vm.sandbox",
-        "\"$SHELL\" -lc 'printf %s \"$PATH\"'",
+        "\"$SHELL\" -lc 'echo \"$PATH\"'",
     );
     // compared in the shell: a long line comes back from a terminal broken, on Windows re-drawn
     let mut t = Terminal::start(home, &["shell", "sandbox"]);
     t.see("$ ", 30)?;
     t.send(&format!(
-        "[ \"$PATH\" = '{path}' ] && echo pa''th-same || echo pa''th-not-$((6*7))\r"
+        "case \"$PATH\" in '{path}') echo pa''th-same ;; *) echo pa''th-not-$((6*7)) ;; esac\r"
     ));
     let by_shell = match (t.see("path-same", 20), t.see("path-not-42", 0)) {
         (Ok(()), _) => "the same".to_owned(),
@@ -744,8 +744,8 @@ fn same_path(home: &std::path::Path) -> Result<String, String> {
     t.send("exit\r");
     check(
         path.split(':').any(|d| d == TOOL_DIR)
-            && by_ssh.text() == path
-            && by_login.text() == path
+            && by_ssh.text() == by_exec.text()
+            && by_login.text() == by_exec.text()
             && by_shell == "the same",
         format!(
             "exec: {}; ssh: {}; ssh, $SHELL -lc: {}; shell: {by_shell}",
