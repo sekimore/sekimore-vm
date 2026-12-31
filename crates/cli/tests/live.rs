@@ -236,15 +236,31 @@ fn killed() -> Result<String, String> {
     )
 }
 
+/// The shell's own descriptors, one a line, then ".". A simple command: in a pipeline (`ls | tr`) the
+/// shell holds the pipe's ends while ls looks, and ls may see 3 and 4 (dash, a busy VM).
+const OWN_FDS: &str = "ls /proc/$$/fd; echo .";
+
+/// The output of [`OWN_FDS`] and what follows it: the descriptors on one line, then the other lines.
+fn fds_first(t: &str) -> Vec<String> {
+    let mut lines = t.lines().map(str::trim);
+    let fds: Vec<&str> = lines.by_ref().take_while(|l| *l != ".").collect();
+    std::iter::once(fds.join(" "))
+        .chain(lines.map(String::from))
+        .collect()
+}
+
 /// What a session shows the sandbox. The same two lists in the VM do show the way in: the control,
 /// which the script brings in SVM_VM_SEES.
 fn way_in() -> Result<String, String> {
-    let sh = "ls /proc/$$/fd | tr '\\n' ' '; echo; env | grep -c -e CANARY -e SSH -e SEKIMORE; \
-              grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'; \
-              grep -c /run/ /proc/net/unix; ps -eo args | grep -c '[s]ystemd'";
-    let o = exec(&["sandbox", "--root", "--", "sh", "-c", sh], b"");
+    let sh = format!(
+        "{OWN_FDS}; env | grep -c -e CANARY -e SSH -e SEKIMORE; \
+         grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'; \
+         grep -c /run/ /proc/net/unix; ps -eo args | grep -c '[s]ystemd'"
+    );
+    let o = exec(&["sandbox", "--root", "--", "sh", "-c", &sh], b"");
     let (t, vm) = (o.text(), std::env::var("SVM_VM_SEES").unwrap_or_default());
-    let l: Vec<&str> = t.lines().map(str::trim).collect();
+    let l = fds_first(&t);
+    let l: Vec<&str> = l.iter().map(String::as_str).collect();
     let some = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0);
     let vm: Vec<&str> = vm.split_whitespace().collect();
     let ok = l.len() == 6
@@ -363,6 +379,30 @@ fn options(err: &str) -> String {
         }
     }
     format!("refused {names:?}, {others} other lines")
+}
+
+#[test]
+fn the_descriptors_come_on_one_line() {
+    assert_eq!(fds_first("0\n1\n2\n.\n0\n3\n"), ["0 1 2", "0", "3"]);
+    assert_eq!(fds_first("0\n1\n2\n3\n4\n.\n"), ["0 1 2 3 4"]);
+    assert_eq!(fds_first(""), [""]);
+}
+
+/// The way in's probe of descriptors sees the shell's own only, also when the shell is slow to close
+/// a pipe's ends (it was "0 1 2 3 4" once on a busy VM with `ls | tr`).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_probe_of_descriptors_sees_no_pipe_of_its_own() {
+    let o = Command::new("sh")
+        .args(["-c", &format!("for i in $(seq 300); do {OWN_FDS}; done")])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&o.stdout);
+    let runs: Vec<&str> = t.split(".\n").filter(|r| !r.is_empty()).collect();
+    assert_eq!(runs.len(), 300);
+    assert!(runs.iter().all(|r| *r == "0\n1\n2\n"), "{runs:?}");
 }
 
 #[test]
