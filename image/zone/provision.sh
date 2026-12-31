@@ -800,7 +800,9 @@ EOF
 cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 #!/bin/bash
 # ct-build.sh <container> [<name>=<value> ...] < Dockerfile     (the pairs: its build arguments)
-# ct-build.sh --cancel <container>                              stops the build that runs
+# ct-build.sh --live <container> ...                            the same, with docker's output on stdout too
+# ct-build.sh --log <container>                                 what the last build, or this one, printed
+# ct-build.sh --cancel <container> [<pid>]                      stops the build that runs; only if <pid> is its
 # Builds from exactly the bytes on stdin, in the container's own dockerd: so what the Dockerfile runs
 # has this container's wire, rules, limits and confinement, and nothing of it runs in the VM. There is
 # no build context: COPY and ADD of local files fail. The result becomes <container>-next (ct-make.sh),
@@ -811,27 +813,37 @@ cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 set -eu
 LOG_KIB=2048 FILE_KIB=1024 SECS=${BUILD_SECS:-3600} FREE_MIB=1024 KEEP_MIB=512
 lib=/usr/local/lib/sekivm tag=sekivm-build:latest
-cancel=; [ "${1:-}" != --cancel ] || { cancel=1; shift; }
-c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] && [ "$c" != trusted ] || { echo "usage: ct-build.sh [--cancel] sandbox [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
+cancel='' live='' log=''
+case ${1:-} in --cancel) cancel=1; shift ;; --live) live=1; shift ;; --log) log=1; shift ;; esac
+c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] && [ "$c" != trusted ] || { echo "usage: ct-build.sh [--live|--log|--cancel] sandbox [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
 shift
 d=/var/lib/sekivm/build/$c; mkdir -p "$d" /run/sekivm
+if [ -n "$log" ]; then
+  [ -e "$d/state" ] || { echo "$c was not built from a Dockerfile yet" >&2; exit 1; }
+  cat "$d/log.old" "$d/log" 2>/dev/null || :; cat "$d/state"; exit 0
+fi
 exec 8> "/run/sekivm/build-$c.lock"
 if [ -n "$cancel" ]; then
   if flock -n 8; then echo "no build of $c runs"; exit 1; fi
+  [ -z "${1:-}" ] || [ "$1" = "$(cat "$d/owner" 2>/dev/null)" ] || { echo "another build of $c runs"; exit 1; }
   touch "$d/cancel"; kill -TERM "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null || :
   flock -w 60 8 || { echo "ERROR: the build of $c does not end" >&2; exit 1; }
   cat "$d/state"; exit 0
 fi
 flock -n 8 || { echo "ERROR: a build of $c runs already" >&2; exit 1; }
+# whoever reads the output may go: the build ends by --cancel, not by that
+trap '' PIPE
+exec 3>&1
 rm -f "$d/cancel" "$d/full" "$d/pid" "$d/log.old"; : > "$d/log"
+echo $$ > "$d/owner"
 id='' t0=$(date +%s)
 state() { echo "$*" > "$d/state.new"; mv "$d/state.new" "$d/state"; }
-fail() { [ ! -e "$d/cancel" ] || set -- "cancelled after $(($(date +%s) - t0)) s"; state "FAIL $id $*"; echo "ERROR: $*" >&2; trap - EXIT; exit 1; }
+fail() { [ ! -e "$d/cancel" ] || set -- "cancelled after $(($(date +%s) - t0)) s"; state "FAIL $id $*"; echo "ERROR: $*" >&2 || :; trap - EXIT; exit 1; }
 trap 'state "FAIL $id ended early"' EXIT
 # what runs in the container, docker too, is what its root made of it: it may never end, and say no end of
 # things. So each has its time, and what it says is cut off before anything here waits for a line's end
-# (--cancel ends the one that runs: its pid)
-inside() { local r=0; timeout -k 5 "${T:-120}" incus exec "$c" -T --cwd / -- "$@" </dev/null & echo $! > "$d/pid"; wait $! || r=$?; rm -f "$d/pid"; return $r; }
+# (--cancel ends the one that runs: its pid; and it ends when nothing reads it any more, hence PIPE)
+inside() { local r=0; { trap - PIPE; exec timeout -k 5 "${T:-120}" incus exec "$c" -T --cwd / -- "$@" </dev/null; } & echo $! > "$d/pid"; wait $! || r=$?; rm -f "$d/pid"; return $r; }
 one() { head -c 4096 | tr -d '\000-\037\177' | cut -c1-300; }
 # errs <file> <command>...: the command, the first of its stderr in <file>
 errs() { local f=$1; shift; { "$@" 2>&1 >&3 3>&- | head -c 65536 > "$f"; return "${PIPESTATUS[0]}"; } 3>&1; }
@@ -860,14 +872,14 @@ done
 free=$(free)
 [ "$free" -ge $FREE_MIB ] || fail "$free MiB free in $c's pool, a build needs $FREE_MIB at least"
 state "building $id"
-echo "building $id in $c, $free MiB free in its pool"
+echo "building $id in $c, $free MiB free in its pool" || :
 
 old=$(inside docker image inspect -f '{{.Id}}' "$tag" </dev/null 2>/dev/null | one) || old=
 set +e
 # a container whose pool is full may not start again: a build is stopped before that
-while sleep 3; do [ "$(free)" -ge $KEEP_MIB ] || { touch "$d/full"; kill -TERM "$(cat "$d/pid")"; break; }; done >/dev/null 2>&1 8>&- & guard=$!
+while sleep 3; do [ "$(free)" -ge $KEEP_MIB ] || { touch "$d/full"; kill -TERM "$(cat "$d/pid")"; break; }; done >/dev/null 2>&1 3>&- 8>&- & guard=$!
 # its own process group ends with it: incus exec passes the signal on, docker then stops the build
-{ timeout -k 30 "$SECS" incus exec "$c" -T --cwd / --env DOCKER_BUILDKIT=1 -- docker buildx build --builder default --progress plain --tag "$tag" "${args[@]}" - < "$d/Dockerfile" 2>&1 & echo $! > "$d/pid"; [ ! -e "$d/cancel" ] || kill -TERM $!; wait $!; echo $? > "$d/rc"; } | keep
+{ timeout -k 30 "$SECS" incus exec "$c" -T --cwd / --env DOCKER_BUILDKIT=1 -- docker buildx build --builder default --progress plain --tag "$tag" "${args[@]}" - < "$d/Dockerfile" 2>&1 & echo $! > "$d/pid"; [ ! -e "$d/cancel" ] || kill -TERM $!; wait $!; echo $? > "$d/rc"; } | { if [ -n "$live" ]; then tee -p -a /dev/fd/3; else cat; fi; } | keep
 rc=$(cat "$d/rc"); rm -f "$d/pid"; kill $guard 2>/dev/null; wait $guard 2>/dev/null
 set -e
 uncancelled() { [ ! -e "$d/cancel" ] || fail; }

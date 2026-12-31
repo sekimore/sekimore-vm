@@ -7,9 +7,9 @@ use std::io::{self, Write};
 use std::net::Shutdown;
 use std::time::{Duration, Instant};
 
-use sekimore_vm_api::enter::{ExecRequest, UPGRADE};
+use sekimore_vm_api::enter::{BuildRequest, ExecRequest, Raw, UPGRADE};
 use sekimore_vm_api::ErrorBody;
-use sekimore_vm_proto::enter::{Size, Start, ToGuest, ToHost, Tty, Zone, RECORD_MAX};
+use sekimore_vm_proto::enter::{Size, Start, ToGuest, ToHost, Tty, Work, Zone, RECORD_MAX};
 
 use crate::host::{tolerate_closed, Deadline};
 use crate::http::write_response;
@@ -24,16 +24,35 @@ const START: Duration = Duration::from_secs(15);
 pub fn serve(api: &dyn Api, client: Stream, method: &str, zone: &str, body: &[u8]) {
     // the client's own pace from here on
     let _ = client.set_read_timeout(None);
-    match begin(api, method, zone, body) {
-        Ok((guest, req)) => {
+    let asked = start_of(method, zone, body);
+    carry(client, asked.and_then(|(s, raw)| open(api, s, raw)));
+}
+
+/// Answers one build request; the Dockerfile comes on the connection, as a command's stdin.
+pub fn serve_build(api: &dyn Api, client: Stream, method: &str, zone: &str, body: &[u8]) {
+    let _ = client.set_read_timeout(None);
+    let asked = build_of(method, zone, body);
+    carry(client, asked.and_then(|s| open(api, s, Raw::default())));
+}
+
+/// A session that runs: the guest's connection, whether it has a terminal, the outputs not cleaned.
+struct Session {
+    guest: Stream,
+    tty: bool,
+    raw: Raw,
+}
+
+fn carry(client: Stream, session: Result<Session, Refusal>) {
+    match session {
+        Ok(s) => {
             let head = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {UPGRADE}\r\n\r\n"
             );
             if (&client).write_all(head.as_bytes()).is_ok() {
-                let _ = relay(&client, &guest, &req);
+                let _ = relay(&client, &s);
             }
             let _ = client.shutdown(Shutdown::Write);
-            let _ = guest.shutdown(Shutdown::Both);
+            let _ = s.guest.shutdown(Shutdown::Both);
         }
         Err((code, error)) => {
             let b = serde_json::to_vec(&ErrorBody { error }).unwrap_or_default();
@@ -44,18 +63,40 @@ pub fn serve(api: &dyn Api, client: Stream, method: &str, zone: &str, body: &[u8
 
 type Refusal = (u16, String);
 
-fn begin(
-    api: &dyn Api,
-    method: &str,
-    zone: &str,
-    body: &[u8],
-) -> Result<(Stream, ExecRequest), Refusal> {
+fn zone_of(method: &str, zone: &str) -> Result<Zone, Refusal> {
     if method != "POST" {
-        return Err((405, "exec takes POST".into()));
+        return Err((405, "exec and build take POST".into()));
     }
-    let zone = Zone::from_name(zone).ok_or((404, "no such zone: sandbox or trusted".into()))?;
+    Zone::from_name(zone).ok_or((404, "no such zone: sandbox or trusted".into()))
+}
+
+fn build_of(method: &str, zone: &str, body: &[u8]) -> Result<Start, Refusal> {
+    let zone = zone_of(method, zone)?;
+    if zone != Zone::Sandbox {
+        // its Dockerfile has to be approved first, and built elsewhere
+        return Err((
+            400,
+            "only sandbox can be built from a Dockerfile yet".into(),
+        ));
+    }
+    let req: BuildRequest = serde_json::from_slice(body).map_err(|e| (400, e.to_string()))?;
+    Ok(Start {
+        work: match req.log {
+            true => Work::BuildLog,
+            false => Work::Build,
+        },
+        zone,
+        root: false,
+        tty: None,
+        argv: req.args,
+    })
+}
+
+fn start_of(method: &str, zone: &str, body: &[u8]) -> Result<(Start, Raw), Refusal> {
+    let zone = zone_of(method, zone)?;
     let req: ExecRequest = serde_json::from_slice(body).map_err(|e| (400, e.to_string()))?;
     let start = Start {
+        work: Work::Exec,
         zone,
         root: req.root,
         tty: req.tty.as_ref().map(|t| Tty {
@@ -65,10 +106,14 @@ fn begin(
             },
             term: t.term.clone(),
         }),
-        argv: req.command.clone(),
-    }
-    .encode()
-    .map_err(|e| (400, e.to_string()))?;
+        argv: req.command,
+    };
+    Ok((start, req.raw))
+}
+
+fn open(api: &dyn Api, start: Start, raw: Raw) -> Result<Session, Refusal> {
+    let tty = start.tty.is_some();
+    let start = start.encode().map_err(|e| (400, e.to_string()))?;
     let mut guest = api.open_zone().map_err(|e| match e {
         ApiError::Busy(m) => (409, m),
         ApiError::Failed(m) => (500, m),
@@ -95,7 +140,7 @@ fn begin(
         Err(e) => return Err(silent(e.to_string())),
     }
     tolerate_closed(guest.set_read_timeout(None)).map_err(|e| silent(e.to_string()))?;
-    Ok((guest, req))
+    Ok(Session { guest, tty, raw })
 }
 
 /// One output on its way to the client.
@@ -135,7 +180,8 @@ impl Output {
     }
 }
 
-fn relay(client: &Stream, guest: &Stream, req: &ExecRequest) -> io::Result<()> {
+fn relay(client: &Stream, s: &Session) -> io::Result<()> {
+    let guest = &s.guest;
     let (mut from, mut to) = (client.try_clone()?, guest.try_clone()?);
     // ends with the client's connection, which may be after this function
     std::thread::spawn(move || {
@@ -148,18 +194,18 @@ fn relay(client: &Stream, guest: &Stream, req: &ExecRequest) -> io::Result<()> {
         }
         let _ = to.shutdown(Shutdown::Both);
     });
-    let kind = match req.tty {
-        Some(_) => Clean::Screen,
-        None => Clean::Text,
+    let kind = match s.tty {
+        true => Clean::Screen,
+        false => Clean::Text,
     };
     let clean = |raw: bool| (!raw).then(|| Cleaner::new(kind));
     let mut out = Output {
         wrap: ToHost::Stdout,
-        clean: clean(req.raw.stdout),
+        clean: clean(s.raw.stdout),
     };
     let mut err = Output {
         wrap: ToHost::Stderr,
-        clean: clean(req.raw.stderr),
+        clean: clean(s.raw.stderr),
     };
     let last = loop {
         match ToHost::read(&mut &*guest) {
@@ -175,7 +221,7 @@ fn relay(client: &Stream, guest: &Stream, req: &ExecRequest) -> io::Result<()> {
         }
     };
     out.finish(client)?;
-    if req.tty.is_none() {
+    if !s.tty {
         err.finish(client)?;
     }
     last.write(&mut &*client)

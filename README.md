@@ -36,6 +36,7 @@ sekimore-vm login github    # sign in to a forge, for the zones' requests; logou
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
+sekimore-vm build sandbox            # a new sandbox from .sekimore/Dockerfile of this folder
 sekimore-vm config shop.folders.work ~/src/shop    # sync this folder with the zones' /work; --unset ends it
 sekimore-vm sync shop       # the answer to a paused folder: go on
 sekimore-vm restore shop    # or put the files back
@@ -54,6 +55,13 @@ environment goes in except the terminal's kind.
 - `exec` gives the command no terminal, so a shell shows no prompt there. Programs that draw on the
   screen (`claude`, `vim`, `top`) need `shell`: start them in it.
 - `exec` exits with the command's code; 125 is sekimore-vm's own failure.
+- `build` sends the Dockerfile alone, so COPY and ADD of local files fail. It is built in sandbox, with sandbox's
+  network and limits. Ctrl-C cancels it.
+  - The sandbox in use stays as it is, also when the build fails. The new one is taken at the next `down` and `up`:
+    `/home`, `/work` and docker's images are kept, other changes in the old one are not.
+  - `exec` and `shell` run as the image's USER there. ENTRYPOINT and CMD do not run.
+  - `--file <Dockerfile>`, `--build-arg NAME=value`; `--log` shows the output of the last build again.
+  - The file is read only when it is a regular file: a link is not followed, nor is `.sekimore` a link.
 - The gateway may name variables for all programs of a zone. `exec`, `shell` and SSH set them when they start; a
   value of your own that is set later, in a profile or a shell, stays.
 - A command ends with its client: close the window and it is gone. What detached itself (`nohup`,
