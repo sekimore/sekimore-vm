@@ -11,6 +11,9 @@
 //! | POST | `/v1/vms/gw/restart` | [`Status`] once the gw VM answers again; the zone VM and the relays keep running |
 //! | POST | `/v1/zones/{zone}/exec` | a session in the zone's container, see [`enter`] |
 //! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is |
+//! | POST | `/v1/secrets/approved` | `{}`: these [`ApprovedSecrets`] and no others may be given to the gateway |
+//! | POST | `/v1/secrets/login` | a sign-in to a forge ([`Login`]), one [`LoginEvent`] on a line, until it is done |
+//! | POST | `/v1/secrets/logout` | [`LoggedOut`]: the token of a [`SecretId`] is not kept any more |
 //! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
 //! | POST | `/v1/zones/bundles` | takes [`Bundles`]; a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
 //!
@@ -31,6 +34,9 @@ pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
 pub const PATH_GATEWAY: &str = "/v1/vms/gw/gateway";
 pub const PATH_GATEWAY_KEYS: &str = "/v1/vms/gw/gateway/keys";
 pub const PATH_BUNDLES: &str = "/v1/zones/bundles";
+pub const PATH_SECRETS_APPROVED: &str = "/v1/secrets/approved";
+pub const PATH_LOGIN: &str = "/v1/secrets/login";
+pub const PATH_LOGOUT: &str = "/v1/secrets/logout";
 
 /// The state of one VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +134,96 @@ pub struct DaemonInfo {
     /// Signatures of git with the person's ssh-agent.
     #[serde(default)]
     pub signing: Signing,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<SecretStatus>,
+}
+
+/// The token for a forge, by the name the rules have for it. The token itself is in no answer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SecretId {
+    pub name: String,
+    /// The forge, `github.com`
+    pub host: String,
+}
+
+/// The secrets of the rules a person approved.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedSecrets {
+    pub project: String,
+    pub secrets: Vec<ApprovedSecret>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedSecret {
+    /// The gateway's tenant
+    pub zone: String,
+    pub name: String,
+    /// The forge it is for; none: for something this version has no sign-in for
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretStatus {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Whose rules have it; empty: kept, but in no rules now
+    pub zones: Vec<String>,
+    /// There is a token
+    pub kept: bool,
+    /// Whose it is, by the forge
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// Why a zone gets nothing with it now, and what to do
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    #[serde(flatten)]
+    pub id: SecretId,
+    pub client_id: String,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub enum LoginEvent {
+    /// The person opens the page and types the code.
+    Device {
+        url: String,
+        code: String,
+        expires_secs: u64,
+    },
+    Alive,
+    /// The token is kept, and the gateway takes it from the next request on.
+    Stored {
+        place: String,
+        missing_scopes: Vec<String>,
+        extra_scopes: Vec<String>,
+        /// What did not work after that
+        note: Option<String>,
+    },
+    Who {
+        login: Option<String>,
+        note: Option<String>,
+    },
+    Failed {
+        why: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoggedOut {
+    /// There was one
+    pub kept: bool,
+    /// Why the gateway may still have it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    /// Why the key store still has it. It is given to nobody all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

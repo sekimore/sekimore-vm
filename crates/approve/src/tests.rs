@@ -48,3 +48,29 @@ fn the_message_and_the_signature_are_the_gateways() {
         assert_eq!(key.public(), text(&c["public_key"]));
     }
 }
+
+#[test]
+fn the_secrets_of_a_copy_are_for_the_forge_its_rules_name() {
+    let of = |yml: &str| secrets(yml.as_bytes(), &[]);
+    let one = |trusted, name: &str, forge: Option<&str>| Secret {
+        trusted,
+        name: name.into(),
+        forge: forge.map(String::from),
+    };
+    let forge = "allow_domains: [github.com, api.github.com, npm.example]\nforges: [{host: github.com, repos: [{name: sekimore/x}]}]\n";
+    let r = of(&format!(
+        "{forge}secrets:\n  github: {{to: [github.com, api.github.com], as: forge, zone: both}}\n  npm: {{to: [npm.example], as: bearer, zone: sandbox}}\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        r,
+        [
+            one(false, "github", Some("github.com")),
+            one(false, "npm", None),
+            one(true, "github", Some("github.com")),
+        ]
+    );
+    assert_eq!(of("allow_domains: [a.example]\n").unwrap(), []);
+    // rules the gateway's reader refuses are no rules here
+    assert!(of("secrets: 5\n").is_err());
+}

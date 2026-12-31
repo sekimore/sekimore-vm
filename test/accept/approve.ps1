@@ -181,6 +181,22 @@ try {
   $ok = $r.Code -eq 1 -and $r.Out -match 'but not closed' -and $dns -eq (Ap-Want 'yes' 'no' 'yes' 'no') -and $s1.Out -match "sandbox +accept $short is still in force, and not approved" -and $u.Code -eq 0 -and $t -match '^sandbox stopped 0 none, trusted stopped 0 none$' -and $dns2 -eq $ApNone
   Row 'rules.withdraw-failed' $(if ($ok) { 'PASS' } else { 'FAIL' }) "a withdrawal that does not reach the gateway: exit $($r.Code), $($r.Out); status: $($s1.Out); up closes: exit $($u.Code), $t, $dns2"
 
+  # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
+  # so, and nothing goes to the forge. No token is anywhere here
+  $forge = "name: accept`nallow_domains: [$AllowHost, github.com, api.github.com]`nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}`nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}]}]`n"
+  [IO.File]::WriteAllText($ApFile, $forge, $Utf8)
+  $r = Svm @('approve', 'accept', '--file', $ApFile)
+  $r2 = Svm @('approve', 'accept', '--file', $ApFile, '--id', (Ap-Id $r.Out))
+  $s1 = Svm @('status')
+  for ($i = 1; $i -le 6; $i++) {
+    $g = (Ex 'zone' 'incus exec sandbox -- timeout 30 git ls-remote https://github.com/sekimore/sekimore-vm.git 2>&1; echo "exit $?"' 60).Out
+    $l = (Ex 'gw' "journalctl -b --no-pager -o cat -u sekimore-gw | grep 'secret tenant=sandbox name=github' | tail -n 1" 20).Out
+    if ($l -match 'on the host, run sekimore-vm login github') { break }
+    Start-Sleep -Seconds 5
+  }
+  $ok = $r2.Code -eq 0 -and $s1.Out -match 'secret github +github\.com +sandbox, trusted +not signed in: sekimore-vm login github' -and $g -match 'sekimore-gw: ' -and $g -match 'exit 128' -and $l -match 'on the host, run sekimore-vm login github'
+  Row 'secrets.not-signed-in' $(if ($ok) { 'PASS' } else { 'FAIL' }) "rules with a forge and a secret nobody signed in for: approve exits $($r2.Code); status: $($s1.Out); git in sandbox: $g; the gateway's log, attempt ${i}: $l"
+
   # over 200 KB: many commands of the control channel. The last line counts, so all of it got there
   $pad = '# ' + ('x' * 97) + "`n"
   $big = "allow_domains:`n  - $AllowHost`n" + ($pad * 2100) + "  - $DeniedHost`n"
