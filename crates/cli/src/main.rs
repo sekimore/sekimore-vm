@@ -282,12 +282,16 @@ fn rules_then_wait(
     (code, st)
 }
 
-/// `now`, with what the answer before it said of a VM's last end: the daemon tells that once.
+/// `now`, with what the answer before it said of a VM's last end and of the zone VM's saved state:
+/// the daemon tells those once.
 fn with_told_once(mut now: Status, before: &Status) -> Status {
     for v in &mut now.vms {
+        let b = before.vms.iter().find(|b| b.name == v.name);
         if v.error.is_none() {
-            let b = before.vms.iter().find(|b| b.name == v.name);
             v.error = b.and_then(|b| b.error.clone());
+        }
+        if v.resumed.is_none() {
+            v.resumed = b.and_then(|b| b.resumed.clone());
         }
     }
     now

@@ -128,7 +128,9 @@ fn folder(id: i64) -> String {
 }
 
 /// Opens the state, making it (and the home) when `make`; `None` when it is not there and not to
-/// be made. A newer schema is refused, not written; an older one is brought up to this one.
+/// be made. A newer schema is refused, not written. An older one is brought up to this one by a
+/// write (`make`) only: a read leaves the file to the older version that may still use it, and
+/// what a later step adds is not there for it.
 pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsError> {
     let f = file(paths);
     let io_failed = |e: io::Error| VmsError::Failed(format!("{}: {e}", f.display()));
@@ -188,9 +190,9 @@ pub(crate) fn open(paths: &Paths, make: bool) -> Result<Option<Connection>, VmsE
         )));
     }
     if v < SCHEMA {
-        if v == 0 && !make {
-            // nothing was ever written: as no file
-            return Ok(None);
+        if !make {
+            // v == 0: nothing was ever written, as no file
+            return Ok((v > 0).then_some(c));
         }
         let mut c = c;
         let t = c
@@ -710,10 +712,10 @@ mod tests {
         assert_eq!(n, 1);
     }
 
-    /// The file of a version before the saved states: its zone VMs stay, read or written, and the
-    /// new table is added.
+    /// The file of a version before the saved states: its zone VMs stay. A read leaves it as it is,
+    /// for that version; a write adds the new table.
     #[test]
-    fn a_file_of_the_first_schema_is_brought_up_to_date() {
+    fn a_file_of_the_first_schema_is_brought_up_to_date_by_a_write() {
         let (_d, p) = home();
         create(&p, &named("a")).unwrap();
         by_hand(&p, "DROP TABLE saves; PRAGMA user_version = 1");
@@ -721,12 +723,19 @@ mod tests {
             let l = list(p, VmState::Stopped).unwrap();
             l.vms.into_iter().map(|v| v.name).collect::<Vec<_>>()
         };
+        let version = || {
+            let c = Connection::open(file(&p)).unwrap();
+            c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
         assert_eq!(names(&p), ["zone", "a"]);
+        assert_eq!(crate::saves::read(&p, "zone").unwrap(), None);
+        crate::saves::forget(&p, "zone").unwrap();
+        assert_eq!(version(), 1);
+        create(&p, &named("b")).unwrap();
+        assert_eq!(names(&p), ["zone", "a", "b"]);
+        assert_eq!(version(), SCHEMA);
         let c = Connection::open(file(&p)).unwrap();
-        let v: i64 = c
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, SCHEMA);
         let n: i64 = c
             .query_row("SELECT count(*) FROM saves", [], |r| r.get(0))
             .unwrap();

@@ -259,9 +259,26 @@ fn sql(paths: &Paths) -> impl Fn(rusqlite::Error) -> String + '_ {
     move |e| format!("{}: {e}", paths.home.join("state.sqlite3").display())
 }
 
+/// The state to read, when it has this table: a file of an older version has none, and a read
+/// does not add it.
+fn with_table(paths: &Paths) -> Result<Option<rusqlite::Connection>, String> {
+    let Some(c) = crate::vms::open(paths, false).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let has: Option<i64> = c
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'saves'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql(paths))?;
+    Ok(has.map(|_| c))
+}
+
 /// The VM's saved state, when there is one: its row and its file. Makes no file.
 pub fn read(paths: &Paths, vm: &str) -> Result<Option<Saved>, String> {
-    let Some(c) = crate::vms::open(paths, false).map_err(|e| e.to_string())? else {
+    let Some(c) = with_table(paths)? else {
         return Ok(None);
     };
     let row: Option<(i64, i64, String)> = c
@@ -331,7 +348,7 @@ pub fn take(paths: &Paths, vm: &str) -> Result<PathBuf, String> {
 }
 
 fn delete_row(paths: &Paths, vm: &str) -> Result<(), String> {
-    if let Some(c) = crate::vms::open(paths, false).map_err(|e| e.to_string())? {
+    if let Some(c) = with_table(paths)? {
         c.execute("DELETE FROM saves WHERE vm = ?1", params![vm])
             .map_err(sql(paths))?;
     }

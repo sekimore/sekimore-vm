@@ -285,7 +285,7 @@ struct Inner {
     sizes: Option<(ZoneSizes, ZoneSizes)>,
     /// What its start had to say.
     notes: Vec<String>,
-    /// What the start of the running zone VM did with its saved state.
+    /// What the start under way did with the zone VM's saved state: for its answer only.
     resumed: Option<Resumed>,
 }
 
@@ -419,31 +419,42 @@ impl<H: Host> Service<H> {
             let r = self.host.start_relay(w)?;
             self.lock().relays[i] = Some(r);
         }
-        // used once: taken away before the restore, whatever it does
-        let restoring = saved
-            .as_ref()
-            .and_then(|s| self.take_save(s).map(|f| (f, s.at)));
-        {
-            let mut g = self.lock();
-            for i in 0..g.vms.len() {
-                let mut spec = g.vms[i].spec.clone();
-                if spec.name == DEFAULT_VM {
-                    spec.restore = restoring.as_ref().map(|(f, _)| f.clone());
-                }
-                let direct = self.host.prepare_boot(&spec)?;
-                let p = self.host.start_vm(&verified, &spec, direct)?;
-                g.vms[i].proc = Some(p);
+        self.lock().verified = Some(verified);
+        let n = self.lock().vms.len();
+        for i in 0..n {
+            // a zone VM to be restored waits for the gw VM
+            if saved.is_none() || self.lock().vms[i].name != DEFAULT_VM {
+                self.start_at(i, None)?;
             }
-            g.verified = Some(verified);
         }
-        if let Some((file, at)) = restoring {
-            self.restored(&file, at)?;
+        if let Some(s) = saved {
+            // its state is used once: only with a gw VM that answers, and taken away before the
+            // restore, whatever that does
+            self.wait_ctl(Some("gw"), self.timing.ctl)?;
+            let file = self.take_save(&s);
+            let i = self.lock().vms.iter().position(|v| v.name == DEFAULT_VM);
+            self.start_at(i.ok_or("no zone VM")?, file.clone())?;
+            if let Some(f) = file {
+                self.restored(&f, s.at)?;
+            }
         }
         self.wait_ctl(None, self.timing.ctl)?;
         if let Some(s) = sizes {
             self.apply_sizes(s)?;
         }
         self.lock().notes.extend(said);
+        Ok(())
+    }
+
+    /// Starts the VM at `i`, from its saved state at `restore` if there is one.
+    fn start_at(&self, i: usize, restore: Option<std::path::PathBuf>) -> Result<(), String> {
+        let mut g = self.lock();
+        let mut spec = g.vms[i].spec.clone();
+        spec.restore = restore;
+        let direct = self.host.prepare_boot(&spec)?;
+        let verified = g.verified.as_ref().ok_or("the VMM is not verified")?;
+        let p = self.host.start_vm(verified, &spec, direct)?;
+        g.vms[i].proc = Some(p);
         Ok(())
     }
 
@@ -1243,7 +1254,7 @@ impl<H: Host> Api for Service<H> {
                     disk: v.spec.disks[0].display().to_string(),
                     console: v.spec.console.display().to_string(),
                     saved: None,
-                    resumed: (v.name == DEFAULT_VM).then(|| g.resumed.clone()).flatten(),
+                    resumed: None,
                 })
                 .collect();
             let relays = g
@@ -1388,6 +1399,7 @@ impl<H: Host> Api for Service<H> {
             self.start_folders();
         }
         drop(_release);
+        let resumed = self.lock().resumed.take();
         r.map_err(ApiError::Failed)?;
         let mut st = self.status();
         // in this answer only: the VM that runs now has no fault
@@ -1396,6 +1408,9 @@ impl<H: Host> Api for Service<H> {
                 .error
                 .take()
                 .or(why.map(|w| format!("before this start: {w}")));
+            if v.name == DEFAULT_VM {
+                v.resumed = resumed.clone();
+            }
         }
         Ok(st)
     }
@@ -1501,7 +1516,9 @@ impl<H: Host> Api for Service<H> {
 /// daemon's status and the CLI's without a daemon both show.
 pub fn suspended(paths: &crate::config::Paths, vms: &mut [VmStatus]) {
     for v in vms.iter_mut() {
-        if v.name != DEFAULT_VM || v.state != VmState::Stopped {
+        // also after an up that failed before it restored the zone VM: the state is still there
+        let down = matches!(v.state, VmState::Stopped | VmState::Failed) && v.pid.is_none();
+        if v.name != DEFAULT_VM || !down {
             continue;
         }
         if let Ok(Some(s)) = saves::read(paths, DEFAULT_VM) {

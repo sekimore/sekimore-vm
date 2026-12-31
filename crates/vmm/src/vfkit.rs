@@ -120,8 +120,9 @@ pub fn args(
             ),
         ]);
     }
-    // vz does not save a VM with an entropy device (the spike's zone VM went without, as tart's
-    // suspendable VMs do); the guest's kernel has entropy of its own
+    // a VM whose state may be saved goes without an entropy device: the spike's saved zone VM did,
+    // as tart's suspendable VMs do (whether vz would save one is not known). The guest's kernel has
+    // entropy of its own
     if spec.machine_id.is_none() {
         a.extend(["--device".into(), "virtio-rng".into()]);
     }

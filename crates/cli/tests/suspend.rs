@@ -152,8 +152,11 @@ impl Api for Stand {
     fn up_with(&self, _: Up) -> Result<Status, ApiError> {
         Ok(self.running())
     }
+    /// As the daemon's: what up did with the saved state is in up's answer only.
     fn ready(&self, _: Wait) -> Status {
-        self.running()
+        let mut st = self.running();
+        st.vms[1].resumed = None;
+        st
     }
     fn down(&self) -> Result<Status, ApiError> {
         unimplemented!()

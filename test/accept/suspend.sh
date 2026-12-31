@@ -20,9 +20,11 @@ _mode=$(stat -f %Lp "$_saved/state.vzvmsave" 2>&1); _dmode=$(stat -f %Lp "$_save
 _gws=$(ls -A "$DISKS/gw/saved" 2>/dev/null | oneline)
 _d=$(svm status -v | head -n 1)
 _vz=$(vz_pids "$DISKS" | oneline)
+# vfkit-suspend.patch logs whether vz can save this VM's devices (Issue #204's first question)
+_can=$(grep -a 'save/restore support: ' "$VMHOME/log/zone-vfkit.err" 2>/dev/null | tail -n 1 | sed 's/.*save\/restore support: //; s/"$//')
 [ $_c = 0 ] && [ "$_zs" = suspended ] && [ "$_mode" = 600 ] && [ "$_dmode" = 700 ] && [ -z "$_gws" ] \
   && [ "$_d" = 'daemon not running' ] && [ -z "$_vz" ] && [[ $_line == *'suspended  saved '*' UTC, '* ]] && [[ $_p0 =~ ^[1-9][0-9]*$ ]]
-row suspend.save "$(verdict_of $?)" "suspend exit $_c: $(echo "$_r" | grep -E '^(gw|zone) ' | oneline); status: $_line (JSON $_zs); state file mode ${_mode}, folder ${_dmode}; under gw/saved: ${_gws:-nothing}; $_d; VM processes left: ${_vz:-none}; sandbox's marked process before: pid $_p0"
+row suspend.save "$(verdict_of $?)" "suspend exit $_c: $(echo "$_r" | grep -E '^(gw|zone) |^sekimore-vm: ' | oneline); vz can save it: ${_can:-no line in zone-vfkit.err}; status: $_line (JSON $_zs); state file mode ${_mode}, folder ${_dmode}; under gw/saved: ${_gws:-nothing}; $_d; VM processes left: ${_vz:-none}; sandbox's marked process before: pid $_p0"
 
 # --- resume.restore: the same boot, the same process in sandbox, the clock set, the state used once -----
 sleep 5
@@ -49,7 +51,7 @@ zn "unmark $_tag" >/dev/null
 # --- resume.stale-refused: a disk changed since the save: refused, booted from the disk, the state gone --
 _m=$(zn "mark ${_tag}b" 30); _p0=${_m#pid }
 _b2=$(_boot zone)
-_r=$(svm suspend); _c0=$?
+_r0=$(svm suspend); _c0=$?
 touch "$DISKS/zone/disk.raw"
 _r=$(svm up); _c=$?
 _rd=$(zn ready 110)
@@ -57,7 +59,7 @@ _b3=$(_boot zone); _p1=$(zn "marked ${_tag}b" 30)
 _left=$(ls -A "$_saved" 2>/dev/null | oneline); _zs=$(_zst)
 [ $_c0 = 0 ] && [ $_c = 1 ] && [[ $_r == *'saved state of the zone VM was not used (its disk changed since the save): it booted from its disk'* ]] \
   && [ "${#_b3}" = 36 ] && [ "$_b3" != "$_b2" ] && [ "$_rd" = ok ] && [ "$_zs" = running ] && [ -z "$_left" ]
-row resume.stale-refused "$(verdict_of $?)" "suspend exit $_c0, the disk touched, up exit $_c: $(echo "$_r" | grep -E 'not used|^zone ' | oneline); zone boot $_b2 -> $_b3; containers $_rd; sandbox's marked process: $_p1; left in the saved folder: ${_left:-nothing}"
+row resume.stale-refused "$(verdict_of $?)" "suspend exit $_c0$([ $_c0 = 0 ] || echo " ($(echo "$_r0" | grep '^sekimore-vm: ' | oneline))"), the disk touched, up exit $_c: $(echo "$_r" | grep -E '^sekimore-vm: |^zone ' | oneline); zone boot $_b2 -> $_b3; containers $_rd; sandbox's marked process: $_p1; left in the saved folder: ${_left:-nothing}"
 
 # what comes after needs both VMs and the containers again, whatever happened above
 if [ "$(vm_get gw state) $(vm_get zone state)" != 'running running' ]; then

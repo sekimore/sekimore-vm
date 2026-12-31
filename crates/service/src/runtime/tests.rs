@@ -1789,6 +1789,9 @@ fn suspend_saves_the_zone_powers_the_gw_off_and_the_next_up_restores_the_zone() 
         "{c:?}"
     );
     assert!(!c.contains(&"start zone".to_string()), "{c:?}");
+    // the gw VM boots anew, and answers, before the zone VM's state is used
+    let pos = |x: &str| c.iter().position(|y| y == x).unwrap();
+    assert!(pos("exec gw true") < pos("restore zone"), "{c:?}");
     // its clock is set, before anything else is asked of it
     let clock = c
         .iter()
@@ -1878,6 +1881,25 @@ fn a_state_whose_disk_moved_on_is_discarded_and_the_zone_boots_from_its_disk() {
     );
     assert!(!saves::dir(&paths, "zone").join("state.vzvmsave").exists());
     assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+    // told once: a later up of the running VMs, and the status, do not say it again
+    assert_eq!(zone_of(&svc.up().unwrap()).resumed, None);
+    assert_eq!(zone_of(&svc.status()).resumed, None);
+}
+
+#[test]
+fn a_gw_vm_that_does_not_come_up_leaves_the_state_for_the_next_up() {
+    let (_d, f) = suspended_world(|_| {});
+    let paths = f.1.clone().unwrap();
+    f.w().crash_on_boot = Some("gw".into());
+    let svc = Service::new(f.clone(), fast());
+    assert!(svc.up().is_err());
+    assert!(!f.calls().iter().any(|c| c == "restore zone"));
+    assert!(saves::read(&paths, "zone").unwrap().is_some());
+    assert_eq!(zone_of(&svc.status()).state, VmState::Suspended);
+    f.w().crash_on_boot = None;
+    let st = svc.up().unwrap();
+    assert!(zone_of(&st).resumed.unwrap().restored);
+    assert!(f.calls().iter().any(|c| c == "restore zone"));
 }
 
 #[test]
