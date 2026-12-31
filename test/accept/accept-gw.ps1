@@ -715,8 +715,9 @@ try {
 
   # --- down ------------------------------------------------------------------------------------------------
   Enter-Open
-  $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
-  $r = Svm @('down')
+  $before = @(Ours | ForEach-Object { [int]$_.ProcessId }); $dp = Daemon-Pid
+  $r = Svm @('down'); $leftNow = @(Left-Now $before $dp)
+  Down-Left-Row $leftNow ($before.Count - 1)
   $left = @(Wait-Gone $before 30)
   Enter-Closed $r.Out
   Row 'down' $(if ($r.Code -eq 0 -and $left.Count -eq 0) { 'PASS' } else { 'FAIL' }) "down exit $($r.Code); $($before.Count) processes before, left: $(if ($left) { $left -join ' ' } else { 'none' })"

@@ -346,8 +346,9 @@ try {
   Row 'relay.counters' 'INFO' (($st.wires | ForEach-Object { "wire $($_.name): gw>zone $($_.frames[0]) zone>gw $($_.frames[1]) frames, dropped $($_.dropped[0]) $($_.dropped[1])" }) -join '; ')
 
   # --- down.clean: nothing left after down, disks kept, a second up works ----------------------------
-  $before = @(Ours | ForEach-Object { [int]$_.ProcessId })
-  $r = Svm @('down')
+  $before = @(Ours | ForEach-Object { [int]$_.ProcessId }); $dp = Daemon-Pid
+  $r = Svm @('down'); $leftNow = @(Left-Now $before $dp)
+  Down-Left-Row $leftNow ($before.Count - 1)
   $left = @(Wait-Gone $before 30)
   $files = @(Run-Files)
   $apiLeft = Test-Path (Join-Path $VmHome 'api\api.sock')
