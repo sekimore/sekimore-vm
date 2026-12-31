@@ -652,7 +652,7 @@ up() {
 # until the host hands them over
 files_in() {
   [ -L "/run/sekivm/gateway/$c/.now" ] || return 0
-  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || echo "$c runs, but not with its gateway's files: $say" >&2
+  run timeout -k 5 90 /usr/local/lib/sekivm/gateway-in.sh "$c" 9>&- || echo "$c runs, but not with its gateway's files: ${say:-not done after 90 s}" >&2
 }
 next() { has "$c-next" && [ "$(incus config get "$c-next" user.sekivm.made </dev/null)" = true ]; }
 # settle: starts <container> and checks it; one on trial that fails gives way to the one before
