@@ -101,3 +101,19 @@ fn the_lock_is_asked_again_before_the_second_signal() {
     assert!(!state.is_empty() && !state.starts_with('Z'), "{state:?}");
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+// it takes the 10 s that kill() gives the guard
+#[test]
+fn a_guard_that_hangs_is_killed_and_its_child_too() {
+    let d = dir("stuck");
+    let mut g = start(&d, None, "trap '' TERM; exec sleep 60");
+    let pid = g.pid();
+    std::thread::sleep(Duration::from_millis(500));
+    kill("-STOP", &ps(pid, "ppid="));
+    g.kill().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let state = ps(pid, "stat=");
+    kill("-9", &pid.to_string());
+    assert!(state.is_empty() || state.starts_with('Z'), "{state:?}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
