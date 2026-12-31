@@ -53,9 +53,7 @@ fn password(paths: &Paths) -> Result<(), String> {
     };
     let v = match std::io::stdin().is_terminal() {
         true => {
-            print!("password of {} at {}: ", safe(user), safe(&p.url));
-            let _ = std::io::stdout().flush();
-            let v = typed();
+            let v = typed(&format!("password of {} at {}: ", safe(user), safe(&p.url)));
             println!();
             v?
         }
@@ -146,8 +144,11 @@ fn line(r: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(v)
 }
 
-fn typed() -> Result<Zeroizing<Vec<u8>>, String> {
+fn typed(ask: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let raw = tty::RawMode::enter().map_err(|e| format!("this terminal cannot be asked: {e}"))?;
+    // only now, when the terminal shows no key any more: a paste can follow at once
+    print!("{ask}");
+    let _ = std::io::stdout().flush();
     let mut keys = tty::Input::new(true);
     let r = hidden(|b| keys.read(b));
     raw.leave(false);
