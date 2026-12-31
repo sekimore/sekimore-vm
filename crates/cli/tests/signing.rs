@@ -38,6 +38,7 @@ impl Api for Vm {
             control: "/nonexistent".into(),
             env: "/nonexistent".into(),
             signing: Some(self.0.clone()),
+            api: None,
             sync: Vec::new(),
         };
         std::thread::spawn(move || sekimore_vm_guest_agent::serve(vm, &cfg));

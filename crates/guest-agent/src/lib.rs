@@ -6,7 +6,8 @@
 //! reach, and hands it the connection.
 //!
 //! The gw VM can run it too, for the stream of signatures ([`sekimore_vm_proto::signing`]): there
-//! the host's connection goes on to the socket where sekimore-gw waits for it.
+//! the host's connection goes on to the socket where sekimore-gw waits for it. The same for
+//! sekimore-gw's API.
 //!
 //! It runs as the VM's root, outside the containers. What comes from a container is bytes to pass
 //! on, never looked into.
@@ -21,7 +22,7 @@ mod sys;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +40,8 @@ pub struct Config {
     pub sync: Vec<String>,
     /// Where sekimore-gw takes the stream of signatures; none in the zone VM.
     pub signing: Option<PathBuf>,
+    /// The API of sekimore-gw; none in the zone VM.
+    pub api: Option<PathBuf>,
 }
 
 /// Serves the vsock port until it cannot any more.
@@ -79,9 +82,13 @@ pub fn serve(mut conn: UnixStream, cfg: &Config) {
         if conn.read_exact(&mut header).is_err() {
             return;
         }
-        if signing::asked(&header) {
+        if let Some(kind) = signing::asked(&header) {
             let _ = conn.set_read_timeout(None);
-            sign(&conn, cfg);
+            let (to, none) = match kind {
+                signing::KIND_API => (&cfg.api, "this VM has no gateway"),
+                _ => (&cfg.signing, "this VM takes no signatures"),
+            };
+            to_gateway(&conn, to.as_deref(), none);
             let _ = conn.shutdown(Shutdown::Both);
             return;
         }
@@ -119,10 +126,10 @@ fn copy(mut from: &UnixStream, mut to: &UnixStream) {
 }
 
 /// Joins the host's connection and the gateway's socket, once the gateway has taken it.
-fn sign(mut conn: &UnixStream, cfg: &Config) {
-    let gateway = match &cfg.signing {
+fn to_gateway(mut conn: &UnixStream, socket: Option<&Path>, none: &str) {
+    let gateway = match socket {
         Some(p) => UnixStream::connect(p).map_err(|e| format!("{}: {e}", p.display())),
-        None => Err("this VM takes no signatures".into()),
+        None => Err(none.into()),
     };
     match gateway {
         Ok(g) => {

@@ -15,6 +15,7 @@ fn ask(command: &[&str]) -> UnixStream {
         env: "/nonexistent".into(),
         sync: command.iter().map(|s| s.to_string()).collect(),
         signing: None,
+        api: None,
     };
     std::thread::spawn(move || serve(guest, &cfg));
     host.write_all(&ASK_SYNC).unwrap();

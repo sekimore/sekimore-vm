@@ -2,8 +2,9 @@
 # The guest agent of both VMs (crates/guest-agent), built here from its source with Debian's rustc
 # alone: no cargo, no crates. Run by the VM's provision.sh with that source next to it.
 #   agent.sh build                /usr/local/bin/sekivm-agent
-#   agent.sh install [<socket>]   makes it the listener on the control port, from the next boot on;
-#                                 <socket>: where sekimore-gw takes the stream of signatures (gw VM)
+#   agent.sh install [<signing> <api>]   makes it the listener on the control port, from the next boot on;
+#                                 in the gw VM the sockets where sekimore-gw takes the stream of
+#                                 signatures, and of its API
 # The control channel's own server moves to a Unix socket; the agent passes its requests on.
 set -eu
 src=$(cd "$(dirname "$0")" && pwd)/agent
@@ -21,7 +22,7 @@ case ${1:-} in
     rm -r "${out:?}"
     ;;
   install)
-    signing=${2:+ --signing $2}
+    gateway=${2:+ --signing $2 --api ${3:?the socket of the API}}
     install -d /etc/systemd/system/sekivm-serve.service.d
     cat > /etc/systemd/system/sekivm-serve.service.d/sekivm-agent.conf <<'UNIT'
 # sekimore-vm: sekivm-agent.service listens on vsock 1025 and passes requests on to this one
@@ -41,7 +42,7 @@ After=local-fs.target sekivm-serve.service
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/local/bin/sekivm-agent --port 1025 --control /run/sekivm-control/ctl.sock$signing
+ExecStart=/usr/local/bin/sekivm-agent --port 1025 --control /run/sekivm-control/ctl.sock$gateway
 Restart=always
 RestartSec=1
 # its sessions are in its cgroup: what of them ignores the TERM is killed then
@@ -68,5 +69,5 @@ UNIT
     systemctl daemon-reload
     systemctl enable -q sekivm-agent.service
     ;;
-  *) echo "usage: agent.sh build|install [<socket>]" >&2; exit 2 ;;
+  *) echo "usage: agent.sh build|install [<signing> <api>]" >&2; exit 2 ;;
 esac

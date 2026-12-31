@@ -800,6 +800,74 @@ fn folders_are_synced_between_up_and_the_poweroff() {
     assert!(last < first("exec zone systemctl poweroff"), "{c:?}");
 }
 
+/// The sync of folders and the person's tokens have nothing to do with each other: a sync that
+/// does not come, and one that does not even end, leave the tokens and `down` as they are.
+#[test]
+fn a_sync_that_hangs_leaves_the_secrets_and_down_alone() {
+    let d = sekimore_vm_sync::testdir::TestDir::new();
+    let config = d.join("config.toml");
+    let paths = crate::config::Paths::from_lookup(|k| match k {
+        "SEKIMORE_VM_HOME" => Some(d.join("state")),
+        "SEKIMORE_VM_CONFIG" => Some(config.clone()),
+        _ => None,
+    })
+    .unwrap();
+    std::fs::create_dir(d.join("state")).unwrap();
+    let work = format!(
+        "[projects.shop.folders.work]\nhost = '{}'\n",
+        d.join("shop").display()
+    );
+    std::fs::write(&config, format!("{work}hots = 1\n")).unwrap();
+    let f = Fake::new(|_| {});
+    let calls = f.clone();
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let held = StdMutex::new(held);
+    let open = move || {
+        calls.w().calls.push("sync".into());
+        let _ = held.lock().unwrap().recv();
+        Err("zone: no connection".into())
+    };
+    let memory = Box::new(crate::secrets::store::Memory::default());
+    let secrets = Arc::new(Secrets::new(memory, d.join("state/secrets.json")));
+    let one = sekimore_vm_api::ApprovedSecret {
+        zone: "sandbox".into(),
+        name: "github".into(),
+        host: Some("github.com".into()),
+    };
+    secrets
+        .approve(sekimore_vm_api::ApprovedSecrets {
+            project: "shop".into(),
+            secrets: vec![one],
+        })
+        .unwrap();
+    let svc = Service::new(f.clone(), fast())
+        .with_folders(Folders::new(paths, Arc::new(open)))
+        .with_secrets(secrets.clone());
+    let named = || svc.status().daemon.unwrap().secrets[0].name.clone();
+    // the settings of the folder have a mistake
+    svc.up().unwrap();
+    let s = svc.status().folders[0].clone();
+    assert!(s.error.unwrap().contains("hots"));
+    assert_eq!(named(), "github");
+    // and now it waits for the zone VM for ever
+    std::fs::write(&config, work).unwrap();
+    svc.up().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !f.calls().iter().any(|c| c == "sync") {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(named(), "github");
+    assert!(svc.down().unwrap().daemon.is_none());
+    assert!(svc.exit_requested());
+    let c = f.calls();
+    for vm in ["gw", "zone"] {
+        let off = format!("exec {vm} systemctl poweroff");
+        assert!(c.contains(&off), "{c:?}");
+    }
+    drop(go);
+}
+
 #[test]
 fn the_zone_vm_starts_with_its_sizes_and_its_containers_get_their_parts() {
     let f = Fake::new(|w| {
