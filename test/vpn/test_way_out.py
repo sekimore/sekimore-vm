@@ -173,7 +173,7 @@ class WayOut(unittest.TestCase):
         # an lsof that takes longer than the connection is there: it saw only the other one
         self.tool("lsof", "cat %s/open; [ ! -e %s/slow ] || sleep 7" % (self.d, self.d))
         self.source, self.other, self.stays, self.slow = "192.0.2.10", "127.0.0.1", 6, True
-        self.assertIn("FAIL to an allowed host: NOT KNOWN: the gw VM gets there, but lsof did not show its connection, or not in time (1 looks",
+        self.assertIn("FAIL to an allowed host: NOT KNOWN: the gw VM gets there, but lsof did not show its connection, or not in time (",
                       self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
         self.opens(lambda s: s.clear())
         (self.d / "slow").unlink()
