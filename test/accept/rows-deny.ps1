@@ -40,7 +40,7 @@ if ($denyAll.Count -eq 0) {
   $nic = "the first of $($denyAll.Count) adapters with a default gateway, a $(if ($denyCfg.NetAdapter.HardwareInterface) { 'physical' } else { 'virtual' }) one"
   $denyHost = [string]($denyCfg.IPv4Address | Select-Object -First 1).IPAddress
   $denyLan = [string]($denyCfg.IPv4DefaultGateway | Select-Object -First 1).NextHop
-  $script:Masks += '-mask', "$denyHost=<host-lan>", '-mask', "$denyLan=<lan-gateway>"
+  $Masks.AddRange(@('-mask', "$denyHost=<host-lan>", '-mask', "$denyLan=<lan-gateway>"))
 
   $n = Deny-Port $denyHost @(445, 135)
   if ($n -eq 0) {
