@@ -84,7 +84,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   ```
   /usr/local/lib/sekivm/pool-spare.sh sandbox open    # lends it the 256 MiB kept back, for the pool and the root
   incus start sandbox                                 # then delete files in it
-  /usr/local/lib/sekivm/pool-spare.sh sandbox close   # takes them back; fails while they are needed
+  /usr/local/lib/sekivm/pool-spare.sh sandbox close   # takes them back; fails while they are needed, and says how much to delete
   ```
 
   If it filled those as well, the last resort is a larger pool, as far as the VM's disk allows. A pool does not shrink again:
@@ -111,6 +111,7 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
   A boot of the zone VM takes it too; `incus start` and `incus restart` do not.
 - The disks are sparse files (gw 8 GB, zone 20 GB); the rows fill the zone's, so allow 30 GB for both.
 - A disk is provisioned again when its recipe changes: the image script, the wires, the MTU, for the gw VM also `gateway.yml` and the pin, for the zone VM the disk's size.
+- Rows in a file of their own: every `rows-<name>.ps1` in this folder runs after the direct boot's rows, with all helpers of `accept-gw.ps1` and `lib.ps1`. It must leave both VMs and both containers running. A file that throws, exits with a code or reports no row is a FAIL. `rows-files` (INFO) names those that ran.
 - The rows' helpers (`guest\*`, spike/vz-wiring's `wire-attack.py` and `zone-lib.sh`) are copied into the guests at each run, the zone's into both containers too.
 
 | Row | PASS when |
@@ -191,7 +192,9 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `zones.container.devices` | an image with device nodes of the zone VM's disk, memory and console in `/`, `/etc` and `/home`: none is in the new sandbox or its volume; control: the zone VM's root opens them |
 | `zones.container.setuid` | an image's setuid-root program and one with file capabilities: the first is sandbox's own root, never the zone VM's, the second has them in sandbox's user namespace alone; neither opens those devices |
 | `zones.restart.pool-full`, `zones.restart.root-full` | sandbox filled its own pool, or its root up to the quota, with data and small files and stopped: it does not start; after `pool-spare.sh open` it does, deletes them, and the spare goes back; its other files kept, trusted untouched. INFO when it started although full: that run does not show the recovery |
-| `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on |
+| `zones.restart.*.close-in-use` | what was lent is full too: `pool-spare.sh close` is refused and the container runs on. For the pool it may also succeed, when btrfs had room without the spare: then sandbox must restart, reach the allowed host and make 200 new files. The row says which of the two happened |
+| `zones.restart.*.close-room` | the files are deleted bit by bit: right after the first `close` that succeeds, sandbox restarts, reaches the allowed host and makes 200 new files; for the root, `close` is refused while it is only just below its quota. The pool and the root have their bounds again |
+| `zones.restart.pool-full.close-given-back` | sandbox filled what was lent with small files and deleted only them: `close` succeeds, its data whole |
 | `gw.kernel` | INFO, when the image is built: its kernel, and the base image's |
 | `gw.boot`, `gw.boot.held` | the gw VM runs the image's kernel, booted directly, by the status and by the guest itself, with its modules on the disk; the two files cannot be written, renamed or deleted while it runs |
 | `enter.exec.sandbox`, `enter.exec.trusted` | `exec` runs in the container it names, as `dev` in `/work` with the docker group; stdout and stderr apart, the exit code comes back |
