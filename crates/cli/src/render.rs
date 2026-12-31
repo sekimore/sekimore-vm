@@ -118,6 +118,14 @@ pub fn render(st: &Status, verbose: bool) -> String {
                 (None, _) => {}
             }
             let _ = writeln!(out, "  console {}", v.console);
+            // macOS: gvproxy, a process of the person, makes the gw VM's connections
+            let vfkit = st
+                .daemon
+                .as_ref()
+                .is_some_and(|d| d.vmm.starts_with("vfkit"));
+            if v.name == "gw" && vfkit {
+                out.push_str("  way out  as this Mac's own connections, by its routes\n");
+            }
             if let Some(s) = sizes {
                 for (n, c) in [("sandbox", &s.sandbox), ("trusted", &s.trusted)] {
                     let _ = writeln!(out, "  {n} up to {}", container(c));
@@ -363,6 +371,36 @@ mod tests {
              gw    starting pid 1  ctl -\n  disk /d/gw/disk.raw\n  console /l/gw-com1.log\nsigning  off\n\
              wire a  waiting\n  vsock 1024  frames gw>zone 5 zone>gw 6  dropped 0 1  bad 0 0\n"
         );
+    }
+
+    #[test]
+    fn verbose_says_which_way_the_traffic_takes_on_a_mac() {
+        let mut st = Status {
+            daemon: Some(sekimore_vm_api::DaemonInfo {
+                pid: 7,
+                version: "0.1.0".into(),
+                openvmm_commit: String::new(),
+                vmm: "vfkit v0.6.4".into(),
+                signing: Default::default(),
+                secrets: vec![],
+            }),
+            folders: vec![],
+            vms: vec![
+                vm("gw", VmState::Running, Some(1), true, None),
+                vm("zone", VmState::Running, Some(2), true, None),
+            ],
+            wires: vec![],
+            sizes: None,
+            notes: vec![],
+            not_ready: vec![],
+        };
+        let line = "gw-com1.log\n  way out  as this Mac's own connections, by its routes\nzone";
+        let out = render(&st, true);
+        assert!(out.contains(line), "{out}");
+        assert_eq!(out.matches("way out").count(), 1, "{out}");
+        assert!(!render(&st, false).contains("way out"));
+        st.daemon.as_mut().unwrap().vmm = "openvmm 22d0ffd".into();
+        assert!(!render(&st, true).contains("way out"));
     }
 
     #[test]
