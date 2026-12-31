@@ -50,6 +50,9 @@ struct World {
     not_brought: Option<&'static str>,
     /// The gw VM is gone by the time of the wait.
     gw_gone: bool,
+    /// The daemon does not say which VMs run.
+    status_unread: bool,
+    zone_stopped: bool,
     /// A daemon from before the wait for the wires.
     old: bool,
 }
@@ -126,7 +129,11 @@ impl World {
             json!({"pid": 7, "version": "0", "openvmm_commit": "", "signing": {"on": true}});
         match path {
             "/v1/status" | "/v1/up" | "/v1/vms/gw/restart" => {
-                json!({"daemon": daemon, "vms": [vm("gw"), vm("zone")], "wires": []})
+                let mut zone = vm("zone");
+                if self.zone_stopped {
+                    zone["state"] = "stopped".into();
+                }
+                json!({"daemon": daemon, "vms": [vm("gw"), zone], "wires": []})
             }
             "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
@@ -193,6 +200,8 @@ impl Host {
             brought: vec![],
             not_brought: None,
             gw_gone: false,
+            status_unread: false,
+            zone_stopped: false,
             old: false,
             applied: vec![],
             checks: vec![],
@@ -224,7 +233,9 @@ impl Host {
                         std::thread::sleep(Duration::from_secs(20));
                     }
                     let mut w = w.lock().unwrap();
-                    let (code, b) = if w.old && r.path == "/v1/wires" {
+                    let (code, b) = if w.status_unread && r.path == "/v1/status" {
+                        (500, json!({"error": "unread"}))
+                    } else if w.old && r.path == "/v1/wires" {
                         (404, json!({"error": "no such path: /v1/wires"}))
                     } else if w.old_daemon && r.path == "/v1/secrets/approved" {
                         (404, json!({"error": "not found"}))
@@ -422,6 +433,38 @@ fn the_containers_get_the_gateways_files_after_the_rules() {
     assert_eq!(h.run(&["up"]).0, 0);
     let w = h.world.lock().unwrap();
     assert_eq!((w.brought.len(), w.brought[8].0), (9, false));
+}
+
+/// They go when nobody can say whether the zone VM runs, not when it does not, and none come under
+/// rules that are not in force.
+#[test]
+fn the_gateways_files_go_and_come_by_what_is_known() {
+    let h = Host::new("filesknown");
+    h.approve();
+    let brought = |n: usize| h.world.lock().unwrap().brought[n..].to_vec();
+    h.world.lock().unwrap().broken = Some("/rules");
+    assert_eq!(h.run(&["up"]).0, 1);
+    assert_eq!(brought(1), []);
+    h.world.lock().unwrap().broken = None;
+
+    h.world.lock().unwrap().status_unread = true;
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 1);
+    assert!(
+        !out.contains("closed") && err.contains("but not closed: "),
+        "{out}{err}"
+    );
+    assert_eq!(brought(1), [(false, 2)]);
+    assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
+
+    {
+        let mut w = h.world.lock().unwrap();
+        (w.status_unread, w.zone_stopped) = (false, true);
+    }
+    let (code, out, err) = h.run(&["approve", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.ends_with("both zones are closed\n"), "{out}");
+    assert_eq!(brought(2), []);
 }
 
 #[test]

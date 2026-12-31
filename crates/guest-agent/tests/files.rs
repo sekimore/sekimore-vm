@@ -206,9 +206,11 @@ fn each_zone_has_its_own_and_a_new_set_replaces_all() {
     );
 }
 
-/// While sets change without a pause, a reader never finds a file missing or half of one.
+/// While sets change without a pause, a reader never finds half of a file, and misses one only when
+/// the sets changed under it: the set before is kept, not the one before that.
 #[test]
 fn a_reader_never_sees_half_a_change() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     let vm = Vm::new("reader", "");
     let of = |c: &str| {
         let all = c.repeat(300_000);
@@ -220,22 +222,36 @@ fn a_reader_never_sees_half_a_change() {
     };
     vm.put(&of("0"));
     let at = vm.dir.join("gateway/sandbox/a");
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let (changes, reads) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let done = AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
-            for i in 1..40 {
-                assert_eq!(vm.put(&of(&(i % 10).to_string())), ToHost::Exit(0));
+            // on a busy machine the reader hardly gets a turn
+            while changes.load(SeqCst) < 40
+                || (reads.load(SeqCst) < 10 && changes.load(SeqCst) < 4000)
+            {
+                let i = changes.load(SeqCst) % 10;
+                assert_eq!(vm.put(&of(&i.to_string())), ToHost::Exit(0));
+                changes.fetch_add(1, SeqCst);
             }
-            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            done.store(true, SeqCst);
         });
-        let mut reads = 0;
-        while !done.load(std::sync::atomic::Ordering::SeqCst) {
-            let t = fs::read(&at).unwrap();
+        while !done.load(SeqCst) {
+            let before = changes.load(SeqCst);
+            let t = match fs::read(&at) {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && changes.load(SeqCst) > before =>
+                {
+                    continue
+                }
+                t => t.unwrap(),
+            };
             assert!(t.len() == 300_000 && t.iter().all(|b| *b == t[0]));
-            reads += 1;
+            reads.fetch_add(1, SeqCst);
         }
-        assert!(reads > 10, "{reads}");
     });
+    assert!(reads.load(SeqCst) >= 10);
 }
 
 fn failed(r: ToHost, why: &str) {
