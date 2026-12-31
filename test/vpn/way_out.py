@@ -130,7 +130,8 @@ def leaves(address, ip):
 
 
 def gvproxy():
-    """The open TCP connections of the gw VM's gvproxy: {(local address, local port, peer)}."""
+    """The TCP connections that the gw VM's gvproxy holds: {(local address, local port, peer)}. Not
+    whether they are up: on a Mac lsof was seen to say TST=CLOSED of those that carry data."""
     rc, out = run("pgrep", "-f", "^%s/exe/gvproxy " % home())
     pid = out.split()
     if rc == 1:
@@ -144,7 +145,7 @@ def gvproxy():
     out = set()
     for one in re.split(r"^f", text, flags=re.M):
         m = re.search(r"^n([\d.]+):(\d+)->(\S+)$", one, re.M)
-        if m and "TST=ESTABLISHED" in one:
+        if m and "TST=" in one:   # UDP has no state
             out.add((m.group(1), int(m.group(2)), m.group(3)))
     return out
 
@@ -162,17 +163,18 @@ def say_way(what, host, port):
         before, new, looks, longest = gvproxy(), set(), 0, 0.0
         cmd = "timeout 10 bash -c 'exec 3<>/dev/tcp/%s/%d && sleep 6'" % (ip, port)
         with subprocess.Popen(ctl(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
-            while not new and p.poll() is None:
+            while p.poll() is None:
                 time.sleep(0.3)
+                if new:
+                    continue   # the VM's own word is still to come: did it get there?
                 t = time.monotonic()
                 new = {c for c in gvproxy() - before if c[2] == "%s:%d" % (ip, port)}
                 looks, longest = looks + 1, max(longest, time.monotonic() - t)
-            if new:
-                p.kill()
-        if not new and p.returncode in (0, 255):
-            raise Unknown("the gw VM did not answer" if p.returncode else
-                          "the gw VM gets there, but lsof did not show its connection (%d looks, the longest %.1f s)" % (looks, longest))
-        if not new:
+        if p.returncode == 255:
+            raise Unknown("the gw VM did not answer")
+        if p.returncode == 0 and not new:
+            raise Unknown("the gw VM gets there, but lsof did not show its connection (%d looks, the longest %.1f s)" % (looks, longest))
+        if p.returncode:
             return "%s: NOT SEEN: this Mac gets there, the gw VM does not" % what
         theirs = {c[0] for c in new}
         if theirs == {mine}:

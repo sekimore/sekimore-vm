@@ -48,6 +48,8 @@ class WayOut(unittest.TestCase):
         self.port = self.srv.getsockname()[1]
         self.addCleanup(self.srv.close)
         self.source = "192.0.2.10"           # where gvproxy's connection starts
+        self.state = "CLOSED"                # what a Mac's lsof said of connections that carried data
+        self.reached = 0                     # the VM's own word, for a connection that lsof shows
         self.name = "127.0.0.1  STREAM x"    # what the gw VM finds for a name
         self.getent = 0
         self.big = (0, "9000000 2.5")
@@ -71,7 +73,7 @@ class WayOut(unittest.TestCase):
         with self.lock:
             change(self.now)
             try:
-                (self.d / "open.new").write_text("p1\nfcwd\nn/\n" + "".join("f9\n%s\nTST=ESTABLISHED\nTQR=0\n" % x for x in self.now))
+                (self.d / "open.new").write_text("p1\nfcwd\nn/\n" + "".join("f9\n%s\nTST=%s\nTQR=0\n" % (x, self.state) for x in self.now))
                 (self.d / "open.new").rename(self.d / "open")
             except OSError:
                 pass   # the test is over
@@ -98,6 +100,7 @@ class WayOut(unittest.TestCase):
                 self.opens(lambda s: s.add(mine))
                 time.sleep(1.5)
                 self.opens(lambda s: s.discard(mine))
+                code = self.reached
         elif "getent" in cmd:
             code, said = self.getent, self.name
             if code == "gone":
@@ -149,6 +152,14 @@ class WayOut(unittest.TestCase):
                 (self.d / "ifconfig").write_text(ifconfig if "\n" in (ifconfig or "") else IFCONFIG.replace("lo0:", (ifconfig or "en0") + ":"))
                 rc, out = self.run_it("--row", "127.0.0.1:%d" % self.port)
                 self.assertEqual((rc, out[:len(want)]), (0, want), out)
+        self.by("en0")
+        self.tool("ifconfig", "cat %s/ifconfig" % self.d)
+        (self.d / "ifconfig").write_text(IFCONFIG.replace("lo0:", "en0:"))
+        self.source, self.state = "127.0.0.1", "ESTABLISHED"
+        self.assertIn("ok to an allowed host: ok: ", self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
+        # gvproxy tries, and does not get there
+        self.state, self.reached = "SYN_SENT", 124
+        self.assertIn("FAIL to an allowed host: NOT SEEN: this Mac gets there, the gw VM does not", self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
         self.tool("lsof", "exit 1")
         self.assertIn("FAIL to an allowed host: NOT KNOWN: lsof shows nothing", self.run_it("--row", "127.0.0.1:%d" % self.port)[1])
 
