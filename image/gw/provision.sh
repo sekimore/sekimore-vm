@@ -25,7 +25,10 @@ rm -f "$out"
 trap '[ -s "$out" ] || echo "FAIL exited early (line $LINENO)" > "$out"' EXIT
 exec >> /var/log/sekivm-gw-image.log 2>&1
 log() { echo "gw-image: $*"; }
-fail() { log "FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
+# shellcheck source=/dev/null
+. /usr/local/lib/sekivm/again.sh
+export AGAIN_LOG=/var/log/sekivm-gw-image.log
+fail() { set -- "$*$(no_network)"; log "FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
 t0=$(date +%s)
 pin() { sed -n "s/^$1=//p" "$here/pin.env"; }
 COMMIT=$(pin COMMIT); TARBALL_URL=$(pin TARBALL_URL); TARBALL_SHA256=$(pin TARBALL_SHA256)
@@ -35,33 +38,30 @@ case $TARBALL_SHA256 in *[!0-9a-f]*|'') fail "bad TARBALL_SHA256 in pin.env" ;; 
 case $TARBALL_URL in https://github.com/sekimore/sekimore-gw/archive/"$COMMIT".tar.gz) ;; *) fail "TARBALL_URL is not the archive of $COMMIT" ;; esac
 
 build_pkgs="cargo rustc gcc libc6-dev binutils"
-ok=
-for i in 1 2 3 4 5; do
-  # shellcheck disable=SC2086 # a list of packages
-  if apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $build_pkgs curl ca-certificates; then
-    ok=1; break
-  fi
-  log "apt attempt $i failed"; sleep 5
-done
-[ -n "$ok" ] || fail "apt-get install $build_pkgs"
+# shellcheck disable=SC2086 # a list of packages
+packages() { apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $build_pkgs curl ca-certificates; }
+again 5 packages || fail "apt-get install $build_pkgs"
 t_apt=$(date +%s)
 # what of that was the downloads: "<lists>, <packages>", as apt says it
 fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
 
 b=/var/tmp/sekimore-gw-build
 rm -rf "$b"; mkdir -p "$b"
-curl -fsSL --proto '=https' --retry 3 -o "$b/src.tar.gz" "$TARBALL_URL" || fail "download $TARBALL_URL"
+again 3 curl -fsSL --proto '=https' --retry 3 --retry-max-time 300 --connect-timeout 20 -m 300 -o "$b/src.tar.gz" "$TARBALL_URL" || fail "download $TARBALL_URL"
 echo "$TARBALL_SHA256  $b/src.tar.gz" | sha256sum -c --quiet || fail "the source archive is not the pinned one (sha256 $(sha256sum "$b/src.tar.gz" | cut -d' ' -f1))"
 tar -xzf "$b/src.tar.gz" -C "$b" || fail "unpack the source"
 src=$b/sekimore-gw-$COMMIT
 [ -f "$src/packaging/deb/build.sh" ] || fail "no packaging/deb/build.sh in the source"
 log "building sekimore-gw $COMMIT with $(rustc --version)"
 # the service, and the command for the containers, which the package has too
-deb=$(cd "$src" && CARGO_HOME=$b/cargo bash packaging/deb/build.sh | tail -n 1) || fail "packaging/deb/build.sh ($(rustc --version))"
+export CARGO_HOME=$b/cargo
+crates() ( cd "$src" && cargo fetch -q --locked --target "$(rustc -vV | sed -n 's/^host: //p')" )
+again 3 crates || fail "cargo fetch"
+deb=$(set -o pipefail; cd "$src" && bash packaging/deb/build.sh | tail -n 1) || fail "packaging/deb/build.sh ($(rustc --version))"
 t_build=$(date +%s)
 [ -f "$src/$deb" ] || fail "no package from build.sh ($deb)"
 # apt installs the package's dependencies (iproute2, nftables) as well
-DEBIAN_FRONTEND=noninteractive apt-get -q install -y "$src/$deb" || fail "apt-get install $(basename "$deb")"
+DEBIAN_FRONTEND=noninteractive again 3 apt-get -q install -y "$src/$deb" || fail "apt-get install $(basename "$deb")"
 # the package starts the service with its default configuration (no tenants): stop it until
 # the wires exist at the next boot
 systemctl stop sekimore-gw.service

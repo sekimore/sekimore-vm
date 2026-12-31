@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/sekimore/sekimore-gw",
-  "commit": "c81b7e85d407459a66f082b962ad7bb9d8034fda",
-  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/c81b7e85d407459a66f082b962ad7bb9d8034fda.tar.gz",
-  "tarball_sha256": "03b26500b3cf055e485e1a26c5849b4b6ad1a8f4ab5f760770c5856c3464968d",
-  "note": "sekimore-gw main with PR #91: the check of a request puts the rules for forges together and says what can do harm. Cargo.toml has the filter of signatures and the reader of rules from the same commit"
+  "commit": "c0ac62719d3a022184df88075220ce8e82ec4782",
+  "tarball_url": "https://github.com/sekimore/sekimore-gw/archive/c0ac62719d3a022184df88075220ce8e82ec4782.tar.gz",
+  "tarball_sha256": "8dc7f13799827029b034e587692c76395ea9e229d0cca0bbf163998a3fb5f3c2",
+  "note": "sekimore-gw main with PR #94: hosts at private addresses, each by its name and range (allow_private). Cargo.toml has the filter of signatures and the reader of rules from the same commit"
 }

@@ -23,16 +23,14 @@ E
 # cannot listen for the shutdown: it asks every 3 s, so each shutdown waits up to 3 s for nothing,
 # and one during an upgrade was held for 0.1 s in a test; with it, for logind's whole limit (30 s).
 meta=linux-image-cloud-$(dpkg --print-architecture)
-ok=
-for i in 1 2 3 4 5; do
-  # Error-Mode: by default a failed update only warns, and the old lists would name an old kernel
-  if apt-get -q -o APT::Update::Error-Mode=any update &&
-    DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends "$meta" python3-gi; then
-    ok=1; break
-  fi
-  echo "boot.sh: apt attempt $i failed" >&2; sleep 5
-done
-[ -n "$ok" ] || { echo "boot.sh: could not get Debian's current kernel ($meta) and python3-gi" >&2; exit 1; }
+# shellcheck source=/dev/null
+. /usr/local/lib/sekivm/again.sh
+# Error-Mode: by default a failed update only warns, and the old lists would name an old kernel
+packages() {
+  apt-get -q -o APT::Update::Error-Mode=any update &&
+    DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends "$meta" python3-gi
+}
+again 5 packages || { echo "boot.sh: could not get Debian's current kernel ($meta) and python3-gi" >&2; exit 1; }
 apt-cache policy | grep -q -- '-security' || { echo "boot.sh: no security archive in apt's sources" >&2; exit 1; }
 apt-get -q clean
 python3 -c 'import dbus.mainloop.glib, gi.repository.GLib'

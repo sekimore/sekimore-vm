@@ -168,6 +168,18 @@ _n=$(ap_net); _s=$(svm status); _o=$(svm up); _c2=$?; _t=$(ap_tenants); _n2=$(ap
   && [ $_c2 = 0 ] && [ "$_t" = "$AP_CLOSED" ] && [ "$_n2" = "$AP_NONE" ]
 row rules.withdraw-failed "$(verdict_of $?)" "a withdrawal that does not reach the gateway: exit $_c, $_r; status: $_s; up closes: exit $_c2, $_t, $_n2"
 
+# hosts at private addresses: nothing is there. What the real gateway makes of the entries, not a connection
+printf 'name: accept\nallow_domains: [%s]\nallow_private: [{host: inside.example, range: 10.254.7.0/24}]\ntrusted: {add: [{host: only.example, range: 10.254.8.9, ports: [22]}]}\n' "$ALLOW" > "$AP_FILE"
+_r=$(svm approve accept --file "$AP_FILE" </dev/null); _i=$(ap_id "$_r")
+_r2=$(svm approve accept --file "$AP_FILE" --id "$_i"); _c=$?; _s=$(svm status)
+_g=$(ex gw 'curl -sS -m 20 --unix-socket /run/sekimore-gw/api.sock http://localhost/v1/tenants' 30 | json_get '"; ".join("%s: %s" % (t["name"], ", ".join(t["allow_private"])) for t in sorted(s["tenants"], key=lambda t: t["name"]))')
+ap_has "$_r" '^opens in your own network, and can do harm:$' && ap_has "$_r" '^  both zones +allow_private +inside\.example in 10\.254\.7\.0/24: the AI in sandbox, and trusted, reach ' \
+  && ap_has "$_r" '^  trusted +trusted\.add +only\.example in 10\.254\.8\.9/32 on port 22' && ap_has "$_r" '^opens [0-9]+ .*; 2 in your own network can do harm$' \
+  && [ $_c = 0 ] && ap_force "$_s" "$(printf %.12s "$_i")" && ap_has "$_s" '^rules sandbox +reaches inside\.example in 10\.254\.7\.0/24, a private address$' \
+  && ap_has "$_s" '^rules trusted +reaches only\.example in 10\.254\.8\.9/32 on port 22, a private address$' && ! ap_has "$_s" '^rules sandbox .*only\.example' \
+  && ap_has "$_g" '^sandbox: inside\.example in 10\.254\.7\.0/24; trusted: .*only\.example'
+row rules.private "$(verdict_of $?)" "one host at a private address for both zones, one for trusted: $_r; approved: exit $_c; status: $_s; the gateway: $_g"
+
 # a secret for a forge that nobody signed in to: the gateway asks the host over its stream, the host says
 # what to type, git in the zone shows it, and nothing goes to the forge. No token is anywhere here
 printf 'name: accept\nallow_domains: [%s, github.com, api.github.com]\nsecrets: {github: {to: [github.com, api.github.com], as: forge, zone: both}}\nforges: [{host: github.com, repos: [{name: sekimore/sekimore-vm}, {name: sekimore/sekimore-gw}]}]\n' "$ALLOW" > "$AP_FILE"

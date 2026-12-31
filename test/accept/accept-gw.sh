@@ -244,6 +244,7 @@ prov_step() {
     ok*) ;;
     FAIL*)
       row "$_vm.image" FAIL "${_secs}s: $_g"
+      prov_log "$_vm" >/dev/null
       notes "$_vm image log (tail):"; notes '```'; notes "$(prov_ex "$_vm" "tail -n 25 $(image_log "$_vm")" 10)"; notes '```'
       FAILED=$_vm; return ;;
     *) return ;;
@@ -527,8 +528,8 @@ zones_rows checks "$ALLOW $TRUSTED_ONLY $DENIED" 2400 sandbox.unprivileged trust
   sandbox.work trusted.work work.owner escape.suid-in-work work.remount escape.mknod escape.work-mount work.git work.nested-root-files \
   escape.pids escape.hog vm.memory sandbox.apt-sources trusted.apt-sources \
   escape.disk-full escape.disk-full.subvolume work.full vm.reserve work.grow work.grow.interrupted vm.disk
-zones_rows restarts "$ALLOW" 3600 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
-  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker \
+zones_rows restarts "$ALLOW $TRUSTED_ONLY $DENIED" 3600 work.size restart.sandbox restart.sandbox.others restart.forwarder restart.nic-deleted restart.reboot \
+  restart.tainted.sandbox restart.tainted.trusted restart.incusd restart.incusd.exec container.new container.back container.layer container.layer.link container.layer.compose container.layer.compose.own container.build.fails container.build.cancel container.build.devices container.build.hostile container.build container.build.compose container.hostile-git container.cut container.home-blocked container.devices container.setuid escape.devices escape.devices.console escape.devices.both escape.devices.docker container.docker container.compose \
   restart.unconfined restart.no-seccomp restart.no-devices restart.bad-devices restart.frozen restart.no-profile restart.unconfined.forwarder restart.unconfined.boot restart.profile-gone \
   restart.pool-full restart.pool-full.close-in-use restart.pool-full.close-room restart.pool-full.close-given-back \
   restart.root-full restart.root-full.close-in-use restart.root-full.close-room
@@ -546,6 +547,9 @@ sync_rows
 
 deny_rows
 console_rows
+# the gw VM's connections leave as this Mac's own do (Issue #175); with a VPN: test/vpn
+_w=$("$PY" "$HERE/../vpn/way_out.py" --row "$ALLOW" 2>&1); [[ $_w == ok* ]]
+row gw.way-out "$(verdict_of $?)" "$_w"
 boot_rows
 
 # --- gw.restart.time: from the gw VM's poweroff until sandbox reaches the allowed host again ---------
