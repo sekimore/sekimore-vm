@@ -22,8 +22,9 @@ use sekimore_vm_approve::way_out;
 use sekimore_vm_approve::{
     apply, check, close, closed_by_choice, in_force, settings, Gateway, InForce, Zone,
 };
+use sekimore_vm_proto::enter::Zone as Tenant;
 use sekimore_vm_service::config::{Paths, WIRES, WIRE_PREFIX};
-use sekimore_vm_service::{daemon, sys};
+use sekimore_vm_service::{bundle, daemon, sys};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -924,12 +925,23 @@ fn bring(paths: &Paths, approved: bool) -> Result<(), String> {
         .map_err(not)?;
     let bad: Vec<String> = all
         .iter()
+        .filter(|z| approved || !never_had(paths, z))
         .filter_map(|z| Some(format!("{}: {}", z.zone, safe(z.error.as_ref()?))))
         .collect();
     if bad.is_empty() {
         Ok(())
     } else {
         Err(not(bad.join("; ")))
+    }
+}
+
+/// The zone's agent is too old to take files, and the host has no note that any went to it on this
+/// disk: so it has none to lose. With such a note it may still have the files of before.
+fn never_had(paths: &Paths, z: &ZoneFiles) -> bool {
+    let zone = Tenant::ALL.into_iter().find(|n| n.as_str() == z.zone);
+    match (z.error.as_deref(), zone) {
+        (Some(bundle::OLD), Some(zone)) => !bundle::maybe_given(&paths.disk("zone"), zone),
+        _ => false,
     }
 }
 

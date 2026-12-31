@@ -565,6 +565,48 @@ fn the_containers_get_the_gateways_files_after_the_rules() {
     assert_eq!((w.brought.len(), w.brought[8].0), (9, false));
 }
 
+/// A zone VM whose image is too old to take files (slice 1's) has none to lose, unless the host
+/// noted that some went to its container on this disk: then `up` cannot say they are gone.
+#[test]
+fn a_zone_vm_too_old_for_files_fails_up_only_if_it_had_some() {
+    use sekimore_vm_proto::enter::Zone;
+    use sekimore_vm_service::bundle;
+    let h = Host::new("filesold");
+    h.world.lock().unwrap().not_brought = Some(bundle::OLD);
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let disk = h.dir.join("vm/zone/disk.raw");
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(&disk, b"").unwrap();
+    bundle::note_given(&disk, Zone::Sandbox).unwrap();
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("nothing is approved, but the gateway's files are not out of every container: sandbox: the zone VM's image is too old for this"),
+        "{err}"
+    );
+    // the note is of the other zone, or of a disk made before this one
+    bundle::forget_given(&disk, Zone::Sandbox).unwrap();
+    bundle::note_given(&disk, Zone::Trusted).unwrap();
+    assert_eq!(h.run(&["up"]).0, 0);
+    bundle::note_given(&disk, Zone::Sandbox).unwrap();
+    std::fs::remove_file(&disk).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&disk, b"").unwrap();
+    assert_eq!(h.run(&["up"]).0, 0);
+    // files to bring do not get there, note or none
+    h.world.lock().unwrap().not_brought = None;
+    h.approve();
+    bundle::forget_given(&disk, Zone::Sandbox).unwrap();
+    h.world.lock().unwrap().not_brought = Some(bundle::OLD);
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("not every container uses the gateway's files of now: sandbox: the zone VM's image is too old"),
+        "{err}"
+    );
+}
+
 /// They go when nobody can say whether the zone VM runs, not when it does not, and none come under
 /// rules that are not in force.
 #[test]

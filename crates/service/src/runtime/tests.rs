@@ -1407,24 +1407,6 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
         .handed
         .iter()
         .all(|h| *h == crate::bundle::none(h.zone)));
-    // a zone VM whose image cannot take files (slice 1's) has none to lose: nothing approved is
-    // no failure there, but files to bring are
-    f.w().refuses = Some("unknown kind");
-    f.w()
-        .bundles
-        .insert("sandbox", (200, bundle("sandbox", "A")));
-    let got = of(&Api::bundles(&s, &Bundles { approved: false }).unwrap());
-    assert_eq!(got, [ok("sandbox", 0), ok("trusted", 0)]);
-    let got = of(&Api::bundles(&s, &Bundles { approved: true }).unwrap());
-    let old = Some("the zone VM's image is too old for this: build it again".to_string());
-    assert_eq!(
-        got,
-        [
-            ("sandbox".into(), 0, old.clone()),
-            ("trusted".into(), 0, old)
-        ]
-    );
-    f.w().refuses = None;
     f.w().bundles.insert("trusted", (404, "{}".into()));
     // what it says ends up in a terminal
     f.w()
@@ -1612,4 +1594,65 @@ fn a_page_of_the_gateways_records_goes_with_its_query() {
     }
     // nothing of it was sent to the gw VM
     assert!(f.w().calls.is_empty(), "{:?}", f.w().calls);
+}
+
+/// The host notes which containers were handed files, for `up` to know whether a zone VM too old to
+/// take them can have any: before a set with files, gone after an empty one was taken, kept when
+/// that failed; and of the disk it was put for.
+#[test]
+fn a_note_says_which_containers_may_have_the_gateways_files() {
+    use crate::bundle::{maybe_given, OLD};
+    use sekimore_vm_proto::enter::Zone;
+    let bundle =
+        serde_json::json!({"format": 1, "name": "sandbox", "folder": "/opt/sekimore/gateway",
+        "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "UEVN"}], "env": []})
+        .to_string();
+    let d = sekimore_vm_sync::testdir::TestDir::new();
+    let paths = crate::config::Paths::from_lookup(|k| match k {
+        "SEKIMORE_VM_HOME" => Some(d.join("state")),
+        "HOME" => Some(d.join("u")),
+        _ => None,
+    })
+    .unwrap();
+    let disk = paths.disk("zone");
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(&disk, b"").unwrap();
+    let mut f = Fake::new(|w| {
+        w.bundles.insert("sandbox", (200, bundle.clone()));
+        w.bundles.insert("trusted", (404, "{}".into()));
+    });
+    f.1 = Some(paths);
+    let s = Service::new(f.clone(), fast());
+    s.up().unwrap();
+    let errors = |approved| -> Vec<Option<String>> {
+        let v = Api::bundles(&s, &Bundles { approved }).unwrap();
+        v.into_iter().map(|z| z.error).collect()
+    };
+    let noted = || [Zone::Sandbox, Zone::Trusted].map(|z| maybe_given(&disk, z));
+    assert_eq!(noted(), [false, false]);
+    // an agent that does not know the request: the note was put before, and stays
+    f.w().refuses = Some("malformed session stream: unknown kind");
+    let old = Some(OLD.to_string());
+    assert_eq!(errors(true), [old.clone(), old.clone()]);
+    assert_eq!(noted(), [true, false]);
+    // nothing approved: the daemon says what the agent said; the note stays
+    assert_eq!(errors(false), [old.clone(), old.clone()]);
+    assert_eq!(noted(), [true, false]);
+    // only those words, whole: a container's hook says more
+    f.w().refuses = Some("the files are there, but the container did not take them in: malformed session stream: unknown kind");
+    assert_ne!(errors(false)[0], old);
+    assert_eq!(noted(), [true, false]);
+    // an empty set taken: the note goes
+    f.w().refuses = None;
+    assert_eq!(errors(false), [None, None]);
+    assert_eq!(noted(), [false, false]);
+    assert_eq!(errors(true)[0], None);
+    assert_eq!(noted(), [true, false]);
+    // a disk made again has none; a note that is not whole is taken to be one
+    std::fs::remove_file(&disk).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&disk, b"").unwrap();
+    assert_eq!(noted(), [false, false]);
+    std::fs::write(disk.with_file_name("gateway-files.sandbox"), "made 1").unwrap();
+    assert_eq!(noted(), [true, false]);
 }

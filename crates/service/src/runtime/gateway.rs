@@ -151,11 +151,18 @@ impl<H: Host> Service<H> {
             let lacks = approved && has.is_none();
             // with no rules for the zone, what it had from before goes
             let set = has.unwrap_or_else(|| bundle::none(zone));
+            let empty = set.files.is_empty() && set.env.is_empty();
+            let disk = self.host.paths().map(|p| p.disk("zone"));
+            // noted before: once handed over, part of it may be there also when it failed
+            if let (false, Some(d)) = (empty, &disk) {
+                bundle::note_given(d, zone)
+                    .map_err(|e| format!("the note that its container gets files: {e}"))?;
+            }
             let guest = self.host.open("zone")?;
-            match bundle::hand_over(guest, &set) {
-                // an image whose agent cannot take files never had any: nothing is to go
-                Err(e) if e == bundle::OLD && set.files.is_empty() && set.env.is_empty() => {}
-                r => r?,
+            bundle::hand_over(guest, &set)?;
+            if let (true, Some(d)) = (empty, &disk) {
+                // a note left says that there may be some: no harm
+                let _ = bundle::forget_given(d, zone);
             }
             if lacks {
                 return Err("the gateway has no rules for it".into());
