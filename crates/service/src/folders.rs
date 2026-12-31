@@ -545,6 +545,7 @@ impl Run {
                 conflicts: q.conflicts,
                 lately: q.lately,
                 new_in_vm: q.new_in_vm,
+                new_on_host: q.new_on_host,
                 record_lost: q.record_lost,
                 all_gone: q.all_gone,
                 history_full: q.history_full,
