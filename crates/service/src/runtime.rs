@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    DaemonInfo, FolderAnswer, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, VmStatus,
-    ZoneSizes,
+    Bundles, DaemonInfo, FolderAnswer, GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState,
+    VmStatus, Wait, ZoneFiles, ZoneSizes,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::{is_newer, Boot};
@@ -58,9 +58,9 @@ pub trait Api: Send + Sync {
     fn status(&self) -> Status;
     fn up(&self) -> Result<Status, ApiError>;
     /// Waits until the containers can be used; one that cannot in time is in `not_ready`.
-    fn ready(&self) -> Status;
+    fn ready(&self, wait: Wait) -> Status;
     /// Waits until every wire is connected at both ends; one that is not in time is in `not_ready`.
-    fn wires(&self) -> Status {
+    fn wires(&self, _: Wait) -> Status {
         self.status()
     }
     fn down(&self) -> Result<Status, ApiError>;
@@ -93,6 +93,10 @@ pub trait Api: Send + Sync {
     /// Passes one request on to sekimore-gw's API in the running gw VM.
     fn gateway(&self, _call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
         Err(ApiError::Failed("gateway: not supported".into()))
+    }
+    /// Brings what the gateway has for each zone's container there, or says why not.
+    fn bundles(&self, _: &Bundles) -> Result<Vec<ZoneFiles>, ApiError> {
+        Err(ApiError::Failed("bundles: not supported".into()))
     }
     /// Has sekimore-gw take its rules over its API, signed by one of these keys.
     fn gateway_keys(&self, _keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {
@@ -424,8 +428,9 @@ impl<H: Host> Service<H> {
 
     /// Waits until every wire is connected at both ends, or `timing.wires`: what a zone sends before
     /// is lost, and a DNS query is not sent again for seconds. The wires that are not, each with why.
-    /// Without a VM or a relay there is nothing to wait for.
-    fn wait_wires(&self) -> Vec<String> {
+    /// Without a VM or a relay there is nothing to wait for, and with closed zones not for the
+    /// gateway's end.
+    fn wait_wires(&self, wait: Wait) -> Vec<String> {
         let end = Instant::now() + self.timing.wires;
         loop {
             let (open, vain): (Vec<String>, bool) = {
@@ -455,7 +460,7 @@ impl<H: Host> Service<H> {
                     .filter_map(|(w, r)| {
                         let st = r.as_ref().filter(|r| r.running()).map(|r| r.stats());
                         let s = relay::wire_status(w.name, w.port, st.is_some(), st.as_ref());
-                        let why = match (s.relay, s.gw, s.zone) {
+                        let why = match (s.relay, s.gw || wait.closed, s.zone) {
                             (true, true, true) => return None,
                             (false, ..) => "its relay does not run",
                             (_, false, _) => "the gw VM is not connected to it",
@@ -478,8 +483,8 @@ impl<H: Host> Service<H> {
 
     /// The status once the containers can be used. One that cannot in time is said, not an
     /// error: the VMs keep running, so a person can look into it.
-    fn when_ready(&self) -> Status {
-        let mut not_ready = self.wait_wires();
+    fn when_ready(&self, wait: Wait) -> Status {
+        let mut not_ready = self.wait_wires(wait);
         not_ready.extend(
             match self
                 .host
@@ -1001,13 +1006,13 @@ impl<H: Host> Api for Service<H> {
         Ok(st)
     }
 
-    fn ready(&self) -> Status {
-        self.when_ready()
+    fn ready(&self, wait: Wait) -> Status {
+        self.when_ready(wait)
     }
 
-    fn wires(&self) -> Status {
+    fn wires(&self, wait: Wait) -> Status {
         Status {
-            not_ready: self.wait_wires(),
+            not_ready: self.wait_wires(wait),
             ..self.status()
         }
     }
@@ -1071,6 +1076,10 @@ impl<H: Host> Api for Service<H> {
 
     fn gateway(&self, call: &GatewayCall) -> Result<GatewayAnswer, ApiError> {
         self.pass_on(call).map_err(ApiError::Failed)
+    }
+
+    fn bundles(&self, b: &Bundles) -> Result<Vec<ZoneFiles>, ApiError> {
+        Ok(self.bundles(b.approved))
     }
 
     fn gateway_keys(&self, keys: &GatewayKeys) -> Result<serde_json::Value, ApiError> {

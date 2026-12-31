@@ -24,6 +24,7 @@ use terminal::Terminal;
 
 /// Runs what is behind the `--` of setpriv or, for root, of incus.
 const INCUS: &str = r#"#!/bin/bash
+[ "$*" = "config get --expanded sandbox environment.GIT_CONFIG_PARAMETERS" ] && { [ ! -e "$0.hang" ] || exec sleep 1000; echo "'a.b=c d'"; exit; }
 [ "$1 $2" = "exec sandbox" ] || { echo "Error: Instance is not running" >&2; exit 1; }
 root=yes
 while [ "$1" != -- ]; do
@@ -48,7 +49,7 @@ impl Api for Vm {
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn down(&self) -> Result<Status, ApiError> {
@@ -94,17 +95,30 @@ impl Home {
         h
     }
 
+    /// Where the agent looks for the gateway's variables.
+    fn env(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("svm-enter-{name}-{}/env", std::process::id()))
+    }
+
+    fn incus(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("svm-incus-{name}-{}", std::process::id()))
+    }
+
     /// A zone VM with the guest agent.
     fn agent(name: &str) -> Home {
-        let incus = std::env::temp_dir().join(format!("svm-incus-{name}-{}", std::process::id()));
+        let incus = Home::incus(name);
         std::fs::write(&incus, INCUS).unwrap();
         std::fs::set_permissions(&incus, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = Home::env(name);
+        std::fs::create_dir_all(&env).unwrap();
         Home::with(name, move |c| {
             sekimore_vm_guest_agent::serve(
                 c,
                 &Config {
                     incus: incus.clone(),
                     control: "/nonexistent".into(),
+                    files: env.clone(),
+                    hook: "/nonexistent".into(),
                     sync: Vec::new(),
                     signing: None,
                     api: None,
@@ -245,7 +259,7 @@ fn neither_side_waits_for_one_that_is_gone() {
 fn a_shell_has_its_size_ctrl_c_the_exit_code_and_a_harmless_output() {
     let h = Home::agent("shell");
     let mut t = Terminal::start(&h.0, &["shell", "sandbox"]);
-    let see = |t: &Terminal, s: &str| t.see(s, 15).unwrap();
+    let see = |t: &Terminal, s: &str| t.see(s, 60).unwrap();
     t.send("echo size $(stty size) $TERM\r");
     see(&t, "size 33 77 xterm-256color");
     t.resize(40, 100);
@@ -253,9 +267,12 @@ fn a_shell_has_its_size_ctrl_c_the_exit_code_and_a_harmless_output() {
     std::thread::sleep(Duration::from_millis(600));
     t.send("echo size $(stty size)\r");
     see(&t, "size 40 100");
-    t.send("sleep 100\r");
-    std::thread::sleep(Duration::from_millis(300));
+    t.send("sh -c 'echo up$((1+1)); exec sleep 100'\r");
+    see(&t, "up2");
+    let before = t.seen().len();
     t.send("\x03");
+    // a shell may drop what is typed before its next prompt
+    until("the prompt", 60, || t.seen()[before..].contains("$ "));
     t.send("echo still-$((40+2))\r");
     see(&t, "still-42");
     // the clipboard, the title; and a mode that is left on
@@ -290,6 +307,67 @@ fn exec_on_a_terminal_is_cleaned_and_raw_is_not() {
     // a pipe gets the bytes
     let o = h.run(&[&["exec", "sandbox", "--"][..], &cmd].concat(), b"");
     assert_eq!(o.stdout, b"A\x1b]52;c;aGk=\x07\x1b[2JB\n");
+}
+
+#[test]
+fn exec_of_a_bare_shell_on_a_terminal_names_shell() {
+    const HINT: &str = "no terminal in exec: for a shell use sekimore-vm shell sandbox";
+    let h = Home::agent("bare");
+    // said before anything is typed, once; and the shell runs
+    let mut t = Terminal::start(&h.0, &["exec", "sandbox", "--", "sh", "-l"]);
+    t.see(&format!("{HINT}\r\n"), 15).unwrap();
+    t.send("echo ran-$((40+2)); exit 3\n");
+    t.see("ran-42", 15).unwrap();
+    assert_eq!(t.exit_code(10), Some(3));
+    assert_eq!(t.seen().matches("no terminal").count(), 1, "{}", t.seen());
+    // root's
+    let mut t = Terminal::start(&h.0, &["exec", "sandbox", "--root", "/no/such/zsh"]);
+    t.see(&format!("{HINT} --root\r\n"), 15).unwrap();
+    assert_eq!(t.exit_code(10), Some(127));
+    // a shell with something to run
+    let mut t = Terminal::start(&h.0, &["exec", "sandbox", "--", "bash", "-c", "echo end"]);
+    assert_eq!(t.exit_code(10), Some(0));
+    t.see("end\r\n", 15).unwrap();
+    assert!(!t.seen().contains("no terminal"), "{}", t.seen());
+    // stdin or stdout is no terminal
+    for a in [&["bash"][..], &["bash", "-s"]] {
+        let o = h.run(&[&["exec", "sandbox", "--"][..], a].concat(), b"echo piped");
+        assert_eq!(
+            (text(&o.stdout), text(&o.stderr)),
+            ("piped\n".into(), "".into())
+        );
+    }
+    // the other end of a terminal is one too
+    let terminal = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .unwrap();
+    let exec = || h.cli(&["exec", "sandbox", "--", "/no/such/bash"]);
+    let o = exec()
+        .stdin(terminal.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127));
+    assert!(
+        !text(&o.stderr).contains("no terminal"),
+        "{}",
+        text(&o.stderr)
+    );
+    let o = exec()
+        .stdin(Stdio::null())
+        .stdout(terminal)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(127));
+    assert!(
+        !text(&o.stderr).contains("no terminal"),
+        "{}",
+        text(&o.stderr)
+    );
 }
 
 /// Sends `answer` once the request is there, then goes.
@@ -488,6 +566,8 @@ fn the_agent_passes_the_control_channel_on() {
     let cfg = Config {
         incus: "incus".into(),
         control: Path::new(&control).into(),
+        files: "/nonexistent".into(),
+        hook: "/nonexistent".into(),
         sync: Vec::new(),
         signing: None,
         api: None,
@@ -497,4 +577,66 @@ fn the_agent_passes_the_control_channel_on() {
     let code = ctl::exec_stream(&mut host, "uname -r", 5, &mut out).unwrap();
     assert_eq!((code, out.as_slice()), (3, &b"uname -r"[..]));
     t.join().unwrap();
+}
+
+#[test]
+fn the_gateways_variables_reach_the_command_and_nothing_of_them_is_run() {
+    let h = Home::agent("vars");
+    let file = Home::env("vars").join("sandbox.env");
+    let show = [
+        "exec",
+        "sandbox",
+        "--",
+        "printenv",
+        "GIT_CONFIG_PARAMETERS",
+        "HOME",
+    ];
+    // no file: as before, without a word
+    let o = h.run(&show, b"");
+    assert_eq!(
+        (text(&o.stdout), text(&o.stderr)),
+        ("/home/dev\n".into(), String::new())
+    );
+    let odd = "$(id) `id` \"'\\ ";
+    std::fs::write(&file, format!("GIT_CONFIG_PARAMETERS={odd}\n")).unwrap();
+    let o = h.run(&show, b"");
+    assert_eq!(text(&o.stdout), format!("'a.b=c d' {odd}\n/home/dev\n"));
+    assert_eq!((o.status.code(), text(&o.stderr)), (Some(0), String::new()));
+    // the next session has the new file
+    std::fs::write(&file, "GIT_CONFIG_PARAMETERS='e.f=/g h'\n").unwrap();
+    let git = "git config a.b; git config e.f; \
+               GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=i.j GIT_CONFIG_VALUE_0=k git config i.j";
+    let o = h.run(&["exec", "sandbox", "--", "sh", "-c", git], b"");
+    assert_eq!(text(&o.stdout), "c d\n/g h\nk\n");
+    // byte for byte, also in a shell: git stops when a quote or the space between is lost
+    let whole = "'a.b=c d' 'e.f=/g h'";
+    let o = h.run(
+        &["exec", "sandbox", "--", "printenv", "GIT_CONFIG_PARAMETERS"],
+        b"",
+    );
+    assert_eq!(text(&o.stdout), format!("{whole}\n"));
+    let mut t = Terminal::start(&h.0, &["shell", "sandbox"]);
+    t.see("$ ", 20).unwrap();
+    t.send("printenv GIT_CONFIG_PARAMETERS; echo $(git config a.b)-$(git config e.f)-$?\r");
+    t.see(whole, 20).unwrap();
+    t.see("c d-/g h-0", 20).unwrap();
+    t.send("exit\r");
+    // a file that is no good: the command runs without, and it is said
+    std::fs::write(&file, "GIT_CONFIG_PARAMETERS=1\nPATH=/secret\n").unwrap();
+    let o = h.run(&show, b"");
+    assert_eq!(text(&o.stdout), "/home/dev\n");
+    assert_eq!(
+        text(&o.stderr),
+        "sekimore-vm: without the gateway's variables: line 2: not a variable for the \
+         gateway to set\n"
+    );
+    // an incus that does not answer the question keeps nobody out
+    std::fs::write(&file, "GIT_CONFIG_PARAMETERS='e.f=/g h'\n").unwrap();
+    std::fs::write(Home::incus("vars").with_extension("hang"), "").unwrap();
+    let o = h.run(&show, b"");
+    assert_eq!(text(&o.stdout), "/home/dev\n");
+    assert_eq!(
+        text(&o.stderr),
+        "sekimore-vm: without the gateway's variables: incus does not answer in 3 s\n"
+    );
 }

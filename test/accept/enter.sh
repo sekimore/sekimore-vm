@@ -26,15 +26,18 @@ enter_rows() {
   if [ -n "${CARGO:=$(command -v cargo)}" ]; then
     # the control of enter.way-in: the VM's own sockets and processes of it
     _sees=$(ex zone "grep -cE '[s]ekivm|[i]ncus' /proc/net/unix; ps -eo args | grep -cE '[s]ekivm|[i]ncus'")
+    # enter.variables: the gateway's file for sandbox; without one, one of ours with quotes to lose
+    _sum=$(ex zone 'd=/run/sekivm/gateway; f=$d/sandbox.env; [ -e $f ] || { mkdir -p $d; echo R0lUX0NPTkZJR19QQVJBTUVURVJTPSd1c2VyLnN2bW9uZT1hIGInICd1c2VyLnN2bXR3bz0kKGlkKSAieCIgXCBgeWAgIycK | base64 -d > $f; touch /run/svm-env-of-test; }; sed -n "s/^GIT_CONFIG_PARAMETERS=//p" $f | tr -d "\n" | sha256sum | cut -c1-16')
     # a debug build: the daemon runs from target/release
-    (cd "$REPO" && SEKIMORE_VM_EXE=$SVM SVM_VM_SEES=$_sees "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture rows) > "$_out" 2>&1
+    (cd "$REPO" && SEKIMORE_VM_EXE=$SVM SVM_VM_SEES=$_sees SVM_GIT_SUM=$_sum "$CARGO" test --locked -p sekimore-vm --test live -- --ignored --nocapture rows) > "$_out" 2>&1
+    ex zone '[ ! -e /run/svm-env-of-test ] || rm -f /run/sekivm/gateway/sandbox.env /run/svm-env-of-test' > /dev/null
   else
     echo 'no cargo to build the test with' > "$_out"
   fi
   while read -r _k _s _r _d; do
     [ "$_k" = ROW ] && case $_r in PASS|FAIL|INFO) row "$_s" "$_r" "$_d" ;; esac
   done < "$_out"
-  for _k in exec.sandbox exec.trusted exec.bytes exec.arguments exec.codes exec.root exec.killed way-in shell shell.closed shell.paste ssh.sandbox ssh.trusted ssh.editor ssh.refused ssh.plain ssh.person ssh.removed time; do
+  for _k in exec.sandbox exec.trusted exec.bytes exec.arguments exec.codes exec.root exec.killed way-in shell shell.closed shell.paste ssh.sandbox ssh.trusted variables ssh.editor ssh.refused ssh.plain ssh.person ssh.removed time; do
     grep -qE "^ROW enter\.${_k//./\\.} (PASS|FAIL|INFO) " "$_out" || row "enter.$_k" FAIL "not checked: $(tail_of "$_out" 5)"
   done
 }

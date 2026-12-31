@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 
 use sekimore_vm_api::enter::exec_zone;
 use sekimore_vm_api::Status;
-use sekimore_vm_proto::enter::{Start, ToHost, MAGIC};
+use sekimore_vm_proto::enter::{Ask, ToHost, MAGIC};
 use sekimore_vm_service::enter;
 use sekimore_vm_service::http::read_request;
 use sekimore_vm_service::runtime::{Api, ApiError};
@@ -25,7 +25,7 @@ impl Api for Vm {
     fn up(&self) -> Result<Status, ApiError> {
         unimplemented!()
     }
-    fn ready(&self) -> Status {
+    fn ready(&self, _: sekimore_vm_api::Wait) -> Status {
         unimplemented!()
     }
     fn down(&self) -> Result<Status, ApiError> {
@@ -57,7 +57,9 @@ impl Home {
                 let mut m = [0u8; 4];
                 c.read_exact(&mut m).unwrap();
                 assert_eq!(m, MAGIC);
-                let s = Start::read_after_magic(&mut c).unwrap();
+                let Ask::Exec(s) = Ask::read_after_magic(&mut c).unwrap() else {
+                    panic!("not a session")
+                };
                 assert!(s.root && s.tty.is_none() && s.argv[2].contains("sshd -i"));
                 assert!(s.argv[4].starts_with("ecdsa-sha2-nistp521 ") && s.argv[4].len() == 252);
                 ToHost::Started.write(&mut c).unwrap();
