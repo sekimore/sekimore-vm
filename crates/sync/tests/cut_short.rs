@@ -91,6 +91,97 @@ fn killed_at_any_moment() {
     }
 }
 
+/// The VM's edits arrive on the host, the process is killed before it has recorded them, and then
+/// the person edits what arrived. That is one line of edits: the newest has the name, no conflict.
+#[test]
+fn an_edit_of_what_arrived_before_a_kill_is_no_conflict() {
+    let n = 190;
+    let big = |v: u64, i: usize| format!("{v}:{i};").repeat(3000);
+    let mut p = Pair::new(opts());
+    for i in 0..n {
+        p.write("host", &format!("v/{i}"), &big(0, i));
+    }
+    p.start();
+    p.settle();
+    let (mut hits, mut wait) = (0, 250u64);
+    for round in 1..=30 {
+        p.stop();
+        for i in 0..n {
+            p.write("vm", &format!("v/{i}"), &big(round, i));
+        }
+        let mut c = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child"])
+            .env(CHILD, p.dir.to_path_buf())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(wait));
+        c.kill().unwrap();
+        c.wait().unwrap();
+        let here: Vec<usize> = (0..n)
+            .filter(|i| {
+                // where files cannot be exchanged (Windows) a name may be missing after a kill
+                std::fs::read_to_string(p.path("host", &format!("v/{i}")))
+                    .is_ok_and(|c| c == big(round, *i))
+            })
+            .collect();
+        // towards the middle of the work, however fast this machine is
+        wait = match here.len() {
+            0 => wait * 5 / 4,
+            l if l == n => wait * 9 / 10,
+            l => {
+                hits += 1;
+                if l < n / 2 {
+                    wait + 10
+                } else {
+                    wait - 10
+                }
+            }
+        };
+        // in place, and as an editor does it: a new file over the old one
+        for i in &here {
+            let new = big(round, *i) + "the person's";
+            if i % 2 == 0 {
+                p.write("host", &format!("v/{i}"), &new);
+            } else {
+                p.write("host", "new", &new);
+                std::fs::rename(p.path("host", "new"), p.path("host", &format!("v/{i}"))).unwrap();
+            }
+        }
+        // killed once more before anything is recorded
+        if round % 3 == 0 {
+            let mut c = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "child"])
+                .env(CHILD, p.dir.to_path_buf())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(30 + round * 8));
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+        p.start();
+        let s = p.settle();
+        assert_eq!(
+            (s.conflict_count, s.question),
+            (0, None),
+            "round {round}, {} arrived",
+            here.len()
+        );
+        p.same();
+        for i in 0..n {
+            let edited = p.read("host", &format!("v/{i}")).ends_with("the person's");
+            assert_eq!(edited, here.contains(&i), "round {round}: v/{i}");
+        }
+        // it would ask otherwise
+        std::fs::remove_file(p.dir.join("state/window")).ok();
+        if hits >= 6 {
+            return;
+        }
+    }
+    assert!(hits > 0, "no kill came in the middle");
+}
+
 /// One person edits the same files again and again, each file on one side only, while the process
 /// is killed again and again. That is never a conflict, and the newest version keeps the name.
 #[test]

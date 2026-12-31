@@ -8,6 +8,8 @@
 //! | GET | `/v1/status` | [`Status`] |
 //! | POST | `/v1/up` | [`Status`] once both VMs answer on their control channel |
 //! | POST | `/v1/down` | [`Status`]; the daemon exits after answering |
+//! | POST | `/v1/folders` | [`Status`] once the synced folders are those of the settings again |
+//! | POST | `/v1/folders/answer` | `{}` once a [`FolderAnswer`] is taken |
 //! | POST | `/v1/vms/gw/restart` | [`Status`] once the gw VM answers again; the zone VM and the relays keep running |
 //! | POST | `/v1/zones/{zone}/exec` | a session in the zone's container, see [`enter`] |
 //! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is |
@@ -29,6 +31,8 @@ pub const PATH_READY: &str = "/v1/ready";
 /// Waits until the wires are connected at both ends, or its time limit is over.
 pub const PATH_WIRES: &str = "/v1/wires";
 pub const PATH_DOWN: &str = "/v1/down";
+pub const PATH_FOLDERS: &str = "/v1/folders";
+pub const PATH_FOLDER_ANSWER: &str = "/v1/folders/answer";
 pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
 pub const PATH_GATEWAY: &str = "/v1/vms/gw/gateway";
 pub const PATH_GATEWAY_KEYS: &str = "/v1/vms/gw/gateway/keys";
@@ -239,6 +243,9 @@ pub struct Status {
     pub daemon: Option<DaemonInfo>,
     pub vms: Vec<VmStatus>,
     pub wires: Vec<WireStatus>,
+    /// The folders of the host that are synced, or cannot be.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<FolderStatus>,
     /// The zone VM's sizes: of the running one, or for its next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizes: Option<ZoneSizes>,
@@ -250,6 +257,99 @@ pub struct Status {
     /// (the first of them) the containers that could not be used within the time limit, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_ready: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderState {
+    /// The zone VM does not run.
+    #[default]
+    Stopped,
+    /// No connection to the zone's side yet, or not now.
+    Waiting,
+    Syncing,
+    Synced,
+    /// Waits for an answer to `question`.
+    Paused,
+    /// `error` says why nothing is synced.
+    Failed,
+    /// The settings cannot be followed; `error` says why.
+    Refused,
+}
+
+/// One folder that is synced with the zones' `/work`. Every string may be printed as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FolderStatus {
+    /// Empty, with an `error`: the settings as a whole.
+    pub project: String,
+    pub name: String,
+    /// The folder on the host.
+    pub host: String,
+    pub state: FolderState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Files and directories that are the same on both sides.
+    pub synced: usize,
+    pub pending: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<FolderQuestion>,
+    /// The first of the copies made of files that both sides changed.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    pub conflict_count: usize,
+    /// The first of what stays on its side, each with why.
+    #[serde(default)]
+    pub skipped: Vec<(String, String)>,
+    pub skipped_count: usize,
+    /// Names that are never synced and are in the person's folder, and how often each is there.
+    #[serde(default)]
+    pub left_out: Vec<(String, usize)>,
+    /// Bytes of replaced and removed files kept on the host.
+    pub history: u64,
+    /// When both sides were last seen to be the same (Unix time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<u64>,
+}
+
+/// What a paused folder waits for: may these files be deleted or replaced?
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderQuestion {
+    /// Names exactly these changes.
+    pub id: String,
+    pub on_host: usize,
+    pub in_vm: usize,
+    /// How many of both are deletes.
+    pub deleted: usize,
+    /// How many of those on the host are conflicts: the file stays under another name.
+    pub conflicts: usize,
+    /// What was done without a question just before.
+    pub lately: usize,
+    /// The zone's folder is a new one.
+    pub new_in_vm: bool,
+    /// The record of what both sides had could not be read.
+    pub record_lost: bool,
+    pub all_gone: bool,
+    /// Older versions of the person's would leave the history.
+    pub history_full: bool,
+    /// The first of the paths.
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderChoice {
+    Apply,
+    /// Put the files back on the side that changed them.
+    Restore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderAnswer {
+    pub project: String,
+    pub folder: String,
+    /// The question it answers.
+    pub id: String,
+    pub answer: FolderChoice,
 }
 
 /// The zone VM's sizes and what of them each container gets (its limits). MiB.
@@ -338,6 +438,7 @@ mod tests {
                 console: "c".into(),
             }],
             wires: vec![],
+            folders: vec![],
             sizes: None,
             notes: vec![],
             not_ready: vec![],
