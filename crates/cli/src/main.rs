@@ -158,12 +158,13 @@ fn main() -> ExitCode {
 /// The approved rules again. What they newly let git sign is said at once, not after a wait that a
 /// person may interrupt; and not into the JSON.
 fn rules_again(paths: &Paths, o: &Opts) -> Result<(), String> {
-    match approve::again(paths)? {
-        Some(l) if o.json => eprintln!("{l}"),
-        Some(l) => println!("{l}"),
-        None => {}
-    }
-    Ok(())
+    approve::again(paths, |l| {
+        if o.json {
+            eprintln!("{l}")
+        } else {
+            println!("{l}")
+        }
+    })
 }
 
 fn print(st: &Status, rules: Option<&approve::Rules>, o: &Opts) {

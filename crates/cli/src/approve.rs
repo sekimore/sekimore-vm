@@ -697,12 +697,13 @@ pub fn signing(st: &mut Status, r: &Rules) {
 }
 
 /// After the gw VM started: the approved version again, and nothing else. The person is not
-/// asked, the key signs. What is to be said when this let git sign, or with another key.
-pub fn again(paths: &Paths) -> Result<Option<String>, String> {
+/// asked, the key signs. `say` gets at once what is to be said when this let git sign, or with
+/// another key: it counts as told from here on, also when this fails.
+pub fn again(paths: &Paths, say: impl Fn(&str)) -> Result<(), String> {
     let store = open_store(paths)?;
     let _lock = store.lock().map_err(|e| e.to_string())?;
     let Some(a) = current(&store)? else {
-        return close_leftovers(paths, &store).map(|()| None);
+        return close_leftovers(paths, &store);
     };
     let not = |e: String| format!("the approved rules were not put in force: {e}");
     let config = store
@@ -736,7 +737,12 @@ pub fn again(paths: &Paths) -> Result<Option<String>, String> {
     let has = || in_force(&gw, &zs, &key.public());
     let before = has().unwrap_or_default();
     let named = name_secrets(paths, &a, &config);
-    apply(&gw, &zs, &key, &a, &config, &settings.document).map_err(not)?;
+    if let Err(e) = apply(&gw, &zs, &key, &a, &config, &settings.document) {
+        return Err(not(match named {
+            Ok(()) => e,
+            Err(n) => format!("{e}. And the daemon was not told which secrets they have: {n}"),
+        }));
+    }
     let signs = match has() {
         Ok(after) => {
             let k = signing_key(&after);
@@ -753,15 +759,10 @@ pub fn again(paths: &Paths) -> Result<Option<String>, String> {
             .signing_key
             .map(|k| format!("cannot tell whether signing with key {k} is on: {e}")),
     };
-    match named {
-        Ok(()) => Ok(signs),
-        Err(e) => {
-            let signs = signs.map_or(String::new(), |s| format!(". And {s}"));
-            Err(format!(
-                "the approved rules are in force, but without their secrets: {e}{signs}"
-            ))
-        }
+    if let Some(s) = signs {
+        say(&s);
     }
+    named.map_err(|e| format!("the approved rules are in force, but without their secrets: {e}"))
 }
 
 /// Nothing is approved: rules that a failed withdrawal left in the gateway go.

@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -32,6 +32,8 @@ struct World {
     old_daemon: bool,
     /// It answers of the secrets only once the zones are closed, or after 20 s.
     waits_for_closed: bool,
+    /// The wait for the containers takes 20 s.
+    ready_held: bool,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
     /// It does not say what it has once so many rules were put in force.
@@ -183,6 +185,7 @@ impl Host {
             secrets: Value::Null,
             old_daemon: false,
             waits_for_closed: false,
+            ready_held: false,
             broken: None,
             silent_after: None,
         }));
@@ -202,6 +205,9 @@ impl Host {
                         while Instant::now() < end && w.lock().unwrap().still_open() {
                             std::thread::sleep(Duration::from_millis(5));
                         }
+                    }
+                    if r.path == "/v1/ready" && w.lock().unwrap().ready_held {
+                        std::thread::sleep(Duration::from_secs(20));
                     }
                     let mut w = w.lock().unwrap();
                     let (code, b) = if w.old && r.path == "/v1/wires" {
@@ -223,17 +229,20 @@ impl Host {
         self.dir.join("config.yml").display().to_string()
     }
 
-    /// The exit code, stdout and stderr.
-    fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
-            .args(args)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"));
+        c.args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
             .env_remove("SEKIMORE_VM_CONFIG")
             .env("XDG_CONFIG_HOME", &self.dir)
             .env_remove("SEKIMORE_VM_APPROVALS")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+            .stdin(Stdio::null());
+        c
+    }
+
+    /// The exit code, stdout and stderr.
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let o = self.command(args).output().unwrap();
         let t = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         (o.status.code().unwrap(), t(&o.stdout), t(&o.stderr))
     }
@@ -973,22 +982,68 @@ fn up_says_that_the_daemon_was_not_told_of_the_secrets_and_that_signing_is_on() 
     let h = Host::new("upnosecrets");
     h.approve();
     h.world.lock().unwrap().old_daemon = true;
-    let without = "the approved rules are in force, but without their secrets: ";
-    let on = format!(". And signing with key {A} is now on");
-    let (code, _, err) = h.run(&["up"]);
-    assert_eq!(code, 1, "{err}");
-    assert!(err.contains(without) && !err.contains("is now on"), "{err}");
+    let up = || {
+        let (code, out, err) = h.run(&["up"]);
+        assert_eq!(code, 1, "{err}");
+        let without = "the approved rules are in force, but without their secrets: ";
+        assert!(err.contains(without), "{err}");
+        out
+    };
+    let out = up();
+    assert!(!out.contains("signing with key"), "{out}");
     h.world.lock().unwrap().signing = Some(A);
-    let (code, _, err) = h.run(&["up"]);
-    assert_eq!(code, 1, "{err}");
-    assert!(err.contains(without) && err.contains(&on), "{err}");
+    let out = up();
+    assert!(
+        out.contains(&format!("signing with key {A} is now on")),
+        "{out}"
+    );
     // nor does the gateway say whether the key is on
     let t = format!("[git_signing]\nkey = \"{A}\"\n");
     std::fs::write(h.dir.join("sekimore-vm/config.toml"), t).unwrap();
     h.world.lock().unwrap().silent_after = Some(8);
-    let (code, _, err) = h.run(&["up"]);
-    assert_eq!(code, 1, "{err}");
-    let unsure = format!(". And cannot tell whether signing with key {A} is on: ");
-    assert!(err.contains(without) && err.contains(&unsure), "{err}");
+    let out = up();
+    assert!(
+        out.contains(&format!("cannot tell whether signing with key {A} is on: ")),
+        "{out}"
+    );
     assert_eq!(h.applied(), 8);
+    // the rules do not get there either: both are said
+    h.world.lock().unwrap().broken = Some("/rules");
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("the approved rules were not put in force: ")
+            && err.contains(". And the daemon was not told which secrets they have: "),
+        "{err}"
+    );
+}
+
+/// A person may interrupt the wait for the containers, and the next `up` does not tell of the key again.
+#[test]
+fn the_key_is_told_before_the_wait_also_when_the_secrets_do_not_come() {
+    const A: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let h = Host::new("keyfirst");
+    h.approve();
+    {
+        let mut w = h.world.lock().unwrap();
+        w.old_daemon = true;
+        w.signing = Some(A);
+        w.ready_held = true;
+    }
+    let began = Instant::now();
+    let mut p = h
+        .command(&["up"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = BufReader::new(p.stdout.take().unwrap());
+    let told = out
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| l.contains(&format!("signing with key {A} is now on")));
+    let waits = began.elapsed() < Duration::from_secs(15);
+    let _ = p.kill();
+    let _ = p.wait();
+    assert!(told && waits, "told: {told}, during the wait: {waits}");
 }
