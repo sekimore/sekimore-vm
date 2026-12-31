@@ -50,6 +50,7 @@ fn a_stream_of_signatures_ends_when_the_host_went() {
         let cfg = Config {
             incus: "/nonexistent".into(),
             control: "/nonexistent".into(),
+            sync: Vec::new(),
             signing: Some(path.clone()),
         };
         let t = std::thread::spawn(move || serve(guest, &cfg));
@@ -117,6 +118,7 @@ fn unread_input_does_not_keep_a_session() {
         let cfg = Config {
             incus: incus.clone(),
             control: "/nonexistent".into(),
+            sync: Vec::new(),
             signing: None,
         };
         let t = std::thread::spawn(move || serve(guest, &cfg));

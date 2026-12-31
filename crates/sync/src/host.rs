@@ -59,7 +59,8 @@ pub struct Options {
     pub interval: Duration,
     /// Between scans of everything, where both sides do: what notices miss is found by them.
     pub poll: Duration,
-    /// As long as such scans find nothing that notices missed, each comes later than the one before, up to this.
+    /// As long as such scans find nothing that notices missed, each comes later than the one
+    /// before, up to this.
     pub poll_max: Duration,
     /// Bytes of replaced and removed files that are kept on the host.
     pub history_max: u64,
@@ -120,6 +121,9 @@ pub struct Question {
     pub in_vm: usize,
     /// Done without asking in the last minutes; they count as well.
     pub lately: usize,
+    /// How many of both are deletes.
+    #[serde(default)]
+    pub deleted: usize,
     /// How many of those on the host are conflicts.
     #[serde(default)]
     pub conflicts: usize,
@@ -1090,7 +1094,7 @@ impl Folder {
             }
         }
         for (p, k) in agreed {
-            self.base.agree(&p, k);
+            self.base.set(&p, k, By::Host);
         }
         clash.extend(self.in_the_way(&acts));
         if !clash.is_empty() {
@@ -1176,7 +1180,7 @@ impl Folder {
         self.wrote = writing.elapsed();
         self.note_lately(&ready, &persons);
         if self.base.fresh && self.all_known() {
-            self.base.settled();
+            self.base.settled(|p| self.host.contains_key(p));
         }
         self.save();
         let r = r.and_then(|()| Ok(conn.check()?));
@@ -1395,6 +1399,7 @@ impl Folder {
             on_host: n(Side::Host),
             in_vm: n(Side::Vm),
             lately: self.window.host.len() + self.window.vm.len(),
+            deleted: hits.iter().filter(|a| a.new.is_none()).count(),
             conflicts: hits.iter().filter(|a| a.conflict).count(),
             new_in_vm: unknown && !self.base.lost,
             record_lost: unknown && self.base.lost,
