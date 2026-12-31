@@ -143,8 +143,8 @@ impl Dir {
 
     fn open_at(&self, name: &str, access: u32, disposition: u32, options: u32) -> io::Result<File> {
         let mut w = wide(name);
-        let bytes = u16::try_from(w.len() * 2)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename))?;
+        let bytes =
+            u16::try_from(w.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: every pointer is to a local that outlives the call; the handle is owned after it.
         unsafe {
             let us = UNICODE_STRING {
