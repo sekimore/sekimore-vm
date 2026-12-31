@@ -5,7 +5,9 @@
 //! ```toml
 //! [projects.shop.folders.work]
 //! host = "~/sekimore/shop"
-//! options = { history = "5G" }         # of replaced and removed files; this is the default
+//! vm = "/work/shop"                    # the zone's folder: /work, the default, or below it
+//! options.exclude = ["logs"]           # names left out besides those that always are
+//! options.history = "5G"               # of replaced and removed files; this is the default
 //! ```
 
 use std::collections::BTreeMap;
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 use sekimore_vm_api::{FolderAnswer, FolderChoice, FolderQuestion, FolderState, FolderStatus};
 use sekimore_vm_proto::enter::{ToHost, ASK_SYNC};
 use sekimore_vm_sync::host::{self as sync, Answer, Handle, Options, State};
-use sekimore_vm_sync::names::printable;
+use sekimore_vm_sync::names::{name_problem, path_problem, printable, Exclude};
 use sekimore_vm_sync::wire::Link;
 use serde::Deserialize;
 
@@ -39,7 +41,7 @@ const LAST: Duration = Duration::from_secs(3);
 /// For the sync's thread to end.
 const END: Duration = Duration::from_secs(5);
 
-/// The only folder there is in the zone VM, and its default name.
+/// The folder whose parts can be synced, and the name of the one that is all of it by default.
 const WORK: (&str, &str) = ("work", "/work");
 
 #[derive(Deserialize)]
@@ -69,6 +71,8 @@ struct Table {
 struct TableOptions {
     direction: Option<String>,
     history: Option<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
 }
 
 /// One folder of the settings that has a place on the host.
@@ -77,10 +81,41 @@ pub struct Folder {
     pub project: String,
     pub name: String,
     pub host: PathBuf,
+    /// The zone's folder, below /work; empty: /work itself.
+    pub below: String,
+    /// Names left out besides the default ones.
+    pub exclude: Vec<String>,
     /// Bytes of replaced and removed files that are kept.
     pub history: u64,
     /// Why the settings cannot be followed.
     pub wrong: Option<String>,
+}
+
+impl Folder {
+    /// The zone's folder, as the zone names it.
+    pub fn vm(&self) -> String {
+        match self.below.as_str() {
+            "" => WORK.1.into(),
+            b => format!("{}/{b}", WORK.1),
+        }
+    }
+}
+
+/// The part of the zone's folder `vm` below /work. The guest's side takes the same path once more,
+/// and there follows no link on it.
+fn below_work(vm: &str, exclude: &Exclude) -> Result<String, String> {
+    let below = match vm.strip_prefix(WORK.1) {
+        Some("" | "/") => return Ok(String::new()),
+        Some(b) if b.starts_with('/') => b[1..].strip_suffix('/').unwrap_or(&b[1..]),
+        _ => return Err(format!("{vm}: only /work and folders in it can be synced")),
+    };
+    if let Some(why) = path_problem(below) {
+        return Err(format!("{vm}: {why}"));
+    }
+    match exclude.path(below) {
+        true => Err(format!("{vm}: a name in it is one that is never synced")),
+        false => Ok(below.to_owned()),
+    }
 }
 
 /// A project's or a folder's name, as the glossary has it: safe as a directory's and on a screen.
@@ -115,15 +150,25 @@ pub fn parse(text: &str, user: Option<&Path>) -> Result<Vec<Folder>, String> {
             }
             let Some(host) = &t.host else { continue };
             let mut wrong = Vec::new();
-            let vm = t.vm.as_deref().unwrap_or(match name == WORK.0 {
-                true => WORK.1,
-                false => "",
-            });
-            if vm != WORK.1 {
-                wrong.push("only /work can be synced yet".to_owned());
+            let exclude = t.options.exclude;
+            for n in &exclude {
+                if name_problem(n).is_some() {
+                    wrong.push(format!(
+                        "exclude {n:?}: not a name; paths and patterns are not taken"
+                    ));
+                }
+            }
+            let mut names = Options::default().exclude;
+            names.extend(exclude.iter().cloned());
+            let below = match t.vm.as_deref().or((name == WORK.0).then_some(WORK.1)) {
+                Some(vm) => below_work(vm, &Exclude::new(&names)),
+                None => Err("the zone's folder is missing: vm = \"/work/...\"".into()),
+            };
+            if let Err(e) = &below {
+                wrong.push(e.clone());
             } else if let Some(o) = out.iter().find(|o| o.wrong.is_none()) {
                 wrong.push(format!(
-                    "the zone VM has one /work, and {}.{} is synced with it",
+                    "only one folder can be synced yet, and that is {}.{}",
                     o.project, o.name
                 ));
             }
@@ -157,6 +202,8 @@ pub fn parse(text: &str, user: Option<&Path>) -> Result<Vec<Folder>, String> {
                 project: project.clone(),
                 name,
                 host,
+                below: below.unwrap_or_default(),
+                exclude,
                 history: history.unwrap_or_default(),
                 wrong: (!wrong.is_empty()).then(|| printable(&wrong.join("; "))),
             });
@@ -165,17 +212,32 @@ pub fn parse(text: &str, user: Option<&Path>) -> Result<Vec<Folder>, String> {
     Ok(out)
 }
 
-/// The settings with the folder's place on the host set, or taken out. Everything else stays as
-/// the person wrote it; where that is not possible, it is an error.
-pub fn set_host(
+/// The settings with the folder's place on the host set, or taken out, and with its place in the
+/// zone set, if one is given. Everything else stays as the person wrote it; where that is not
+/// possible, it is an error.
+pub fn set_places(
+    text: &str,
+    folder: (&str, &str),
+    host: Option<&str>,
+    vm: Option<&str>,
+) -> Result<String, String> {
+    let text = set(text, folder, "host", host)?;
+    match vm {
+        Some(_) => set(&text, folder, "vm", vm),
+        None => Ok(text),
+    }
+}
+
+fn set(
     text: &str,
     (project, name): (&str, &str),
-    host: Option<&str>,
+    what: &str,
+    value: Option<&str>,
 ) -> Result<String, String> {
     let by_hand = "this file is not one that can be changed here: edit it";
     let quoted = |h: &str| match h.contains(['\'', '\n', '\r']) {
         // a literal string: no escapes in it, so a Windows path stays as it is
-        false => Ok(format!("host = '{h}'")),
+        false => Ok(format!("{what} = '{h}'")),
         true => Err("a path with a quote or a line break in it".to_owned()),
     };
     let head = format!("[projects.{project}.folders.{name}]");
@@ -189,7 +251,7 @@ pub fn set_host(
             .collect();
         l == head
     };
-    let key = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == "host");
+    let key = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == what);
     match lines.iter().position(|l| is_head(l)) {
         Some(at) => {
             let end = lines[at + 1..]
@@ -197,7 +259,7 @@ pub fn set_host(
                 .position(|l| l.trim_start().starts_with('['))
                 .map_or(lines.len(), |n| at + 1 + n);
             let old = (at + 1..end).find(|i| key(&lines[*i]));
-            match (old, host) {
+            match (old, value) {
                 (Some(i), Some(h)) => lines[i] = quoted(h)?,
                 (Some(i), None) => drop(lines.remove(i)),
                 (None, Some(h)) => lines.insert(at + 1, quoted(h)?),
@@ -205,7 +267,7 @@ pub fn set_host(
             }
         }
         None => {
-            if let Some(h) = host {
+            if let Some(h) = value {
                 if lines.last().is_some_and(|l| !l.is_empty()) {
                     lines.push(String::new());
                 }
@@ -223,7 +285,7 @@ pub fn set_host(
         all(text)?
     };
     let mut at = &mut want;
-    if host.is_some() || lines.iter().any(|l| is_head(l)) {
+    if value.is_some() || lines.iter().any(|l| is_head(l)) {
         for k in ["projects", project, "folders", name] {
             at = at
                 .entry(k)
@@ -231,9 +293,9 @@ pub fn set_host(
                 .as_table_mut()
                 .ok_or(by_hand)?;
         }
-        match host {
-            Some(h) => at.insert("host".into(), h.into()),
-            None => at.remove("host"),
+        match value {
+            Some(h) => at.insert(what.into(), h.into()),
+            None => at.remove(what),
         };
     }
     if all(&new).ok().as_ref() != Some(&want) {
@@ -385,10 +447,12 @@ impl Folders {
             self.paths.clone(),
             self.open.clone(),
         );
-        let options = Options {
+        let mut options = Options {
             history_max: folder.history,
+            vm: folder.below.clone(),
             ..self.options.clone()
         };
+        options.exclude.extend(folder.exclude.iter().cloned());
         let thread = std::thread::Builder::new()
             .name("sync".into())
             .spawn(move || work(&n, &f, &paths, &open, &options));
@@ -516,6 +580,7 @@ impl Run {
             project: self.folder.project.clone(),
             name: self.folder.name.clone(),
             host: printable(&self.folder.host.display().to_string()),
+            vm: self.folder.vm(),
             ..FolderStatus::default()
         };
         let (handle, refused) = {
@@ -644,6 +709,26 @@ mod tests {
     fn what_cannot_be_followed_is_said() {
         for (t, why) in [
             ("host = '~/x'\nvm = '/data'", "only /work"),
+            ("host = '~/x'\nvm = '/workspace'", "only /work"),
+            ("host = '~/x'\nvm = 'work/a'", "only /work"),
+            ("host = '~/x'\nvm = '/work/../etc'", "invalid-name"),
+            ("host = '~/x'\nvm = '/work/a/..'", "invalid-name"),
+            ("host = '~/x'\nvm = '/work//a'", "invalid-path"),
+            ("host = '~/x'\nvm = '/work/a//'", "invalid-name"),
+            ("host = '~/x'\nvm = '/work/shop/.Git'", "never synced"),
+            (
+                "host = '~/x'\nvm = '/work/a/logs'\noptions = { exclude = ['Logs'] }",
+                "never synced",
+            ),
+            (
+                "host = '~/x'\noptions = { exclude = ['a/b'] }",
+                "not a name",
+            ),
+            (
+                "host = '~/x'\noptions = { exclude = ['*.log'] }",
+                "not a name",
+            ),
+            ("host = '~/x'\noptions = { exclude = [''] }", "not a name"),
             ("host = '~/x'\ndriver = 'virtiofs'", "driver"),
             (
                 "host = '~/x'\noptions = { direction = 'vm-to-host' }",
@@ -677,7 +762,7 @@ mod tests {
 
     #[test]
     fn setting_a_folder_changes_nothing_else() {
-        let set = |t: &str, h| set_host(t, ("shop", "work"), h);
+        let set = |t: &str, h| set_places(t, ("shop", "work"), h, None);
         let new = set("", Some("/h/shop")).unwrap();
         assert_eq!(new, "[projects.shop.folders.work]\nhost = '/h/shop'\n");
         let mine = "# mine\n[ceiling]\ndeny_domains = [\"x\"] # why\n";
@@ -698,5 +783,15 @@ mod tests {
             assert!(set(t, None).is_ok_and(|n| n == *t) || set(t, None).is_err());
         }
         assert!(set("", Some("a'b")).is_err());
+
+        let both = |t: &str, h, v| set_places(t, ("shop", "work"), h, v).unwrap();
+        let t = both(mine, Some("/h"), Some("/work/a"));
+        let f = &parse(&t, None).unwrap()[0];
+        assert_eq!((f.vm().as_str(), f.below.as_str()), ("/work/a", "a"));
+        assert!(t.starts_with(mine));
+        // the zone's stays as it is unless one is given
+        let t = both(&t, Some("/other"), None);
+        assert!(t.contains("vm = '/work/a'"), "{t}");
+        assert!(both(&t, Some("/other"), Some("/work")).contains("vm = '/work'\n"));
     }
 }

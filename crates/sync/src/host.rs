@@ -20,7 +20,7 @@ use crate::os::{self, HAS_EXEC};
 use crate::place::within;
 use crate::tree::{Fail, Limits, Tree, CHUNK, CONFLICT};
 use crate::watch::Watch;
-use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, Remote, PROTOCOL};
+use crate::wire::{Conn, Link, Msg, Op, Outcome, PutFile, Remote, PROTOCOL, SPEAKS};
 use crate::{BATCH_BYTES, BATCH_FILES, HISTORY_DAYS, STAGE_FILES};
 
 /// Two scans are at least this far apart.
@@ -46,6 +46,8 @@ const SHOWN_CHARS: usize = 300;
 
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// The VM's folder, below the one that its agent is for; empty: that one.
+    pub vm: String,
     /// Names left out on both sides, at any depth.
     pub exclude: Vec<String>,
     /// Larger files stay where they are.
@@ -78,6 +80,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
+            vm: String::new(),
             exclude: DEFAULT_EXCLUDE.map(String::from).to_vec(),
             max_file: 2 << 30,
             max_entries: 500_000,
@@ -636,14 +639,24 @@ impl Folder {
         conn.send(&Msg::Hello {
             protocol: PROTOCOL,
             kind: "sync".into(),
+            folder: self.opts.vm.clone(),
         })?;
         let tree = match conn.recv()? {
             Msg::Welcome {
                 protocol: PROTOCOL,
                 tree,
             } if tree.len() <= 128 => tree,
+            Msg::Failed { why } if why.starts_with(SPEAKS) => {
+                let why = "the zone VM's image is of another version: build it again";
+                return Err(Broken(why.into()));
+            }
             Msg::Failed { why } => return Err(Broken(format!("the guest: {why}"))),
             _ => return Err(conn.refuse("the guest speaks another protocol").into()),
+        };
+        // what another folder there had says nothing about this one
+        let tree = match self.opts.vm.as_str() {
+            "" => tree,
+            vm => format!("{tree} {vm}"),
         };
         if self.base.tree != tree {
             // a new disk in the VM: an empty folder there is new, not emptied. The zone can say so

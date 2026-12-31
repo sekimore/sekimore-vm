@@ -36,6 +36,7 @@ sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenan
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
 sekimore-vm config shop.folders.work ~/src/shop    # sync this folder with the zones' /work; --unset ends it
+sekimore-vm config shop.folders.work ~/src/shop --vm /work/workspace/shop    # with this folder in it
 sekimore-vm sync shop       # the answer to a paused folder: go on
 sekimore-vm restore shop    # or put the files back
 ```
@@ -64,31 +65,77 @@ environment goes in except the terminal's kind.
 ## A folder of the host in `/work`
 
 ```toml
-# ~/.config/sekimore-vm/config.toml; `sekimore-vm config` writes the first two lines
+# ~/.config/sekimore-vm/config.toml; `sekimore-vm config` writes the first three lines
 [projects.shop.folders.work]
 host = "~/src/shop"
-options = { history = "5G" }      # of replaced and removed files; this is the default
+vm = "/work/workspace/shop"         # the zone's folder; without this line, all of /work
+options.exclude = ["logs", "tmp"]   # left out besides the names below
+options.history = "5G"              # of replaced and removed files; this is the default
 ```
 
 - Changes go both ways while the zone VM is up. `status` shows the state, `status -v` what is left out
-  and why. The zone VM's image does not contain the other half yet: `status` says so.
-- One folder: the zones share one `/work`. A second one is refused.
+  and why.
+- One folder. A second one is refused.
+- The zone's folder has to be there: it is not made, and `status` says so. Nothing beside it is synced. No
+  part of its path may be a link; if the zone moves or replaces it, the sync stops until it is back.
 - Changed on both sides: the zone's version keeps the name, yours stays next to it as
   `<name>.sync-conflict-<time>-host`.
 - It stops and asks before the zone deletes or replaces very much: more than 200 files in ten minutes,
   more than half of them (from 10 on), all of them, or anything after the zone's disk was made anew.
-- Another folder for the same project, also a new one put in the same place, begins like a first sync: what
-  either side has goes to the other, and nothing is deleted because the first folder had it. An empty one
-  in the same place is refused: it may be where a disk was mounted.
+- Another folder on either side, also a new one of the host in the same place, begins like a first sync:
+  what either side has goes to the other, and nothing is deleted because the first folder had it. So take
+  an empty folder of the host when you name another one of the zone. An empty one in the place of one that
+  had files is refused: it may be where a disk was mounted.
 - What it replaces or removes on the host goes to `sync/<project>/work/history` in sekimore-vm's state
   folder: for 30 days, the last version of a file longer. When it is full, the zone's versions go
   first; before yours go, it asks.
-- Not synced: `.git`, `.hg`, `.jj`, `node_modules`, `target`, `dist`, `.venv`, `.DS_Store`, links,
-  special files, files over 2 GiB, names that Windows or macOS cannot hold or that hide what they are.
+- Not synced, at any depth:
+  - `.git`, `.hg`, `.jj`
+  - `node_modules`, `target`, `dist`, `.venv`, `__pycache__`, `.cache`, `.pytest_cache`, `.mypy_cache`,
+    `.ruff_cache`, `.tox`, `.nox`, `.gradle`, `.next`, `.nuxt`, `.turbo`, `.parcel-cache`, `.terraform`,
+    `.DS_Store`
+  - what you add with `options.exclude`: whole names of files or folders, no paths and no patterns. What
+    was synced before stays where it is, on both sides
+  - links, special files, files over 2 GiB, names that Windows or macOS cannot hold or that hide what
+    they are
 - Your home folder, folders in it that begin with a dot (`~/.ssh`), and those with sekimore-vm's own
   files are refused.
 - **What the zone writes there is not to be trusted.** Programs of the host act on some files by
   themselves: `.vscode/tasks.json`, `.envrc`, a `Makefile`. They are synced; look before you open or run.
+
+### The same repository on both sides
+
+`.git` is not synced, so a git on the host knows nothing of the commits made in the zone.
+
+**Use git in the zone only**, and a folder without `.git` on the host. It begins empty and the first sync
+fills it:
+
+```
+mkdir ~/sekimore/shop
+sekimore-vm config shop.folders.work ~/sekimore/shop --vm /work/workspace/shop
+sekimore-vm exec sandbox -- git -C /work/workspace/shop status
+```
+
+With a checkout on the host that has to stay one:
+
+- Before the first sync, bring both to the same commit without changes of their own. On Windows set
+  `git config core.autocrlf false` in it before you check out: other line ends are other files.
+- The zone's work shows as changes that are not committed, also after the zone committed it. Once that is
+  pushed, bring the host's git up to date with the zone's branch. This changes no file:
+
+  ```
+  git fetch
+  git symbolic-ref HEAD refs/heads/<branch>    # the zone's branch; not needed if it is checked out here
+  git reset origin/<branch>
+  ```
+
+  Without the second line, the reset moves the branch that is checked out on the host to the zone's
+  commits, and its next push publishes them there. Commits of `<branch>` on the host that were not
+  pushed are no longer on it.
+- Do not `pull`, `switch`, `stash` or `reset --hard` on the host: that rewrites the files in the zone while
+  it works. A switch of the branch in the zone does the same to the host's, and may ask first.
+- Hooks that lie in the repository itself (`core.hooksPath`, as husky sets it) are files that the zone can
+  write, and a commit on the host runs them.
 
 ## Rules
 

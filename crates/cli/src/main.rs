@@ -9,7 +9,7 @@
 //!                                  a terminal in the zone's container
 //! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
 //!                                  a command in it: stdin, stdout, stderr and the exit code
-//! sekimore-vm config <project>.folders.work [<folder> | --unset]
+//! sekimore-vm config <project>.folders.work [<folder> [--vm <the zone's>] | --unset]
 //!                                  the folder of the host that is synced with the zones' /work
 //! sekimore-vm sync|restore [<project>] [--id <question>]
 //!                                  the answer to a paused folder: go on, or put the files back

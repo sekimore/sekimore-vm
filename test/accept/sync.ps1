@@ -26,7 +26,7 @@ function Push-Sync([string]$sock) {
 # Sync-Rows: crates\cli\tests\live_sync.rs runs the CLI under test against the running VMs and prints
 # the rows. SVM_SYNC_FILES: how many small files sync.many takes each way
 function Sync-Rows {
-  $want = @('refused', 'start', 'both-ways', 'conflict', 'hostile', 'question', 'many', 'stop')
+  $want = @('refused', 'start', 'both-ways', 'conflict', 'hostile', 'question', 'many', 'stop', 'zone-folder')
   $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
   $o = 'no cargo.exe to build the test with'
   if ($cargo) {
