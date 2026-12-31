@@ -9,7 +9,8 @@
 #      the gateway moves it into the tenant's namespace (lan0) behind its guard and brings it up;
 #      the wire's forwarder then attaches to it inside that namespace
 #   4. installs the guest agent (agent.sh next to this, with its source in agent/): it takes over the
-#      control port, and hands sekimore-gw the host's stream of signatures
+#      control port, and hands sekimore-gw the host's stream of signatures and
+#      its requests to the API
 #   5. removes the toolchain and the build. No Docker in this VM.
 # Inputs in /opt/sekivm/image/: pin.env (COMMIT, TARBALL_URL, TARBALL_SHA256), gateway.yml, agent.sh.
 # The wires: /etc/sekivm/wire-<name>.env (PORT, MAC, MTU) from the guest provisioning.
@@ -171,7 +172,7 @@ v=$(systemd-analyze verify sekimore-gw.service sekivm-wire-taps.service sekivm-f
 # the guest agent, from the next boot on
 agent=$here/agent.sh
 bash "$agent" build || fail "building the guest agent"
-bash "$agent" install /run/sekimore-gw/signing.sock || fail "installing the guest agent"
+bash "$agent" install /run/sekimore-gw/signing.sock /run/sekimore-gw/api.sock || fail "installing the guest agent"
 
 # the toolchain and the build go, and the guest provisioning's measuring tools; python3 stays
 # (cloud-init's; the acceptance rows use it)

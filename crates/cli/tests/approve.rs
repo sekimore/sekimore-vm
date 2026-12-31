@@ -4,13 +4,14 @@
 #![cfg(unix)]
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use sekimore_vm_service::http::{read_request, write_response};
 use serde_json::{json, Value};
@@ -25,6 +26,14 @@ struct World {
     applied: Vec<Value>,
     /// Every check's body.
     checks: Vec<Value>,
+    /// What the daemon may give the gateway.
+    secrets: Value,
+    /// One that knows nothing of secrets.
+    old_daemon: bool,
+    /// It answers of the secrets only once the zones are closed, or after 20 s.
+    waits_for_closed: bool,
+    /// The wait for the containers takes 20 s.
+    ready_held: bool,
     /// Requests whose path ends so are answered 500.
     broken: Option<&'static str>,
     /// It does not say what it has once so many rules were put in force.
@@ -41,6 +50,10 @@ struct World {
 }
 
 impl World {
+    fn still_open(&self) -> bool {
+        self.waits_for_closed && self.tenants.iter().any(|t| t["state"] != "stopped")
+    }
+
     fn gateway(&mut self, c: &Value) -> (u16, Value) {
         let path: Vec<&str> = c["path"].as_str().unwrap().split('/').skip(2).collect();
         let body = &c["body"];
@@ -128,6 +141,10 @@ impl World {
                 self.tenants.clear();
                 json!({})
             }
+            "/v1/secrets/approved" => {
+                self.secrets = serde_json::from_slice(body).unwrap();
+                json!({})
+            }
             p => panic!("{p}"),
         }
     }
@@ -165,6 +182,10 @@ impl Host {
             old: false,
             applied: vec![],
             checks: vec![],
+            secrets: Value::Null,
+            old_daemon: false,
+            waits_for_closed: false,
+            ready_held: false,
             broken: None,
             silent_after: None,
         }));
@@ -172,19 +193,33 @@ impl Host {
         let w = world.clone();
         std::thread::spawn(move || {
             for c in l.incoming() {
-                let mut c = c.unwrap();
-                // `up` looks whether a daemon is there and says nothing
-                let Ok(r) = read_request(&mut c) else {
-                    continue;
-                };
-                let mut w = w.lock().unwrap();
-                let (code, b) = if w.old && r.path == "/v1/wires" {
-                    (404, json!({"error": "no such path: /v1/wires"}))
-                } else {
-                    (200, w.daemon(&r.path, &r.body))
-                };
-                drop(w);
-                write_response(&mut c, code, b.to_string().as_bytes()).unwrap();
+                let (mut c, w) = (c.unwrap(), w.clone());
+                // side by side, as the daemon does it
+                std::thread::spawn(move || {
+                    // `up` looks whether a daemon is there and says nothing
+                    let Ok(r) = read_request(&mut c) else {
+                        return;
+                    };
+                    if r.path == "/v1/secrets/approved" {
+                        let end = Instant::now() + Duration::from_secs(20);
+                        while Instant::now() < end && w.lock().unwrap().still_open() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    if r.path == "/v1/ready" && w.lock().unwrap().ready_held {
+                        std::thread::sleep(Duration::from_secs(20));
+                    }
+                    let mut w = w.lock().unwrap();
+                    let (code, b) = if w.old && r.path == "/v1/wires" {
+                        (404, json!({"error": "no such path: /v1/wires"}))
+                    } else if w.old_daemon && r.path == "/v1/secrets/approved" {
+                        (404, json!({"error": "not found"}))
+                    } else {
+                        (200, w.daemon(&r.path, &r.body))
+                    };
+                    drop(w);
+                    write_response(&mut c, code, b.to_string().as_bytes()).unwrap();
+                });
             }
         });
         Host { dir, world }
@@ -194,17 +229,20 @@ impl Host {
         self.dir.join("config.yml").display().to_string()
     }
 
-    /// The exit code, stdout and stderr.
-    fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
-            .args(args)
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"));
+        c.args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
             .env_remove("SEKIMORE_VM_CONFIG")
             .env("XDG_CONFIG_HOME", &self.dir)
             .env_remove("SEKIMORE_VM_APPROVALS")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+            .stdin(Stdio::null());
+        c
+    }
+
+    /// The exit code, stdout and stderr.
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let o = self.command(args).output().unwrap();
         let t = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         (o.status.code().unwrap(), t(&o.stdout), t(&o.stderr))
     }
@@ -391,6 +429,79 @@ fn withdrawing_closes_both_zones() {
     let (_, out, _) = h.run(&["up"]);
     assert!(out.ends_with("rules  nothing approved\n"), "{out}");
     assert_eq!(h.applied(), 2);
+}
+
+/// From the approved copy, not from the file as it is now or from the gateway.
+#[test]
+fn the_daemon_learns_which_secrets_are_approved() {
+    let h = Host::new("secrets");
+    let forge = "forges: [{host: github.com, repos: [{name: sekimore/x}]}]\n";
+    let open = CONFIG.replace(
+        "- pypi.org",
+        "- pypi.org\n  - github.com\n  - api.github.com",
+    );
+    let yml = format!(
+        "{open}{forge}secrets: {{github: {{to: [api.github.com], as: forge, zone: both}}}}\n"
+    );
+    std::fs::write(h.file(), yml).unwrap();
+    h.approve();
+    let both = json!({"project": "shop", "secrets": [
+        {"zone": "sandbox", "name": "github", "host": "github.com"},
+        {"zone": "trusted", "name": "github", "host": "github.com"}]});
+    assert_eq!(h.world.lock().unwrap().secrets, both);
+    // a new daemon knows none; the file asks for more meanwhile
+    std::fs::write(
+        h.file(),
+        "secrets: {other: {to: [a.example], as: bearer}}\n",
+    )
+    .unwrap();
+    h.world.lock().unwrap().secrets = Value::Null;
+    h.run(&["up"]);
+    assert_eq!(h.world.lock().unwrap().secrets, both);
+    h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
+}
+
+/// The daemon waits for a value that is on its way to the gw VM.
+#[test]
+fn a_withdrawal_closes_the_zones_before_the_daemon_answers_of_secrets() {
+    let h = Host::new("secretslate");
+    h.approve();
+    h.world.lock().unwrap().waits_for_closed = true;
+    let began = Instant::now();
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.ends_with("both zones are closed\n"), "{out}");
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
+}
+
+#[test]
+fn a_withdrawal_closes_the_zones_whatever_the_daemon_says_of_secrets() {
+    let h = Host::new("olddaemon");
+    h.approve();
+    h.world.lock().unwrap().old_daemon = true;
+    let (code, _, err) = h.run(&["approve", "shop", "--withdraw"]);
+    for t in &h.world.lock().unwrap().tenants {
+        assert_eq!(t["state"], "stopped");
+    }
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("and closed, but the daemon was not told"),
+        "{err}"
+    );
+    // both that failed are said
+    h.world.lock().unwrap().broken = Some("/v1/status");
+    let (code, _, err) = h.run(&["approve", "--withdraw"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("but not closed: ") && err.contains(". And the daemon was not told"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -676,7 +787,21 @@ fn a_ceiling_that_went_away_opens_nothing_silently() {
     let (code, _, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(err.contains("may not be"), "{err}");
+    assert!(!err.contains("was not told"), "{err}");
+    // nor is what the daemon knows of secrets, whether the zones were closed or not
+    h.world.lock().unwrap().old_daemon = true;
+    let (_, _, err) = h.run(&["up"]);
+    assert!(
+        err.contains("may not be") && err.contains(". And the daemon was not told"),
+        "{err}"
+    );
     h.world.lock().unwrap().broken = None;
+    let (_, _, err) = h.run(&["up"]);
+    assert!(
+        err.contains("up: closed both zones: ") && err.contains(". And the daemon was not told"),
+        "{err}"
+    );
+    h.world.lock().unwrap().old_daemon = false;
 
     std::fs::remove_file(&f).unwrap();
     let (code, out, err) = h.run(&["up"]);
@@ -848,4 +973,77 @@ fn a_key_that_comes_or_changes_after_the_approval_is_told() {
     );
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["daemon"]["signing"]["on"], true);
+}
+
+/// The rules hold, their secrets do not come: `up` fails, and still tells of the key.
+#[test]
+fn up_says_that_the_daemon_was_not_told_of_the_secrets_and_that_signing_is_on() {
+    const A: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let h = Host::new("upnosecrets");
+    h.approve();
+    h.world.lock().unwrap().old_daemon = true;
+    let up = || {
+        let (code, out, err) = h.run(&["up"]);
+        assert_eq!(code, 1, "{err}");
+        let without = "the approved rules are in force, but without their secrets: ";
+        assert!(err.contains(without), "{err}");
+        out
+    };
+    let out = up();
+    assert!(!out.contains("signing with key"), "{out}");
+    h.world.lock().unwrap().signing = Some(A);
+    let out = up();
+    assert!(
+        out.contains(&format!("signing with key {A} is now on")),
+        "{out}"
+    );
+    // nor does the gateway say whether the key is on
+    let t = format!("[git_signing]\nkey = \"{A}\"\n");
+    std::fs::write(h.dir.join("sekimore-vm/config.toml"), t).unwrap();
+    h.world.lock().unwrap().silent_after = Some(8);
+    let out = up();
+    assert!(
+        out.contains(&format!("cannot tell whether signing with key {A} is on: ")),
+        "{out}"
+    );
+    assert_eq!(h.applied(), 8);
+    // the rules do not get there either: both are said
+    h.world.lock().unwrap().broken = Some("/rules");
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("the approved rules were not put in force: ")
+            && err.contains(". And the daemon was not told which secrets they have: "),
+        "{err}"
+    );
+}
+
+/// A person may interrupt the wait for the containers, and the next `up` does not tell of the key again.
+#[test]
+fn the_key_is_told_before_the_wait_also_when_the_secrets_do_not_come() {
+    const A: &str = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let h = Host::new("keyfirst");
+    h.approve();
+    {
+        let mut w = h.world.lock().unwrap();
+        w.old_daemon = true;
+        w.signing = Some(A);
+        w.ready_held = true;
+    }
+    let began = Instant::now();
+    let mut p = h
+        .command(&["up"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = BufReader::new(p.stdout.take().unwrap());
+    let told = out
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| l.contains(&format!("signing with key {A} is now on")));
+    let waits = began.elapsed() < Duration::from_secs(15);
+    let _ = p.kill();
+    let _ = p.wait();
+    assert!(told && waits, "told: {told}, during the wait: {waits}");
 }
