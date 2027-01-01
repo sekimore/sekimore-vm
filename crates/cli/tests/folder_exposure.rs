@@ -1,5 +1,5 @@
 //! A folder to sync is writable from the zone: `config` refuses one that is, contains or is inside
-//! the runtime's home, the approvals, the disks or the host config, whatever path names it (a link,
+//! the runtime's home, the approvals, the disks, whatever path names it (a link,
 //! another letter case on macOS). Checked at the CLI's exit: the code, the one line, nothing set.
 #![cfg(unix)]
 
@@ -22,7 +22,6 @@ impl World {
             "u",
             "run/state/approvals",
             "run/disks",
-            "cfg",
             "shop",
             "run/state/deep/er",
         ] {
@@ -41,7 +40,6 @@ impl World {
             .env("HOME", self.d.join("u"))
             .env("SEKIMORE_VM_HOME", self.d.join("run/state"))
             .env("SEKIMORE_VM_DISKS", self.d.join("run/disks"))
-            .env("SEKIMORE_VM_CONFIG", self.d.join("cfg/config.toml"))
             .env_remove("XDG_CONFIG_HOME")
             .current_dir(self.d.join("u"))
             .output()
@@ -107,9 +105,8 @@ fn a_folder_that_is_or_holds_the_runtime_is_refused_at_the_cli() {
     w.refused(&w.p("run/state/deep/er"), &home);
     w.refused(&w.p("run/state/not/yet"), &home);
     w.refused(&w.p("to-deep/er"), &home);
-    // the disks, and the folder of the host config
+    // the disks
     w.refused(&disks, &disks);
-    w.refused(&w.p("cfg"), &w.p("cfg/config.toml"));
     // a folder beside all of them is taken
     let shop = w.p("shop");
     let (code, out, err) = w.cli(&["config", KEY, shop.to_str().unwrap()]);

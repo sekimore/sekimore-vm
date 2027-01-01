@@ -35,11 +35,6 @@
 //!                        SEKIMORE_VM_APPROVALS for another folder). The daemon does not use it
 //! ```
 //!
-//! The settings file of earlier versions, which the host config takes in once:
-//! ~/.config/sekimore-vm/config.toml (SEKIMORE_VM_CONFIG for another file). A home named by
-//! SEKIMORE_VM_HOME takes it only when SEKIMORE_VM_CONFIG names it: the person's own file belongs
-//! to the default home.
-//!
 //! The directories `api`, `run`, `net`, `log` and `exe` are open to the user only; on Unix also
 //! the home and the disks' folder.
 
@@ -187,11 +182,6 @@ pub struct Paths {
     pub gvproxy: PathBuf,
     pub disks: PathBuf,
     pub approvals: PathBuf,
-    /// The settings file of earlier versions ([`crate::hostconfig`] moves it in).
-    pub settings: PathBuf,
-    /// Whether that file is this home's to move in: named by `SEKIMORE_VM_CONFIG`, or the home is
-    /// the default one. Another home leaves the person's own file alone.
-    pub take_settings: bool,
     /// The person's own folder.
     pub user: Option<PathBuf>,
 }
@@ -222,15 +212,6 @@ impl Paths {
         })?;
         let bin = home.join("bin");
         let user = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-        let take_settings =
-            get("SEKIMORE_VM_CONFIG").is_some() || get("SEKIMORE_VM_HOME").is_none();
-        let settings = get("SEKIMORE_VM_CONFIG").unwrap_or_else(|| {
-            get("XDG_CONFIG_HOME")
-                .or_else(|| user.as_ref().map(|h| h.join(".config")))
-                .unwrap_or_else(|| home.clone())
-                .join("sekimore-vm")
-                .join("config.toml")
-        });
         Some(Paths {
             openvmm: get("SEKIMORE_VM_OPENVMM").unwrap_or_else(|| bin.join(exe("openvmm"))),
             firmware: get("SEKIMORE_VM_FIRMWARE").unwrap_or_else(|| bin.join("MSVM.fd")),
@@ -238,8 +219,6 @@ impl Paths {
             gvproxy: get("SEKIMORE_VM_GVPROXY").unwrap_or_else(|| bin.join("gvproxy")),
             disks: get("SEKIMORE_VM_DISKS").unwrap_or_else(|| home.join("vm")),
             approvals: get("SEKIMORE_VM_APPROVALS").unwrap_or_else(|| home.join("approvals")),
-            settings,
-            take_settings,
             user,
             home,
         })
@@ -272,7 +251,6 @@ impl Paths {
             }
         }
         for (what, p) in [
-            ("the settings", &self.settings),
             ("the VMM", &self.openvmm),
             ("the VMM", &self.vfkit),
             ("the VMM", &self.firmware),
@@ -525,22 +503,9 @@ mod tests {
     fn the_settings_are_in_the_users_config_folder() {
         let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let p = paths(&[("SEKIMORE_VM_HOME", "/h"), (home, "/u")]).unwrap();
-        assert_eq!(
-            p.settings,
-            PathBuf::from("/u/.config/sekimore-vm/config.toml")
-        );
-        // another home leaves the person's own file alone
-        assert!(!p.take_settings);
+        assert_eq!(p.home, PathBuf::from("/h"));
         // the default home is %LOCALAPPDATA% on Windows, ~/.local/state elsewhere
-        let p = paths(&[(home, "/u"), ("LOCALAPPDATA", "/l")]).unwrap();
-        assert!(p.take_settings);
-        let p = paths(&[
-            ("SEKIMORE_VM_HOME", "/h"),
-            ("SEKIMORE_VM_CONFIG", "/c.toml"),
-        ])
-        .unwrap();
-        assert_eq!(p.settings, PathBuf::from("/c.toml"));
-        assert!(p.take_settings);
+        assert!(paths(&[(home, "/u"), ("LOCALAPPDATA", "/l")]).is_some());
     }
 
     /// A person's home with everything where it is by default.
@@ -576,7 +541,7 @@ mod tests {
             ("state/SEKIMORE-vm/new", "sekimore-vm"),
             (".ssh", "keys"),
             (".SSH/x", "keys"),
-            (".config/sekimore-vm", "settings"),
+            (".config/sekimore-vm", "keys"),
             (".config/other", "keys"),
             ("Library/LaunchAgents", "keys"),
             ("AppData/Roaming/x", "keys"),
@@ -600,21 +565,17 @@ mod tests {
     fn what_is_moved_elsewhere_is_not_shared_either() {
         let (d, mut p) = person();
         let shop = d.join("Home/work/shop");
-        for f in ["approvals", "disks", "settings", "openvmm"] {
+        for f in ["approvals", "disks", "openvmm"] {
             let was = p.clone();
             let there = shop.join("inner");
             match f {
                 "approvals" => p.approvals = there,
                 "disks" => p.disks = there,
-                "settings" => p.settings = there.join("config.toml"),
                 _ => p.openvmm = there.join("openvmm"),
             }
             assert!(p.not_shareable(&shop).is_some(), "{f}");
             p = was;
         }
-        // settings next to the folder do no harm
-        p.settings = d.join("Home/work/config.toml");
-        assert_eq!(p.not_shareable(&shop), None);
     }
 
     /// The person names the folder by another path than the settings and the program do.
