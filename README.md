@@ -35,6 +35,7 @@ sekimore-vm create shop --memory 8G --cpus 4    # record a zone VM; it does not 
 sekimore-vm destroy shop    # delete one that does not run, and its disk; asks you to type the name (--yes)
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
+sekimore-vm approve --history <project>    # what each approved version opened and closed, newest first
 sekimore-vm login github    # sign in to a forge, for the zones' requests; logout github forgets the token
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted

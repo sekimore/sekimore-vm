@@ -134,6 +134,7 @@ struct Args {
     withdraw: bool,
     /// Every rule for a forge by itself
     all: bool,
+    history: bool,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
@@ -145,11 +146,19 @@ fn parse(args: &[String]) -> Option<Args> {
             "--id" => a.id = Some(it.next()?.clone()),
             "--withdraw" => a.withdraw = true,
             "--all" => a.all = true,
+            "--history" => a.history = true,
             p if !p.starts_with('-') && a.project.is_none() => a.project = Some(p.into()),
             _ => return None,
         }
     }
-    (!a.withdraw || (a.file.is_none() && a.id.is_none() && !a.all)).then_some(a)
+    let alone = a.file.is_none() && a.id.is_none() && !a.all;
+    let ok = match (a.withdraw, a.history) {
+        (true, true) => false,
+        (true, false) => alone,
+        (false, true) => alone && a.project.is_some(),
+        (false, false) => true,
+    };
+    ok.then_some(a)
 }
 
 pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
@@ -159,6 +168,8 @@ pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
     };
     let r = if a.withdraw {
         withdraw(paths, &a)
+    } else if a.history {
+        history(paths, a.project.as_deref().unwrap_or_default())
     } else {
         approve(paths, &a)
     };
@@ -870,6 +881,169 @@ fn render_versions(out: &mut String, z: &ZoneVersions) {
             ports.join(" ")
         );
     }
+    if w.changes_left_out > 0 {
+        let _ = writeln!(out, "rules {zone:<8}   and {} more", w.changes_left_out);
+    }
+}
+
+/// `approve --history`: what each approved version of `project` opened and closed against the one
+/// approved before it, newest first, and what waits. From the approval store and the project's
+/// file only. A project that is not the one approved now is read from the history, without a
+/// waiting version.
+fn history(paths: &Paths, project: &str) -> Result<bool, String> {
+    if !valid_project(project) {
+        return Err("a project's name is a-z 0-9 -".into());
+    }
+    let store = Store::new(paths.approvals.clone());
+    let now = current(&store)?.filter(|a| a.project == project);
+    let a = match now {
+        Some(a) => a,
+        None => {
+            let Some((at, sha)) = store.approvals(project).approvals.pop() else {
+                return Err(format!("{project} was never approved"));
+            };
+            Approval {
+                project: project.into(),
+                file: PathBuf::new(),
+                sha256: sha,
+                caller_keys: Vec::new(),
+                limits: Vec::new(),
+                at_unix: at,
+            }
+        }
+    };
+    let s = host_settings(paths)?;
+    let settings =
+        versions::Settings::read(&s.document).map_err(|e| format!("the host config: {e}"))?;
+    let waiting = match a.file.as_os_str().is_empty() {
+        true => None,
+        false => match Request::read(&a.file) {
+            Ok(q) if q.version() != a.sha256 => Some(q.bytes),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("sekimore-vm: approve: {}: {e}", shown(&a.file));
+                None
+            }
+        },
+    };
+    let zs: Vec<(String, bool)> = zones().into_iter().map(|z| (z.name, z.trusted)).collect();
+    let c = versions::Context {
+        settings: &settings,
+        zones: &zs,
+    };
+    print!(
+        "{}",
+        render_history(&versions::of_zones(&store, &a, waiting.as_deref(), &c))
+    );
+    Ok(true)
+}
+
+/// Why a version's changes are not known, as a person reads it.
+fn unknown_text(why: &str) -> &'static str {
+    use versions::unknown::*;
+    match why {
+        PREVIOUS_MISSING => "not known: the version approved before it is gone",
+        PREVIOUS_ALTERED => "not known: the version approved before it was changed",
+        PREVIOUS_UNREADABLE => "not known: the version approved before it does not read",
+        MISSING => "not known: its copy is gone",
+        ALTERED => "not known: its copy was changed",
+        _ => "not known: it does not read",
+    }
+}
+
+/// One line for each version, newest first, and under it one for each host and port it opens
+/// (`+`) or closes (`-`), zone by zone.
+fn render_history(zs: &[ZoneVersions]) -> String {
+    let mut out = String::new();
+    let Some(first) = zs.first() else {
+        return out;
+    };
+    struct Entry<'a> {
+        word: &'static str,
+        version: &'a str,
+        at: Option<&'a str>,
+        changed: &'a [&'static str],
+        unknown: Option<&'static str>,
+        /// For each zone: its changes, and how many were left out
+        of: Vec<(Option<&'a [versions::Item]>, usize)>,
+    }
+    let mut all = Vec::new();
+    if let Some(w) = &first.waiting {
+        all.push(Entry {
+            word: "waiting",
+            version: &w.version,
+            at: None,
+            changed: &w.changed,
+            unknown: w.unknown,
+            of: zs
+                .iter()
+                .filter_map(|z| z.waiting.as_ref())
+                .map(|w| (w.changes.as_deref(), w.changes_left_out))
+                .collect(),
+        });
+    }
+    let version = |word, i: Option<usize>| {
+        fn at(z: &ZoneVersions, i: Option<usize>) -> Option<&Version> {
+            match i {
+                None => Some(&z.approved),
+                Some(i) => z.earlier.get(i),
+            }
+        }
+        let pick = |z| at(z, i);
+        let v = pick(first)?;
+        Some(Entry {
+            word,
+            version: &v.version,
+            at: Some(&v.approved_at),
+            changed: &v.changed,
+            unknown: v.unknown,
+            of: zs
+                .iter()
+                .filter_map(pick)
+                .map(|v| (v.changes.as_deref(), v.changes_left_out))
+                .collect(),
+        })
+    };
+    all.extend(version("approved", None));
+    all.extend((0..first.earlier.len()).filter_map(|i| version("earlier", Some(i))));
+    for e in &all {
+        let at = e.at.map_or(String::new(), |t| format!(" {t}"));
+        let _ = writeln!(out, "{:<8} {}{at}", e.word, short(e.version));
+        if let Some(why) = e.unknown {
+            let _ = writeln!(out, "  {}", unknown_text(why));
+        }
+        for (changes, _) in &e.of {
+            for i in changes.iter().copied().flatten() {
+                let range = i
+                    .range
+                    .as_deref()
+                    .map_or(String::new(), |r| format!(" {r}"));
+                let _ = writeln!(
+                    out,
+                    "  {} {} {} {}{range}",
+                    i.op,
+                    safe(&i.host),
+                    i.port,
+                    safe(&i.zone)
+                );
+            }
+        }
+        let left: usize = e.of.iter().map(|(_, n)| n).sum();
+        if left > 0 {
+            let _ = writeln!(out, "  and {left} more");
+        }
+        if !e.changed.is_empty() {
+            let _ = writeln!(out, "  changed {}", e.changed.join(" "));
+        }
+    }
+    if first.history_unreadable > 0 {
+        let _ = writeln!(
+            out,
+            "{} lines of the history do not read",
+            first.history_unreadable
+        );
+    }
+    out
 }
 
 /// The key that git in a zone can sign with, as the gateway has it.

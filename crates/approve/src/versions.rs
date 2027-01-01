@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sekimore_gw_config::request::{changes, Change, Effect, Request};
 /// The person's settings as sekimore-gw reads them.
 pub use sekimore_gw_config::rules::Settings;
-use sekimore_gw_config::rules::{effective, forges_of, Project};
+use sekimore_gw_config::rules::{effective, forges_of, Added, Project};
 use sekimore_gw_core::{parse_cidr, Pattern, RuleSet};
 use serde::Serialize;
 
@@ -22,6 +22,12 @@ use crate::store::{sha256_hex, Approval, Store};
 
 /// Earlier versions shown, newest first.
 pub const EARLIER_MAX: usize = 10;
+
+/// Items of `changes` given for one version in one zone; the rest are counted.
+pub const CHANGES_MAX: usize = 100;
+
+/// Entries of `rules` given for the approved version in one zone; the rest are counted.
+pub const RULES_MAX: usize = 200;
 
 /// One host at one port that a version opens (`+`) or closes (`-`) in a zone.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -32,6 +38,31 @@ pub struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<String>,
     pub op: &'static str,
+}
+
+/// What a version allows in a zone: a domain entry (at 80 and 443, no port given), a `host:port`,
+/// or a host at a private address at one of its ports.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Rule {
+    pub kind: &'static str,
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+}
+
+/// Why what a version changes is not known.
+pub mod unknown {
+    /// The copy approved before it is gone.
+    pub const PREVIOUS_MISSING: &str = "previous_missing";
+    /// It is there, and is not what was approved.
+    pub const PREVIOUS_ALTERED: &str = "previous_altered";
+    /// It is what was approved, and does not read as a project's file (any more).
+    pub const PREVIOUS_UNREADABLE: &str = "previous_unreadable";
+    pub const MISSING: &str = "missing";
+    pub const ALTERED: &str = "altered";
+    pub const UNREADABLE: &str = "unreadable";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -45,9 +76,24 @@ pub struct Version {
     pub opens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closes: Option<usize>,
+    /// What it opens and closes, as `Waiting::changes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<Item>>,
+    /// Items not in `changes` for the cap.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changes_left_out: usize,
     /// Of `secrets`, `repos` and `git_signing`, those that differ.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<&'static str>,
+    /// Why the counts and `changes` are not there: one of [`unknown`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<&'static str>,
+    /// Only for the approved version: what it allows in the zone, with the person's settings of
+    /// now. Ordered by kind, host, port and range. None: its copy does not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<Rule>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rules_left_out: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -57,12 +103,16 @@ pub struct Waiting {
     pub opens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closes: Option<usize>,
-    /// Each once, ordered by host, port, range and op. None: the file or the approved copy does
-    /// not read.
+    /// Each once, ordered by host, port, range and op; at most [`CHANGES_MAX`]. None: the file or
+    /// the approved copy does not read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<Item>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changes_left_out: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,6 +124,13 @@ pub struct ZoneVersions {
     pub earlier: Vec<Version>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
+    /// Lines of the history that were passed over: an approval may be among them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub history_unreadable: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What `of_zones` needs besides the store: as `approve` has it.
@@ -308,77 +365,211 @@ pub fn rfc3339(unix: u64) -> String {
     )
 }
 
+/// What `p` allows in a zone with the settings `s`: the entries of `allow_domains` and of the
+/// `trusted` diffs that still open a name there after the removals and the ceiling (one taken out
+/// of a wildcard leaves the wildcard), the `log_hosts` of the forges it reaches at 443, and the
+/// `host:port` pairs and hosts at private addresses in effect.
+fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<BTreeSet<Rule>> {
+    let set = effective(p, s, project, trusted).ok()?;
+    let mut out = BTreeSet::new();
+    let mut entries: Vec<&str> = p.allow_domains.iter().map(String::as_str).collect();
+    if trusted {
+        let own = s.projects.get(project).map(|o| &o.trusted);
+        for d in std::iter::once(&p.trusted).chain(own) {
+            entries.extend(d.add.iter().filter_map(|a| match a {
+                Added::Text(t) => Some(t.as_str()),
+                Added::Private(_) => None,
+            }));
+        }
+    }
+    for e in entries.into_iter().filter(|e| !e.contains(':')) {
+        let Ok(pat) = Pattern::parse(e) else { continue };
+        let names = [pat.base().to_string(), format!("?.{}", pat.base())];
+        let mut names = names.iter().filter(|n| pat.matches(n));
+        if names.any(|n| set.allows_public_name(n)) {
+            out.insert(Rule {
+                kind: "domain",
+                host: pat.to_string(),
+                port: None,
+                range: None,
+            });
+        }
+    }
+    for f in forges_of(p, &set).ok()? {
+        for pat in f.log_hosts.patterns() {
+            out.insert(Rule {
+                kind: "domain",
+                host: pat.to_string(),
+                port: Some(443),
+                range: None,
+            });
+        }
+    }
+    for (host, port) in set.tcp() {
+        out.insert(Rule {
+            kind: "tcp",
+            host: host.clone(),
+            port: Some(*port),
+            range: None,
+        });
+    }
+    for e in set.private() {
+        let (net, len) = e.range();
+        for port in e.ports() {
+            out.insert(Rule {
+                kind: "private",
+                host: e.host().into(),
+                port: Some(*port),
+                range: Some(format!("{net}/{len}")),
+            });
+        }
+    }
+    Some(out)
+}
+
+/// The first `max` of `all`, and how many are left out.
+fn capped<T: Clone>(all: &[T], max: usize) -> (Vec<T>, usize) {
+    let n = all.len().min(max);
+    (all[..n].to_vec(), all.len() - n)
+}
+
+/// A kept copy, read as `approve` reads it, or which of [`unknown`] it is.
+fn copy(store: &Store, sha: &str, caller_keys: &[String]) -> Result<Project, &'static str> {
+    let b = store.copy_of(sha).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => unknown::MISSING,
+        std::io::ErrorKind::InvalidData => unknown::ALTERED,
+        _ => unknown::UNREADABLE,
+    })?;
+    read(&b, caller_keys).ok_or(unknown::UNREADABLE)
+}
+
+/// The same reason for the copy before.
+fn previous(why: &'static str) -> &'static str {
+    match why {
+        unknown::MISSING => unknown::PREVIOUS_MISSING,
+        unknown::ALTERED => unknown::PREVIOUS_ALTERED,
+        _ => unknown::PREVIOUS_UNREADABLE,
+    }
+}
+
 /// For each zone: the approved version `a`, the ones approved before it that the history names,
-/// and `waiting`, the project's file when it is another version. Reads only.
+/// and `waiting`, the project's file when it is another version. Each gets what it changes
+/// against the version approved before it, from the kept copies, or why that is not known; the
+/// first version ever approved opens all it has. Reads only.
 pub fn of_zones(
     store: &Store,
     a: &Approval,
     waiting: Option<&[u8]>,
     c: &Context,
 ) -> Vec<ZoneVersions> {
-    // one entry for each approval, the same version again in a row being one
-    let mut chain: Vec<(u64, String)> = Vec::new();
-    for (at, sha) in store.approvals(&a.project) {
-        if chain.last().is_none_or(|(_, s)| *s != sha) {
-            chain.push((at, sha));
-        }
-    }
+    let history = store.approvals(&a.project);
+    let mut chain = history.approvals;
     match chain.last_mut() {
         Some(last) if last.1 == a.sha256 => last.0 = a.at_unix,
         _ => chain.push((a.at_unix, a.sha256.clone())),
     }
-    // those shown, and the one before the oldest of them, which it is counted against
+    // those shown, and the one before the oldest of them, which it is compared with
     let chain = chain.split_off(chain.len().saturating_sub(EARLIER_MAX + 2));
-    let read_copy = |s: &str| store.copy_of(s).ok().and_then(|b| read(&b, &a.caller_keys));
-    let projects: BTreeMap<&str, Option<Project>> = chain
+    let projects: BTreeMap<&str, Result<Project, &'static str>> = chain
         .iter()
-        .map(|(_, s)| (s.as_str(), read_copy(s)))
+        .map(|(_, s)| (s.as_str(), copy(store, s, &a.caller_keys)))
         .collect();
-    let of = |i: usize| projects.get(chain[i].1.as_str()).and_then(Option::as_ref);
+    let of = |i: usize| &projects[chain[i].1.as_str()];
     // what each one changes against the one before it
-    let compared: Vec<Option<Compared>> = (0..chain.len())
-        .map(|i| match (i.checked_sub(1).map(of), of(i)) {
-            (Some(None), _) | (_, None) => None,
-            (old, Some(new)) => compare(old.flatten(), new, &a.project, c),
+    let compared: Vec<Result<Compared, &'static str>> = (0..chain.len())
+        .map(|i| {
+            let new = of(i).as_ref().map_err(|w| *w)?;
+            let old = match i.checked_sub(1).map(of) {
+                Some(Err(w)) => return Err(previous(w)),
+                Some(Ok(p)) => Some(p),
+                None => None,
+            };
+            compare(old, new, &a.project, c).ok_or(unknown::UNREADABLE)
         })
         .collect();
     let last = chain.len() - 1;
     let waiting = waiting.map(|b| {
-        let new = read(b, &a.caller_keys);
-        let found = match (of(last), &new) {
-            (Some(old), Some(new)) => compare(Some(old), new, &a.project, c),
-            _ => None,
+        let found = match (of(last), read(b, &a.caller_keys)) {
+            (_, None) => Err(unknown::UNREADABLE),
+            (Err(w), _) => Err(previous(w)),
+            (Ok(old), Some(new)) => {
+                compare(Some(old), &new, &a.project, c).ok_or(unknown::UNREADABLE)
+            }
         };
         (sha256_hex(b), found)
     });
+    let changes = |x: &Compared, zone: &str| {
+        let (changes, left_out) = capped(&x.of(zone), CHANGES_MAX);
+        let (opens, closes) = x.count(zone);
+        (
+            Some(opens),
+            Some(closes),
+            Some(changes),
+            left_out,
+            x.changed(),
+        )
+    };
+    type Of = (
+        Option<usize>,
+        Option<usize>,
+        Option<Vec<Item>>,
+        usize,
+        Vec<&'static str>,
+    );
+    let of_result =
+        |x: &Result<Compared, &'static str>, zone: &str| -> (Of, Option<&'static str>) {
+            match x {
+                Ok(x) => (changes(x, zone), None),
+                Err(w) => ((None, None, None, 0, Vec::new()), Some(*w)),
+            }
+        };
     c.zones
         .iter()
-        .map(|(zone, _)| {
+        .map(|(zone, trusted)| {
             let version = |i: usize| {
-                let x = compared[i].as_ref();
-                let counts = x.map(|x| x.count(zone));
+                let ((opens, closes, changes, changes_left_out, changed), unknown) =
+                    of_result(&compared[i], zone);
                 Version {
                     version: chain[i].1.clone(),
                     approved_at: rfc3339(chain[i].0),
-                    opens: counts.map(|c| c.0),
-                    closes: counts.map(|c| c.1),
-                    changed: x.map(Compared::changed).unwrap_or_default(),
+                    opens,
+                    closes,
+                    changes,
+                    changes_left_out,
+                    changed,
+                    unknown,
+                    rules: None,
+                    rules_left_out: 0,
                 }
             };
+            let mut approved = version(last);
+            let rules = of(last)
+                .as_ref()
+                .ok()
+                .and_then(|p| rules_of(p, c.settings, &a.project, *trusted));
+            if let Some(r) = rules {
+                let (r, left_out) = capped(&r.into_iter().collect::<Vec<_>>(), RULES_MAX);
+                approved.rules = Some(r);
+                approved.rules_left_out = left_out;
+            }
             ZoneVersions {
                 zone: zone.clone(),
-                approved: version(last),
+                approved,
                 earlier: (0..last).rev().take(EARLIER_MAX).map(version).collect(),
                 waiting: waiting.as_ref().map(|(sha, found)| {
-                    let counts = found.as_ref().map(|x| x.count(zone));
+                    let ((opens, closes, changes, changes_left_out, changed), unknown) =
+                        of_result(found, zone);
                     Waiting {
                         version: sha.clone(),
-                        opens: counts.map(|c| c.0),
-                        closes: counts.map(|c| c.1),
-                        changes: found.as_ref().map(|x| x.of(zone)),
-                        changed: found.as_ref().map(Compared::changed).unwrap_or_default(),
+                        opens,
+                        closes,
+                        changes,
+                        changes_left_out,
+                        changed,
+                        unknown,
                     }
                 }),
+                history_unreadable: history.unreadable,
             }
         })
         .collect()
