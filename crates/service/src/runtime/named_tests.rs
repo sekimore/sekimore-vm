@@ -336,12 +336,12 @@ fn a_standalone_gateway_is_refused_and_the_gw_vm_stops_again() {
 }
 
 #[test]
-fn an_old_image_is_refused_and_leaves_nothing() {
+fn an_image_without_the_gate_is_refused_and_leaves_nothing() {
     let h = home(|w| w.named.old_image = true);
     h.create("shop");
     let e = h.svc.up_vm("shop").unwrap_err();
     assert!(
-        matches!(&e, ApiError::Failed(m) if m.contains("build the zone image again")),
+        matches!(&e, ApiError::Failed(m) if m.contains("cannot take its wires from the host")),
         "{e:?}"
     );
     assert!(h.f.proc("z2").lock().unwrap().exited.is_some());
@@ -429,7 +429,8 @@ fn plain_up_starts_the_default_one_beside_and_plain_down_stops_all() {
             .position(|x| x == s)
             .unwrap_or_else(|| panic!("{s}: {c:?}"))
     };
-    assert!(pos("exec zone true") < pos("gate zone"), "{c:?}");
+    let told = c.iter().position(|x| x.starts_with("wires zone "));
+    assert!(told.is_some_and(|t| pos("exec zone true") < t), "{c:?}");
     // down stops the default one only when named: plain down is everything
     h.svc.down().unwrap();
     assert!(h.f.proc("z2").lock().unwrap().exited.is_some());

@@ -249,6 +249,19 @@ impl Pin {
         path: &Path,
         dir: &Path,
     ) -> Result<Verified, PinError> {
+        self.verify_any_copy(&[want], path, dir)
+    }
+
+    /// As [`Pin::verify_sha256_copy`], accepting any of `wants` (the pin's, and one a packager
+    /// gave: [`crate::packaged`]). The returned [`Verified`] names the one that matched.
+    pub fn verify_any_copy(
+        &self,
+        wants: &[&str],
+        path: &Path,
+        dir: &Path,
+    ) -> Result<Verified, PinError> {
+        let want = wants.join(" or ");
+        let want = want.as_str();
         absolute(path)?;
         let io = |p: &Path| {
             let p = p.to_path_buf();
@@ -260,8 +273,11 @@ impl Pin {
         let _ = std::fs::remove_file(&part);
         let mut out = create_private(&part).map_err(io(&part))?;
         let got = copy_hashing(&mut src, &mut out).map_err(io(path));
-        let got = match got.and_then(|g| self.check(want, path, g)) {
-            Ok(()) => want.to_string(),
+        let got = match got.and_then(|g| match wants.iter().find(|w| **w == g) {
+            Some(w) => Ok(w.to_string()),
+            None => self.check(want, path, g).map(|()| want.to_string()),
+        }) {
+            Ok(w) => w,
             Err(e) => {
                 drop(out);
                 let _ = std::fs::remove_file(&part);

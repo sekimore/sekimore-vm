@@ -781,8 +781,6 @@ try {
   Row 'run' 'FAIL' $_.Exception.Message
   if ($SekimoreVm -and (Test-Path $SekimoreVm)) { Native $SekimoreVm @('down') | Out-Null }
 } finally {
-  # after the last `down`: it has [vm], which an older build in a later run cannot read
-  Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $Work 'approve\settings.toml')
   foreach ($vm in $Vms) {
     foreach ($f in @("$($vm.Name)-com1.log", "$($vm.Name)-com1-old.log", "$($vm.Name)-com1-new.log", "$($vm.Name)-openvmm.err")) {
       Copy-Item -Force -ErrorAction SilentlyContinue (Join-Path $VmHome "log\$f") (Join-Path $ResDir $f)

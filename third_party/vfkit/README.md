@@ -31,6 +31,10 @@ release ships those bytes and never signs vfkit again.
 - To get the pinned build: `third_party/vfkit/fetch.sh DEST` (`~/.local/state/sekimore-vm/bin/vfkit` is where
   the daemon looks). `test/accept/accept.sh` uses it too.
 
+An app that ships sekimore-vm and signs vfkit again (its own notarization needs that) lists the
+new sha256 in `Contents/Resources/sekimore-vm/helpers.sha256` beside the binary; see
+`crates/vmm/src/packaged.rs`. The pinned sha256 stays accepted.
+
 To pin a build, see [docs/release.md](../../docs/release.md#vfkit). To change what the
 build is made from: remove `artifacts`; change `pin.json` (`tag`, `commit`, `source_url` and
 `source_sha256` together), a patch or `vfkit.entitlements`; check that the patches still apply;

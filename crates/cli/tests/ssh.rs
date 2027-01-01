@@ -249,13 +249,13 @@ fn a_container_cannot_write_anything_else_into_known_hosts() {
         assert!(e.contains("no host key"), "{e}");
         assert!(o.stdout.is_empty() && !h.ssh("known_hosts.sandbox").exists());
     }
-    // a container without our busybox: an image of before
+    // a command that is not there: its exit code, and no guess at the image's age
     let h = Home::new("old-image", vec![]);
     h.included("", "");
     let o = h.proxy("sandbox");
-    assert_eq!(o.status.code(), Some(125));
+    assert_eq!(o.status.code(), Some(127));
     assert!(
-        text(&o.stderr).contains("build the zone VM's image again"),
+        !text(&o.stderr).contains("image again"),
         "{}",
         text(&o.stderr)
     );

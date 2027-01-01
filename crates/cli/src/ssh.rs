@@ -451,11 +451,6 @@ fn proxy(zone: Zone, home: &Path, file: Option<&Path>) -> Result<u8, String> {
         line: Some(Vec::new()),
     };
     let code = enter::session(conn, false, None, |b| first.write(b, &mut io::stdout()))?;
-    if code == 127 && first.line.is_some() {
-        return Err(
-            "the container has no SSH of this version: build the zone VM's image again".into(),
-        );
-    }
     Ok(code)
 }
 

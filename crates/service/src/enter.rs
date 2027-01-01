@@ -152,11 +152,10 @@ fn open(api: &dyn Api, start: Start, raw: Raw) -> Result<Session, Refusal> {
     match ToHost::read(&mut answer) {
         Ok(Some(ToHost::Started)) => {}
         Ok(Some(ToHost::Failed(m))) => return Err((500, one_line(&m))),
-        // the control channel's own server takes the request for a command and answers with output
         Ok(Some(_)) => {
             return Err((
                 500,
-                "the zone VM's image is too old for this: build it again".into(),
+                "the zone VM's agent answered something else than it was asked".into(),
             ))
         }
         Ok(None) => return Err(silent("it closed the connection".into())),

@@ -243,15 +243,6 @@ pub fn check(
         });
         match said? {
             (200, v) => answer("check", v),
-            (404, _) => Err(OLD_GATEWAY.into()),
-            // one that does not know the form asked for
-            (400, v)
-                if v["error"]
-                    .as_str()
-                    .is_some_and(|e| e.contains("forges_together")) =>
-            {
-                Err(OLD_GATEWAY.into())
-            }
             (code, v) => Err(refused("check", code, &v)),
         }
     };
@@ -275,9 +266,6 @@ pub fn check(
     named.extend(more);
     Ok((ask(&named)?, keys))
 }
-
-const OLD_GATEWAY: &str =
-    "the gw VM's sekimore-gw is too old for this sekimore-vm: build the gw image again";
 
 /// Whether the gateway takes its rules over the API and by `key` alone.
 fn is_managed(gw: &dyn Gateway, key: &str) -> Result<bool, String> {
@@ -332,8 +320,15 @@ pub fn apply(
     settings: &[u8],
 ) -> Result<(), String> {
     let (code, v) = gw.call("GET", "/v1/version", None)?;
-    if code != 200 || v["approval_schema"]["min"] != 1 {
-        return Err(OLD_GATEWAY.into());
+    if code != 200 {
+        return Err(refused("the gateway's version", code, &v));
+    }
+    // a rule of the schema, not of an age: it takes no approval of a schema it does not read
+    if v["approval_schema"]["min"] != 1 {
+        return Err(
+            "the gw VM's sekimore-gw does not take approvals of schema 1, which this sekimore-vm writes"
+                .into(),
+        );
     }
     let public = key.public();
     managed(gw, &public)?;

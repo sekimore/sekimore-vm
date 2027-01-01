@@ -27,7 +27,7 @@ use sekimore_vm_approve::{
 };
 use sekimore_vm_proto::enter::Zone as Tenant;
 use sekimore_vm_service::config::{Paths, WIRES, WIRE_PREFIX};
-use sekimore_vm_service::{bundle, daemon, sys};
+use sekimore_vm_service::{daemon, sys};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -81,17 +81,8 @@ impl Gateway for Rest<'_> {
     }
 
     fn way_out(&self) -> Result<bool, String> {
-        match self.post(PATH_PROXY, &Value::Null) {
-            Ok(ProxyTold { taken }) => Ok(taken),
-            // the daemon is an older one, and so was told of no proxy
-            Err(e) if e.contains("no such path") => match host_settings(self.0)?.proxy {
-                true => Err(
-                    "the daemon knows no upstream proxy: down, then up, brings the new one".into(),
-                ),
-                false => Ok(true),
-            },
-            Err(e) => Err(e),
-        }
+        self.post(PATH_PROXY, &Value::Null)
+            .map(|ProxyTold { taken }| taken)
     }
 }
 
@@ -609,10 +600,6 @@ fn trusted_back(paths: &Paths) -> Result<String, String> {
         Ok((0, said)) => Ok(format!(
             "trusted: {said}. It is taken at the next sekimore-vm down and up"
         )),
-        // a zone VM from before --image
-        Ok((2, _)) => Err(not_back(
-            "the zone VM's image is too old for this: build it again",
-        )),
         Ok((c, _)) => Err(not_back(&format!("exit {c}; the next up does it"))),
         Err(e) => Err(not_back(&format!("{e}; the next up does it"))),
     }
@@ -641,8 +628,6 @@ pub fn trusted_start(paths: &Paths) -> Option<Result<String, String>> {
     match ask_zone(paths, &req) {
         Ok((0, said)) if said.is_empty() => None,
         Ok((0, said)) => Some(Ok(format!("trusted: {said}"))),
-        // a zone VM from before it, which never held a built trusted
-        Ok((2, _)) => None,
         Ok((c, said)) => Some(Err(format!("trusted is not started (exit {c}): {said}"))),
         Err(e) => Some(Err(format!("trusted is not started: {e}"))),
     }
@@ -970,11 +955,10 @@ fn gateway_side(paths: &Paths, store: &Store, a: Option<&Approval>, r: &mut Rule
     r.way = way(paths).ok();
 }
 
-/// What the gateway says of the way out. One that knows no upstream proxy has none.
+/// What the gateway says of the way out.
 pub fn way(paths: &Paths) -> Result<Value, String> {
     match Rest(paths).call("GET", "/v1/upstream-proxy", None)? {
         (200, v) => Ok(v),
-        (404, _) => Ok(serde_json::json!({"state": "none"})),
         (code, _) => Err(format!("the gateway answered {code}")),
     }
 }
@@ -1493,25 +1477,16 @@ fn bring(paths: &Paths, approved: bool) -> Result<(), String> {
     let all: Vec<ZoneFiles> = Rest(paths)
         .post(PATH_BUNDLES, &Bundles { approved })
         .map_err(not)?;
+    // Each failure counts, approved or not: a container that did not take the empty set may still
+    // have the files of before, and `up` must not say that nothing reaches it
     let bad: Vec<String> = all
         .iter()
-        .filter(|z| approved || !never_had(paths, z))
         .filter_map(|z| Some(format!("{}: {}", z.zone, safe(z.error.as_ref()?))))
         .collect();
     if bad.is_empty() {
         Ok(())
     } else {
         Err(not(bad.join("; ")))
-    }
-}
-
-/// The zone's agent is too old to take files, and the host has no note that any went to it on this
-/// disk: so it has none to lose. With such a note it may still have the files of before.
-fn never_had(paths: &Paths, z: &ZoneFiles) -> bool {
-    let zone = Tenant::ALL.into_iter().find(|n| n.as_str() == z.zone);
-    match (z.error.as_deref(), zone) {
-        (Some(bundle::OLD), Some(zone)) => !bundle::maybe_given(&paths.disk("zone"), zone),
-        _ => false,
     }
 }
 
