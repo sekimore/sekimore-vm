@@ -112,6 +112,9 @@ pub enum Work {
     Build,
     /// What the last build, or the one that runs, has printed.
     BuildLog,
+    /// The zone's next container from the image's own, with nothing built: what was built before
+    /// is not taken any more. No arguments, no stdin.
+    BuildImage,
 }
 
 /// What to run, and where.
@@ -216,6 +219,7 @@ fn read_body<R: Read>(r: &mut R) -> Result<Vec<u8>, EnterError> {
 const ROOT: u8 = 1;
 const TTY: u8 = 2;
 const LOG: u8 = 4;
+const IMAGE: u8 = 8;
 
 impl Start {
     /// Why it cannot be asked for, if so.
@@ -233,6 +237,9 @@ impl Start {
             Work::Exec => {}
             _ if self.root || self.tty.is_some() => return Err("a build as root or on a terminal"),
             Work::BuildLog if !self.argv.is_empty() => return Err("a log with arguments"),
+            Work::BuildImage if !self.argv.is_empty() => {
+                return Err("the image's own container with arguments")
+            }
             _ if !self.argv.iter().all(|a| is_build_arg(a)) => {
                 return Err("a build argument is NAME=value, in one line")
             }
@@ -251,7 +258,8 @@ impl Start {
         b.push(
             flag(self.root, ROOT)
                 | flag(self.tty.is_some(), TTY)
-                | flag(self.work == Work::BuildLog, LOG),
+                | flag(self.work == Work::BuildLog, LOG)
+                | flag(self.work == Work::BuildImage, IMAGE),
         );
         if let Some(t) = &self.tty {
             b.extend_from_slice(&size_bytes(t.size));
@@ -269,7 +277,7 @@ impl Start {
         v.extend_from_slice(&PROTOCOL.to_be_bytes());
         v.push(match self.work {
             Work::Exec => KIND_EXEC,
-            Work::Build | Work::BuildLog => KIND_BUILD,
+            Work::Build | Work::BuildLog | Work::BuildImage => KIND_BUILD,
         });
         v.extend_from_slice(&(b.len() as u32).to_be_bytes());
         v.extend_from_slice(&b);
@@ -300,13 +308,14 @@ impl Start {
             _ => return Err(EnterError::Malformed("unknown zone")),
         };
         let flags = take(&mut b, 1)?[0];
-        let work = match (build, flags & LOG != 0) {
-            (false, false) => Work::Exec,
-            (true, false) => Work::Build,
-            (true, true) => Work::BuildLog,
-            (false, true) => return Err(EnterError::Malformed("unknown flags")),
+        let work = match (build, flags & LOG != 0, flags & IMAGE != 0) {
+            (false, false, false) => Work::Exec,
+            (true, false, false) => Work::Build,
+            (true, true, false) => Work::BuildLog,
+            (true, false, true) => Work::BuildImage,
+            _ => return Err(EnterError::Malformed("unknown flags")),
         };
-        if flags & !(ROOT | TTY | LOG) != 0 {
+        if flags & !(ROOT | TTY | LOG | IMAGE) != 0 {
             return Err(EnterError::Malformed("unknown flags"));
         }
         let tty = if flags & TTY != 0 {
@@ -533,6 +542,16 @@ mod tests {
         assert_eq!(read_start(&s.encode().unwrap()).unwrap(), s);
         s.argv.push("A=x".into());
         assert!(s.encode().is_err());
+        s.work = Work::BuildImage;
+        assert!(s.encode().is_err());
+        s.argv.clear();
+        s.zone = Zone::Trusted;
+        assert_eq!(read_start(&s.encode().unwrap()).unwrap(), s);
+        // a log of the image's own is nothing
+        let mut b = s.encode().unwrap();
+        let flags = b.len() - 1;
+        b[flags] |= LOG;
+        assert!(read_start(&b).is_err());
     }
 
     #[test]

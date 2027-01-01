@@ -5,6 +5,7 @@
 //!   key                          the approval key (32 bytes, open to the user only)
 //!   current.json                 the approval that is to be in force: [`Approval`]
 //!   approved/<sha256>/config.yml the approved copies, byte for byte what was shown
+//!   trusted/<sha256>/Dockerfile   the approved trusted Dockerfiles, by their own hash
 //!   history.jsonl                every approval and withdrawal, one line each
 //! ```
 
@@ -58,36 +59,41 @@ pub struct Request {
     pub bytes: Vec<u8>,
 }
 
+/// A file a zone may be able to write: only a plain file is read, nothing is waited for, and
+/// neither the file nor its `.sekimore` folder may be a link (on Windows also a junction, which
+/// anybody can make). Links further up are the person's: they gave the path. At most `max` bytes.
+pub(crate) fn read_plain(file: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if std::fs::symlink_metadata(file)?.is_symlink() {
+        return Err(io::Error::other("a link, not a file"));
+    }
+    if let Some(d) = file.parent().filter(|d| d.ends_with(".sekimore")) {
+        if std::fs::symlink_metadata(d)?.is_symlink() {
+            return Err(io::Error::other("its folder is a link"));
+        }
+    }
+    let f = o.open(file)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("not a plain file"));
+    }
+    let mut bytes = Vec::new();
+    f.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(io::Error::other(format!("over {max} bytes")));
+    }
+    Ok(bytes)
+}
+
 impl Request {
-    /// A zone may be able to write there: only a plain file is read, nothing is waited for, and
-    /// neither the file nor its `.sekimore` folder may be a link (on Windows also a junction, which
-    /// anybody can make). Links further up are the person's: they gave the path.
+    /// A zone may be able to write there: read as [`read_plain`] reads.
     pub fn read(file: &Path) -> io::Result<Request> {
-        let mut o = std::fs::OpenOptions::new();
-        o.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        if std::fs::symlink_metadata(file)?.is_symlink() {
-            return Err(io::Error::other("a link, not a file"));
-        }
-        if let Some(d) = file.parent().filter(|d| d.ends_with(".sekimore")) {
-            if std::fs::symlink_metadata(d)?.is_symlink() {
-                return Err(io::Error::other("its folder is a link"));
-            }
-        }
-        let f = o.open(file)?;
-        if !f.metadata()?.is_file() {
-            return Err(io::Error::other("not a plain file"));
-        }
-        let mut bytes = Vec::new();
-        f.take(REQUEST_MAX as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > REQUEST_MAX {
-            return Err(io::Error::other(format!("over {REQUEST_MAX} bytes")));
-        }
-        Ok(Request { bytes })
+        read_plain(file, REQUEST_MAX).map(|bytes| Request { bytes })
     }
 
     /// The version: the whole hash of the content. It is what is compared, always; a part of it
@@ -114,6 +120,10 @@ pub struct Approval {
     /// What the person's settings kept closed then (`Settings::limits`).
     pub limits: Vec<String>,
     pub at_unix: u64,
+    /// The sha256 of the trusted Dockerfile approved with the rules, whose copy `build trusted`
+    /// builds from. None: trusted is the image's own container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_dockerfile: Option<String>,
 }
 
 pub struct Store {
@@ -187,6 +197,33 @@ impl Store {
 
     fn copy(&self, sha256: &str) -> PathBuf {
         self.dir.join("approved").join(sha256).join("config.yml")
+    }
+
+    fn dockerfile_copy(&self, sha256: &str) -> PathBuf {
+        self.dir.join("trusted").join(sha256).join("Dockerfile")
+    }
+
+    /// The approved trusted Dockerfile of `a`, if it still is what was approved: `None` when none
+    /// was approved with it, `InvalidData` when the copy is not that version. Reads only.
+    pub fn trusted_dockerfile(&self, a: &Approval) -> io::Result<Option<Vec<u8>>> {
+        let Some(sha) = &a.trusted_dockerfile else {
+            return Ok(None);
+        };
+        let f = self.dockerfile_copy(sha);
+        let mut b = Vec::new();
+        std::fs::File::open(&f)
+            .and_then(|r| {
+                r.take(crate::dockerfile::MAX as u64 + 1)
+                    .read_to_end(&mut b)
+            })
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", f.display())))?;
+        if b.len() > crate::dockerfile::MAX || sha256_hex(&b) != *sha {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not what was approved", f.display()),
+            ));
+        }
+        Ok(Some(b))
     }
 
     pub fn current(&self) -> io::Result<Option<Approval>> {
@@ -304,12 +341,14 @@ impl Store {
         h
     }
 
-    /// Keeps the bytes of `req` as the approved ones.
+    /// Keeps the bytes of `req`, and of the trusted Dockerfile that was shown with it, as the
+    /// approved ones.
     pub fn approve(
         &self,
         project: &str,
         file: &Path,
         req: &Request,
+        dockerfile: Option<&[u8]>,
         caller_keys: Vec<String>,
         limits: Vec<String>,
     ) -> io::Result<Approval> {
@@ -320,7 +359,15 @@ impl Store {
             caller_keys,
             limits,
             at_unix: now(),
+            trusted_dockerfile: dockerfile.map(sha256_hex),
         };
+        if let (Some(b), Some(sha)) = (dockerfile, &a.trusted_dockerfile) {
+            let copy = self.dockerfile_copy(sha);
+            if let Some(d) = copy.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            write(&copy, b)?;
+        }
         let copy = self.copy(&a.sha256);
         if let Some(d) = copy.parent() {
             std::fs::create_dir_all(d)?;
@@ -341,6 +388,26 @@ impl Store {
         std::fs::remove_file(&f)?;
         sync_folder(&f)?;
         self.record("withdrawn", a)
+    }
+
+    fn back_file(&self) -> PathBuf {
+        self.dir.join("trusted-back")
+    }
+
+    /// Whether trusted is still to go back to the image's own container: a Dockerfile was approved,
+    /// and no longer is, and the zone VM has not been told yet.
+    pub fn trusted_back_due(&self) -> bool {
+        self.back_file().exists()
+    }
+
+    pub fn set_trusted_back_due(&self, due: bool) -> io::Result<()> {
+        match due {
+            true => write(&self.back_file(), b""),
+            false => match std::fs::remove_file(self.back_file()) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
     }
 
     /// Whether anything was ever approved here: only then can the gateway have rules from here.
@@ -368,10 +435,13 @@ impl Store {
     }
 
     fn record(&self, event: &str, a: Option<&Approval>) -> io::Result<()> {
-        let line = serde_json::json!({
+        let mut line = serde_json::json!({
             "at_unix": now(), "event": event, "project": a.map(|a| &a.project),
             "sha256": a.map(|a| &a.sha256), "file": a.map(|a| &a.file),
         });
+        if let Some(d) = a.and_then(|a| a.trusted_dockerfile.as_ref()) {
+            line["trusted_dockerfile"] = d.as_str().into();
+        }
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

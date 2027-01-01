@@ -1,5 +1,7 @@
 //! `build`: a zone's next container from a Dockerfile of the host. The bytes of the file go to the
-//! zone VM, nothing else does; it is built there, in the zone's own network.
+//! zone VM, nothing else does; it is built there, in the zone's own network. Trusted is built only
+//! from the Dockerfile the person approved, the copy kept with the approval, in trusted itself:
+//! never in sandbox, whose root the AI has, and never from the project's file as it is now.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -14,7 +16,8 @@ use crate::{enter, tty};
 
 pub const USAGE: &str =
     "       sekimore-vm build sandbox [--file <Dockerfile>|-] [--build-arg <NAME>=<value>]...
-       sekimore-vm build sandbox --log";
+       sekimore-vm build trusted
+       sekimore-vm build sandbox|trusted --log";
 
 /// The file of a project, from its folder.
 const FILE: &str = ".sekimore/Dockerfile";
@@ -48,6 +51,10 @@ fn parse(args: &[String]) -> Option<Args> {
         }
     }
     if req.log && (file.is_some() || !req.args.is_empty()) {
+        return None;
+    }
+    // what is approved, and nothing else
+    if zone == Some(Zone::Trusted) && (file.is_some() || !req.args.is_empty()) {
         return None;
     }
     Some(Args {
@@ -166,9 +173,18 @@ which end what runs in both zones.
 }
 
 fn run(paths: &Paths, a: &Args) -> Result<u8, String> {
-    let file = match a.req.log {
-        true => Vec::new(),
-        false => read(&a.file)?,
+    let file = match (a.req.log, a.zone) {
+        (true, _) => Vec::new(),
+        (false, Zone::Trusted) => {
+            let (project, version, b) = crate::approve::approved_dockerfile(paths)?;
+            eprintln!(
+                "sekimore-vm: build: trusted from the {} approved with {project}, {}",
+                sekimore_vm_approve::dockerfile::FILE,
+                sekimore_vm_approve::store::short(&version)
+            );
+            b
+        }
+        (false, Zone::Sandbox) => read(&a.file)?,
     };
     let body = serde_json::to_vec(&a.req).map_err(|e| e.to_string())?;
     let conn = enter::ask(paths, &build_path(a.zone.as_str()), &body)?;
@@ -204,6 +220,8 @@ mod tests {
             ("-".into(), vec!["A=b c".into(), "B=".into()])
         );
         assert!(p(&["sandbox", "--log"]).unwrap().req.log);
+        assert_eq!(p(&["trusted"]).unwrap().zone, Zone::Trusted);
+        assert!(p(&["trusted", "--log"]).unwrap().req.log);
     }
 
     #[test]
@@ -218,6 +236,8 @@ mod tests {
             &["sandbox", "--build-arg", "--output=/x"],
             &["sandbox", "--log", "--file", "x"],
             &["sandbox", "--now"],
+            &["trusted", "--file", "-"],
+            &["trusted", "--build-arg", "A=b"],
         ] {
             assert_eq!(p(a), None, "{a:?}");
         }

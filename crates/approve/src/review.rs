@@ -263,6 +263,43 @@ pub mod warning {
     pub const GIT_SIGNING_LATER: &str = "git_signing_later";
     /// An upstream proxy and a wildcard: the wildcard may reach hosts behind the proxy.
     pub const PROXY_WILDCARD: &str = "proxy_wildcard";
+    /// The trusted container gets another Dockerfile, or goes back to the image's own.
+    pub const TRUSTED_IMAGE: &str = "trusted_image";
+}
+
+/// What an approval changes of the Dockerfile the trusted container is built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedImage {
+    /// One where there was none.
+    New,
+    Changed,
+    /// None where there was one: trusted goes back to the image's own container.
+    Removed,
+}
+
+impl TrustedImage {
+    /// From the hash approved and the hash of the file now (None: none).
+    pub fn of(approved: Option<&str>, now: Option<&str>) -> Option<TrustedImage> {
+        match (approved, now) {
+            (a, b) if a == b => None,
+            (None, Some(_)) => Some(TrustedImage::New),
+            (Some(_), None) => Some(TrustedImage::Removed),
+            _ => Some(TrustedImage::Changed),
+        }
+    }
+
+    pub fn warning(self) -> Warning {
+        let text = match self {
+            TrustedImage::New => "trusted gets a Dockerfile: after sekimore-vm build trusted, what it installs runs in trusted, with trusted's network and secrets",
+            TrustedImage::Changed => "trusted's Dockerfile changes: after sekimore-vm build trusted, what it installs runs in trusted, with trusted's network and secrets",
+            TrustedImage::Removed => "trusted's Dockerfile goes: trusted is the image's own container again after the next down and up",
+        };
+        Warning {
+            kind: warning::TRUSTED_IMAGE,
+            text: text.into(),
+            lines: Vec::new(),
+        }
+    }
 }
 
 /// What `approve` says directly before its question, a line or a part of its line each.
@@ -307,8 +344,13 @@ impl Review {
     /// What is said directly before the question, in its order: what the settings no longer keep
     /// closed (`limits_gone`, made safe), the parts of `count` that warn, then what a wildcard can
     /// reach when the settings have an upstream proxy. The one source of these lines for the
-    /// terminal and for `status --json`.
-    pub fn warnings(&self, limits_gone: &[String], proxy: bool) -> Vec<Warning> {
+    /// terminal and for `status --json`. Last, what changes of trusted's Dockerfile.
+    pub fn warnings(
+        &self,
+        limits_gone: &[String],
+        proxy: bool,
+        trusted: Option<TrustedImage>,
+    ) -> Vec<Warning> {
         let mut v = Vec::new();
         if !limits_gone.is_empty() {
             v.push(Warning {
@@ -328,6 +370,7 @@ impl Review {
                 lines: Vec::new(),
             });
         }
+        v.extend(trusted.map(TrustedImage::warning));
         v
     }
 }
@@ -581,7 +624,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let w = r.warnings(&["hosts at private addresses".into()], true);
+        let w = r.warnings(&["hosts at private addresses".into()], true, None);
         let kinds: Vec<&str> = w.iter().map(|w| w.kind).collect();
         assert_eq!(
             kinds,

@@ -70,20 +70,26 @@ fn zone_of(method: &str, zone: &str) -> Result<Zone, Refusal> {
     Zone::from_name(zone).ok_or((404, "no such zone: sandbox or trusted".into()))
 }
 
+/// A build in trusted is of the Dockerfile the person approved, which the client (the
+/// orchestrator's part, which keeps the approvals) sends; so it takes no build arguments, which
+/// nobody approved. It runs in trusted's own dockerd, with trusted's network and limits.
 fn build_of(method: &str, zone: &str, body: &[u8]) -> Result<Start, Refusal> {
     let zone = zone_of(method, zone)?;
-    if zone != Zone::Sandbox {
-        // its Dockerfile has to be approved first, and built elsewhere
+    let req: BuildRequest = serde_json::from_slice(body).map_err(|e| (400, e.to_string()))?;
+    if zone == Zone::Trusted && !req.args.is_empty() {
         return Err((
             400,
-            "only sandbox can be built from a Dockerfile yet".into(),
+            "trusted is built from its approved Dockerfile alone, without build arguments".into(),
         ));
     }
-    let req: BuildRequest = serde_json::from_slice(body).map_err(|e| (400, e.to_string()))?;
+    if req.image && (req.log || !req.args.is_empty()) {
+        return Err((400, "the image's own container takes nothing else".into()));
+    }
     Ok(Start {
-        work: match req.log {
-            true => Work::BuildLog,
-            false => Work::Build,
+        work: match (req.image, req.log) {
+            (true, _) => Work::BuildImage,
+            (false, true) => Work::BuildLog,
+            (false, false) => Work::Build,
         },
         zone,
         root: false,

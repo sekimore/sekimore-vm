@@ -18,7 +18,7 @@ use sekimore_gw_config::rules::{effective, forges_of, Added, Project};
 use sekimore_gw_core::{parse_cidr, Pattern, RuleSet};
 use serde::Serialize;
 
-use crate::review::{self, review, Warning};
+use crate::review::{self, review, TrustedImage, Warning};
 use crate::store::{sha256_hex, Approval, Approved, Store};
 use crate::Checked;
 
@@ -108,6 +108,34 @@ pub struct Version {
     pub rules: Option<Vec<Rule>>,
     #[serde(skip_serializing_if = "is_zero")]
     pub rules_left_out: usize,
+    /// Only for the approved version, in the trusted zone: the sha256 of the trusted Dockerfile
+    /// approved with it, which `build trusted` builds from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_dockerfile: Option<String>,
+}
+
+/// The project's trusted Dockerfile, when it is not the one approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrustedDockerfile {
+    /// Of the file now; none when it is gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Always: it differs from the approved one.
+    pub changed: bool,
+    /// There is none now, and one was approved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+}
+
+impl TrustedDockerfile {
+    /// The file now (its hash, None: no file) against the one approved; None when they are the same.
+    pub fn of(approved: Option<&str>, now: Option<&str>) -> Option<TrustedDockerfile> {
+        TrustedImage::of(approved, now).map(|t| TrustedDockerfile {
+            sha256: now.map(String::from),
+            changed: true,
+            removed: t == TrustedImage::Removed,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -135,6 +163,10 @@ pub struct Waiting {
     /// read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<Warning>>,
+    /// Only in the trusted zone: the project's trusted Dockerfile differs from the approved one.
+    /// The version of the rules may then be the approved one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_dockerfile: Option<TrustedDockerfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -169,6 +201,9 @@ pub struct Context<'a> {
     /// The approved version is in force in every zone: the waiting one's warnings are against
     /// it then, and against nothing otherwise, as `approve` reviews it ([`review::against`]).
     pub in_force: bool,
+    /// The project's trusted Dockerfile, when it differs from the approved one: something waits
+    /// then also when the rules are the approved ones.
+    pub trusted_dockerfile: Option<&'a TrustedDockerfile>,
 }
 
 /// A copy read as `approve` reads it: with the keys named at the approval, and those of the file
@@ -252,6 +287,7 @@ pub fn check_here(
 fn warnings(
     bytes: &[u8],
     approved: Option<&Project>,
+    approved_dockerfile: Option<&str>,
     caller_keys: &[String],
     c: &Context,
     project: &str,
@@ -260,7 +296,14 @@ fn warnings(
     let old = review::against(approved, c.in_force);
     let ch = checked(old, &new, c.settings, project)?;
     let r = review(bytes, &ch, &keys, c.signing_key, false).ok()?;
-    Some(r.warnings(c.limits_gone, c.proxy))
+    let trusted = c
+        .trusted_dockerfile
+        .map(|t| match (t.removed, approved_dockerfile) {
+            (true, _) => TrustedImage::Removed,
+            (false, None) => TrustedImage::New,
+            (false, Some(_)) => TrustedImage::Changed,
+        });
+    Some(r.warnings(c.limits_gone, c.proxy, trusted))
 }
 
 /// What `new` changes against `old`, in every zone.
@@ -671,6 +714,12 @@ pub fn of_zones(
         })
         .collect();
     let last = chain.len() - 1;
+    // only the Dockerfile differs: the rules wait as they are approved
+    let same = match (waiting, c.trusted_dockerfile) {
+        (None, Some(_)) => store.copy_of(&a.sha256).ok(),
+        _ => None,
+    };
+    let waiting = waiting.or(same.as_deref());
     let waiting = waiting.map(|b| {
         let found = match (of(last), read(b, &a.caller_keys)) {
             (_, None) => Err(unknown::UNREADABLE),
@@ -680,7 +729,14 @@ pub fn of_zones(
             }
         };
         // a copy before it that does not read is nothing to compare with, as for `approve`
-        let warned = warnings(b, of(last).as_ref().ok(), &a.caller_keys, c, &a.project);
+        let warned = warnings(
+            b,
+            of(last).as_ref().ok(),
+            a.trusted_dockerfile.as_deref(),
+            &a.caller_keys,
+            c,
+            &a.project,
+        );
         (sha256_hex(b), found, warned)
     });
     let changes = |x: &Compared, zone: &str| {
@@ -728,6 +784,7 @@ pub fn of_zones(
                     unknown,
                     rules: None,
                     rules_left_out: 0,
+                    trusted_dockerfile: None,
                 }
             };
             let mut approved = version(last);
@@ -739,6 +796,9 @@ pub fn of_zones(
                 let (r, left_out) = capped(&r, RULES_MAX);
                 approved.rules = Some(r);
                 approved.rules_left_out = left_out;
+            }
+            if *trusted {
+                approved.trusted_dockerfile = a.trusted_dockerfile.clone();
             }
             ZoneVersions {
                 zone: zone.clone(),
@@ -759,6 +819,7 @@ pub fn of_zones(
                         changed,
                         unknown,
                         warnings: warned.clone(),
+                        trusted_dockerfile: c.trusted_dockerfile.filter(|_| *trusted).cloned(),
                     }
                 }),
                 history_unreadable: history.unreadable,
@@ -794,6 +855,7 @@ mod tests {
             proxy: false,
             limits_gone: &[],
             in_force: true,
+            trusted_dockerfile: None,
         };
         let old = read(old.as_bytes(), &[]).unwrap();
         compare(Some(&old), &read(new.as_bytes(), &[]).unwrap(), "shop", &c).unwrap()
@@ -931,6 +993,7 @@ mod tests {
             changed: vec![],
             unknown: None,
             warnings: Some(vec![]),
+            trusted_dockerfile: None,
         })
         .unwrap();
         assert_eq!(v["changes_unlisted"], 2);
@@ -957,6 +1020,7 @@ mod tests {
                 "shop",
                 path,
                 &req("allow_domains: [a.example]\n"),
+                None,
                 vec![],
                 vec![],
             )
@@ -969,7 +1033,7 @@ mod tests {
             .unwrap();
         let new = "allow_domains: [a.example, b.example]\n";
         let a = store
-            .approve("shop", path, &req(new), vec![], vec![])
+            .approve("shop", path, &req(new), None, vec![], vec![])
             .unwrap();
         let s = Settings::default();
         let zones = [("sandbox".to_string(), false)];
@@ -980,6 +1044,7 @@ mod tests {
             proxy: false,
             limits_gone: &[],
             in_force: true,
+            trusted_dockerfile: None,
         };
         let z = &of_zones(&store, &a, None, &c)[0];
         // the torn line may have been an approval between the two

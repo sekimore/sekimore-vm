@@ -42,6 +42,10 @@ pub struct BuildRequest {
     /// Builds nothing: what the last build, or the one that runs, has printed.
     #[serde(default)]
     pub log: bool,
+    /// Builds nothing: the zone's next container is the image's own again, and what was built
+    /// before is not taken. Left out when false, for a daemon from before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

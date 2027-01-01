@@ -803,6 +803,8 @@ cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 # ct-build.sh --live <container> ...                            the same, with docker's output on stdout too
 # ct-build.sh --log <container>                                 what the last build, or this one, printed
 # ct-build.sh --cancel <container> [<pid>]                      stops the build that runs; only if <pid> is its
+# ct-build.sh --image <container>                               the image's own container from the next start on:
+#                                                               what was built is not taken any more
 # Builds from exactly the bytes on stdin, in the container's own dockerd: so what the Dockerfile runs
 # has this container's wire, rules, limits and confinement, and nothing of it runs in the VM. There is
 # no build context: COPY and ADD of local files fail. The result becomes <container>-next (ct-make.sh),
@@ -813,11 +815,25 @@ cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 set -eu
 LOG_KIB=2048 FILE_KIB=1024 SECS=${BUILD_SECS:-3600} FREE_MIB=1024 KEEP_MIB=512
 lib=/usr/local/lib/sekivm tag=sekivm-build:latest
-cancel='' live='' log=''
-case ${1:-} in --cancel) cancel=1; shift ;; --live) live=1; shift ;; --log) log=1; shift ;; esac
-c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] && [ "$c" != trusted ] || { echo "usage: ct-build.sh [--live|--log|--cancel] sandbox [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
+cancel='' live='' log='' image=''
+case ${1:-} in --cancel) cancel=1; shift ;; --live) live=1; shift ;; --log) log=1; shift ;; --image) image=1; shift ;; esac
+# trusted too: the host sends only the Dockerfile the person approved, and nothing in a zone reaches this
+c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] || { echo "usage: ct-build.sh [--live|--log|--cancel|--image] sandbox|trusted [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
 shift
 d=/var/lib/sekivm/build/$c; mkdir -p "$d" /run/sekivm
+if [ -n "$image" ]; then
+  exec 8> "/run/sekivm/build-$c.lock"; flock -n 8 || { echo "ERROR: a build of $c runs" >&2; exit 1; }
+  made() { [ "$(incus config get "$1" user.sekivm.made </dev/null 2>/dev/null)" = true ]; }
+  built() { [ -n "$(incus config get "$1" user.sekivm.dockerfile </dev/null 2>/dev/null)" ]; }
+  if made "$c-next"; then
+    built "$c-next" || { echo "the image's own $c waits for its next start already"; exit 0; }
+  elif ! built "$c"; then
+    echo "$c is the image's own container"; exit 0
+  fi
+  o=$("$lib/ct-make.sh" "$c" sekivm-zone 2>&1) || { echo "ERROR: $(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | tr -d '\000-\037\177' | cut -c1-300)" >&2; exit 1; }
+  echo "the image's own $c is ready: $c uses it from its next start on"
+  exit 0
+fi
 if [ -n "$log" ]; then
   [ -e "$d/state" ] || { echo "$c was not built from a Dockerfile yet" >&2; exit 1; }
   cat "$d/log.old" "$d/log" 2>/dev/null || :; cat "$d/state"; exit 0
