@@ -81,6 +81,8 @@ struct World {
     password: Value,
     /// What came in which order.
     order: Vec<&'static str>,
+    /// A check is answered by sekimore-gw's own code, as the gateway does, in place of `check`.
+    real_check: bool,
 }
 
 impl World {
@@ -116,6 +118,23 @@ impl World {
             ("GET", ["tenants"]) => (200, json!({"tenants": self.tenants, "leftovers": []})),
             ("POST", ["requests:check"]) => {
                 self.checks.push(body.clone());
+                if self.real_check {
+                    use base64::Engine as _;
+                    let b64 = |v: &Value| {
+                        let s = v.as_str()?;
+                        base64::engine::general_purpose::STANDARD.decode(s).ok()
+                    };
+                    let keys: Vec<String> =
+                        serde_json::from_value(body["caller_keys"].clone()).unwrap();
+                    let v = sekimore_vm_approve::versions::check_here(
+                        &b64(&body["config_base64"]).unwrap(),
+                        b64(&body["approved_base64"]).as_deref(),
+                        &b64(&body["settings_base64"]).unwrap(),
+                        body["project"].as_str().unwrap(),
+                        &keys,
+                    );
+                    return (200, v.unwrap());
+                }
                 let mut v = self.check.clone();
                 if body["approved_base64"] == body["config_base64"] {
                     v["changes"] = json!({"opens": false, "added": [], "removed": []});
@@ -292,6 +311,7 @@ impl Host {
             no_way: None,
             password: Value::Null,
             order: vec![],
+            real_check: false,
             applied: vec![],
             checks: vec![],
             secrets: Value::Null,
@@ -1833,6 +1853,7 @@ fn a_waiting_version_that_opens_nothing_new_has_no_changes_and_one_that_does_not
         let w = &z["waiting"];
         assert_eq!((&w["opens"], &w["closes"]), (&json!(0), &json!(0)), "{w}");
         assert_eq!(w["changes"], json!([]), "{w}");
+        assert_eq!(w["warnings"], json!([]), "{w}");
     }
     assert!(text.contains(" opens 0 closes 0\n"), "{text}");
 
@@ -1842,7 +1863,7 @@ fn a_waiting_version_that_opens_nothing_new_has_no_changes_and_one_that_does_not
     for z in v.as_array().unwrap() {
         let w = &z["waiting"];
         assert_eq!(w["version"].as_str().unwrap().len(), 64);
-        for k in ["opens", "closes", "changes"] {
+        for k in ["opens", "closes", "changes", "warnings"] {
             assert!(w.get(k).is_none(), "{k}: {w}");
         }
     }
@@ -2336,4 +2357,212 @@ fn after_a_withdrawal_a_copy_with_keys_the_gateway_does_not_have_yet_still_reads
     // without current.json, and so without its keys: the same changes
     let out = history(&h);
     assert_eq!(out, with_keys.replacen("approved", "last    ", 1));
+}
+
+/// The waiting version's `warnings` of `status --json`, and `rules.proxy`.
+fn warnings(h: &Host) -> (Vec<Value>, Value) {
+    let (code, out, err) = h.run(&["status", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let zones = v["rules"]["versions"].as_array().unwrap().clone();
+    let w = &zones[0]["waiting"];
+    assert!(w.is_object(), "{v}");
+    // the same in each zone
+    assert!(
+        zones
+            .iter()
+            .all(|z| z["waiting"]["warnings"] == w["warnings"]),
+        "{v}"
+    );
+    // known: there, also when empty
+    let list = w["warnings"].as_array().cloned().unwrap();
+    (list, v["rules"]["proxy"].clone())
+}
+
+/// Approved first: a forge that can push, and nothing to warn of.
+const FORGED: &str = "name: shop\nallow_domains: [pypi.org, github.com, api.github.com]\nforges:\n  - host: github.com\n    repos: [{name: o/a, mode: read-write, push: [a], bases: [main]REPO}]\n";
+
+fn forged(repo: &str, rest: &str) -> String {
+    format!("{}{rest}", FORGED.replace("REPO", repo))
+}
+
+fn warned() -> String {
+    let rest = "allow_private:\n  - host: git.corp.example\n    range: 10.20.0.0/16\ntrusted:\n  add: [.cloud.example]\ngit_signing: true\n";
+    forged(", permissions: {allow: [pr:merge]}", rest)
+}
+
+#[test]
+fn status_gives_the_warnings_approve_shows_before_its_question_in_its_order() {
+    let h = with_proxy("warnings");
+    h.world.lock().unwrap().real_check = true;
+    std::fs::write(h.file(), forged("", "")).unwrap();
+    h.approve();
+    std::fs::write(h.file(), warned()).unwrap();
+    let (list, proxy) = warnings(&h);
+    assert_eq!(proxy, json!(true));
+    let kinds: Vec<&str> = list.iter().map(|w| w["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "private_harm",
+            "forge_harm",
+            "git_signing_later",
+            "proxy_wildcard"
+        ],
+        "{list:?}"
+    );
+    same_as_terminal(&h, &list);
+    assert!(
+        list[1]["lines"].to_string().contains("pr:merge"),
+        "{list:?}"
+    );
+    assert!(
+        list[3]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("behind a wildcard:"),
+        "{list:?}"
+    );
+}
+
+/// `approve` at a terminal says `list` directly before its question, in its order, and the lines
+/// each stands for are on its screen.
+fn same_as_terminal(h: &Host, list: &[Value]) {
+    let applied = h.applied();
+    let args = ["approve", "shop", "--file", &h.file()];
+    let (code, screen) = h.at_terminal(&args, "", "n\n");
+    assert_eq!((code, h.applied()), (1, applied), "{screen}");
+    let question = screen.find("[y/N] ").unwrap();
+    // after the review, which ends with an empty line
+    let mut at = screen[..question].rfind("\n\n").unwrap();
+    for w in list {
+        let text = w["text"].as_str().unwrap();
+        let found = screen[at..question].find(text);
+        let found = found.unwrap_or_else(|| panic!("{text}\n--\n{screen}"));
+        at += found + text.len();
+        // the lines it stands for are on the screen as they are in the JSON
+        let lines: Vec<&str> = w["lines"]
+            .as_array()
+            .map(|l| l.iter().map(|l| l.as_str().unwrap()).collect())
+            .unwrap_or_default();
+        if !lines.is_empty() {
+            let block = format!("\n{}\n", lines.join("\n"));
+            assert!(screen.contains(&block), "{block}\n--\n{screen}");
+        }
+    }
+    // and nothing else that warns
+    let before = screen[..question].rfind("\n\n").unwrap();
+    for word in [
+        "can do harm",
+        "opens later",
+        "behind a wildcard",
+        "no longer keep",
+    ] {
+        let said = list
+            .iter()
+            .any(|w| w["text"].as_str().unwrap().contains(word));
+        let shown = screen[before..question].contains(word);
+        assert_eq!(shown, said, "{word}\n--\n{screen}");
+    }
+}
+
+fn kinds_of(list: &[Value]) -> Vec<&str> {
+    list.iter().map(|w| w["kind"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn approved_and_not_in_force_the_warnings_are_of_all_of_the_file_as_at_the_terminal() {
+    let h = with_proxy("warnings-closed");
+    h.world.lock().unwrap().real_check = true;
+    let base = forged(
+        ", permissions: {allow: [pr:merge]}",
+        "allow_private:\n  - host: git.corp.example\n    range: 10.20.0.0/16\n",
+    );
+    std::fs::write(h.file(), &base).unwrap();
+    h.approve();
+    std::fs::write(
+        h.file(),
+        format!("{base}trusted:\n  add: [deploy.example]\n"),
+    )
+    .unwrap();
+    // in force: against the approved version, which has them already
+    let (list, _) = warnings(&h);
+    assert_eq!(list, Vec::<Value>::new());
+    same_as_terminal(&h, &list);
+    // one of the two zones lost its rules: all of the file opens
+    h.world.lock().unwrap().tenants.pop();
+    let (list, _) = warnings(&h);
+    assert_eq!(kinds_of(&list), ["private_harm", "forge_harm"], "{list:?}");
+    same_as_terminal(&h, &list);
+}
+
+#[test]
+fn what_the_settings_no_longer_keep_closed_comes_first_as_at_the_terminal() {
+    let h = with_proxy("warnings-limits");
+    h.world.lock().unwrap().real_check = true;
+    h.settings(&format!("{PROXY}[ceiling]\ndeny_private = true\n"));
+    std::fs::write(h.file(), forged("", "")).unwrap();
+    h.approve();
+    h.settings(PROXY);
+    let rest = "trusted:\n  add: [.cloud.example]\n";
+    std::fs::write(h.file(), forged("", rest)).unwrap();
+    let (list, _) = warnings(&h);
+    assert_eq!(
+        kinds_of(&list),
+        ["limits_gone", "proxy_wildcard"],
+        "{list:?}"
+    );
+    assert!(
+        list[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hosts at private addresses"),
+        "{list:?}"
+    );
+    same_as_terminal(&h, &list);
+}
+
+#[test]
+fn each_warning_comes_only_with_its_cause_and_the_proxy_flag_follows_the_settings() {
+    let h = with_proxy("warnings-each");
+    h.world.lock().unwrap().real_check = true;
+    std::fs::write(h.file(), forged("", "")).unwrap();
+    h.approve();
+    let kinds = |h: &Host| -> Vec<String> {
+        let (list, _) = warnings(h);
+        list.iter()
+            .map(|w| w["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let merge = ", permissions: {allow: [pr:merge]}";
+    for (repo, rest, want) in [
+        (
+            "",
+            "allow_private:\n  - host: git.corp.example\n    range: 10.20.0.0/16\n",
+            vec!["private_harm"],
+        ),
+        (merge, "", vec!["forge_harm"]),
+        ("", "git_signing: true\n", vec!["git_signing_later"]),
+        (
+            "",
+            "trusted:\n  add: [.cloud.example]\n",
+            vec!["proxy_wildcard"],
+        ),
+        ("", "trusted:\n  add: [deploy.example]\n", vec![]),
+    ] {
+        std::fs::write(h.file(), forged(repo, rest)).unwrap();
+        assert_eq!(kinds(&h), want, "{repo} {rest}");
+    }
+    // the same wildcard without a proxy, and a key for signatures: nothing to warn of
+    h.settings("[git_signing]\nkey = \"SHA256:eomEJOdcUphRs8qyRec1VM8LWI4HNJSgtt4BzZOoi1k\"\n");
+    let rest = "trusted:\n  add: [.cloud.example]\ngit_signing: true\n";
+    std::fs::write(h.file(), forged("", rest)).unwrap();
+    let (list, proxy) = warnings(&h);
+    assert_eq!((list, proxy), (vec![], json!(false)));
+    // a host config that does not read: whether there is a proxy is not known
+    std::fs::write(h.dir.join("sekimore-vm/config.toml"), "[proxy\n").unwrap();
+    let (code, out, err) = h.run(&["status", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["rules"].get("proxy").is_none(), "{v}");
 }

@@ -15,7 +15,7 @@ use sekimore_vm_api::{
 };
 use sekimore_vm_api::{ProxyStatus, ProxyTold, PATH_PROXY};
 use sekimore_vm_approve::key::Key;
-use sekimore_vm_approve::review::{review, safe};
+use sekimore_vm_approve::review::{against, review, safe, warning};
 use sekimore_vm_approve::settings::Settings;
 use sekimore_vm_approve::store::{short, Approval, Request, Store};
 use sekimore_vm_approve::versions::{self, Version, ZoneVersions};
@@ -277,7 +277,8 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     let (mut r, others) = look_at(approved)?;
     // what is approved but closed opens as well: then all of it is shown, not the difference
     let mut again = None;
-    if let (Some(c), true, false) = (same, approved.is_some(), in_force) {
+    let basis = against(approved, in_force);
+    if let (Some(c), true, None) = (same, approved.is_some(), basis) {
         let v = short(&c.sha256);
         again = Some(if c.sha256 == version {
             format!("opens the approved version {v} again: it is not in force now")
@@ -287,30 +288,24 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
                 r.count
             )
         });
-        r = look_at(None)?.0;
+        r = look_at(basis)?.0;
     }
     print!("{}", r.text);
     if r.together {
         println!("each rule for a forge by itself: --all");
     }
     println!();
-    // last, directly before the question: what a long list above may have scrolled away
-    if let Some(c) = same {
-        let gone = limits_gone(c, &settings);
-        if !gone.is_empty() {
-            println!(
-                "your settings no longer keep closed, as they did when you approved: {}",
-                gone.join(", ")
-            );
-        }
-    }
+    // last, directly before the question: what a long list above may have scrolled away. What
+    // `status --json` gives as the waiting version's warnings; those of the count are in it
+    let gone = same.map_or(Vec::new(), |c| limits_gone(c, &settings));
+    let said = r.warnings(&gone, settings.proxy);
+    let line = |kind| said.iter().filter(move |w| w.kind == kind);
+    line(warning::LIMITS_GONE).for_each(|w| println!("{}", w.text));
     if let Some(l) = again {
         println!("{l}");
     }
     println!("{}", r.count);
-    if settings.proxy && r.wildcards {
-        println!("behind a wildcard: where only your upstream proxy knows a name, its address is not checked, and it can be a host inside that network");
-    }
+    line(warning::PROXY_WILDCARD).for_each(|w| println!("{}", w.text));
     // the command again as it was given, for a caller without a terminal
     let mut again = format!("sekimore-vm approve {project}");
     if a.file.is_some() {
@@ -594,6 +589,10 @@ pub struct Rules {
     /// The key for signatures of git that the settings name now.
     #[serde(skip_serializing_if = "Option::is_none")]
     signing_key: Option<String>,
+    /// The settings have an upstream proxy, as `approve` reads them for its warnings. None: the
+    /// host config does not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<bool>,
     /// For each zone: when the approved version and the ones before it were approved, and what
     /// each changes; from the approval store and the project's file, not from the gateway.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -637,16 +636,17 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
                 r.ceiling = Some(s.describe());
                 r.limits_gone = limits_gone(a, &s);
             }
+            r.proxy = Some(s.proxy);
             r.signing_key = s.signing_key;
         }
         Err(e) if a.is_some() => r.errors.push(e),
         // nothing of it is in use; the daemon says what is wrong with the key
         Err(_) => {}
     }
+    let mut waiting = None;
     if let Some(a) = &a {
         r.project = Some(a.project.clone());
         r.approved = Some(a.sha256.clone());
-        let mut waiting = None;
         match Request::read(&a.file) {
             Ok(q) if q.version() != a.sha256 => {
                 r.waiting = Some(q.version());
@@ -655,34 +655,44 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
             Ok(_) => {}
             Err(e) => r.errors.push(format!("{}: {e}", shown(&a.file))),
         }
-        // as `approve` judges it: with the person's settings, or not at all
-        if let Some(settings) = &gw_settings {
-            let zs: Vec<(String, bool)> =
-                zones().into_iter().map(|z| (z.name, z.trusted)).collect();
-            let c = versions::Context {
-                settings,
-                zones: &zs,
-            };
-            r.versions = versions::of_zones(&store, a, waiting.as_deref(), &c);
-        }
     }
     let runs = st.is_none_or(|s| {
         s.vms
             .iter()
             .any(|v| v.name == "gw" && v.state == VmState::Running)
     });
-    if !runs {
-        return r;
+    if runs {
+        gateway_side(paths, &store, a.as_ref(), &mut r);
     }
+    // as `approve` judges it: with the person's settings, or not at all
+    if let (Some(a), Some(settings)) = (&a, &gw_settings) {
+        let zs: Vec<(String, bool)> = zones().into_iter().map(|z| (z.name, z.trusted)).collect();
+        let c = versions::Context {
+            settings,
+            zones: &zs,
+            signing_key: r.signing_key.as_deref(),
+            proxy: r.proxy.unwrap_or(false),
+            limits_gone: &r.limits_gone,
+            // as `approve` finds it at the gateway. Not known (the gw VM does not run, or does not
+            // say): the next `up` puts the approved version in force again
+            in_force: r.zones.is_empty() || r.zones.iter().all(|z| z.in_force),
+        };
+        r.versions = versions::of_zones(&store, a, waiting.as_deref(), &c);
+    }
+    r
+}
+
+/// What the gateway has, and what it says of the way out.
+fn gateway_side(paths: &Paths, store: &Store, a: Option<&Approval>, r: &mut Rules) {
     let zs = zones();
-    match public_key(&store).and_then(|k| in_force(&Rest(paths), &zs, &k)) {
+    match public_key(store).and_then(|k| in_force(&Rest(paths), &zs, &k)) {
         Ok(v) => {
             r.zones = zs
                 .iter()
                 .zip(v)
                 .map(|(z, f)| ZoneRules {
                     zone: z.name.clone(),
-                    in_force: a.as_ref().is_some_and(|a| is(&f, a)),
+                    in_force: a.is_some_and(|a| is(&f, a)),
                     rules: word(&f),
                     private: f.private().0.to_vec(),
                     private_closed: f.private().1.to_vec(),
@@ -693,7 +703,6 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
         Err(e) => r.unknown = Some(e),
     }
     r.way = way(paths).ok();
-    r
 }
 
 /// What the gateway says of the way out. One that knows no upstream proxy has none.
@@ -933,6 +942,11 @@ fn history(paths: &Paths, project: &str) -> Result<bool, String> {
     let c = versions::Context {
         settings: &settings,
         zones: &zs,
+        signing_key: s.signing_key.as_deref(),
+        proxy: s.proxy,
+        limits_gone: &[],
+        // `--history` does not ask the gateway, and gives no warnings
+        in_force: true,
     };
     print!(
         "{}",
