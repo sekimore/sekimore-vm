@@ -1671,3 +1671,47 @@ fn a_note_says_which_containers_may_have_the_gateways_files() {
     crate::bundle::note_given(&disk, Zone::Sandbox).unwrap();
     assert_eq!(noted(), [true, true]);
 }
+
+/// `up` refuses, for every client, a settings file of before that this home has not loaded, even
+/// when some key is set already; nothing is started. `config --import` of that file lifts it.
+#[test]
+fn up_refuses_an_unimported_settings_file_at_the_route_too() {
+    let d = sekimore_vm_sync::testdir::TestDir::new();
+    let paths = crate::config::Paths::from_lookup(|k| match k {
+        "SEKIMORE_VM_HOME" => Some(d.join("state")),
+        "XDG_CONFIG_HOME" => Some(d.join("cfg")),
+        "HOME" => Some(d.join("u")),
+        _ => None,
+    })
+    .unwrap();
+    assert!(!paths.take_settings);
+    let old = paths.settings.clone();
+    std::fs::create_dir_all(d.join("state")).unwrap();
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "[ceiling]\ndeny_domains = [\"gist.example\"]\n").unwrap();
+    crate::hostconfig::set(&paths, "vm.cpus", serde_json::json!(2)).unwrap();
+    let f = Fake(
+        Arc::new(StdMutex::new(World {
+            poweroff_works: true,
+            quit_works: true,
+            ..Default::default()
+        })),
+        Some(paths.clone()),
+    );
+    let svc = Service::new(f.clone(), fast());
+    let want = format!(
+        "{} is not taken into this home (SEKIMORE_VM_HOME): sekimore-vm config --import {} loads it",
+        old.display(),
+        old.display()
+    );
+    let (code, body) = crate::handlers::route(&svc, "POST", "/v1/up", b"");
+    assert_eq!(code, 500, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains(&want));
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // loaded: up goes on; a file changed after that is refused again
+    crate::hostconfig::import(&paths, &old).unwrap();
+    svc.up().unwrap();
+    svc.down().unwrap();
+    std::fs::write(&old, "[vm]\ncpus = 3\n").unwrap();
+    assert!(svc.up().unwrap_err().to_string().contains(&want));
+}

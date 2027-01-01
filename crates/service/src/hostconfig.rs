@@ -878,7 +878,29 @@ fn read_file(f: &Path) -> Result<String, ConfigError> {
 /// settings file in place of all that are set, checked as each `config <key> <value>` is.
 pub fn import(paths: &Paths, file: &Path) -> Result<Vec<String>, ConfigError> {
     let text = read_file(file)?;
-    import_text(paths, &text).map_err(|e| ConfigError::Invalid(format!("{}: {e}", file.display())))
+    let keys = import_text(paths, &text)
+        .map_err(|e| ConfigError::Invalid(format!("{}: {e}", file.display())))?;
+    if !paths.take_settings && same_file(file, &paths.settings) {
+        // the home records that this settings file is loaded, so `up` does not refuse it
+        let mut db = vms::open(paths, true)
+            .map_err(from_vms)?
+            .ok_or_else(|| ConfigError::Failed("no state".into()))?;
+        let t = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed(paths))?;
+        t.execute(
+            "INSERT INTO config_moved (file, sha256, at) VALUES (?1, ?2, ?3)",
+            params![paths.settings.to_string_lossy(), sha256(&text), now()],
+        )
+        .map_err(failed(paths))?;
+        t.commit().map_err(failed(paths))?;
+    }
+    Ok(keys)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 /// [`import`] of a text.
@@ -927,13 +949,40 @@ fn sha256(text: &str) -> String {
 /// to do with it.
 pub fn untaken(paths: &Paths) -> Option<String> {
     let file = &paths.settings;
-    (!paths.take_settings && matches!(file.try_exists(), Ok(true))).then(|| {
+    (!paths.take_settings && matches!(file.try_exists(), Ok(true)) && !imported(paths)).then(|| {
         format!(
             "{} is not taken into this home (SEKIMORE_VM_HOME): sekimore-vm config --import {} loads it",
             file.display(),
             file.display()
         )
     })
+}
+
+/// Whether this home records that the settings file, as it is now, was loaded by `config --import`.
+fn imported(paths: &Paths) -> bool {
+    let Ok(text) = std::fs::read_to_string(&paths.settings) else {
+        return false;
+    };
+    let Ok(Some(db)) = vms::open(paths, false) else {
+        return false;
+    };
+    db.query_row(
+        "SELECT 1 FROM config_moved WHERE file = ?1 AND sha256 = ?2",
+        params![paths.settings.to_string_lossy(), sha256(&text)],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+/// What `up` checks, for every client: the settings file of earlier versions is moved in (or
+/// refused), or is named when this home does not take it and has not loaded it, so a ceiling in it
+/// is never dropped without a word. The host config must also read right.
+pub fn check_up(paths: &Paths) -> Result<(), String> {
+    text(paths)?;
+    match untaken(paths) {
+        Some(n) => Err(n),
+        None => Ok(()),
+    }
 }
 
 /// Moves the settings file of earlier versions in, when there is one; see the module's text.

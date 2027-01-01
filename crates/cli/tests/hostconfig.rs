@@ -373,14 +373,32 @@ fn another_home_does_not_take_the_persons_own_file() {
     let (code, out, _) = run(true, &["status"]);
     assert_eq!(code, 0);
     assert!(out.contains(&note), "{out}");
-    // with nothing set in this home, up refuses before it starts anything: the ceiling would be gone
-    run(true, &["config", "vm.cpus", "--unset"]);
-    let (code, out, err) = run(true, &["up"]);
-    assert_eq!((code, out.as_str()), (1, ""), "{err}");
-    assert!(
-        err.contains(&format!("{note}; the host config of this home is empty")),
-        "{err}"
+    // up refuses before it starts any VM, with a key set or not: the ceiling would be gone
+    for unset in [false, true] {
+        if unset {
+            run(true, &["config", "vm.cpus", "--unset"]);
+        }
+        let (code, out, err) = run(true, &["up"]);
+        assert_eq!((code, out.as_str()), (1, ""), "{err}");
+        assert_eq!(err, format!("sekimore-vm: up: {note}\n"));
+    }
+    // once loaded with `config --import`, the file is no longer named
+    assert_eq!(
+        run(true, &["config", "--import", own.to_str().unwrap()]).0,
+        0
     );
+    let (_, out, _) = run(true, &["status"]);
+    assert!(!out.contains(&note), "{out}");
+    assert_eq!(
+        run(true, &["config", "ceiling.deny_domains"]).1,
+        "[\"gist.example\"]\n"
+    );
+    // a changed file is named again
+    std::fs::write(&own, "[ceiling]\ndeny_domains = []\n").unwrap();
+    let (code, _, err) = run(true, &["up"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains(&note), "{err}");
+    std::fs::write(&own, text).unwrap();
     assert!(!h.d.join("u/state/log/daemon.log").exists());
     assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
     assert!(!hostconfig::migrated(&own).exists());

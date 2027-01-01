@@ -1025,6 +1025,9 @@ impl<H: Host> Api for Service<H> {
     }
 
     fn up(&self) -> Result<Status, ApiError> {
+        if let Some(paths) = self.host.paths() {
+            hostconfig::check_up(paths).map_err(ApiError::Failed)?;
+        }
         let ends: Vec<Option<String>>;
         {
             drop(self.claim()?);

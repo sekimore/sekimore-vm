@@ -418,16 +418,9 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
 }
 
 fn up(paths: &Paths, o: &Opts) -> ExitCode {
-    // the host config, which the rules use: moved in from a settings file of before, or refused
-    match sekimore_vm_service::hostconfig::text(paths) {
-        Err(e) => return fail("up", e),
-        // the person's ceiling would be gone without a word
-        Ok(None) => {
-            if let Some(n) = sekimore_vm_service::hostconfig::untaken(paths) {
-                return fail("up", format!("{n}; the host config of this home is empty"));
-            }
-        }
-        Ok(Some(_)) => {}
+    // the daemon refuses the same; asked here too, no daemon is started for it
+    if let Err(e) = sekimore_vm_service::hostconfig::check_up(paths) {
+        return fail("up", e);
     }
     if !daemon::running(paths) {
         if let Err(e) = start_daemon(paths) {
