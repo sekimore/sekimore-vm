@@ -79,12 +79,24 @@ pub fn revoke_page(host: &str) -> String {
     format!("https://{host}/settings/applications")
 }
 
-/// Closes `gw` once the client closes `c`. The watch ends once the client closes, or at the
-/// daemon's next time limit for a read after the flag is set.
-fn watch(mut c: Stream, gw: &Stream) -> Option<(Stream, Arc<AtomicBool>)> {
-    let (end, gw) = (c.try_clone().ok()?, gw.try_clone().ok()?);
-    let over = Arc::new(AtomicBool::new(false));
-    let o = over.clone();
+/// The watch of a client's connection.
+struct Watch {
+    /// The client's connection
+    client: Stream,
+    /// Set when the sign-in is over: the watch ends at the daemon's next time limit for a read
+    over: Arc<AtomicBool>,
+    /// Set by the watch: the client closed the connection
+    gone: Arc<AtomicBool>,
+}
+
+/// Closes `gw` once the client closes `c`.
+fn watch(mut c: Stream, gw: &Stream) -> Option<Watch> {
+    let (client, gw) = (c.try_clone().ok()?, gw.try_clone().ok()?);
+    let (over, gone) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (o, g) = (over.clone(), gone.clone());
     std::thread::spawn(move || {
         let mut b = [0u8; 64];
         loop {
@@ -105,9 +117,10 @@ fn watch(mut c: Stream, gw: &Stream) -> Option<(Stream, Arc<AtomicBool>)> {
                 Err(_) => break,
             }
         }
+        g.store(true, Ordering::SeqCst);
         let _ = gw.shutdown(Shutdown::Both);
     });
-    Some((end, over))
+    Some(Watch { client, over, gone })
 }
 
 impl Secrets {
@@ -208,6 +221,20 @@ impl Secrets {
         let why = self.follow(api, id, &mut lines, &mut tell);
         // the gateway stops asking the forge
         let _ = gw.shutdown(Shutdown::Both);
+        let gone = watched
+            .as_ref()
+            .is_some_and(|w| w.gone.load(Ordering::SeqCst));
+        let why = match why {
+            // not the gateway: the watch closed its request
+            Err(why) if gone => {
+                let more = why.contains(&left(&id.host));
+                Err(match more {
+                    true => format!("the command that asked is gone. {}", left(&id.host)),
+                    false => "the command that asked is gone".into(),
+                })
+            }
+            w => w,
+        };
         let end = match why {
             Ok(()) => "signed in".to_string(),
             Err(why) => {
@@ -218,9 +245,9 @@ impl Secrets {
         };
         (self.log)(&format!("{} for {}: {end}", id.name, id.host));
         // the last line is written: the client reads the end, and the watch ends
-        if let Some((c, over)) = watched {
-            over.store(true, Ordering::Relaxed);
-            let _ = c.shutdown(Shutdown::Write);
+        if let Some(w) = watched {
+            w.over.store(true, Ordering::Relaxed);
+            let _ = w.client.shutdown(Shutdown::Write);
         }
         Ok(())
     }

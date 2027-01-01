@@ -16,7 +16,6 @@ use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::{json, Value};
 
 use sekimore_vm_api::{ErrorBody, LoggedOut, Login, LoginEvent, SecretId, PATH_LOGIN, PATH_LOGOUT};
 use sekimore_vm_approve::review::safe;
@@ -29,6 +28,8 @@ use crate::login::{forge_of, request, GITHUB_CLIENT_ID};
 
 /// How long after the code's end `login` waits for the gateway to say so, before it stops itself.
 const GRACE: Duration = Duration::from_secs(10);
+/// How long before the code's end, as seen here, a failure is taken for its end.
+const EARLY: Duration = Duration::from_secs(5);
 
 /// Why it was stopped: 0 not, a signal's number, or [`BY_STDIN`].
 static WHY: AtomicI32 = AtomicI32::new(0);
@@ -60,16 +61,61 @@ struct Out {
 }
 
 impl Out {
-    fn line(&mut self, v: &Value) -> bool {
+    fn line(&mut self, v: &impl Serialize) -> bool {
+        let Ok(v) = serde_json::to_string(v) else {
+            return false;
+        };
         let mut o = std::io::stdout().lock();
         self.gone = self.gone || writeln!(o, "{v}").and_then(|()| o.flush()).is_err();
         !self.gone
     }
 
-    fn error(&mut self, reason: &str, e: &str) -> ExitCode {
-        self.line(&json!({"step": "error", "reason": reason, "error": e}));
+    fn error(&mut self, reason: &str, error: &str) -> ExitCode {
+        self.line(&Step::Error { reason, error });
         ExitCode::FAILURE
     }
+}
+
+/// A line of `login --json`; `step` comes first.
+#[derive(Serialize)]
+#[serde(tag = "step", rename_all = "lowercase")]
+enum Step<'a> {
+    Code {
+        host: &'a str,
+        user_code: &'a str,
+        verification_uri: &'a str,
+        expires_in: u64,
+        app: Option<&'a str>,
+        client_id: &'a str,
+        scopes: &'a [String],
+    },
+    Done {
+        login: Option<&'a str>,
+        missing_scopes: &'a [String],
+        extra_scopes: &'a [String],
+        note: Option<&'a str>,
+        host: &'a str,
+        kept_in: &'a str,
+        login_note: Option<&'a str>,
+    },
+    Error {
+        reason: &'a str,
+        error: &'a str,
+    },
+    Cancelled {
+        by: &'a str,
+        kept: bool,
+        note: Option<&'a str>,
+    },
+}
+
+/// What the daemon said when it kept the token.
+#[derive(Default)]
+struct Stored {
+    place: String,
+    missing_scopes: Vec<String>,
+    extra_scopes: Vec<String>,
+    note: Option<String>,
 }
 
 enum Ev {
@@ -226,23 +272,30 @@ fn cancelled(out: &mut Out, kept: bool, why: &str) -> ExitCode {
         true => None,
         false => Some(MAYBE_KEPT),
     };
-    out.line(&json!({"step": "cancelled", "by": why, "kept": kept, "note": note}));
+    out.line(&Step::Cancelled {
+        by: why,
+        kept,
+        note,
+    });
     ExitCode::FAILURE
 }
 
 /// The lines of the daemon, into steps. Exactly one last line: done, error or cancelled.
 fn follow(l: &Login, rx: &mpsc::Receiver<Ev>, out: &mut Out) -> ExitCode {
     let host = &l.id.host;
-    let (mut place, mut shown): (Option<String>, bool) = (None, false);
-    let mut stored = json!(null);
+    let (mut stored, mut shown): (Option<Stored>, bool) = (None, false);
     // the code's end, once the page is shown and until the token is kept
     let mut ends: Option<Instant> = None;
-    let done = |out: &mut Out, stored: &Value, login: Option<String>, note: Option<String>| {
-        let mut v = json!({"step": "done", "host": host, "login": login, "login_note": note});
-        if let (Some(m), Some(s)) = (v.as_object_mut(), stored.as_object()) {
-            m.extend(s.clone());
-        }
-        out.line(&v);
+    let done = |out: &mut Out, s: &Stored, login: Option<String>, note: Option<String>| {
+        out.line(&Step::Done {
+            login: login.as_deref(),
+            missing_scopes: &s.missing_scopes,
+            extra_scopes: &s.extra_scopes,
+            note: s.note.as_deref(),
+            host,
+            kept_in: &s.place,
+            login_note: note.as_deref(),
+        });
         ExitCode::SUCCESS
     };
     loop {
@@ -263,10 +316,10 @@ fn follow(l: &Login, rx: &mpsc::Receiver<Ev>, out: &mut Out) -> ExitCode {
             Ev::Line(line) => line,
             Ev::End(e) => {
                 if let Some(why) = by(WHY.load(Ordering::SeqCst)) {
-                    return cancelled(out, place.is_some(), why);
+                    return cancelled(out, stored.is_some(), why);
                 }
-                if place.is_some() {
-                    return done(out, &stored, None, None);
+                if let Some(s) = &stored {
+                    return done(out, s, None, None);
                 }
                 let e = e.map_or("the daemon went away".to_string(), |e| {
                     format!("the daemon: {}", safe(&e))
@@ -293,40 +346,40 @@ fn follow(l: &Login, rx: &mpsc::Receiver<Ev>, out: &mut Out) -> ExitCode {
             } => {
                 shown = true;
                 ends = Some(Instant::now() + Duration::from_secs(expires_secs));
-                out.line(&json!({
-                    "step": "code",
-                    "host": host,
-                    "user_code": code,
-                    "verification_uri": url,
-                    "expires_in": expires_secs,
-                    "app": app(l),
-                    "client_id": l.client_id,
-                    "scopes": l.scopes,
-                }))
+                out.line(&Step::Code {
+                    host,
+                    user_code: &code,
+                    verification_uri: &url,
+                    expires_in: expires_secs,
+                    app: app(l),
+                    client_id: &l.client_id,
+                    scopes: &l.scopes,
+                })
             }
             LoginEvent::Alive => true,
             LoginEvent::Stored {
-                place: p,
+                place,
                 missing_scopes,
                 extra_scopes,
                 note,
             } => {
                 ends = None;
-                stored = json!({
-                    "kept_in": p,
-                    "missing_scopes": missing_scopes,
-                    "extra_scopes": extra_scopes,
-                    "note": note.map(|n| safe(&n)),
+                stored = Some(Stored {
+                    place: safe(&place),
+                    missing_scopes,
+                    extra_scopes,
+                    note: note.map(|n| safe(&n)),
                 });
-                place = Some(p);
                 true
             }
             LoginEvent::Who { login, note } => {
-                let login = login.map(|l| safe(&l));
-                return done(out, &stored, login, note.map(|n| safe(&n)));
+                let s = stored.unwrap_or_default();
+                return done(out, &s, login.map(|l| safe(&l)), note.map(|n| safe(&n)));
             }
             LoginEvent::Failed { why } => {
-                let reason = match ends.is_some_and(|t| Instant::now() >= t) {
+                // the gateway's clock began before the page came here: a little before counts
+                let late = |t: Instant| Instant::now() + EARLY >= t;
+                let reason = match ends.is_some_and(late) {
                     true => "expired",
                     false => "failed",
                 };
@@ -362,7 +415,7 @@ fn logout(paths: &Paths, id: SecretId, out: &mut Out) -> ExitCode {
         gateway: gateway.as_deref(),
         store: store.as_deref(),
     };
-    out.line(&serde_json::to_value(&line).unwrap_or_default());
+    out.line(&line);
     match store {
         Some(_) => ExitCode::FAILURE,
         None => ExitCode::SUCCESS,

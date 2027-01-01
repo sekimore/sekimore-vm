@@ -137,6 +137,9 @@ fn daemon() {
         let (mut c, vm) = (c.unwrap(), vm.clone());
         std::thread::spawn(move || {
             let Ok(r) = read_request(&mut c) else { return };
+            // as the daemon's own: a time limit for reads is not the client's end
+            c.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
             if r.path == PATH_LOGIN {
                 let l: Login = serde_json::from_slice(&r.body).unwrap();
                 let gone = c.try_clone().ok();
@@ -167,10 +170,16 @@ fn gateway(home: &Path) {
                     "/v1/logins" => {
                         std::fs::write(home.join("asked"), &r.body).unwrap();
                         let mode = std::fs::read_to_string(home.join("mode")).unwrap_or_default();
-                        let secs = if mode == "expire" { 1 } else { 900 };
+                        let secs = if mode.starts_with("expire") { 1 } else { 900 };
                         let page = format!("{{\"event\":\"device\",\"url\":\"https://github.com/login/device\",\"code\":\"AB-12\",\"expires_secs\":{secs}}}");
                         writeln!(c, "{head}{page}").unwrap();
                         match mode.as_str() {
+                            // as sekimore-gw does at the code's end
+                            "expire-said" => {
+                                std::thread::sleep(Duration::from_secs(1));
+                                writeln!(c, "{{\"event\":\"failed\",\"why\":\"the code was not typed in time: sign in again\"}}").unwrap();
+                                return;
+                            }
                             "fail" => {
                                 writeln!(c, "{{\"event\":\"failed\",\"why\":\"access_denied: the person said no\"}}").unwrap();
                                 return;
@@ -622,7 +631,7 @@ fn ends(
     (st.code(), rest, err)
 }
 
-const CODE_LINE: &str = "{\"app\":null,\"client_id\":\"test-id\",\"expires_in\":900,\"host\":\"github.com\",\"scopes\":[\"repo\"],\"step\":\"code\",\"user_code\":\"AB-12\",\"verification_uri\":\"https://github.com/login/device\"}";
+const CODE_LINE: &str = "{\"step\":\"code\",\"host\":\"github.com\",\"user_code\":\"AB-12\",\"verification_uri\":\"https://github.com/login/device\",\"expires_in\":900,\"app\":null,\"client_id\":\"test-id\",\"scopes\":[\"repo\"]}";
 
 /// The daemon closes the gateway's request soon after the client stopped.
 fn closed_soon(h: &Home) {
@@ -649,7 +658,7 @@ fn login_json_tells_the_code_and_the_end_in_lines() {
     let (code, rest, err) = ends(c, &rx);
     assert_eq!(
         done,
-        "{\"extra_scopes\":[],\"host\":\"github.com\",\"kept_in\":\"a test\",\"login\":\"octocat\",\"login_note\":null,\"missing_scopes\":[],\"note\":null,\"step\":\"done\"}"
+        "{\"step\":\"done\",\"login\":\"octocat\",\"missing_scopes\":[],\"extra_scopes\":[],\"note\":null,\"host\":\"github.com\",\"kept_in\":\"a test\",\"login_note\":null}"
     );
     assert_eq!((code, rest, err.as_str()), (Some(0), vec![], ""));
     for t in [TOKEN, TOKEN_64] {
@@ -666,7 +675,7 @@ fn login_json_says_a_failure_in_a_line() {
     let (code, rest, err) = ends(c, &rx);
     assert_eq!(
         e,
-        "{\"error\":\"access_denied: the person said no\",\"reason\":\"failed\",\"step\":\"error\"}"
+        "{\"step\":\"error\",\"reason\":\"failed\",\"error\":\"access_denied: the person said no\"}"
     );
     assert_eq!((code, rest, err.as_str()), (Some(1), vec![], ""));
 
@@ -675,7 +684,7 @@ fn login_json_says_a_failure_in_a_line() {
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        "{\"error\":\"no approved rules have a secret work: sekimore-vm login work --host <forge>\",\"reason\":\"failed\",\"step\":\"error\"}\n"
+        "{\"step\":\"error\",\"reason\":\"failed\",\"error\":\"no approved rules have a secret work: sekimore-vm login work --host <forge>\"}\n"
     );
     assert!(o.stderr.is_empty());
     // a usage error is what a version without --json says: usage on stderr, nothing on stdout
@@ -701,7 +710,19 @@ fn login_json_ends_itself_when_the_code_expires() {
     let (code, rest, err) = ends(c, &rx);
     assert_eq!(
         e,
-        "{\"error\":\"the code expired: sekimore-vm login github\",\"reason\":\"expired\",\"step\":\"error\"}"
+        "{\"step\":\"error\",\"reason\":\"expired\",\"error\":\"the code expired: sekimore-vm login github\"}"
+    );
+    assert_eq!((code, rest, err.as_str()), (Some(1), vec![], ""));
+
+    // the gateway says so at the code's end, which began a little earlier there
+    let h = json_home("expire-said", "expire-said");
+    let (c, rx) = json_login(&h);
+    assert_eq!(next(&rx, 30), CODE_LINE.replace("900", "1"));
+    let e = next(&rx, 30);
+    let (code, rest, err) = ends(c, &rx);
+    assert_eq!(
+        e,
+        "{\"step\":\"error\",\"reason\":\"expired\",\"error\":\"the code was not typed in time: sign in again\"}"
     );
     assert_eq!((code, rest, err.as_str()), (Some(1), vec![], ""));
 }
@@ -721,9 +742,18 @@ fn login_json_stops_at_sigterm_and_at_the_end_of_stdin() {
         let (code, rest, err) = ends(c, &rx);
         assert_eq!(
             last,
-            format!("{{\"by\":\"{by}\",\"kept\":false,\"note\":\"a token may still be kept if the page was approved just before: read sekimore-vm status\",\"step\":\"cancelled\"}}")
+            format!("{{\"step\":\"cancelled\",\"by\":\"{by}\",\"kept\":false,\"note\":\"a token may still be kept if the page was approved just before: read sekimore-vm status\"}}")
         );
         assert_eq!((code, rest, err.as_str()), (Some(1), vec![], ""), "{by}");
+        let log = h.0.join("log/daemon.log");
+        until("the daemon's log", || {
+            std::fs::read_to_string(&log).is_ok_and(|t| t.contains("github for github.com"))
+        });
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log.contains("github for github.com: not signed in: the command that asked is gone. An unused token may be left"),
+            "{log}"
+        );
     }
 }
 
@@ -739,7 +769,7 @@ fn logout_json_is_one_line() {
         let o = h.cli(&["logout", "github", "--json"]).output().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&o.stdout),
-            format!("{{\"gateway\":null,\"kept\":{kept},\"revoke_url\":\"https://github.com/settings/applications\",\"store\":null}}\n")
+            format!("{{\"kept\":{kept},\"revoke_url\":\"https://github.com/settings/applications\",\"gateway\":null,\"store\":null}}\n")
         );
         assert_eq!(o.status.code(), Some(0));
         assert!(o.stderr.is_empty());

@@ -451,12 +451,12 @@ on a line for each step to stdout, and nothing else. An error is a line too. The
 from the host config as above; the caller cannot choose them. The token is in no line.
 
 ```
-{"app":"GitHub CLI","client_id":"178c6fc778ccc68e1d6a","expires_in":900,"host":"github.com","scopes":["repo","project","security_events"],"step":"code","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device"}
-{"extra_scopes":[],"host":"github.com","kept_in":"the Keychain","login":"octocat","login_note":null,"missing_scopes":[],"note":null,"step":"done"}
-{"error":"access_denied: ...","reason":"failed","step":"error"}
-{"error":"the code expired: sekimore-vm login github","reason":"expired","step":"error"}
-{"by":"SIGTERM","kept":false,"note":"a token may still be kept if ...","step":"cancelled"}
-{"gateway":null,"kept":true,"revoke_url":"https://github.com/settings/applications","store":null}
+{"step":"code","host":"github.com","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"app":"GitHub CLI","client_id":"178c6fc778ccc68e1d6a","scopes":["repo","project","security_events"]}
+{"step":"done","login":"octocat","missing_scopes":[],"extra_scopes":[],"note":null,"host":"github.com","kept_in":"the Keychain","login_note":null}
+{"step":"error","reason":"failed","error":"..."}
+{"step":"error","reason":"expired","error":"the code was not typed in time: sign in again"}
+{"step":"cancelled","by":"SIGTERM","kept":false,"note":"a token may still be kept if ..."}
+{"kept":true,"revoke_url":"https://github.com/settings/applications","gateway":null,"store":null}
 ```
 
 - `code`: show the page and the code, with `app` and `scopes` to compare the page with. `app` is null for
@@ -468,14 +468,15 @@ from the host config as above; the caller cannot choose them. The token is in no
   the same, so a client can tell them apart.
 - `done`: `login` may be null (kept, but whose it is could not be asked; `login_note` says why). `note`:
   the gateway may still use the earlier token.
-- `error` has a `reason`: `expired` once the code's time is over (`login` stops by itself 10 s after it,
-  if the gateway has not said so), else `failed`.
+- `error` has a `reason`: `expired` for a failure from 5 s before the code's end on (taken from the
+  time, not from the text), and when `login` stops by itself 10 s after the end because the gateway
+  said nothing; else `failed`.
 - **Stopping**: SIGTERM, SIGINT, SIGHUP, Ctrl-C, and the end of stdin stop the sign-in at once, and the
   gateway stops asking the forge. So keep stdin open (a pipe) while it runs; `</dev/null` stops it at
-  the start. On Windows, close stdin. A closed stdout stops it at the next line. The last line is
-  `cancelled`, with `by` (`SIGTERM`, `SIGINT`, `SIGHUP` or `stdin`); `kept` is true if the token was
-  kept before it stopped. If the page was approved just before,
-  a token may be kept all the same: read `sekimore-vm status --json` afterwards.
+  the start. On Windows, close stdin. A closed stdout is noticed only when the next line is written.
+  The last line is `cancelled`, with `by` (`SIGTERM`, `SIGINT`, `SIGHUP` or `stdin`); `kept` is true if
+  the token was kept before it stopped. If the page was approved just before, a token may be kept all
+  the same: read `sekimore-vm status --json` afterwards.
 - Clients ignore fields and steps they do not know.
 
 For administrators:
