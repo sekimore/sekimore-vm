@@ -3,7 +3,8 @@
 //! runs) both call these functions, so both give the same answers.
 //!
 //! ```text
-//! <home>/state.sqlite3   the runtime's state (0600; WAL): table vms, and meta with the next id
+//! <home>/state.sqlite3   the runtime's state (0600; WAL): table vms, and meta with the next id;
+//!                        the host config's tables ([`crate::hostconfig`])
 //! <disks>/z<id>/         a zone VM's disk and boot files, as vm/zone/ is the default one's
 //! ```
 //!
@@ -37,7 +38,7 @@ use crate::sizes;
 const SCHEMA: i64 = 1;
 /// Tables added after the first schema, each made where it is missing (`CREATE TABLE IF NOT
 /// EXISTS`) whenever the file is opened. A later version appends, never changes one.
-const ADDED: [&str; 1] = [crate::saves::TABLE];
+const ADDED: [&str; 2] = [crate::hostconfig::TABLES, crate::saves::TABLE];
 /// Names nobody can create: the gw VM's and the default zone VM's.
 const RESERVED: [&str; 2] = ["gw", DEFAULT_VM];
 /// How long a write waits for another one (another CLI, the daemon) to end.
@@ -107,7 +108,7 @@ pub fn valid_name(n: &str) -> bool {
     crate::folders::valid_name(n)
 }
 
-fn file(paths: &Paths) -> std::path::PathBuf {
+pub(crate) fn file(paths: &Paths) -> std::path::PathBuf {
     paths.home.join("state.sqlite3")
 }
 
@@ -701,7 +702,7 @@ mod tests {
     fn a_newer_schema_is_not_written() {
         let (_d, p) = home();
         create(&p, &named("a")).unwrap();
-        by_hand(&p, "PRAGMA user_version = 2");
+        by_hand(&p, &format!("PRAGMA user_version = {}", SCHEMA + 1));
         assert_eq!(create(&p, &named("b")).unwrap_err().code(), 500);
         assert!(list(&p, VmState::Stopped)
             .unwrap_err()
@@ -746,6 +747,35 @@ mod tests {
         create(&p, &named("b")).unwrap();
         assert_eq!(names(&p), ["zone", "a", "b"]);
         assert_eq!(tables(), (1, 1));
+    }
+
+    /// A file as the version before the host config made it: its VMs are listed, also by a reader,
+    /// and it gets the added tables without a new schema, so that version still reads it.
+    #[test]
+    fn a_file_of_before_gets_the_added_tables_and_keeps_its_schema() {
+        let (_d, p) = home();
+        let f = file(&p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let c = Connection::open(&f).unwrap();
+        c.execute_batch(TABLES).unwrap();
+        c.execute_batch(
+            "INSERT INTO vms (name, id, created) VALUES ('old', 2, 0);
+             UPDATE meta SET value = 3 WHERE key = 'next_id'; PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(c);
+        let names = |l: ZoneVms| l.vms.into_iter().map(|v| v.name).collect::<Vec<_>>();
+        assert_eq!(names(list(&p, VmState::Stopped).unwrap()), ["zone", "old"]);
+        let c = Connection::open(&f).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 1);
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM config", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(create(&p, &named("b")).unwrap().disk.contains("z3"));
     }
 
     /// Several CLIs and the daemon at once: each its own id, none lost.

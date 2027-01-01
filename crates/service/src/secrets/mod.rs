@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
 
+use crate::config::Paths;
 use crate::host::Deadline;
 use crate::http::{ask, roundtrip};
 use crate::runtime::Api;
@@ -67,8 +68,8 @@ pub struct Secrets {
     store: Box<dyn Store>,
     /// What is kept, without the values: nobody is asked to open the key store for a `status`.
     file: Option<PathBuf>,
-    /// The person's settings, which name the upstream proxy.
-    settings: PathBuf,
+    /// The host config, which names the upstream proxy.
+    config: Paths,
     inner: Mutex<Inner>,
     /// The approved names changed.
     changed: Condvar,
@@ -160,15 +161,15 @@ struct Asked {
 
 impl Secrets {
     /// `file`: where to note what is kept, if the store lasts.
-    pub fn new(store: Box<dyn Store>, file: PathBuf, settings: PathBuf) -> Secrets {
+    pub fn new(store: Box<dyn Store>, file: PathBuf, config: Paths) -> Secrets {
         let log = |m: &str| {
             // not eprintln!, which panics when it cannot write
             let _ = writeln!(io::stderr(), "secrets: {m}");
         };
-        Secrets::with_log(store, file, settings, Box::new(log))
+        Secrets::with_log(store, file, config, Box::new(log))
     }
 
-    fn with_log(store: Box<dyn Store>, file: PathBuf, settings: PathBuf, log: Log) -> Secrets {
+    fn with_log(store: Box<dyn Store>, file: PathBuf, config: Paths, log: Log) -> Secrets {
         let file = store.lasts().then_some(file);
         let kept = file.as_ref().map(std::fs::read);
         let kept = match kept {
@@ -181,7 +182,7 @@ impl Secrets {
         Secrets {
             store,
             file,
-            settings,
+            config,
             inner: Mutex::new(Inner {
                 kept,
                 stream: Some("no stream to the gateway yet".into()),

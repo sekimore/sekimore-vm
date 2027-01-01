@@ -1,13 +1,12 @@
-//! The folders of the host that are synced with a zone's: which ones (the person's settings), and
-//! the sync of each while the zone VM runs. `crates/sync` does the work and takes the zone's side
-//! for hostile; here it gets its folder, its own directory and a connection.
+//! The folders of the host that are synced with a zone's: which ones (the host config), and the
+//! sync of each while the zone VM runs. `crates/sync` does the work and takes the zone's side for
+//! hostile; here it gets its folder, its own directory and a connection.
 //!
-//! ```toml
-//! [projects.shop.folders.work]
-//! host = "~/sekimore/shop"
-//! vm = "/work/shop"                    # the zone's folder: /work, the default, or below it
-//! options.exclude = ["logs"]           # names left out besides those that always are
-//! options.history = "5G"               # of replaced and removed files; this is the default
+//! ```text
+//! projects.shop.folders.work.host = "~/sekimore/shop"
+//! projects.shop.folders.work.vm = "/work/shop"           # the zone's folder: /work, or below it
+//! projects.shop.folders.work.options.exclude = ["logs"]  # left out besides those always left out
+//! projects.shop.folders.work.options.history = "5G"      # of replaced and removed files; the default
 //! ```
 
 use std::collections::BTreeMap;
@@ -127,15 +126,12 @@ pub fn valid_name(p: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The folders of a settings file. No file is none.
+/// The folders of the host config. Nothing set is none.
 pub fn settings(paths: &Paths) -> Result<Vec<Folder>, String> {
-    let f = &paths.settings;
-    let text = match std::fs::read_to_string(f) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", f.display())),
-    };
-    parse(&text, paths.user.as_deref()).map_err(|e| format!("{}: {}", f.display(), e.trim_end()))
+    match crate::hostconfig::text(paths)? {
+        Some(t) => parse(&t, paths.user.as_deref()).map_err(|e| e.trim_end().to_owned()),
+        None => Ok(Vec::new()),
+    }
 }
 
 pub fn parse(text: &str, user: Option<&Path>) -> Result<Vec<Folder>, String> {
@@ -210,98 +206,6 @@ pub fn parse(text: &str, user: Option<&Path>) -> Result<Vec<Folder>, String> {
         }
     }
     Ok(out)
-}
-
-/// The settings with the folder's place on the host set, or taken out, and with its place in the
-/// zone set, if one is given. Everything else stays as the person wrote it; where that is not
-/// possible, it is an error.
-pub fn set_places(
-    text: &str,
-    folder: (&str, &str),
-    host: Option<&str>,
-    vm: Option<&str>,
-) -> Result<String, String> {
-    let text = set(text, folder, "host", host)?;
-    match vm {
-        Some(_) => set(&text, folder, "vm", vm),
-        None => Ok(text),
-    }
-}
-
-fn set(
-    text: &str,
-    (project, name): (&str, &str),
-    what: &str,
-    value: Option<&str>,
-) -> Result<String, String> {
-    let by_hand = "this file is not one that can be changed here: edit it";
-    let quoted = |h: &str| match h.contains(['\'', '\n', '\r']) {
-        // a literal string: no escapes in it, so a Windows path stays as it is
-        false => Ok(format!("{what} = '{h}'")),
-        true => Err("a path with a quote or a line break in it".to_owned()),
-    };
-    let head = format!("[projects.{project}.folders.{name}]");
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let is_head = |l: &str| {
-        let l: String = l
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect();
-        l == head
-    };
-    let key = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == what);
-    match lines.iter().position(|l| is_head(l)) {
-        Some(at) => {
-            let end = lines[at + 1..]
-                .iter()
-                .position(|l| l.trim_start().starts_with('['))
-                .map_or(lines.len(), |n| at + 1 + n);
-            let old = (at + 1..end).find(|i| key(&lines[*i]));
-            match (old, value) {
-                (Some(i), Some(h)) => lines[i] = quoted(h)?,
-                (Some(i), None) => drop(lines.remove(i)),
-                (None, Some(h)) => lines.insert(at + 1, quoted(h)?),
-                (None, None) => {}
-            }
-        }
-        None => {
-            if let Some(h) = value {
-                if lines.last().is_some_and(|l| !l.is_empty()) {
-                    lines.push(String::new());
-                }
-                lines.push(head.clone());
-                lines.push(quoted(h)?);
-            }
-        }
-    }
-    let new = lines.join("\n") + "\n";
-    // the change is the one that was meant, and nothing else changed
-    let all = |t: &str| toml::from_str::<toml::Table>(t).map_err(|e| e.to_string());
-    let mut want = if text.trim().is_empty() {
-        toml::Table::new()
-    } else {
-        all(text)?
-    };
-    let mut at = &mut want;
-    if value.is_some() || lines.iter().any(|l| is_head(l)) {
-        for k in ["projects", project, "folders", name] {
-            at = at
-                .entry(k)
-                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-                .as_table_mut()
-                .ok_or(by_hand)?;
-        }
-        match value {
-            Some(h) => at.insert(what.into(), h.into()),
-            None => at.remove(what),
-        };
-    }
-    if all(&new).ok().as_ref() != Some(&want) {
-        return Err(by_hand.into());
-    }
-    Ok(new)
 }
 
 /// Opens a connection to the zone VM's control port.
@@ -758,40 +662,5 @@ mod tests {
         let v = parse(two, Some(&at())).unwrap();
         assert_eq!(v[0].wrong, None);
         assert!(v[1].wrong.as_ref().unwrap().contains("a.work"));
-    }
-
-    #[test]
-    fn setting_a_folder_changes_nothing_else() {
-        let set = |t: &str, h| set_places(t, ("shop", "work"), h, None);
-        let new = set("", Some("/h/shop")).unwrap();
-        assert_eq!(new, "[projects.shop.folders.work]\nhost = '/h/shop'\n");
-        let mine = "# mine\n[ceiling]\ndeny_domains = [\"x\"] # why\n";
-        let new = set(mine, Some("C:\\Users\\u\\shop")).unwrap();
-        assert!(new.starts_with(mine) && new.ends_with("host = 'C:\\Users\\u\\shop'\n"));
-        let t = "[ projects.shop.folders.work ] # here\nvm = '/work'\nhost = \"/old\"\n\n[projects.b]\ntrusted.add = []\n";
-        let new = set(t, Some("/new")).unwrap();
-        assert_eq!(new, t.replace("host = \"/old\"", "host = '/new'"));
-        let off = set(&new, None).unwrap();
-        assert_eq!(off, t.replace("host = \"/old\"\n", ""));
-        assert_eq!(set(mine, None).unwrap(), mine);
-        // written in another way: not guessed at
-        for t in [
-            "[projects.shop]\nfolders.work.host = '/old'\n",
-            "[projects.shop.folders]\nwork = { host = '/old' }\n",
-        ] {
-            assert!(set(t, Some("/new")).unwrap_err().contains("edit it"), "{t}");
-            assert!(set(t, None).is_ok_and(|n| n == *t) || set(t, None).is_err());
-        }
-        assert!(set("", Some("a'b")).is_err());
-
-        let both = |t: &str, h, v| set_places(t, ("shop", "work"), h, v).unwrap();
-        let t = both(mine, Some("/h"), Some("/work/a"));
-        let f = &parse(&t, None).unwrap()[0];
-        assert_eq!((f.vm().as_str(), f.below.as_str()), ("/work/a", "a"));
-        assert!(t.starts_with(mine));
-        // the zone's stays as it is unless one is given
-        let t = both(&t, Some("/other"), None);
-        assert!(t.contains("vm = '/work/a'"), "{t}");
-        assert!(both(&t, Some("/other"), Some("/work")).contains("vm = '/work'\n"));
     }
 }

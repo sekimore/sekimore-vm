@@ -39,17 +39,17 @@ pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
 }
 
 fn configured(paths: &Paths) -> Result<Proxy, String> {
-    paths.check_settings()?;
-    proxy::read(&paths.settings)?.ok_or(format!(
-        "no upstream proxy in {}:\n\n  [proxy]\n  url = \"http://proxy.example:8080\"",
-        safe(&paths.settings.display().to_string())
-    ))
+    proxy::read(paths)?.ok_or_else(|| {
+        "no upstream proxy: sekimore-vm config proxy.url http://proxy.example:8080".into()
+    })
 }
 
 fn password(paths: &Paths) -> Result<(), String> {
     let p = configured(paths)?;
     let Some(user) = &p.user else {
-        return Err("the proxy of your settings has no user, so it gets no password".into());
+        return Err(
+            "the proxy of the host config has no user (proxy.user), so it gets no password".into(),
+        );
     };
     let v = match std::io::stdin().is_terminal() {
         true => {

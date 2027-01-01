@@ -173,10 +173,16 @@ struct Stage {
 }
 
 fn stage_with(store: Box<dyn Store>, file: PathBuf) -> Stage {
-    stage_of(store, file, PathBuf::new())
+    stage_of(store, file, no_config())
 }
 
-fn stage_of(store: Box<dyn Store>, file: PathBuf, settings: PathBuf) -> Stage {
+/// A home that is not there: no host config.
+fn no_config() -> Paths {
+    let home = std::env::temp_dir().join(format!("svm-no-home-{}", std::process::id()));
+    Paths::from_lookup(|k| (k == "SEKIMORE_VM_HOME").then(|| home.clone())).unwrap()
+}
+
+fn stage_of(store: Box<dyn Store>, file: PathBuf, settings: Paths) -> Stage {
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
     let l = log.clone();
     let say = move |m: &str| l.lock().unwrap().push(m.into());
@@ -812,10 +818,9 @@ impl Dir {
         std::fs::create_dir_all(&d).unwrap();
         Dir(d)
     }
-    fn settings(&self, t: &str) -> PathBuf {
-        let f = self.0.join("config.toml");
-        std::fs::write(&f, t).unwrap();
-        f
+    /// Its home, with the host config `t` in place of what was set.
+    fn settings(&self, t: &str) -> Paths {
+        crate::hostconfig::test_home(&self.0, t)
     }
 }
 
@@ -932,7 +937,7 @@ fn what_cannot_be_a_password_is_not_kept() {
     // without a user there is nobody whose it is
     d.settings(&format!("[proxy]\nurl = \"{URL}\"\n"));
     let e = s.s.proxy_password(&*s.gw, password(Some("x")));
-    assert!(e.unwrap_err().contains("no [proxy] with a user"));
+    assert!(e.unwrap_err().contains("no proxy.user"));
 }
 
 #[test]
@@ -967,8 +972,9 @@ fn a_gateway_that_knows_no_proxy_is_fine_only_without_one() {
 #[test]
 fn a_mistake_in_the_settings_is_said_with_its_line_and_not_quoted() {
     let d = Dir::new("proxy-settings");
-    let read = |t: &str| proxy::read(&d.settings(t));
-    assert_eq!(proxy::read(&d.0.join("none")).unwrap(), None);
+    let read = |t: &str| proxy::parse(t);
+    assert_eq!(proxy::read(&no_config()).unwrap(), None);
+    assert_eq!(proxy::read(&d.settings("[ceiling]\n")).unwrap(), None);
     assert_eq!(read("[ceiling]\n").unwrap(), None);
     for (bad, why) in [
         ("url = \"http://me:hunter2@proxy.example:8080\"", "line 2"),
@@ -1021,7 +1027,7 @@ fn the_ca_goes_to_the_gateway_but_never_a_key() {
         ca.display().to_string()
     ));
     let s = stage_of(Box::<Memory>::default(), PathBuf::new(), f);
-    assert!(s.s.tell_proxy(&*s.gw).unwrap_err().contains("[proxy] ca"));
+    assert!(s.s.tell_proxy(&*s.gw).unwrap_err().contains("proxy.ca"));
     std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\n").unwrap();
     s.s.tell_proxy(&*s.gw).unwrap();
     assert_eq!(

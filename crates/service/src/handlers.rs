@@ -2,12 +2,14 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, Status, Wait, PATH_BUNDLES, PATH_DOWN, PATH_FOLDERS, PATH_FOLDER_ANSWER,
-    PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY, PATH_PROXY_PASSWORD, PATH_READY,
-    PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP, PATH_VMS, PATH_WIRES,
+    ErrorBody, SetConfig, Status, Wait, PATH_BUNDLES, PATH_CONFIG, PATH_DOWN, PATH_FOLDERS,
+    PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY,
+    PATH_PROXY_PASSWORD, PATH_READY, PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
+    PATH_VMS, PATH_WIRES,
 };
 use serde::Serialize;
 
+use crate::hostconfig::ConfigError;
 use crate::runtime::{Api, ApiError};
 use crate::vms::VmsError;
 
@@ -49,6 +51,24 @@ fn vms_answer<T: Serialize>(r: Result<T, VmsError>) -> (u16, Vec<u8>) {
     }
 }
 
+fn config_answer<T: Serialize>(r: Result<T, ConfigError>) -> (u16, Vec<u8>) {
+    match r {
+        Ok(v) => json(200, &v),
+        Err(e) => error(e.code(), e.message()),
+    }
+}
+
+fn config_route(api: &dyn Api, method: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    match method {
+        "GET" => config_answer(api.host_config()),
+        "POST" => match serde_json::from_slice::<SetConfig>(body) {
+            Ok(c) => config_answer(api.set_config(&c)),
+            Err(e) => error(400, format!("body: {e}")),
+        },
+        _ => error(405, format!("{method} {PATH_CONFIG}: GET or POST")),
+    }
+}
+
 /// `/v1/vms` and `/v1/vms/{name}`; `None` for another path.
 fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
     if path == PATH_VMS {
@@ -86,6 +106,9 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
     }
     if let Some(r) = vms_route(api, method, path, body) {
         return r;
+    }
+    if path == PATH_CONFIG {
+        return config_route(api, method, body);
     }
     let want = match path {
         PATH_STATUS => "GET",

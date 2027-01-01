@@ -1,23 +1,18 @@
-//! How large the zone VM is, and what of it each container gets: from the person's settings, the
-//! rest from this computer. Applied when the zone VM starts: memory and CPUs to the VMM, the disk by
+//! How large the zone VM is, and what of it each container gets: from the host config, the rest
+//! from this computer. Applied when the zone VM starts: memory and CPUs to the VMM, the disk by
 //! making its file longer (sparse: it takes space on the host only as it is used), and the
 //! containers' part by `image/zone/sizes.sh` in the VM, over the control channel.
 //!
-//! ```toml
-//! [vm]                    # the zone VM
-//! memory = "16G"
-//! cpus = 8
-//! disk = "160G"
-//! work = "50G"            # /work
-//! [vm.sandbox]            # what of that the container gets; also [vm.trusted]
-//! memory = "13G"
-//! cpus = 8
-//! disk = "80G"            # its root, home and nested containers
+//! ```text
+//! sekimore-vm config vm.memory 16G          # the zone VM; also vm.cpus, vm.disk
+//! sekimore-vm config vm.work 50G            # /work
+//! sekimore-vm config vm.sandbox.memory 13G  # what of that the container gets; also vm.trusted.*
+//! sekimore-vm config vm.sandbox.disk 80G    # its root, home and nested containers
 //! ```
 //!
 //! The containers' parts, with a reserve for the VM, never exceed the VM: one container that takes
 //! all of its part leaves the others theirs. Disks grow and never shrink, so only a number in the
-//! settings makes one grow: without one it keeps what it was made with.
+//! host config makes one grow: without one it keeps what it was made with.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -50,7 +45,7 @@ struct Part {
 
 #[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Vm {
+pub(crate) struct Vm {
     memory: Option<String>,
     cpus: Option<u32>,
     disk: Option<String>,
@@ -392,15 +387,18 @@ fn compute(v: &Vm, c: &Computer, have: &Have) -> Result<ZoneSizes, String> {
     })
 }
 
-fn read(settings: &Path) -> Result<Vm, String> {
-    let text = match std::fs::read_to_string(settings) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.to_string()),
-    };
-    toml::from_str::<File>(&text)
+fn read(paths: &Paths) -> Result<Vm, String> {
+    match crate::hostconfig::text(paths)? {
+        Some(t) => parse(&t),
+        None => Ok(Vm::default()),
+    }
+}
+
+/// The `[vm]` of a settings document.
+pub(crate) fn parse(text: &str) -> Result<Vm, String> {
+    toml::from_str::<File>(text)
         .map(|f| f.vm)
-        .map_err(|e| crate::settings::mistake(&text, &e))
+        .map_err(|e| crate::settings::mistake(text, &e))
 }
 
 /// What `sizes.sh` last said the disk has.
@@ -451,10 +449,7 @@ pub fn wanted(paths: &Paths) -> Result<ZoneSizes, String> {
     let mut c =
         crate::sys::computer(&paths.disks).map_err(|e| format!("this computer's size: {e}"))?;
     c.free += crate::sys::allocated_mib(&paths.disk("zone")).unwrap_or(0);
-    paths.check_settings()?;
-    read(&paths.settings)
-        .and_then(|v| compute(&v, &c, &have(paths)))
-        .map_err(|e| format!("{}: {e}", paths.settings.display()))
+    read(paths).and_then(|v| compute(&v, &c, &have(paths)))
 }
 
 /// Whether sizes given for a new zone VM can be had on this computer: as `[vm]` would be checked for
@@ -485,19 +480,18 @@ pub fn check_new(
 
 /// What is to be said of a disk whose record does not tell all. Before `fit_disk`, which changes it.
 pub fn disk_note(paths: &Paths) -> Option<String> {
-    let v = read(&paths.settings).ok()?;
-    odd_disk(&v, &have(paths), &paths.settings)
+    let v = read(paths).ok()?;
+    odd_disk(&v, &have(paths))
 }
 
-fn odd_disk(v: &Vm, have: &Have, settings: &Path) -> Option<String> {
+fn odd_disk(v: &Vm, have: &Have) -> Option<String> {
     if v.disk.is_some() || have.asked.is_some() || have.new || have.disk == 0 {
         return None;
     }
     if have.work == 0 {
         return Some(format!(
-            "nothing is recorded of the zone VM's disk, so it stays at {} and its parts as they are. To make it larger, for good, write into {} under [vm]: disk = \"{}G\"",
+            "nothing is recorded of the zone VM's disk, so it stays at {} and its parts as they are. To make it larger, for good: sekimore-vm config vm.disk {}G",
             gib(have.disk),
-            settings.display(),
             have.disk.div_ceil(GIB) + 40
         ));
     }
@@ -1017,8 +1011,7 @@ mod tests {
 
     #[test]
     fn a_disk_without_a_whole_record_is_said() {
-        let f = Path::new("/c.toml");
-        let say = |t: &str, h: &Have| odd_disk(&vm(t), h, f);
+        let say = |t: &str, h: &Have| odd_disk(&vm(t), h);
         let mut h = Have {
             disk: 20 * GIB,
             new: true,
@@ -1028,7 +1021,8 @@ mod tests {
         h.new = false;
         let n = say("", &h).unwrap();
         assert!(
-            n.contains("stays at 20 GiB") && n.ends_with("into /c.toml under [vm]: disk = \"60G\""),
+            n.contains("stays at 20 GiB")
+                && n.ends_with("for good: sekimore-vm config vm.disk 60G"),
             "{n}"
         );
         assert_eq!(say("[vm]\ndisk = \"100G\"\n", &h), None);
@@ -1106,9 +1100,10 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// The daemon's own look, whatever the command line checked before.
+    /// The daemon's own look, whatever the command line checked before: a settings file of before
+    /// that cannot be moved in starts nothing; moved in, its sizes count.
     #[test]
-    fn the_daemon_starts_nothing_without_the_file_it_was_named() {
+    fn the_daemon_starts_nothing_with_a_settings_file_it_cannot_take() {
         let d = std::env::temp_dir().join(format!("sekivm-named-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("c.toml");
@@ -1118,10 +1113,12 @@ mod tests {
             _ => None,
         })
         .unwrap();
+        std::fs::write(&f, "[vm]\ncpus = 1\nmemory = 3\n").unwrap();
         let e = wanted(&paths).unwrap_err();
-        assert!(e.contains("c.toml is not there"), "{e}");
+        assert!(e.contains("c.toml: line 3: vm.memory: a size"), "{e}");
         std::fs::write(&f, "[vm]\ncpus = 1\nmemory = \"3G\"\n").unwrap();
         assert_eq!(wanted(&paths).unwrap().cpus, 1);
+        assert!(!f.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

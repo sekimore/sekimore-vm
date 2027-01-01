@@ -1093,7 +1093,7 @@ fn a_sync_that_hangs_leaves_the_secrets_and_down_alone() {
     let secrets = Arc::new(Secrets::new(
         memory,
         d.join("state/secrets.json"),
-        d.join("config.toml"),
+        crate::hostconfig::test_home(&d.join("config"), ""),
     ));
     let one = sekimore_vm_api::ApprovedSecret {
         zone: "sandbox".into(),

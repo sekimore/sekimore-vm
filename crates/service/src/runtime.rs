@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sekimore_vm_api::{
-    Bundles, CreateVm, DaemonInfo, Destroyed, FolderAnswer, GatewayAnswer, GatewayCall,
-    GatewayKeys, Resumed, Saved, Status, Up, VmState, VmStatus, Wait, ZoneFiles, ZoneSizes, ZoneVm,
-    ZoneVms, DEFAULT_VM,
+    Bundles, ConfigChange, CreateVm, DaemonInfo, Destroyed, FolderAnswer, GatewayAnswer,
+    GatewayCall, GatewayKeys, HostConfig, Resumed, Saved, SetConfig, Status, Up, VmState, VmStatus,
+    Wait, ZoneFiles, ZoneSizes, ZoneVm, ZoneVms, DEFAULT_VM,
 };
 use sekimore_vm_cable::Stats;
 use sekimore_vm_vmm::boot::{is_newer, Boot};
@@ -27,6 +27,7 @@ use sekimore_vm_vmm::{Verified, VmSpec};
 use crate::config::{VMS, WIRES};
 use crate::folders::Folders;
 use crate::host::{Host, Proc, Relay};
+use crate::hostconfig::{self, ConfigError};
 use crate::relay;
 use crate::saves;
 use crate::secrets::Secrets;
@@ -134,6 +135,14 @@ pub trait Api: Send + Sync {
     /// Deletes a zone VM that does not run ([`crate::vms::destroy`]).
     fn destroy_vm(&self, _name: &str) -> Result<Destroyed, VmsError> {
         Err(VmsError::Failed("zone VMs: not supported".into()))
+    }
+    /// Every key of the host config ([`crate::hostconfig::list`]).
+    fn host_config(&self) -> Result<HostConfig, ConfigError> {
+        Err(ConfigError::Failed("host config: not supported".into()))
+    }
+    /// Sets or unsets a key of the host config ([`crate::hostconfig::set`]).
+    fn set_config(&self, _c: &SetConfig) -> Result<ConfigChange, ConfigError> {
+        Err(ConfigError::Failed("host config: not supported".into()))
     }
 }
 
@@ -894,6 +903,7 @@ impl<H: Host> Service<H> {
         {
             notes.push(n);
         }
+        notes.extend(self.host.paths().and_then(hostconfig::untaken));
         (sizes, notes)
     }
 
@@ -1247,6 +1257,23 @@ impl<H: Host> Api for Service<H> {
             .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
         // none but the default one runs yet, and that one is not deleted
         vms::destroy(paths, name)
+    }
+    fn host_config(&self) -> Result<HostConfig, ConfigError> {
+        let paths = self
+            .host
+            .paths()
+            .ok_or_else(|| ConfigError::Failed("no home folder".into()))?;
+        hostconfig::list(paths)
+    }
+    fn set_config(&self, c: &SetConfig) -> Result<ConfigChange, ConfigError> {
+        let paths = self
+            .host
+            .paths()
+            .ok_or_else(|| ConfigError::Failed("no home folder".into()))?;
+        match &c.value {
+            Some(v) => hostconfig::set(paths, &c.key, v.clone()),
+            None => hostconfig::unset(paths, &c.key),
+        }
     }
     fn status(&self) -> Status {
         let (mut vms, relays): (Vec<VmStatus>, Vec<Option<Stats>>) = {

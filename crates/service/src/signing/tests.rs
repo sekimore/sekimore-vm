@@ -101,17 +101,16 @@ impl Agent {
 
 type Lines = Arc<Mutex<Vec<String>>>;
 
-/// A settings file with `text`.
-fn file(text: &str) -> PathBuf {
+/// A home whose host config is `text`.
+fn file(text: &str) -> Paths {
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let p = std::env::temp_dir().join(format!("svm-signing-{}-{n}.toml", std::process::id()));
-    std::fs::write(&p, text).unwrap();
-    p
+    let p = std::env::temp_dir().join(format!("svm-signing-{}-{n}", std::process::id()));
+    crate::hostconfig::test_home(&p, text)
 }
 
 /// One that names the key of these tests.
-fn keyed() -> PathBuf {
+fn keyed() -> Paths {
     file(&section(Fingerprint::of(&key())))
 }
 
@@ -128,7 +127,7 @@ fn signer(agent: Option<PathBuf>, answer: Duration) -> (Signer, Lines) {
     });
     let agent = super::Agent::new(agent);
     let settings = Settings {
-        file: Some(keyed()),
+        config: Some(keyed()),
         no_log: false,
     };
     let s = Signer::new(settings, agent, answer, log);
@@ -741,36 +740,44 @@ fn a_stream_that_breaks_at_once_is_tried_less_and_less() {
 fn the_key_is_the_one_the_settings_have_now() {
     let a = Agent::honest();
     let mut signer = a.signer(ANSWER);
-    let f = signer.settings.file.clone().unwrap();
+    let f = signer.settings.config.clone().unwrap();
+    let set = |t: &str| crate::hostconfig::import_text(&f, t).unwrap();
     assert!(signer.answer(&sign(1)).is_ok());
-    std::fs::write(&f, section(Fingerprint::of(b"another"))).unwrap();
+    set(&section(Fingerprint::of(b"another")));
     assert!(signer.answer(&sign(2)).is_err());
-    std::fs::write(&f, "[ceiling]\ndeny_domains = []\n").unwrap();
+    set("[ceiling]\ndeny_domains = []\n");
     assert_eq!(signer.answer(&sign(3)).unwrap_err(), "off in the settings");
-    std::fs::remove_file(&f).unwrap();
+    set("");
     assert_eq!(signer.answer(&sign(3)).unwrap_err(), "off in the settings");
     assert_eq!(a.seen(), 1);
-    std::fs::write(&f, section(Fingerprint::of(&key()))).unwrap();
+    set(&section(Fingerprint::of(&key())));
     assert!(signer.answer(&sign(4)).is_ok());
 }
 
+/// A key that is not one is refused when it is written, with its line; one changed by hand past
+/// that check turns signing off and is named.
 #[test]
-fn a_mistake_in_the_settings_is_off_and_said_with_its_line() {
+fn a_mistake_in_the_settings_is_off_and_said_with_its_key() {
     let k = Fingerprint::of(&key());
+    let p = file("");
     for bad in [
         "\n[git_signing]\nkey = \"SHA256:x\"\n".into(),
         "\n[git_signing]\nkey = 1\n".into(),
         format!("\n[git_signing]\nkye = \"{k}\"\n"),
         format!("\n[git_signing]\nkey = \"{k}\n"),
     ] {
-        let f = file(&bad);
-        let s = Signing::new(f.clone(), None).status();
-        let why = s.why.unwrap();
-        assert!(!s.on && why.contains("line 3"), "{bad}: {why}");
-        assert!(why.starts_with(&f.display().to_string()), "{why}");
+        let e = crate::hostconfig::import_text(&p, &bad).unwrap_err();
+        assert!(e.message().contains("line 3"), "{bad}: {e}");
     }
-    let s = Signing::new(file("\n[git_signing]\n"), None).status();
-    assert!(!s.on && s.why.unwrap().contains("line 2"));
+    let c = rusqlite::Connection::open(p.home.join("state.sqlite3")).unwrap();
+    c.execute(
+        "INSERT INTO config (key, value, changed) VALUES ('git_signing.key', '\"SHA256:x\"', 0)",
+        [],
+    )
+    .unwrap();
+    let s = Signing::new(p, None).status();
+    let why = s.why.unwrap();
+    assert!(!s.on && why.contains("git_signing.key"), "{why}");
 }
 
 #[test]
@@ -780,6 +787,6 @@ fn without_a_log_there_is_no_signing() {
     let st = s.status();
     assert!(!st.on && st.why.unwrap().contains("no log"));
     // and nothing to say to who does not use it
-    s.settings.file = Some(file(""));
+    s.settings.config = Some(file(""));
     assert_eq!(s.status(), sekimore_vm_api::Signing::default());
 }

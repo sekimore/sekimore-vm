@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use sekimore_vm_api::{ErrorBody, LoggedOut, Login, LoginEvent, SecretId, PATH_LOGIN, PATH_LOGOUT};
 use sekimore_vm_approve::review::safe;
-use sekimore_vm_approve::settings::{self, Settings};
+use sekimore_vm_approve::settings::Settings;
 use sekimore_vm_approve::store::Store;
 use sekimore_vm_service::config::Paths;
 use sekimore_vm_service::secrets;
@@ -100,7 +100,7 @@ fn request(id: SecretId, s: &Settings) -> Result<Login, String> {
         None if id.host == "github.com" => GITHUB_CLIENT_ID.into(),
         None => {
             return Err(format!(
-                "{0} needs an OAuth app of its own. An administrator of {0} registers one there with the device flow switched on, and gives you its client ID. It goes into your settings:\n\n  [forges.\"{0}\"]\n  oauth_client_id = \"...\"",
+                "{0} needs an OAuth app of its own. An administrator of {0} registers one there with the device flow switched on, and gives you its client ID. It goes into the host config:\n\n  sekimore-vm config 'forges.\"{0}\".oauth_client_id' <client ID>",
                 id.host
             ))
         }
@@ -131,7 +131,7 @@ fn terms(l: &Login) -> String {
 }
 
 fn login(paths: &Paths, id: SecretId) -> Result<(), String> {
-    let l = request(id, &settings::load(&paths.settings)?)?;
+    let l = request(id, &crate::approve::host_settings(paths)?)?;
     let text = |e: std::io::Error| e.to_string();
     let mut s = sock::Stream::connect(paths.api_socket())
         .map_err(|_| "no daemon runs: sekimore-vm up".to_string())?;
@@ -277,15 +277,7 @@ mod tests {
     }
 
     fn settings(text: &str) -> Settings {
-        let f = std::env::temp_dir().join(format!(
-            "svl-{}-{:?}.toml",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::write(&f, text).unwrap();
-        let s = settings::load(&f).unwrap();
-        std::fs::remove_file(&f).unwrap();
-        s
+        sekimore_vm_approve::settings::from_text(Some(text)).unwrap()
     }
 
     #[test]
@@ -302,7 +294,7 @@ mod tests {
             "{e}"
         );
         assert!(
-            e.contains("[forges.\"ghes.example\"]\n  oauth_client_id"),
+            e.contains("sekimore-vm config 'forges.\"ghes.example\".oauth_client_id' <client ID>"),
             "{e}"
         );
         let own = settings(

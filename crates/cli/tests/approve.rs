@@ -352,11 +352,21 @@ impl Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"));
         c.args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env_remove("SEKIMORE_VM_CONFIG")
-            .env("XDG_CONFIG_HOME", &self.dir)
+            .env(
+                "SEKIMORE_VM_CONFIG",
+                self.dir.join("sekimore-vm/config.toml"),
+            )
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(Stdio::null());
         c
+    }
+
+    /// The host config `t` in place of what was set, as the evaluation kits set it.
+    fn settings(&self, t: &str) {
+        let f = self.dir.join("import.toml");
+        std::fs::write(&f, t).unwrap();
+        let (code, out, err) = self.run(&["config", "--import", f.to_str().unwrap()]);
+        assert_eq!(code, 0, "{out}{err}");
     }
 
     /// The exit code, stdout and stderr.
@@ -397,8 +407,10 @@ impl Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
             .args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env_remove("SEKIMORE_VM_CONFIG")
-            .env("XDG_CONFIG_HOME", &self.dir)
+            .env(
+                "SEKIMORE_VM_CONFIG",
+                self.dir.join("sekimore-vm/config.toml"),
+            )
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(end.try_clone().unwrap())
             .stdout(end.try_clone().unwrap())
@@ -485,7 +497,7 @@ fn without_a_terminal_it_shows_the_changes_and_changes_nothing() {
         "opens:\n  both zones  allow_domains  pypi.org  (line 3)\n  trusted     trusted.add    deploy.example  (line 5)\n",
         "cut off by your ceiling:\n  both zones  allow_domains gist.example: stays closed, by .example\n",
         "not supported yet, has no effect:\n  name\n",
-        "config.toml is not there\n",
+        "no ceiling in the host config\n",
     ] {
         assert!(out.contains(want), "{want}\n--\n{out}");
     }
@@ -932,29 +944,38 @@ fn the_approved_copy_is_compared_with_the_keys_it_was_approved_with() {
     assert_eq!(w.applied[2]["caller_keys"], json!([]));
 }
 
-/// Named and not there: neither the ceiling nor the sizes in it are left out unseen.
+/// A settings file of before with a line that is not right: neither the ceiling nor the sizes in it
+/// are left out unseen. Nothing is moved in, the file stays, the line is named.
 #[test]
-fn settings_that_are_named_and_gone_are_refused() {
+fn a_settings_file_that_cannot_be_moved_in_is_refused() {
     let h = Host::new("named");
     h.approve();
     let applied = h.applied();
-    for args in [&["up"][..], &["approve", "shop", "--file", &h.file()]] {
-        let o = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
-            .args(args)
-            .env("SEKIMORE_VM_HOME", &h.dir)
-            .env("SEKIMORE_VM_CONFIG", h.dir.join("gone.toml"))
-            .env_remove("SEKIMORE_VM_APPROVALS")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert_eq!(o.status.code(), Some(1), "{err}");
+    let f = h.dir.join("sekimore-vm/config.toml");
+    let text = "[ceiling]\ndeny_domains = [\"gist.example\"]\n\n[vm]\nmemry = \"8G\"\n";
+    std::fs::write(&f, text).unwrap();
+    for args in [
+        &["up"][..],
+        &["approve", "shop", "--file", &h.file()],
+        &["config", "--list"],
+    ] {
+        let (code, out, err) = h.run(args);
+        assert_eq!(code, 1, "{args:?}: {out}{err}");
         assert!(
-            err.contains("gone.toml is not there, and SEKIMORE_VM_CONFIG names it"),
+            err.contains("config.toml: line 5: vm.memry: no such key; nothing was moved in"),
             "{err}"
         );
     }
     assert_eq!(h.applied(), applied);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+    // put right, the next command moves it in
+    std::fs::write(&f, text.replace("memry", "memory")).unwrap();
+    let (code, out, err) = h.run(&["config", "ceiling.deny_domains"]);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "[\"gist.example\"]\n", "")
+    );
+    assert!(!f.exists() && h.dir.join("sekimore-vm/config.toml.migrated").exists());
 }
 
 /// A wire that is late keeps no zone closed: the rules are in force before the wait.
@@ -1175,10 +1196,9 @@ fn a_host_in_the_persons_own_network_is_asked_for_by_name_and_shown_after() {
 #[test]
 fn a_ceiling_on_private_addresses_that_went_away_closes() {
     let h = Host::new("private-ceiling");
-    let f = h.dir.join("sekimore-vm/config.toml");
-    std::fs::write(&f, "[ceiling]\ndeny_private = true\n").unwrap();
+    h.settings("[ceiling]\ndeny_private = true\n");
     h.approve();
-    std::fs::write(&f, "[ceiling]\n").unwrap();
+    h.settings("[ceiling]\n");
     let (code, out, err) = h.run(&["up"]);
     assert_eq!(code, 1, "{out}{err}");
     assert!(err.contains("up: closed both zones: "), "{err}");
@@ -1190,22 +1210,19 @@ fn a_ceiling_on_private_addresses_that_went_away_closes() {
 #[test]
 fn a_ceiling_that_went_away_opens_nothing_silently() {
     let h = Host::new("ceiling");
-    let f = h.dir.join("sekimore-vm/config.toml");
-    std::fs::write(
-        &f,
+    h.settings(
         "[ceiling]\ndeny_domains = [\"gist.example\"]\n[projects.shop]\ntrusted.remove = [\"pypi.org\"]\n",
-    )
-    .unwrap();
+    );
     h.approve();
     let (code, out, _) = h.run(&["up"]);
     assert_eq!(code, 0);
     assert!(
-        out.contains(&format!("rules  ceiling: 1 entries of {}\n", f.display())),
+        out.contains("rules  ceiling: 1 entries of the host config\n"),
         "{out}"
     );
     assert_eq!(h.applied(), 4);
     // the gateway runs on with what it got: a new entry next to the lost one must count, too
-    std::fs::write(&f, "[ceiling]\ndeny_domains = [\".shop.example\"]\n").unwrap();
+    h.settings("[ceiling]\ndeny_domains = [\".shop.example\"]\n");
     let (_, out, _) = h.run(&["status"]);
     assert!(
         out.contains("in force\n") && out.contains("no longer keep gist.example"),
@@ -1259,14 +1276,11 @@ fn a_ceiling_that_went_away_opens_nothing_silently() {
     );
     h.world.lock().unwrap().old_daemon = false;
 
-    std::fs::remove_file(&f).unwrap();
+    h.settings("");
     let (code, out, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(
-        out.contains(&format!(
-            "rules  no ceiling: {} is not there\n",
-            f.display()
-        )),
+        out.contains("rules  no ceiling in the host config\n"),
         "{out}"
     );
     assert!(
@@ -1355,8 +1369,7 @@ fn a_key_that_comes_or_changes_after_the_approval_is_told() {
     let h = Host::new("signing");
     let settings = |k: &str| {
         let t = format!("[git_signing]\nkey = \"{k}\"\n");
-        std::fs::create_dir_all(h.dir.join("sekimore-vm")).unwrap();
-        std::fs::write(h.dir.join("sekimore-vm/config.toml"), t).unwrap();
+        h.settings(&t);
     };
     let gateway_takes = |k| h.world.lock().unwrap().signing = Some(k);
     let status = || h.run(&["status"]).1;
@@ -1458,7 +1471,7 @@ fn up_says_that_the_daemon_was_not_told_of_the_secrets_and_that_signing_is_on() 
     );
     // nor does the gateway say whether the key is on
     let t = format!("[git_signing]\nkey = \"{A}\"\n");
-    std::fs::write(h.dir.join("sekimore-vm/config.toml"), t).unwrap();
+    h.settings(&t);
     h.world.lock().unwrap().silent_after = Some(8);
     let out = up();
     assert!(
@@ -1529,7 +1542,7 @@ const PROXY: &str = "[proxy]\nurl = \"http://proxy.example:8080\"\nuser = \"gate
 
 fn with_proxy(name: &str) -> Host {
     let h = Host::new(name);
-    std::fs::write(h.dir.join("sekimore-vm/config.toml"), PROXY).unwrap();
+    h.settings(PROXY);
     h.world.lock().unwrap().proxy = json!({"url": "http://proxy.example:8080", "user": "gateway"});
     h
 }
@@ -1579,7 +1592,7 @@ fn the_gateway_knows_the_way_out_before_it_has_rules() {
     h.world.lock().unwrap().proxy = Value::Null;
     let (_, out, _) = h.run(&["status"]);
     assert!(out.contains("proxy  http://other.example:8080  not in your settings, and the gateway has it until the next up\n"), "{out}");
-    std::fs::write(h.dir.join("sekimore-vm/config.toml"), "").unwrap();
+    h.settings("");
     let (code, out, err) = h.run(&["up"]);
     assert_eq!(code, 0, "{err}");
     assert!(!out.contains("proxy  "), "{out}");
@@ -1629,7 +1642,7 @@ fn without_a_proxy_a_start_tells_that_there_is_none_and_older_daemons_do() {
     let (code, _, err) = h.run(&["up"]);
     assert_eq!(code, 0, "{err}");
     // a proxy it knows nothing of
-    std::fs::write(h.dir.join("sekimore-vm/config.toml"), PROXY).unwrap();
+    h.settings(PROXY);
     let (code, _, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(
@@ -1648,7 +1661,7 @@ fn a_wildcard_with_a_proxy_says_what_it_can_open() {
     h.world.lock().unwrap().check["changes"]["added"][0]["entry"] = "*.pypi.org".into();
     let (_, out, _) = h.run(&args);
     assert!(out.contains(note), "{out}");
-    std::fs::write(h.dir.join("sekimore-vm/config.toml"), "").unwrap();
+    h.settings("");
     let (_, out, _) = h.run(&args);
     assert!(!out.contains(note), "{out}");
 }
@@ -1907,11 +1920,7 @@ fn status_marks_what_changes_besides_hosts_and_reads_the_persons_ceiling() {
     let h = Host::new("versions-marks");
     let forge = "name: shop\nallow_domains: [github.com, api.github.com]\nforges: [{host: github.com, repos: [{name: o/r}]}]\n";
     std::fs::write(h.file(), forge).unwrap();
-    std::fs::write(
-        h.dir.join("sekimore-vm/config.toml"),
-        "[ceiling]\ndeny_domains = [\"api.github.com\"]\n",
-    )
-    .unwrap();
+    h.settings("[ceiling]\ndeny_domains = [\"api.github.com\"]\n");
     h.approve();
     // the forge goes: under this ceiling github.com was closed with it, and opens
     let plain = "name: shop\nallow_domains: [github.com, api.github.com]\ngit_signing: true\n";

@@ -1,6 +1,7 @@
-//! The person's own part of the rules, from the settings file on the host (`config.toml`): the
-//! ceiling, and what a project's trusted zone gets or loses on this computer only. It needs no
-//! approval. The gateway judges the content; here it only changes its format.
+//! The person's own part of the rules, from the host config (`sekimore-vm config`, which the runtime
+//! gives as one TOML document): the ceiling, and what a project's trusted zone gets or loses on this
+//! computer only. It needs no approval. The gateway judges the content; here it only changes its
+//! format.
 //!
 //! ```toml
 //! [ceiling]
@@ -23,9 +24,6 @@
 //! ```
 //!
 //! What else is in it is passed over here: `[projects.<name>.folders]`.
-
-use std::io;
-use std::path::Path;
 
 use sekimore_gw_signing::Fingerprint;
 use serde::{Deserialize, Serialize};
@@ -146,18 +144,16 @@ pub struct Settings {
     pub signing_key: Option<String>,
     /// All goes out through an upstream proxy.
     pub proxy: bool,
-    /// There is a file.
+    /// Something is set.
     pub there: bool,
 }
 
 impl Settings {
     /// The ceiling and the key for signatures in a few words; that there is no ceiling is said, too.
-    pub fn describe(&self, file: &Path) -> String {
-        let f = crate::review::safe(&file.display().to_string());
-        let mut s = match (self.ceiling.len(), self.there) {
-            (0, true) => format!("no ceiling in {f}"),
-            (0, false) => format!("no ceiling: {f} is not there"),
-            (n, _) => format!("ceiling: {n} entries of {f}"),
+    pub fn describe(&self) -> String {
+        let mut s = match self.ceiling.len() {
+            0 => "no ceiling in the host config".to_owned(),
+            n => format!("ceiling: {n} entries of the host config"),
         };
         if let Some(k) = &self.signing_key {
             s += &format!("; git_signing: key {k}");
@@ -176,15 +172,10 @@ impl Settings {
     }
 }
 
-/// No file is no settings; a file with a mistake is an error, so a ceiling is never left out
-/// unseen.
-pub fn load(file: &Path) -> Result<Settings, String> {
-    let (text, there) = match std::fs::read_to_string(file) {
-        Ok(t) => (t, true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), false),
-        Err(e) => return Err(format!("{}: {e}", file.display())),
-    };
-    parse(&text, there).map_err(|e| format!("{}: {}", file.display(), e.trim_end()))
+/// The host config as the runtime gives it; `None`, nothing set, is no settings. A mistake is an
+/// error, so a ceiling is never left out unseen.
+pub fn from_text(text: Option<&str>) -> Result<Settings, String> {
+    parse(text.unwrap_or_default(), text.is_some()).map_err(|e| e.trim_end().to_owned())
 }
 
 fn parse(text: &str, there: bool) -> Result<Settings, String> {
@@ -313,13 +304,10 @@ mod tests {
     }
 
     #[test]
-    fn no_file_is_no_settings() {
-        let f = Path::new("/nonexistent/config.toml");
-        let s = load(f).unwrap();
-        assert_eq!(
-            s.describe(f),
-            "no ceiling: /nonexistent/config.toml is not there"
-        );
+    fn nothing_set_is_no_settings() {
+        let s = from_text(None).unwrap();
+        assert_eq!(s.describe(), "no ceiling in the host config");
+        assert!(!s.there);
         let v: serde_json::Value = serde_json::from_slice(&s.document).unwrap();
         assert_eq!(v["ceiling"]["deny_domains"], serde_json::json!([]));
     }

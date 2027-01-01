@@ -99,7 +99,7 @@ pub const NOT_YET: [(&str, &str); 16] = [
     ("allow_ips", "these addresses stay closed"),
     (
         "block_domains",
-        "NOT enforced: put them in [ceiling] deny_domains of your settings",
+        "NOT enforced: put them in the host config: sekimore-vm config ceiling.deny_domains",
     ),
     ("block_ips", "NOT enforced"),
     ("database_path", ""),
