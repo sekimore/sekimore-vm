@@ -54,30 +54,38 @@ if [ -n "$_won" ]; then
 fi
 
 # --- VMs of this shell's own, as the spike's kit started vfkit (no daemon, no guard) -------------
-# suspend.diag.process: the pinned vfkit with nothing but EFI, then a copy signed as the spike's was
-# (ad hoc, vfkit's own vf.entitlements, no hardened runtime), then the pinned one with one kind of
-# the zone VM's devices each. Which of them saves says where "permission denied" comes from.
+# suspend.diag.process: each VM boots the kit's Debian image (an APFS clone of it) under EFI, as the
+# spike's did: an EFI VM with no disk to boot stops at once, and vfkit with it. First the pinned
+# vfkit alone; only when that one runs (REST /vm/state says Running) the rest: a copy signed as the
+# spike's was (ad hoc, vfkit's own vf.entitlements, no hardened runtime), and the pinned one with
+# one more kind of the zone VM's devices each. Which of them saves says where "permission denied"
+# comes from; a VM that does not run says why (its exit code and the last lines of its log).
 _md=$DISKS/$_dg; mkdir -p "$_md"; chmod 700 "$_md"
 _state() { curl -sS -m 5 --unix-socket "$1" http://vfkit/vm/state 2>&1 | tr -d '\r\n' | cut -c1-120; }
+_n=0
 _try() { # label vfkit [device args...] -> one "label: result" line
   _tl=$1 _tb=$2; shift 2
-  _td=$_md/$_tl; mkdir -p "$_td"; chmod 700 "$_td"
-  "$_tb" --cpus 1 --memory 512 --bootloader "efi,variable-store=$_td/efi-vars,create" \
-    --restful-uri "unix://$_td/rest.sock" "$@" > "$_td/vfkit.log" 2>&1 3> >(cat > /dev/null) &
+  _n=$((_n + 1)); _td=$_md/t$_n; mkdir -p "$_td"; chmod 700 "$_td"
+  "$_tb" --log-level debug --cpus 2 --memory 1024 --bootloader "efi,variable-store=$_td/efi-vars,create" \
+    --device "virtio-blk,path=$_md/disk.raw" --restful-uri "unix://$_td/rest.sock" "$@" \
+    > "$_td/vfkit.log" 2>&1 3> >(cat > /dev/null) &
   _tp=$!
   _st=
-  for _i in $(seq 40); do
+  for _i in $(seq 60); do
     kill -0 "$_tp" 2>/dev/null || break
     [ -S "$_td/rest.sock" ] && _st=$(_state "$_td/rest.sock") && case $_st in *Running*) break ;; esac
     sleep 1
   done
   if ! kill -0 "$_tp" 2>/dev/null; then
-    _res="vfkit exited before the save: $(grep -a -i -E 'error|fatal|fail' "$_td/vfkit.log" | tail -n 2 | cut -c1-200 | oneline)"
+    wait "$_tp"; _rc=$?
+    _res="did not run: vfkit exit $_rc; its log: $(grep -a -v '^$' "$_td/vfkit.log" | tail -n 5 | cut -c1-220 | oneline)"
+  elif [[ $_st != *Running* ]]; then
+    _res="did not run: no Running in 60 s (state ${_st:-none}); its log: $(tail -n 3 "$_td/vfkit.log" | cut -c1-220 | oneline)"
   else
-    sleep 2
+    sleep 5
     _a=$(curl -sS -m 120 --unix-socket "$_td/rest.sock" -X POST -H 'Content-Type: application/json' \
       -d "{\"path\": \"$_td/state.vzvmsave\"}" -w ' (http %{http_code})' http://vfkit/vm/save 2>&1 | tr -d '\r' | cut -c1-200)
-    case $_a in *pauseMs*) _res="SAVED $(ls -ln "$_td/state.vzvmsave" 2>/dev/null | awk '{print $5}') bytes" ;; *) _res="state ${_st:-none}: ${_a:-no answer}" ;; esac
+    case $_a in *pauseMs*) _res="SAVED $(ls -ln "$_td/state.vzvmsave" 2>/dev/null | awk '{print $5}') bytes" ;; *) _res="ran, not saved: ${_a:-no answer}" ;; esac
   fi
   kill "$_tp" 2>/dev/null; wait "$_tp" 2>/dev/null
   rm -f "$_td/state.vzvmsave" "$_td/efi-vars" "$_td/rest.sock" "$_td/vfkit.log"
@@ -116,17 +124,21 @@ _adhoc=$_md/vfkit-adhoc
 cp "$VFKIT" "$_adhoc" && _cs=$(codesign --force -s - --entitlements "$_ent" "$_adhoc" 2>&1 | oneline)
 _adsig=$(codesign -dv "$_adhoc" 2>&1 | grep -E 'flags=' | oneline)
 _ents=$(grep -o 'com\.apple\.[a-z.-]*' "$_ent" | oneline)
-_res=$(
-  _try pinned "$VFKIT"
-  _try adhoc "$_adhoc"
-  dd if=/dev/zero of="$_md/blk.raw" bs=1m count=64 2>/dev/null
-  _try pinned+blk "$VFKIT" --device "virtio-blk,path=$_md/blk.raw"
-  _try pinned+serial-file "$VFKIT" --device "virtio-serial,logFilePath=$_md/serial.log"
-  _try pinned+serial-pipe "$VFKIT" --device "virtio-serial,logFilePath=/dev/fd/3"
-  _try pinned+vsock "$VFKIT" --device "virtio-vsock,port=1025,socketURL=$_md/v.sock,connect" --device "virtio-vsock,port=1024,socketURL=$_md/v.sock_1024,listen"
-  _try pinned+net-nat "$VFKIT" --device "virtio-net,nat,mac=02:5e:c0:00:00:7f"
-  _try adhoc+serial-pipe "$_adhoc" --device "virtio-serial,logFilePath=/dev/fd/3"
-)
+cp -c "$BASE" "$_md/disk.raw" 2>/dev/null || cp "$BASE" "$_md/disk.raw"
+_res=$(_try pinned "$VFKIT")
+case $_res in
+  *'did not run'*) _res="$_res; the rest not tried: the pinned vfkit did not run here" ;;
+  *)
+    _res=$(
+      echo "$_res"
+      _try adhoc "$_adhoc"
+      _try pinned+serial-file "$VFKIT" --device "virtio-serial,logFilePath=$_md/serial.log"
+      _try pinned+serial-pipe "$VFKIT" --device "virtio-serial,logFilePath=/dev/fd/3"
+      _try pinned+vsock "$VFKIT" --device "virtio-vsock,port=1025,socketURL=$_md/v.sock,connect" --device "virtio-vsock,port=1024,socketURL=$_md/v.sock_1024,listen"
+      _try pinned+net-nat "$VFKIT" --device "virtio-net,nat,mac=02:5e:c0:00:00:7f"
+      _try adhoc+serial-pipe "$_adhoc" --device "virtio-serial,logFilePath=/dev/fd/3"
+    ) ;;
+esac
 row suspend.diag.process INFO "$(echo "$_res" | tr -d '\r' | tr '\n' ';' | sed 's/;$//; s/;/; /g'); the copy: $_adsig, entitlements $_ents from $_entfrom${_cs:+ ($_cs)}"
-rm -f "$_md/blk.raw" "$_md/serial.log" "$_md/src.tar.gz" "$_adhoc" "$_ent" "$_md/v.sock" "$_md/v.sock_1024"
+rm -f "$_md/disk.raw" "$_md/serial.log" "$_md/src.tar.gz" "$_adhoc" "$_ent" "$_md/v.sock" "$_md/v.sock_1024"
 rmdir "$_md" 2>/dev/null
