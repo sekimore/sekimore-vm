@@ -120,6 +120,11 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// The gw VM's clock, which may be behind the host's.
+fn gw_now() -> u64 {
+    now() - 30
+}
+
 /// One credential of the gateway's rules for a zone.
 #[derive(Clone)]
 struct Rule {
@@ -145,7 +150,7 @@ const PLACEHOLDERS_AWS: &str = r#"{"access_key_id": "ASIAPLACEHOLDER01", "secret
 impl Gw {
     fn row(&self, zone: &str, name: &str, r: &Rule) -> Value {
         let v = self.values.get(&(zone.into(), name.into()));
-        let t = now();
+        let t = gw_now();
         let state = match v {
             None => "missing",
             Some((_, e)) if t >= *e => "expired",
@@ -252,7 +257,7 @@ impl Gw {
             );
         }
         let e = o["expires_unix"].as_u64().unwrap_or(0);
-        if e <= now() || e > now() + 7 * 24 * 3600 {
+        if e <= gw_now() || e > gw_now() + 7 * 24 * 3600 {
             return err(
                 422,
                 "expires_unix: after now and at most 604800 seconds ahead",
@@ -639,6 +644,18 @@ fn a_typed_value_goes_to_the_gateway_is_given_again_after_a_restart_and_is_in_no
         2,
         "not given after the clear"
     );
+
+    // without --expires: as long as the gateway takes, by its clock, which is behind
+    let o = h.run(&["credentials", "set", "anthropic"], &format!("{VALUE}\n"));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let e = h.gw().puts("anthropic")[2]["expires_unix"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        e <= gw_now() + 7 * 24 * 3600 && e + 3600 > now() + 7 * 24 * 3600,
+        "{e}"
+    );
+    seen.push(("the second set".into(), [o.stdout, o.stderr].concat()));
 
     files(&h.0, &mut seen);
     let log = seen

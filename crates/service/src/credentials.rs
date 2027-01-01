@@ -39,6 +39,8 @@ pub mod aws;
 
 /// The longest the gateway keeps a value: 7 days.
 pub const MAX_LIFETIME: u64 = 7 * 24 * 3600;
+/// What is sent at most: the gateway counts from its own clock, which may be behind this one.
+const SENT_MAX: u64 = MAX_LIFETIME - 600;
 /// The longest typed value.
 pub const VALUE_MAX: usize = 8192;
 /// For the gw VM to take a connection, and for a short request from its start to its answer.
@@ -148,6 +150,13 @@ pub fn is_name(n: &str) -> bool {
         && n.starts_with(|c: char| c.is_ascii_lowercase())
         && n.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A region of AWS, or a header's name as the rules keep it (lower case).
+fn is_word(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
 }
 
 fn is_host(h: &str) -> bool {
@@ -303,7 +312,7 @@ impl Credentials {
                     && (1..=8).contains(&c.hosts.len())
                     && c.hosts.iter().all(|h| is_host(h))
                     && c.hosts.windows(2).all(|w| w[0] < w[1])
-                    && c.region.iter().chain(&c.header).all(|s| is_host(s))
+                    && c.region.iter().chain(&c.header).all(|s| is_word(s))
             });
         if !ok {
             return Err("not credentials of rules".into());
@@ -387,7 +396,7 @@ impl Credentials {
             }
         };
         let now_value = secret.map(|t| {
-            let ends = until.min(now + MAX_LIFETIME);
+            let ends = until.min(now + SENT_MAX);
             (Secret::Token(t), ends)
         });
         {
@@ -551,9 +560,14 @@ impl Credentials {
             drop(g);
             self.round(&**api);
             let g = self.lock();
+            // a zone that does not run yet, as while rules are put in force: soon again
+            let wait = match g.gateway.is_some() {
+                true => self.timing.round.min(Duration::from_secs(5)),
+                false => self.timing.round,
+            };
             let _ = self
                 .changed
-                .wait_timeout(g, self.timing.round)
+                .wait_timeout(g, wait)
                 .unwrap_or_else(PoisonError::into_inner);
         }
     }
@@ -624,7 +638,7 @@ impl Credentials {
             }
             match got {
                 Ok(k) => {
-                    let ends = k.expires_unix.min(h.until).min(now + MAX_LIFETIME);
+                    let ends = k.expires_unix.min(h.until).min(now + SENT_MAX);
                     h.now = Some((Secret::Aws(k), ends));
                     h.why = None;
                     h.read = Some((Instant::now(), false));

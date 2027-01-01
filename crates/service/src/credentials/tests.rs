@@ -210,4 +210,8 @@ fn what_is_not_of_rules_is_refused() {
         assert!(c.approve(a.clone()).is_err(), "{a:?}");
     }
     assert!(c.approve(approved()).is_ok());
+    // a header's name as the gateway takes it
+    let mut a = approved();
+    a.credentials[1].header = Some("x_api-key2".into());
+    assert!(c.approve(a).is_ok());
 }
