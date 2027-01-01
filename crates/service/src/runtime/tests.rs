@@ -1887,6 +1887,22 @@ fn a_restore_whose_vmm_does_not_start_leaves_no_state() {
     assert_eq!(saves::read(&paths, "zone").unwrap(), None);
 }
 
+/// vz's "permission denied" comes with what to look at.
+#[test]
+fn a_save_refused_as_permission_denied_says_what_to_look_at() {
+    let (_d, f) = with_home(|w| {
+        w.save_error = Some("vfkit did not save the VM: save: failed to save with error \u{201c}permission denied\u{201d}".into())
+    });
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let e = svc.suspend("zone").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("logged in at the Mac with the login keychain unlocked")),
+        "{e:?}"
+    );
+    svc.down().unwrap();
+}
+
 #[test]
 fn a_save_that_fails_leaves_everything_running() {
     let (_d, f) = with_home(|w| w.save_error = Some("vfkit did not save the VM: no room".into()));

@@ -45,6 +45,18 @@ const READY_LIMIT: Duration = Duration::from_secs(120);
 /// The script's last look at each container comes on top.
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// What to look at when vz refuses a save as "permission denied": a Mac with nobody logged in at
+/// it and the login keychain locked (a CI runner) refused every save, a person's Mac saved (PR
+/// #216); whether the macOS version counts too is not known.
+fn save_hint(e: &str) -> &'static str {
+    if e.contains("permission denied") {
+        ". macOS saves a VM only for a user logged in at the Mac with the login keychain unlocked, \
+         as far as is known"
+    } else {
+        ""
+    }
+}
+
 /// For a restored zone VM to answer; one that does not is booted from its disk.
 const RESTORE_LIMIT: Duration = Duration::from_secs(120);
 
@@ -722,7 +734,11 @@ impl<H: Host> Service<H> {
                 if paused {
                     // it does not run on: down ends its VMM, up boots it again
                     v.state = VmState::Failed;
-                    v.error = Some(format!("{}: it was not saved: {e}", v.name));
+                    v.error = Some(format!(
+                        "{}: it was not saved: {e}{}",
+                        v.name,
+                        save_hint(&e.to_string())
+                    ));
                 } else {
                     v.state = VmState::Running;
                 }
@@ -731,7 +747,10 @@ impl<H: Host> Service<H> {
             if !paused {
                 self.start_folders();
             }
-            return Err(failed(format!("the zone VM was not saved: {e}")));
+            return Err(failed(format!(
+                "the zone VM was not saved: {e}{}",
+                save_hint(&e.to_string())
+            )));
         }
         // the VMM stops the saved VM and exits
         let end = Instant::now() + self.timing.poweroff;
