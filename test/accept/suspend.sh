@@ -29,6 +29,10 @@ _v=$?
 _why=; [ $_c = 0 ] || _why="; vfkit: $(grep -a -i -E 'save|permission|error' "$VMHOME/log/zone-vfkit.err" 2>/dev/null | tail -n 4 | cut -c1-300 | oneline); folder: $(ls -lende "$_saved" 2>&1 | oneline)"
 row suspend.save "$(verdict_of $_v)" "suspend exit $_c: $(echo "$_r" | grep -E '^(gw|zone) |^sekimore-vm: ' | oneline); vz can save it: ${_can:-no line in zone-vfkit.err}; status: $_line (JSON $_zs); state file mode ${_mode}, folder ${_dmode}; under gw/saved: ${_gws:-nothing}; $_d; VM processes left: ${_vz:-none}; sandbox's marked process before: pid $_p0$_why"
 
+# a failed save: what it depends on (suspend-diag.sh)
+# shellcheck source=SCRIPTDIR/suspend-diag.sh
+[ $_c = 0 ] || . "$HERE/suspend-diag.sh"
+
 # --- resume.restore: the same boot, the same process in sandbox, the clock set, the state used once -----
 sleep 5
 _r=$(svm up); _c=$?
