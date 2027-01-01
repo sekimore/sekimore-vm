@@ -15,7 +15,7 @@
 #
 # <out>: gw/disk.raw.zst, gw/boot/{vmlinuz,initrd.img,boot.json}, zone/disk.raw.zst, licences.tsv,
 # files.json (per file: sha256, size, data_size), keys.txt (names of key files left, for review),
-# provision-<vm>.log, inventory-<vm>.tsv.
+# provision-<vm>.log, inventory-<vm>.tsv, go-modules.tsv (the Go modules of Compose and buildx).
 # shellcheck disable=SC2016,SC2034,SC2154,SC2024 # guest commands expand in the guest; STAGE_* and QEMU_* are set and read by eval; keys.txt is written as this user
 set -euo pipefail
 
@@ -197,6 +197,17 @@ while :; do
     _e=$(push_file "$PROV/$vm.sock" "$HERE/inventory.sh" /opt/sekivm/inventory.sh 0755)
     [ -z "$_e" ] || die "$vm inventory: $_e"
     prov_ex "$vm" "bash /opt/sekivm/inventory.sh $vm" 600 > "$OUT/inventory-$vm.tsv" || die "$vm inventory: $(tail -n 3 "$OUT/inventory-$vm.tsv")"
+    # Compose and buildx, as they are in the app layer: their Go modules, whose sources and licence
+    # texts sources.py takes
+    if [ "$vm" = zone ]; then
+      : > "$OUT/go-modules.tsv"
+      for p in docker-compose docker-buildx; do
+        "$PY" "$CTL" "$PROV/zone.sock" 120 "cat /opt/sekimore/libexec/plugins/$p" > "$WORK/$p" 2> "$R/$p.err" || die "$p out of the zone VM: $(tail_of "$R/$p.err")"
+        "$GO" version -m "$WORK/$p" | "$PY" "$HERE/files.py" gomods "$p" >> "$OUT/go-modules.tsv" || die "go version -m $p"
+      done
+      # a row each in the licence list; the texts are in the source artifact (go-licences/)
+      cut -f2,3 "$OUT/go-modules.tsv" | sort -u | awk -F'\t' '{ printf "layer\t%s\t%s\t%s\t%s\tNOASSERTION\t\n", $1, $2, $1, $2 }' > "$OUT/inventory-go.tsv"
+    fi
     prov_ex "$vm" 'rm -rf /opt/sekivm/inventory.sh; systemctl poweroff' 10 > /dev/null || true
     DONE="$DONE $vm"
   done

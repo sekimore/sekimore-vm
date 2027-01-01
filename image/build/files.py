@@ -6,6 +6,8 @@
   files.py json < lines           those lines as files.json: {path: {sha256, size, data_size}}
   files.py licences < rows        inventory.sh's rows, sorted and without repeats, with a header
                                   and the parts that are not Debian packages: licences.tsv
+  files.py gomods <program> < out   the modules of `go version -m <program>`: program, module,
+                                  version, h1 sum (the module actually used where one is replaced)
 """
 import hashlib
 import json
@@ -64,6 +66,27 @@ def licences():
         print("\t".join(r))
 
 
+def gomods(program):
+    rows = []
+    for line in sys.stdin:
+        f = line.strip().split("\t")
+        if f[0] == "mod" and len(f) == 4:
+            rows.append(f[1:])
+        elif f[0] == "dep" and len(f) == 4:
+            rows.append(f[1:])
+        elif f[0] == "=>":
+            # the module a `dep` line without a sum is replaced by
+            if len(f) != 4:
+                sys.exit("files.py: %s: a module replaced by a folder: %r" % (program, line))
+            rows.append(f[1:])
+        elif f[0] == "dep" and len(f) != 3:
+            sys.exit("files.py: %s: not a dep line: %r" % (program, line))
+    if not rows:
+        sys.exit("files.py: %s: no modules (not a Go program?)" % program)
+    for r in rows:
+        print("\t".join([program] + r))
+
+
 def main(argv):
     if len(argv) == 4 and argv[1] == "record":
         record(argv[2], argv[3])
@@ -71,6 +94,8 @@ def main(argv):
         to_json()
     elif len(argv) == 2 and argv[1] == "licences":
         licences()
+    elif len(argv) == 3 and argv[1] == "gomods":
+        gomods(argv[2])
     else:
         sys.exit(__doc__)
 
