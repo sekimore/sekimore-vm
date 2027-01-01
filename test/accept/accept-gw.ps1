@@ -21,6 +21,9 @@ param(
   [string]$Firmware = '',
   [int]$ProvisionTimeout = 2400,
   [switch]$Reprovision,
+  # fetched: the images third_party/vm-images/pin.json pins, taken by sekimore-vm fetch (Issue #240);
+  # built here while it pins none for Windows x64. built: always built here
+  [ValidateSet('fetched', 'built')][string]$Images = 'fetched',
   # for a runner, where nobody works in the zones: a finished zone disk whose recipe has changed is redone
   [switch]$RedoChanged,
   [switch]$FetchOpenVmm,
@@ -231,6 +234,24 @@ try {
   Row 'gw.config' $(if ($macsOk) { 'PASS' } else { 'FAIL' }) "sekimore-vm gw-config: one tenant per wire; every wire MAC of both VMs' seeds is in it (gateway.yml in the results)"
   $PinEnv = "COMMIT=$($GwPin.commit)`nTARBALL_URL=$($GwPin.tarball_url)`nTARBALL_SHA256=$($GwPin.tarball_sha256)`n"
 
+  # --- which images: fetched by digest (Issue #240), or built here -------------------------------
+  $Fetched = ''
+  if ($Images -eq 'fetched') {
+    $vmPin = [IO.File]::ReadAllText((Join-Path $Repo 'third_party\vm-images\pin.json')) | ConvertFrom-Json
+    $mine = @($vmPin.targets | Where-Object { $_.target -eq 'x86_64-windows' })
+    # images made from other image inputs than this checkout's would not test them: built then
+    $inputs = @('image', 'spike/vz-wiring/guest', 'crates/cable', 'crates/guest-agent', 'crates/proto', 'crates/sync', 'Cargo.toml', 'Cargo.lock', 'third_party/sekimore-gw')
+    if ($mine.Count -eq 1) {
+      & git -C $Repo diff --quiet $vmPin.made_from -- @inputs 2>$null
+      $same = $LASTEXITCODE
+      if ($same -eq 0) {
+        $Fetched = $mine[0].manifest
+        Row 'images.way' 'INFO' "fetched: the pinned images $Fetched (third_party/vm-images/pin.json); -Images built to build them here"
+      } elseif ($same -eq 1) { Row 'images.way' 'INFO' "built here: the image inputs changed since the pinned images were made ($($vmPin.made_from))" }
+      else { Row 'images.way' 'INFO' "built here: cannot compare the image inputs with $($vmPin.made_from), which the pinned images were made from" }
+    } else { Row 'images.way' 'INFO' 'built here: third_party/vm-images/pin.json pins no images for x86_64-windows yet' }
+  } else { Row 'images.way' 'INFO' 'built here (-Images built)' }
+
   # --- the runtime's environment -----------------------------------------------------------------
   $env:SEKIMORE_VM_HOME = $VmHome
   $env:SEKIMORE_VM_DISKS = $Disks
@@ -254,6 +275,7 @@ try {
     if ($vm.Name -eq 'gw') { $recipe += " $(Sha256-Hex $Utf8.GetBytes($GwYml)) $($GwPin.commit) $($GwPin.tarball_sha256) $(Sha256-Hex (Lf-Bytes (Join-Path $Repo 'image\gw\boot.sh')))" }
     if ($vm.Name -eq 'zone') { $recipe += " disk $($vm.Disk) $(Sync-Hash)" }
     $recipe += " $(Agent-Hash)"
+    if ($Fetched) { $recipe = "fetched $Fetched" }
     $vm.Recipe = $recipe
     $was = if (Test-Path "$d\recipe.txt") { ([IO.File]::ReadAllText("$d\recipe.txt")).Trim() } else { '' }
     if ($vm.Name -eq 'zone' -and -not $Reprovision -and -not $RedoChanged) { Keep-Zone $d $recipe }
@@ -262,14 +284,30 @@ try {
       Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$d\boot"
       # its sizes are decided at the first start; without this mark a disk keeps what it has
       if ($vm.Name -eq 'zone') { [IO.File]::WriteAllText("$d\sizes.json", "{`"new`": true, `"disk_mib`": $([int]($vm.Disk.TrimEnd('G')) * 1024)}", $Utf8) }
-      $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, $base, "$d\disk.raw")
-      if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
-      $c = Native $Tool @('seed', '-out', "$d\seed.iso", '-vm', $vm.Name, '-mtu', "$WireMtu", '-bin', $GuestBin, '-wires', $vm.Wires)
-      if ($c.Code -ne 0) { Die "seed for $($vm.Name): $($c.Out)" }
+      if (-not $Fetched) {
+        $c = Native $Tool @('sparsecopy', '-size', $vm.Disk, $base, "$d\disk.raw")
+        if ($c.Code -ne 0) { Die "sparse copy for $($vm.Name): $($c.Out)" }
+        $c = Native $Tool @('seed', '-out', "$d\seed.iso", '-vm', $vm.Name, '-mtu', "$WireMtu", '-bin', $GuestBin, '-wires', $vm.Wires)
+        if ($c.Code -ne 0) { Die "seed for $($vm.Name): $($c.Out)" }
+      }
       $todo += $vm
     } else { Row "$($vm.Name).provision" 'INFO' "reused the provisioned disk (same recipe); -Reprovision to redo" }
   }
-  if ($todo.Count -gt 0) {
+  # fetched: sekimore-vm places the pinned images where the disks are missing
+  if ($todo.Count -gt 0 -and $Fetched) {
+    $t = Get-Date
+    $f = Svm @('fetch', '-v')
+    [IO.File]::WriteAllText((Join-Path $ResDir 'fetch.txt'), $f.Out, $Utf8)
+    $last = @($f.Out -split "`r?`n" | Where-Object { $_ })[-1]
+    if ($f.Code -ne 0) { Row 'images.fetch' 'FAIL' $last; Die 'sekimore-vm fetch failed (fetch.txt in the results)' }
+    Row 'images.fetch' 'PASS' "$([int]((Get-Date) - $t).TotalSeconds)s: $last"
+    foreach ($vm in $todo) {
+      $d = Join-Path $Disks $vm.Name
+      [IO.File]::WriteAllText("$d\recipe.txt", $vm.Recipe, $Utf8)
+      [IO.File]::WriteAllText("$d\provisioned.ok", "fetched $Fetched", $Utf8)
+    }
+  }
+  if ($todo.Count -gt 0 -and -not $Fetched) {
     Note "provisioning boot: $(($todo | ForEach-Object { $_.Name }) -join ', ') (up to ${ProvisionTimeout}s)"
     # Both VMs at the same time. The first failure ends the other VM too: the run cannot go on with
     # one, and a VM left behind would hold its disk against the next run.
@@ -411,6 +449,11 @@ try {
   # a run that was stopped inside rows-rules.ps1 leaves its rules approved, and the gateway waiting for
   # them instead of the image's own
   if (Test-Path (Join-Path $VmHome 'approvals')) { $null = Svm @('approve', '--withdraw') }
+  # fetched images have no names allowed: the kit's gateway.yml becomes the image's own rules
+  if ($Fetched) {
+    $e = Push-Bytes $gs ($Utf8.GetBytes($GwYml)) '/opt/sekivm/image/gateway.yml' '0644'
+    if ($e) { Die "the kit's gateway.yml into the gw VM: $e" }
+  }
   $own = Gw 'own-rules' 60
   if ($own -notmatch '^ok') { Die "the gw VM did not get the image's own rules back: $own" }
   Note "the image's own rules: $own"
