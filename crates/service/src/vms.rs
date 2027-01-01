@@ -16,7 +16,8 @@
 //! Writes are transactions (`BEGIN IMMEDIATE`), so CLIs and the daemon may write at once. The table
 //! refuses what would give two names one disk (`UNIQUE`, `CHECK`), and every read checks the rows
 //! once more: the file is the person's, and a hand can change it past its checks. Later state (a
-//! rename's record, a suspended VM's mark) goes into the same file, as new tables and columns;
+//! rename's record, a suspended VM's mark: [`crate::saves`]) goes into the same file, as new tables
+//! and columns;
 //! the queries name their columns, so a column added by a later version does not disturb.
 
 use std::fs;
@@ -37,7 +38,7 @@ use crate::sizes;
 const SCHEMA: i64 = 1;
 /// Tables added after the first schema, each made where it is missing (`CREATE TABLE IF NOT
 /// EXISTS`) whenever the file is opened. A later version appends, never changes one.
-const ADDED: [&str; 1] = [crate::hostconfig::TABLES];
+const ADDED: [&str; 2] = [crate::hostconfig::TABLES, crate::saves::TABLE];
 /// Names nobody can create: the gw VM's and the default zone VM's.
 const RESERVED: [&str; 2] = ["gw", DEFAULT_VM];
 /// How long a write waits for another one (another CLI, the daemon) to end.
@@ -816,6 +817,40 @@ mod tests {
             .query_row("SELECT count(*) FROM vms", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// The file of a version before the saved states: it gets the table and keeps the schema, so
+    /// that version still reads it.
+    #[test]
+    fn a_table_added_later_keeps_the_schema() {
+        let (_d, p) = home();
+        create(&p, &named("a")).unwrap();
+        by_hand(&p, "DROP TABLE saves");
+        let names = |p: &Paths| {
+            let l = list(p, VmState::Stopped).unwrap();
+            l.vms.into_iter().map(|v| v.name).collect::<Vec<_>>()
+        };
+        let tables = || {
+            let c = Connection::open(file(&p)).unwrap();
+            let v: i64 = c
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            let n: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'saves'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (v, n)
+        };
+        assert_eq!(tables(), (1, 0));
+        assert_eq!(names(&p), ["zone", "a"]);
+        assert_eq!(crate::saves::read(&p, "zone").unwrap(), None);
+        assert_eq!(tables(), (1, 1));
+        create(&p, &named("b")).unwrap();
+        assert_eq!(names(&p), ["zone", "a", "b"]);
+        assert_eq!(tables(), (1, 1));
     }
 
     /// A file as the version before the host config made it: its VMs are listed, also by a reader,

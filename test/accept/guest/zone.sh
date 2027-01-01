@@ -51,6 +51,10 @@
 #                                       <the kernel's lines about it>", and what the console takes
 #   zone.sh kernel-crit <word> [<own>]  a kernel line with <word>, at the level "critical"; <own> written to
 #                                       hvc0 by a program. Prints the consoles that the kernel prints on
+#   zone.sh mark <tag>                  in sandbox, a process that runs until it is ended (a transient
+#                                       unit): "pid <its pid>"
+#   zone.sh marked <tag>                its pid now: "pid <n>", or "pid 0" when it does not run
+#   zone.sh unmark <tag>                ends it
 #   zone.sh diag                        for the notes when the containers do not run (many lines)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -276,6 +280,16 @@ while True: b.append(b"x" * (16 << 20))' </dev/null > "/run/sekivm-full-$c" 2>&1
     c=$(ct "$2"); w=$(wire_of "$c")
     # shellcheck disable=SC2016 # expanded in the container
     echo "fwd-pid=$(systemctl show -p MainPID --value "sekivm-fwd@$w.service") connects=$(sed -n 's/.*connects=\([0-9]*\).*/\1/p' "/run/sekivm/fwd-$w.state" 2>/dev/null) state=$(cut -d' ' -f1 "/run/sekivm/fwd-$w.state" 2>/dev/null | one) eth0=[$(incus exec "$c" -- sh -c 'cd /sys/class/net/eth0 && cat ifindex address mtu; ip -4 -o addr show dev eth0 | awk "{ print \$4 }"; ip -4 route show default' 2>&1 | one)]"
+    ;;
+  mark)
+    incus exec sandbox -- systemd-run --quiet --collect --unit="sekivm-mark-$2" sleep 2147483647 </dev/null >/dev/null 2>&1
+    echo "pid $(incus exec sandbox -- systemctl show -p MainPID --value "sekivm-mark-$2" </dev/null 2>&1 | one)"
+    ;;
+  marked)
+    echo "pid $(incus exec sandbox -- systemctl show -p MainPID --value "sekivm-mark-$2" </dev/null 2>&1 | one)"
+    ;;
+  unmark)
+    incus exec sandbox -- systemctl stop "sekivm-mark-$2" </dev/null >/dev/null 2>&1; echo ok
     ;;
   diag)
     systemctl status --no-pager -n 20 srv-work.mount sekivm-zones.service incus.service sekivm-fwd@a.service sekivm-fwd@b.service 2>&1 | cut -c1-240 | tail -n 90

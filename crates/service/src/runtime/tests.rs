@@ -21,6 +21,8 @@ struct ProcState {
     note: Option<String>,
     /// The VMM has ended, its worker has not.
     ending: bool,
+    /// Why a save is refused.
+    save_error: Option<String>,
 }
 
 struct FakeProc {
@@ -61,6 +63,16 @@ impl sekimore_vm_vmm::VmProcess for FakeProc {
     }
     fn note(&self) -> Option<String> {
         self.st.lock().unwrap().note.clone()
+    }
+    /// As vfkit's: the state in a file, then the VMM exits.
+    fn save(&mut self, path: &std::path::Path) -> io::Result<()> {
+        let mut s = self.st.lock().unwrap();
+        if let Some(e) = &s.save_error {
+            return Err(io::Error::other(e.clone()));
+        }
+        std::fs::write(path, format!("saved:{}", self.pid))?;
+        s.exited = Some(0);
+        Ok(())
     }
 }
 
@@ -137,6 +149,12 @@ struct World {
     /// what the agent in the zone VM was handed, and what it answers
     handed: Vec<Set>,
     refuses: Option<&'static str>,
+    /// what a save of the zone VM answers
+    save_error: Option<String>,
+    /// a restore of the zone VM fails: its VMM exits at once
+    restore_fails: bool,
+    /// the VMM to restore the zone VM does not start
+    restore_start_fails: bool,
     /// Named zone VMs (runtime/named_tests.rs).
     named: named_tests::NamedWorld,
 }
@@ -192,6 +210,7 @@ impl Fake {
         let mut w = self.w();
         let st = Arc::new(StdMutex::new(ProcState {
             exits_on_quit: w.quit_works,
+            save_error: w.save_error.clone(),
             ..Default::default()
         }));
         if w.crash_on_boot.as_deref() == Some(name) {
@@ -235,9 +254,29 @@ impl Host for Fake {
             api: format!("{vm}-vmm.sock").into(),
             console: format!("{vm}.log").into(),
             console_sock: format!("{vm}-com1.sock").into(),
+            machine_id: (vm == "zone").then(|| "zone-machine-id".into()),
+            restore: None,
         }
     }
     fn start_vm(&self, _: &Verified, spec: &VmSpec, _: Option<Direct>) -> Result<Proc, String> {
+        if let Some(r) = &spec.restore {
+            // taken away before the restore: no saved state is left to be used twice
+            let content = std::fs::read_to_string(r).unwrap();
+            assert!(content.starts_with("saved:"), "{content}");
+            let paths = self.1.as_ref().unwrap();
+            assert_eq!(saves::read(paths, "zone").unwrap(), None);
+            assert!(spec.machine_id.is_some());
+            self.w().calls.push(format!("restore {}", spec.name));
+            if self.w().restore_start_fails {
+                return Err("vfkit: no such file".into());
+            }
+            if self.w().restore_fails {
+                let p = self.add_proc(&spec.name);
+                self.proc(&spec.name).lock().unwrap().exited = Some(1);
+                return Ok(p);
+            }
+            return Ok(self.add_proc(&spec.name));
+        }
         self.w().calls.push(format!("start {}", spec.name));
         if spec.mem != "2G" {
             let l = format!("with {} {}", spec.mem, spec.cpus);
@@ -1788,4 +1827,331 @@ fn a_note_says_which_containers_may_have_the_gateways_files() {
     std::fs::remove_file(&disk).unwrap();
     crate::bundle::note_given(&disk, Zone::Sandbox).unwrap();
     assert_eq!(noted(), [true, true]);
+}
+
+/// A world with a home: the zone VM's disk, and where its state is saved.
+fn with_home(f: impl FnOnce(&mut World)) -> (sekimore_vm_sync::testdir::TestDir, Fake) {
+    let d = sekimore_vm_sync::testdir::TestDir::new();
+    let h = d.join("h");
+    let paths = crate::config::Paths::from_lookup(|k| (k == "SEKIMORE_VM_HOME").then(|| h.clone()))
+        .unwrap();
+    std::fs::create_dir_all(paths.disks.join("zone")).unwrap();
+    std::fs::write(paths.disk("zone"), b"disk").unwrap();
+    let Fake(w, _) = Fake::new(f);
+    (d, Fake(w, Some(paths)))
+}
+
+fn zone_of(st: &Status) -> VmStatus {
+    st.vms.iter().find(|v| v.name == "zone").unwrap().clone()
+}
+
+/// A daemon that suspended and exited, as after a restart of the host: a new one with the same
+/// world.
+fn suspended_world(f: impl FnOnce(&mut World)) -> (sekimore_vm_sync::testdir::TestDir, Fake) {
+    let (d, fake) = with_home(f);
+    let svc = Service::new(fake.clone(), fast());
+    svc.up().unwrap();
+    let st = svc.suspend("zone").unwrap();
+    assert_eq!(zone_of(&st).state, VmState::Suspended, "{st:?}");
+    assert!(svc.exit_requested());
+    (d, fake)
+}
+
+#[test]
+fn suspend_saves_the_zone_powers_the_gw_off_and_the_next_up_restores_the_zone() {
+    let (_d, f) = with_home(|_| {});
+    let paths = f.1.clone().unwrap();
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let n = f.calls().len();
+    let st = svc.suspend("zone").unwrap();
+    let z = zone_of(&st);
+    assert_eq!(z.state, VmState::Suspended);
+    let saved = z.saved.unwrap();
+    assert!(saved.at > 0 && saved.bytes > 0, "{saved:?}");
+    assert_eq!(states(&st)[0], ("gw".into(), VmState::Stopped));
+    assert!(st.wires.iter().all(|w| !w.relay));
+    let c = f.calls()[n..].to_vec();
+    // the zone VM is saved, not powered off; the gw VM is powered off, not saved
+    assert!(
+        c.contains(&"exec zone sync; echo 3 > /proc/sys/vm/drop_caches".to_string()),
+        "{c:?}"
+    );
+    assert!(
+        !c.contains(&"exec zone systemctl poweroff".to_string()),
+        "{c:?}"
+    );
+    assert!(
+        c.contains(&"exec gw systemctl poweroff".to_string()),
+        "{c:?}"
+    );
+    assert!(svc.exit_requested());
+    assert!(saves::file(&paths, "zone").exists());
+    assert!(!saves::dir(&paths, "gw").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(saves::file(&paths, "zone")).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    }
+
+    // the host restarted: a new daemon sees it suspended, and up restores it
+    let svc = Service::new(f.clone(), fast());
+    assert_eq!(zone_of(&svc.status()).state, VmState::Suspended);
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    let r = zone_of(&st).resumed.unwrap();
+    assert!(
+        r.restored && r.why.is_none() && r.saved_at == saved.at,
+        "{r:?}"
+    );
+    let c = f.calls()[n..].to_vec();
+    assert!(
+        c.contains(&"start gw".to_string()) && c.contains(&"restore zone".to_string()),
+        "{c:?}"
+    );
+    assert!(!c.contains(&"start zone".to_string()), "{c:?}");
+    // the gw VM boots anew, and answers, before the zone VM's state is used
+    let pos = |x: &str| c.iter().position(|y| y == x).unwrap();
+    assert!(pos("exec gw true") < pos("restore zone"), "{c:?}");
+    // its clock is set, before anything else is asked of it
+    let clock = c
+        .iter()
+        .position(|x| x.starts_with("exec zone date -u -s @"))
+        .unwrap();
+    assert!(
+        !c[..clock]
+            .iter()
+            .any(|x| x.starts_with("exec zone") && !x.ends_with(" true")),
+        "{c:?}"
+    );
+    // used once
+    assert!(!saves::file(&paths, "zone").exists());
+    assert!(!saves::restoring(&paths, "zone").exists());
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+    // a down and an up later it boots from its disk
+    svc.down().unwrap();
+    let svc = Service::new(f.clone(), fast());
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    assert_eq!(zone_of(&st).resumed, None);
+    assert!(f.calls()[n..].contains(&"start zone".to_string()));
+}
+
+#[test]
+fn the_gw_vm_is_never_saved_and_a_zone_that_does_not_run_is_not_either() {
+    let (_d, f) = with_home(|_| {});
+    let paths = f.1.clone().unwrap();
+    let svc = Service::new(f.clone(), fast());
+    let e = svc.suspend("zone").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Busy(m) if m.contains("does not run")),
+        "{e:?}"
+    );
+    svc.up().unwrap();
+    let e = svc.suspend("gw").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Bad(m) if m.contains("never saved")),
+        "{e:?}"
+    );
+    let e = svc.suspend("other").unwrap_err();
+    assert!(matches!(e, ApiError::Bad(_)), "{e:?}");
+    assert!(all(&svc.status(), VmState::Running));
+    assert!(!saves::dir(&paths, "zone").exists() && !svc.exit_requested());
+}
+
+/// A save that failed after the VM was paused, and it was not resumed: the zone VM is not said
+/// to run.
+#[test]
+fn a_save_that_leaves_the_vm_paused_marks_it_failed() {
+    let (_d, f) = with_home(|w| {
+        w.save_error = Some(format!(
+            "vfkit did not save the VM: no room; {}",
+            sekimore_vm_vmm::STAYS_PAUSED
+        ))
+    });
+    let paths = f.1.clone().unwrap();
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    assert!(svc.suspend("zone").is_err());
+    let z = zone_of(&svc.status());
+    assert_eq!(z.state, VmState::Failed);
+    assert!(z.error.as_deref().unwrap().contains("paused"), "{z:?}");
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+    assert!(!svc.exit_requested());
+    // up ends the paused VMM before it starts any, and boots the zone VM again
+    let paused = f.proc("zone");
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    assert!(paused.lock().unwrap().exited.is_some());
+    assert!(!Arc::ptr_eq(&paused, &f.proc("zone")));
+    let c = f.calls()[n..].to_vec();
+    let at = |s: &str| c.iter().position(|c| c == s).unwrap();
+    assert!(at("exec zone systemctl poweroff") < at("start gw"), "{c:?}");
+    svc.down().unwrap();
+}
+
+/// The VMM to restore with does not start: the state it was given is not left behind.
+#[test]
+fn a_restore_whose_vmm_does_not_start_leaves_no_state() {
+    let (_d, f) = suspended_world(|_| {});
+    let paths = f.1.clone().unwrap();
+    f.w().restore_start_fails = true;
+    let svc = Service::new(f.clone(), fast());
+    assert!(svc.up().is_err());
+    assert!(!saves::restoring(&paths, "zone").exists());
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+}
+
+/// vz's "permission denied" comes with what to look at.
+#[test]
+fn a_save_refused_as_permission_denied_says_what_to_look_at() {
+    let (_d, f) = with_home(|w| {
+        w.save_error = Some("vfkit did not save the VM: save: failed to save with error \u{201c}permission denied\u{201d}".into())
+    });
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let e = svc.suspend("zone").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("logged in at the Mac with the login keychain unlocked")),
+        "{e:?}"
+    );
+    svc.down().unwrap();
+}
+
+#[test]
+fn a_save_that_fails_leaves_everything_running() {
+    let (_d, f) = with_home(|w| w.save_error = Some("vfkit did not save the VM: no room".into()));
+    let paths = f.1.clone().unwrap();
+    let svc = Service::new(f.clone(), fast());
+    svc.up().unwrap();
+    let e = svc.suspend("zone").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("no room")),
+        "{e:?}"
+    );
+    let st = svc.status();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    assert!(st.wires.iter().all(|w| w.relay));
+    assert!(!svc.exit_requested());
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+    assert!(!saves::writing(&paths, "zone").exists());
+    // and it can be taken down as before
+    svc.down().unwrap();
+}
+
+#[test]
+fn a_state_whose_disk_moved_on_is_discarded_and_the_zone_boots_from_its_disk() {
+    let (_d, f) = suspended_world(|_| {});
+    let paths = f.1.clone().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(paths.disk("zone"), b"disk, written to since").unwrap();
+    let svc = Service::new(f.clone(), fast());
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running));
+    let r = zone_of(&st).resumed.unwrap();
+    assert!(
+        !r.restored && r.why.as_deref().unwrap().contains("disk"),
+        "{r:?}"
+    );
+    let c = f.calls()[n..].to_vec();
+    assert!(
+        c.contains(&"start zone".to_string()) && !c.contains(&"restore zone".to_string()),
+        "{c:?}"
+    );
+    assert!(!saves::dir(&paths, "zone").join("state.vzvmsave").exists());
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+    // told once: a later up of the running VMs, and the status, do not say it again
+    assert_eq!(zone_of(&svc.up().unwrap()).resumed, None);
+    assert_eq!(zone_of(&svc.status()).resumed, None);
+}
+
+/// Settings that ask for a longer disk: it grows before the start, so the saved memory, which
+/// knows the shorter one, is not restored. The same settings restore it.
+#[test]
+fn a_state_saved_with_a_shorter_disk_than_the_settings_ask_is_discarded() {
+    let small = |w: &mut World| {
+        let mut s = sizes_of(8192);
+        s.disk_mib = 0;
+        w.sizes = Some(Ok(s));
+        w.sizes_out = ("size sandbox 30720\nsize work 4096\n".into(), 0);
+    };
+    let (_d, f) = suspended_world(small);
+    let svc = Service::new(f.clone(), fast());
+    let r = zone_of(&svc.up().unwrap()).resumed.unwrap();
+    assert!(r.restored, "{r:?}");
+    svc.suspend("zone").unwrap();
+    let paths = f.1.clone().unwrap();
+    assert!(saves::read(&paths, "zone").unwrap().is_some());
+    f.w().sizes = Some(Ok(sizes_of(8192)));
+    let svc = Service::new(f.clone(), fast());
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    let r = zone_of(&st).resumed.unwrap();
+    assert!(
+        !r.restored
+            && r.why
+                .as_deref()
+                .unwrap()
+                .contains("the settings ask for a disk of 102400 MiB"),
+        "{r:?}"
+    );
+    assert!(!f.calls()[n..].contains(&"restore zone".to_string()));
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+}
+
+#[test]
+fn a_gw_vm_that_does_not_come_up_leaves_the_state_for_the_next_up() {
+    let (_d, f) = suspended_world(|_| {});
+    let paths = f.1.clone().unwrap();
+    f.w().crash_on_boot = Some("gw".into());
+    let svc = Service::new(f.clone(), fast());
+    assert!(svc.up().is_err());
+    assert!(!f.calls().iter().any(|c| c == "restore zone"));
+    assert!(saves::read(&paths, "zone").unwrap().is_some());
+    assert_eq!(zone_of(&svc.status()).state, VmState::Suspended);
+    f.w().crash_on_boot = None;
+    let st = svc.up().unwrap();
+    assert!(zone_of(&st).resumed.unwrap().restored);
+    assert!(f.calls().iter().any(|c| c == "restore zone"));
+}
+
+#[test]
+fn up_fresh_discards_the_state() {
+    let (_d, f) = suspended_world(|_| {});
+    let paths = f.1.clone().unwrap();
+    let svc = Service::new(f.clone(), fast());
+    let st = svc.up_with(Up { fresh: true }).unwrap();
+    let r = zone_of(&st).resumed.unwrap();
+    assert!(!r.restored && r.why.is_none(), "{r:?}");
+    assert!(!f.calls().contains(&"restore zone".to_string()));
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
+}
+
+#[test]
+fn a_restore_that_fails_boots_the_zone_from_its_disk_and_keeps_the_new_gw() {
+    let (_d, f) = suspended_world(|_| {});
+    let paths = f.1.clone().unwrap();
+    f.w().restore_fails = true;
+    let svc = Service::new(f.clone(), fast());
+    let n = f.calls().len();
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    let r = zone_of(&st).resumed.unwrap();
+    assert!(!r.restored, "{r:?}");
+    assert!(
+        r.why.as_deref().unwrap().contains("could not be restored"),
+        "{r:?}"
+    );
+    let c = f.calls()[n..].to_vec();
+    let starts: Vec<&String> = c
+        .iter()
+        .filter(|x| x.starts_with("start") || x.starts_with("restore"))
+        .collect();
+    assert_eq!(starts, ["start gw", "restore zone", "start zone"], "{c:?}");
+    assert!(!saves::restoring(&paths, "zone").exists());
+    assert_eq!(saves::read(&paths, "zone").unwrap(), None);
 }

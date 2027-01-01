@@ -17,10 +17,34 @@ fn vm_line(v: &VmStatus) -> String {
     if matches!(v.state, VmState::Running | VmState::Starting) {
         s.push_str(if v.ctl { "  ctl ok" } else { "  ctl -" });
     }
+    if let Some(saved) = &v.saved {
+        let _ = write!(
+            s,
+            "  saved {}, {}",
+            when(saved.at),
+            gib(saved.bytes.div_ceil(1 << 20))
+        );
+    }
+    if let Some(r) = &v.resumed {
+        let _ = match (r.restored, &r.why) {
+            (true, _) => write!(s, "  resumed (saved {})", when(r.saved_at)),
+            (false, None) => write!(s, "  booted from its disk, its saved state discarded"),
+            (false, Some(why)) => write!(
+                s,
+                "  booted from its disk: the saved state was not used ({why})"
+            ),
+        };
+    }
     if let Some(e) = &v.error {
         let _ = write!(s, "  {e}");
     }
     s.trim_end().to_string()
+}
+
+/// A time of the host, Unix time, to the minute (UTC).
+pub fn when(unix: u64) -> String {
+    let t = sekimore_vm_approve::versions::rfc3339(unix);
+    format!("{} UTC", t.get(..16).unwrap_or(&t).replace('T', " "))
 }
 
 /// The VM and the forge chose some of these words.
@@ -343,7 +367,39 @@ mod tests {
             error: error.map(String::from),
             disk: format!("/d/{name}/disk.raw"),
             console: format!("/l/{name}-com1.log"),
+            saved: None,
+            resumed: None,
         }
+    }
+
+    #[test]
+    fn a_suspended_zone_says_when_and_how_large_and_a_resumed_one_how_it_came_back() {
+        let mut z = vm("zone", VmState::Suspended, None, false, None);
+        z.saved = Some(sekimore_vm_api::Saved {
+            at: 1_798_740_120,
+            bytes: 1_503_238_553,
+        });
+        assert_eq!(
+            vm_line(&z),
+            "zone  suspended  saved 2026-12-31 18:02 UTC, 1.4 GiB"
+        );
+        let mut z = vm("zone", VmState::Running, Some(7), true, None);
+        let r = |restored, why: Option<&str>| sekimore_vm_api::Resumed {
+            saved_at: 1_798_740_120,
+            restored,
+            why: why.map(String::from),
+        };
+        z.resumed = Some(r(true, None));
+        assert_eq!(
+            vm_line(&z),
+            "zone  running  pid 7  ctl ok  resumed (saved 2026-12-31 18:02 UTC)"
+        );
+        z.resumed = Some(r(false, Some("its disk changed since the save")));
+        assert!(vm_line(&z).ends_with(
+            "ctl ok  booted from its disk: the saved state was not used (its disk changed since the save)"
+        ));
+        z.resumed = Some(r(false, None));
+        assert!(vm_line(&z).ends_with("its saved state discarded"));
     }
 
     fn wire(name: &str, port: u32, relay: bool, gw: bool, zone: bool, bad: [u64; 2]) -> WireStatus {

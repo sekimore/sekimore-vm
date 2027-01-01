@@ -91,6 +91,13 @@ pub struct VmSpec {
     /// OpenVMM: the socket at which it gives the serial console, in a folder open to the user
     /// only. Unused by vfkit (its console is a pipe of the guard's).
     pub console_sock: PathBuf,
+    /// vfkit: the file that keeps the VM's machine identifier (made at its first start), which a
+    /// restore needs. Only a VM whose state may be saved has one ([`VmProcess::save`]); the gw VM
+    /// never has. Unused by OpenVMM.
+    pub machine_id: Option<PathBuf>,
+    /// vfkit: this start restores the VM from this saved state instead of booting it. It needs
+    /// [`VmSpec::machine_id`], the same one as at the save.
+    pub restore: Option<PathBuf>,
 }
 
 /// The VMM binary checked against its pin, so that what starts is what was checked. Windows:
@@ -119,6 +126,9 @@ impl Verified {
     }
 }
 
+/// What a failed [`VmProcess::save`] says when the VM did not run on: it stays paused.
+pub const STAYS_PAUSED: &str = "the VM stays paused";
+
 /// One running VM process.
 pub trait VmProcess: Send {
     fn pid(&self) -> u32;
@@ -142,6 +152,16 @@ pub trait VmProcess: Send {
     /// After its end: what a person should know of how it ended, if anything.
     fn note(&self) -> Option<String> {
         None
+    }
+    /// Pauses the VM, saves its whole state to `path` and stops it; the VMM then exits by itself.
+    /// An error: nothing usable was saved, and the VM runs on unless the error says
+    /// [`STAYS_PAUSED`].
+    /// Only a VM started with [`VmSpec::machine_id`] can be saved.
+    fn save(&mut self, _path: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this VMM cannot save a VM yet",
+        ))
     }
 }
 
