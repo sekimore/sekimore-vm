@@ -433,6 +433,7 @@ impl<H: Host> Service<H> {
             g.verified = Some(verified);
         }
         self.wait_ctl(None)?;
+        self.tell_default_wires();
         if let Some(s) = sizes {
             self.apply_sizes(s)?;
         }

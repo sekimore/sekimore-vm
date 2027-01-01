@@ -97,6 +97,19 @@ pub(super) fn wires_note(w: &[SlotWire; 2]) -> String {
     format!("A={}\nB={}\n", w[0].n, w[1].n)
 }
 
+/// The default zone VM's note: the image's own wires.
+fn wires_note_default() -> String {
+    "A=1\nB=2\n".into()
+}
+
+/// The zone VM's script that puts the note where wire-id.sh waits for it, at once.
+fn tell_script(note: &str) -> String {
+    format!(
+        "set -e\nmkdir -p /run/sekivm\nprintf '{}' > /run/sekivm/wires.new\nmv /run/sekivm/wires.new /run/sekivm/wires\n",
+        note.replace('\n', "\\n")
+    )
+}
+
 /// The gw VM's script that makes a slot's TAPs (down, with the slot's MACs) for sekimore-gw to take,
 /// after it removes what an earlier run of the slot left.
 fn gw_add_script(slot: u32, w: &[SlotWire; 2]) -> String {
@@ -163,6 +176,16 @@ impl<H: Host> Service<H> {
 
     fn default_runs(&self) -> bool {
         self.lock().vms[1].proc.is_some()
+    }
+
+    /// The default zone VM keeps the image's wires (1 and 2). An image that waits for the host's
+    /// word (wire-id.sh) is told at once instead of after its wait; an older one has nothing to hear.
+    pub(super) fn tell_default_wires(&self) {
+        let cmd = format!(
+            "test -x {GATE} || exit 0\n{}",
+            tell_script(&wires_note_default())
+        );
+        let _ = self.host.exec(DEFAULT_VM, &cmd, Duration::from_secs(10));
     }
 
     /// Whether plain `up` has to start the default zone VM beside the gw VM and named ones that run:
@@ -367,10 +390,9 @@ impl<H: Host> Service<H> {
             ),
             Err(e) => return Err(e),
         }
-        let note = wires_note(&wires);
         let (out, code) = self.host.exec(
             id,
-            &format!("set -e\nmkdir -p /run/sekivm\nprintf '{}' > /run/sekivm/wires.new\nmv /run/sekivm/wires.new /run/sekivm/wires\n", note.replace('\n', "\\n")),
+            &tell_script(&wires_note(&wires)),
             self.timing.probe.max(Duration::from_secs(10)),
         )?;
         if code != 0 {
@@ -647,6 +669,7 @@ impl<H: Host> Service<H> {
                 g.vms[1].proc = Some(p);
             }
             self.wait_ctl(Some(DEFAULT_VM))?;
+            self.tell_default_wires();
             if let Some(s) = sizes {
                 self.apply_sizes(s)?;
             }

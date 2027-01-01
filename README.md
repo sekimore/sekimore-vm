@@ -33,6 +33,8 @@ sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay
 sekimore-vm ls        # the zone VMs: zone (the default one) and those created by name
 sekimore-vm create shop --memory 8G --cpus 4    # record a zone VM; it does not start yet (Issue #101)
 sekimore-vm rename shop store    # another name for one that does not run; its disk stays
+sekimore-vm up shop     # start one beside the others (macOS); the gw VM starts with the first
+sekimore-vm down shop   # stop it alone; the gw VM stops with the last
 sekimore-vm destroy shop    # delete one that does not run, and its disk; asks you to type the name (--yes)
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
@@ -341,6 +343,7 @@ sekimore-vm config vm.work 100G             # /work, which both containers have
 sekimore-vm config vm.sandbox.memory 10G    # also vm.trusted.*
 sekimore-vm config vm.sandbox.cpus 6
 sekimore-vm config vm.sandbox.disk 150G     # its root, home and nested containers
+sekimore-vm config vm.zones.max 4            # zone VMs by name that run at once (the gw VM's next start)
 ```
 
 - `up` puts the approved rules in force first and returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the

@@ -325,6 +325,9 @@ impl Host {
                     let mut w = w.lock().unwrap();
                     let (code, b) = if w.status_unread && r.path == "/v1/status" {
                         (500, json!({"error": "unread"}))
+                    } else if r.path == "/v1/vms" {
+                        // status asks for the named zone VMs; this daemon has none to tell
+                        (404, json!({"error": "no such path: /v1/vms"}))
                     } else if w.old && r.path == "/v1/wires" {
                         (404, json!({"error": "no such path: /v1/wires"}))
                     } else if (w.old || w.old_daemon) && r.path == "/v1/proxy" {

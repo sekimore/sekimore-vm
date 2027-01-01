@@ -319,6 +319,18 @@ if [ -n "$TODO" ]; then
   rm -f "${PROV:?}"/*
 fi
 for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] || die "provisioning failed; see the rows above"; done
+# the zone image, from which a named zone VM's disk is made at its first start (vms_run_rows): the
+# zone's disk as its provisioning left it, before an up changes it. Again when the recipe changed
+_img=$DISKS/image/zone
+if [ "$(cat "$_img/recipe.txt" 2>/dev/null)" != "$(cat "$DISKS/zone/recipe.txt")" ] || [ ! -f "$_img/disk.raw" ]; then
+  mkdir -p "$_img"
+  rm -f "${_img:?}/disk.raw" "${_img:?}/recipe.txt"
+  rm -rf "${_img:?}/boot"
+  cp -c "$DISKS/zone/disk.raw" "$_img/disk.raw" 2>/dev/null || cp "$DISKS/zone/disk.raw" "$_img/disk.raw" || die "the zone image: copy failed"
+  [ ! -d "$DISKS/zone/boot" ] || cp -R "$DISKS/zone/boot" "$_img/boot" || die "the zone image: boot files"
+  cp "$DISKS/zone/recipe.txt" "$_img/recipe.txt"
+  row zone.image.placed INFO "the zone image for named zone VMs: $_img (a clone of the provisioned zone disk)"
+fi
 [ "$IMAGES_ONLY" = 0 ] || finish 0
 
 # --- up ------------------------------------------------------------------------------------------
@@ -628,6 +640,7 @@ _b=$(status_json | json_get "sum(w['bad'][0] + w['bad'][1] for w in s['wires'])"
 
 # --- vms.*: named zone VMs beside the running ones (lib.sh) -----------------------------------
 vms_rows
+vms_run_rows
 
 # --- the zone VM boots again from its disk: the containers come back on their wires by themselves ----
 _r=$(svm down); _c=$?

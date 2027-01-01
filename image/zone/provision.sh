@@ -508,6 +508,11 @@ set -eu
 w=$2
 refuse() { logger -s -t sekivm-wire "$CT not started: $1"; exit 1; }
 . "/etc/sekivm/wire-$w.env"
+# the address and gateway of this boot (wire-id.sh writes them), else those raw.lxc was made with
+# (by the wire: a new container, <name>-next, has no file of its own)
+e=$(grep -lx "WIRE=$w" /etc/sekivm/ct-*.env 2>/dev/null | head -n 1)
+addr=$(sed -n 's/^ADDR=//p' "${e:-/nonexistent}" 2>/dev/null); gw=$(sed -n 's/^GW=//p' "${e:-/nonexistent}" 2>/dev/null)
+[ -n "$addr" ] && [ -n "$gw" ] || { addr=${3:-}; gw=${4:-}; }
 mkdir -p /run/sekivm
 rm -f "/run/sekivm/ct-$w"
 if [ "$1" = up ]; then
@@ -531,7 +536,7 @@ if [ "$1" = up ]; then
   nsenter -t "$LXC_PID" -n sh -ec 'ip tuntap add dev eth0 mode tap
     ip link set dev eth0 address "$1" mtu "$2" up
     ip addr add "$3" dev eth0
-    ip route add default via "$4"' sh "$MAC" "$MTU" "$3" "$4"
+    ip route add default via "$4"' sh "$MAC" "$MTU" "$addr" "$gw"
   # the pid and its start time (field 22, counted after the name, which may hold spaces): a pid
   # alone may be another process by the time it is read
   echo "$LXC_PID $(sed 's/.*) //' "/proc/$LXC_PID/stat" | cut -d' ' -f20)" > "/run/sekivm/ct-$w.new"
@@ -1009,13 +1014,69 @@ bash "$agent" install || fail "installing the guest agent"
 
 room=$(/usr/local/lib/sekivm/disk-room.sh) || fail "the disk is too small:$room"
 
+# the wires of this boot: the host tells each zone VM the numbers of its two wires (Issue #101), so
+# that two zone VMs never share a MAC or an address at the gateway. Before the containers start
+cat > /usr/local/lib/sekivm/wire-id.sh <<'EOF'
+#!/bin/sh
+# wire-id.sh: waits (60 s) for /run/sekivm/wires, which the host writes over the control channel:
+# "A=<n>" and "B=<n+1>", n odd from 1 to 63 (wire n: MACs 02:5e:c0:00:<n>:01/02, 10.100.<n>.1/.2).
+# Rewrites the wires' MACs, the containers' addresses, gateways and DNS for it. Anything else in
+# the file: exit 1, and the containers do not start. No file in time (an older host): the values
+# of the last boot stay.
+set -u
+f=/run/sekivm/wires
+i=0
+while [ ! -f "$f" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+[ -f "$f" ] || { logger -t sekivm-wire "no wires from the host: those of the last boot"; exit 0; }
+refuse() { logger -s -t sekivm-wire "the host's wires refused: $1"; exit 1; }
+[ "$(wc -l < "$f")" = 2 ] || refuse "not two lines"
+a=$(sed -n '1s/^A=\([1-9][0-9]\{0,1\}\)$/\1/p' "$f"); b=$(sed -n '2s/^B=\([1-9][0-9]\{0,1\}\)$/\1/p' "$f")
+[ -n "$a" ] && [ -n "$b" ] || refuse "not A=<n> and B=<n>"
+[ $((a % 2)) = 1 ] && [ "$a" -le 63 ] && [ "$b" = $((a + 1)) ] || refuse "A=$a B=$b is not a pair the host gives"
+[ "$(cat /var/lib/sekivm/wires-now 2>/dev/null)" = "$a $b" ] && exit 0
+incus admin waitready --timeout 60 || refuse "Incus is not ready"
+t=$(mktemp -d)
+for x in "a:$a" "b:$b"; do
+  w=${x%%:*}; n=${x#*:}
+  e=$(grep -lx "WIRE=$w" /etc/sekivm/ct-*.env | head -n 1); c=${e##*/ct-}; c=${c%.env}
+  [ -n "$c" ] || { rm -r "${t:?}"; refuse "no container on wire $w"; }
+  mac=$(printf '02:5e:c0:00:%02x:02' "$n")
+  sed -i "s/^MAC=.*/MAC=$mac/" "/etc/sekivm/wire-$w.env"
+  sed -i "s|^ADDR=.*|ADDR=10.100.$n.2/24|; s|^GW=.*|GW=10.100.$n.1|" "$e"
+  echo "nameserver 10.100.$n.1" > "$t/resolv.conf"
+  for ct in "$c" "$c-next"; do
+    incus info "$ct" >/dev/null 2>&1 </dev/null || continue
+    # a link in the container would lead elsewhere: the file itself
+    incus file delete "$ct/etc/resolv.conf" </dev/null >/dev/null 2>&1 || :
+    incus file push -p --mode 0644 "$t/resolv.conf" "$ct/etc/resolv.conf" </dev/null >/dev/null || { rm -r "${t:?}"; refuse "the DNS of $ct"; }
+  done
+done
+rm -r "${t:?}"
+echo "$a $b" > /var/lib/sekivm/wires-now
+logger -t sekivm-wire "wires $a and $b"
+EOF
+chmod 0755 /usr/local/lib/sekivm/wire-id.sh
+echo "1 2" > /var/lib/sekivm/wires-now
+cat > /etc/systemd/system/sekivm-wire-id.service <<'EOF'
+[Unit]
+Description=sekimore-vm: the wires of this boot, from the host
+Wants=incus.service
+After=incus.service
+Before=sekivm-zones.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/sekivm/wire-id.sh
+EOF
+
 # at boot
 cat > /etc/systemd/system/sekivm-zones.service <<'EOF'
 [Unit]
 Description=sekimore-vm: the zone's containers
 Wants=incus.service
-Requires=srv-work.mount
-After=incus.service srv-work.mount srv-layer.mount
+Requires=srv-work.mount sekivm-wire-id.service
+After=incus.service srv-work.mount srv-layer.mount sekivm-wire-id.service
 
 [Service]
 Type=oneshot
@@ -1031,8 +1092,8 @@ ExecStart=/bin/sh -c 'r=0; for c in sandbox trusted; do /usr/local/lib/sekivm/co
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable sekivm-zones.service >/dev/null 2>&1 || fail "systemctl enable"
-v=$(systemd-analyze verify sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep -v '^$' | head -n 3)
+systemctl enable sekivm-wire-id.service sekivm-zones.service >/dev/null 2>&1 || fail "systemctl enable"
+v=$(systemd-analyze verify sekivm-wire-id.service sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep -v '^$' | head -n 3)
 [ -z "$v" ] || log "systemd-analyze verify: $v"
 
 apt-get -q clean
