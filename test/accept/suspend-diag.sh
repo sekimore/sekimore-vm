@@ -61,7 +61,13 @@ fi
 # one more kind of the zone VM's devices each. Which of them saves says where "permission denied"
 # comes from; a VM that does not run says why (its exit code and the last lines of its log).
 _md=$DISKS/$_dg; mkdir -p "$_md"; chmod 700 "$_md"
-_state() { curl -sS -m 5 --unix-socket "$1" http://vfkit/vm/state 2>&1 | tr -d '\r\n' | cut -c1-120; }
+# vfkit answers {"canPause":…,"state":"VirtualMachineStateRunning"}: the state's value, which
+# comes last (a cut of the whole answer loses it), or the answer itself when it has none
+_state() {
+  _sa=$(curl -sS -m 5 --unix-socket "$1" http://vfkit/vm/state 2>&1 | tr -d '\r\n')
+  _sv=$(printf '%s' "$_sa" | grep -o '"state": *"[A-Za-z]*"' | cut -d'"' -f4)
+  echo "${_sv:-$(printf '%s' "$_sa" | cut -c1-160)}"
+}
 _n=0
 _try() { # label vfkit [device args...] -> one "label: result" line
   _tl=$1 _tb=$2; shift 2
@@ -73,13 +79,13 @@ _try() { # label vfkit [device args...] -> one "label: result" line
   _st=
   for _i in $(seq 60); do
     kill -0 "$_tp" 2>/dev/null || break
-    [ -S "$_td/rest.sock" ] && _st=$(_state "$_td/rest.sock") && case $_st in *Running*) break ;; esac
+    [ -S "$_td/rest.sock" ] && _st=$(_state "$_td/rest.sock") && case $_st in *StateRunning|Running) break ;; esac
     sleep 1
   done
   if ! kill -0 "$_tp" 2>/dev/null; then
     wait "$_tp"; _rc=$?
     _res="did not run: vfkit exit $_rc; its log: $(grep -a -v '^$' "$_td/vfkit.log" | tail -n 5 | cut -c1-220 | oneline)"
-  elif [[ $_st != *Running* ]]; then
+  elif [[ $_st != *StateRunning && $_st != Running ]]; then
     _res="did not run: no Running in 60 s (state ${_st:-none}); its log: $(tail -n 3 "$_td/vfkit.log" | cut -c1-220 | oneline)"
   else
     sleep 5
