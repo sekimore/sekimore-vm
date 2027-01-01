@@ -467,7 +467,8 @@ mod tests {
         );
         // another home leaves the person's own file alone
         assert!(!p.take_settings);
-        let p = paths(&[(home, "/u")]).unwrap();
+        // the default home is %LOCALAPPDATA% on Windows, ~/.local/state elsewhere
+        let p = paths(&[(home, "/u"), ("LOCALAPPDATA", "/l")]).unwrap();
         assert!(p.take_settings);
         let p = paths(&[
             ("SEKIMORE_VM_HOME", "/h"),
