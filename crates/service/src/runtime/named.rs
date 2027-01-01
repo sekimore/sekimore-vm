@@ -190,6 +190,13 @@ impl<H: Host> Service<H> {
         let _ = self.host.exec(DEFAULT_VM, &cmd, Duration::from_secs(10));
     }
 
+    /// The gw VM's vsock ports as the host config has them now: its spec was made when the daemon
+    /// started, and vm.zones.max counts from the gw VM's next start.
+    pub(super) fn gw_fresh_ports(&self) {
+        let listen = self.host.spec("gw").vsock_listen;
+        self.lock().vms[0].spec.vsock_listen = listen;
+    }
+
     /// The slots the gw VM is started with (vm.zones.max): what start_named may use until its
     /// next start, whatever the host config says meanwhile.
     pub(super) fn gw_slots(&self) -> Result<u32, String> {
@@ -335,6 +342,7 @@ impl<H: Host> Service<H> {
     /// left is cleared first.
     fn start_gw_alone(&self) -> Result<(), String> {
         let verified = self.host.verify()?;
+        self.gw_fresh_ports();
         let spec = self.lock().vms[0].spec.clone();
         self.host.wait_free(&spec)?;
         self.host

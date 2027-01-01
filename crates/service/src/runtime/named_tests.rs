@@ -23,6 +23,18 @@ pub(super) struct NamedWorld {
     pub late: bool,
     /// The wires each zone VM was told, as wire-id.sh leaves them in wires-now.
     pub told: Vec<(String, String)>,
+    /// The slots' vsock ports the gw VM would be given now (vm.zones.max of the host config).
+    pub gw_ports: usize,
+}
+
+/// The gw VM's slot ports as the fake host config has them.
+pub(super) fn listen(w: &World, vm: &str) -> Vec<(u32, std::path::PathBuf)> {
+    match vm {
+        "gw" => (0..w.named.gw_ports)
+            .map(|i| (1028 + 2 * i as u32, "p".into()))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The fake gateway's answer to a request to its API in the gw VM, and the zone VMs' gate; `None`
@@ -520,4 +532,33 @@ fn plain_up_beside_named_ones_is_weighed_too() {
         h.since(n)
     );
     assert_eq!(h.state("big"), VmState::Running);
+}
+
+#[test]
+fn the_gw_vm_takes_the_slots_of_the_host_config_at_each_start() {
+    let h = home(|w| w.named.gw_ports = 8);
+    h.create("shop");
+    h.svc.up_vm("shop").unwrap();
+    assert!(
+        h.f.calls().iter().any(|x| x == "ports gw 8"),
+        "{:?}",
+        h.f.calls()
+    );
+    h.svc.down_vm("shop").unwrap();
+    // vm.zones.max changed: the next start has its ports, a restart too
+    h.f.w().named.gw_ports = 62;
+    h.svc.up().unwrap();
+    assert!(
+        h.f.calls().iter().any(|x| x == "ports gw 62"),
+        "{:?}",
+        h.f.calls()
+    );
+    h.f.w().named.gw_ports = 10;
+    let n = h.f.calls().len();
+    h.svc.restart("gw").unwrap();
+    assert!(
+        h.since(n).iter().any(|x| x == "ports gw 10"),
+        "{:?}",
+        h.since(n)
+    );
 }

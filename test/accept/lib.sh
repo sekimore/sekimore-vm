@@ -418,13 +418,14 @@ vms_run_rows() {
   _miss=; for _p in $_want; do case $_args in *"port=$_p,"*) ;; *) _miss="$_miss $_p" ;; esac; done
   _v=FAIL; [ -n "$_args" ] && [ -z "$_miss" ] && _v=PASS; row vms.slots "$_v" "the gw VM's vfkit has the vsock ports of 4 slots:$_want${_miss:+; missing:$_miss}"
   # vms.start-named: one starts beside the running ones
-  # small: they run beside the gw and the default zone VM on the runner
-  svm create accept-n1 --memory 2G --cpus 1 >/dev/null; svm create accept-n2 --memory 2G --cpus 1 >/dev/null
+  # small: they run beside the gw and the default zone VM on the runner (3G: the least in which
+  # sandbox and trusted fit beside what the zone VM keeps)
+  _cr=$(svm create accept-n1 --memory 3G --cpus 1; svm create accept-n2 --memory 3G --cpus 1)
   t0=$(date +%s); _r=$(svm up accept-n1); _c=$?; _s=$(( $(date +%s) - t0 ))
   I1=$(vm_id accept-n1)
   _ctl=$(ex "$I1" 'echo ok' 10); _zr=$(ex "$I1" 'systemctl is-active sekivm-zones.service' 20); _wi=$(ex "$I1" 'cat /var/lib/sekivm/wires-now' 10)
   _st=$(status_json | json_get "'%d %d' % (len([v for v in s['vms'] if v['state'] == 'running' and v['ctl']]), len([w for w in s['wires'] if w['relay'] and w['gw'] and w['zone']]))")
-  _d="up accept-n1: exit $_c in ${_s}s ($_r); ls: $(vm_state accept-n1); id $I1; control channel: $_ctl; containers: $_zr; wires: $_wi; the gw and the default zone VM running with ctl, their wires linked: $_st"
+  _d="create: $(echo "$_cr" | oneline); up accept-n1: exit $_c in ${_s}s ($_r); ls: $(vm_state accept-n1); id $I1; control channel: $_ctl; containers: $_zr; wires: $_wi; the gw and the default zone VM running with ctl, their wires linked: $_st"
   if [ $_c = 0 ] && [ "$(vm_state accept-n1)" = running ] && [ "$_ctl" = ok ] && [ "$_zr" = active ] && [ "$_wi" = '3 4' ] && [ "$_st" = '2 2' ]; then row vms.start-named PASS "$_d"; else row vms.start-named FAIL "$_d"; fi
   # vms.two-at-once: a second one; each reaches its gateway on both wires, neither the other
   _r=$(svm up accept-n2); _c=$?; I2=$(vm_id accept-n2)
@@ -475,13 +476,13 @@ vms_run_rows() {
   _v=FAIL; [ $_c = 0 ] && [ "$_st" = '2 2' ] && _v=PASS; row vms.down-named "$_v" "down accept-n2: exit $_c ($_r); the gw and the default zone VM running with ctl, wires linked: $_st"
   # vms.slots-most: how many slots this Mac's VMM takes. The gw VM starts again with the most
   # (31: 62 vsock ports), then with 4 again
-  svm config vm.zones.max 31 >/dev/null
+  _cf=$(svm config vm.zones.max 31); _cfc=$?
   _r=$(svm restart gw); _c=$?; _r=$(echo "$_r" | tail -n 1)
   _args=$(ps -o args= -p "$(vm_get gw pid)" 2>/dev/null); _np=$(echo "$_args" | grep -o 'virtio-vsock,port=' | wc -l | tr -d ' ')
   _ctl=$(ex gw 'echo ok' 10)
   svm config vm.zones.max 4 >/dev/null
   _r2=$(svm restart gw); _c2=$?; _r2=$(echo "$_r2" | tail -n 1)
-  row vms.slots-most INFO "vm.zones.max 31: restart gw exit $_c ($_r), vfkit has $_np vsock devices, control channel: ${_ctl:-none}; back to 4: restart gw exit $_c2 ($_r2)"
+  row vms.slots-most INFO "config vm.zones.max 31: exit $_cfc ${_cf}, then $(svm config vm.zones.max); restart gw exit $_c ($_r), vfkit has $_np vsock devices, control channel: ${_ctl:-none}; back to 4: restart gw exit $_c2 ($_r2)"
   for _n in accept-n1 accept-n2 accept-big; do svm destroy "$_n" --yes >/dev/null; done
 }
 

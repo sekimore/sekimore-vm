@@ -227,7 +227,7 @@ impl Host for Fake {
             cpus: 2,
             vsock: format!("{vm}.sock").into(),
             ctl_port: 1025,
-            vsock_listen: vec![],
+            vsock_listen: named_tests::listen(&self.w(), vm),
             nic_mac: None,
             nat_dir: "net".into(),
             api: format!("{vm}-vmm.sock").into(),
@@ -239,6 +239,10 @@ impl Host for Fake {
         self.w().calls.push(format!("start {}", spec.name));
         if spec.mem != "2G" {
             let l = format!("with {} {}", spec.mem, spec.cpus);
+            self.w().calls.push(l);
+        }
+        if !spec.vsock_listen.is_empty() {
+            let l = format!("ports {} {}", spec.name, spec.vsock_listen.len());
             self.w().calls.push(l);
         }
         if self.w().kills_other_on_start.as_deref() == Some(spec.name.as_str()) {

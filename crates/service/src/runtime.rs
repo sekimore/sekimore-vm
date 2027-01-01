@@ -422,6 +422,7 @@ impl<H: Host> Service<H> {
             let r = self.host.start_relay(w)?;
             self.lock().relays[i] = Some(r);
         }
+        self.gw_fresh_ports();
         let slots = self.gw_slots()?;
         {
             let mut g = self.lock();
@@ -835,6 +836,9 @@ impl<H: Host> Service<H> {
             }
             i
         };
+        if i == 0 {
+            self.gw_fresh_ports();
+        }
         let spec = self.lock().vms[i].spec.clone();
         let slots = self.gw_slots().map_err(|e| (false, e))?;
         // a VM whose next boot cannot be prepared is left running
