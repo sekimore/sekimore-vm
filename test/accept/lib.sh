@@ -438,7 +438,8 @@ vms_run_rows() {
   if [ $_c = 0 ] && [ "$(vm_state accept-n1)" = running ] && [ "$_ctl" = ok ] && [ "$_zr" = active ] && [ "$_wi" = '3 4' ] && [ "$_st" = '2 2' ]; then row vms.start-named PASS "$_d"; else row vms.start-named FAIL "$_d"; fi
   # vms.two-at-once: a second one; each reaches its gateway on both wires, neither the other
   _r=$(svm up accept-n2); _c=$?; I2=$(vm_id accept-n2)
-  _e=$(for _i in "$I1" "$I2"; do for f in "$HERE/guest/zone.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/$_i.sock" "$f" "$GUEST/${f##*/}" 0755; done; ex "$_i" "bash $GUEST/zone.sh push" 60 | grep -v '^ok$'; done)
+  # (not _i: push_file counts with it)
+  _e=$(for _vm in "$I1" "$I2"; do for f in "$HERE/guest/zone.sh" "$REPO/spike/vz-wiring/guest/wire/wire-attack.py"; do push_file "$VMHOME/run/$_vm.sock" "$f" "$GUEST/${f##*/}" 0755; done; ex "$_vm" "bash $GUEST/zone.sh push" 60 | grep -v '^ok$'; done)
   _g="n1 sandbox $(pings "$I1" sandbox 10.100.3.1) trusted $(pings "$I1" trusted 10.100.4.1); n2 sandbox $(pings "$I2" sandbox 10.100.5.1) trusted $(pings "$I2" trusted 10.100.6.1)"
   _x="n1 to n2's sandbox $(pings "$I1" sandbox 10.100.5.2) and gateway $(pings "$I1" sandbox 10.100.5.1); n2 to n1's sandbox $(pings "$I2" sandbox 10.100.3.2)"
   # marked frames from n1's sandbox: seen on n1's own wire at the gw VM (the control), on none of n2's

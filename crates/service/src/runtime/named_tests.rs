@@ -25,6 +25,10 @@ pub(super) struct NamedWorld {
     pub told: Vec<(String, String)>,
     /// vm.zones.max of the fake host config; 0: not set (4).
     pub slots: u32,
+    /// The body of the request being made (what ask() wrote to its body file).
+    pub body: Option<String>,
+    /// Namespaces an earlier run of the gateway left.
+    pub leftovers: Vec<String>,
 }
 
 /// The slots the gw VM would be given now.
@@ -46,26 +50,79 @@ pub(super) fn gateway(w: &mut World, vm: &str, cmd: &str) -> Option<Result<(Stri
         };
         return Some(Ok((format!("200\n{{\"mode\": \"{mode}\"}}"), 0)));
     }
+    // ask() writes a request's body to a file first, then curl sends it
+    if vm == "gw" && cmd.starts_with("printf %s '") && cmd.contains("/run/sekivm-api.") {
+        let b = cmd.strip_prefix("printf %s '")?.split("' >> ").next()?;
+        w.named.body = Some(b.to_string());
+        return None;
+    }
+    if cmd.contains("'http://localhost/v1/tenants'") {
+        // as sekimore-gw's GET /v1/tenants: rows with their instance, and leftover namespaces
+        let rows: Vec<String> = w
+            .named
+            .tenants
+            .iter()
+            .map(|t| format!("{{\"name\": \"{t}\", \"instance\": \"i-{t}\"}}"))
+            .collect();
+        let left: Vec<String> = w
+            .named
+            .leftovers
+            .iter()
+            .map(|t| format!("{{\"name\": \"{t}\", \"netns\": \"gwt-{t}\"}}"))
+            .collect();
+        return Some(Ok((
+            format!(
+                "200\n{{\"tenants\": [{}], \"leftovers\": [{}]}}",
+                rows.join(","),
+                left.join(",")
+            ),
+            0,
+        )));
+    }
     if let Some(at) = cmd.find("'http://localhost/v1/tenants/z") {
         let t = cmd[at..].split('/').nth(5)?.split('\'').next()?.to_string();
         let method = ["PUT", "DELETE"]
             .into_iter()
             .find(|m| cmd.contains(&format!("-X {m}")))?;
         w.calls.push(format!("tenant {method} {t}"));
-        let code = match method {
-            "PUT" if w.named.tenants.contains(&t) => 409,
-            "PUT" => {
-                w.named.tenants.push(t);
-                200
-            }
-            _ if w.named.delete_fails => 500,
-            _ if w.named.tenants.contains(&t) => {
-                w.named.tenants.retain(|x| *x != t);
-                200
-            }
-            _ => 404,
+        let body = w.named.body.take();
+        // as sekimore-gw: a JSON body each; a DELETE names the instance, null for a leftover
+        let parsed: Option<serde_json::Value> =
+            body.as_deref().and_then(|b| serde_json::from_str(b).ok());
+        let Some(parsed) = parsed else {
+            return Some(Ok((
+                "400\n{\"error\": \"body: EOF while parsing a value at line 1 column 0\"}".into(),
+                0,
+            )));
         };
-        return Some(Ok((format!("{code}\n{{}}"), 0)));
+        let (code, answer) = match method {
+            // the same definition again changes nothing
+            "PUT" if w.named.tenants.contains(&t) => (200, String::new()),
+            "PUT" => {
+                w.named.tenants.push(t.clone());
+                (201, String::new())
+            }
+            _ if w.named.delete_fails => (500, String::new()),
+            _ if w.named.tenants.contains(&t) => {
+                if parsed != serde_json::json!({ "instance": format!("i-{t}") }) {
+                    (
+                        409,
+                        format!("tenant {t} is another instance than the one named"),
+                    )
+                } else {
+                    w.named.tenants.retain(|x| *x != t);
+                    (200, String::new())
+                }
+            }
+            _ if w.named.leftovers.contains(&t)
+                && parsed == serde_json::json!({ "instance": null }) =>
+            {
+                w.named.leftovers.retain(|x| *x != t);
+                (200, String::new())
+            }
+            _ => (404, format!("no tenant {t}")),
+        };
+        return Some(Ok((format!("{code}\n{{\"error\": \"{answer}\"}}"), 0)));
     }
     if cmd.starts_with("test -x /usr/local/lib/sekivm/wire-id.sh") {
         w.calls.push(format!("gate {vm}"));
@@ -580,5 +637,38 @@ fn the_gw_vm_takes_the_slots_of_the_host_config_at_each_start() {
         h.since(n).iter().any(|x| x == "ports gw 10"),
         "{:?}",
         h.since(n)
+    );
+}
+
+#[test]
+fn a_tenant_is_deleted_as_the_gateway_takes_it_named_by_its_instance() {
+    let h = home(|_| {});
+    h.create("shop");
+    h.svc.up_vm("shop").unwrap();
+    // the gateway ran again meanwhile: z2-trusted is only a namespace it left
+    {
+        let mut w = h.f.w();
+        w.named.tenants.retain(|t| t != "z2-trusted");
+        w.named.leftovers.push("z2-trusted".into());
+    }
+    let n = h.f.calls().len();
+    h.svc.down_vm("shop").unwrap();
+    let c = h.since(n);
+    assert!(
+        c.iter()
+            .any(|x| x.contains(r#"printf %s '{"instance":"i-z2-sandbox"}'"#)),
+        "{c:?}"
+    );
+    assert!(
+        c.iter()
+            .any(|x| x.contains(r#"printf %s '{"instance":null}'"#)),
+        "{c:?}"
+    );
+    let w = h.f.w();
+    assert!(
+        w.named.tenants.is_empty() && w.named.leftovers.is_empty(),
+        "{:?} {:?}",
+        w.named.tenants,
+        w.named.leftovers
     );
 }

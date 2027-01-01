@@ -546,11 +546,35 @@ impl<H: Host> Service<H> {
         Ok(())
     }
 
+    /// Deletes the gateway's tenant `t`. The gateway takes a DELETE only for the instance it names
+    /// (`{"instance": ...}`, from its list), or `null` for a namespace an earlier run of it left.
     fn delete_tenant(&self, t: &str) -> Result<(), String> {
+        let list = self.pass_on(&GatewayCall {
+            method: "GET".into(),
+            path: "/v1/tenants".into(),
+            body: None,
+        })?;
+        if list.code != 200 {
+            return Err(format!(
+                "the gateway's tenants: {} {}",
+                list.code, list.body
+            ));
+        }
+        let named = |key: &str| {
+            list.body[key]
+                .as_array()
+                .and_then(|l| l.iter().find(|r| r["name"] == t).cloned())
+        };
+        let instance = match (named("tenants"), named("leftovers")) {
+            (Some(row), _) => row["instance"].clone(),
+            (None, Some(_)) => serde_json::Value::Null,
+            // not there: nothing to delete
+            (None, None) => return Ok(()),
+        };
         let a = self.pass_on(&GatewayCall {
             method: "DELETE".into(),
             path: format!("/v1/tenants/{t}"),
-            body: None,
+            body: Some(serde_json::json!({ "instance": instance })),
         })?;
         match a.code {
             200 | 204 | 404 => Ok(()),
