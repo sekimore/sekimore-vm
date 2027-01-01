@@ -314,7 +314,10 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         println!("each rule for a forge by itself: --all");
     }
     println!();
-    let df_before = same.and_then(|c| c.trusted_dockerfile.as_deref());
+    // against what trusted may be built from now: of whichever project is approved
+    let df_before = current
+        .as_ref()
+        .and_then(|c| c.trusted_dockerfile.as_deref());
     let trusted = TrustedImage::of(df_before, df_version.as_deref());
     if let Some(t) = show_dockerfile(&store, same, &df_path, df.as_deref()) {
         print!("{t}");

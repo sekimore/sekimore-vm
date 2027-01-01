@@ -22,7 +22,7 @@ case $_dg in busybox@sha256:*) ;; *) note "no digest of busybox in trusted: appr
 printf 'FROM busybox:1.36\nRUN echo v1 > /svm-trusted\n' > "$TD_FILE"
 _r=$(svm approve accept --file "$AP_FILE" </dev/null); _c=$?; _s=$(svm status)
 [ $_c = 1 ] && ap_has "$_r" 'trusted.Dockerfile cannot be approved:' && ap_has "$_r" '^line 1: FROM busybox:1.36: name the image by its digest' \
-  && ! ap_has "$_s" 'trusted.Dockerfile'
+  && ! ap_has "$_s" '^rules  trusted from '
 row trusted.from-digest-refused "$(verdict_of $?)" "a FROM without a digest: approve exits $_c, $(printf '%s' "$_r" | grep -A1 'cannot be approved' | tr '\n' ' '); status: $(printf '%s' "$_s" | grep '^rules' | tr '\n' ' ')"
 
 printf 'FROM %s\nRUN echo v1 > /svm-trusted\n' "$_dg" > "$TD_FILE"
@@ -31,7 +31,7 @@ read -r _id _tid <<EOF
 $(td_ids "$_r")
 EOF
 _s=$(svm status)
-_w=$(status_json | json_get '[(z["waiting"].get("trusted_dockerfile") or {}).get("changed"), [w["kind"] for w in z["waiting"].get("warnings") or []]] for z in s["rules"]["versions"] if z["zone"] == "trusted"][0]')
+_w=$(status_json | json_get '[[(z["waiting"].get("trusted_dockerfile") or {}).get("changed"), [w["kind"] for w in z["waiting"].get("warnings") or []]] for z in s["rules"]["versions"] if z["zone"] == "trusted"][0]')
 _r2=$(svm approve accept --file "$AP_FILE" --id "$_id" --trusted-id "${_tid:-none}"); _c2=$?; _s2=$(svm status)
 [ $_c = 1 ] && ap_has "$_r" "^trusted  .*trusted.Dockerfile ${_tid:0:12}, new:" && ap_has "$_r" 'RUN echo v1 > /svm-trusted' && ap_has "$_r" '^trusted gets a Dockerfile' \
   && ap_has "$_s" "^rules  trusted.Dockerfile ${_tid:0:12} waits for you" && [ "$_w" = "[True, ['trusted_image']]" ] \

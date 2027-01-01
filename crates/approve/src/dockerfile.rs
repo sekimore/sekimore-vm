@@ -118,6 +118,16 @@ pub fn check(b: &[u8]) -> Vec<String> {
             say("a here-document (<<): write the lines another way, e.g. with printf".into());
             continue;
         }
+        // a parser takes quotes and escapes out of a flag, this check would not: none there
+        let (flags, _) = split_flags(rest);
+        let odd = |s: &String| s.contains(['"', '\'', '\\']);
+        if let Some((k, v)) = flags.iter().find(|(k, v)| odd(k) || odd(v)) {
+            say(format!(
+                "{kw} --{}: a quote or a backslash in a flag",
+                shown(&format!("{k}={v}"))
+            ));
+            continue;
+        }
         match kw.as_str() {
             "FROM" => {
                 let (flags, body) = split_flags(rest);
@@ -194,7 +204,8 @@ pub fn check(b: &[u8]) -> Vec<String> {
                         "network" => {}
                         "mount" => {
                             for kv in v.split(',') {
-                                if let Some(f) = kv.strip_prefix("from=") {
+                                let (k, f) = kv.split_once('=').unwrap_or((kv, ""));
+                                if k.trim().eq_ignore_ascii_case("from") {
                                     image_ok(f, &stages, "RUN --mount from")
                                         .map_err(&mut say)
                                         .ok();
@@ -332,6 +343,12 @@ fn logical_lines(lines: &[&str], out: &mut Vec<String>) -> Vec<(usize, String)> 
             let cur = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
             i += 1;
             let t = cur.trim_end_matches([' ', '\t']);
+            // whether a parser takes it for an escaped backslash or a continued line is not certain
+            if t.ends_with("\\\\") {
+                out.push(format!(
+                    "line {i}: ends in two backslashes, which can be read two ways"
+                ));
+            }
             match t.strip_suffix('\\') {
                 Some(part) => {
                     buf.push_str(part);
@@ -465,6 +482,19 @@ mod tests {
             "FROM a@sha256:{D}\nRUN --security=insecure true\n"
         ));
         assert!(r[0].starts_with("line 2: RUN --security"), "{r:?}");
+        // what BuildKit may read otherwise than a plain reading
+        for t in [
+            "RUN true \\\\\nFROM evil:latest\n",
+            "RUN --mount=type=bind,\"from=alpine\",target=/m true\n",
+            "RUN --mount=type=bind,From=alpine,target=/m true\n",
+            "RUN --mount=\"type=bind,from=alpine\" true\n",
+            "COPY --from=\\alpine /a /b\n",
+        ] {
+            let t = format!("FROM a@sha256:{D}\n{t}");
+            assert!(!refused(&t).is_empty(), "{t:?}");
+        }
+        let r = refused(&format!("FROM a@sha256:{D}\nRUN true \\\\\nUSER 1\n"));
+        assert!(r[0].starts_with("line 2: ends in two backslashes"), "{r:?}");
         let r = refused(&format!("FROM a@sha256:{D}\nRUN echo \u{202e}x\n"));
         assert_eq!(
             r,
