@@ -550,6 +550,44 @@ pub struct ErrorBody {
     pub error: String,
 }
 
+/// The answer to `GET` [`PATH_CONFIG`]: every key, in their order. A key with a name in it
+/// (`projects.<project>.trusted.add`) is listed with a placeholder, and once more for each name
+/// that has it set.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostConfig {
+    pub keys: Vec<ConfigKey>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConfigKey {
+    pub key: String,
+    /// text, bool, count, size, list or entries.
+    pub kind: String,
+    /// What holds while it is not set, for a person.
+    pub default: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    /// When it was set: seconds since 1970 (UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<i64>,
+}
+
+/// The body of `POST` [`PATH_CONFIG`]. No value unsets the key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SetConfig {
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigChange {
+    /// As it is kept: `forges."ghes.example".scopes`.
+    pub key: String,
+    /// False: it was so already.
+    pub changed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,42 +673,4 @@ mod tests {
         w.relay = false;
         assert!(!w.linked());
     }
-}
-
-/// The answer to `GET` [`PATH_CONFIG`]: every key, in their order. A key with a name in it
-/// (`projects.<project>.trusted.add`) is listed with a placeholder, and once more for each name
-/// that has it set.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct HostConfig {
-    pub keys: Vec<ConfigKey>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ConfigKey {
-    pub key: String,
-    /// text, bool, count, size, list or entries.
-    pub kind: String,
-    /// What holds while it is not set, for a person.
-    pub default: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<serde_json::Value>,
-    /// When it was set: seconds since 1970 (UTC).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changed: Option<i64>,
-}
-
-/// The body of `POST` [`PATH_CONFIG`]. No value unsets the key.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SetConfig {
-    pub key: String,
-    #[serde(default)]
-    pub value: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConfigChange {
-    /// As it is kept: `forges."ghes.example".scopes`.
-    pub key: String,
-    /// False: it was so already.
-    pub changed: bool,
 }
