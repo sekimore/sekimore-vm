@@ -119,6 +119,10 @@ pub trait Api: Send + Sync {
     fn destroy_vm(&self, _name: &str) -> Result<Destroyed, VmsError> {
         Err(VmsError::Failed("zone VMs: not supported".into()))
     }
+    /// Gives a zone VM that does not run another name ([`crate::vms::rename`]).
+    fn rename_vm(&self, _name: &str, _to: &str) -> Result<ZoneVm, VmsError> {
+        Err(VmsError::Failed("zone VMs: not supported".into()))
+    }
     /// Every key of the host config ([`crate::hostconfig::list`]).
     fn host_config(&self) -> Result<HostConfig, ConfigError> {
         Err(ConfigError::Failed("host config: not supported".into()))
@@ -909,6 +913,14 @@ impl<H: Host> Api for Service<H> {
             .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
         // none but the default one runs yet, and that one is not deleted
         vms::destroy(paths, name)
+    }
+    fn rename_vm(&self, name: &str, to: &str) -> Result<ZoneVm, VmsError> {
+        let paths = self
+            .host
+            .paths()
+            .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
+        // none but the default one runs yet, and that one is not renamed
+        vms::rename(paths, name, to)
     }
     fn host_config(&self) -> Result<HostConfig, ConfigError> {
         let paths = self

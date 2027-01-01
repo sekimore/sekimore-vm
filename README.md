@@ -32,6 +32,7 @@ sekimore-vm down      # power off, stop the relays, remove the sockets; disks st
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
 sekimore-vm ls        # the zone VMs: zone (the default one) and those created by name
 sekimore-vm create shop --memory 8G --cpus 4    # record a zone VM; it does not start yet (Issue #101)
+sekimore-vm rename shop store    # another name for one that does not run; its disk stays
 sekimore-vm destroy shop    # delete one that does not run, and its disk; asks you to type the name (--yes)
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones

@@ -402,6 +402,7 @@ new_disk() {
 # ones are not touched (Issue #101). accept.sh and accept-gw.sh
 vms_rows() {
   svm destroy accept-a --yes >/dev/null # left by a run that stopped half-way
+  svm destroy accept-b --yes >/dev/null
   _l=$("$SVM" ls --json 2>&1); _c=$?
   _first=$(echo "$_l" | json_get "'%s %s %s' % (s['vms'][0]['name'], s['vms'][0]['default'], s['vms'][0]['state'])")
   if [ "$_c" = 0 ] && [ "$_first" = "zone True running" ]; then row vms.ls PASS "ls: $_first"; else row vms.ls FAIL "ls exit $_c: ${_first:-$_l}"; fi
@@ -413,6 +414,16 @@ vms_rows() {
   _d="create: exit $_c1 $_r1; listed: $_seen; again: exit $_c2 $_r2; gw: exit $_c3; Bad_Name: exit $_c4"
   if [ "$_c1" = 0 ] && [ "$_seen" = "[('stopped', 4096, 1, False)]" ] && [ "$_c2" = 1 ] && [ "$_c3" = 1 ] && [ "$_c4" = 1 ]; then
     row vms.create PASS "$_d"; else row vms.create FAIL "$_d"; fi
+  # rename: the name only; the same disk and sizes, and a taken or reserved name changes nothing
+  _disk0=$("$SVM" ls --json 2>/dev/null | json_get "''.join(v['disk'] for v in s['vms'] if v['name'] == 'accept-a')")
+  _r1=$(svm rename accept-a accept-b); _c1=$?
+  _seen=$("$SVM" ls --json 2>/dev/null | json_get "'; '.join('%s %s %s' % (v['name'], v['disk'], v.get('memory_mib')) for v in s['vms'] if v['name'].startswith('accept-'))")
+  _r2=$(svm rename accept-b zone); _c2=$?
+  _r3=$(svm rename zone accept-c); _c3=$?
+  _r4=$(svm rename accept-b accept-a); _c4=$?
+  _d="rename: exit $_c1 $_r1; listed: $_seen; to zone: exit $_c2 $_r2; the default one: exit $_c3 $_r3; back: exit $_c4"
+  if [ "$_c1" = 0 ] && [ -n "$_disk0" ] && [ "$_seen" = "accept-b $_disk0 4096" ] && [ "$_c2" = 1 ] && [ "$_c3" = 1 ] && [ "$_c4" = 0 ]; then
+    row vms.rename PASS "$_d"; else row vms.rename FAIL "$_d"; fi
   _r1=$(svm destroy accept-a < /dev/null); _c1=$?
   _r2=$(svm destroy accept-a --yes); _c2=$?
   _gone=$("$SVM" ls --json 2>/dev/null | json_get "'accept-a' not in [v['name'] for v in s['vms']]")

@@ -116,6 +116,7 @@ fn failed(paths: &Paths) -> impl Fn(rusqlite::Error) -> VmsError + '_ {
 }
 
 /// One row, as it was read.
+#[derive(Clone)]
 struct Row {
     name: String,
     id: i64,
@@ -387,6 +388,64 @@ pub fn create(paths: &Paths, c: &CreateVm) -> Result<ZoneVm, VmsError> {
             memory_mib: c.memory_mib,
             cpus: c.cpus,
             disk_mib: c.disk_mib,
+        },
+    ))
+}
+
+/// Gives a zone VM that does not run another name. Only the name changes: its disk, sockets and
+/// logs are kept under its id, so nothing on the disk moves and nothing can be left half-moved.
+/// The caller checks that it does not run (the daemon knows; without one none runs).
+pub fn rename(paths: &Paths, old: &str, new: &str) -> Result<ZoneVm, VmsError> {
+    if old == DEFAULT_VM {
+        return Err(VmsError::Conflict(format!(
+            "{old} is the default zone VM: this version does not rename it"
+        )));
+    }
+    let missing = || VmsError::Missing(format!("{old}: no zone VM of that name"));
+    if !valid_name(old) {
+        return Err(VmsError::Missing(format!(
+            "{old:?}: no zone VM of that name"
+        )));
+    }
+    if !valid_name(new) {
+        return Err(VmsError::Invalid(format!(
+            "{new:?}: a name is a-z 0-9 -, 64 at most, not starting with -"
+        )));
+    }
+    if RESERVED.contains(&new) {
+        return Err(VmsError::Invalid(format!(
+            "{new}: that name is the runtime's own"
+        )));
+    }
+    let Some(mut db) = open(paths, false)? else {
+        return Err(missing());
+    };
+    let t = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(failed(paths))?;
+    let (rows, _) = rows(paths, &t)?;
+    let Some(r) = rows.iter().find(|r| r.name == old) else {
+        return Err(missing());
+    };
+    if old == new {
+        return Ok(row_vm(paths, r));
+    }
+    if rows.iter().any(|r| r.name == new) {
+        return Err(VmsError::Conflict(format!(
+            "{new} is there already: nothing changed"
+        )));
+    }
+    t.execute(
+        "UPDATE vms SET name = ?1 WHERE name = ?2",
+        params![new, old],
+    )
+    .map_err(failed(paths))?;
+    t.commit().map_err(failed(paths))?;
+    Ok(row_vm(
+        paths,
+        &Row {
+            name: new.into(),
+            ..r.clone()
         },
     ))
 }
@@ -741,6 +800,59 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert!(create(&p, &named("b")).unwrap().disk.contains("z3"));
+    }
+
+    #[test]
+    fn rename_keeps_the_disk_and_the_id() {
+        let (_d, p) = home();
+        create(&p, &named("shop")).unwrap();
+        create(&p, &named("other")).unwrap();
+        fs::create_dir_all(p.disks.join("z2")).unwrap();
+        fs::write(p.disk("z2"), b"x").unwrap();
+        let v = rename(&p, "shop", "store").unwrap();
+        assert_eq!(v.name, "store");
+        assert_eq!(v.disk, p.disk("z2").display().to_string());
+        assert!(v.disk_made);
+        let names: Vec<String> = list(&p, VmState::Stopped)
+            .unwrap()
+            .vms
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(names, ["zone", "other", "store"]);
+        // the next create does not get its id
+        assert!(create(&p, &named("shop")).unwrap().disk.contains("z4"));
+    }
+
+    #[test]
+    fn rename_refuses_and_changes_nothing() {
+        let (_d, p) = home();
+        create(&p, &named("a")).unwrap();
+        create(&p, &named("b")).unwrap();
+        for (old, new, code) in [
+            ("a", "b", 409),
+            ("a", "zone", 400),
+            ("a", "gw", 400),
+            ("a", "Bad_Name", 400),
+            ("a", "-a", 400),
+            ("nope", "c", 404),
+            ("zone", "c", 409),
+            ("../a", "c", 404),
+        ] {
+            assert_eq!(
+                rename(&p, old, new).unwrap_err().code(),
+                code,
+                "{old} -> {new}"
+            );
+        }
+        let names: Vec<String> = list(&p, VmState::Stopped)
+            .unwrap()
+            .vms
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(names, ["zone", "a", "b"]);
+        assert_eq!(rename(&p, "a", "a").unwrap().name, "a");
     }
 
     /// Several CLIs and the daemon at once: each its own id, none lost.

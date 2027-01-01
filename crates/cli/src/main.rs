@@ -8,6 +8,8 @@
 //! sekimore-vm ls [--json]          the zone VMs: the default one (zone) and those created by name
 //! sekimore-vm create <name> [--memory <16G>] [--cpus <n>] [--disk <160G>]
 //!                                  record a zone VM; its disk is made at its first start
+//! sekimore-vm rename <name> <new name>
+//!                                  give a zone VM that does not run another name; its disk stays
 //! sekimore-vm destroy <name> [--yes]
 //!                                  delete a zone VM that does not run, and its disk
 //! sekimore-vm shell sandbox|trusted [--root]
@@ -133,7 +135,7 @@ fn main() -> ExitCode {
     if cmd == "ssh-proxy" {
         return ssh::ssh_proxy(&args[1..]);
     }
-    if matches!(cmd, "ls" | "create" | "destroy") {
+    if matches!(cmd, "ls" | "create" | "rename" | "destroy") {
         return match Paths::from_env() {
             Some(p) => vms::main(cmd, &p, &args[1..]),
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
