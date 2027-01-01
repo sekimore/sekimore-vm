@@ -199,6 +199,24 @@ fn exe(name: &str) -> String {
 }
 
 impl Paths {
+    /// The same paths, each absolute: from the folder the program runs in now. For a program
+    /// that leaves that folder.
+    pub fn absolute(self) -> Paths {
+        let a = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
+        Paths {
+            home: a(self.home),
+            openvmm: a(self.openvmm),
+            firmware: a(self.firmware),
+            vfkit: a(self.vfkit),
+            gvproxy: a(self.gvproxy),
+            disks: a(self.disks),
+            approvals: a(self.approvals),
+            settings: a(self.settings),
+            take_settings: self.take_settings,
+            user: self.user.map(a),
+        }
+    }
+
     /// From the environment (see the module's table). `None` when no home can be found.
     pub fn from_env() -> Option<Paths> {
         Self::from_lookup(|k| {
@@ -426,6 +444,12 @@ impl Paths {
 }
 
 /// The path with its links followed; what is not there yet stays as it is written.
+/// Whether `p` is `folder` or in it, links followed and letter case not counted, as
+/// [`Paths::not_shareable`] judges.
+pub fn inside(p: &Path, folder: &Path) -> bool {
+    within(&real(p), &real(folder))
+}
+
 fn real(p: &Path) -> PathBuf {
     let p = std::path::absolute(p).unwrap_or_else(|_| p.to_owned());
     let mut rest = Vec::new();

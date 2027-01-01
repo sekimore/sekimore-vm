@@ -92,11 +92,15 @@ fn daemon() {
         renew: Duration::from_secs(60),
         retry: Duration::from_secs(1),
     };
-    let aws = home.join("bin/aws").display().to_string();
     let log = |m: &str| {
         let _ = writeln!(std::io::stderr(), "credentials: {m}");
     };
-    let creds = Arc::new(Credentials::with(timing, aws, Box::new(log)));
+    let synced = home.join("synced");
+    let creds = Arc::new(Credentials::with(
+        timing,
+        Box::new(move || Ok(vec![synced.clone()])),
+        Box::new(log),
+    ));
     let vm = Arc::new(Vm(home.join("gw.sock"), creds.clone()));
     let api: Arc<dyn Api> = vm.clone();
     std::thread::spawn(move || creds.run(&api));
@@ -360,9 +364,13 @@ impl Drop for Home {
 impl Home {
     fn new(test: &str, gw: Gw) -> Home {
         let d = std::env::temp_dir().join(format!("svm-creds-{test}-{}", std::process::id()));
-        for sub in ["api", "log", "bin", "aws-home"] {
+        for sub in ["api", "log", "bin", "aws-home", "synced/bin", "open/bin"] {
             std::fs::create_dir_all(d.join(sub)).unwrap();
         }
+        for sub in ["", "bin", "aws-home", "synced", "synced/bin", "open/bin"] {
+            std::fs::set_permissions(d.join(sub), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(d.join("open"), std::fs::Permissions::from_mode(0o777)).unwrap();
         let gw = Arc::new(Mutex::new(gw));
         gateway(&d, gw.clone());
         Home(d, None, gw)
@@ -391,11 +399,21 @@ impl Home {
     }
 
     fn starts(&mut self) -> u32 {
+        let bin = self.0.join("bin");
+        self.starts_on(&[bin])
+    }
+
+    /// With these folders before the system's on its PATH.
+    fn starts_on(&mut self, dirs: &[PathBuf]) -> u32 {
+        let mut all = dirs.to_vec();
+        all.extend(["/usr/bin".into(), "/bin".into()]);
+        let path = std::env::join_paths(all).unwrap();
         let d = &self.0;
         let log = std::fs::File::create(d.join("log/daemon.log")).unwrap();
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.args(["daemon", "--exact", "--ignored", "--nocapture"])
             .env("TMPDIR", d.join("log"))
+            .env("PATH", path)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
         self.env(&mut c);
@@ -657,6 +675,26 @@ fn a_typed_value_goes_to_the_gateway_is_given_again_after_a_restart_and_is_in_no
     );
     seen.push(("the second set".into(), [o.stdout, o.stderr].concat()));
 
+    // the rules are withdrawn: the value goes, here and at the gateway, and approving them again
+    // does not bring it back
+    let deletes = |h: &Home| h.gw().seen.iter().filter(|s| s.0 == "DELETE").count();
+    let before = deletes(&h);
+    h.approve(vec![]);
+    until("dropped at the gateway", || deletes(&h) > before);
+    assert!(h.gw().values.is_empty());
+    let (_, t) = h.says(&["credentials", "ls"]);
+    assert!(!t.contains("anthropic"), "{t}");
+    h.approve(vec![approved(
+        "sandbox",
+        "anthropic",
+        "header",
+        &["api.anthropic.com"],
+    )]);
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, t) = h.says(&["credentials", "ls"]);
+    assert!(t.contains("anthropic  header  sandbox  missing"), "{t}");
+    assert_eq!(h.gw().puts("anthropic").len(), 3, "not given again");
+
     files(&h.0, &mut seen);
     let log = seen
         .iter()
@@ -665,6 +703,10 @@ fn a_typed_value_goes_to_the_gateway_is_given_again_after_a_restart_and_is_in_no
     let log = String::from_utf8_lossy(&log.1);
     assert!(log.contains("anthropic for sandbox: given"), "{log}");
     assert!(log.contains("anthropic: cleared had=true"), "{log}");
+    assert!(
+        log.contains("anthropic: the approved rules no longer name it: it was dropped"),
+        "{log}"
+    );
     nowhere(&seen, &[VALUE, VALUE_64]);
 }
 
@@ -730,6 +772,13 @@ const BEDROCK: [&str; 2] = [
 ];
 
 fn aws_home(test: &str, secs: u64, mode: &str) -> Home {
+    let mut h = aws_home_without_daemon(test, secs, mode);
+    h.starts();
+    h.approve(vec![approved("sandbox", "bedrock", "aws-sigv4", &BEDROCK)]);
+    h
+}
+
+fn aws_home_without_daemon(test: &str, secs: u64, mode: &str) -> Home {
     let bedrock = Rule {
         kind: "aws-sigv4",
         region: Some("us-east-1"),
@@ -741,14 +790,12 @@ fn aws_home(test: &str, secs: u64, mode: &str) -> Home {
         rules: rules("sandbox", "bedrock", bedrock),
         ..Gw::default()
     };
-    let mut h = Home::new(test, gw);
+    let h = Home::new(test, gw);
     let bin = h.0.join("bin");
     std::fs::write(bin.join("aws"), AWS).unwrap();
     std::fs::set_permissions(bin.join("aws"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(bin.join("secs"), secs.to_string()).unwrap();
     std::fs::write(bin.join("mode"), mode).unwrap();
-    h.starts();
-    h.approve(vec![approved("sandbox", "bedrock", "aws-sigv4", &BEDROCK)]);
     h
 }
 
@@ -764,7 +811,10 @@ fn an_aws_profile_is_read_on_the_host_and_read_again_before_it_ends() {
     let (code, t) = h.says(&["credentials", "set", "bedrock", "--profile", "dev"]);
     assert_eq!(code, 0, "{t}");
     assert!(
-        t.starts_with("credential bedrock  aws-sigv4  sandbox  set, ends in 1 min  profile dev"),
+        t.starts_with(&format!(
+            "credential bedrock  aws-sigv4  sandbox  set, ends in 1 min  profile dev by {}",
+            h.0.join("bin/aws").display()
+        )),
         "{t}"
     );
     let first = h.gw().puts("bedrock")[0].clone();
@@ -838,10 +888,14 @@ fn a_profile_that_cannot_be_read_says_why_and_nothing_is_given() {
     let h = aws_home("expired", 3600, "expired");
     let (code, t) = h.says(&["credentials", "set", "bedrock", "--profile", "dev"]);
     assert_eq!(code, 1, "{t}");
+    let aws = h.0.join("bin/aws").display().to_string();
     assert_eq!(
         t,
-        "credential bedrock  aws-sigv4  sandbox  missing  profile dev  profile dev: the AWS CLI: Error when retrieving token from sso: Token has expired and refresh failed\n"
+        format!("credential bedrock  aws-sigv4  sandbox  missing  profile dev by {aws}  profile dev: the AWS CLI ended with 255 and 75 bytes on stderr: in a terminal, aws configure export-credentials --profile dev says why; after aws sso login --profile dev it is read again within a minute\n")
     );
+    // what it said is in no log: it may quote what it read
+    let log = std::fs::read_to_string(h.0.join("log/daemon.log")).unwrap();
+    assert!(!log.contains("Token has expired"), "{log}");
     assert!(h.gw().puts("bedrock").is_empty());
     // the person signs in again: the next try, a while later, gives it
     std::fs::write(h.0.join("bin/mode"), "sso").unwrap();
@@ -850,7 +904,52 @@ fn a_profile_that_cannot_be_read_says_why_and_nothing_is_given() {
     });
     let (_, t) = h.says(&["credentials", "ls"]);
     assert!(
-        t.contains("bedrock  aws-sigv4  sandbox  set, ends in 60 min  profile dev\n"),
+        t.contains(&format!(
+            "bedrock  aws-sigv4  sandbox  set, ends in 60 min  profile dev by {aws}\n"
+        )),
         "{t}"
     );
+}
+
+/// The AWS CLI runs with the person's rights: never one that a zone, or anybody else, can change.
+#[test]
+fn an_aws_cli_that_others_can_write_is_refused() {
+    let mut h = aws_home_without_daemon("refused", 3600, "sso");
+    for dir in ["synced/bin", "open/bin"] {
+        let p = h.0.join(dir).join("aws");
+        std::fs::copy(h.0.join("bin/aws"), &p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (synced, open, bin) = (
+        h.0.join("synced/bin"),
+        h.0.join("open/bin"),
+        h.0.join("bin"),
+    );
+    h.starts_on(&[synced, open, bin]);
+    h.approve(vec![approved("sandbox", "bedrock", "aws-sigv4", &BEDROCK)]);
+    let (code, t) = h.says(&["credentials", "set", "bedrock", "--profile", "dev"]);
+    assert_eq!(code, 1, "{t}");
+    assert!(
+        t.contains("aws is in") && t.contains("which is synced with a zone"),
+        "{t}"
+    );
+    assert!(!h.0.join("bin/args").exists(), "it ran");
+    let (_, t) = h.says(&["credentials", "ls"]);
+    assert!(
+        t.contains("bedrock  aws-sigv4  sandbox  missing  not set"),
+        "{t}"
+    );
+    drop(h);
+
+    let mut h = aws_home_without_daemon("open", 3600, "sso");
+    let p = h.0.join("open/bin/aws");
+    std::fs::copy(h.0.join("bin/aws"), &p).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (open, bin) = (h.0.join("open/bin"), h.0.join("bin"));
+    h.starts_on(&[open, bin]);
+    h.approve(vec![approved("sandbox", "bedrock", "aws-sigv4", &BEDROCK)]);
+    let (code, t) = h.says(&["credentials", "set", "bedrock", "--profile", "dev"]);
+    assert_eq!(code, 1, "{t}");
+    assert!(t.contains("which others can write"), "{t}");
+    assert!(!h.0.join("open/bin/args").exists(), "it ran");
 }

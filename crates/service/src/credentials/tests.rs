@@ -153,7 +153,7 @@ fn rules_that_send_a_value_elsewhere_drop_it() {
     let log = said.clone();
     let c = Credentials::with(
         Timing::default(),
-        "/nonexistent".into(),
+        Box::new(|| Ok(vec![])),
         Box::new(move |m: &str| log.lock().unwrap().push(m.into())),
     );
     c.approve(approved()).unwrap();
@@ -184,13 +184,45 @@ fn rules_that_send_a_value_elsewhere_drop_it() {
         ("anthropic", "missing")
     );
     assert!(said.lock().unwrap()[0].contains("anthropic: the approved rules send it elsewhere"));
+    // and the gateway is told in the next round, in the zones the rules had it for
+    assert_eq!(
+        c.lock()
+            .gone
+            .get("anthropic")
+            .map(|z| z.iter().cloned().collect::<Vec<_>>()),
+        Some(vec!["sandbox".to_string()])
+    );
+
+    // rules that no longer name it: gone as well
+    c.approve(approved()).unwrap();
+    let mut given = h(&["api.anthropic.com"]);
+    given.sent.insert("trusted".into(), ("i1".into(), 1));
+    c.lock().held.insert("anthropic".into(), given);
+    let mut fewer = approved();
+    fewer.credentials.remove(1);
+    c.approve(fewer).unwrap();
+    assert!(c.lock().held.is_empty());
+    let zones: Vec<String> = c.lock().gone["anthropic"].iter().cloned().collect();
+    assert_eq!(zones, ["sandbox", "trusted"]);
+    assert!(said.lock().unwrap()[1].contains("anthropic: the approved rules no longer name it"));
+
+    // the same rules of another project: gone, it is set again for them
+    c.approve(approved()).unwrap();
+    c.lock()
+        .held
+        .insert("anthropic".into(), h(&["api.anthropic.com"]));
+    let mut theirs = approved();
+    theirs.project = "other".into();
+    c.approve(theirs).unwrap();
+    assert!(c.lock().held.is_empty());
+    assert!(said.lock().unwrap()[2].contains("another project's"));
 }
 
 #[test]
 fn what_is_not_of_rules_is_refused() {
     let c = Credentials::with(
         Timing::default(),
-        "/nonexistent".into(),
+        Box::new(|| Ok(vec![])),
         Box::new(|_: &str| {}),
     );
     let mut bad = vec![];

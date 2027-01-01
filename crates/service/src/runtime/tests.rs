@@ -1486,7 +1486,9 @@ fn a_zone_gets_the_placeholders_of_its_approved_credentials() {
         w.bundles.insert("trusted", (200, bundle("trusted")));
         w.model_creds.insert("sandbox", (200, creds.to_string()));
     });
-    let c = Arc::new(crate::credentials::Credentials::new());
+    let c = Arc::new(crate::credentials::Credentials::new(Box::new(|| {
+        Ok(vec![])
+    })));
     c.approve(ApprovedCredentials {
         project: "shop".into(),
         credentials: vec![ApprovedCredential {

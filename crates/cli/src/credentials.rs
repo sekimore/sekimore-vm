@@ -128,6 +128,8 @@ fn set(
     let value_base64 = match profile {
         Some(_) => None,
         None => {
+            // a crash while the value is in memory writes no file with it
+            sekimore_vm_service::sys::no_core_dumps().map_err(|e| format!("no core dumps: {e}"))?;
             let v = match std::io::stdin().is_terminal() {
                 true => {
                     let v = typed(&format!("value of {name}: "), VALUE_MAX + 2);

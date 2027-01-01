@@ -315,7 +315,8 @@ pub struct ApprovedCredential {
 
 /// A value for a credential: typed (`value_base64`, for `bearer` and `header`) or read from an
 /// AWS profile on the host (`profile`, for `aws-sigv4`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Its `Debug` has no value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetCredential {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,6 +326,20 @@ pub struct SetCredential {
     /// After this nothing is given any more. None: a typed value for 7 days, a profile's until down
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_unix: Option<u64>,
+}
+
+impl std::fmt::Debug for SetCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetCredential")
+            .field("name", &self.name)
+            .field(
+                "value_base64",
+                &self.value_base64.as_ref().map(|_| "(hidden)"),
+            )
+            .field("profile", &self.profile)
+            .field("expires_unix", &self.expires_unix)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

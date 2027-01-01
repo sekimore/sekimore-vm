@@ -34,6 +34,18 @@ fn answer<T: Serialize>(r: Result<T, ApiError>) -> (u16, Vec<u8>) {
     }
 }
 
+/// Where a body is not what it should be, and which kind of mistake: never its words, which may
+/// quote a value of the body.
+fn body_error(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let what = match e.classify() {
+        Category::Io | Category::Eof => "it ends too early",
+        Category::Syntax => "not JSON",
+        Category::Data => "a field is missing, unknown or of the wrong type",
+    };
+    format!("body: {what} at line {} column {}", e.line(), e.column())
+}
+
 /// A request with a JSON body.
 fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
     body: &[u8],
@@ -41,7 +53,7 @@ fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
 ) -> (u16, Vec<u8>) {
     match serde_json::from_slice(body) {
         Ok(a) => answer(f(a)),
-        Err(e) => error(400, format!("body: {e}")),
+        Err(e) => error(400, body_error(&e)),
     }
 }
 
@@ -64,7 +76,7 @@ fn config_route(api: &dyn Api, method: &str, body: &[u8]) -> (u16, Vec<u8>) {
         "GET" => config_answer(api.host_config()),
         "POST" => match serde_json::from_slice::<SetConfig>(body) {
             Ok(c) => config_answer(api.set_config(&c)),
-            Err(e) => error(400, format!("body: {e}")),
+            Err(e) => error(400, body_error(&e)),
         },
         _ => error(405, format!("{method} {PATH_CONFIG}: GET or POST")),
     }
@@ -77,7 +89,7 @@ fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u1
             "GET" => vms_answer(api.zone_vms()),
             "POST" => match serde_json::from_slice(body) {
                 Ok(c) => vms_answer(api.create_vm(&c)),
-                Err(e) => error(400, format!("body: {e}")),
+                Err(e) => error(400, body_error(&e)),
             },
             _ => error(405, format!("{method} {path}: GET or POST")),
         });
@@ -93,7 +105,7 @@ fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u1
         return Some(match method {
             "POST" => match serde_json::from_slice::<RenameVm>(body) {
                 Ok(r) => vms_answer(api.rename_vm(name, &r.to)),
-                Err(e) => error(400, format!("body: {e}")),
+                Err(e) => error(400, body_error(&e)),
             },
             _ => error(405, format!("{method} {path}: POST")),
         });

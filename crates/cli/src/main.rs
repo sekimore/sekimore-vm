@@ -439,6 +439,51 @@ fn call_with(
     })
 }
 
+/// What of the environment the daemon gets: what finds the person's folders and programs, the
+/// agent that signs, and the system's own.
+fn daemon_keeps(k: &str) -> bool {
+    const KEEP: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "PATH",
+        "TMPDIR",
+        "SSH_AUTH_SOCK",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_RUNTIME_DIR",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "RUST_BACKTRACE",
+        "USERPROFILE",
+        "USERNAME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "SystemRoot",
+        "SystemDrive",
+        "windir",
+        "TEMP",
+        "TMP",
+        "ComSpec",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+    ];
+    let windows = cfg!(windows);
+    KEEP.iter().any(|w| {
+        if windows {
+            w.eq_ignore_ascii_case(k)
+        } else {
+            *w == k
+        }
+    }) || k.starts_with("SEKIMORE_VM_")
+        || k.starts_with("SVM_")
+}
+
 fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     sys::private_dir(&paths.log_dir())
@@ -449,6 +494,14 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
         .open(paths.log_dir().join("daemon.log"))
         .map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
+    // not the whole environment of this shell, which a folder's tools (mise, direnv) may have set
+    // from files a zone writes. The daemon leaves this folder itself, once it has its paths
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if k.to_str().is_some_and(daemon_keeps) {
+            cmd.env(k, v);
+        }
+    }
     cmd.arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -4,9 +4,16 @@
 //! long-lived: for those a session is asked of STS, and only that goes to the gateway.
 //!
 //! What the program prints is a credential: it is read into memory that is wiped, and it is in no
-//! error and no log.
+//! error and no log. Neither is what it says on stderr, which may quote its input.
+//!
+//! The program runs with the person's rights on the host, so it has to be theirs: found once, at
+//! `set`, as an absolute path that no zone can write ([`locate`], [`trusted`]), and started with a
+//! clean environment and a fixed folder ([`Env`]). Its settings files are refused where a zone can
+//! write them.
 
+use std::ffi::OsString;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -67,13 +74,166 @@ struct SessionKeys {
     expiration: String,
 }
 
-/// The profile's short-lived credentials, by `program` (the AWS CLI).
-pub fn fetch(program: &str, profile: &str, now: u64) -> Result<Keys, String> {
+/// The program's name on this system.
+pub const PROGRAM: &str = if cfg!(windows) { "aws.exe" } else { "aws" };
+
+/// The first AWS CLI on `path` (the daemon's `PATH`), as an absolute path that is [`trusted`]. A
+/// relative folder before it is refused, not passed over: it would be the daemon's folder's.
+pub fn locate(path: Option<&std::ffi::OsStr>, synced: &[PathBuf]) -> Result<PathBuf, String> {
+    for dir in std::env::split_paths(path.unwrap_or_default()) {
+        let p = dir.join(PROGRAM);
+        if !p.is_file() {
+            continue;
+        }
+        if !dir.is_absolute() {
+            return Err(format!(
+                "the first {PROGRAM} on the PATH is in a relative folder ({}): take it out of the PATH of the shell that runs up",
+                one_line(&dir.display().to_string())
+            ));
+        }
+        trusted(&p, synced)?;
+        return Ok(p);
+    }
+    Err(format!(
+        "no AWS CLI ({PROGRAM}) on the PATH of the daemon: install AWS CLI v2, then down and up"
+    ))
+}
+
+/// Whether `p` may run with the person's rights: absolute, not in a folder synced with a zone (by
+/// its own path or where its links lead), and, on Unix, neither it nor a folder above it writable
+/// by others or owned by another user (a folder with the sticky bit, such as /tmp, is not counted).
+pub fn trusted(p: &Path, synced: &[PathBuf]) -> Result<(), String> {
+    let shown = || one_line(&p.display().to_string());
+    if !p.is_absolute() {
+        return Err(format!("{}: not an absolute path", shown()));
+    }
+    let real = p.canonicalize().map_err(|e| format!("{}: {e}", shown()))?;
+    if let Some(f) = synced
+        .iter()
+        .find(|f| crate::config::inside(p, f) || crate::config::inside(&real, f))
+    {
+        return Err(format!(
+            "{} is in {}, which is synced with a zone: what runs with your rights cannot be there",
+            shown(),
+            one_line(&f.display().to_string())
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid has no preconditions and cannot fail
+        let me = unsafe { libc::getuid() };
+        let mut at = Some(real.as_path());
+        while let Some(x) = at {
+            let m = std::fs::metadata(x).map_err(|e| format!("{}: {e}", x.display()))?;
+            let sticky = m.is_dir() && m.mode() & 0o1000 != 0;
+            if (m.mode() & 0o022 != 0 && !sticky) || (m.uid() != 0 && m.uid() != me) {
+                return Err(format!(
+                    "{} is in {}, which others can write: the AWS CLI has to be where only you or the system can",
+                    shown(),
+                    one_line(&x.display().to_string())
+                ));
+            }
+            at = x.parent();
+        }
+    }
+    Ok(())
+}
+
+/// What the AWS CLI is started with: nothing of the daemon's environment but these, and a fixed
+/// folder.
+pub struct Env {
+    vars: Vec<(&'static str, OsString)>,
+    dir: PathBuf,
+}
+
+impl Env {
+    /// From the daemon's environment (`get`). Its settings files, as named or by default, may not be
+    /// in a synced folder.
+    pub fn new(get: impl Fn(&str) -> Option<OsString>, synced: &[PathBuf]) -> Result<Env, String> {
+        let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = get(home_key).map(PathBuf::from);
+        let mut vars: Vec<(&'static str, OsString)> = vec![("AWS_PAGER", OsString::new())];
+        let keep: &[&'static str] = if cfg!(windows) {
+            &[
+                "USERPROFILE",
+                "SystemRoot",
+                "SystemDrive",
+                "windir",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "TEMP",
+                "TMP",
+                "ProgramData",
+                "ProgramFiles",
+                "USERNAME",
+            ]
+        } else {
+            &["HOME", "USER", "LOGNAME", "LANG"]
+        };
+        for k in keep {
+            if let Some(v) = get(k) {
+                vars.push((k, v));
+            }
+        }
+        for (key, default) in [
+            ("AWS_CONFIG_FILE", "config"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+        ] {
+            let named = get(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let Some(f) = named
+                .clone()
+                .or_else(|| home.as_ref().map(|h| h.join(".aws").join(default)))
+            else {
+                continue;
+            };
+            if !f.is_absolute() {
+                return Err(format!("{key}: not an absolute path"));
+            }
+            if let Some(d) = synced.iter().find(|d| crate::config::inside(&f, d)) {
+                return Err(format!(
+                    "the AWS settings {} are in {}, which is synced with a zone: a zone could change what the AWS CLI runs",
+                    one_line(&f.display().to_string()),
+                    one_line(&d.display().to_string())
+                ));
+            }
+            if let Some(f) = named {
+                vars.push((key, f.into_os_string()));
+            }
+        }
+        let dir = if cfg!(windows) {
+            get("SystemRoot").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from)
+        } else {
+            PathBuf::from("/")
+        };
+        Ok(Env { vars, dir })
+    }
+
+    fn apply(&self, c: &mut Command, program: &Path) {
+        let system = if cfg!(windows) {
+            self.dir.join("System32")
+        } else {
+            PathBuf::from("/usr/bin:/bin:/usr/sbin:/sbin")
+        };
+        let mut path = OsString::from(program.parent().unwrap_or(Path::new("/")));
+        path.push(if cfg!(windows) { ";" } else { ":" });
+        path.push(system);
+        c.env_clear().current_dir(&self.dir).env("PATH", path);
+        for (k, v) in &self.vars {
+            c.env(k, v);
+        }
+    }
+}
+
+/// The profile's short-lived credentials, by `program` (the AWS CLI, [`trusted`]) in `env`.
+pub fn fetch(program: &Path, env: &Env, profile: &str, now: u64) -> Result<Keys, String> {
     if !valid_profile(profile) {
         return Err("not the name of an AWS profile".into());
     }
     let out = run(
         program,
+        env,
+        profile,
         &[
             "configure",
             "export-credentials",
@@ -104,6 +264,8 @@ pub fn fetch(program: &str, profile: &str, now: u64) -> Result<Keys, String> {
             let secs = SESSION_SECS.to_string();
             let out = run(
                 program,
+                env,
+                profile,
                 &[
                     "sts",
                     "get-session-token",
@@ -138,22 +300,23 @@ pub fn fetch(program: &str, profile: &str, now: u64) -> Result<Keys, String> {
     Ok(keys)
 }
 
-/// Its output, or why there is none: its own words, as one line, never what it printed on stdout.
-fn run(program: &str, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, String> {
+/// Its output, or why there is none: its exit code and how much it said, never what (it may quote
+/// what it read).
+fn run(
+    program: &Path,
+    env: &Env,
+    profile: &str,
+    args: &[&str],
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut c = Command::new(program);
+    env.apply(&mut c, program);
     c.args(args)
-        // nothing that waits for a person, in a daemon
-        .env("AWS_PAGER", "")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            "no AWS CLI (aws) on the PATH of the daemon: install AWS CLI v2, then run up again"
-                .to_string()
-        }
-        _ => format!("the AWS CLI: {e}"),
-    })?;
+    let mut child = c
+        .spawn()
+        .map_err(|e| format!("the AWS CLI {}: {e}", program.display()))?;
     let out = child.stdout.take().map(|o| {
         std::thread::spawn(move || {
             let mut b = Zeroizing::new(Vec::with_capacity(OUTPUT_MAX as usize + 1));
@@ -172,12 +335,13 @@ fn run(program: &str, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, String> {
     let out = out.and_then(|t| t.join().ok()).unwrap_or_default();
     let err = err.and_then(|t| t.join().ok()).unwrap_or_default();
     if code != Some(0) {
-        let said = one_line(&String::from_utf8_lossy(&err));
-        return Err(match said.is_empty() {
-            true => format!("the AWS CLI ended with {code:?}"),
-            false => format!("the AWS CLI: {said}"),
-        });
+        let code = code.map_or("a signal".to_string(), |c| c.to_string());
+        return Err(format!(
+            "the AWS CLI ended with {code} and {} bytes on stderr: in a terminal, aws configure export-credentials --profile {profile} says why; after aws sso login --profile {profile} it is read again within a minute",
+            err.len()
+        ));
     }
+    drop(err);
     if out.len() as u64 > OUTPUT_MAX {
         return Err("the AWS CLI printed too much".into());
     }
@@ -257,6 +421,109 @@ pub fn unix_of(t: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn dir(name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("svm-aws-{name}-{}", std::process::id()));
+        for sub in ["bin", "synced/bin", "open/bin", "rel"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        for sub in ["", "bin", "synced", "synced/bin", "open/bin"] {
+            std::fs::set_permissions(d.join(sub), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(d.join("open"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        for sub in ["bin", "synced/bin", "open/bin"] {
+            std::fs::write(d.join(sub).join(PROGRAM), "#!/bin/sh\n").unwrap();
+            let p = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(d.join(sub).join(PROGRAM), p).unwrap();
+        }
+        d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_aws_cli_is_one_that_no_zone_can_write() {
+        let d = dir("locate");
+        let synced = vec![d.join("synced")];
+        let path = |dirs: &[PathBuf]| std::env::join_paths(dirs).unwrap();
+        let bin = d.join("bin");
+        // the first one on the PATH, where nobody else writes
+        let found = locate(Some(&path(&[d.join("none"), bin.clone()])), &synced);
+        assert_eq!(found, Ok(bin.join(PROGRAM)));
+        // never one after a folder a zone writes, or others can: refused, not passed over
+        let e = locate(Some(&path(&[d.join("synced/bin"), bin.clone()])), &synced).unwrap_err();
+        assert!(e.contains("synced with a zone"), "{e}");
+        let e = locate(Some(&path(&[d.join("open/bin"), bin.clone()])), &synced).unwrap_err();
+        assert!(e.contains("which others can write"), "{e}");
+        // nor by a link from a folder of its own
+        std::os::unix::fs::symlink(d.join("synced/bin/aws"), d.join("rel/aws")).unwrap();
+        let e = trusted(&d.join("rel/aws"), &synced).unwrap_err();
+        assert!(e.contains("synced with a zone"), "{e}");
+        assert!(trusted(Path::new("rel/aws"), &synced).is_err());
+        let e = locate(Some(&path(&[d.join("none")])), &synced).unwrap_err();
+        assert!(e.starts_with("no AWS CLI"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_aws_cli_gets_a_clean_environment_and_no_settings_of_a_zone() {
+        let d = dir("env");
+        let synced = vec![d.join("synced")];
+        let home = d.join("home");
+        let vars = |extra: Option<(&'static str, PathBuf)>| {
+            let home = home.clone();
+            move |k: &str| match (k, &extra) {
+                ("HOME", _) => Some(home.clone().into_os_string()),
+                ("PATH", _) => Some("/somewhere/of/a/zone".into()),
+                ("AWS_ACCESS_KEY_ID", _) => Some("AKIAFROMTHESHELL".into()),
+                (k, Some((e, v))) if k == *e => Some(v.clone().into_os_string()),
+                _ => None,
+            }
+        };
+        let env = Env::new(vars(None), &synced).unwrap();
+        let program = d.join("bin").join(PROGRAM);
+        let mut c = Command::new(&program);
+        env.apply(&mut c, &program);
+        let set: Vec<(String, Option<String>)> = c
+            .get_envs()
+            .map(|(k, v)| {
+                let v = v.map(|v| v.to_string_lossy().into_owned());
+                (k.to_string_lossy().into_owned(), v)
+            })
+            .collect();
+        let of = |k: &str| {
+            set.iter()
+                .find(|(n, _)| n == k)
+                .and_then(|(_, v)| v.clone())
+        };
+        assert_eq!(of("HOME"), Some(home.display().to_string()));
+        assert_eq!(
+            of("PATH"),
+            Some(format!(
+                "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                d.join("bin").display()
+            ))
+        );
+        assert_eq!(of("AWS_PAGER"), Some(String::new()));
+        assert_eq!(of("AWS_ACCESS_KEY_ID"), None);
+        assert_eq!(c.get_current_dir(), Some(Path::new("/")));
+        // settings in a folder a zone writes: refused
+        let e = Env::new(
+            vars(Some(("AWS_CONFIG_FILE", d.join("synced/aws")))),
+            &synced,
+        );
+        assert!(e.is_err_and(|e| e.contains("synced with a zone")));
+        let e = Env::new(vars(Some(("AWS_CONFIG_FILE", "aws".into()))), &synced);
+        assert!(e.is_err_and(|e| e.contains("not an absolute path")));
+        let e = Env::new(
+            |k: &str| (k == "HOME").then(|| d.join("synced").into()),
+            &synced,
+        );
+        assert!(e.is_err_and(|e| e.contains("synced with a zone")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn times_as_the_aws_cli_writes_them() {

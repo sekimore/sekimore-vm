@@ -7,15 +7,19 @@
 //!
 //! - Which names, kinds and hosts: from the host's own copy of the approved rules
 //!   ([`Credentials::approve`]), never from the gateway's answer. A value goes for the hosts it was
-//!   set for; rules approved later that send it elsewhere drop it here too.
+//!   set for; rules approved later that send it elsewhere drop it here too, and so do rules that no
+//!   longer name it, or rules of another project: a value is set again for each approval that
+//!   takes it back.
 //! - Given again whenever the gateway does not have it: after a restart of the gw VM, or of the
 //!   gateway, and after rules were put in force again (each makes a new instance of a zone).
-//! - A profile's credentials are read again before they end, while the daemon runs.
+//! - A profile's credentials are read again before they end, while the daemon runs, by the AWS CLI
+//!   that was found at `set` ([`aws::locate`]).
 //! - Gone with the daemon (`down`), and with `clear`. Never in a log, a file, an answer or an error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::Shutdown;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +56,8 @@ const NOT_RUNNING: &str = "the gw VM does not run";
 pub const REFUSED: &str = "the gateway refused it";
 
 type Log = Box<dyn Fn(&str) + Send + Sync>;
+/// The host's folders that are synced with a zone, of every project.
+pub type Synced = Box<dyn Fn() -> Result<Vec<PathBuf>, String> + Send + Sync>;
 
 /// When the daemon looks and reads again.
 #[derive(Debug, Clone)]
@@ -82,7 +88,19 @@ enum Secret {
 
 enum Source {
     Typed,
-    Profile(String),
+    /// The profile, and the AWS CLI that reads it
+    Profile(String, PathBuf),
+}
+
+impl Source {
+    fn shown(&self) -> String {
+        match self {
+            Source::Typed => "typed".into(),
+            Source::Profile(p, aws) => {
+                format!("profile {p} by {}", one_line(&aws.display().to_string()))
+            }
+        }
+    }
 }
 
 /// A value the person set.
@@ -125,6 +143,8 @@ struct Inner {
     /// Why the gateway cannot be asked
     gateway: Option<String>,
     said: BTreeMap<String, Instant>,
+    /// Values that were dropped, and the zones whose gateway may still have them
+    gone: BTreeMap<String, BTreeSet<String>>,
 }
 
 pub struct Credentials {
@@ -133,8 +153,7 @@ pub struct Credentials {
     /// One round with the gateway at a time.
     turn: Mutex<()>,
     timing: Timing,
-    /// The AWS CLI
-    aws: String,
+    synced: Synced,
     log: Log,
 }
 
@@ -277,22 +296,22 @@ pub fn variables(
 }
 
 impl Credentials {
-    pub fn new() -> Credentials {
+    pub fn new(synced: Synced) -> Credentials {
         let log = |m: &str| {
             // not eprintln!, which panics when it cannot write
             let _ = writeln!(std::io::stderr(), "credentials: {m}");
         };
-        Credentials::with(Timing::default(), "aws".into(), Box::new(log))
+        Credentials::with(Timing::default(), synced, Box::new(log))
     }
 
-    /// With other times, another AWS CLI and another log: for tests.
-    pub fn with(timing: Timing, aws: String, log: Log) -> Credentials {
+    /// With other times and another log: for tests.
+    pub fn with(timing: Timing, synced: Synced, log: Log) -> Credentials {
         Credentials {
             inner: Mutex::default(),
             changed: Condvar::new(),
             turn: Mutex::new(()),
             timing,
-            aws,
+            synced,
             log,
         }
     }
@@ -302,7 +321,9 @@ impl Credentials {
     }
 
     /// The credentials of the rules a person approved, in place of those before. A value that was
-    /// set for other hosts, or another kind, goes.
+    /// set for other hosts, or another kind, goes; so does one the rules no longer name, and every
+    /// one when the rules are another project's. The gateway is told to drop them in the next
+    /// round.
     pub fn approve(&self, a: ApprovedCredentials) -> Result<(), String> {
         let ok = a.credentials.len() <= 64
             && a.credentials.iter().all(|c| {
@@ -318,22 +339,32 @@ impl Credentials {
             return Err("not credentials of rules".into());
         }
         let mut g = self.lock();
+        let other = g.approved.project != a.project;
         let mut gone = Vec::new();
         for (name, h) in &g.held {
-            let mut of = a.credentials.iter().filter(|c| c.name == *name);
-            if of.any(|c| !h.fits(c)) {
-                gone.push(name.clone());
-            }
+            let of: Vec<_> = a.credentials.iter().filter(|c| c.name == *name).collect();
+            let why = match () {
+                _ if other => "the approved rules are another project's now",
+                _ if of.is_empty() => "the approved rules no longer name it",
+                _ if of.iter().any(|c| !h.fits(c)) => {
+                    "the approved rules send it elsewhere, or as another kind, now"
+                }
+                _ => continue,
+            };
+            gone.push((name.clone(), why));
         }
-        for name in &gone {
-            g.held.remove(name);
+        for (name, _) in &gone {
+            let old = g.approved.credentials.iter().filter(|c| c.name == *name);
+            let mut zones: BTreeSet<String> = old.map(|c| c.zone.clone()).collect();
+            if let Some(h) = g.held.remove(name) {
+                zones.extend(h.sent.into_keys());
+            }
+            g.gone.entry(name.clone()).or_default().extend(zones);
         }
         g.approved = a;
         drop(g);
-        for name in gone {
-            (self.log)(&format!(
-                "{name}: the approved rules send it elsewhere, or as another kind, now: it was dropped"
-            ));
+        for (name, why) in gone {
+            (self.log)(&format!("{name}: {why}: it was dropped"));
         }
         self.changed.notify_all();
         Ok(())
@@ -369,12 +400,15 @@ impl Credentials {
             Some(u) => u,
             None => u64::MAX,
         };
-        let (source, secret) = match (a.kind.as_str(), s.value_base64, s.profile) {
+        let (source, secret, until) = match (a.kind.as_str(), s.value_base64, s.profile) {
             ("aws-sigv4", None, Some(p)) => {
                 if !aws::valid_profile(&p) {
                     return Err("--profile: not the name of an AWS profile".into());
                 }
-                (Source::Profile(p), None)
+                let synced = (self.synced)()?;
+                let program = aws::locate(std::env::var_os("PATH").as_deref(), &synced)?;
+                aws::Env::new(|k| std::env::var_os(k), &synced)?;
+                (Source::Profile(p, program), None, until)
             }
             ("aws-sigv4", _, _) => {
                 return Err(format!(
@@ -386,7 +420,8 @@ impl Credentials {
                 if until != u64::MAX && until > now + MAX_LIFETIME {
                     return Err("--expires: at most 7 days ahead".into());
                 }
-                (Source::Typed, Some(token(&v)?))
+                // without --expires, as long as the gateway keeps it: then it is set again
+                (Source::Typed, Some(token(&v)?), until.min(now + SENT_MAX))
             }
             _ => {
                 return Err(format!(
@@ -403,6 +438,7 @@ impl Credentials {
             // not while a round has the value before it in hand: it would count this one as given
             let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
             let mut g = self.lock();
+            g.gone.remove(&s.name);
             g.held.insert(
                 s.name.clone(),
                 Held {
@@ -481,7 +517,9 @@ impl Credentials {
 
     /// Drops every value: the daemon ends.
     pub fn forget_all(&self) {
-        self.lock().held.clear();
+        let mut g = self.lock();
+        g.held.clear();
+        g.gone.clear();
     }
 
     pub fn status(&self) -> Vec<CredentialStatus> {
@@ -506,10 +544,7 @@ impl Credentials {
                 kind: a.kind.clone(),
                 zones: vec![a.zone.clone()],
                 state: state.into(),
-                source: held.map(|h| match &h.source {
-                    Source::Typed => "typed".into(),
-                    Source::Profile(p) => format!("profile {p}"),
-                }),
+                source: held.map(|h| h.source.shown()),
                 expires_unix: held.and_then(Held::expires),
                 variables: names(a).into_iter().map(|(n, _)| n.to_string()).collect(),
                 why,
@@ -522,10 +557,7 @@ impl Credentials {
                     kind: h.kind.clone(),
                     zones: vec![],
                     state: self.state(h, now, name, None).0.into(),
-                    source: Some(match &h.source {
-                        Source::Typed => "typed".into(),
-                        Source::Profile(p) => format!("profile {p}"),
-                    }),
+                    source: Some(h.source.shown()),
                     expires_unix: h.expires(),
                     variables: vec![],
                     why: None,
@@ -543,7 +575,7 @@ impl Credentials {
         gateway: Option<&str>,
     ) -> (&'static str, Option<String>) {
         let again = command(name, &h.kind);
-        let renews = matches!(h.source, Source::Profile(_)) && h.until > now;
+        let renews = matches!(h.source, Source::Profile(..)) && h.until > now;
         match h.expires() {
             None => ("missing", Some(h.why.clone().unwrap_or(again))),
             Some(e) if e <= now => (
@@ -565,7 +597,7 @@ impl Credentials {
     pub fn run(self: &Arc<Self>, api: &Arc<dyn Api>) {
         loop {
             let mut g = self.lock();
-            while g.held.is_empty() {
+            while g.held.is_empty() && g.gone.is_empty() {
                 g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
             }
             drop(g);
@@ -588,6 +620,7 @@ impl Credentials {
     fn round(&self, api: &dyn Api) {
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let now = now_unix();
+        self.drop_gone(api);
         self.renew(now);
         let zones: Vec<String> = {
             let g = self.lock();
@@ -615,7 +648,7 @@ impl Credentials {
 
     /// Reads again the profiles whose credentials end within [`Timing::renew`], or have none.
     fn renew(&self, now: u64) {
-        let due: Vec<(String, String)> = {
+        let due: Vec<(String, String, PathBuf)> = {
             let mut g = self.lock();
             for h in g.held.values_mut() {
                 if h.until <= now && h.now.is_some() {
@@ -626,25 +659,26 @@ impl Credentials {
             g.held
                 .iter()
                 .filter_map(|(name, h)| {
-                    let Source::Profile(p) = &h.source else {
+                    let Source::Profile(p, aws) = &h.source else {
                         return None;
                     };
                     let soon = h
                         .expires()
                         .is_none_or(|e| e.saturating_sub(now) < self.timing.renew.as_secs());
                     let waited = h.read.is_none_or(|(t, _)| t.elapsed() >= self.timing.retry);
-                    (h.until > now && soon && waited).then(|| (name.clone(), p.clone()))
+                    (h.until > now && soon && waited)
+                        .then(|| (name.clone(), p.clone(), aws.clone()))
                 })
                 .collect()
         };
-        for (name, profile) in due {
+        for (name, profile, program) in due {
             // without the lock: it may take its time
-            let got = aws::fetch(&self.aws, &profile, now);
+            let got = self.read_profile(&program, &profile, now);
             let mut g = self.lock();
             let Some(h) = g.held.get_mut(&name) else {
                 continue;
             };
-            if !matches!(&h.source, Source::Profile(p) if *p == profile) {
+            if !matches!(&h.source, Source::Profile(p, a) if *p == profile && *a == program) {
                 continue;
             }
             match got {
@@ -749,6 +783,43 @@ impl Credentials {
         Ok(())
     }
 
+    /// A profile's credentials, by the AWS CLI found at `set`: still only if no zone can have
+    /// changed it or its settings since.
+    fn read_profile(
+        &self,
+        program: &std::path::Path,
+        profile: &str,
+        now: u64,
+    ) -> Result<aws::Keys, String> {
+        let synced = (self.synced)()?;
+        aws::trusted(program, &synced)?;
+        let env = aws::Env::new(|k| std::env::var_os(k), &synced)?;
+        aws::fetch(program, &env, profile, now)
+    }
+
+    /// Tells the gateway to drop the values that were dropped here; a zone that cannot be asked
+    /// now is asked again in the next round.
+    fn drop_gone(&self, api: &dyn Api) {
+        let gone = std::mem::take(&mut self.lock().gone);
+        let mut left: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (name, zones) in gone {
+            for zone in zones {
+                if let Err(e) = self.delete(api, &zone, &name) {
+                    self.seldom(&format!(
+                        "{name}: dropped, but not yet at the gateway of {zone}: {e}"
+                    ));
+                    left.entry(name.clone()).or_default().insert(zone);
+                }
+            }
+        }
+        let mut g = self.lock();
+        for (name, zones) in left {
+            if !g.held.contains_key(&name) {
+                g.gone.entry(name).or_default().extend(zones);
+            }
+        }
+    }
+
     fn delete(&self, api: &dyn Api, zone: &str, name: &str) -> Result<(), String> {
         let (code, body) =
             self.call(api, "GET", &format!("/v1/tenants/{zone}/credentials"), b"")?;
@@ -800,12 +871,6 @@ impl Credentials {
             drop(g);
             (self.log)(m);
         }
-    }
-}
-
-impl Default for Credentials {
-    fn default() -> Credentials {
-        Credentials::new()
     }
 }
 

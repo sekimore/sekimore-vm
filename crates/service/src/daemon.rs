@@ -31,6 +31,11 @@ fn ctx(what: &str, e: impl std::fmt::Display) -> io::Error {
 /// Runs the daemon until `down`. Returns an error when it cannot start.
 pub fn run(paths: Paths) -> io::Result<()> {
     sys::no_core_dumps().map_err(|e| ctx("no core dumps", e))?;
+    // not the folder of the shell that ran `up`, which may be one a zone writes: nothing the
+    // daemon starts looks there
+    let paths = paths.absolute();
+    std::env::set_current_dir(if cfg!(windows) { "\\" } else { "/" })
+        .map_err(|e| ctx("the root folder", e))?;
     for d in paths.private_dirs() {
         sys::private_dir(&d).map_err(|e| ctx(&d.display().to_string(), e))?;
     }
@@ -72,7 +77,11 @@ pub fn run(paths: Paths) -> io::Result<()> {
         paths.home.join("secrets.json"),
         paths.clone(),
     ));
-    let credentials = Arc::new(Credentials::new());
+    let of = paths.clone();
+    let credentials = Arc::new(Credentials::new(Box::new(move || {
+        let all = crate::folders::settings(&of)?;
+        Ok(all.into_iter().map(|f| f.host).collect())
+    })));
     let svc = Service::new(host, Timing::default())
         .with_folders(folders)
         .with_signing(signing.clone())
