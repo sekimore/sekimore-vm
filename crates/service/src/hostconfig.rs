@@ -851,6 +851,7 @@ fn json_of(v: &toml::de::DeValue<'_>) -> Option<Json> {
 
 /// For tests: the keys of a settings text in place of all that are set, checked as each
 /// `config <key> <value>` is.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn import_text(paths: &Paths, text: &str) -> Result<Vec<String>, ConfigError> {
     let keys = keys_of_file(text).map_err(ConfigError::Invalid)?;
@@ -866,6 +867,7 @@ pub fn import_text(paths: &Paths, text: &str) -> Result<Vec<String>, ConfigError
 }
 
 /// For tests: a home in `dir`, its host config `text`.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn test_home(dir: &Path, text: &str) -> Paths {
     let at = |p: &str| Some(dir.join(p));
