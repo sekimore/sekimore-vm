@@ -16,6 +16,10 @@
 //! | POST | `/v1/secrets/approved` | `{}`: these [`ApprovedSecrets`] and no others may be given to the gateway |
 //! | POST | `/v1/secrets/login` | a sign-in to a forge ([`Login`]), one [`LoginEvent`] on a line, until it is done. Closing the connection stops it at once |
 //! | POST | `/v1/secrets/logout` | [`LoggedOut`]: the token of a [`SecretId`] is not kept any more |
+//! | POST | `/v1/credentials/approved` | `{}`: these [`ApprovedCredentials`], from the host's own copy of the approved rules, and no others may be given to the gateway |
+//! | GET | `/v1/credentials` | [`CredentialStatus`] for each credential for a model provider: names, kinds, expiry, never values |
+//! | POST | `/v1/credentials/set` | takes [`SetCredential`]; its [`CredentialStatus`] once the daemon has the value (in memory only) and has tried to give it to the gateway |
+//! | POST | `/v1/credentials/clear` | takes [`ClearCredential`]; its [`CredentialStatus`] once the value is gone here and the gateway was told |
 //! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
 //! | POST | `/v1/zones/bundles` | takes [`Bundles`]; a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
 //! | GET | `/v1/vms` | [`ZoneVms`]: every zone VM, the default one first |
@@ -56,6 +60,10 @@ pub const PATH_BUNDLES: &str = "/v1/zones/bundles";
 pub const PATH_SECRETS_APPROVED: &str = "/v1/secrets/approved";
 pub const PATH_LOGIN: &str = "/v1/secrets/login";
 pub const PATH_LOGOUT: &str = "/v1/secrets/logout";
+pub const PATH_CREDENTIALS: &str = "/v1/credentials";
+pub const PATH_CREDENTIALS_APPROVED: &str = "/v1/credentials/approved";
+pub const PATH_CREDENTIALS_SET: &str = "/v1/credentials/set";
+pub const PATH_CREDENTIALS_CLEAR: &str = "/v1/credentials/clear";
 pub const PATH_PROXY: &str = "/v1/proxy";
 pub const PATH_PROXY_PASSWORD: &str = "/v1/proxy/password";
 /// The zone VMs: `GET` lists them, `POST` creates one; `DELETE` on [`PATH_VMS`]`/{name}` deletes one.
@@ -194,6 +202,9 @@ pub struct DaemonInfo {
     /// The upstream proxy of the person's settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyStatus>,
+    /// The credentials for model providers that the approved rules have, or that are set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<CredentialStatus>,
 }
 
 /// The proxy that all of the gateway's connections go through. Its password is in no answer.
@@ -272,6 +283,73 @@ pub struct SecretStatus {
     /// Whose it is, by the forge
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    /// Why a zone gets nothing with it now, and what to do
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// The credentials for model providers of the approved rules (`model_credentials:`), as the host
+/// read them from its own copy: the daemon gives a value for these hosts and no others.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedCredentials {
+    pub project: String,
+    pub credentials: Vec<ApprovedCredential>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedCredential {
+    /// The gateway's tenant
+    pub zone: String,
+    pub name: String,
+    /// `aws-sigv4`, `bearer` or `header`
+    pub kind: String,
+    /// Of `aws-sigv4`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Of `header`: its name, in lower case
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Where the rules send it, sorted
+    pub hosts: Vec<String>,
+}
+
+/// A value for a credential: typed (`value_base64`, for `bearer` and `header`) or read from an
+/// AWS profile on the host (`profile`, for `aws-sigv4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetCredential {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_base64: Option<zeroize::Zeroizing<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// After this nothing is given any more. None: a typed value for 7 days, a profile's until down
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearCredential {
+    pub name: String,
+}
+
+/// One credential for a model provider. Never its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialStatus {
+    pub name: String,
+    pub kind: String,
+    /// Whose approved rules have it; empty: set, but in no rules now
+    pub zones: Vec<String>,
+    /// `set`, `missing`, `expiring` or `expired`
+    pub state: String,
+    /// Where the value comes from: `typed`, or `profile <name>`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// When what the gateway has now ends
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_unix: Option<u64>,
+    /// The variables the zones' containers get for it
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<String>,
     /// Why a zone gets nothing with it now, and what to do
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,

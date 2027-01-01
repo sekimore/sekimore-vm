@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use sekimore_vm_api::{GatewayAnswer, GatewayCall, GatewayKeys, VmState, ZoneFiles};
-use sekimore_vm_proto::enter::Zone;
+use sekimore_vm_proto::enter::{Zone, MODEL_VARS};
 use sekimore_vm_proto::files::Set;
 
 use super::Service;
@@ -19,6 +19,8 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 const PART: usize = 48 * 1024;
 /// Exit code of the scripts: the gw VM has no sekimore-gw.
 const NO_GATEWAY: i32 = 20;
+/// How an agent refuses a set with a variable it does not know.
+const REFUSED_VAR: &str = "a variable that a gateway may not set";
 
 /// `start` returns once the service is ready, also while the VM boots.
 const START: &str =
@@ -159,7 +161,11 @@ impl<H: Host> Service<H> {
                     .map_err(|e| format!("the note that its container gets files: {e}"))?;
             }
             let guest = self.host.open("zone")?;
-            bundle::hand_over(guest, &set)?;
+            let models = set.env.iter().any(|(n, _)| MODEL_VARS.contains(&&**n));
+            bundle::hand_over(guest, &set).map_err(|e| match models && e.contains(REFUSED_VAR) {
+                true => format!("{e}: the zone VM's image takes no variables for model credentials yet, build it again"),
+                false => e,
+            })?;
             if let (true, Some(d)) = (empty, &disk) {
                 // a note left says that there may be some: no harm
                 let _ = bundle::forget_given(d, zone);
@@ -194,13 +200,44 @@ impl<H: Host> Service<H> {
             path: format!("/v1/tenants/{}/bundle", zone.as_str()),
             body: None,
         };
-        match self.ask(&c, bundle::ANSWER_MAX)? {
-            (200, b) => bundle::read(zone, b.as_bytes())
-                .map(Some)
-                .map_err(|e| format!("the gateway's files: {e}")),
-            (404 | 409, _) => Ok(None),
-            (code, b) => Err(format!("the gateway answered {code}: {}", one_line(&b))),
+        let mut set = match self.ask(&c, bundle::ANSWER_MAX)? {
+            (200, b) => {
+                bundle::read(zone, b.as_bytes()).map_err(|e| format!("the gateway's files: {e}"))?
+            }
+            (404 | 409, _) => return Ok(None),
+            (code, b) => return Err(format!("the gateway answered {code}: {}", one_line(&b))),
+        };
+        set.env.extend(self.model_vars(zone)?);
+        set.check()
+            .map_err(|e| format!("the gateway's files with the credentials' variables: {e}"))?;
+        Ok(Some(set))
+    }
+
+    /// The variables for the credentials of model providers that the approved rules give `zone`
+    /// ([`crate::credentials::variables`]): none when they give it none.
+    fn model_vars(&self, zone: Zone) -> Result<Vec<(String, String)>, String> {
+        let Some(c) = &self.credentials else {
+            return Ok(vec![]);
+        };
+        let approved = c.approved();
+        if !approved.credentials.iter().any(|a| a.zone == zone.as_str()) {
+            return Ok(vec![]);
         }
+        let call = GatewayCall {
+            method: "GET".into(),
+            path: format!("/v1/tenants/{}/credentials", zone.as_str()),
+            body: None,
+        };
+        let v = match self.ask(&call, EXEC_OUTPUT_MAX)? {
+            (200, b) => serde_json::from_str(&b).unwrap_or(serde_json::Value::Null),
+            (code, b) => {
+                return Err(format!(
+                    "the gateway's credentials: it answered {code}: {}",
+                    one_line(&b)
+                ))
+            }
+        };
+        crate::credentials::variables(&approved, zone.as_str(), &v)
     }
 
     /// The code and the body of the gateway's answer, which has at most `max` bytes.

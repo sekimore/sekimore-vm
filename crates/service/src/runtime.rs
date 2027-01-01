@@ -20,6 +20,7 @@ use sekimore_vm_vmm::boot::{is_newer, Boot};
 use sekimore_vm_vmm::{Verified, VmSpec};
 
 use crate::config::{VMS, WIRES};
+use crate::credentials::Credentials;
 use crate::folders::Folders;
 use crate::host::{Host, Proc, Relay};
 use crate::hostconfig::{self, ConfigError};
@@ -89,6 +90,10 @@ pub trait Api: Send + Sync {
     }
     /// The tokens of the person ([`crate::secrets`]).
     fn secrets(&self) -> Option<&Secrets> {
+        None
+    }
+    /// The credentials for model providers ([`crate::credentials`]).
+    fn credentials(&self) -> Option<&Credentials> {
         None
     }
     /// The same for the gw VM, for the stream of signatures ([`crate::signing`]) and the API of
@@ -304,6 +309,7 @@ pub struct Service<H: Host> {
     folders: Option<Folders>,
     signing: Arc<Signing>,
     secrets: Option<Arc<Secrets>>,
+    credentials: Option<Arc<Credentials>>,
 }
 
 impl<H: Host> Service<H> {
@@ -327,6 +333,7 @@ impl<H: Host> Service<H> {
             signing: Default::default(),
             secrets: vec![],
             proxy: None,
+            credentials: vec![],
         };
         Service {
             host,
@@ -345,6 +352,7 @@ impl<H: Host> Service<H> {
             folders: None,
             signing: Arc::default(),
             secrets: None,
+            credentials: None,
         }
     }
 
@@ -363,6 +371,11 @@ impl<H: Host> Service<H> {
 
     pub fn with_secrets(mut self, secrets: Arc<Secrets>) -> Self {
         self.secrets = Some(secrets);
+        self
+    }
+
+    pub fn with_credentials(mut self, credentials: Arc<Credentials>) -> Self {
+        self.credentials = Some(credentials);
         self
     }
 
@@ -1091,6 +1104,11 @@ impl<H: Host> Api for Service<H> {
                     .map(|s| s.status())
                     .unwrap_or_default(),
                 proxy: self.secrets.as_ref().and_then(|s| s.proxy_status()),
+                credentials: self
+                    .credentials
+                    .as_ref()
+                    .map(|c| c.status())
+                    .unwrap_or_default(),
                 ..self.info.clone()
             }),
             vms,
@@ -1219,6 +1237,10 @@ impl<H: Host> Api for Service<H> {
 
     fn secrets(&self) -> Option<&Secrets> {
         self.secrets.as_deref()
+    }
+
+    fn credentials(&self) -> Option<&Credentials> {
+        self.credentials.as_deref()
     }
 
     fn open_gw(&self) -> Result<Stream, ApiError> {

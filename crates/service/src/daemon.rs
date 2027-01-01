@@ -12,6 +12,7 @@ use sekimore_vm_api::PATH_LOGIN;
 use zeroize::Zeroize;
 
 use crate::config::Paths;
+use crate::credentials::Credentials;
 use crate::enter;
 use crate::folders::Folders;
 use crate::handlers::route;
@@ -71,14 +72,20 @@ pub fn run(paths: Paths) -> io::Result<()> {
         paths.home.join("secrets.json"),
         paths.clone(),
     ));
+    let credentials = Arc::new(Credentials::new());
     let svc = Service::new(host, Timing::default())
         .with_folders(folders)
         .with_signing(signing.clone())
-        .with_secrets(secrets.clone());
+        .with_secrets(secrets.clone())
+        .with_credentials(credentials.clone());
     let svc = Arc::new(svc);
     {
         let api: Arc<dyn Api> = svc.clone();
         std::thread::spawn(move || secrets.run(&api));
+    }
+    {
+        let api: Arc<dyn Api> = svc.clone();
+        std::thread::spawn(move || credentials.run(&api));
     }
     {
         let svc = svc.clone();
@@ -101,6 +108,10 @@ pub fn run(paths: Paths) -> io::Result<()> {
             // only the thread that answered down exits, after its answer is written
             if serve(&*svc, conn) && svc.exit_requested() {
                 let _ = std::fs::remove_file(&api);
+                // wiped, not only freed with the process
+                if let Some(c) = svc.credentials() {
+                    c.forget_all();
+                }
                 eprintln!("sekimore-vm daemon: down, exiting");
                 std::process::exit(0);
             }

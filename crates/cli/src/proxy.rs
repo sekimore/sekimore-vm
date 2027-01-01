@@ -53,11 +53,14 @@ fn password(paths: &Paths) -> Result<(), String> {
     };
     let v = match std::io::stdin().is_terminal() {
         true => {
-            let v = typed(&format!("password of {} at {}: ", safe(user), safe(&p.url)));
+            let v = typed(
+                &format!("password of {} at {}: ", safe(user), safe(&p.url)),
+                MAX_LINE,
+            );
             println!();
             v?
         }
-        false => line(&mut std::io::stdin().lock())?,
+        false => line(&mut std::io::stdin().lock(), MAX_LINE)?,
     };
     if v.is_empty() {
         return Err("no password, nothing changed".into());
@@ -127,10 +130,10 @@ fn check(paths: &Paths, p: &Proxy) -> Result<(), String> {
     }
 }
 
-/// The first line of what is not a terminal.
-fn line(r: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut v = Zeroizing::new(Vec::with_capacity(MAX_LINE));
-    r.take(MAX_LINE as u64)
+/// The first line of what is not a terminal, of fewer than `max` bytes.
+pub(crate) fn line(r: &mut impl BufRead, max: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut v = Zeroizing::new(Vec::with_capacity(max));
+    r.take(max as u64)
         .read_until(b'\n', &mut v)
         .map_err(|e| e.to_string())?;
     if v.last() == Some(&b'\n') {
@@ -138,19 +141,22 @@ fn line(r: &mut impl BufRead) -> Result<Zeroizing<Vec<u8>>, String> {
         if v.last() == Some(&b'\r') {
             v.pop();
         }
-    } else if v.len() == MAX_LINE {
-        return Err("longer than a password can be".into());
+    } else if v.len() == max {
+        return Err(TOO_LONG.into());
     }
     Ok(v)
 }
 
-fn typed(ask: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+const TOO_LONG: &str = "longer than it can be, nothing changed";
+
+/// What is typed after `ask`, shown nowhere, of fewer than `max` bytes.
+pub(crate) fn typed(ask: &str, max: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let raw = tty::RawMode::enter().map_err(|e| format!("this terminal cannot be asked: {e}"))?;
     // only now, when the terminal shows no key any more: a paste can follow at once
     print!("{ask}");
     let _ = std::io::stdout().flush();
     let mut keys = tty::Input::new(true);
-    let r = hidden(|b| keys.read(b));
+    let r = hidden(|b| keys.read(b), max);
     raw.leave(false);
     r
 }
@@ -158,10 +164,11 @@ fn typed(ask: &str) -> Result<Zeroizing<Vec<u8>>, String> {
 /// What is typed until Enter, shown nowhere.
 fn hidden(
     mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    max: usize,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     const STOPPED: &str = "stopped, nothing changed";
     // of this size from the start: a vector that grows leaves pieces behind
-    let mut v = Zeroizing::new(Vec::with_capacity(MAX_LINE));
+    let mut v = Zeroizing::new(Vec::with_capacity(max));
     let mut b = Zeroizing::new([0u8; 256]);
     loop {
         let n = read(&mut *b).map_err(|e| e.to_string())?;
@@ -177,7 +184,7 @@ fn hidden(
                 8 | 127 => while v.pop().is_some_and(|b| b & 0xc0 == 0x80) {},
                 // Ctrl-U
                 21 => v.clear(),
-                _ if v.len() == MAX_LINE => return Err("longer than a password can be".into()),
+                _ if v.len() == max => return Err(TOO_LONG.into()),
                 _ => v.push(c),
             }
         }
@@ -190,11 +197,14 @@ mod tests {
 
     fn keys(all: &[&[u8]]) -> Result<Vec<u8>, String> {
         let mut parts = all.iter();
-        hidden(|b| {
-            let p = parts.next().copied().unwrap_or_default();
-            b[..p.len()].copy_from_slice(p);
-            Ok(p.len())
-        })
+        hidden(
+            |b| {
+                let p = parts.next().copied().unwrap_or_default();
+                b[..p.len()].copy_from_slice(p);
+                Ok(p.len())
+            },
+            MAX_LINE,
+        )
         .map(|v| v.to_vec())
     }
 
@@ -216,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_line_from_a_pipe() {
-        let of = |t: &[u8]| line(&mut &t[..]).map(|v| v.to_vec());
+        let of = |t: &[u8]| line(&mut &t[..], MAX_LINE).map(|v| v.to_vec());
         assert_eq!(of(b"pa ss\r\nmore\n").unwrap(), b"pa ss");
         assert_eq!(of(b"pass").unwrap(), b"pass");
         assert_eq!(of(b"").unwrap(), b"");

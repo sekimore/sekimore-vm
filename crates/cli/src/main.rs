@@ -38,6 +38,11 @@
 //! sekimore-vm logout <name> [--host <forge>] [--json]   forget that token
 //!                                  --json: one JSON object on a line for each step, for a client
 //!                                  without a terminal
+//! sekimore-vm credentials set <name> [--profile <AWS profile>] [--expires <n>m|h|d]
+//!                                  the value of a credential for a model provider that the approved
+//!                                  rules name: from stdin or typed (never an argument), or an AWS
+//!                                  profile's; kept in the daemon's memory until down
+//! sekimore-vm credentials clear <name> | ls [--json]
 //! sekimore-vm proxy password [--forget]        keep the password for the upstream proxy
 //! sekimore-vm proxy check                      whether the gateway reaches it
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
@@ -63,6 +68,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 mod approve;
 mod build;
 mod config;
+mod credentials;
 mod enter;
 mod folders;
 mod login;
@@ -118,6 +124,12 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "login" | "logout") {
         return login::main(Paths::from_env(), cmd, &args[1..]);
+    }
+    if cmd == "credentials" {
+        return match Paths::from_env() {
+            Some(p) => credentials::main(&p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
     }
     if cmd == "proxy" {
         return match Paths::from_env() {
@@ -203,10 +215,11 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!(
-            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             vms::USAGE,
             config::USAGE,
             login::USAGE,
+            credentials::USAGE,
             proxy::USAGE,
             enter::USAGE,
             build::USAGE,

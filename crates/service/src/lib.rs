@@ -4,6 +4,7 @@
 
 pub mod bundle;
 pub mod config;
+pub mod credentials;
 pub mod daemon;
 pub mod enter;
 pub mod folders;

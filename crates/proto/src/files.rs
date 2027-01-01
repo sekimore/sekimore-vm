@@ -25,7 +25,7 @@ pub const FILES_MAX: usize = 16;
 pub const BYTES_MAX: usize = 16 << 20;
 /// The longest value of a variable, and the largest file of all of them.
 pub const VALUE_MAX: usize = 4 << 10;
-pub const ENV_MAX: usize = 16 << 10;
+pub const ENV_MAX: usize = 64 << 10;
 // all that may be set fits into it, so the sum needs no check
 const _: () = assert!(GATEWAY_VARS.len() * (VALUE_MAX + 64) <= ENV_MAX);
 const BODY_MAX: usize = BYTES_MAX + (64 << 10);

@@ -137,11 +137,11 @@ cat > "$img/gateway-env" <<'EOF'
 #!/bin/sh
 # As the guest agent does it for exec, shell and ssh (crates/guest-agent/src/env.rs): these names and
 # no others, and one wrong line leaves out all
-names="GIT_CONFIG_PARAMETERS"
+names="GIT_CONFIG_PARAMETERS ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN OPENAI_API_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_BEARER_TOKEN_BEDROCK CLAUDE_CODE_USE_BEDROCK"
 f=/opt/sekimore/gateway/env
 [ -r "$f" ] || exit 0
 no() { echo "sekimore: without the gateway's variables: $1" >&2; exit 0; }
-[ "$(wc -c < "$f")" -le 16384 ] || no "too large"
+[ "$(wc -c < "$f")" -le 65536 ] || no "too large"
 [ "$(tr -d '\000' < "$f" | wc -c)" = "$(wc -c < "$f")" ] || no "a NUL"
 LC_ALL=C awk -v names="$names" 'BEGIN { split(names, a, " "); for (i in a) ok[a[i]] = 1 }
 {

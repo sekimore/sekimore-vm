@@ -2,7 +2,8 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, RenameVm, SetConfig, Status, Wait, PATH_BUNDLES, PATH_CONFIG, PATH_DOWN,
+    ErrorBody, RenameVm, SetConfig, Status, Wait, PATH_BUNDLES, PATH_CONFIG, PATH_CREDENTIALS,
+    PATH_CREDENTIALS_APPROVED, PATH_CREDENTIALS_CLEAR, PATH_CREDENTIALS_SET, PATH_DOWN,
     PATH_FOLDERS, PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY,
     PATH_PROXY_PASSWORD, PATH_READY, PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
     PATH_VMS, PATH_WIRES,
@@ -121,7 +122,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         return config_route(api, method, body);
     }
     let want = match path {
-        PATH_STATUS => "GET",
+        PATH_STATUS | PATH_CREDENTIALS => "GET",
         PATH_UP
         | PATH_READY
         | PATH_WIRES
@@ -133,6 +134,9 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         | PATH_GATEWAY_KEYS
         | PATH_BUNDLES
         | PATH_SECRETS_APPROVED
+        | PATH_CREDENTIALS_APPROVED
+        | PATH_CREDENTIALS_SET
+        | PATH_CREDENTIALS_CLEAR
         | PATH_PROXY
         | PATH_PROXY_PASSWORD
         | PATH_LOGOUT => "POST",
@@ -155,6 +159,22 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         PATH_SECRETS_APPROVED => with_body(body, |a| {
             let r = api.secrets().map_or(Ok(()), |s| s.approve(a));
             r.map(|()| serde_json::json!({})).map_err(ApiError::Failed)
+        }),
+        PATH_CREDENTIALS => answer(Ok(api
+            .credentials()
+            .map(|c| c.status())
+            .unwrap_or_default())),
+        PATH_CREDENTIALS_APPROVED => with_body(body, |a| {
+            let r = api.credentials().map_or(Ok(()), |c| c.approve(a));
+            r.map(|()| serde_json::json!({})).map_err(ApiError::Bad)
+        }),
+        PATH_CREDENTIALS_SET => with_body(body, |s| match api.credentials() {
+            Some(c) => c.set(api, s).map_err(ApiError::Bad),
+            None => Err(ApiError::Failed("no credentials here".into())),
+        }),
+        PATH_CREDENTIALS_CLEAR => with_body(body, |s| match api.credentials() {
+            Some(c) => c.clear(api, s).map_err(ApiError::Bad),
+            None => Err(ApiError::Failed("no credentials here".into())),
         }),
         PATH_PROXY => answer(match api.secrets() {
             Some(s) => s.tell_proxy(api).map_err(ApiError::Failed),

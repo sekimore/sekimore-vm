@@ -94,6 +94,52 @@ pub fn secrets(config: &[u8], caller_keys: &[String]) -> Result<Vec<Secret>, Str
     Ok(out)
 }
 
+/// A credential for a model provider of a project's rules, for one zone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    pub trusted: bool,
+    pub name: String,
+    /// `aws-sigv4`, `bearer` or `header`, as the gateway's API names them
+    pub kind: String,
+    pub region: Option<String>,
+    pub header: Option<String>,
+    /// Where the rules send it, sorted
+    pub hosts: Vec<String>,
+}
+
+/// The credentials for model providers of an approved copy, read by the gateway's own reader, but
+/// here: the hosts a value is given for come from the host, never from the gateway's answer.
+pub fn models(config: &[u8], caller_keys: &[String]) -> Result<Vec<Model>, String> {
+    use sekimore_gw_config::models::Kind;
+    use sekimore_gw_config::rules::Project;
+    let p = Project::read(config, caller_keys).map_err(|e| review::safe(&e.to_string()))?;
+    let mut out: Vec<Model> = Vec::new();
+    for trusted in [false, true] {
+        let all = p
+            .models(trusted)
+            .map_err(|e| review::safe(&e.to_string()))?;
+        for b in &all {
+            if out.iter().any(|m| m.trusted == trusted && m.name == b.name) {
+                continue;
+            }
+            let (region, header) = match &b.kind {
+                Kind::AwsSigV4 { region } => (Some(region.clone()), None),
+                Kind::Header(h) => (None, Some(h.clone())),
+                Kind::Bearer => (None, None),
+            };
+            out.push(Model {
+                trusted,
+                name: b.name.clone(),
+                kind: b.kind.name().into(),
+                region,
+                header,
+                hosts: b.to.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// The keys of today's `config.yml` that sekimore-gw does not have (yet), and what that means.
 /// Any other key it does not know makes it refuse the file.
 pub const NOT_YET: [(&str, &str); 16] = [

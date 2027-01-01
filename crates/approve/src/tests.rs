@@ -112,3 +112,41 @@ fn a_zone_open_by_private_hosts_alone_is_open_and_what_the_gateway_says_is_made_
     let safe = ["a\\u{1b}[2K in 10.0.0.0/24".to_string()];
     assert_eq!(r[0].private(), (&safe[..], &safe[..]));
 }
+
+#[test]
+fn the_models_of_an_approved_copy_with_their_hosts_by_zone() {
+    let doc = "allow_domains: [bedrock-runtime.us-east-1.amazonaws.com, bedrock.us-east-1.amazonaws.com, api.anthropic.com]\n\
+        model_credentials:\n  \
+          bedrock: {to: [bedrock.us-east-1.amazonaws.com, bedrock-runtime.us-east-1.amazonaws.com], as: aws-sigv4}\n  \
+          anthropic: {to: [api.anthropic.com], as: 'header:X-Api-Key', zone: both}\n";
+    let m = models(doc.as_bytes(), &[]).unwrap();
+    let rows: Vec<String> = m
+        .iter()
+        .map(|m| {
+            format!(
+                "{} {} {} {:?} {:?} {}",
+                m.trusted,
+                m.name,
+                m.kind,
+                m.region,
+                m.header,
+                m.hosts.join(",")
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "false bedrock aws-sigv4 Some(\"us-east-1\") None bedrock-runtime.us-east-1.amazonaws.com,bedrock.us-east-1.amazonaws.com",
+            "false anthropic header None Some(\"x-api-key\") api.anthropic.com",
+            "true anthropic header None Some(\"x-api-key\") api.anthropic.com",
+        ]
+    );
+    assert!(models(b"allow_domains: []\n", &[]).unwrap().is_empty());
+    let e = models(
+        b"model_credentials: {a: {to: [x.example], as: bearer}}\n",
+        &[],
+    )
+    .unwrap_err();
+    assert!(e.contains("not allowed"), "{e}");
+}
