@@ -27,8 +27,10 @@
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm approve --history <project>     what each approved version opened and closed
-//! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
-//! sekimore-vm logout <name> [--host <forge>]   forget that token
+//! sekimore-vm login <name> [--host <forge>] [--json]    sign in to a forge, for the secret of that name
+//! sekimore-vm logout <name> [--host <forge>] [--json]   forget that token
+//!                                  --json: one JSON object on a line for each step, for a client
+//!                                  without a terminal
 //! sekimore-vm proxy password [--forget]        keep the password for the upstream proxy
 //! sekimore-vm proxy check                      whether the gateway reaches it
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
@@ -57,6 +59,7 @@ mod config;
 mod enter;
 mod folders;
 mod login;
+mod login_json;
 mod proxy;
 mod render;
 mod ssh;
@@ -106,10 +109,7 @@ fn main() -> ExitCode {
         return build::main(&args[1..]);
     }
     if matches!(cmd, "login" | "logout") {
-        return match Paths::from_env() {
-            Some(p) => login::main(&p, cmd, &args[1..]),
-            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
-        };
+        return login::main(Paths::from_env(), cmd, &args[1..]);
     }
     if cmd == "proxy" {
         return match Paths::from_env() {

@@ -3,9 +3,10 @@
 //!
 //! The token goes from the gateway into the key store. The client of this API never sees it.
 
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use base64::prelude::{Engine, BASE64_STANDARD};
 use sekimore_vm_api::{ErrorBody, Login, LoginEvent, SecretId};
@@ -16,6 +17,7 @@ use super::store::{Value, MAX};
 use super::{is_id, key, open, Kept, Lines, Secrets, SILENT, START};
 use crate::http::ask;
 use crate::runtime::Api;
+use crate::sock::Stream;
 use crate::term::one_line;
 
 /// What the gateway writes, one of these to a line.
@@ -77,6 +79,37 @@ pub fn revoke_page(host: &str) -> String {
     format!("https://{host}/settings/applications")
 }
 
+/// Closes `gw` once the client closes `c`. The watch ends once the client closes, or at the
+/// daemon's next time limit for a read after the flag is set.
+fn watch(mut c: Stream, gw: &Stream) -> Option<(Stream, Arc<AtomicBool>)> {
+    let (end, gw) = (c.try_clone().ok()?, gw.try_clone().ok()?);
+    let over = Arc::new(AtomicBool::new(false));
+    let o = over.clone();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 64];
+        loop {
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(_) => {}
+                // the daemon's time limit for a request, not an end
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    if o.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = gw.shutdown(Shutdown::Both);
+    });
+    Some((end, over))
+}
+
 impl Secrets {
     /// Whether a token could be kept, before the person goes and gets one.
     pub(super) fn try_store(&self) -> Result<(), String> {
@@ -123,12 +156,14 @@ impl Secrets {
     }
 
     /// Runs one, and tells it to `client` line by line. `Err`: it did not begin, and nothing was
-    /// written.
+    /// written. `gone` is the client's connection, read for its end: once the client closes it,
+    /// the gateway's request is closed at once, not at the next line.
     pub fn login(
         &self,
         api: &dyn Api,
         l: &Login,
         client: &mut dyn Write,
+        gone: Option<Stream>,
     ) -> Result<(), (u16, String)> {
         let id = &l.id;
         if !is_id(id) {
@@ -159,6 +194,7 @@ impl Secrets {
         }
         let head =
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+        let watched = gone.and_then(|c| watch(c, &gw));
         let mut there = client.write_all(head.as_bytes()).is_ok();
         let mut tell = |e: LoginEvent| {
             let line = serde_json::to_string(&e).unwrap_or_default();
@@ -181,6 +217,11 @@ impl Secrets {
             }
         };
         (self.log)(&format!("{} for {}: {end}", id.name, id.host));
+        // the last line is written: the client reads the end, and the watch ends
+        if let Some((c, over)) = watched {
+            over.store(true, Ordering::Relaxed);
+            let _ = c.shutdown(Shutdown::Write);
+        }
         Ok(())
     }
 

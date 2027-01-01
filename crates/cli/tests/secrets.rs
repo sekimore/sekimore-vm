@@ -3,7 +3,7 @@
 //! the last test. No real forge, and no key store of the system.
 #![cfg(target_os = "linux")]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -139,7 +139,8 @@ fn daemon() {
             let Ok(r) = read_request(&mut c) else { return };
             if r.path == PATH_LOGIN {
                 let l: Login = serde_json::from_slice(&r.body).unwrap();
-                vm.1.login(&*vm, &l, &mut c).unwrap();
+                let gone = c.try_clone().ok();
+                vm.1.login(&*vm, &l, &mut c, gone).unwrap();
                 return;
             }
             let (code, body) = route(&*vm, &r.method, &r.path, &r.body);
@@ -164,8 +165,25 @@ fn gateway(home: &Path) {
                 let head = "HTTP/1.1 200 OK\r\n\r\n";
                 match r.path.as_str() {
                     "/v1/logins" => {
-                        let page = "{\"event\":\"device\",\"url\":\"https://github.com/login/device\",\"code\":\"AB-12\",\"expires_secs\":900}";
+                        std::fs::write(home.join("asked"), &r.body).unwrap();
+                        let mode = std::fs::read_to_string(home.join("mode")).unwrap_or_default();
+                        let secs = if mode == "expire" { 1 } else { 900 };
+                        let page = format!("{{\"event\":\"device\",\"url\":\"https://github.com/login/device\",\"code\":\"AB-12\",\"expires_secs\":{secs}}}");
                         writeln!(c, "{head}{page}").unwrap();
+                        match mode.as_str() {
+                            "fail" => {
+                                writeln!(c, "{{\"event\":\"failed\",\"why\":\"access_denied: the person said no\"}}").unwrap();
+                                return;
+                            }
+                            // says nothing more, until the daemon closes the request
+                            "hold" | "expire" => {
+                                let mut b = [0u8; 64];
+                                while !matches!(c.read(&mut b), Ok(0) | Err(_)) {}
+                                std::fs::write(home.join("closed"), "").unwrap();
+                                return;
+                            }
+                            _ => {}
+                        }
                         writeln!(c, "{{\"event\":\"value\",\"value_base64\":\"{TOKEN_64}\",\"missing_scopes\":[]}}").unwrap();
                         until("who", || home.join("who").exists());
                         writeln!(
@@ -539,7 +557,7 @@ fn a_real_gateway_signs_in_and_is_answered() {
         scopes: vec!["repo".into(), "project".into()],
     };
     let mut out = Vec::new();
-    s.login(&*api, &l, &mut out).unwrap();
+    s.login(&*api, &l, &mut out, None).unwrap();
     println!("{}", String::from_utf8(out).unwrap());
     show();
     println!("signed in");
@@ -547,4 +565,183 @@ fn a_real_gateway_signs_in_and_is_answered() {
     println!("logout {:?}", s.logout(&*api, &id).unwrap());
     println!("logged out");
     wait("");
+}
+
+/// A home with the test app, a stand-in gateway that signs in as `mode` says, and a daemon.
+fn json_home(tag: &str, mode: &str) -> Home {
+    let d = std::env::temp_dir().join(format!("svm-json-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("api")).unwrap();
+    std::fs::create_dir_all(d.join("log")).unwrap();
+    let mut h = Home(d.clone(), None);
+    // never the app that real sign-ins use
+    h.settings("[forges.\"github.com\"]\noauth_client_id = \"test-id\"\nscopes = [\"repo\"]\n");
+    std::fs::write(d.join("mode"), mode).unwrap();
+    gateway(&d);
+    h.starts();
+    h
+}
+
+/// `login github --json`, with stdin kept open as a client does; its lines as they come.
+fn json_login(h: &Home) -> (Child, std::sync::mpsc::Receiver<String>) {
+    let mut c = h
+        .cli(&["login", "github", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out = c.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for l in BufReader::new(out).lines() {
+            if tx.send(l.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    (c, rx)
+}
+
+fn next(rx: &std::sync::mpsc::Receiver<String>, secs: u64) -> String {
+    rx.recv_timeout(Duration::from_secs(secs))
+        .expect("a line from login --json")
+}
+
+/// What is left of it: exit code, the lines after, stderr.
+fn ends(
+    mut c: Child,
+    rx: &std::sync::mpsc::Receiver<String>,
+) -> (Option<i32>, Vec<String>, String) {
+    let st = c.wait().unwrap();
+    let mut err = String::new();
+    c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let mut rest = Vec::new();
+    while let Ok(l) = rx.recv_timeout(Duration::from_secs(5)) {
+        rest.push(l);
+    }
+    (st.code(), rest, err)
+}
+
+const CODE_LINE: &str = "{\"app\":null,\"client_id\":\"test-id\",\"expires_in\":900,\"host\":\"github.com\",\"scopes\":[\"repo\"],\"step\":\"code\",\"user_code\":\"AB-12\",\"verification_uri\":\"https://github.com/login/device\"}";
+
+/// The daemon closes the gateway's request soon after the client stopped.
+fn closed_soon(h: &Home) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !h.0.join("closed").exists() {
+        assert!(Instant::now() < end, "the gateway's request is still open");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn login_json_tells_the_code_and_the_end_in_lines() {
+    let h = json_home("done", "");
+    let (c, rx) = json_login(&h);
+    assert_eq!(next(&rx, 30), CODE_LINE);
+    // the app and the scopes of the host config, not of the caller
+    let asked = std::fs::read_to_string(h.0.join("asked")).unwrap();
+    assert!(
+        asked.contains("\"client_id\":\"test-id\",\"scopes\":[\"repo\"]"),
+        "{asked}"
+    );
+    std::fs::write(h.0.join("who"), "").unwrap();
+    let done = next(&rx, 30);
+    let (code, rest, err) = ends(c, &rx);
+    assert_eq!(
+        done,
+        "{\"extra_scopes\":[],\"host\":\"github.com\",\"kept_in\":\"a test\",\"login\":\"octocat\",\"login_note\":null,\"missing_scopes\":[],\"note\":null,\"step\":\"done\"}"
+    );
+    assert_eq!((code, rest, err.as_str()), (Some(0), vec![], ""));
+    for t in [TOKEN, TOKEN_64] {
+        assert!(!done.contains(t) && !CODE_LINE.contains(t));
+    }
+}
+
+#[test]
+fn login_json_says_a_failure_in_a_line() {
+    let h = json_home("fail", "fail");
+    let (c, rx) = json_login(&h);
+    assert_eq!(next(&rx, 30), CODE_LINE);
+    let e = next(&rx, 30);
+    let (code, rest, err) = ends(c, &rx);
+    assert_eq!(
+        e,
+        "{\"error\":\"access_denied: the person said no\",\"reason\":\"failed\",\"step\":\"error\"}"
+    );
+    assert_eq!((code, rest, err.as_str()), (Some(1), vec![], ""));
+
+    // before the daemon: no rules have a secret of that name
+    let o = h.cli(&["login", "work", "--json"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "{\"error\":\"no approved rules have a secret work: sekimore-vm login work --host <forge>\",\"reason\":\"failed\",\"step\":\"error\"}\n"
+    );
+    assert!(o.stderr.is_empty());
+    // a usage error is what a version without --json says: usage on stderr, nothing on stdout
+    for args in [
+        &["login", "github", "--json", "--bogus"][..],
+        &["logout", "--json"],
+    ] {
+        let o = h.cli(args).output().unwrap();
+        assert_eq!(o.status.code(), Some(2));
+        assert!(o.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&o.stderr).starts_with("usage:"));
+    }
+}
+
+#[test]
+fn login_json_ends_itself_when_the_code_expires() {
+    let h = json_home("expire", "expire");
+    let (c, rx) = json_login(&h);
+    assert_eq!(next(&rx, 30), CODE_LINE.replace("900", "1"));
+    // the gateway says nothing: login stops after the code's end, and a little more
+    let e = next(&rx, 30);
+    closed_soon(&h);
+    let (code, rest, err) = ends(c, &rx);
+    assert_eq!(
+        e,
+        "{\"error\":\"the code expired: sekimore-vm login github\",\"reason\":\"expired\",\"step\":\"error\"}"
+    );
+    assert_eq!((code, rest, err.as_str()), (Some(1), vec![], ""));
+}
+
+#[test]
+fn login_json_stops_at_sigterm_and_at_the_end_of_stdin() {
+    for by in ["SIGTERM", "stdin"] {
+        let h = json_home(by, "hold");
+        let (mut c, rx) = json_login(&h);
+        assert_eq!(next(&rx, 30), CODE_LINE);
+        match by {
+            "SIGTERM" => assert_eq!(unsafe { libc::kill(c.id() as i32, libc::SIGTERM) }, 0),
+            _ => drop(c.stdin.take()),
+        }
+        let last = next(&rx, 10);
+        closed_soon(&h);
+        let (code, rest, err) = ends(c, &rx);
+        assert_eq!(
+            last,
+            format!("{{\"by\":\"{by}\",\"kept\":false,\"note\":\"a token may still be kept if the page was approved just before: read sekimore-vm status\",\"step\":\"cancelled\"}}")
+        );
+        assert_eq!((code, rest, err.as_str()), (Some(1), vec![], ""), "{by}");
+    }
+}
+
+#[test]
+fn logout_json_is_one_line() {
+    let h = json_home("logout", "");
+    let (c, rx) = json_login(&h);
+    next(&rx, 30);
+    std::fs::write(h.0.join("who"), "").unwrap();
+    next(&rx, 30);
+    assert_eq!(ends(c, &rx).0, Some(0));
+    for kept in [true, false] {
+        let o = h.cli(&["logout", "github", "--json"]).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            format!("{{\"gateway\":null,\"kept\":{kept},\"revoke_url\":\"https://github.com/settings/applications\",\"store\":null}}\n")
+        );
+        assert_eq!(o.status.code(), Some(0));
+        assert!(o.stderr.is_empty());
+    }
 }

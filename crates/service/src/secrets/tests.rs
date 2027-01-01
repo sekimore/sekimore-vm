@@ -291,7 +291,7 @@ impl Stage {
             scopes: vec!["repo".into()],
         };
         let mut out = Vec::new();
-        let r = self.s.login(&*self.gw, &l, &mut out);
+        let r = self.s.login(&*self.gw, &l, &mut out, None);
         (r, String::from_utf8(out).unwrap())
     }
 }

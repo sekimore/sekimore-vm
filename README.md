@@ -446,6 +446,38 @@ sekimore-vm config 'forges."github.com".scopes' '["repo", "project", "security_e
   or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
   same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
 
+For a program without a terminal, `login <name> --json` and `logout <name> --json` write one JSON object
+on a line for each step to stdout, and nothing else. An error is a line too. The app and the scopes come
+from the host config as above; the caller cannot choose them. The token is in no line.
+
+```
+{"app":"GitHub CLI","client_id":"178c6fc778ccc68e1d6a","expires_in":900,"host":"github.com","scopes":["repo","project","security_events"],"step":"code","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device"}
+{"extra_scopes":[],"host":"github.com","kept_in":"the Keychain","login":"octocat","login_note":null,"missing_scopes":[],"note":null,"step":"done"}
+{"error":"access_denied: ...","reason":"failed","step":"error"}
+{"error":"the code expired: sekimore-vm login github","reason":"expired","step":"error"}
+{"by":"SIGTERM","kept":false,"note":"a token may still be kept if ...","step":"cancelled"}
+{"gateway":null,"kept":true,"revoke_url":"https://github.com/settings/applications","store":null}
+```
+
+- `code`: show the page and the code, with `app` and `scopes` to compare the page with. `app` is null for
+  an app of your own; `client_id` names it.
+- The last line of `login` is `done`, `error` or `cancelled`. `logout` writes its one line.
+- Exit codes: 0 after `done` (and after `logout` with `store` null); 1 after `error` or `cancelled`, or
+  when `logout` could not delete the token (`store` says why); 2 for a usage error, which prints the
+  usage on stderr and nothing on stdout, before the daemon is asked. A version without `--json` does
+  the same, so a client can tell them apart.
+- `done`: `login` may be null (kept, but whose it is could not be asked; `login_note` says why). `note`:
+  the gateway may still use the earlier token.
+- `error` has a `reason`: `expired` once the code's time is over (`login` stops by itself 10 s after it,
+  if the gateway has not said so), else `failed`.
+- **Stopping**: SIGTERM, SIGINT, SIGHUP, Ctrl-C, and the end of stdin stop the sign-in at once, and the
+  gateway stops asking the forge. So keep stdin open (a pipe) while it runs; `</dev/null` stops it at
+  the start. On Windows, close stdin. A closed stdout stops it at the next line. The last line is
+  `cancelled`, with `by` (`SIGTERM`, `SIGINT`, `SIGHUP` or `stdin`); `kept` is true if the token was
+  kept before it stopped. If the page was approved just before,
+  a token may be kept all the same: read `sekimore-vm status --json` afterwards.
+- Clients ignore fields and steps they do not know.
+
 For administrators:
 
 - A GitHub Enterprise Server needs an OAuth app of its own: register one there with the device flow

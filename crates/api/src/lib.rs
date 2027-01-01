@@ -14,7 +14,7 @@
 //! | POST | `/v1/zones/{zone}/exec` | a session in the zone's container, see [`enter`] |
 //! | POST | `/v1/vms/gw/gateway` | [`GatewayAnswer`] to a [`GatewayCall`]: one request to sekimore-gw's own API, passed on as it is, with its query (`?after=N&limit=N`) |
 //! | POST | `/v1/secrets/approved` | `{}`: these [`ApprovedSecrets`] and no others may be given to the gateway |
-//! | POST | `/v1/secrets/login` | a sign-in to a forge ([`Login`]), one [`LoginEvent`] on a line, until it is done |
+//! | POST | `/v1/secrets/login` | a sign-in to a forge ([`Login`]), one [`LoginEvent`] on a line, until it is done. Closing the connection stops it at once |
 //! | POST | `/v1/secrets/logout` | [`LoggedOut`]: the token of a [`SecretId`] is not kept any more |
 //! | POST | `/v1/vms/gw/gateway/keys` | `{}` once sekimore-gw takes its rules over its API, signed by one of [`GatewayKeys`], and no others |
 //! | POST | `/v1/zones/bundles` | takes [`Bundles`]; a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
