@@ -166,7 +166,7 @@ fn rules_that_send_a_value_elsewhere_drop_it() {
         until: u64::MAX,
         now: Some((Secret::Token(Zeroizing::new("v".into())), u64::MAX)),
         why: None,
-        failed: None,
+        read: None,
         sent: BTreeMap::new(),
     };
     c.lock()

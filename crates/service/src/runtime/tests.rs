@@ -130,6 +130,8 @@ struct World {
     space: Option<String>,
     /// what the gateway answers for a zone's bundle: the code and the body
     bundles: std::collections::HashMap<&'static str, (u16, String)>,
+    /// what it answers for a zone's credentials for model providers
+    model_creds: std::collections::HashMap<&'static str, (u16, String)>,
     /// The gateway knows an upstream proxy.
     knows_proxy: bool,
     /// what the agent in the zone VM was handed, and what it answers
@@ -349,7 +351,12 @@ impl Host for Fake {
         if let Some(at) = cmd.find("/v1/tenants/") {
             assert_eq!(vm, "gw");
             let zone = cmd[at..].split('/').nth(3).unwrap();
-            let (code, body) = w.bundles[zone].clone();
+            let asked = if cmd.contains("/credentials'") {
+                &w.model_creds
+            } else {
+                &w.bundles
+            };
+            let (code, body) = asked[zone].clone();
             return Ok((format!("{code}\n{body}"), 0));
         }
         if let Some(at) = cmd.find("'http://localhost/v1/records/") {
@@ -1460,6 +1467,74 @@ fn the_gateways_files_go_to_the_zone_they_are_for() {
         Some("the gateway answered 500: a[2J b")
     );
     assert_eq!(got[1].2.as_deref(), Some("no[2J room"));
+}
+
+/// A zone whose approved rules have a credential for a model provider gets its placeholders as
+/// variables beside the gateway's own; the other zone gets none of them.
+#[test]
+fn a_zone_gets_the_placeholders_of_its_approved_credentials() {
+    use sekimore_vm_api::{ApprovedCredential, ApprovedCredentials};
+    let bundle = |name: &str| {
+        let env = serde_json::json!([{"name": "GIT_CONFIG_PARAMETERS", "value": "'a.b=c'"}]);
+        serde_json::json!({"format": 1, "name": name, "folder": "/opt/sekimore/gateway", "files": [], "env": env}).to_string()
+    };
+    let creds = serde_json::json!({"tenant": "sandbox", "instance": "i", "credentials": [
+        {"name": "anthropic", "kind": "header", "header": "x-api-key", "hosts": ["api.anthropic.com"],
+         "state": "missing", "expires_unix": null, "placeholders": {"token": "sekimore-placeholder-A"}}]});
+    let f = Fake::new(|w| {
+        w.bundles.insert("sandbox", (200, bundle("sandbox")));
+        w.bundles.insert("trusted", (200, bundle("trusted")));
+        w.model_creds.insert("sandbox", (200, creds.to_string()));
+    });
+    let c = Arc::new(crate::credentials::Credentials::new());
+    c.approve(ApprovedCredentials {
+        project: "shop".into(),
+        credentials: vec![ApprovedCredential {
+            zone: "sandbox".into(),
+            name: "anthropic".into(),
+            kind: "header".into(),
+            region: None,
+            header: Some("x-api-key".into()),
+            hosts: vec!["api.anthropic.com".into()],
+        }],
+    })
+    .unwrap();
+    let s = Service::new(f.clone(), fast()).with_credentials(c);
+    s.up().unwrap();
+    let got = Api::bundles(&s, &Bundles { approved: true }).unwrap();
+    assert!(got.iter().all(|z| z.error.is_none()), "{got:?}");
+    let env = |zone: &str| -> Vec<String> {
+        let w = f.w();
+        let h = w.handed.iter().find(|h| h.zone.as_str() == zone).unwrap();
+        h.env.iter().map(|(n, v)| format!("{n}={v}")).collect()
+    };
+    assert_eq!(
+        env("sandbox"),
+        [
+            "GIT_CONFIG_PARAMETERS='a.b=c'",
+            "ANTHROPIC_API_KEY=sekimore-placeholder-A"
+        ]
+    );
+    assert_eq!(env("trusted"), ["GIT_CONFIG_PARAMETERS='a.b=c'"]);
+    // an agent of before refuses the set: what to do is said
+    f.w().handed.clear();
+    f.w().refuses = Some("malformed session stream: a variable that a gateway may not set");
+    let got = Api::bundles(&s, &Bundles { approved: true }).unwrap();
+    let e = got[0].error.as_deref().unwrap();
+    assert!(e.ends_with("build it again"), "{e}");
+    assert!(!got[1].error.as_deref().unwrap().contains("build it again"));
+    // the gateway does not answer for the credentials: its files do not go without them
+    f.w().refuses = None;
+    f.w().model_creds.insert("sandbox", (500, "{}".into()));
+    let got = Api::bundles(&s, &Bundles { approved: true }).unwrap();
+    assert!(
+        got[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("the gateway's credentials"),
+        "{got:?}"
+    );
 }
 
 #[test]

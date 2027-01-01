@@ -46,6 +46,8 @@ const CALL: Duration = Duration::from_secs(15);
 /// Less than this left of a value that is not read again: `expiring`.
 const SOON: u64 = 3600;
 const NOT_RUNNING: &str = "the gw VM does not run";
+/// How a value the gateway did not take is told.
+pub const REFUSED: &str = "the gateway refused it";
 
 type Log = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -56,7 +58,7 @@ pub struct Timing {
     pub round: Duration,
     /// A profile's credentials are read again when less than this is left of them.
     pub renew: Duration,
-    /// After a failed read of a profile, until the next.
+    /// After a read of a profile, until the next: also when what it gave ends within `renew`.
     pub retry: Duration,
 }
 
@@ -95,8 +97,8 @@ struct Held {
     now: Option<(Secret, u64)>,
     /// Why there is no value now, or why the gateway does not have it
     why: Option<String>,
-    /// The last read of a profile that failed
-    failed: Option<Instant>,
+    /// The last read of a profile, and whether it failed
+    read: Option<(Instant, bool)>,
     /// Zone by zone, the instance and expiry the gateway took it for
     sent: BTreeMap<String, (String, u64)>,
 }
@@ -401,7 +403,7 @@ impl Credentials {
                     until,
                     now: now_value,
                     why: None,
-                    failed: None,
+                    read: None,
                     sent: BTreeMap::new(),
                 },
             );
@@ -605,7 +607,7 @@ impl Credentials {
                     let soon = h
                         .expires()
                         .is_none_or(|e| e.saturating_sub(now) < self.timing.renew.as_secs());
-                    let waited = h.failed.is_none_or(|t| t.elapsed() >= self.timing.retry);
+                    let waited = h.read.is_none_or(|(t, _)| t.elapsed() >= self.timing.retry);
                     (h.until > now && soon && waited).then(|| (name.clone(), p.clone()))
                 })
                 .collect()
@@ -625,14 +627,14 @@ impl Credentials {
                     let ends = k.expires_unix.min(h.until).min(now + MAX_LIFETIME);
                     h.now = Some((Secret::Aws(k), ends));
                     h.why = None;
-                    h.failed = None;
+                    h.read = Some((Instant::now(), false));
                     drop(g);
                     (self.log)(&format!("{name}: read from profile {profile}"));
                 }
                 Err(e) => {
                     let e = format!("profile {profile}: {e}");
                     h.why = Some(e.clone());
-                    h.failed = Some(Instant::now());
+                    h.read = Some((Instant::now(), true));
                     drop(g);
                     self.seldom(&format!("{name}: {e}"));
                 }
@@ -698,7 +700,7 @@ impl Credentials {
                 Ok((200, _)) => {
                     let ends = h.expires().unwrap_or_default();
                     h.sent.insert(zone.to_string(), (instance.clone(), ends));
-                    if h.failed.is_none() {
+                    if !h.read.is_some_and(|(_, failed)| failed) {
                         h.why = None;
                     }
                     drop(g);
@@ -706,7 +708,7 @@ impl Credentials {
                 }
                 Ok((code, b)) => {
                     let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
-                    let e = refused("the gateway refused it", code, &v);
+                    let e = refused(REFUSED, code, &v);
                     h.why = Some(e.clone());
                     h.sent.remove(zone);
                     drop(g);

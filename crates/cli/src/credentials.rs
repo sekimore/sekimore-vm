@@ -13,7 +13,7 @@ use sekimore_vm_api::{
 };
 use sekimore_vm_approve::review::safe;
 use sekimore_vm_service::config::Paths;
-use sekimore_vm_service::credentials::VALUE_MAX;
+use sekimore_vm_service::credentials::{REFUSED, VALUE_MAX};
 use sekimore_vm_service::daemon;
 use zeroize::Zeroizing;
 
@@ -106,6 +106,25 @@ fn set(
         ),
     };
     running(paths)?;
+    // before a value is typed for nothing
+    let row = rows(paths)?
+        .into_iter()
+        .find(|r| r.name == name && !r.zones.is_empty());
+    match (row, profile) {
+        (None, _) => {
+            return Err(format!(
+                "the approved rules have no model credential {}: approve rules that name it first",
+                safe(name)
+            ))
+        }
+        (Some(r), None) if r.kind == "aws-sigv4" => {
+            return Err(format!(
+                "{} is an AWS credential: --profile <name of an AWS profile on this host>",
+                safe(name)
+            ))
+        }
+        _ => {}
+    }
     let value_base64 = match profile {
         Some(_) => None,
         None => {
@@ -133,8 +152,9 @@ fn set(
         },
     )?;
     println!("{}", render::credential_line(&r, now_unix()));
+    let refused = r.why.as_ref().is_some_and(|w| w.contains(REFUSED));
     Ok(match r.state.as_str() {
-        "set" | "expiring" => ExitCode::SUCCESS,
+        "set" | "expiring" if !refused => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     })
 }
@@ -154,8 +174,7 @@ fn clear(paths: &Paths, name: &str) -> Result<ExitCode, String> {
     }
 }
 
-fn ls(paths: &Paths, json: bool) -> Result<ExitCode, String> {
-    running(paths)?;
+fn rows(paths: &Paths) -> Result<Vec<CredentialStatus>, String> {
     let (code, b) = daemon::request(
         paths,
         "GET",
@@ -173,8 +192,12 @@ fn ls(paths: &Paths, json: bool) -> Result<ExitCode, String> {
             _ => e,
         });
     }
-    let rows: Vec<CredentialStatus> =
-        serde_json::from_slice(&b).map_err(|e| format!("bad answer from the daemon: {e}"))?;
+    serde_json::from_slice(&b).map_err(|e| format!("bad answer from the daemon: {e}"))
+}
+
+fn ls(paths: &Paths, json: bool) -> Result<ExitCode, String> {
+    running(paths)?;
+    let rows = rows(paths)?;
     if json {
         println!(
             "{}",

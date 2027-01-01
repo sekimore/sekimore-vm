@@ -49,7 +49,7 @@ fn left(now: u64, t: u64) -> String {
         0 => "ended".into(),
         s @ 1..=5399 => format!("ends in {} min", s.div_ceil(60)),
         s @ 5400..=172_799 => format!("ends in {} h", (s + 1800) / 3600),
-        s => format!("ends in {} days", s / 86_400),
+        s => format!("ends in {} days", (s + 43_200) / 86_400),
     }
 }
 
