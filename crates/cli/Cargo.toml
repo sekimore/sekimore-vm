@@ -26,6 +26,9 @@ sekimore-vm-sync.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[dev-dependencies]
+sekimore-vm-approve = { workspace = true, features = ["test-support"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 

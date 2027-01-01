@@ -34,14 +34,19 @@ sekimore-vm suspend   # macOS: save the zone VM to the disk, power the gw VM off
                       #   needs you logged in at the Mac with the login keychain unlocked (as far as is known)
 sekimore-vm ls        # the zone VMs: zone (the default one) and those created by name
 sekimore-vm create shop --memory 8G --cpus 4    # record a zone VM; it does not start yet (Issue #101)
+sekimore-vm rename shop store    # another name for one that does not run; its disk stays
+sekimore-vm up shop     # start one beside the others (macOS); the gw VM starts with the first
+sekimore-vm down shop   # stop it alone; the gw VM stops with the last
 sekimore-vm destroy shop    # delete one that does not run, and its disk; asks you to type the name (--yes)
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
+sekimore-vm approve --history <project>    # what each approved version opened and closed, newest first
 sekimore-vm login github    # sign in to a forge, for the zones' requests; logout github forgets the token
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
 sekimore-vm build sandbox            # a new sandbox from .sekimore/Dockerfile of this folder
+sekimore-vm build trusted            # a new trusted from the approved .sekimore/trusted.Dockerfile
 sekimore-vm config vm.memory 12G   # the host config: set a key; without a value read it, --unset, --list
 sekimore-vm config shop.folders.work ~/src/shop    # sync this folder with the zones' /work; --unset ends it
 sekimore-vm config shop.folders.work ~/src/shop --vm /work/workspace/shop    # with this folder in it
@@ -218,8 +223,31 @@ trusted:                      # what differs for the trusted zone
   approved, the image's own rules are in force; `status` says that, too.
 - After a withdrawal `up` and `restart gw` end with 0: the zones stay closed until you approve something.
 - One project at a time: approving another one replaces it.
+- `approve --history <project>` and `status --json` (`rules.versions`) tell what each approved version
+  opened and closed against the one before it, from the kept copies. What the approved version allows
+  (`rules`) is worked out on this computer with your settings of now: a gateway that still has the
+  settings of before, until the next `up`, may allow otherwise.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
+
+Trusted from a Dockerfile of the project: `.sekimore/trusted.Dockerfile`, beside `config.yml`.
+
+- It is part of the request. `approve` shows it (all of it when new, the changed lines otherwise), and
+  keeps the bytes it showed with the approval. Without a terminal `--id` and `--trusted-id` name both versions.
+- Every `FROM` (and `COPY --from`, `RUN --mount=from=`) names its image by digest: `name@sha256:...`.
+  Nothing comes from the project's folder (no `COPY` or `ADD` of a local file), no parser directive, no
+  here-document (not two `<` in one `RUN`, `COPY` or `ADD`: put those in a script). `ADD` of a URL
+  needs `--checksum` (`sha256:...`; git: the commit). `approve` refuses anything else, with the line.
+- `build trusted` builds the approved copy, never the file as it is now, in trusted itself: trusted's
+  network, rules and limits. The new one is taken at the next `down` and `up`; `/home` and `/work` are
+  kept. A build that fails, or whose Dockerfile is no longer the approved one when it ends, leaves trusted
+  as it is.
+- A later edit waits for the next `approve`; `status` and `status --json` say so
+  (`rules.versions[].waiting.trusted_dockerfile`, warning `trusted_image`).
+- At its start the zone VM holds a trusted built from a Dockerfile until `up` (or `restart`) says which
+  one is approved: it starts only if that is the one, and the image's own starts in its place otherwise.
+  So `approve --withdraw`, or an approval without the file or with another, is in force at the next
+  `up` when the VMs are down, and at the next `down` and `up` when they run.
 
 The containers get the files of their gateway, each only its own, read-only in `/opt/sekimore/gateway`:
 
@@ -342,6 +370,7 @@ sekimore-vm config vm.work 100G             # /work, which both containers have
 sekimore-vm config vm.sandbox.memory 10G    # also vm.trusted.*
 sekimore-vm config vm.sandbox.cpus 6
 sekimore-vm config vm.sandbox.disk 150G     # its root, home and nested containers
+sekimore-vm config vm.zones.max 4            # zone VMs by name that run at once (the gw VM's next start)
 ```
 
 - `up` puts the approved rules in force first and returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
@@ -442,6 +471,39 @@ sekimore-vm config 'forges."github.com".scopes' '["repo", "project", "security_e
 - GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token that was never used,
   or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
   same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
+
+For a program without a terminal, `login <name> --json` and `logout <name> --json` write one JSON object
+on a line for each step to stdout, and nothing else. An error is a line too. The app and the scopes come
+from the host config as above; the caller cannot choose them. The token is in no line.
+
+```
+{"step":"code","host":"github.com","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"app":"GitHub CLI","client_id":"178c6fc778ccc68e1d6a","scopes":["repo","project","security_events"]}
+{"step":"done","login":"octocat","missing_scopes":[],"extra_scopes":[],"note":null,"host":"github.com","kept_in":"the Keychain","login_note":null}
+{"step":"error","reason":"failed","error":"..."}
+{"step":"error","reason":"expired","error":"the code was not typed in time: sign in again"}
+{"step":"cancelled","by":"SIGTERM","kept":false,"note":"a token may still be kept if ..."}
+{"kept":true,"revoke_url":"https://github.com/settings/applications","gateway":null,"store":null}
+```
+
+- `code`: show the page and the code, with `app` and `scopes` to compare the page with. `app` is null for
+  an app of your own; `client_id` names it.
+- The last line of `login` is `done`, `error` or `cancelled`. `logout` writes its one line.
+- Exit codes: 0 after `done` (and after `logout` with `store` null); 1 after `error` or `cancelled`, or
+  when `logout` could not delete the token (`store` says why); 2 for a usage error, which prints the
+  usage on stderr and nothing on stdout, before the daemon is asked. A version without `--json` does
+  the same, so a client can tell them apart.
+- `done`: `login` may be null (kept, but whose it is could not be asked; `login_note` says why). `note`:
+  the gateway may still use the earlier token.
+- `error` has a `reason`: `expired` for a failure from 5 s before the code's end on (taken from the
+  time, not from the text), and when `login` stops by itself 10 s after the end because the gateway
+  said nothing; else `failed`.
+- **Stopping**: SIGTERM, SIGINT, SIGHUP, Ctrl-C, and the end of stdin stop the sign-in at once, and the
+  gateway stops asking the forge. So keep stdin open (a pipe) while it runs; `</dev/null` stops it at
+  the start. On Windows, close stdin. A closed stdout is noticed only when the next line is written.
+  The last line is `cancelled`, with `by` (`SIGTERM`, `SIGINT`, `SIGHUP` or `stdin`); `kept` is true if
+  the token was kept before it stopped. If the page was approved just before, a token may be kept all
+  the same: read `sekimore-vm status --json` afterwards.
+- Clients ignore fields and steps they do not know.
 
 For administrators:
 

@@ -2,8 +2,8 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, SetConfig, Status, Wait, PATH_BUNDLES, PATH_CONFIG, PATH_DOWN, PATH_FOLDERS,
-    PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY,
+    ErrorBody, RenameVm, SetConfig, Status, Wait, PATH_BUNDLES, PATH_CONFIG, PATH_DOWN,
+    PATH_FOLDERS, PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY,
     PATH_PROXY_PASSWORD, PATH_READY, PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
     PATH_VMS, PATH_WIRES,
 };
@@ -79,6 +79,22 @@ fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u1
                 Err(e) => error(400, format!("body: {e}")),
             },
             _ => error(405, format!("{method} {path}: GET or POST")),
+        });
+    }
+    if let Some((name, action)) = sekimore_vm_api::vm_action_of(path) {
+        return Some(match (method, action) {
+            ("POST", "up") => answer(api.up_vm(name)),
+            ("POST", _) => answer(api.down_vm(name)),
+            _ => error(405, format!("{method} {path}: POST")),
+        });
+    }
+    if let Some(name) = sekimore_vm_api::renamed_of(path) {
+        return Some(match method {
+            "POST" => match serde_json::from_slice::<RenameVm>(body) {
+                Ok(r) => vms_answer(api.rename_vm(name, &r.to)),
+                Err(e) => error(400, format!("body: {e}")),
+            },
+            _ => error(405, format!("{method} {path}: POST")),
         });
     }
     let name = sekimore_vm_api::vm_of(path)?;

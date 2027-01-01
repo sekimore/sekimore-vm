@@ -508,6 +508,11 @@ set -eu
 w=$2
 refuse() { logger -s -t sekivm-wire "$CT not started: $1"; exit 1; }
 . "/etc/sekivm/wire-$w.env"
+# the address and gateway of this boot (wire-id.sh writes them), else those raw.lxc was made with
+# (by the wire: a new container, <name>-next, has no file of its own)
+e=$(grep -lx "WIRE=$w" /etc/sekivm/ct-*.env 2>/dev/null | head -n 1)
+addr=$(sed -n 's/^ADDR=//p' "${e:-/nonexistent}" 2>/dev/null); gw=$(sed -n 's/^GW=//p' "${e:-/nonexistent}" 2>/dev/null)
+[ -n "$addr" ] && [ -n "$gw" ] || { addr=${3:-}; gw=${4:-}; }
 mkdir -p /run/sekivm
 rm -f "/run/sekivm/ct-$w"
 if [ "$1" = up ]; then
@@ -531,7 +536,7 @@ if [ "$1" = up ]; then
   nsenter -t "$LXC_PID" -n sh -ec 'ip tuntap add dev eth0 mode tap
     ip link set dev eth0 address "$1" mtu "$2" up
     ip addr add "$3" dev eth0
-    ip route add default via "$4"' sh "$MAC" "$MTU" "$3" "$4"
+    ip route add default via "$4"' sh "$MAC" "$MTU" "$addr" "$gw"
   # the pid and its start time (field 22, counted after the name, which may hold spaces): a pid
   # alone may be another process by the time it is read
   echo "$LXC_PID $(sed 's/.*) //' "/proc/$LXC_PID/stat" | cut -d' ' -f20)" > "/run/sekivm/ct-$w.new"
@@ -551,6 +556,8 @@ while :; do
   if read -r pid start 2>/dev/null < "/run/sekivm/ct-$w" && [ "$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20)" = "$start" ]; then
     /usr/local/lib/sekivm/confined.sh "$CT" "$pid" || exit 1
     if [ -n "$(nsenter -t "$pid" -n ip -o link show dev eth0 type tun 2>/dev/null)" ]; then
+      # again: wire-id.sh may have given the wire another MAC since this began
+      . "/etc/sekivm/wire-$w.env"
       exec nsenter -t "$pid" -n /usr/local/bin/sekivm-cable fwd -connect "vsock:2:$PORT" -dev eth0 -mac "$MAC" -mtu "$MTU" -state "/run/sekivm/fwd-$w.state"
     fi
   fi
@@ -565,6 +572,8 @@ cat > /etc/systemd/system/sekivm-fwd@.service.d/sekivm-zone.conf <<'EOF'
 [Unit]
 # retried until the container runs, without giving up
 StartLimitIntervalSec=0
+# with the MAC of this boot's wires
+After=sekivm-wire-id.service
 
 [Service]
 ExecStart=
@@ -702,6 +711,8 @@ cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
 # the next: with an unmarked <container>, <container>-old is the last good one; with a marked one, a
 # leftover. So the one that is kept when a new one takes over has always passed.
 set -u
+# --boot: one built from a Dockerfile waits for the host (ct-build.sh --start), which knows what is approved
+boot=; [ "$1" != --boot ] || { boot=1; shift; }
 c=$1 say=
 fail() { echo "ERROR: $*" >&2; exit 1; }
 # what programs say can be the container's words, without end: cut while it is read, the rest is let
@@ -719,6 +730,15 @@ mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock 9
 mkdir -p "/run/sekivm/gateway/$c"
 look
+# already running (the host's word came first): nothing to hold
+if [ -n "$boot" ] && ! running; then
+  built() { [ -n "$(incus config get "$1" user.sekivm.dockerfile </dev/null 2>/dev/null)" ]; }
+  for x in "$c-next" "$c" "$c-old"; do
+    has "$x" || continue
+    [ "$x" != "$c-next" ] || [ "$(incus config get "$x" user.sekivm.made </dev/null)" = true ] || continue
+    if built "$x"; then touch "/run/sekivm/held-$c"; echo "$c is built from a Dockerfile: it starts when the host says which is approved"; exit 0; fi
+  done
+fi
 # homes: what the image has in /home and the volume has not. Only here, where no container uses the
 # volume: a link put there meanwhile would lead this copy out of it. What does not work leaves that home
 # out, until the next start: the volume is the container's, which could stop its replacement otherwise
@@ -803,6 +823,11 @@ cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 # ct-build.sh --live <container> ...                            the same, with docker's output on stdout too
 # ct-build.sh --log <container>                                 what the last build, or this one, printed
 # ct-build.sh --cancel <container> [<pid>]                      stops the build that runs; only if <pid> is its
+# ct-build.sh --image <container>                               the image's own container from the next start on:
+#                                                               what was built is not taken any more
+# ct-build.sh --start <container> [<sha256>]                     starts it unless it runs; one built from another
+#                                                               Dockerfile than <sha256> (none: than any) is not
+#                                                               started nor kept: the image's own in its place
 # Builds from exactly the bytes on stdin, in the container's own dockerd: so what the Dockerfile runs
 # has this container's wire, rules, limits and confinement, and nothing of it runs in the VM. There is
 # no build context: COPY and ADD of local files fail. The result becomes <container>-next (ct-make.sh),
@@ -813,11 +838,55 @@ cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 set -eu
 LOG_KIB=2048 FILE_KIB=1024 SECS=${BUILD_SECS:-3600} FREE_MIB=1024 KEEP_MIB=512
 lib=/usr/local/lib/sekivm tag=sekivm-build:latest
-cancel='' live='' log=''
-case ${1:-} in --cancel) cancel=1; shift ;; --live) live=1; shift ;; --log) log=1; shift ;; esac
-c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] && [ "$c" != trusted ] || { echo "usage: ct-build.sh [--live|--log|--cancel] sandbox [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
+cancel='' live='' log='' image='' start=''
+case ${1:-} in --cancel) cancel=1; shift ;; --live) live=1; shift ;; --log) log=1; shift ;; --image) image=1; shift ;; --start) start=1; shift ;; esac
+# trusted too: the host sends only the Dockerfile the person approved, and nothing in a zone reaches this
+c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] || { echo "usage: ct-build.sh [--live|--log|--cancel|--image] sandbox|trusted [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
 shift
 d=/var/lib/sekivm/build/$c; mkdir -p "$d" /run/sekivm
+if [ -n "$image" ]; then
+  exec 8> "/run/sekivm/build-$c.lock"; flock -n 8 || { echo "ERROR: a build of $c runs" >&2; exit 1; }
+  made() { [ "$(incus config get "$1" user.sekivm.made </dev/null 2>/dev/null)" = true ]; }
+  built() { [ -n "$(incus config get "$1" user.sekivm.dockerfile </dev/null 2>/dev/null)" ]; }
+  if made "$c-next"; then
+    built "$c-next" || { echo "the image's own $c waits for its next start already"; exit 0; }
+  elif ! built "$c"; then
+    echo "$c is the image's own container"; exit 0
+  fi
+  o=$("$lib/ct-make.sh" "$c" sekivm-zone 2>&1) || { echo "ERROR: $(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | tr -d '\000-\037\177' | cut -c1-300)" >&2; exit 1; }
+  echo "the image's own $c is ready: $c uses it from its next start on"
+  exit 0
+fi
+if [ -n "$start" ]; then
+  # the host's word on what is approved, at each up: a container held at boot (ct-start.sh --boot)
+  # starts only after it. Nothing built from another Dockerfile starts or stays to go back to
+  want=
+  if [ -n "${1:-}" ]; then [[ $1 =~ ^[0-9a-f]{64}$ ]] || { echo "usage: ct-build.sh --start $c [<sha256>]" >&2; exit 2; }; want=sha256:$1; fi
+  exec 8> "/run/sekivm/build-$c.lock"; flock -n 8 || { echo "ERROR: a build of $c runs" >&2; exit 1; }
+  has() { incus list -c n -f csv </dev/null | grep -qx "$1"; }
+  made() { [ "$(incus config get "$1" user.sekivm.made </dev/null 2>/dev/null)" = true ]; }
+  other() { has "$1" && { f=$(incus config get "$1" user.sekivm.dockerfile </dev/null 2>/dev/null) || return 0; [ -n "$f" ] && [ "$f" != "$want" ]; }; }
+  running() { [ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ]; }
+  said=
+  if { made "$c-next" && other "$c-next"; } || { ! made "$c-next" && other "$c"; }; then
+    o=$("$lib/ct-make.sh" "$c" sekivm-zone 2>&1) || { echo "ERROR: the image's own $c: $(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | tr -d '\000-\037\177' | cut -c1-300)" >&2; exit 1; }
+    said="the image's own $c: no Dockerfile of it is approved, or another one"
+  fi
+  if running; then
+    rm -f "/run/sekivm/held-$c"
+    [ -z "$said" ] || echo "$said, from its next start on"
+    exit 0
+  fi
+  # nor one to go back to when the image's own does not start
+  for x in "$c" "$c-old"; do
+    ! other "$x" || incus delete -f "$x" </dev/null >/dev/null 2>&1 || { echo "ERROR: $x is built from another Dockerfile and is not deleted" >&2; exit 1; }
+  done
+  rm -f "/run/sekivm/held-$c"
+  o=$("$lib/ct-start.sh" "$c" 2>&1); r=$?
+  [ $r = 0 ] || { echo "$o" | tail -n 3 | tr -d '\000-\011\013-\037\177' >&2; exit $r; }
+  [ -z "$said" ] || echo "$said, now"
+  exit 0
+fi
 if [ -n "$log" ]; then
   [ -e "$d/state" ] || { echo "$c was not built from a Dockerfile yet" >&2; exit 1; }
   cat "$d/log.old" "$d/log" 2>/dev/null || :; cat "$d/state"; exit 0
@@ -1009,13 +1078,69 @@ bash "$agent" install || fail "installing the guest agent"
 
 room=$(/usr/local/lib/sekivm/disk-room.sh) || fail "the disk is too small:$room"
 
+# the wires of this boot: the host tells each zone VM the numbers of its two wires (Issue #101), so
+# that two zone VMs never share a MAC or an address at the gateway. Before the containers start
+cat > /usr/local/lib/sekivm/wire-id.sh <<'EOF'
+#!/bin/sh
+# wire-id.sh: waits (60 s) for /run/sekivm/wires, which the host writes over the control channel:
+# "A=<n>" and "B=<n+1>", n odd from 1 to 63 (wire n: MACs 02:5e:c0:00:<n>:01/02, 10.100.<n>.1/.2).
+# Rewrites the wires' MACs, the containers' addresses, gateways and DNS for it. Anything else in
+# the file: exit 1, and the containers do not start. No file in time (an older host): the values
+# of the last boot stay.
+set -u
+f=/run/sekivm/wires
+i=0
+while [ ! -f "$f" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
+[ -f "$f" ] || { logger -t sekivm-wire "no wires from the host: those of the last boot"; exit 0; }
+refuse() { logger -s -t sekivm-wire "the host's wires refused: $1"; exit 1; }
+[ "$(wc -l < "$f")" = 2 ] || refuse "not two lines"
+a=$(sed -n '1s/^A=\([1-9][0-9]\{0,1\}\)$/\1/p' "$f"); b=$(sed -n '2s/^B=\([1-9][0-9]\{0,1\}\)$/\1/p' "$f")
+[ -n "$a" ] && [ -n "$b" ] || refuse "not A=<n> and B=<n>"
+[ $((a % 2)) = 1 ] && [ "$a" -le 63 ] && [ "$b" = $((a + 1)) ] || refuse "A=$a B=$b is not a pair the host gives"
+[ "$(cat /var/lib/sekivm/wires-now 2>/dev/null)" = "$a $b" ] && exit 0
+incus admin waitready --timeout 60 || refuse "Incus is not ready"
+t=$(mktemp -d)
+for x in "a:$a" "b:$b"; do
+  w=${x%%:*}; n=${x#*:}
+  e=$(grep -lx "WIRE=$w" /etc/sekivm/ct-*.env | head -n 1); c=${e##*/ct-}; c=${c%.env}
+  [ -n "$c" ] || { rm -r "${t:?}"; refuse "no container on wire $w"; }
+  mac=$(printf '02:5e:c0:00:%02x:02' "$n")
+  sed -i "s/^MAC=.*/MAC=$mac/" "/etc/sekivm/wire-$w.env"
+  sed -i "s|^ADDR=.*|ADDR=10.100.$n.2/24|; s|^GW=.*|GW=10.100.$n.1|" "$e"
+  echo "nameserver 10.100.$n.1" > "$t/resolv.conf"
+  for ct in "$c" "$c-next"; do
+    incus info "$ct" >/dev/null 2>&1 </dev/null || continue
+    # a link in the container would lead elsewhere: the file itself
+    incus file delete "$ct/etc/resolv.conf" </dev/null >/dev/null 2>&1 || :
+    incus file push -p --mode 0644 "$t/resolv.conf" "$ct/etc/resolv.conf" </dev/null >/dev/null || { rm -r "${t:?}"; refuse "the DNS of $ct"; }
+  done
+done
+rm -r "${t:?}"
+echo "$a $b" > /var/lib/sekivm/wires-now
+logger -t sekivm-wire "wires $a and $b"
+EOF
+chmod 0755 /usr/local/lib/sekivm/wire-id.sh
+echo "1 2" > /var/lib/sekivm/wires-now
+cat > /etc/systemd/system/sekivm-wire-id.service <<'EOF'
+[Unit]
+Description=sekimore-vm: the wires of this boot, from the host
+Wants=incus.service
+After=incus.service
+Before=sekivm-zones.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/sekivm/wire-id.sh
+EOF
+
 # at boot
 cat > /etc/systemd/system/sekivm-zones.service <<'EOF'
 [Unit]
 Description=sekimore-vm: the zone's containers
 Wants=incus.service
-Requires=srv-work.mount
-After=incus.service srv-work.mount srv-layer.mount
+Requires=srv-work.mount sekivm-wire-id.service
+After=incus.service srv-work.mount srv-layer.mount sekivm-wire-id.service
 
 [Service]
 Type=oneshot
@@ -1023,16 +1148,16 @@ RemainAfterExit=yes
 ExecStart=/usr/bin/incus admin waitready --timeout 60
 # with a new container that was made meanwhile, or the one before when that one does not start
 ExecStart=-/usr/local/lib/sekivm/ct-start.sh sandbox
-ExecStart=-/usr/local/lib/sekivm/ct-start.sh trusted
-# fails when one does not run, or not confined (that one is stopped)
-ExecStart=/bin/sh -c 'r=0; for c in sandbox trusted; do /usr/local/lib/sekivm/confined.sh $$c || r=1; done; exit $$r'
+ExecStart=-/usr/local/lib/sekivm/ct-start.sh --boot trusted
+# fails when one does not run, or not confined (that one is stopped); one held for the host is not there yet
+ExecStart=/bin/sh -c 'r=0; for c in sandbox trusted; do [ -e /run/sekivm/held-$$c ] || /usr/local/lib/sekivm/confined.sh $$c || r=1; done; exit $$r'
 
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable sekivm-zones.service >/dev/null 2>&1 || fail "systemctl enable"
-v=$(systemd-analyze verify sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep -v '^$' | head -n 3)
+systemctl enable sekivm-wire-id.service sekivm-zones.service >/dev/null 2>&1 || fail "systemctl enable"
+v=$(systemd-analyze verify sekivm-wire-id.service sekivm-zones.service sekivm-fwd@a.service 2>&1 | grep -v '^$' | head -n 3)
 [ -z "$v" ] || log "systemd-analyze verify: $v"
 
 apt-get -q clean

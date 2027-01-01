@@ -8,6 +8,7 @@
 end=$(($(date +%s) + LIMIT))
 some() { timeout -k 1 10 "$@" 2>&1 </dev/null | head -c 200 | tr -c '[:print:]' ' '; }
 why() {
+  [ ! -e "/run/sekivm/held-$1" ] || { echo "is held: it is built from a Dockerfile and starts once sekimore-vm up says which is approved"; return; }
   s=$(some incus exec "$1" -- systemctl is-system-running)
   case $s in
   'running ' | 'degraded ') ;;

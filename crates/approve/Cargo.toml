@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+# `versions::check_here`, for a stand-in of the gateway in tests
+test-support = []
+
 [dependencies]
 base64.workspace = true
 ed25519-dalek.workspace = true

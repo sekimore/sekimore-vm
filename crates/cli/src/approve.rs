@@ -8,17 +8,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use sekimore_vm_api::enter::{build_path, BuildRequest};
 use sekimore_vm_api::{
     ApprovedSecret, ApprovedSecrets, Bundles, ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys,
     Status, VmState, ZoneFiles, PATH_BUNDLES, PATH_GATEWAY, PATH_GATEWAY_KEYS,
     PATH_SECRETS_APPROVED, PATH_STATUS,
 };
 use sekimore_vm_api::{ProxyStatus, ProxyTold, PATH_PROXY};
+use sekimore_vm_approve::dockerfile;
 use sekimore_vm_approve::key::Key;
-use sekimore_vm_approve::review::{review, safe};
+use sekimore_vm_approve::review::{against, review, safe, warning, TrustedImage};
 use sekimore_vm_approve::settings::Settings;
-use sekimore_vm_approve::store::{short, Approval, Request, Store};
-use sekimore_vm_approve::versions::{self, Version, ZoneVersions};
+use sekimore_vm_approve::store::{sha256_hex, short, Approval, Request, Store};
+use sekimore_vm_approve::versions::{self, TrustedDockerfile, Version, ZoneVersions};
 use sekimore_vm_approve::way_out;
 use sekimore_vm_approve::{
     apply, check, close, closed_by_choice, in_force, settings, Gateway, InForce, Zone,
@@ -131,9 +133,12 @@ struct Args {
     project: Option<String>,
     file: Option<PathBuf>,
     id: Option<String>,
+    /// The sha256 of the trusted Dockerfile, with `--id`.
+    trusted_id: Option<String>,
     withdraw: bool,
     /// Every rule for a forge by itself
     all: bool,
+    history: bool,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
@@ -143,13 +148,22 @@ fn parse(args: &[String]) -> Option<Args> {
         match x.as_str() {
             "--file" => a.file = Some(it.next()?.into()),
             "--id" => a.id = Some(it.next()?.clone()),
+            "--trusted-id" => a.trusted_id = Some(it.next()?.clone()),
             "--withdraw" => a.withdraw = true,
             "--all" => a.all = true,
+            "--history" => a.history = true,
             p if !p.starts_with('-') && a.project.is_none() => a.project = Some(p.into()),
             _ => return None,
         }
     }
-    (!a.withdraw || (a.file.is_none() && a.id.is_none() && !a.all)).then_some(a)
+    let alone = a.file.is_none() && a.id.is_none() && a.trusted_id.is_none() && !a.all;
+    let ok = match (a.withdraw, a.history) {
+        (true, true) => false,
+        (true, false) => alone,
+        (false, true) => alone && a.project.is_some(),
+        (false, false) => true,
+    };
+    ok.then_some(a)
 }
 
 pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
@@ -159,6 +173,8 @@ pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
     };
     let r = if a.withdraw {
         withdraw(paths, &a)
+    } else if a.history {
+        history(paths, a.project.as_deref().unwrap_or_default())
     } else {
         approve(paths, &a)
     };
@@ -223,6 +239,20 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     // read once: from here on only these bytes
     let req = Request::read(&file).map_err(|e| format!("{}: {e}", shown(&file)))?;
     let version = req.version();
+    // the same for trusted's Dockerfile beside it, and checked before anything is asked
+    let df_path = dockerfile::beside(&file);
+    let df = dockerfile::read(&file).map_err(|e| format!("{}: {e}", shown(&df_path)))?;
+    if let Some(b) = &df {
+        let bad = dockerfile::check(b);
+        if !bad.is_empty() {
+            return Err(format!(
+                "{} cannot be approved:\n{}",
+                shown(&df_path),
+                bad.join("\n")
+            ));
+        }
+    }
+    let df_version = df.as_deref().map(sha256_hex);
     let settings = host_settings(paths)?;
     let gw = Rest(paths);
     // a copy that is damaged or gone is nothing to compare with: all of the file is new then
@@ -266,7 +296,8 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     let (mut r, others) = look_at(approved)?;
     // what is approved but closed opens as well: then all of it is shown, not the difference
     let mut again = None;
-    if let (Some(c), true, false) = (same, approved.is_some(), in_force) {
+    let basis = against(approved, in_force);
+    if let (Some(c), true, None) = (same, approved.is_some(), basis) {
         let v = short(&c.sha256);
         again = Some(if c.sha256 == version {
             format!("opens the approved version {v} again: it is not in force now")
@@ -276,30 +307,34 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
                 r.count
             )
         });
-        r = look_at(None)?.0;
+        r = look_at(basis)?.0;
     }
     print!("{}", r.text);
     if r.together {
         println!("each rule for a forge by itself: --all");
     }
     println!();
-    // last, directly before the question: what a long list above may have scrolled away
-    if let Some(c) = same {
-        let gone = limits_gone(c, &settings);
-        if !gone.is_empty() {
-            println!(
-                "your settings no longer keep closed, as they did when you approved: {}",
-                gone.join(", ")
-            );
-        }
+    // against what trusted may be built from now: of whichever project is approved
+    let df_before = current
+        .as_ref()
+        .and_then(|c| c.trusted_dockerfile.as_deref());
+    let trusted = TrustedImage::of(df_before, df_version.as_deref());
+    if let Some(t) = show_dockerfile(&store, same, &df_path, df.as_deref()) {
+        print!("{t}");
+        println!();
     }
+    // last, directly before the question: what a long list above may have scrolled away. What
+    // `status --json` gives as the waiting version's warnings; those of the count are in it
+    let gone = same.map_or(Vec::new(), |c| limits_gone(c, &settings));
+    let said = r.warnings(&gone, settings.proxy, trusted);
+    let line = |kind| said.iter().filter(move |w| w.kind == kind);
+    line(warning::LIMITS_GONE).for_each(|w| println!("{}", w.text));
     if let Some(l) = again {
         println!("{l}");
     }
     println!("{}", r.count);
-    if settings.proxy && r.wildcards {
-        println!("behind a wildcard: where only your upstream proxy knows a name, its address is not checked, and it can be a host inside that network");
-    }
+    line(warning::PROXY_WILDCARD).for_each(|w| println!("{}", w.text));
+    line(warning::TRUSTED_IMAGE).for_each(|w| println!("{}", w.text));
     // the command again as it was given, for a caller without a terminal
     let mut again = format!("sekimore-vm approve {project}");
     if a.file.is_some() {
@@ -307,7 +342,11 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         let q = if f.contains(' ') { "\"" } else { "" };
         let _ = write!(again, " --file {q}{f}{q}");
     }
-    if !agreed(a.id.as_deref(), &version, &again)? {
+    let asked = Asked {
+        id: a.id.as_deref(),
+        trusted_id: a.trusted_id.as_deref(),
+    };
+    if !agreed(asked, &version, df_version.as_deref(), &again)? {
         return Ok(false);
     }
 
@@ -318,8 +357,19 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     let key = Key::load_or_create(&store.key_file())
         .map_err(|e| format!("{}: {e}", store.key_file().display()))?;
     let approval = store
-        .approve(&project, &file, &req, others, settings.limits(&project))
+        .approve(
+            &project,
+            &file,
+            &req,
+            df.as_deref(),
+            others,
+            settings.limits(&project),
+        )
         .map_err(|e| format!("keeping the approval: {e}"))?;
+    // trusted built from a Dockerfile that is no longer approved is not taken again: done once the
+    // rules are in force. Every start checks it all the same (`trusted_start`)
+    let before = current.as_ref().and_then(|c| c.trusted_dockerfile.as_ref());
+    let back = before.is_some() && before != approval.trusted_dockerfile.as_ref();
     let named = name_secrets(paths, &approval, &req.bytes);
     let applied = way_out(&gw, &zs, &key, settings.proxy)
         .and_then(|()| apply(&gw, &zs, &key, &approval, &req.bytes, &settings.document));
@@ -338,29 +388,67 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     print!("{}", render(&look(paths, None), false));
     // in force, whatever comes of these
     let files = both(named, bring(paths, true));
+    let back = match back {
+        true => trusted_back(paths).map(|said| println!("{said}")),
+        false => Ok(()),
+    };
+    if approval.trusted_dockerfile.is_some() && trusted.is_some() {
+        println!("build trusted from it: sekimore-vm build trusted");
+    }
     println!("withdraw it: sekimore-vm approve {project} --withdraw");
-    files.map(|()| true)
+    both(files, back).map(|()| true)
+}
+
+/// The versions given on the command line.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    id: Option<&'a str>,
+    trusted_id: Option<&'a str>,
 }
 
 /// The answer of a person at a terminal, or exactly this version, whole: the digits shown are not
-/// enough to tell two files apart.
-fn agreed(given: Option<&str>, version: &str, again: &str) -> Result<bool, String> {
-    if let Some(g) = given {
-        if g == version {
-            return Ok(true);
+/// enough to tell two files apart. With a trusted Dockerfile beside the file, its version too:
+/// either could have been changed since it was shown.
+fn agreed(
+    given: Asked,
+    version: &str,
+    dockerfile: Option<&str>,
+    again: &str,
+) -> Result<bool, String> {
+    let ids = match dockerfile {
+        Some(d) => format!("--id {version} --trusted-id {d}"),
+        None => format!("--id {version}"),
+    };
+    if let Some(g) = given.id {
+        if g != version {
+            return Err(format!(
+                "the file is version {version}, not the one given (--id takes all 64 digits): look again"
+            ));
         }
-        return Err(format!(
-            "the file is version {version}, not the one given (--id takes all 64 digits): look again"
-        ));
+        return match (dockerfile, given.trusted_id) {
+            (None, None) => Ok(true),
+            (Some(d), Some(t)) if d == t => Ok(true),
+            (Some(d), _) => Err(format!(
+                "{} is version {d}, not the one given (--trusted-id takes all 64 digits): look again",
+                dockerfile::FILE
+            )),
+            (None, Some(_)) => Err(format!(
+                "there is no {} beside the file, and --trusted-id names one: look again",
+                dockerfile::FILE
+            )),
+        };
+    }
+    if given.trusted_id.is_some() {
+        return Err("--trusted-id goes with --id".into());
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(format!(
-            "not a terminal, nothing changed. To approve this version: {again} --id {version}"
+            "not a terminal, nothing changed. To approve this version: {again} {ids}"
         ));
     }
     // an answer from before the question is not one
     sys::drop_typed().map_err(|e| {
-        format!("this terminal cannot be asked ({e}), nothing changed. To approve this version: {again} --id {version}")
+        format!("this terminal cannot be asked ({e}), nothing changed. To approve this version: {again} {ids}")
     })?;
     print!("approve? [y/N] ");
     let _ = std::io::stdout().flush();
@@ -381,6 +469,7 @@ fn agreed(given: Option<&str>, version: &str, again: &str) -> Result<bool, Strin
 fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
     let store = open_store(paths)?;
     let _lock = store.lock().map_err(|e| e.to_string())?;
+    let mut back = false;
     let done = match store.current() {
         Ok(None) => "nothing was approved".to_string(),
         Ok(Some(c)) => {
@@ -391,10 +480,13 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
                 ));
             }
             store.withdraw(Some(&c)).map_err(|e| e.to_string())?;
+            back = c.trusted_dockerfile.is_some();
             format!("withdrawn {} {}", c.project, short(&c.sha256))
         }
         Err(e) => {
             store.withdraw(None).map_err(|e| e.to_string())?;
+            // what was approved is not known, a trusted Dockerfile among it
+            back = true;
             format!(
                 "withdrawn what could not be read ({})",
                 safe(&e.to_string())
@@ -436,10 +528,170 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
         });
     }
     bad.extend(files.err());
+    // after the zones are closed: nothing waits for this
+    if back {
+        match trusted_back(paths) {
+            Ok(said) => println!("{said}"),
+            Err(e) => bad.push(e),
+        }
+    }
     match bad.is_empty() {
         true => Ok(true),
         false => Err(bad.join(". And ")),
     }
+}
+
+/// What `approve` shows of trusted's Dockerfile beside the file, against the one approved with
+/// `same` (the approval of the same project): all of it when it is new, the lines that changed
+/// otherwise. None: there is none, and none was approved.
+fn show_dockerfile(
+    store: &Store,
+    same: Option<&Approval>,
+    path: &Path,
+    now: Option<&[u8]>,
+) -> Option<String> {
+    let approved = same.and_then(|c| c.trusted_dockerfile.as_deref());
+    let name = shown(path);
+    let mut out = String::new();
+    match now {
+        None => {
+            let v = short(approved?);
+            let _ = writeln!(
+                out,
+                "trusted  no {} beside the file: the approved one ({v}) goes",
+                dockerfile::FILE
+            );
+        }
+        Some(b) => {
+            let v = short(&sha256_hex(b));
+            let (head, lines) = match same.map(|c| store.trusted_dockerfile(c)) {
+                Some(Ok(Some(o))) if o == b => (format!("{v}, the approved one"), vec![]),
+                Some(Ok(Some(o))) => (
+                    format!(
+                        "{v}, against the approved {}:",
+                        short(approved.unwrap_or_default())
+                    ),
+                    dockerfile::changes(&o, b),
+                ),
+                Some(Err(e)) => (
+                    format!("{v}, all of it counts as new: {}", safe(&e.to_string())),
+                    dockerfile::lines(b),
+                ),
+                _ => (format!("{v}, new:"), dockerfile::lines(b)),
+            };
+            let _ = writeln!(out, "trusted  {name} {head}");
+            lines.iter().for_each(|l| {
+                let _ = writeln!(out, "  {l}");
+            });
+        }
+    }
+    Some(out)
+}
+
+/// Has the zone VM make trusted's next container the image's own, so that one built from a
+/// Dockerfile that is no longer approved is not taken again. When the zone VM does not run, its next
+/// start does not take it either ([`trusted_start`]).
+fn trusted_back(paths: &Paths) -> Result<String, String> {
+    let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30));
+    let zone = st
+        .iter()
+        .flatten()
+        .flat_map(|s| &s.vms)
+        .any(|v| v.name == "zone" && v.state == VmState::Running);
+    if !zone {
+        return Ok("trusted is the image's own container from the next up on".into());
+    }
+    let req = BuildRequest {
+        image: true,
+        ..BuildRequest::default()
+    };
+    match ask_zone(paths, &req) {
+        Ok((0, said)) => Ok(format!(
+            "trusted: {said}. It is taken at the next sekimore-vm down and up"
+        )),
+        // a zone VM from before --image
+        Ok((2, _)) => Err(not_back(
+            "the zone VM's image is too old for this: build it again",
+        )),
+        Ok((c, _)) => Err(not_back(&format!("exit {c}; the next up does it"))),
+        Err(e) => Err(not_back(&format!("{e}; the next up does it"))),
+    }
+}
+
+fn not_back(e: &str) -> String {
+    format!("trusted is not taken back to the image's own container now: {e}")
+}
+
+/// At each `up`, before the containers are waited for: the zone VM starts trusted, which it holds
+/// at its boot when it is built from a Dockerfile, only if that is the Dockerfile approved now;
+/// otherwise the image's own in its place. None: nothing to say.
+pub fn trusted_start(paths: &Paths) -> Option<Result<String, String>> {
+    let store = Store::new(paths.approvals.clone());
+    // what cannot be read approves nothing
+    let approved = store
+        .current()
+        .ok()
+        .flatten()
+        .and_then(|a| a.trusted_dockerfile);
+    let req = BuildRequest {
+        start: true,
+        approved,
+        ..BuildRequest::default()
+    };
+    match ask_zone(paths, &req) {
+        Ok((0, said)) if said.is_empty() => None,
+        Ok((0, said)) => Some(Ok(format!("trusted: {said}"))),
+        // a zone VM from before it, which never held a built trusted
+        Ok((2, _)) => None,
+        Ok((c, said)) => Some(Err(format!("trusted is not started (exit {c}): {said}"))),
+        Err(e) => Some(Err(format!("trusted is not started: {e}"))),
+    }
+}
+
+/// One of the zone VM's `ct-build.sh` without a Dockerfile, for trusted: its exit code and stdout.
+fn ask_zone(paths: &Paths, req: &BuildRequest) -> Result<(u8, String), String> {
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let conn = crate::enter::ask(paths, &build_path(Tenant::Trusted.as_str()), &body)?;
+    let mut out = Vec::new();
+    let code = crate::enter::session(conn, false, Some(Vec::new()), |b| {
+        out.extend_from_slice(b);
+        Ok(())
+    })?;
+    Ok((code, safe(String::from_utf8_lossy(&out).trim())))
+}
+
+/// For `build trusted`: the project, the version and the bytes of the trusted Dockerfile that is
+/// approved, from the approval's own copy: never the project's file, which may have changed since.
+pub fn approved_dockerfile(paths: &Paths) -> Result<(String, String, Vec<u8>), String> {
+    let store = Store::new(paths.approvals.clone());
+    let Some(a) = current(&store)? else {
+        return Err(format!(
+            "nothing is approved: write {} beside the project's config.yml and run sekimore-vm approve <project>",
+            dockerfile::FILE
+        ));
+    };
+    let b = store
+        .trusted_dockerfile(&a)
+        .map_err(|e| format!("{}: approve it again", safe(&e.to_string())))?
+        .ok_or_else(|| {
+            format!(
+                "no {} is approved with {}: write one beside {} and run sekimore-vm approve {}",
+                dockerfile::FILE,
+                a.project,
+                shown(&a.file),
+                a.project
+            )
+        })?;
+    // it was checked before it was approved; a copy is checked again all the same
+    let bad = dockerfile::check(&b);
+    if !bad.is_empty() {
+        return Err(format!(
+            "the approved {} is refused: {}",
+            dockerfile::FILE,
+            bad.join("; ")
+        ));
+    }
+    Ok((a.project.clone(), sha256_hex(&b), b))
 }
 
 fn not_told(e: String) -> String {
@@ -578,11 +830,21 @@ pub struct Rules {
     /// The version of the project's file, when it is not the approved one.
     #[serde(skip_serializing_if = "Option::is_none")]
     waiting: Option<String>,
+    /// The sha256 of the trusted Dockerfile approved with the rules, which `build trusted` builds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted_dockerfile: Option<String>,
+    /// The project's trusted Dockerfile, when it is not the approved one (as in `versions`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted_dockerfile_waiting: Option<TrustedDockerfile>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
     /// The key for signatures of git that the settings name now.
     #[serde(skip_serializing_if = "Option::is_none")]
     signing_key: Option<String>,
+    /// The settings have an upstream proxy, as `approve` reads them for its warnings. None: the
+    /// host config does not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<bool>,
     /// For each zone: when the approved version and the ones before it were approved, and what
     /// each changes; from the approval store and the project's file, not from the gateway.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -626,16 +888,17 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
                 r.ceiling = Some(s.describe());
                 r.limits_gone = limits_gone(a, &s);
             }
+            r.proxy = Some(s.proxy);
             r.signing_key = s.signing_key;
         }
         Err(e) if a.is_some() => r.errors.push(e),
         // nothing of it is in use; the daemon says what is wrong with the key
         Err(_) => {}
     }
+    let mut waiting = None;
     if let Some(a) = &a {
         r.project = Some(a.project.clone());
         r.approved = Some(a.sha256.clone());
-        let mut waiting = None;
         match Request::read(&a.file) {
             Ok(q) if q.version() != a.sha256 => {
                 r.waiting = Some(q.version());
@@ -644,15 +907,16 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
             Ok(_) => {}
             Err(e) => r.errors.push(format!("{}: {e}", shown(&a.file))),
         }
-        // as `approve` judges it: with the person's settings, or not at all
-        if let Some(settings) = &gw_settings {
-            let zs: Vec<(String, bool)> =
-                zones().into_iter().map(|z| (z.name, z.trusted)).collect();
-            let c = versions::Context {
-                settings,
-                zones: &zs,
-            };
-            r.versions = versions::of_zones(&store, a, waiting.as_deref(), &c);
+        r.trusted_dockerfile = a.trusted_dockerfile.clone();
+        match dockerfile::read(&a.file) {
+            Ok(d) => {
+                let now = d.as_deref().map(sha256_hex);
+                r.trusted_dockerfile_waiting =
+                    TrustedDockerfile::of(a.trusted_dockerfile.as_deref(), now.as_deref());
+            }
+            Err(e) => r
+                .errors
+                .push(format!("{}: {e}", shown(&dockerfile::beside(&a.file)))),
         }
     }
     let runs = st.is_none_or(|s| {
@@ -660,18 +924,40 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
             .iter()
             .any(|v| v.name == "gw" && v.state == VmState::Running)
     });
-    if !runs {
-        return r;
+    if runs {
+        gateway_side(paths, &store, a.as_ref(), &mut r);
     }
+    // as `approve` judges it: with the person's settings, or not at all
+    if let (Some(a), Some(settings)) = (&a, &gw_settings) {
+        let zs: Vec<(String, bool)> = zones().into_iter().map(|z| (z.name, z.trusted)).collect();
+        let df = r.trusted_dockerfile_waiting.clone();
+        let c = versions::Context {
+            settings,
+            zones: &zs,
+            signing_key: r.signing_key.as_deref(),
+            proxy: r.proxy.unwrap_or(false),
+            limits_gone: &r.limits_gone,
+            // as `approve` finds it at the gateway. Not known (the gw VM does not run, or does not
+            // say): the next `up` puts the approved version in force again
+            in_force: r.zones.is_empty() || r.zones.iter().all(|z| z.in_force),
+            trusted_dockerfile: df.as_ref(),
+        };
+        r.versions = versions::of_zones(&store, a, waiting.as_deref(), &c);
+    }
+    r
+}
+
+/// What the gateway has, and what it says of the way out.
+fn gateway_side(paths: &Paths, store: &Store, a: Option<&Approval>, r: &mut Rules) {
     let zs = zones();
-    match public_key(&store).and_then(|k| in_force(&Rest(paths), &zs, &k)) {
+    match public_key(store).and_then(|k| in_force(&Rest(paths), &zs, &k)) {
         Ok(v) => {
             r.zones = zs
                 .iter()
                 .zip(v)
                 .map(|(z, f)| ZoneRules {
                     zone: z.name.clone(),
-                    in_force: a.as_ref().is_some_and(|a| is(&f, a)),
+                    in_force: a.is_some_and(|a| is(&f, a)),
                     rules: word(&f),
                     private: f.private().0.to_vec(),
                     private_closed: f.private().1.to_vec(),
@@ -682,7 +968,6 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
         Err(e) => r.unknown = Some(e),
     }
     r.way = way(paths).ok();
-    r
 }
 
 /// What the gateway says of the way out. One that knows no upstream proxy has none.
@@ -789,6 +1074,26 @@ pub fn render(r: &Rules, verbose: bool) -> String {
                 short(w)
             );
         }
+        let df = dockerfile::FILE;
+        if let Some(d) = &r.trusted_dockerfile {
+            let _ = writeln!(out, "rules  trusted from {df} {} approved", short(d));
+        }
+        match r.trusted_dockerfile_waiting.as_ref().map(|t| &t.sha256) {
+            Some(Some(v)) => {
+                let _ = writeln!(
+                    out,
+                    "rules  {df} {} waits for you: sekimore-vm approve {p}",
+                    short(v)
+                );
+            }
+            Some(None) => {
+                let _ = writeln!(
+                    out,
+                    "rules  {df} is gone; trusted keeps the approved one until you approve: sekimore-vm approve {p}"
+                );
+            }
+            None => {}
+        }
     } else {
         out.push_str("rules  nothing approved\n");
         for z in &r.zones {
@@ -870,6 +1175,185 @@ fn render_versions(out: &mut String, z: &ZoneVersions) {
             ports.join(" ")
         );
     }
+    if w.changes_left_out > 0 {
+        let _ = writeln!(out, "rules {zone:<8}   and {} more", w.changes_left_out);
+    }
+}
+
+/// `approve --history`: what each approved version of `project` opened and closed against the one
+/// approved before it, newest first, and what waits. From the approval store and the project's
+/// file only. A project that is not the one approved now is read from the history, without a
+/// waiting version, and its last version is not called approved. Its copies are read without the
+/// keys named at the approval, which only `current.json` has: those are always keys of
+/// `sekimore_vm_approve::NOT_YET` found in the same bytes, which a copy is read with anyway.
+fn history(paths: &Paths, project: &str) -> Result<bool, String> {
+    if !valid_project(project) {
+        return Err("a project's name is a-z 0-9 -".into());
+    }
+    let store = Store::new(paths.approvals.clone());
+    let now = current(&store)?.filter(|a| a.project == project);
+    let in_force = now.is_some();
+    let a = match now {
+        Some(a) => a,
+        None => {
+            let Some(last) = store.approvals(project).approvals.pop() else {
+                return Err(format!("{project} was never approved"));
+            };
+            Approval {
+                project: project.into(),
+                file: PathBuf::new(),
+                sha256: last.sha256,
+                caller_keys: Vec::new(),
+                limits: Vec::new(),
+                at_unix: last.at_unix,
+                trusted_dockerfile: None,
+            }
+        }
+    };
+    let s = host_settings(paths)?;
+    let settings =
+        versions::Settings::read(&s.document).map_err(|e| format!("the host config: {e}"))?;
+    let waiting = match a.file.as_os_str().is_empty() {
+        true => None,
+        false => match Request::read(&a.file) {
+            Ok(q) if q.version() != a.sha256 => Some(q.bytes),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("sekimore-vm: approve: {}: {e}", shown(&a.file));
+                None
+            }
+        },
+    };
+    let zs: Vec<(String, bool)> = zones().into_iter().map(|z| (z.name, z.trusted)).collect();
+    let c = versions::Context {
+        settings: &settings,
+        zones: &zs,
+        signing_key: s.signing_key.as_deref(),
+        proxy: s.proxy,
+        limits_gone: &[],
+        // `--history` does not ask the gateway, and gives no warnings
+        in_force: true,
+        trusted_dockerfile: None,
+    };
+    print!(
+        "{}",
+        render_history(
+            &versions::of_zones(&store, &a, waiting.as_deref(), &c),
+            in_force
+        )
+    );
+    Ok(true)
+}
+
+/// Why a version's changes are not known, as a person reads it.
+fn unknown_text(why: &str) -> &'static str {
+    use versions::unknown::*;
+    match why {
+        PREVIOUS_MISSING => "not known: the version approved before it is gone",
+        PREVIOUS_ALTERED => "not known: the version approved before it was changed",
+        PREVIOUS_NOT_IN_HISTORY => "not known: a line of the history before it does not read",
+        PREVIOUS_UNREADABLE => "not known: the version approved before it does not read",
+        MISSING => "not known: its copy is gone",
+        ALTERED => "not known: its copy was changed",
+        _ => "not known: it does not read",
+    }
+}
+
+/// One line for each version, newest first, and under it one for each host and port it opens
+/// (`+`) or closes (`-`), zone by zone.
+/// `approved`: the newest is the approval of now; else it is only the last one in the history.
+fn render_history(zs: &[ZoneVersions], approved: bool) -> String {
+    let last = if approved { "approved" } else { "last" };
+    let mut out = String::new();
+    let Some(first) = zs.first() else {
+        return out;
+    };
+    struct Entry<'a> {
+        word: &'static str,
+        version: &'a str,
+        at: Option<&'a str>,
+        changed: &'a [&'static str],
+        unknown: Option<&'static str>,
+        /// For each zone: its changes, and how many were left out
+        of: Vec<(Option<&'a [versions::Item]>, usize)>,
+    }
+    let mut all = Vec::new();
+    if let Some(w) = &first.waiting {
+        all.push(Entry {
+            word: "waiting",
+            version: &w.version,
+            at: None,
+            changed: &w.changed,
+            unknown: w.unknown,
+            of: zs
+                .iter()
+                .filter_map(|z| z.waiting.as_ref())
+                .map(|w| (w.changes.as_deref(), w.changes_left_out))
+                .collect(),
+        });
+    }
+    let version = |word, i: Option<usize>| {
+        fn at(z: &ZoneVersions, i: Option<usize>) -> Option<&Version> {
+            match i {
+                None => Some(&z.approved),
+                Some(i) => z.earlier.get(i),
+            }
+        }
+        let pick = |z| at(z, i);
+        let v = pick(first)?;
+        Some(Entry {
+            word,
+            version: &v.version,
+            at: Some(&v.approved_at),
+            changed: &v.changed,
+            unknown: v.unknown,
+            of: zs
+                .iter()
+                .filter_map(pick)
+                .map(|v| (v.changes.as_deref(), v.changes_left_out))
+                .collect(),
+        })
+    };
+    all.extend(version(last, None));
+    all.extend((0..first.earlier.len()).filter_map(|i| version("earlier", Some(i))));
+    for e in &all {
+        let at = e.at.map_or(String::new(), |t| format!(" {t}"));
+        let _ = writeln!(out, "{:<8} {}{at}", e.word, short(e.version));
+        if let Some(why) = e.unknown {
+            let _ = writeln!(out, "  {}", unknown_text(why));
+        }
+        for (changes, _) in &e.of {
+            for i in changes.iter().copied().flatten() {
+                let range = i
+                    .range
+                    .as_deref()
+                    .map_or(String::new(), |r| format!(" {r}"));
+                let _ = writeln!(
+                    out,
+                    "  {} {} {} {}{range}",
+                    i.op,
+                    safe(&i.host),
+                    i.port,
+                    safe(&i.zone)
+                );
+            }
+        }
+        let left: usize = e.of.iter().map(|(_, n)| n).sum();
+        if left > 0 {
+            let _ = writeln!(out, "  and {left} more");
+        }
+        if !e.changed.is_empty() {
+            let _ = writeln!(out, "  changed {}", e.changed.join(" "));
+        }
+    }
+    if first.history_unreadable > 0 {
+        let _ = writeln!(
+            out,
+            "{} lines of the history do not read",
+            first.history_unreadable
+        );
+    }
+    out
 }
 
 /// The key that git in a zone can sign with, as the gateway has it.

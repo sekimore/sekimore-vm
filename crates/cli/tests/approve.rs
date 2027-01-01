@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sekimore_vm_proto::enter::ToHost;
 use sekimore_vm_service::http::{read_request, write_response};
 use serde_json::{json, Value};
 
@@ -81,6 +82,15 @@ struct World {
     password: Value,
     /// What came in which order.
     order: Vec<&'static str>,
+    /// A check is answered by sekimore-gw's own code, as the gateway does, in place of `check`.
+    real_check: bool,
+    /// The bodies of the builds asked for, with their zone; each is answered as the zone VM's
+    /// `ct-build.sh --image` does when it made the image's own container.
+    builds: Vec<(String, Value)>,
+    /// What the zone VM says to a start (`ct-build.sh --start`); nothing when all was as approved.
+    start_says: Option<&'static str>,
+    /// How many builds had been asked for at each wait for the containers.
+    waited: Vec<usize>,
 }
 
 impl World {
@@ -116,6 +126,23 @@ impl World {
             ("GET", ["tenants"]) => (200, json!({"tenants": self.tenants, "leftovers": []})),
             ("POST", ["requests:check"]) => {
                 self.checks.push(body.clone());
+                if self.real_check {
+                    use base64::Engine as _;
+                    let b64 = |v: &Value| {
+                        let s = v.as_str()?;
+                        base64::engine::general_purpose::STANDARD.decode(s).ok()
+                    };
+                    let keys: Vec<String> =
+                        serde_json::from_value(body["caller_keys"].clone()).unwrap();
+                    let v = sekimore_vm_approve::versions::check_here(
+                        &b64(&body["config_base64"]).unwrap(),
+                        b64(&body["approved_base64"]).as_deref(),
+                        &b64(&body["settings_base64"]).unwrap(),
+                        body["project"].as_str().unwrap(),
+                        &keys,
+                    );
+                    return (200, v.unwrap());
+                }
                 let mut v = self.check.clone();
                 if body["approved_base64"] == body["config_base64"] {
                     v["changes"] = json!({"opens": false, "added": [], "removed": []});
@@ -193,6 +220,9 @@ impl World {
             "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
                 self.applied_at_ready = self.applied.len();
+                if path == "/v1/ready" {
+                    self.waited.push(self.builds.len());
+                }
                 let mut gw = vm("gw");
                 if self.gw_gone {
                     gw["state"] = "failed".into();
@@ -292,6 +322,10 @@ impl Host {
             no_way: None,
             password: Value::Null,
             order: vec![],
+            real_check: false,
+            builds: vec![],
+            start_says: None,
+            waited: vec![],
             applied: vec![],
             checks: vec![],
             secrets: Value::Null,
@@ -319,12 +353,31 @@ impl Host {
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
+                    if let Some(z) = sekimore_vm_api::enter::build_zone(&r.path) {
+                        let body: Value = serde_json::from_slice(&r.body).unwrap();
+                        let start = body["start"] == true;
+                        w.lock().unwrap().builds.push((z.into(), body));
+                        let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: sekimore-vm-session\r\n\r\n";
+                        c.write_all(head.as_bytes()).unwrap();
+                        let said = match start {
+                            true => w.lock().unwrap().start_says.unwrap_or_default().to_string(),
+                            false => format!(
+                                "the image's own {z} is ready: {z} uses it from its next start on\n"
+                            ),
+                        };
+                        ToHost::Stdout(said.into_bytes()).write(&mut c).unwrap();
+                        ToHost::Exit(0).write(&mut c).unwrap();
+                        return;
+                    }
                     if r.path == "/v1/ready" && w.lock().unwrap().ready_held {
                         std::thread::sleep(Duration::from_secs(20));
                     }
                     let mut w = w.lock().unwrap();
                     let (code, b) = if w.status_unread && r.path == "/v1/status" {
                         (500, json!({"error": "unread"}))
+                    } else if r.path == "/v1/vms" {
+                        // status asks for the named zone VMs; this daemon has none to tell
+                        (404, json!({"error": "no such path: /v1/vms"}))
                     } else if w.old && r.path == "/v1/wires" {
                         (404, json!({"error": "no such path: /v1/wires"}))
                     } else if (w.old || w.old_daemon) && r.path == "/v1/proxy" {
@@ -1833,6 +1886,7 @@ fn a_waiting_version_that_opens_nothing_new_has_no_changes_and_one_that_does_not
         let w = &z["waiting"];
         assert_eq!((&w["opens"], &w["closes"]), (&json!(0), &json!(0)), "{w}");
         assert_eq!(w["changes"], json!([]), "{w}");
+        assert_eq!(w["warnings"], json!([]), "{w}");
     }
     assert!(text.contains(" opens 0 closes 0\n"), "{text}");
 
@@ -1842,7 +1896,7 @@ fn a_waiting_version_that_opens_nothing_new_has_no_changes_and_one_that_does_not
     for z in v.as_array().unwrap() {
         let w = &z["waiting"];
         assert_eq!(w["version"].as_str().unwrap().len(), 64);
-        for k in ["opens", "closes", "changes"] {
+        for k in ["opens", "closes", "changes", "warnings"] {
             assert!(w.get(k).is_none(), "{k}: {w}");
         }
     }
@@ -1903,7 +1957,7 @@ fn status_gives_a_private_range_and_a_name_cut_out_of_a_wildcard() {
     assert_eq!(v[0]["waiting"]["changes"], json!([db("sandbox")]));
     assert_eq!(
         v[1]["waiting"]["changes"],
-        json!([a(80), a(443), db("trusted")])
+        json!([db("trusted"), a(80), a(443)])
     );
     assert_eq!(v[1]["waiting"]["opens"], json!(2));
     for line in [
@@ -1954,4 +2008,982 @@ fn a_waiting_version_with_a_key_the_gateway_does_not_have_yet_still_has_its_chan
         let want = json!([{"op": "+", "host": "git.example", "port": 22, "zone": zone}]);
         assert_eq!(z["waiting"]["changes"], want, "{z}");
     }
+}
+
+/// `approve --history shop`: its exit code is 0, and its output.
+fn history(h: &Host) -> String {
+    let (code, out, err) = h.run(&["approve", "--history", "shop"]);
+    assert_eq!(code, 0, "{out}{err}");
+    out
+}
+
+/// The whole version of the `n`th approval of the history.
+fn approved_version(h: &Host, n: usize) -> String {
+    let history = std::fs::read_to_string(h.dir.join("approvals/history.jsonl")).unwrap();
+    let line = history
+        .lines()
+        .filter(|l| l.contains("\"approved\""))
+        .nth(n);
+    let at: Value = serde_json::from_str(line.unwrap()).unwrap();
+    at["sha256"].as_str().unwrap().into()
+}
+
+fn web(op: &str, host: &str, zone: &str) -> [Value; 2] {
+    [80, 443].map(|port| json!({"op": op, "host": host, "port": port, "zone": zone}))
+}
+
+#[test]
+fn the_first_approval_opens_all_it_has_and_the_history_says_so() {
+    let h = Host::new("history-first");
+    let (code, _, err) = h.run(&["approve", "--history", "shop"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("shop was never approved"), "{err}");
+    let id = h.approve();
+    let (v, _) = versions(&h);
+    let pypi = |z| web("+", "pypi.org", z);
+    assert_eq!(v[0]["approved"]["changes"], json!(pypi("sandbox")));
+    let [d80, d443] = web("+", "deploy.example", "trusted");
+    let [p80, p443] = pypi("trusted");
+    assert_eq!(v[1]["approved"]["changes"], json!([d80, d443, p80, p443]));
+    for z in v.as_array().unwrap() {
+        assert!(z["approved"].get("unknown").is_none(), "{z}");
+        assert!(z["approved"].get("changes_left_out").is_none(), "{z}");
+    }
+    let at = current_at(&h);
+    assert_eq!(
+        history(&h),
+        format!(
+            "approved {id} {at}\n  + pypi.org 80 sandbox\n  + pypi.org 443 sandbox\n  + deploy.example 80 trusted\n  + deploy.example 443 trusted\n  + pypi.org 80 trusted\n  + pypi.org 443 trusted\n"
+        )
+    );
+    // another project's history is its own
+    let (code, _, err) = h.run(&["approve", "--history", "other"]);
+    assert_eq!(code, 1, "{err}");
+    // and it takes nothing else
+    let (code, _, _) = h.run(&["approve", "--history"]);
+    assert_eq!(code, 2);
+    let (code, _, _) = h.run(&["approve", "--history", "shop", "--withdraw"]);
+    assert_eq!(code, 2);
+    // withdrawn: still told, and not as approved
+    let (code, out, err) = h.run(&["approve", "--withdraw"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let out = history(&h);
+    let first = format!("last     {id} {at}\n  + pypi.org 80 sandbox\n");
+    assert!(out.starts_with(&first), "{out}");
+    assert!(!out.contains("approved"), "{out}");
+}
+
+#[test]
+fn an_earlier_version_keeps_what_it_changed_and_a_close_is_told() {
+    let h = Host::new("history-close");
+    let first = h.approve();
+    let fewer = "name: shop\nallow_domains: [files.example]\ntrusted:\n  add: [deploy.example]\n";
+    std::fs::write(h.file(), fewer).unwrap();
+    let second = h.approve();
+    // what waits is told first
+    let wider = format!("{fewer}allow_tcp: [\"git.example:22\"]\n");
+    std::fs::write(h.file(), wider).unwrap();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let zone = z["zone"].as_str().unwrap();
+        let [f80, f443] = web("+", "files.example", zone);
+        let [p80, p443] = web("-", "pypi.org", zone);
+        let a = &z["approved"];
+        assert_eq!(a["changes"], json!([f80, f443, p80, p443]), "{z}");
+        assert_eq!((&a["opens"], &a["closes"]), (&json!(1), &json!(1)), "{z}");
+        let e = &z["earlier"][0];
+        assert!(e["version"].as_str().unwrap().starts_with(&first));
+        let mut opened: Vec<Value> = web("+", "pypi.org", zone).into();
+        if zone == "trusted" {
+            opened.splice(0..0, web("+", "deploy.example", zone));
+        }
+        assert_eq!(e["changes"], json!(opened), "{z}");
+        assert!(e.get("rules").is_none(), "only the approved one: {e}");
+    }
+    let out = history(&h);
+    let waiting = &v[0]["waiting"]["version"].as_str().unwrap()[..12];
+    let want = format!(
+        "waiting  {waiting}\n  + git.example 22 sandbox\n  + git.example 22 trusted\napproved {second} {}\n  + files.example 80 sandbox\n  + files.example 443 sandbox\n  - pypi.org 80 sandbox\n  - pypi.org 443 sandbox\n  + files.example 80 trusted\n  + files.example 443 trusted\n  - pypi.org 80 trusted\n  - pypi.org 443 trusted\nearlier  {first} {}\n  + pypi.org 80 sandbox\n",
+        current_at(&h),
+        approved_at(&h, 0)
+    );
+    assert!(out.starts_with(&want), "{want}\n--\n{out}");
+}
+
+#[test]
+fn the_history_gives_a_private_range() {
+    let h = Host::new("history-private");
+    h.approve();
+    let new = format!(
+        "{CONFIG}allow_private:\n  - {{ host: db.example, range: 10.20.0.0/16, ports: [22] }}\n"
+    );
+    std::fs::write(h.file(), new).unwrap();
+    h.approve();
+    let (v, _) = versions(&h);
+    let db = |zone: &str| json!({"op": "+", "host": "db.example", "port": 22, "zone": zone, "range": "10.20.0.0/16"});
+    assert_eq!(v[0]["approved"]["changes"], json!([db("sandbox")]));
+    assert_eq!(v[1]["approved"]["changes"], json!([db("trusted")]));
+    let out = history(&h);
+    let lines =
+        "  + db.example 22 sandbox 10.20.0.0/16\n  + db.example 22 trusted 10.20.0.0/16\nearlier  ";
+    assert!(out.contains(lines), "{lines}\n--\n{out}");
+}
+
+#[test]
+fn a_version_whose_previous_copy_is_gone_says_so_and_broken_history_lines_are_counted() {
+    let h = Host::new("history-gone");
+    h.approve();
+    std::fs::write(
+        h.file(),
+        format!("{CONFIG}allow_tcp: [\"git.example:22\"]\n"),
+    )
+    .unwrap();
+    h.approve();
+    let (old, new) = (approved_version(&h, 0), approved_version(&h, 1));
+    let (old_at, new_at) = (approved_at(&h, 0), current_at(&h));
+    std::fs::remove_file(
+        h.dir
+            .join("approvals/approved")
+            .join(&old)
+            .join("config.yml"),
+    )
+    .unwrap();
+    // a cut-off line, one that is not text, and one far too long
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(h.dir.join("approvals/history.jsonl"))
+        .unwrap();
+    let long = format!("{{\"event\": \"{}\"}}\n", "x".repeat(200_000));
+    let junk = [
+        b"{\"at_unix\": 1, \"ev\n\xff\xfe\n".as_slice(),
+        long.as_bytes(),
+    ]
+    .concat();
+    f.write_all(&junk).unwrap();
+    drop(f);
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let a = &z["approved"];
+        assert_eq!(a["unknown"], json!("previous_missing"), "{a}");
+        for k in ["opens", "closes", "changes"] {
+            assert!(a.get(k).is_none(), "{k}: {a}");
+        }
+        // what it allows is its own copy's, which is there
+        assert!(a["rules"].as_array().is_some_and(|r| !r.is_empty()), "{a}");
+        let e = &z["earlier"][0];
+        assert_eq!(e["version"], json!(old));
+        assert_eq!(e["unknown"], json!("missing"), "{e}");
+        assert_eq!(z["history_unreadable"], json!(3), "{z}");
+    }
+    let out = history(&h);
+    let want = format!(
+        "approved {} {}\n  not known: the version approved before it is gone\nearlier  {} {}\n  not known: its copy is gone\n3 lines of the history do not read\n",
+        &new[..12],
+        new_at,
+        &old[..12],
+        old_at
+    );
+    assert_eq!(out, want);
+}
+
+#[test]
+fn the_changes_of_a_version_have_a_cap_and_a_count_of_the_rest() {
+    let h = Host::new("history-cap");
+    let many: Vec<String> = (0..120).map(|n| format!("h{n:03}.example")).collect();
+    let text = format!("name: shop\nallow_domains: [{}]\n", many.join(", "));
+    std::fs::write(h.file(), &text).unwrap();
+    h.approve();
+    // and what waits, with 60 more
+    let more: Vec<String> = (120..180).map(|n| format!("h{n:03}.example")).collect();
+    std::fs::write(
+        h.file(),
+        format!(
+            "{text}allow_tcp: []\ntrusted:\n  add: [{}]\n",
+            more.join(", ")
+        ),
+    )
+    .unwrap();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let a = &z["approved"];
+        assert_eq!(a["opens"], json!(120), "{z}");
+        assert_eq!(a["changes"].as_array().unwrap().len(), 100);
+        assert_eq!(a["changes_left_out"], json!(140));
+        assert_eq!(a["changes"][0]["host"], json!("h000.example"));
+    }
+    let w = &v[1]["waiting"];
+    assert_eq!(w["opens"], json!(60), "{w}");
+    assert_eq!(w["changes"].as_array().unwrap().len(), 100);
+    assert_eq!(w["changes_left_out"], json!(20));
+    assert!(v[0]["waiting"].get("changes_left_out").is_none());
+    let out = history(&h);
+    assert_eq!(out.matches("\n  and 280 more\n").count(), 1, "{out}");
+    assert_eq!(out.matches("\n  and 20 more\n").count(), 1, "{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("  + ")).count(), 300);
+}
+
+#[test]
+fn the_approved_version_lists_what_each_zone_allows_after_the_ceiling() {
+    let h = Host::new("rules-list");
+    let config = "name: shop\nallow_domains: [pypi.org, gist.example, .x.example, github.com, api.github.com]\nallow_tcp: [\"git.example:22\"]\nallow_private:\n  - { host: db.example, range: 10.20.0.0/16, ports: [22, 443] }\nforges: [{host: github.com, log_hosts: [.logs.example], repos: [{name: o/r}]}]\ntrusted:\n  add: [deploy.example]\n  remove: [pypi.org, a.x.example]\n";
+    std::fs::write(h.file(), config).unwrap();
+    h.settings("[ceiling]\ndeny_domains = [\"gist.example\", \"b.x.example\"]\n");
+    h.approve();
+    let (v, _) = versions(&h);
+    let domain = |host: &str| json!({"kind": "domain", "host": host});
+    let db = |port: u16| json!({"kind": "private", "host": "db.example", "port": port, "range": "10.20.0.0/16"});
+    let git = json!({"kind": "tcp", "host": "git.example", "port": 22});
+    // a wildcard says which names are taken out of it, here
+    let x = |except: &[&str]| json!({"kind": "domain", "host": ".x.example", "except": except});
+    let logs = json!({"kind": "domain", "host": ".logs.example", "port": 443});
+    let gh = [domain("api.github.com"), domain("github.com")];
+    let mut sandbox = vec![
+        db(22),
+        db(443),
+        git.clone(),
+        logs.clone(),
+        x(&["b.x.example"]),
+    ];
+    sandbox.extend(gh.clone());
+    sandbox.push(domain("pypi.org"));
+    assert_eq!(v[0]["approved"]["rules"], json!(sandbox));
+    let mut trusted = vec![db(22), db(443), git, logs];
+    trusted.push(x(&["a.x.example", "b.x.example"]));
+    trusted.extend([gh[0].clone(), domain("deploy.example"), gh[1].clone()]);
+    assert_eq!(v[1]["approved"]["rules"], json!(trusted));
+    assert!(v[0]["approved"].get("rules_left_out").is_none());
+
+    // a forge's host that the ceiling closes with the forge is taken out of a wildcard
+    let forge = "name: shop\nallow_domains: [.github.com]\nforges: [{host: github.com, repos: [{name: o/r}]}]\n";
+    std::fs::write(h.file(), forge).unwrap();
+    h.settings("[ceiling]\ndeny_domains = [\"api.github.com\"]\n");
+    h.approve();
+    let (v, _) = versions(&h);
+    let cut = json!([{"kind": "domain", "host": ".github.com", "except": ["api.github.com", "github.com"]}]);
+    for z in v.as_array().unwrap() {
+        assert_eq!(z["approved"]["rules"], cut, "{}", z["zone"]);
+    }
+
+    // the cap
+    let many: Vec<String> = (0..250).map(|n| format!("h{n:03}.example")).collect();
+    std::fs::write(
+        h.file(),
+        format!("name: shop\nallow_domains: [{}]\n", many.join(", ")),
+    )
+    .unwrap();
+    h.settings("");
+    h.approve();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let a = &z["approved"];
+        assert_eq!(a["rules"].as_array().unwrap().len(), 200, "{}", z["zone"]);
+        assert_eq!(a["rules_left_out"], json!(50));
+        assert_eq!(a["rules"][199], domain("h199.example"));
+    }
+}
+
+#[test]
+fn a_version_after_a_history_line_that_does_not_read_is_not_taken_for_the_first() {
+    let h = Host::new("history-torn");
+    std::fs::create_dir_all(h.dir.join("approvals")).unwrap();
+    // an approval of this project may have been on it
+    std::fs::write(
+        h.dir.join("approvals/history.jsonl"),
+        b"{\"at_unix\": 1, \"eve\n",
+    )
+    .unwrap();
+    h.approve();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let a = &z["approved"];
+        assert_eq!(a["unknown"], json!("previous_not_in_history"), "{a}");
+        assert!(
+            a.get("opens").is_none() && a.get("changes").is_none(),
+            "{a}"
+        );
+    }
+    // and one between two approvals
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(h.dir.join("approvals/history.jsonl"))
+        .unwrap();
+    f.write_all(b"\xff\n").unwrap();
+    drop(f);
+    std::fs::write(
+        h.file(),
+        format!("{CONFIG}allow_tcp: [\"git.example:22\"]\n"),
+    )
+    .unwrap();
+    h.approve();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        assert_eq!(
+            z["approved"]["unknown"],
+            json!("previous_not_in_history"),
+            "{z}"
+        );
+        assert_eq!(
+            z["earlier"][0]["unknown"],
+            json!("previous_not_in_history"),
+            "{z}"
+        );
+        assert_eq!(z["history_unreadable"], json!(2), "{z}");
+    }
+    let out = history(&h);
+    assert_eq!(
+        out.matches("\n  not known: a line of the history before it does not read\n")
+            .count(),
+        2,
+        "{out}"
+    );
+}
+
+#[test]
+fn a_cap_leaves_private_ranges_and_openings_in_before_closings() {
+    let h = Host::new("history-cap-order");
+    h.approve();
+    let many: Vec<String> = (0..60).map(|n| format!("h{n:03}.example")).collect();
+    let text = format!(
+        "name: shop\nallow_domains: [{}]\nallow_private:\n  - {{ host: db.example, range: 10.20.0.0/16, ports: [22] }}\ntrusted:\n  add: [deploy.example]\n",
+        many.join(", ")
+    );
+    std::fs::write(h.file(), text).unwrap();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let w = &z["waiting"];
+        let c = w["changes"].as_array().unwrap();
+        assert_eq!(c.len(), 100, "{z}");
+        // 1 private, 120 opening, 2 closing
+        assert_eq!(w["changes_left_out"], json!(23), "{z}");
+        assert_eq!(c[0]["host"], json!("db.example"), "{z}");
+        assert_eq!(c[0]["range"], json!("10.20.0.0/16"), "{z}");
+        assert!(
+            c[1..]
+                .iter()
+                .all(|i| i["op"] == "+" && i.get("range").is_none()),
+            "{z}"
+        );
+        assert_eq!(c[1]["host"], json!("h000.example"), "{z}");
+    }
+}
+
+#[test]
+fn after_a_withdrawal_a_copy_with_keys_the_gateway_does_not_have_yet_still_reads() {
+    let h = Host::new("history-keys");
+    h.world.lock().unwrap().check["others_keys"] = json!([
+        {"key": "name", "shown": "name", "callers": false},
+        {"key": "description", "shown": "description", "callers": false}
+    ]);
+    std::fs::write(h.file(), format!("{CONFIG}description: a shop\n")).unwrap();
+    h.approve();
+    let c: Value =
+        serde_json::from_slice(&std::fs::read(h.dir.join("approvals/current.json")).unwrap())
+            .unwrap();
+    assert_eq!(c["caller_keys"], json!(["name", "description"]));
+    let with_keys = history(&h);
+    assert!(
+        with_keys.contains("  + pypi.org 80 sandbox\n"),
+        "{with_keys}"
+    );
+    let (code, out, err) = h.run(&["approve", "--withdraw"]);
+    assert_eq!(code, 0, "{out}{err}");
+    // without current.json, and so without its keys: the same changes
+    let out = history(&h);
+    assert_eq!(out, with_keys.replacen("approved", "last    ", 1));
+}
+
+/// The waiting version's `warnings` of `status --json`, and `rules.proxy`.
+fn warnings(h: &Host) -> (Vec<Value>, Value) {
+    let (code, out, err) = h.run(&["status", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let zones = v["rules"]["versions"].as_array().unwrap().clone();
+    let w = &zones[0]["waiting"];
+    assert!(w.is_object(), "{v}");
+    // the same in each zone
+    assert!(
+        zones
+            .iter()
+            .all(|z| z["waiting"]["warnings"] == w["warnings"]),
+        "{v}"
+    );
+    // known: there, also when empty
+    let list = w["warnings"].as_array().cloned().unwrap();
+    (list, v["rules"]["proxy"].clone())
+}
+
+/// Approved first: a forge that can push, and nothing to warn of.
+const FORGED: &str = "name: shop\nallow_domains: [pypi.org, github.com, api.github.com]\nforges:\n  - host: github.com\n    repos: [{name: o/a, mode: read-write, push: [a], bases: [main]REPO}]\n";
+
+fn forged(repo: &str, rest: &str) -> String {
+    format!("{}{rest}", FORGED.replace("REPO", repo))
+}
+
+fn warned() -> String {
+    let rest = "allow_private:\n  - host: git.corp.example\n    range: 10.20.0.0/16\ntrusted:\n  add: [.cloud.example]\ngit_signing: true\n";
+    forged(", permissions: {allow: [pr:merge]}", rest)
+}
+
+#[test]
+fn status_gives_the_warnings_approve_shows_before_its_question_in_its_order() {
+    let h = with_proxy("warnings");
+    h.world.lock().unwrap().real_check = true;
+    std::fs::write(h.file(), forged("", "")).unwrap();
+    h.approve();
+    std::fs::write(h.file(), warned()).unwrap();
+    let (list, proxy) = warnings(&h);
+    assert_eq!(proxy, json!(true));
+    let kinds: Vec<&str> = list.iter().map(|w| w["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "private_harm",
+            "forge_harm",
+            "git_signing_later",
+            "proxy_wildcard"
+        ],
+        "{list:?}"
+    );
+    same_as_terminal(&h, &list);
+    assert!(
+        list[1]["lines"].to_string().contains("pr:merge"),
+        "{list:?}"
+    );
+    assert!(
+        list[3]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("behind a wildcard:"),
+        "{list:?}"
+    );
+}
+
+/// `approve` at a terminal says `list` directly before its question, in its order, and the lines
+/// each stands for are on its screen.
+fn same_as_terminal(h: &Host, list: &[Value]) {
+    let applied = h.applied();
+    let args = ["approve", "shop", "--file", &h.file()];
+    let (code, screen) = h.at_terminal(&args, "", "n\n");
+    assert_eq!((code, h.applied()), (1, applied), "{screen}");
+    let question = screen.find("[y/N] ").unwrap();
+    // after the review, which ends with an empty line
+    let mut at = screen[..question].rfind("\n\n").unwrap();
+    for w in list {
+        let text = w["text"].as_str().unwrap();
+        let found = screen[at..question].find(text);
+        let found = found.unwrap_or_else(|| panic!("{text}\n--\n{screen}"));
+        at += found + text.len();
+        // the lines it stands for are on the screen as they are in the JSON
+        let lines: Vec<&str> = w["lines"]
+            .as_array()
+            .map(|l| l.iter().map(|l| l.as_str().unwrap()).collect())
+            .unwrap_or_default();
+        if !lines.is_empty() {
+            let block = format!("\n{}\n", lines.join("\n"));
+            assert!(screen.contains(&block), "{block}\n--\n{screen}");
+        }
+    }
+    // and nothing else that warns
+    let before = screen[..question].rfind("\n\n").unwrap();
+    for word in [
+        "can do harm",
+        "opens later",
+        "behind a wildcard",
+        "no longer keep",
+    ] {
+        let said = list
+            .iter()
+            .any(|w| w["text"].as_str().unwrap().contains(word));
+        let shown = screen[before..question].contains(word);
+        assert_eq!(shown, said, "{word}\n--\n{screen}");
+    }
+}
+
+fn kinds_of(list: &[Value]) -> Vec<&str> {
+    list.iter().map(|w| w["kind"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn approved_and_not_in_force_the_warnings_are_of_all_of_the_file_as_at_the_terminal() {
+    let h = with_proxy("warnings-closed");
+    h.world.lock().unwrap().real_check = true;
+    let base = forged(
+        ", permissions: {allow: [pr:merge]}",
+        "allow_private:\n  - host: git.corp.example\n    range: 10.20.0.0/16\n",
+    );
+    std::fs::write(h.file(), &base).unwrap();
+    h.approve();
+    std::fs::write(
+        h.file(),
+        format!("{base}trusted:\n  add: [deploy.example]\n"),
+    )
+    .unwrap();
+    // in force: against the approved version, which has them already
+    let (list, _) = warnings(&h);
+    assert_eq!(list, Vec::<Value>::new());
+    same_as_terminal(&h, &list);
+    // one of the two zones lost its rules: all of the file opens
+    h.world.lock().unwrap().tenants.pop();
+    let (list, _) = warnings(&h);
+    assert_eq!(kinds_of(&list), ["private_harm", "forge_harm"], "{list:?}");
+    same_as_terminal(&h, &list);
+}
+
+#[test]
+fn what_the_settings_no_longer_keep_closed_comes_first_as_at_the_terminal() {
+    let h = with_proxy("warnings-limits");
+    h.world.lock().unwrap().real_check = true;
+    h.settings(&format!("{PROXY}[ceiling]\ndeny_private = true\n"));
+    std::fs::write(h.file(), forged("", "")).unwrap();
+    h.approve();
+    h.settings(PROXY);
+    let rest = "trusted:\n  add: [.cloud.example]\n";
+    std::fs::write(h.file(), forged("", rest)).unwrap();
+    let (list, _) = warnings(&h);
+    assert_eq!(
+        kinds_of(&list),
+        ["limits_gone", "proxy_wildcard"],
+        "{list:?}"
+    );
+    assert!(
+        list[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hosts at private addresses"),
+        "{list:?}"
+    );
+    same_as_terminal(&h, &list);
+}
+
+#[test]
+fn each_warning_comes_only_with_its_cause_and_the_proxy_flag_follows_the_settings() {
+    let h = with_proxy("warnings-each");
+    h.world.lock().unwrap().real_check = true;
+    std::fs::write(h.file(), forged("", "")).unwrap();
+    h.approve();
+    let kinds = |h: &Host| -> Vec<String> {
+        let (list, _) = warnings(h);
+        list.iter()
+            .map(|w| w["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let merge = ", permissions: {allow: [pr:merge]}";
+    for (repo, rest, want) in [
+        (
+            "",
+            "allow_private:\n  - host: git.corp.example\n    range: 10.20.0.0/16\n",
+            vec!["private_harm"],
+        ),
+        (merge, "", vec!["forge_harm"]),
+        ("", "git_signing: true\n", vec!["git_signing_later"]),
+        (
+            "",
+            "trusted:\n  add: [.cloud.example]\n",
+            vec!["proxy_wildcard"],
+        ),
+        ("", "trusted:\n  add: [deploy.example]\n", vec![]),
+    ] {
+        std::fs::write(h.file(), forged(repo, rest)).unwrap();
+        assert_eq!(kinds(&h), want, "{repo} {rest}");
+    }
+    // the same wildcard without a proxy, and a key for signatures: nothing to warn of
+    h.settings("[git_signing]\nkey = \"SHA256:eomEJOdcUphRs8qyRec1VM8LWI4HNJSgtt4BzZOoi1k\"\n");
+    let rest = "trusted:\n  add: [.cloud.example]\ngit_signing: true\n";
+    std::fs::write(h.file(), forged("", rest)).unwrap();
+    let (list, proxy) = warnings(&h);
+    assert_eq!((list, proxy), (vec![], json!(false)));
+    // a host config that does not read: whether there is a proxy is not known
+    std::fs::write(h.dir.join("sekimore-vm/config.toml"), "[proxy\n").unwrap();
+    let (code, out, err) = h.run(&["status", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["rules"].get("proxy").is_none(), "{v}");
+}
+
+const PINNED: &str =
+    "FROM debian@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+
+impl Host {
+    fn dockerfile(&self, t: &str) {
+        std::fs::write(self.dir.join("trusted.Dockerfile"), t).unwrap();
+    }
+
+    /// `--id <64> --trusted-id <64>` as the look without a terminal prints them.
+    fn ids(&self) -> (String, String) {
+        let (_, _, err) = self.run(&["approve", "shop", "--file", &self.file()]);
+        let w: Vec<&str> = err.split_whitespace().collect();
+        let after = |f: &str| {
+            let i = w
+                .iter()
+                .position(|x| *x == f)
+                .unwrap_or_else(|| panic!("{err}"));
+            w[i + 1].to_string()
+        };
+        (after("--id"), after("--trusted-id"))
+    }
+
+    fn current(&self) -> Value {
+        let b = std::fs::read(self.dir.join("approvals/current.json")).unwrap();
+        serde_json::from_slice(&b).unwrap()
+    }
+}
+
+fn sha256(b: &str) -> String {
+    sekimore_vm_approve::store::sha256_hex(b.as_bytes())
+}
+
+/// The trusted Dockerfile beside the rules is shown with them, and its version is bound into
+/// the approval: each of the two ids counts.
+#[test]
+fn the_trusted_dockerfile_is_shown_and_approved_with_the_rules() {
+    let h = Host::new("df-approve");
+    let v1 = format!("{PINNED}RUN apt-get install -y \\\n  git\n");
+    h.dockerfile(&v1);
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    assert_eq!(code, 1, "{out}{err}");
+    let (id, tid) = (sha256(CONFIG), sha256(&v1));
+    let path = h.dir.join("trusted.Dockerfile");
+    let shown = format!(
+        "trusted  {} {}, new:\n       1 {PINNED}       2 RUN apt-get install -y \\\n       3   git\n",
+        path.display(),
+        &tid[..12]
+    );
+    assert!(out.contains(&shown), "{out}");
+    assert!(
+        out.contains("trusted gets a Dockerfile: after sekimore-vm build trusted, what it installs runs in trusted, with trusted's network and secrets\n"),
+        "{out}"
+    );
+    assert!(
+        err.trim_end()
+            .ends_with(&format!("--id {id} --trusted-id {tid}")),
+        "{err}"
+    );
+    // the rules' id alone, or another Dockerfile's, approves nothing
+    let f = h.file();
+    let (code, _, err) = h.run(&["approve", "shop", "--file", &f, "--id", &id]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(&format!(
+            "trusted.Dockerfile is version {tid}, not the one given (--trusted-id"
+        )),
+        "{err}"
+    );
+    let (code, _, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &id,
+    ]);
+    assert_eq!(code, 1, "{err}");
+    let (code, _, err) = h.run(&["approve", "shop", "--file", &f, "--trusted-id", &tid]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--trusted-id goes with --id"), "{err}");
+    assert_eq!(h.applied(), 0);
+    assert!(!h.dir.join("approvals/current.json").exists());
+
+    let (code, out, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("build trusted from it: sekimore-vm build trusted\n"),
+        "{out}"
+    );
+    assert_eq!(h.current()["trusted_dockerfile"], tid.as_str());
+    let copy = h
+        .dir
+        .join("approvals/trusted")
+        .join(&tid)
+        .join("Dockerfile");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), v1);
+    let history = std::fs::read_to_string(h.dir.join("approvals/history.jsonl")).unwrap();
+    assert!(
+        history.contains(&format!("\"trusted_dockerfile\":\"{tid}\"")),
+        "{history}"
+    );
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains(&format!(
+            "rules  trusted from trusted.Dockerfile {} approved\n",
+            &tid[..12]
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("waits for you"), "{out}");
+    // the same again: nothing to warn of, and no question of the file
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &f]);
+    assert!(
+        out.contains(&format!("{}, the approved one\n", &tid[..12])),
+        "{out}"
+    );
+    assert!(
+        !out.contains("trusted gets") && !out.contains("trusted's Dockerfile"),
+        "{out}"
+    );
+    // no file, and no id for one
+    std::fs::remove_file(&path).unwrap();
+    let (code, _, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("there is no trusted.Dockerfile beside the file"),
+        "{err}"
+    );
+    assert!(h.world.lock().unwrap().builds.is_empty());
+}
+
+/// A file that differs from the approved one waits, in `status` and in `status --json`, also when
+/// the rules are the approved ones; `approve` shows the lines that changed.
+#[test]
+fn a_changed_trusted_dockerfile_waits() {
+    let h = Host::new("df-waits");
+    let v1 = format!("{PINNED}RUN echo one\nUSER 1000\n");
+    h.dockerfile(&v1);
+    let (id, tid) = h.ids();
+    let f = h.file();
+    let (code, _, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let v2 = format!("{PINNED}RUN echo two\nUSER 1000\n");
+    h.dockerfile(&v2);
+    let t2 = sha256(&v2);
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains(&format!(
+            "rules  trusted.Dockerfile {} waits for you: sekimore-vm approve shop\n",
+            &t2[..12]
+        )),
+        "{out}"
+    );
+    let (code, out, _) = h.run(&["status", "--json"]);
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let r = &v["rules"];
+    assert!(
+        r["waiting"].is_null(),
+        "the rules are the approved ones: {r}"
+    );
+    assert_eq!(r["trusted_dockerfile"], tid.as_str());
+    assert_eq!(
+        r["trusted_dockerfile_waiting"],
+        json!({"sha256": t2, "changed": true})
+    );
+    let zone = |z: &str| {
+        r["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["zone"] == z)
+            .unwrap()
+            .clone()
+    };
+    let (t, sb) = (zone("trusted"), zone("sandbox"));
+    assert_eq!(
+        t["waiting"]["trusted_dockerfile"],
+        json!({"sha256": t2, "changed": true})
+    );
+    assert_eq!(t["waiting"]["version"], id.as_str());
+    assert_eq!(t["approved"]["trusted_dockerfile"], tid.as_str());
+    assert!(sb["waiting"]["trusted_dockerfile"].is_null(), "{sb}");
+    assert!(sb["approved"]["trusted_dockerfile"].is_null(), "{sb}");
+    let kinds: Vec<&Value> = t["waiting"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| &w["kind"])
+        .collect();
+    assert_eq!(kinds, [&json!("trusted_image")], "{t}");
+    assert_eq!(
+        t["waiting"]["warnings"][0]["text"],
+        "trusted's Dockerfile changes: after sekimore-vm build trusted, what it installs runs in trusted, with trusted's network and secrets"
+    );
+    // the terminal says the same, and shows only what changed
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &f]);
+    let shown = format!(
+        "{}, against the approved {}:\n  -    2 RUN echo one\n  +    2 RUN echo two\n",
+        &t2[..12],
+        &tid[..12]
+    );
+    assert!(out.contains(&shown), "{out}");
+    assert!(out.contains("trusted's Dockerfile changes: "), "{out}");
+    // gone: that waits too
+    std::fs::remove_file(h.dir.join("trusted.Dockerfile")).unwrap();
+    let (_, out, _) = h.run(&["status", "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["rules"]["trusted_dockerfile_waiting"],
+        json!({"changed": true, "removed": true})
+    );
+    let (_, out, _) = h.run(&["status"]);
+    assert!(out.contains("rules  trusted.Dockerfile is gone; trusted keeps the approved one until you approve: sekimore-vm approve shop\n"), "{out}");
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &f]);
+    assert!(
+        out.contains(&format!(
+            "trusted  no trusted.Dockerfile beside the file: the approved one ({}) goes\n",
+            &tid[..12]
+        )),
+        "{out}"
+    );
+    assert!(out.contains("trusted's Dockerfile goes: trusted is the image's own container again after the next down and up\n"), "{out}");
+}
+
+/// What cannot be approved is refused before anything is asked, with its line.
+#[test]
+fn a_trusted_dockerfile_without_digests_or_as_a_link_is_refused() {
+    let h = Host::new("df-refused");
+    h.dockerfile("FROM debian:trixie\nCOPY . /src\n");
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    assert_eq!(code, 1, "{out}");
+    let path = h.dir.join("trusted.Dockerfile");
+    assert!(
+        err.contains(&format!(
+            "{} cannot be approved:\nline 1: FROM debian:trixie: name the image by its digest, as <name>@sha256:<64 hex digits>\nline 2: COPY .: a file of the project's folder, and a build has the Dockerfile alone\n",
+            path.display()
+        )),
+        "{err}"
+    );
+    assert!(h.world.lock().unwrap().checks.is_empty());
+    std::fs::remove_file(&path).unwrap();
+    let real = h.dir.join("real.Dockerfile");
+    std::fs::write(&real, PINNED).unwrap();
+    std::os::unix::fs::symlink(&real, &path).unwrap();
+    let (code, _, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(&format!("{}: a link, not a file", path.display())),
+        "{err}"
+    );
+    assert!(!h.dir.join("approvals/current.json").exists());
+}
+
+/// A withdrawal, or an approval without the file or with another, makes the image's own trusted
+/// wait while the zone VM runs; and every start tells the zone VM what is approved before the
+/// containers are waited for, so that a trusted built from another Dockerfile is never started.
+#[test]
+fn without_the_approved_dockerfile_trusted_is_the_images_own() {
+    let h = Host::new("df-back");
+    let f = h.file();
+    let builds = |h: &Host| h.world.lock().unwrap().builds.clone();
+    let tr = |v: Value| ("trusted".to_string(), v);
+    h.dockerfile(PINNED);
+    let (id, tid) = h.ids();
+    let both = [
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+    ];
+    let (code, _, err) = h.run(&both);
+    assert_eq!(code, 0, "{err}");
+    assert!(builds(&h).is_empty());
+    // a start: the zone VM hears which Dockerfile is approved, before the wait
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        builds(&h),
+        [tr(
+            json!({"args": [], "log": false, "start": true, "approved": tid})
+        )]
+    );
+    assert_eq!(h.world.lock().unwrap().waited, [1], "told before the wait");
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.ends_with("trusted: the image's own trusted is ready: trusted uses it from its next start on. It is taken at the next sekimore-vm down and up\n"),
+        "{out}"
+    );
+    assert_eq!(
+        builds(&h)[1],
+        tr(json!({"args": [], "log": false, "image": true}))
+    );
+    // withdrawn while the zone VM does not run: its next start is told that nothing is approved
+    let (code, _, err) = h.run(&both);
+    assert_eq!(code, 0, "{err}");
+    h.world.lock().unwrap().zone_stopped = true;
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.ends_with("trusted is the image's own container from the next up on\n"),
+        "{out}"
+    );
+    assert_eq!(builds(&h).len(), 2);
+    {
+        let mut w = h.world.lock().unwrap();
+        w.zone_stopped = false;
+        w.start_says =
+            Some("the image's own trusted: no Dockerfile of it is approved, or another one, now");
+    }
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        builds(&h)[2],
+        tr(json!({"args": [], "log": false, "start": true}))
+    );
+    assert!(
+        err.contains("sekimore-vm: up: trusted: the image's own trusted: no Dockerfile of it is approved, or another one, now\n"),
+        "{err}"
+    );
+    // another Dockerfile approved: the one built from the first is not taken again either
+    h.world.lock().unwrap().start_says = None;
+    let (code, _, err) = h.run(&both);
+    assert_eq!(code, 0, "{err}");
+    h.dockerfile(&format!("{PINNED}USER 1000\n"));
+    let (id2, tid2) = h.ids();
+    let other = [
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id2,
+        "--trusted-id",
+        &tid2,
+    ];
+    let (code, out, err) = h.run(&other);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("It is taken at the next sekimore-vm down and up\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("build trusted from it: sekimore-vm build trusted\n"),
+        "{out}"
+    );
+    assert_eq!(builds(&h).last().unwrap().1["image"], true);
+    // the same one again: nothing
+    let n = builds(&h).len();
+    let (code, _, _) = h.run(&other);
+    assert_eq!(code, 0);
+    assert_eq!(builds(&h).len(), n);
 }

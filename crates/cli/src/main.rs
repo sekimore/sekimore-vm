@@ -3,6 +3,9 @@
 //! ```text
 //! sekimore-vm up [-v] [--fresh]    start the daemon if needed, boot the gw VM and the zone VM; a
 //!                                  suspended zone VM is restored (--fresh: booted from its disk)
+//! sekimore-vm up <name> [--json]   start a named zone VM beside the others (and the gw VM with the
+//!                                  first); macOS
+//! sekimore-vm down <name> [--json] stop it (and the gw VM with the last zone VM)
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
 //! sekimore-vm suspend [<zone>] [-v] [--json]
@@ -12,6 +15,8 @@
 //! sekimore-vm ls [--json]          the zone VMs: the default one (zone) and those created by name
 //! sekimore-vm create <name> [--memory <16G>] [--cpus <n>] [--disk <160G>]
 //!                                  record a zone VM; its disk is made at its first start
+//! sekimore-vm rename <name> <new name>
+//!                                  give a zone VM that does not run another name; its disk stays
 //! sekimore-vm destroy <name> [--yes]
 //!                                  delete a zone VM that does not run, and its disk
 //! sekimore-vm shell sandbox|trusted [--root]
@@ -27,11 +32,16 @@
 //! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
-//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
-//!                                  what the project's rules would change; put in force after a yes
+//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>
+//!                  [--trusted-id <version>]] [--all]
+//!                                  what the project's rules (and trusted.Dockerfile beside them)
+//!                                  would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
-//! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
-//! sekimore-vm logout <name> [--host <forge>]   forget that token
+//! sekimore-vm approve --history <project>     what each approved version opened and closed
+//! sekimore-vm login <name> [--host <forge>] [--json]    sign in to a forge, for the secret of that name
+//! sekimore-vm logout <name> [--host <forge>] [--json]   forget that token
+//!                                  --json: one JSON object on a line for each step, for a client
+//!                                  without a terminal
 //! sekimore-vm proxy password [--forget]        keep the password for the upstream proxy
 //! sekimore-vm proxy check                      whether the gateway reaches it
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
@@ -60,6 +70,7 @@ mod config;
 mod enter;
 mod folders;
 mod login;
+mod login_json;
 mod proxy;
 mod render;
 mod ssh;
@@ -69,9 +80,11 @@ mod vms;
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm up --fresh [-v] [--json]
        sekimore-vm suspend [<zone>] [-v] [--json]
+       sekimore-vm up|down <name> [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version> [--trusted-id <version>]] [--all]
        sekimore-vm approve [<project>] --withdraw
+       sekimore-vm approve --history <project>
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
        sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid> --kernel-sha256 <hex> --initrd-sha256 <hex>";
 
@@ -112,10 +125,7 @@ fn main() -> ExitCode {
         return build::main(&args[1..]);
     }
     if matches!(cmd, "login" | "logout") {
-        return match Paths::from_env() {
-            Some(p) => login::main(&p, cmd, &args[1..]),
-            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
-        };
+        return login::main(Paths::from_env(), cmd, &args[1..]);
     }
     if cmd == "proxy" {
         return match Paths::from_env() {
@@ -141,7 +151,7 @@ fn main() -> ExitCode {
     if cmd == "ssh-proxy" {
         return ssh::ssh_proxy(&args[1..]);
     }
-    if matches!(cmd, "ls" | "create" | "destroy") {
+    if matches!(cmd, "ls" | "create" | "rename" | "destroy") {
         return match Paths::from_env() {
             Some(p) => vms::main(cmd, &p, &args[1..]),
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
@@ -159,6 +169,25 @@ fn main() -> ExitCode {
         if let Some(z) = rest.first().filter(|a| !a.starts_with('-')) {
             zone = z;
             rest = &rest[1..];
+        }
+    }
+    // a named zone VM; `zone` is the default one, as without a name
+    if matches!(cmd, "up" | "down") {
+        if let Some(name) = rest.iter().find(|a| !a.starts_with('-')) {
+            let others: Vec<&String> = rest.iter().filter(|a| *a != name).collect();
+            if others.iter().any(|a| *a != "--json")
+                || rest.iter().filter(|a| !a.starts_with('-')).count() > 1
+            {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+            if name != sekimore_vm_api::DEFAULT_VM {
+                let Some(paths) = Paths::from_env() else {
+                    return fail(cmd, "no home folder: set SEKIMORE_VM_HOME");
+                };
+                return named(&paths, cmd, name, !others.is_empty());
+            }
+            rest = &[];
         }
     }
     if cmd == "restart" {
@@ -267,6 +296,22 @@ fn rules_then_wait(
     o: &Opts,
 ) -> (ExitCode, Status) {
     let rules = rules_again(paths, o);
+    // before the wait: trusted may be held until the zone VM is told what is approved. Not a
+    // failure of the start: the wait says whether trusted runs
+    // of the default zone VM, and only when it runs (a restart of the gw VM alone may leave it down)
+    let zone = st
+        .vms
+        .iter()
+        .any(|v| v.name == "zone" && v.state == sekimore_vm_api::VmState::Running);
+    let said = match zone {
+        true => approve::trusted_start(paths),
+        false => None,
+    };
+    match said {
+        Some(Ok(said)) => eprintln!("sekimore-vm: {cmd}: {said}"),
+        Some(Err(e)) => eprintln!("sekimore-vm: {cmd}: {e}"),
+        None => {}
+    }
     let wait = Wait {
         closed: rules.is_ok() && approve::closed(paths),
     };
@@ -520,15 +565,117 @@ fn suspend(paths: &Paths, zone: &str, o: &Opts) -> ExitCode {
     }
 }
 
+/// `up <name>` and `down <name>`: one named zone VM, through the daemon (started for `up`).
+fn named(paths: &Paths, cmd: &str, name: &str, json: bool) -> ExitCode {
+    // it goes into the request's path: only a name that can be one
+    if !sekimore_vm_service::vms::valid_name(name) {
+        return fail(cmd, format!("{name:?}: no zone VM of that name"));
+    }
+    if cmd == "up" {
+        if let Err(e) = sekimore_vm_service::hostconfig::text(paths) {
+            return fail(cmd, e);
+        }
+        if !daemon::running(paths) {
+            if let Err(e) = start_daemon(paths) {
+                return fail(cmd, e);
+            }
+        }
+    } else if !daemon::running(paths) {
+        // nothing runs without the daemon; an unknown name is still said
+        return match sekimore_vm_service::vms::find(paths, name) {
+            Ok(_) if json => ExitCode::SUCCESS,
+            Ok(_) => {
+                println!("{name} stopped");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(cmd, e),
+        };
+    }
+    let path = format!("{}/{name}/{cmd}", sekimore_vm_api::PATH_VMS);
+    // up: a gw VM that starts (300 s for its control channel), then the zone VM's copy and boot
+    let r = daemon::request(paths, "POST", &path, b"", Duration::from_secs(900));
+    let (code, body) = match r {
+        Ok(r) => r,
+        Err(e) => return fail(cmd, e),
+    };
+    if code != 200 {
+        let e = serde_json::from_slice::<ErrorBody>(&body)
+            .map(|b| b.error)
+            .unwrap_or_else(|_| format!("the daemon answered {code}"));
+        return fail(
+            cmd,
+            match code {
+                404 if e.starts_with("no such path") => {
+                    "the daemon is an older one: down, then up, brings the new daemon".into()
+                }
+                _ => e,
+            },
+        );
+    }
+    let v: sekimore_vm_api::ZoneVm = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return fail(cmd, format!("bad answer from the daemon: {e}")),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+    } else {
+        println!("{} {}", v.name, v.state.as_str());
+    }
+    ExitCode::SUCCESS
+}
+
 fn status(paths: &Paths, o: &Opts) -> ExitCode {
     match call(paths, "GET", PATH_STATUS, Duration::from_secs(30)) {
         Ok(st) => {
+            let running = st.is_some();
             let st = st.unwrap_or_else(|| stopped(paths));
-            print(&st, Some(&approve::look(paths, Some(&st))), o);
+            let rules = approve::look(paths, Some(&st));
+            // the named zone VMs that do not just sit stopped, as ls has them
+            let named: Vec<sekimore_vm_api::ZoneVm> = match running {
+                true => named_states(paths),
+                false => Vec::new(),
+            };
+            if o.json && !named.is_empty() {
+                let mut st = st.clone();
+                approve::signing(&mut st, &rules);
+                approve::proxy(&mut st, &rules);
+                let mut v = serde_json::to_value(&st).unwrap_or_default();
+                v["rules"] = serde_json::to_value(&rules).unwrap_or_default();
+                v["zone_vms"] = serde_json::to_value(&named).unwrap_or_default();
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                return ExitCode::SUCCESS;
+            }
+            print(&st, Some(&rules), o);
+            if !o.json {
+                for v in &named {
+                    println!("vm {} {}", v.name, v.state.as_str());
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => fail("status", e),
     }
+}
+
+/// The named zone VMs that are not stopped, from the daemon; none when it cannot say.
+fn named_states(paths: &Paths) -> Vec<sekimore_vm_api::ZoneVm> {
+    let Ok((200, b)) = daemon::request(
+        paths,
+        "GET",
+        sekimore_vm_api::PATH_VMS,
+        b"",
+        Duration::from_secs(30),
+    ) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<sekimore_vm_api::ZoneVms>(&b)
+        .map(|l| {
+            l.vms
+                .into_iter()
+                .filter(|v| !v.default && v.state != VmState::Stopped)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn restart_gw(paths: &Paths, o: &Opts) -> ExitCode {

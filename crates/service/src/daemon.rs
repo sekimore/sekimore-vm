@@ -155,7 +155,10 @@ fn serve<H: Host>(svc: &Service<H>, mut conn: Stream) -> bool {
         Ok(req) if req.path == PATH_LOGIN && req.method == "POST" => {
             let _ = conn.set_write_timeout(Some(Duration::from_secs(10)));
             let r = match (serde_json::from_slice(&req.body), svc.secrets()) {
-                (Ok(l), Some(s)) => s.login(svc, &l, &mut conn),
+                (Ok(l), Some(s)) => {
+                    let gone = conn.try_clone().ok();
+                    s.login(svc, &l, &mut conn, gone)
+                }
                 (Err(e), _) => Err((400, format!("body: {e}"))),
                 (_, None) => Err((500, "no store".into())),
             };

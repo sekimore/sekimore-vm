@@ -3,6 +3,8 @@
 
 use std::fmt::Write;
 
+use serde::Serialize;
+
 use sekimore_gw_config::rules::{effective, Project, Settings};
 
 use crate::groups::OfMany;
@@ -247,6 +249,82 @@ fn cut(out: &mut String, c: &Cut, zone: &str) {
     out.push('\n');
 }
 
+/// The kinds of [`Warning`], stable words for a client.
+pub mod warning {
+    /// What the person's settings kept closed at the approval and do not any more.
+    pub const LIMITS_GONE: &str = "limits_gone";
+    /// The gateway says that something opens, and not by which line: nothing else can be told.
+    pub const UNKNOWN: &str = "unknown";
+    /// Hosts in the person's own network that the version opens.
+    pub const PRIVATE_HARM: &str = "private_harm";
+    /// Rules for a forge that can do harm (merge, delete, push to the default branch, ...).
+    pub const FORGE_HARM: &str = "forge_harm";
+    /// `git_signing` is held back by the settings and opens later, without a question.
+    pub const GIT_SIGNING_LATER: &str = "git_signing_later";
+    /// An upstream proxy and a wildcard: the wildcard may reach hosts behind the proxy.
+    pub const PROXY_WILDCARD: &str = "proxy_wildcard";
+    /// The trusted container gets another Dockerfile, or goes back to the image's own.
+    pub const TRUSTED_IMAGE: &str = "trusted_image";
+}
+
+/// What an approval changes of the Dockerfile the trusted container is built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedImage {
+    /// One where there was none.
+    New,
+    Changed,
+    /// None where there was one: trusted goes back to the image's own container.
+    Removed,
+}
+
+impl TrustedImage {
+    /// From the hash approved and the hash of the file now (None: none).
+    pub fn of(approved: Option<&str>, now: Option<&str>) -> Option<TrustedImage> {
+        match (approved, now) {
+            (a, b) if a == b => None,
+            (None, Some(_)) => Some(TrustedImage::New),
+            (Some(_), None) => Some(TrustedImage::Removed),
+            _ => Some(TrustedImage::Changed),
+        }
+    }
+
+    pub fn warning(self) -> Warning {
+        let text = match self {
+            TrustedImage::New => "trusted gets a Dockerfile: after sekimore-vm build trusted, what it installs runs in trusted, with trusted's network and secrets",
+            TrustedImage::Changed => "trusted's Dockerfile changes: after sekimore-vm build trusted, what it installs runs in trusted, with trusted's network and secrets",
+            TrustedImage::Removed => "trusted's Dockerfile goes: trusted is the image's own container again after the next down and up",
+        };
+        Warning {
+            kind: warning::TRUSTED_IMAGE,
+            text: text.into(),
+            lines: Vec::new(),
+        }
+    }
+}
+
+/// What `approve` says directly before its question, a line or a part of its line each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Warning {
+    /// One of [`warning`].
+    pub kind: &'static str,
+    /// As the terminal has it.
+    pub text: String,
+    /// The lines of the review it stands for, as the terminal has them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+}
+
+/// What a file is reviewed against: the approved copy while it is in force; nothing (all of the
+/// file is new) when it is approved and not in force, as all of it opens then. `approved`: the
+/// copy, when it reads. The one rule for the terminal and for `status --json`.
+pub fn against<T>(approved: Option<T>, in_force: bool) -> Option<T> {
+    approved.filter(|_| in_force)
+}
+
+const OPENS_UNSAID: &str = "opens something, and the gateway did not say by which line";
+
+const PROXY_WILDCARD: &str = "behind a wildcard: where only your upstream proxy knows a name, its address is not checked, and it can be a host inside that network";
+
 /// What a person is shown.
 #[derive(Debug)]
 pub struct Review {
@@ -258,6 +336,47 @@ pub struct Review {
     pub together: bool,
     /// Something opens by a wildcard.
     pub wildcards: bool,
+    /// Those of `count` that warn, in its order.
+    harm: Vec<Warning>,
+}
+
+impl Review {
+    /// What is said directly before the question, in its order: what the settings no longer keep
+    /// closed (`limits_gone`, made safe), the parts of `count` that warn, then what a wildcard can
+    /// reach when the settings have an upstream proxy. The one source of these lines for the
+    /// terminal and for `status --json`. Last, what changes of trusted's Dockerfile.
+    pub fn warnings(
+        &self,
+        limits_gone: &[String],
+        proxy: bool,
+        trusted: Option<TrustedImage>,
+    ) -> Vec<Warning> {
+        let mut v = Vec::new();
+        if !limits_gone.is_empty() {
+            v.push(Warning {
+                kind: warning::LIMITS_GONE,
+                text: format!(
+                    "your settings no longer keep closed, as they did when you approved: {}",
+                    limits_gone.join(", ")
+                ),
+                lines: Vec::new(),
+            });
+        }
+        v.extend(self.harm.iter().cloned());
+        if proxy && self.wildcards {
+            v.push(Warning {
+                kind: warning::PROXY_WILDCARD,
+                text: PROXY_WILDCARD.into(),
+                lines: Vec::new(),
+            });
+        }
+        v.extend(trusted.map(TrustedImage::warning));
+        v
+    }
+}
+
+fn lines_of(text: &str) -> Vec<String> {
+    text.lines().map(String::from).collect()
 }
 
 /// The review: every line that opens or closes something, what is cut off, and the keys that do
@@ -296,17 +415,32 @@ pub fn review(
     let hosts = private_of_trusted(config, others);
     let private = |v: &[Change]| v.iter().filter(|c| c.harm()).count();
     let private = private(&ch.added) + private(&ch.removed);
+    let mut harm = Vec::new();
     if private > 0 {
         out.push_str("opens in your own network, and can do harm:\n");
+        let mut section = String::new();
         for (v, added) in [(&ch.added, true), (&ch.removed, false)] {
             let harm = v.iter().filter(|c| c.harm());
-            harm.for_each(|c| change(&mut out, &lines, c, added, key, &hosts));
+            harm.for_each(|c| change(&mut section, &lines, c, added, key, &hosts));
         }
+        out.push_str(&section);
+        harm.push(Warning {
+            kind: warning::PRIVATE_HARM,
+            text: format!("{private} in your own network can do harm"),
+            lines: lines_of(&section),
+        });
     }
     let harmful = forges.count(OfMany::harm);
     if harmful > 0 {
         out.push_str("opens on a forge, and can do harm:\n");
-        forges.write(&mut out, each, OfMany::harm);
+        let mut section = String::new();
+        forges.write(&mut section, each, OfMany::harm);
+        out.push_str(&section);
+        harm.push(Warning {
+            kind: warning::FORGE_HARM,
+            text: format!("{harmful} on a forge can do harm"),
+            lines: lines_of(&section),
+        });
     }
     for (title, effect) in [("opens", "opens"), ("closes", "closes")] {
         let here = |l: &OfMany| l.effect == effect && !l.harm();
@@ -342,14 +476,18 @@ pub fn review(
     if gone > 0 {
         let _ = write!(count, ": {new} by new lines, {gone} by lines taken out");
     }
-    if private > 0 {
-        let _ = write!(count, "; {private} in your own network can do harm");
-    }
-    if harmful > 0 {
-        let _ = write!(count, "; {harmful} on a forge can do harm");
-    }
     if ch.opens && new + gone == 0 {
-        count = "opens something, and the gateway did not say by which line".into();
+        count = OPENS_UNSAID.into();
+        // nothing else is said before the question then
+        harm = vec![Warning {
+            kind: warning::UNKNOWN,
+            text: OPENS_UNSAID.into(),
+            lines: Vec::new(),
+        }];
+    } else {
+        for w in &harm {
+            let _ = write!(count, "; {}", w.text);
+        }
     }
     let rest: Vec<&Change> = ch
         .added
@@ -372,8 +510,18 @@ pub fn review(
     }
     // before the question, as nothing asks again when it opens
     let signing = |c: &Cut| c.key == SIGNING;
-    if c.held_back.iter().flatten().any(signing) {
-        count += "; git_signing opens later, without a question: see above";
+    if let Some(s) = c.held_back.iter().flatten().find(|c| signing(c)) {
+        let w = Warning {
+            kind: warning::GIT_SIGNING_LATER,
+            text: "git_signing opens later, without a question: see above".into(),
+            lines: {
+                let mut l = String::new();
+                cut(&mut l, s, zones(&s.key));
+                lines_of(&l)
+            },
+        };
+        let _ = write!(count, "; {}", w.text);
+        harm.push(w);
     }
     for (title, v, held) in [
         ("cut off by your ceiling:", &c.over_ceiling, false),
@@ -411,6 +559,7 @@ pub fn review(
         text: out,
         count,
         wildcards: wild > 0,
+        harm,
         together: !each && forges.lines.iter().any(|l| l.of.len() > 1),
     })
 }
@@ -443,6 +592,53 @@ mod tests {
         ] {
             assert_eq!(l.find(k, e), n, "{k} {e}");
         }
+    }
+
+    #[test]
+    fn what_opens_by_no_line_is_the_one_warning_of_the_count() {
+        let held = Cut {
+            key: SIGNING.into(),
+            entry: "true".into(),
+            whole: true,
+            by: vec!["no git_signing.key in the settings".into()],
+            by_count: 1,
+        };
+        let r = review(
+            b"allow_domains: [pypi.org]\n",
+            &Checked {
+                ok: true,
+                errors: vec![],
+                others_keys: None,
+                changes: Some(crate::Changes {
+                    opens: true,
+                    added: vec![],
+                    removed: vec![],
+                    forges: Some(Forges::default()),
+                }),
+                over_ceiling: None,
+                held_back: Some(vec![held]),
+                approved_error: None,
+            },
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let w = r.warnings(&["hosts at private addresses".into()], true, None);
+        let kinds: Vec<&str> = w.iter().map(|w| w.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                warning::LIMITS_GONE,
+                warning::UNKNOWN,
+                warning::GIT_SIGNING_LATER
+            ]
+        );
+        assert_eq!(w[1].text, OPENS_UNSAID);
+        assert_eq!(
+            r.count,
+            format!("{OPENS_UNSAID}; git_signing opens later, without a question: see above")
+        );
     }
 
     #[test]

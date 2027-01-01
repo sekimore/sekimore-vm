@@ -11,17 +11,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sekimore_gw_config::request::{changes, Change, Effect, Request};
+use sekimore_gw_config::request::{changes, held_back, over_ceiling, Change, Effect, Request};
 /// The person's settings as sekimore-gw reads them.
 pub use sekimore_gw_config::rules::Settings;
-use sekimore_gw_config::rules::{effective, forges_of, Project};
+use sekimore_gw_config::rules::{effective, forges_of, Added, Project};
 use sekimore_gw_core::{parse_cidr, Pattern, RuleSet};
 use serde::Serialize;
 
-use crate::store::{sha256_hex, Approval, Store};
+use crate::review::{self, review, TrustedImage, Warning};
+use crate::store::{sha256_hex, Approval, Approved, Store};
+use crate::Checked;
 
 /// Earlier versions shown, newest first.
 pub const EARLIER_MAX: usize = 10;
+
+/// Items of `changes` given for one version in one zone; the rest are counted.
+pub const CHANGES_MAX: usize = 100;
+
+/// Entries of `rules` given for the approved version in one zone; the rest are counted.
+pub const RULES_MAX: usize = 200;
 
 /// One host at one port that a version opens (`+`) or closes (`-`) in a zone.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -32,6 +40,37 @@ pub struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<String>,
     pub op: &'static str,
+}
+
+/// What a version allows in a zone: a domain entry (at 80 and 443, no port given; a forge's
+/// `log_hosts` at 443), a `host:port`, or a host at a private address at one of its ports.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Rule {
+    pub kind: &'static str,
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+    /// Of a domain entry, the entries of `trusted.remove` and of the ceiling that take names out
+    /// of it here, and a forge's host closed with its forge.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
+}
+
+/// Why what a version changes is not known.
+pub mod unknown {
+    /// The copy approved before it is gone.
+    pub const PREVIOUS_MISSING: &str = "previous_missing";
+    /// It is there, and is not what was approved.
+    pub const PREVIOUS_ALTERED: &str = "previous_altered";
+    /// It is what was approved, and does not read as a project's file (any more).
+    pub const PREVIOUS_UNREADABLE: &str = "previous_unreadable";
+    /// A line of the history before it does not read: which version came before it is not known.
+    pub const PREVIOUS_NOT_IN_HISTORY: &str = "previous_not_in_history";
+    pub const MISSING: &str = "missing";
+    pub const ALTERED: &str = "altered";
+    pub const UNREADABLE: &str = "unreadable";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -45,9 +84,58 @@ pub struct Version {
     pub opens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closes: Option<usize>,
+    /// What it opens and closes, as `Waiting::changes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<Item>>,
+    /// Items not in `changes` for the cap.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changes_left_out: usize,
+    /// Changed lines that open or close something here whose hosts are not known: they are in
+    /// neither `changes` nor the counts.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changes_unlisted: usize,
     /// Of `secrets`, `repos` and `git_signing`, those that differ.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<&'static str>,
+    /// Why the counts and `changes` are not there: one of [`unknown`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<&'static str>,
+    /// Only for the approved version: what it allows in the zone, worked out here with the
+    /// person's settings of now. A gateway that still has the settings of before (until the next
+    /// `up`) may allow otherwise. Hosts at private addresses first, then `host:port`, then
+    /// domains; each by host, port and range. None: its copy does not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<Rule>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rules_left_out: usize,
+    /// Only for the approved version, in the trusted zone: the sha256 of the trusted Dockerfile
+    /// approved with it, which `build trusted` builds from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_dockerfile: Option<String>,
+}
+
+/// The project's trusted Dockerfile, when it is not the one approved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrustedDockerfile {
+    /// Of the file now; none when it is gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Always: it differs from the approved one.
+    pub changed: bool,
+    /// There is none now, and one was approved.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
+}
+
+impl TrustedDockerfile {
+    /// The file now (its hash, None: no file) against the one approved; None when they are the same.
+    pub fn of(approved: Option<&str>, now: Option<&str>) -> Option<TrustedDockerfile> {
+        TrustedImage::of(approved, now).map(|t| TrustedDockerfile {
+            sha256: now.map(String::from),
+            changed: true,
+            removed: t == TrustedImage::Removed,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -57,12 +145,28 @@ pub struct Waiting {
     pub opens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closes: Option<usize>,
-    /// Each once, ordered by host, port, range and op. None: the file or the approved copy does
-    /// not read.
+    /// Each once: hosts at private addresses first, then what opens, then what closes, each by
+    /// host, port and range; at most [`CHANGES_MAX`]. None: the file or the approved copy does not read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<Item>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changes_left_out: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub changes_unlisted: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<&'static str>,
+    /// What `approve` says of this version directly before its question, in its order, for both
+    /// zones (the same in each), from the same code and against what it reviews the file against
+    /// ([`Context::in_force`]): empty when there is nothing to say. None when the file does not
+    /// read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<Vec<Warning>>,
+    /// Only in the trusted zone: the project's trusted Dockerfile differs from the approved one.
+    /// The version of the rules may then be the approved one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_dockerfile: Option<TrustedDockerfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,6 +178,13 @@ pub struct ZoneVersions {
     pub earlier: Vec<Version>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
+    /// Lines of the history that were passed over: an approval may be among them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub history_unreadable: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What `of_zones` needs besides the store: as `approve` has it.
@@ -81,24 +192,118 @@ pub struct Context<'a> {
     pub settings: &'a Settings,
     /// (name, trusted), in their order.
     pub zones: &'a [(String, bool)],
+    /// The key for git's signatures that the settings name.
+    pub signing_key: Option<&'a str>,
+    /// The settings have an upstream proxy.
+    pub proxy: bool,
+    /// What the settings kept closed at the approval and do not any more, made safe.
+    pub limits_gone: &'a [String],
+    /// The approved version is in force in every zone: the waiting one's warnings are against
+    /// it then, and against nothing otherwise, as `approve` reviews it ([`review::against`]).
+    pub in_force: bool,
+    /// The project's trusted Dockerfile, when it differs from the approved one: something waits
+    /// then also when the rules are the approved ones.
+    pub trusted_dockerfile: Option<&'a TrustedDockerfile>,
 }
 
 /// A copy read as `approve` reads it: with the keys named at the approval, and those of the file
 /// that sekimore-gw does not have yet (`crate::NOT_YET`).
 fn read(bytes: &[u8], caller_keys: &[String]) -> Option<Project> {
+    read_with_keys(bytes, caller_keys).map(|(p, _)| p)
+}
+
+/// The same, and the keys of `crate::NOT_YET` in the file, as `crate::check` gives them.
+fn read_with_keys(bytes: &[u8], caller_keys: &[String]) -> Option<(Project, Vec<String>)> {
     let first = Request::read(bytes, caller_keys);
-    let more: Vec<String> = first
+    let keys: Vec<String> = first
         .others_keys
         .iter()
         .flatten()
         .filter(|k| crate::NOT_YET.iter().any(|(n, _)| *n == k.key))
-        .filter(|k| !caller_keys.contains(&k.key))
         .map(|k| k.key.clone())
         .collect();
+    let more: Vec<String> = keys
+        .iter()
+        .filter(|k| !caller_keys.contains(k))
+        .cloned()
+        .collect();
     if more.is_empty() {
-        return first.project.ok();
+        return Some((first.project.ok()?, keys));
     }
-    Project::read(bytes, &[caller_keys, &more].concat()).ok()
+    let p = Project::read(bytes, &[caller_keys, &more].concat()).ok()?;
+    Some((p, keys))
+}
+
+/// What the gateway's `requests:check` answers for `new` against `old`, worked out here with
+/// sekimore-gw's own code as the gateway does it, with the forges put together.
+fn check_value(
+    old: Option<&Project>,
+    new: &Project,
+    s: &Settings,
+    project: &str,
+) -> Option<serde_json::Value> {
+    let mut ch = changes(old, new, s, project).ok()?;
+    ch.put_forges_together();
+    Some(serde_json::json!({
+        "ok": true,
+        "errors": [],
+        "changes": ch,
+        "over_ceiling": over_ceiling(new, s).ok()?,
+        "held_back": held_back(new, s, project).ok()?,
+    }))
+}
+
+fn checked(old: Option<&Project>, new: &Project, s: &Settings, project: &str) -> Option<Checked> {
+    serde_json::from_value(check_value(old, new, s, project)?).ok()
+}
+
+/// The same for a file, the approved copy and the person's settings document, as the gateway
+/// answers a check: what a stand-in for it answers in a test. An approved copy that does not read
+/// is left out (the gateway says why; this does not).
+#[cfg(any(test, feature = "test-support"))]
+pub fn check_here(
+    config: &[u8],
+    approved: Option<&[u8]>,
+    settings: &[u8],
+    project: &str,
+    caller_keys: &[String],
+) -> Option<serde_json::Value> {
+    let s = Settings::read(settings).ok()?;
+    let r = Request::read(config, caller_keys);
+    let mut v = match &r.project {
+        Ok(new) => {
+            let old = approved.map(|a| Project::read(a, caller_keys));
+            let old = old.as_ref().and_then(|o| o.as_ref().ok());
+            check_value(old, new, &s, project)?
+        }
+        Err(e) => serde_json::json!({"ok": false, "errors": [format!("config: {e}")]}),
+    };
+    v["others_keys"] = serde_json::to_value(r.others_keys).ok()?;
+    Some(v)
+}
+
+/// What `approve` says of `bytes` before its question, against the approved `old`, as it shows
+/// it without `--all`.
+fn warnings(
+    bytes: &[u8],
+    approved: Option<&Project>,
+    approved_dockerfile: Option<&str>,
+    caller_keys: &[String],
+    c: &Context,
+    project: &str,
+) -> Option<Vec<Warning>> {
+    let (new, keys) = read_with_keys(bytes, caller_keys)?;
+    let old = review::against(approved, c.in_force);
+    let ch = checked(old, &new, c.settings, project)?;
+    let r = review(bytes, &ch, &keys, c.signing_key, false).ok()?;
+    let trusted = c
+        .trusted_dockerfile
+        .map(|t| match (t.removed, approved_dockerfile) {
+            (true, _) => TrustedImage::Removed,
+            (false, None) => TrustedImage::New,
+            (false, Some(_)) => TrustedImage::Changed,
+        });
+    Some(r.warnings(c.limits_gone, c.proxy, trusted))
 }
 
 /// What `new` changes against `old`, in every zone.
@@ -106,15 +311,25 @@ fn read(bytes: &[u8], caller_keys: &[String]) -> Option<Project> {
 struct Compared {
     items: BTreeSet<Item>,
     changed: BTreeSet<&'static str>,
+    /// For each zone, the changed lines that work there whose hosts are not known.
+    unlisted: BTreeMap<String, usize>,
 }
 
 impl Compared {
+    /// Those of `zone`, the riskiest first so that a cap leaves them in: hosts at private
+    /// addresses, then what opens, then what closes; each by host, port and range.
     fn of(&self, zone: &str) -> Vec<Item> {
-        self.items
+        let mut v: Vec<Item> = self
+            .items
             .iter()
             .filter(|i| i.zone == zone)
             .cloned()
-            .collect()
+            .collect();
+        v.sort_by(|a, b| {
+            let key = |i: &Item| (i.range.is_none(), i.op != "+");
+            key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+        });
+        v
     }
 
     /// Hosts opened and hosts closed in `zone`.
@@ -128,6 +343,10 @@ impl Compared {
 
     fn changed(&self) -> Vec<&'static str> {
         self.changed.iter().copied().collect()
+    }
+
+    fn unlisted(&self, zone: &str) -> usize {
+        self.unlisted.get(zone).copied().unwrap_or(0)
     }
 }
 
@@ -245,6 +464,7 @@ fn one(ch: &Change, old: Option<&Project>, new: &Project, sides: &[Sides], out: 
         ("secrets" | "git_signing", _) => out.changed.extend(mark),
         ("forges", Some(a)) if a.what == "log_hosts" => {
             let Some((_, host)) = entry.split_once(" log_hosts ") else {
+                unlisted(&mut out.unlisted, sides.iter());
                 return;
             };
             let project = if op == "+" { Some(new) } else { old };
@@ -259,20 +479,25 @@ fn one(ch: &Change, old: Option<&Project>, new: &Project, sides: &[Sides], out: 
             }
         }
         ("forges", Some(a)) if a.what == "closed_in" => {
-            for z in sides
-                .iter()
-                .filter(|z| entry.contains(&format!(" in the {} zone", z.zone)))
-            {
+            let of = |z: &&Sides| entry.contains(&format!(" in the {} zone", z.zone));
+            let zones: Vec<&Sides> = sides.iter().filter(of).collect();
+            if zones.is_empty() {
+                unlisted(&mut out.unlisted, sides.iter());
+            }
+            for z in zones {
                 put(z, &a.host, &[80, 443], None);
             }
         }
         ("forges", _) => out.changed.extend(mark),
         (key, _) => {
+            let of_zone = |z: &&Sides| z.trusted || !key.starts_with("trusted.");
             let Some((host, ports, range)) = target(entry) else {
+                // not left out silently: where it can work
+                unlisted(&mut out.unlisted, sides.iter().filter(of_zone));
                 return;
             };
-            let range = range.map(|r| r.0);
-            let of_zone = |z: &&Sides| z.trusted || !key.starts_with("trusted.");
+            // as the rules list has it, whatever way it was written
+            let range = range.map(|(_, (net, len))| format!("{net}/{len}"));
             let zones: Vec<&Sides> = sides.iter().filter(of_zone).collect();
             let working: Vec<&&Sides> = zones.iter().filter(|z| works(entry, op, z)).collect();
             // it works by a way not looked at here (a name removed also for TCP): where it can
@@ -284,6 +509,13 @@ fn one(ch: &Change, old: Option<&Project>, new: &Project, sides: &[Sides], out: 
                 put(z, &host, &ports, range.clone());
             }
         }
+    }
+}
+
+/// A changed line that opens or closes in `zones`, whose hosts are not known here.
+fn unlisted<'a>(out: &mut BTreeMap<String, usize>, zones: impl Iterator<Item = &'a Sides<'a>>) {
+    for z in zones {
+        *out.entry(z.zone.to_string()).or_default() += 1;
     }
 }
 
@@ -308,77 +540,289 @@ pub fn rfc3339(unix: u64) -> String {
     )
 }
 
+/// A name of the pattern and one under it, which stand for all, as sekimore-gw judges it.
+fn names_of(p: &Pattern) -> Vec<String> {
+    let names = [p.base().to_string(), format!("?.{}", p.base())];
+    names.into_iter().filter(|n| p.matches(n)).collect()
+}
+
+/// What `p` allows in a zone with the settings `s`: the entries of `allow_domains` and of the
+/// `trusted` diffs that still open a name there after the removals and the ceiling, each with the
+/// entries that take names out of it (also a forge's host that the ceiling closed with the forge);
+/// the `log_hosts` of the forges it reaches, at 443; and the `host:port` pairs and hosts at
+/// private addresses in effect.
+fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<Vec<Rule>> {
+    let set = effective(p, s, project, trusted).ok()?;
+    let mut out = BTreeSet::new();
+    let mut entries: Vec<&str> = p.allow_domains.iter().map(String::as_str).collect();
+    let mut taken: Vec<&str> = s.ceiling.deny_domains.iter().map(String::as_str).collect();
+    // a forge's hosts, which a ceiling that closes one of them closes together
+    let forges = p.relays().ok()?;
+    taken.extend(
+        forges
+            .iter()
+            .flat_map(|f| [f.host.as_str(), f.api.as_str()]),
+    );
+    if trusted {
+        let own = s.projects.get(project).map(|o| &o.trusted);
+        for d in std::iter::once(&p.trusted).chain(own) {
+            entries.extend(d.add.iter().filter_map(|a| match a {
+                Added::Text(t) => Some(t.as_str()),
+                Added::Private(_) => None,
+            }));
+            taken.extend(d.remove.iter().map(String::as_str));
+        }
+    }
+    let domains = |v: Vec<&str>| -> Vec<Pattern> {
+        let v = v.into_iter().filter(|e| !e.contains(':'));
+        v.filter_map(|e| Pattern::parse(e).ok()).collect()
+    };
+    let taken = domains(taken);
+    for pat in domains(entries) {
+        if !names_of(&pat).iter().any(|n| set.allows_public_name(n)) {
+            continue;
+        }
+        let mut except: Vec<String> = taken
+            .iter()
+            .filter(|t| {
+                let names = names_of(t);
+                names
+                    .iter()
+                    .any(|n| pat.matches(n) && !set.allows_public_name(n))
+            })
+            .map(ToString::to_string)
+            .collect();
+        except.sort();
+        except.dedup();
+        out.insert(Rule {
+            kind: "domain",
+            host: pat.to_string(),
+            port: None,
+            range: None,
+            except,
+        });
+    }
+    for f in forges_of(p, &set).ok()? {
+        for pat in f.log_hosts.patterns() {
+            out.insert(Rule {
+                kind: "domain",
+                host: pat.to_string(),
+                port: Some(443),
+                range: None,
+                except: Vec::new(),
+            });
+        }
+    }
+    for (host, port) in set.tcp() {
+        out.insert(Rule {
+            kind: "tcp",
+            host: host.clone(),
+            port: Some(*port),
+            range: None,
+            except: Vec::new(),
+        });
+    }
+    for e in set.private() {
+        let (net, len) = e.range();
+        for port in e.ports() {
+            out.insert(Rule {
+                kind: "private",
+                host: e.host().into(),
+                port: Some(*port),
+                range: Some(format!("{net}/{len}")),
+                except: Vec::new(),
+            });
+        }
+    }
+    let rank = |r: &Rule| match r.kind {
+        "private" => 0,
+        "tcp" => 1,
+        _ => 2,
+    };
+    let mut out: Vec<Rule> = out.into_iter().collect();
+    out.sort_by_key(rank);
+    Some(out)
+}
+
+/// The first `max` of `all`, and how many are left out.
+fn capped<T: Clone>(all: &[T], max: usize) -> (Vec<T>, usize) {
+    let n = all.len().min(max);
+    (all[..n].to_vec(), all.len() - n)
+}
+
+/// A kept copy, read as `approve` reads it, or which of [`unknown`] it is.
+fn copy(store: &Store, sha: &str, caller_keys: &[String]) -> Result<Project, &'static str> {
+    let b = store.copy_of(sha).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => unknown::MISSING,
+        std::io::ErrorKind::InvalidData => unknown::ALTERED,
+        _ => unknown::UNREADABLE,
+    })?;
+    read(&b, caller_keys).ok_or(unknown::UNREADABLE)
+}
+
+/// The same reason for the copy before.
+fn previous(why: &'static str) -> &'static str {
+    match why {
+        unknown::MISSING => unknown::PREVIOUS_MISSING,
+        unknown::ALTERED => unknown::PREVIOUS_ALTERED,
+        _ => unknown::PREVIOUS_UNREADABLE,
+    }
+}
+
 /// For each zone: the approved version `a`, the ones approved before it that the history names,
-/// and `waiting`, the project's file when it is another version. Reads only.
+/// and `waiting`, the project's file when it is another version. Each gets what it changes
+/// against the version approved before it, from the kept copies, or why that is not known; the
+/// first version ever approved opens all it has. Reads only.
 pub fn of_zones(
     store: &Store,
     a: &Approval,
     waiting: Option<&[u8]>,
     c: &Context,
 ) -> Vec<ZoneVersions> {
-    // one entry for each approval, the same version again in a row being one
-    let mut chain: Vec<(u64, String)> = Vec::new();
-    for (at, sha) in store.approvals(&a.project) {
-        if chain.last().is_none_or(|(_, s)| *s != sha) {
-            chain.push((at, sha));
-        }
-    }
+    let history = store.approvals(&a.project);
+    let mut chain = history.approvals;
     match chain.last_mut() {
-        Some(last) if last.1 == a.sha256 => last.0 = a.at_unix,
-        _ => chain.push((a.at_unix, a.sha256.clone())),
+        // what current.json names is the last approval, whatever line after it does not read
+        Some(last) if last.sha256 == a.sha256 => last.at_unix = a.at_unix,
+        _ => chain.push(Approved {
+            at_unix: a.at_unix,
+            sha256: a.sha256.clone(),
+            after_unreadable: history.unreadable_at_end,
+        }),
     }
-    // those shown, and the one before the oldest of them, which it is counted against
+    // those shown, and the one before the oldest of them, which it is compared with
     let chain = chain.split_off(chain.len().saturating_sub(EARLIER_MAX + 2));
-    let read_copy = |s: &str| store.copy_of(s).ok().and_then(|b| read(&b, &a.caller_keys));
-    let projects: BTreeMap<&str, Option<Project>> = chain
+    let projects: BTreeMap<&str, Result<Project, &'static str>> = chain
         .iter()
-        .map(|(_, s)| (s.as_str(), read_copy(s)))
+        .map(|x| (x.sha256.as_str(), copy(store, &x.sha256, &a.caller_keys)))
         .collect();
-    let of = |i: usize| projects.get(chain[i].1.as_str()).and_then(Option::as_ref);
+    let of = |i: usize| &projects[chain[i].sha256.as_str()];
     // what each one changes against the one before it
-    let compared: Vec<Option<Compared>> = (0..chain.len())
-        .map(|i| match (i.checked_sub(1).map(of), of(i)) {
-            (Some(None), _) | (_, None) => None,
-            (old, Some(new)) => compare(old.flatten(), new, &a.project, c),
+    let compared: Vec<Result<Compared, &'static str>> = (0..chain.len())
+        .map(|i| {
+            let new = of(i).as_ref().map_err(|w| *w)?;
+            // not the first approval for certain: a line before it may have been one
+            if chain[i].after_unreadable {
+                return Err(unknown::PREVIOUS_NOT_IN_HISTORY);
+            }
+            let old = match i.checked_sub(1).map(of) {
+                Some(Err(w)) => return Err(previous(w)),
+                Some(Ok(p)) => Some(p),
+                None => None,
+            };
+            compare(old, new, &a.project, c).ok_or(unknown::UNREADABLE)
         })
         .collect();
     let last = chain.len() - 1;
+    // only the Dockerfile differs: the rules wait as they are approved
+    let same = match (waiting, c.trusted_dockerfile) {
+        (None, Some(_)) => store.copy_of(&a.sha256).ok(),
+        _ => None,
+    };
+    let waiting = waiting.or(same.as_deref());
     let waiting = waiting.map(|b| {
-        let new = read(b, &a.caller_keys);
-        let found = match (of(last), &new) {
-            (Some(old), Some(new)) => compare(Some(old), new, &a.project, c),
-            _ => None,
+        let found = match (of(last), read(b, &a.caller_keys)) {
+            (_, None) => Err(unknown::UNREADABLE),
+            (Err(w), _) => Err(previous(w)),
+            (Ok(old), Some(new)) => {
+                compare(Some(old), &new, &a.project, c).ok_or(unknown::UNREADABLE)
+            }
         };
-        (sha256_hex(b), found)
+        // a copy before it that does not read is nothing to compare with, as for `approve`
+        let warned = warnings(
+            b,
+            of(last).as_ref().ok(),
+            a.trusted_dockerfile.as_deref(),
+            &a.caller_keys,
+            c,
+            &a.project,
+        );
+        (sha256_hex(b), found, warned)
     });
+    let changes = |x: &Compared, zone: &str| {
+        let (changes, left_out) = capped(&x.of(zone), CHANGES_MAX);
+        let (opens, closes) = x.count(zone);
+        (
+            Some(opens),
+            Some(closes),
+            Some(changes),
+            (left_out, x.unlisted(zone)),
+            x.changed(),
+        )
+    };
+    type Of = (
+        Option<usize>,
+        Option<usize>,
+        Option<Vec<Item>>,
+        (usize, usize),
+        Vec<&'static str>,
+    );
+    let of_result =
+        |x: &Result<Compared, &'static str>, zone: &str| -> (Of, Option<&'static str>) {
+            match x {
+                Ok(x) => (changes(x, zone), None),
+                Err(w) => ((None, None, None, (0, 0), Vec::new()), Some(*w)),
+            }
+        };
     c.zones
         .iter()
-        .map(|(zone, _)| {
+        .map(|(zone, trusted)| {
             let version = |i: usize| {
-                let x = compared[i].as_ref();
-                let counts = x.map(|x| x.count(zone));
+                let (
+                    (opens, closes, changes, (changes_left_out, changes_unlisted), changed),
+                    unknown,
+                ) = of_result(&compared[i], zone);
                 Version {
-                    version: chain[i].1.clone(),
-                    approved_at: rfc3339(chain[i].0),
-                    opens: counts.map(|c| c.0),
-                    closes: counts.map(|c| c.1),
-                    changed: x.map(Compared::changed).unwrap_or_default(),
+                    version: chain[i].sha256.clone(),
+                    approved_at: rfc3339(chain[i].at_unix),
+                    opens,
+                    closes,
+                    changes,
+                    changes_left_out,
+                    changes_unlisted,
+                    changed,
+                    unknown,
+                    rules: None,
+                    rules_left_out: 0,
+                    trusted_dockerfile: None,
                 }
             };
+            let mut approved = version(last);
+            let rules = of(last)
+                .as_ref()
+                .ok()
+                .and_then(|p| rules_of(p, c.settings, &a.project, *trusted));
+            if let Some(r) = rules {
+                let (r, left_out) = capped(&r, RULES_MAX);
+                approved.rules = Some(r);
+                approved.rules_left_out = left_out;
+            }
+            if *trusted {
+                approved.trusted_dockerfile = a.trusted_dockerfile.clone();
+            }
             ZoneVersions {
                 zone: zone.clone(),
-                approved: version(last),
+                approved,
                 earlier: (0..last).rev().take(EARLIER_MAX).map(version).collect(),
-                waiting: waiting.as_ref().map(|(sha, found)| {
-                    let counts = found.as_ref().map(|x| x.count(zone));
+                waiting: waiting.as_ref().map(|(sha, found, warned)| {
+                    let (
+                        (opens, closes, changes, (changes_left_out, changes_unlisted), changed),
+                        unknown,
+                    ) = of_result(found, zone);
                     Waiting {
                         version: sha.clone(),
-                        opens: counts.map(|c| c.0),
-                        closes: counts.map(|c| c.1),
-                        changes: found.as_ref().map(|x| x.of(zone)),
-                        changed: found.as_ref().map(Compared::changed).unwrap_or_default(),
+                        opens,
+                        closes,
+                        changes,
+                        changes_left_out,
+                        changes_unlisted,
+                        changed,
+                        unknown,
+                        warnings: warned.clone(),
+                        trusted_dockerfile: c.trusted_dockerfile.filter(|_| *trusted).cloned(),
                     }
                 }),
+                history_unreadable: history.unreadable,
             }
         })
         .collect()
@@ -407,6 +851,11 @@ mod tests {
         let c = Context {
             settings: &s,
             zones: &zones,
+            signing_key: None,
+            proxy: false,
+            limits_gone: &[],
+            in_force: true,
+            trusted_dockerfile: None,
         };
         let old = read(old.as_bytes(), &[]).unwrap();
         compare(Some(&old), &read(new.as_bytes(), &[]).unwrap(), "shop", &c).unwrap()
@@ -428,11 +877,11 @@ mod tests {
         let old = "allow_domains: [pypi.org, .old.example]\nallow_tcp: [\"git.example:22\"]\n";
         let new = "allow_domains: [\"*.cloud.example\", pypi.org]\nallow_private:\n  - { host: db.example, range: 10.20.0.0/16, ports: [22] }\n";
         let want = [
+            "+ db.example 22 10.20.0.0/16",
             "+ *.cloud.example 80",
             "+ *.cloud.example 443",
             "- .old.example 80",
             "- .old.example 443",
-            "+ db.example 22 10.20.0.0/16",
             "- git.example 22",
         ];
         assert_eq!(items(old, new, "", "sandbox"), want);
@@ -506,6 +955,52 @@ mod tests {
     }
 
     #[test]
+    fn a_change_whose_hosts_are_not_known_is_counted_where_it_can_work() {
+        // no file makes sekimore-gw write such an entry today: made here
+        let p = read(b"allow_domains: []\n", &[]).unwrap();
+        let side = |zone, trusted| Sides {
+            zone,
+            trusted,
+            before: RuleSet::default(),
+            after: RuleSet::default(),
+        };
+        let sides = [side("sandbox", false), side("trusted", true)];
+        let mut out = Compared::default();
+        for (key, entry) in [
+            ("allow_tcp", "git.example:ssh"),
+            ("trusted.add", "db.example in 10.20.0.0/99"),
+        ] {
+            let ch = Change {
+                line: sekimore_gw_config::request::Line {
+                    key,
+                    entry: entry.into(),
+                },
+                effect: Effect::Opens,
+                weight: None,
+                forge: None,
+            };
+            one(&ch, Some(&p), &p, &sides, &mut out);
+        }
+        assert!(out.items.is_empty());
+        assert_eq!((out.unlisted("sandbox"), out.unlisted("trusted")), (1, 2));
+        let v = serde_json::to_value(Waiting {
+            version: "v".into(),
+            opens: Some(0),
+            closes: Some(0),
+            changes: Some(vec![]),
+            changes_left_out: 0,
+            changes_unlisted: out.unlisted("trusted"),
+            changed: vec![],
+            unknown: None,
+            warnings: Some(vec![]),
+            trusted_dockerfile: None,
+        })
+        .unwrap();
+        assert_eq!(v["changes_unlisted"], 2);
+        assert_eq!(v["warnings"], serde_json::json!([]));
+    }
+
+    #[test]
     fn a_key_sekimore_gw_does_not_have_yet_is_read_past() {
         let p = read(b"name: shop\nallow_domains: [pypi.org]\n", &[]).unwrap();
         assert_eq!(p.allow_domains, ["pypi.org"]);
@@ -525,6 +1020,7 @@ mod tests {
                 "shop",
                 path,
                 &req("allow_domains: [a.example]\n"),
+                None,
                 vec![],
                 vec![],
             )
@@ -537,16 +1033,24 @@ mod tests {
             .unwrap();
         let new = "allow_domains: [a.example, b.example]\n";
         let a = store
-            .approve("shop", path, &req(new), vec![], vec![])
+            .approve("shop", path, &req(new), None, vec![], vec![])
             .unwrap();
         let s = Settings::default();
         let zones = [("sandbox".to_string(), false)];
         let c = Context {
             settings: &s,
             zones: &zones,
+            signing_key: None,
+            proxy: false,
+            limits_gone: &[],
+            in_force: true,
+            trusted_dockerfile: None,
         };
         let z = &of_zones(&store, &a, None, &c)[0];
-        assert_eq!((z.approved.opens, z.approved.closes), (Some(1), Some(0)));
+        // the torn line may have been an approval between the two
+        assert_eq!((z.approved.opens, z.approved.closes), (None, None));
+        assert_eq!(z.approved.unknown, Some(unknown::PREVIOUS_NOT_IN_HISTORY));
+        assert_eq!(z.history_unreadable, 2);
         assert_eq!(z.earlier.len(), 1);
         assert_eq!(
             (z.earlier[0].opens, z.earlier[0].closes),
@@ -554,9 +1058,9 @@ mod tests {
         );
         std::fs::remove_file(d.join("approved").join(&old.sha256).join("config.yml")).unwrap();
         let z = &of_zones(&store, &a, None, &c)[0];
-        assert_eq!((z.approved.opens, z.approved.closes), (None, None));
         assert_eq!(z.earlier[0].version, old.sha256);
         assert_eq!(z.earlier[0].opens, None);
+        assert_eq!(z.earlier[0].unknown, Some(unknown::MISSING));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

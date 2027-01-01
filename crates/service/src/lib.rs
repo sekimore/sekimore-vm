@@ -24,3 +24,4 @@ pub mod state;
 pub mod sys;
 pub mod term;
 pub mod vms;
+pub mod zoneimage;

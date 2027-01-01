@@ -13,7 +13,7 @@ use sekimore_vm_proto::ctl;
 use sekimore_vm_vmm::boot::{self, Boot, Direct};
 use sekimore_vm_vmm::{console, Verified, VmProcess, VmSpec, Vmm};
 
-use crate::config::{Paths, WireDef, CTL_PORT, VMS, WIRES};
+use crate::config::{slot_wires, Paths, SlotWire, WireDef, CTL_PORT, VMS, WIRES};
 use crate::sizes;
 use crate::sock;
 
@@ -65,6 +65,32 @@ pub trait Host: Send + Sync {
     ) -> Result<Proc, String>;
     /// Listens on both VMs' sockets of the wire; an error when either cannot be bound.
     fn start_relay(&self, wire: &WireDef) -> Result<Box<dyn Relay>, String>;
+    /// Whether named zone VMs can start on this host (their wires are added to a running gw VM).
+    fn named_zones(&self) -> bool {
+        false
+    }
+    /// This computer's memory in MiB, which a named zone VM's start is weighed against.
+    fn memory(&self) -> Result<u64, String> {
+        let p = self.paths().ok_or("no home folder")?;
+        crate::sys::computer(&p.disks)
+            .map(|c| c.memory)
+            .map_err(|e| e.to_string())
+    }
+    /// How many named zone VMs the gw VM is to take at its next start (vm.zones.max).
+    fn zone_slots(&self) -> Result<u32, String> {
+        self.paths()
+            .map_or(Ok(crate::config::SLOTS_DEFAULT), sizes::slots)
+    }
+    /// The gw VM's ports of `slots` slots, for its spec: a VMM that declares each port when the VM
+    /// starts (vfkit) gets them all then. OpenVMM needs none: a guest reaches any port that has a
+    /// listener.
+    fn slot_listen(&self, _slots: u32) -> Vec<(u32, std::path::PathBuf)> {
+        Vec::new()
+    }
+    /// The relay of a named zone VM's wire: the gw VM's slot port and the zone VM's `zone` own.
+    fn start_slot_relay(&self, w: &SlotWire, zone: &str) -> Result<Box<dyn Relay>, String> {
+        Err(format!("wire {} of {zone}: not supported", w.name))
+    }
     /// Runs `cmd` in the guest over its control channel: its output and exit code.
     fn exec(&self, vm: &str, cmd: &str, timeout: Duration) -> Result<(String, i32), String>;
     /// [`Host::exec`] for a command whose output may have `max` bytes and not [`EXEC_OUTPUT_MAX`].
@@ -128,6 +154,8 @@ pub struct RealHost {
     pub vmm: Box<dyn Vmm>,
     pub commit: String,
 }
+
+impl RealHost {}
 
 impl Host for RealHost {
     fn paths(&self) -> Option<&crate::config::Paths> {
@@ -222,6 +250,39 @@ impl Host for RealHost {
         // not eprintln!, which panics when stderr is gone
         let _ = writeln!(io::stderr(), "{}: boot {how}", spec.name);
         Ok(p)
+    }
+
+    fn named_zones(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    fn slot_listen(&self, slots: u32) -> Vec<(u32, std::path::PathBuf)> {
+        if self.vmm.hybrid_vsock() {
+            return Vec::new();
+        }
+        (1..=slots)
+            .flat_map(slot_wires)
+            .map(|w| (w.gw_port, self.paths.vsock_port("gw", w.gw_port)))
+            .collect()
+    }
+
+    fn start_slot_relay(&self, w: &SlotWire, zone: &str) -> Result<Box<dyn Relay>, String> {
+        let p = &self.paths;
+        let label = format!("{zone} {}", w.name);
+        let log = Arc::new(move |m: &str| {
+            let _ = writeln!(io::stderr(), "relay {label}: {m}");
+        });
+        let relay = Wire::start(
+            [
+                p.vsock_port("gw", w.gw_port),
+                p.vsock_port(zone, w.zone_port),
+            ],
+            ["gw", zone],
+            CableConfig::default(),
+            log,
+        )
+        .map_err(|e| format!("relay for wire {} of {zone}: {e}", w.name))?;
+        Ok(Box::new(relay))
     }
 
     fn start_relay(&self, w: &WireDef) -> Result<Box<dyn Relay>, String> {

@@ -17,33 +17,44 @@ use sekimore_vm_service::{http, sock};
 use crate::approve::Rest;
 use crate::fail;
 
-pub const USAGE: &str = "       sekimore-vm login <name> [--host <forge>]
-       sekimore-vm logout <name> [--host <forge>]";
+pub const USAGE: &str = "       sekimore-vm login <name> [--host <forge>] [--json]
+       sekimore-vm logout <name> [--host <forge>] [--json]";
 
 /// The OAuth app that signs in to github.com unless the settings name another: the GitHub CLI's,
 /// which is public and is what `sgw login` uses too. GitHub keeps 10 tokens for one user,
 /// app and set of scopes, and one more ends one of them, so no test may sign in with it.
-const GITHUB_CLIENT_ID: &str = "178c6fc778ccc68e1d6a";
+pub(crate) const GITHUB_CLIENT_ID: &str = "178c6fc778ccc68e1d6a";
 const SCOPES: [&str; 3] = ["repo", "project", "security_events"];
 
-fn parse(args: &[String]) -> Option<(String, Option<String>)> {
-    let (mut name, mut host) = (None, None);
+/// The name, the host if given, and whether the output is JSON.
+fn parse(args: &[String]) -> Option<(String, Option<String>, bool)> {
+    let (mut name, mut host, mut json) = (None, None, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--host" => host = Some(it.next()?.clone()),
+            "--json" => json = true,
             n if !n.starts_with('-') && name.is_none() => name = Some(n.to_string()),
             _ => return None,
         }
     }
-    Some((name?, host))
+    Some((name?, host, json))
 }
 
-pub fn main(paths: &Paths, cmd: &str, args: &[String]) -> ExitCode {
-    let Some((name, host)) = parse(args) else {
+/// `paths` is `None` without a home folder. A usage error is told before anything else, also with
+/// `--json`: nothing on stdout, exit 2, as a version without `--json` does.
+pub fn main(paths: Option<Paths>, cmd: &str, args: &[String]) -> ExitCode {
+    let Some((name, host, json)) = parse(args) else {
         eprintln!("usage:\n{USAGE}");
         return ExitCode::from(2);
     };
+    if json {
+        return crate::login_json::main(paths.as_ref(), cmd, &name, host);
+    }
+    let Some(paths) = paths else {
+        return fail(cmd, "no home folder: set SEKIMORE_VM_HOME");
+    };
+    let paths = &paths;
     let r = forge_of(paths, &name, host).and_then(|id| match cmd {
         "login" => login(paths, id),
         _ => logout(paths, id),
@@ -55,7 +66,11 @@ pub fn main(paths: &Paths, cmd: &str, args: &[String]) -> ExitCode {
 }
 
 /// The forge the name is for: as given, or as the approved rules have it.
-fn forge_of(paths: &Paths, name: &str, host: Option<String>) -> Result<SecretId, String> {
+pub(crate) fn forge_of(
+    paths: &Paths,
+    name: &str,
+    host: Option<String>,
+) -> Result<SecretId, String> {
     let host = match host {
         Some(h) => h,
         None => {
@@ -93,7 +108,7 @@ fn forge_of(paths: &Paths, name: &str, host: Option<String>) -> Result<SecretId,
 }
 
 /// Which app signs in and what it asks for: from the person's settings, never from a project.
-fn request(id: SecretId, s: &Settings) -> Result<Login, String> {
+pub(crate) fn request(id: SecretId, s: &Settings) -> Result<Login, String> {
     let f = s.forges.get(&id.host);
     let client_id = match f.and_then(|f| f.oauth_client_id.clone()) {
         Some(c) => c,

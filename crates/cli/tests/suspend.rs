@@ -298,7 +298,7 @@ fn up_says_whether_the_zone_was_restored_and_fails_when_its_state_was_not_used()
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("zone  running"), "{out}");
     assert_eq!(
-        err,
+        without_trusted(&err),
         "sekimore-vm: up: the saved state of the zone VM was not used (its disk changed since the save): it booted from its disk; what was in its memory is lost, its files are kept\n"
     );
 
@@ -306,6 +306,15 @@ fn up_says_whether_the_zone_was_restored_and_fails_when_its_state_was_not_used()
     let h = Home::new();
     h.daemon(Stand::new(resumed(false, None)));
     let (code, out, err) = h.cli(&["up", "--fresh"]);
-    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert_eq!((code, without_trusted(&err).as_str()), (0, ""), "{out}");
     assert!(out.contains("its saved state discarded"), "{out}");
+}
+
+/// What `up` said, without the line about trusted: this stand-in daemon has no zone VM to ask
+/// (approve.rs tests that part).
+fn without_trusted(err: &str) -> String {
+    err.lines()
+        .filter(|l| !l.starts_with("sekimore-vm: up: trusted is not started"))
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
