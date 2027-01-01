@@ -53,6 +53,21 @@ if [ -n "$_won" ]; then
   note "after the save by hand: up exit $_uc, zone ${_rd:-not ready}"
 fi
 
+# --- suspend.diag.context: what differs from the spike's save, which worked (Issue #26: a terminal
+# on the person's Mac, macOS 26.7.2). A runner is a launchd service: no GUI session, maybe no
+# unlocked login keychain, and vz's save is written by its XPC service
+_anc=; _pp=$$
+for _i in 1 2 3 4 5 6 7 8; do
+  _l=$(ps -o pid=,ppid=,user=,comm= -p "$_pp" 2>/dev/null | awk '{ $1 = $1; print }')
+  [ -n "$_l" ] || break
+  _anc="$_anc${_anc:+ < }$_l"
+  _pp=$(echo "$_l" | awk '{print $2}'); [ "$_pp" -gt 1 ] 2>/dev/null || break
+done
+_gui=$(launchctl print "gui/$(id -u)" 2>&1); _guirc=$?; _gui=$(echo "$_gui" | head -n 1 | cut -c1-120)
+_usr=$(launchctl print "user/$(id -u)" 2>&1 | head -n 1 | cut -c1-120)
+_kc=$(security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" 2>&1 | cut -c1-160 | oneline)
+row suspend.diag.context INFO "$(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m); user $(id -un) ($(id -u)), console $(stat -f %Su /dev/console 2>&1); manager $(launchctl managername 2>&1); gui/$(id -u): ${_gui:-nothing} (rc $_guirc); user/$(id -u): ${_usr:-nothing}; login keychain: ${_kc:-no answer}; XPC_SERVICE_NAME=${XPC_SERVICE_NAME:-unset}; processes: $_anc"
+
 # --- VMs of this shell's own, as the spike's kit started vfkit (no daemon, no guard) -------------
 # suspend.diag.process: each VM boots the kit's Debian image (an APFS clone of it) under EFI, as the
 # spike's did: an EFI VM with no disk to boot stops at once, and vfkit with it. First the pinned
@@ -102,12 +117,23 @@ _try() { # label vfkit [device args...] -> one "label: result" line
 _pin=$REPO/third_party/vfkit/pin.json
 _su=$(pin_get "$_pin" "p['source_url']"); _ss=$(pin_get "$_pin" "p['source_sha256']")
 _ent=$_md/vf.entitlements _entfrom=
+_src=$_md/src _spike='' _spikewhy="the source could not be fetched"
+mkdir -p "$_src"
 if curl -fsSL --retry 2 -m 120 -o "$_md/src.tar.gz" "$_su" 2>/dev/null && [ "$(sha256 "$_md/src.tar.gz")" = "$_ss" ] \
-  && tar -xzf "$_md/src.tar.gz" -C "$_md" '*/vf.entitlements' 2>/dev/null; then
-  _ef=$(ls "$_md"/*/vf.entitlements | head -n 1)
-  cp "$_ef" "$_ent" && _entfrom="vfkit ${_su##*/}"
-  rm -f "$_ef"; rmdir "$(dirname "$_ef")" 2>/dev/null
+  && tar -xzf "$_md/src.tar.gz" -C "$_src" 2>/dev/null; then
+  _sd=$(ls -d "$_src"/vfkit-* | head -n 1)
+  cp "$_sd/vf.entitlements" "$_ent" && _entfrom="vfkit ${_su##*/}"
+  # the spike's vfkit as its mem.sh built it: this source with vfkit-suspend.patch alone (not the
+  # pinned build's diskcache patch), go build, ad hoc with vfkit's own entitlements
+  if (cd "$_sd" && patch -p1 < "$REPO/spike/vz-wiring/vfkit-suspend.patch") > "$_md/spike-build.log" 2>&1 \
+    && (cd "$_sd" && CGO_ENABLED=1 GOTOOLCHAIN=local "$GO" build -o "$_md/vfkit-spike" ./cmd/vfkit) >> "$_md/spike-build.log" 2>&1 \
+    && codesign --force -s - --entitlements "$_ent" "$_md/vfkit-spike" >> "$_md/spike-build.log" 2>&1; then
+    _spike=$_md/vfkit-spike; _spikewhy=
+  else
+    _spikewhy="the build failed: $(grep -v '^go: downloading' "$_md/spike-build.log" | tail -n 2 | cut -c1-200 | oneline)"
+  fi
 fi
+rm -rf "${_src:?}"
 if [ -z "$_entfrom" ]; then
   # the source was not to be had: vfkit's vf.entitlements as the kit knows it
   cat > "$_ent" <<'XML'
@@ -143,8 +169,13 @@ case $_res in
       _try pinned+vsock "$VFKIT" --device "virtio-vsock,port=1025,socketURL=$_md/v.sock,connect" --device "virtio-vsock,port=1024,socketURL=$_md/v.sock_1024,listen"
       _try pinned+net-nat "$VFKIT" --device "virtio-net,nat,mac=02:5e:c0:00:00:7f"
       _try adhoc+serial-pipe "$_adhoc" --device "virtio-serial,logFilePath=/dev/fd/3"
+      if [ -n "$_spike" ]; then _try spike-build "$_spike"; else echo "spike-build: not tried: $_spikewhy"; fi
+      # in the person's GUI session, where the spike ran from a terminal (launchctl asuser)
+      # shellcheck disable=SC2016
+      printf '#!/bin/sh\nexec launchctl asuser "$(id -u)" "$@"\n' > "$_md/asuser"; chmod 755 "$_md/asuser"
+      _try pinned-asuser "$_md/asuser" "$VFKIT"
     ) ;;
 esac
 row suspend.diag.process INFO "$(echo "$_res" | tr -d '\r' | tr '\n' ';' | sed 's/;$//; s/;/; /g'); the copy: $_adsig, entitlements $_ents from $_entfrom${_cs:+ ($_cs)}"
-rm -f "$_md/disk.raw" "$_md/serial.log" "$_md/src.tar.gz" "$_adhoc" "$_ent" "$_md/v.sock" "$_md/v.sock_1024"
+rm -f "$_md/disk.raw" "$_md/serial.log" "$_md/src.tar.gz" "$_md/spike-build.log" "$_md/vfkit-spike" "$_md/asuser" "$_adhoc" "$_ent" "$_md/v.sock" "$_md/v.sock_1024"
 rmdir "$_md" 2>/dev/null
