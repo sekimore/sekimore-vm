@@ -64,7 +64,8 @@ function Kit-Config([string[]]$pairs) {
   $l = Svm @('config', '--list', '--json')
   if ($l.Code -ne 0) { throw "config --list: $($l.Out)" }
   foreach ($k in ($l.Out | ConvertFrom-Json).keys) {
-    if ($null -ne $k.value) {
+    # a key that is not set has no "value" at all (StrictMode: ask the property list)
+    if ($k.PSObject.Properties['value']) {
       $c = Svm @('config', $k.key, '--unset')
       if ($c.Code -ne 0) { throw "config $($k.key) --unset: $($c.Out)" }
     }
