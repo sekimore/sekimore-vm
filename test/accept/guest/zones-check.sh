@@ -722,15 +722,18 @@ check_build() {
   o=$(printf 'FROM %s\nRUN true\nRUN echo this-step-fails; exit 7\n' $NESTED | $build $S 2>&1); r=$?
   grep -q ' this-step-fails$' /var/lib/sekivm/build/$S/log; seen=$?
   o2=$(printf 'FROM %s\nADD https://%s/ /page\n' $NESTED "$DENIED" | $build $S 2>&1); r2=$?; left=$(incus list "^$S-" -c n -f csv </dev/null)
-  o3=$(printf 'FROM %s\n' $NESTED | $build $T 2>&1); r3=$?
+  # trusted is built only from what the host sends (the approved Dockerfile); back to its own: nothing to do
+  o3=$($build --image $T 2>&1); r3=$?
+  # a start with what is approved: the image's own runs already, nothing to say; a bad sha is refused
+  o3s=$($build --start $T "$(printf '%064d' 0)" 2>&1); r3s=$?; $build --start $T NOTASHA >/dev/null 2>&1; r3b=$?
   # cancelled while a step runs in a container of sandbox's docker: that ends too
   printf 'FROM %s\nRUN echo begun; sleep 612\n' $NESTED | $build $S >/dev/null 2>&1 & bp=$!
   for _ in $(seq 60); do grep -q ' begun$' /var/lib/sekivm/build/$S/log 2>/dev/null && break; sleep 1; done
   k1=$(pgrep -fc '^sleep 612$'); o4=$($build --cancel $S 2>&1); r4=$?; wait $bp; r5=$?; sleep 1; k2=$(pgrep -fc '^sleep 612$'); left2=$(incus list "^$S-" -c n -f csv </dev/null)
   [ "$k1" -ge 1 ] && [ $r4 = 0 ] && [[ $o4 == *"cancelled after"* ]] && [ $r5 = 1 ] && [ "$k2" = 0 ] && [ -z "$left2" ] && [ "$(cpid $S)" = "$p0" ]
   row container.build.cancel $? "$build --cancel ends the build and the step that ran ($o4); $S works on and no new one waits" "steps running before: $k1, after: $k2; cancel $r4, $o4; build $r5; left '$left2'; init $p0 -> $(cpid $S)"
-  [ $r = 1 ] && [[ $o == *"[3/3] RUN echo this-step-fails"*"exit code: 7"* ]] && [ $seen = 0 ] && [ $r2 = 1 ] && [[ $o2 == *"$DENIED"* ]] && [ $r3 = 2 ] && [ -z "$left" ] && [ "$(cpid $S)" = "$p0" ]
-  row container.build.fails $? "a step that fails is named ($o); a download from $DENIED fails, as in $S itself ($o2); $T is not built; $S works on and no new one waits" "step: $r, $o, its output in the log: $seen (0: yes); $DENIED: $r2, $o2; $T: $r3, $o3; left '$left'; init $p0 -> $(cpid $S)"
+  [ $r = 1 ] && [[ $o == *"[3/3] RUN echo this-step-fails"*"exit code: 7"* ]] && [ $seen = 0 ] && [ $r2 = 1 ] && [[ $o2 == *"$DENIED"* ]] && [ $r3 = 0 ] && [ "$o3" = "$T is the image's own container" ] && [ $r3s = 0 ] && [ -z "$o3s" ] && [ $r3b = 2 ] && [ -z "$left" ] && [ "$(cpid $S)" = "$p0" ]
+  row container.build.fails $? "a step that fails is named ($o); a download from $DENIED fails, as in $S itself ($o2); $T, never built, is its image's own ($o3); $S works on and no new one waits" "step: $r, $o, its output in the log: $seen (0: yes); $DENIED: $r2, $o2; $T: $r3, $o3; start $r3s '$o3s', bad sha $r3b; left '$left'; init $p0 -> $(cpid $S)"
   # what a build leaves comes from sandbox's docker, which its root may have changed: a tar with nodes
   t=$(mktemp -d -p /root); mkdir -p "$t/r/etc"; echo 'root:x:0:0::/:/bin/sh' > "$t/r/etc/passwd"; nodes "$t/r"; nodes "$t/r/etc"; mkfifo "$t/r/etc/group"; printf 'user.sekivm.user=\0' > "$t/settings"
   k=$(tar -C "$t/r" -c . | tar -tv | grep -c '^[bc]'); o4=$(tar -C "$t/r" -c . | $lib/ct-make.sh --built "$t/settings" $S 2>&1); r4=$?

@@ -558,6 +558,8 @@ sync_rows
 . "$HERE/approve.sh"
 # shellcheck source=SCRIPTDIR/sign.sh
 . "$HERE/sign.sh"
+# shellcheck source=SCRIPTDIR/trusted.sh
+. "$HERE/trusted.sh"
 
 deny_rows
 console_rows

@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sekimore_vm_proto::enter::ToHost;
 use sekimore_vm_service::http::{read_request, write_response};
 use serde_json::{json, Value};
 
@@ -83,6 +84,13 @@ struct World {
     order: Vec<&'static str>,
     /// A check is answered by sekimore-gw's own code, as the gateway does, in place of `check`.
     real_check: bool,
+    /// The bodies of the builds asked for, with their zone; each is answered as the zone VM's
+    /// `ct-build.sh --image` does when it made the image's own container.
+    builds: Vec<(String, Value)>,
+    /// What the zone VM says to a start (`ct-build.sh --start`); nothing when all was as approved.
+    start_says: Option<&'static str>,
+    /// How many builds had been asked for at each wait for the containers.
+    waited: Vec<usize>,
 }
 
 impl World {
@@ -212,6 +220,9 @@ impl World {
             "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
                 self.applied_at_ready = self.applied.len();
+                if path == "/v1/ready" {
+                    self.waited.push(self.builds.len());
+                }
                 let mut gw = vm("gw");
                 if self.gw_gone {
                     gw["state"] = "failed".into();
@@ -312,6 +323,9 @@ impl Host {
             password: Value::Null,
             order: vec![],
             real_check: false,
+            builds: vec![],
+            start_says: None,
+            waited: vec![],
             applied: vec![],
             checks: vec![],
             secrets: Value::Null,
@@ -338,6 +352,22 @@ impl Host {
                         while Instant::now() < end && w.lock().unwrap().still_open() {
                             std::thread::sleep(Duration::from_millis(5));
                         }
+                    }
+                    if let Some(z) = sekimore_vm_api::enter::build_zone(&r.path) {
+                        let body: Value = serde_json::from_slice(&r.body).unwrap();
+                        let start = body["start"] == true;
+                        w.lock().unwrap().builds.push((z.into(), body));
+                        let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: sekimore-vm-session\r\n\r\n";
+                        c.write_all(head.as_bytes()).unwrap();
+                        let said = match start {
+                            true => w.lock().unwrap().start_says.unwrap_or_default().to_string(),
+                            false => format!(
+                                "the image's own {z} is ready: {z} uses it from its next start on\n"
+                            ),
+                        };
+                        ToHost::Stdout(said.into_bytes()).write(&mut c).unwrap();
+                        ToHost::Exit(0).write(&mut c).unwrap();
+                        return;
                     }
                     if r.path == "/v1/ready" && w.lock().unwrap().ready_held {
                         std::thread::sleep(Duration::from_secs(20));
@@ -2568,4 +2598,392 @@ fn each_warning_comes_only_with_its_cause_and_the_proxy_flag_follows_the_setting
     assert_eq!(code, 0, "{out}{err}");
     let v: Value = serde_json::from_str(&out).unwrap();
     assert!(v["rules"].get("proxy").is_none(), "{v}");
+}
+
+const PINNED: &str =
+    "FROM debian@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+
+impl Host {
+    fn dockerfile(&self, t: &str) {
+        std::fs::write(self.dir.join("trusted.Dockerfile"), t).unwrap();
+    }
+
+    /// `--id <64> --trusted-id <64>` as the look without a terminal prints them.
+    fn ids(&self) -> (String, String) {
+        let (_, _, err) = self.run(&["approve", "shop", "--file", &self.file()]);
+        let w: Vec<&str> = err.split_whitespace().collect();
+        let after = |f: &str| {
+            let i = w
+                .iter()
+                .position(|x| *x == f)
+                .unwrap_or_else(|| panic!("{err}"));
+            w[i + 1].to_string()
+        };
+        (after("--id"), after("--trusted-id"))
+    }
+
+    fn current(&self) -> Value {
+        let b = std::fs::read(self.dir.join("approvals/current.json")).unwrap();
+        serde_json::from_slice(&b).unwrap()
+    }
+}
+
+fn sha256(b: &str) -> String {
+    sekimore_vm_approve::store::sha256_hex(b.as_bytes())
+}
+
+/// The trusted Dockerfile beside the rules is shown with them, and its version is bound into
+/// the approval: each of the two ids counts.
+#[test]
+fn the_trusted_dockerfile_is_shown_and_approved_with_the_rules() {
+    let h = Host::new("df-approve");
+    let v1 = format!("{PINNED}RUN apt-get install -y \\\n  git\n");
+    h.dockerfile(&v1);
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    assert_eq!(code, 1, "{out}{err}");
+    let (id, tid) = (sha256(CONFIG), sha256(&v1));
+    let path = h.dir.join("trusted.Dockerfile");
+    let shown = format!(
+        "trusted  {} {}, new:\n       1 {PINNED}       2 RUN apt-get install -y \\\n       3   git\n",
+        path.display(),
+        &tid[..12]
+    );
+    assert!(out.contains(&shown), "{out}");
+    assert!(
+        out.contains("trusted gets a Dockerfile: after sekimore-vm build trusted, what it installs runs in trusted, with trusted's network and secrets\n"),
+        "{out}"
+    );
+    assert!(
+        err.trim_end()
+            .ends_with(&format!("--id {id} --trusted-id {tid}")),
+        "{err}"
+    );
+    // the rules' id alone, or another Dockerfile's, approves nothing
+    let f = h.file();
+    let (code, _, err) = h.run(&["approve", "shop", "--file", &f, "--id", &id]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(&format!(
+            "trusted.Dockerfile is version {tid}, not the one given (--trusted-id"
+        )),
+        "{err}"
+    );
+    let (code, _, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &id,
+    ]);
+    assert_eq!(code, 1, "{err}");
+    let (code, _, err) = h.run(&["approve", "shop", "--file", &f, "--trusted-id", &tid]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--trusted-id goes with --id"), "{err}");
+    assert_eq!(h.applied(), 0);
+    assert!(!h.dir.join("approvals/current.json").exists());
+
+    let (code, out, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("build trusted from it: sekimore-vm build trusted\n"),
+        "{out}"
+    );
+    assert_eq!(h.current()["trusted_dockerfile"], tid.as_str());
+    let copy = h
+        .dir
+        .join("approvals/trusted")
+        .join(&tid)
+        .join("Dockerfile");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), v1);
+    let history = std::fs::read_to_string(h.dir.join("approvals/history.jsonl")).unwrap();
+    assert!(
+        history.contains(&format!("\"trusted_dockerfile\":\"{tid}\"")),
+        "{history}"
+    );
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains(&format!(
+            "rules  trusted from trusted.Dockerfile {} approved\n",
+            &tid[..12]
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("waits for you"), "{out}");
+    // the same again: nothing to warn of, and no question of the file
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &f]);
+    assert!(
+        out.contains(&format!("{}, the approved one\n", &tid[..12])),
+        "{out}"
+    );
+    assert!(
+        !out.contains("trusted gets") && !out.contains("trusted's Dockerfile"),
+        "{out}"
+    );
+    // no file, and no id for one
+    std::fs::remove_file(&path).unwrap();
+    let (code, _, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("there is no trusted.Dockerfile beside the file"),
+        "{err}"
+    );
+    assert!(h.world.lock().unwrap().builds.is_empty());
+}
+
+/// A file that differs from the approved one waits, in `status` and in `status --json`, also when
+/// the rules are the approved ones; `approve` shows the lines that changed.
+#[test]
+fn a_changed_trusted_dockerfile_waits() {
+    let h = Host::new("df-waits");
+    let v1 = format!("{PINNED}RUN echo one\nUSER 1000\n");
+    h.dockerfile(&v1);
+    let (id, tid) = h.ids();
+    let f = h.file();
+    let (code, _, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let v2 = format!("{PINNED}RUN echo two\nUSER 1000\n");
+    h.dockerfile(&v2);
+    let t2 = sha256(&v2);
+    let (_, out, _) = h.run(&["status"]);
+    assert!(
+        out.contains(&format!(
+            "rules  trusted.Dockerfile {} waits for you: sekimore-vm approve shop\n",
+            &t2[..12]
+        )),
+        "{out}"
+    );
+    let (code, out, _) = h.run(&["status", "--json"]);
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let r = &v["rules"];
+    assert!(
+        r["waiting"].is_null(),
+        "the rules are the approved ones: {r}"
+    );
+    assert_eq!(r["trusted_dockerfile"], tid.as_str());
+    assert_eq!(
+        r["trusted_dockerfile_waiting"],
+        json!({"sha256": t2, "changed": true})
+    );
+    let zone = |z: &str| {
+        r["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["zone"] == z)
+            .unwrap()
+            .clone()
+    };
+    let (t, sb) = (zone("trusted"), zone("sandbox"));
+    assert_eq!(
+        t["waiting"]["trusted_dockerfile"],
+        json!({"sha256": t2, "changed": true})
+    );
+    assert_eq!(t["waiting"]["version"], id.as_str());
+    assert_eq!(t["approved"]["trusted_dockerfile"], tid.as_str());
+    assert!(sb["waiting"]["trusted_dockerfile"].is_null(), "{sb}");
+    assert!(sb["approved"]["trusted_dockerfile"].is_null(), "{sb}");
+    let kinds: Vec<&Value> = t["waiting"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| &w["kind"])
+        .collect();
+    assert_eq!(kinds, [&json!("trusted_image")], "{t}");
+    assert_eq!(
+        t["waiting"]["warnings"][0]["text"],
+        "trusted's Dockerfile changes: after sekimore-vm build trusted, what it installs runs in trusted, with trusted's network and secrets"
+    );
+    // the terminal says the same, and shows only what changed
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &f]);
+    let shown = format!(
+        "{}, against the approved {}:\n  -    2 RUN echo one\n  +    2 RUN echo two\n",
+        &t2[..12],
+        &tid[..12]
+    );
+    assert!(out.contains(&shown), "{out}");
+    assert!(out.contains("trusted's Dockerfile changes: "), "{out}");
+    // gone: that waits too
+    std::fs::remove_file(h.dir.join("trusted.Dockerfile")).unwrap();
+    let (_, out, _) = h.run(&["status", "--json"]);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["rules"]["trusted_dockerfile_waiting"],
+        json!({"changed": true, "removed": true})
+    );
+    let (_, out, _) = h.run(&["status"]);
+    assert!(out.contains("rules  trusted.Dockerfile is gone; trusted keeps the approved one until you approve: sekimore-vm approve shop\n"), "{out}");
+    let (_, out, _) = h.run(&["approve", "shop", "--file", &f]);
+    assert!(
+        out.contains(&format!(
+            "trusted  no trusted.Dockerfile beside the file: the approved one ({}) goes\n",
+            &tid[..12]
+        )),
+        "{out}"
+    );
+    assert!(out.contains("trusted's Dockerfile goes: trusted is the image's own container again after the next down and up\n"), "{out}");
+}
+
+/// What cannot be approved is refused before anything is asked, with its line.
+#[test]
+fn a_trusted_dockerfile_without_digests_or_as_a_link_is_refused() {
+    let h = Host::new("df-refused");
+    h.dockerfile("FROM debian:trixie\nCOPY . /src\n");
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    assert_eq!(code, 1, "{out}");
+    let path = h.dir.join("trusted.Dockerfile");
+    assert!(
+        err.contains(&format!(
+            "{} cannot be approved:\nline 1: FROM debian:trixie: name the image by its digest, as <name>@sha256:<64 hex digits>\nline 2: COPY .: a file of the project's folder, and a build has the Dockerfile alone\n",
+            path.display()
+        )),
+        "{err}"
+    );
+    assert!(h.world.lock().unwrap().checks.is_empty());
+    std::fs::remove_file(&path).unwrap();
+    let real = h.dir.join("real.Dockerfile");
+    std::fs::write(&real, PINNED).unwrap();
+    std::os::unix::fs::symlink(&real, &path).unwrap();
+    let (code, _, err) = h.run(&["approve", "shop", "--file", &h.file()]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(&format!("{}: a link, not a file", path.display())),
+        "{err}"
+    );
+    assert!(!h.dir.join("approvals/current.json").exists());
+}
+
+/// A withdrawal, or an approval without the file or with another, makes the image's own trusted
+/// wait while the zone VM runs; and every start tells the zone VM what is approved before the
+/// containers are waited for, so that a trusted built from another Dockerfile is never started.
+#[test]
+fn without_the_approved_dockerfile_trusted_is_the_images_own() {
+    let h = Host::new("df-back");
+    let f = h.file();
+    let builds = |h: &Host| h.world.lock().unwrap().builds.clone();
+    let tr = |v: Value| ("trusted".to_string(), v);
+    h.dockerfile(PINNED);
+    let (id, tid) = h.ids();
+    let both = [
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+    ];
+    let (code, _, err) = h.run(&both);
+    assert_eq!(code, 0, "{err}");
+    assert!(builds(&h).is_empty());
+    // a start: the zone VM hears which Dockerfile is approved, before the wait
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        builds(&h),
+        [tr(
+            json!({"args": [], "log": false, "start": true, "approved": tid})
+        )]
+    );
+    assert_eq!(h.world.lock().unwrap().waited, [1], "told before the wait");
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.ends_with("trusted: the image's own trusted is ready: trusted uses it from its next start on. It is taken at the next sekimore-vm down and up\n"),
+        "{out}"
+    );
+    assert_eq!(
+        builds(&h)[1],
+        tr(json!({"args": [], "log": false, "image": true}))
+    );
+    // withdrawn while the zone VM does not run: its next start is told that nothing is approved
+    let (code, _, err) = h.run(&both);
+    assert_eq!(code, 0, "{err}");
+    h.world.lock().unwrap().zone_stopped = true;
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.ends_with("trusted is the image's own container from the next up on\n"),
+        "{out}"
+    );
+    assert_eq!(builds(&h).len(), 2);
+    {
+        let mut w = h.world.lock().unwrap();
+        w.zone_stopped = false;
+        w.start_says =
+            Some("the image's own trusted: no Dockerfile of it is approved, or another one, now");
+    }
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        builds(&h)[2],
+        tr(json!({"args": [], "log": false, "start": true}))
+    );
+    assert!(
+        err.contains("sekimore-vm: up: trusted: the image's own trusted: no Dockerfile of it is approved, or another one, now\n"),
+        "{err}"
+    );
+    // another Dockerfile approved: the one built from the first is not taken again either
+    h.world.lock().unwrap().start_says = None;
+    let (code, _, err) = h.run(&both);
+    assert_eq!(code, 0, "{err}");
+    h.dockerfile(&format!("{PINNED}USER 1000\n"));
+    let (id2, tid2) = h.ids();
+    let other = [
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id2,
+        "--trusted-id",
+        &tid2,
+    ];
+    let (code, out, err) = h.run(&other);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("It is taken at the next sekimore-vm down and up\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("build trusted from it: sekimore-vm build trusted\n"),
+        "{out}"
+    );
+    assert_eq!(builds(&h).last().unwrap().1["image"], true);
+    // the same one again: nothing
+    let n = builds(&h).len();
+    let (code, _, _) = h.run(&other);
+    assert_eq!(code, 0);
+    assert_eq!(builds(&h).len(), n);
 }

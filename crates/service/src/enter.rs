@@ -70,25 +70,47 @@ fn zone_of(method: &str, zone: &str) -> Result<Zone, Refusal> {
     Zone::from_name(zone).ok_or((404, "no such zone: sandbox or trusted".into()))
 }
 
+/// A build in trusted is of the Dockerfile the person approved, which the client (the
+/// orchestrator's part, which keeps the approvals) sends; so it takes no build arguments, which
+/// nobody approved. It runs in trusted's own dockerd, with trusted's network and limits.
 fn build_of(method: &str, zone: &str, body: &[u8]) -> Result<Start, Refusal> {
     let zone = zone_of(method, zone)?;
-    if zone != Zone::Sandbox {
-        // its Dockerfile has to be approved first, and built elsewhere
+    let req: BuildRequest = serde_json::from_slice(body).map_err(|e| (400, e.to_string()))?;
+    if zone == Zone::Trusted && !req.args.is_empty() {
         return Err((
             400,
-            "only sandbox can be built from a Dockerfile yet".into(),
+            "trusted is built from its approved Dockerfile alone, without build arguments".into(),
         ));
     }
-    let req: BuildRequest = serde_json::from_slice(body).map_err(|e| (400, e.to_string()))?;
+    let others = req.log || !req.args.is_empty();
+    if (req.image && (others || req.start)) || (req.start && others) {
+        return Err((
+            400,
+            "the image's own container and a start take nothing else".into(),
+        ));
+    }
+    // a start weighs trusted against its approved Dockerfile: sandbox's are not approved
+    if req.start && zone != Zone::Trusted {
+        return Err((
+            400,
+            "only trusted is started against its approved Dockerfile".into(),
+        ));
+    }
+    if req.approved.is_some() && !req.start {
+        return Err((400, "approved goes with start".into()));
+    }
+    let (work, argv) = match (req.start, req.image, req.log) {
+        (true, _, _) => (Work::BuildStart, req.approved.into_iter().collect()),
+        (_, true, _) => (Work::BuildImage, req.args),
+        (_, _, true) => (Work::BuildLog, req.args),
+        _ => (Work::Build, req.args),
+    };
     Ok(Start {
-        work: match req.log {
-            true => Work::BuildLog,
-            false => Work::Build,
-        },
+        work,
         zone,
         root: false,
         tty: None,
-        argv: req.args,
+        argv,
     })
 }
 
@@ -226,4 +248,38 @@ fn relay(client: &Stream, s: &Session) -> io::Result<()> {
         err.finish(client)?;
     }
     last.write(&mut &*client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_is_built_without_arguments_and_its_own_container_with_nothing_else() {
+        let b = |s: &str| build_of("POST", "trusted", s.as_bytes());
+        assert_eq!(b("{}").unwrap().work, Work::Build);
+        assert_eq!(b(r#"{"log": true}"#).unwrap().work, Work::BuildLog);
+        assert_eq!(b(r#"{"image": true}"#).unwrap().work, Work::BuildImage);
+        let e = b(r#"{"args": ["A=b"]}"#).unwrap_err();
+        assert_eq!(e.0, 400);
+        assert!(e.1.contains("without build arguments"), "{e:?}");
+        assert_eq!(b(r#"{"image": true, "log": true}"#).unwrap_err().0, 400);
+        let sha = "0123456789abcdef".repeat(4);
+        let s = b(&format!(r#"{{"start": true, "approved": "{sha}"}}"#)).unwrap();
+        assert_eq!((s.work, s.argv), (Work::BuildStart, vec![sha.clone()]));
+        assert!(b(r#"{"start": true}"#).unwrap().argv.is_empty());
+        assert_eq!(
+            b(&format!(r#"{{"approved": "{sha}"}}"#)).unwrap_err().0,
+            400
+        );
+        assert_eq!(b(r#"{"start": true, "image": true}"#).unwrap_err().0, 400);
+        let sb = build_of("POST", "sandbox", br#"{"start": true}"#);
+        assert_eq!(
+            sb.unwrap_err().0,
+            400,
+            "sandbox is not started against anything"
+        );
+        let s = build_of("POST", "sandbox", br#"{"args": ["A=b"]}"#).unwrap();
+        assert_eq!((s.zone, s.argv), (Zone::Sandbox, vec!["A=b".to_string()]));
+    }
 }

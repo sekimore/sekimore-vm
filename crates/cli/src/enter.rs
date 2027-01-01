@@ -169,8 +169,14 @@ pub fn ask(paths: &Paths, path: &str, body: &[u8]) -> Result<Stream, String> {
         .map_err(|e| format!("the daemon: {e}"))?;
     let head = read_head(&mut s).map_err(|e| format!("the daemon: {e}"))?;
     if head.split(' ').nth(1) == Some("101") {
-        s.set_read_timeout(None)
-            .map_err(|e| format!("the daemon: {e}"))?;
+        // macOS says EINVAL when the other end has closed already, as after a session that
+        // ended at once: what it sent is still there to read
+        match s.set_read_timeout(None) {
+            Err(e) if e.kind() != io::ErrorKind::InvalidInput => {
+                return Err(format!("the daemon: {e}"));
+            }
+            _ => {}
+        }
         return Ok(s);
     }
     let mut b = Vec::new();

@@ -28,8 +28,10 @@
 //! sekimore-vm ssh-config [--sandbox] [--file <ssh configuration>]|--check|--remove
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
-//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
-//!                                  what the project's rules would change; put in force after a yes
+//! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>
+//!                  [--trusted-id <version>]] [--all]
+//!                                  what the project's rules (and trusted.Dockerfile beside them)
+//!                                  would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm approve --history <project>     what each approved version opened and closed
 //! sekimore-vm login <name> [--host <forge>] [--json]    sign in to a forge, for the secret of that name
@@ -74,7 +76,7 @@ mod vms;
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm up|down <name> [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version> [--trusted-id <version>]] [--all]
        sekimore-vm approve [<project>] --withdraw
        sekimore-vm approve --history <project>
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
@@ -276,6 +278,22 @@ fn rules_then_wait(
     o: &Opts,
 ) -> (ExitCode, Status) {
     let rules = rules_again(paths, o);
+    // before the wait: trusted may be held until the zone VM is told what is approved. Not a
+    // failure of the start: the wait says whether trusted runs
+    // of the default zone VM, and only when it runs (a restart of the gw VM alone may leave it down)
+    let zone = st
+        .vms
+        .iter()
+        .any(|v| v.name == "zone" && v.state == sekimore_vm_api::VmState::Running);
+    let said = match zone {
+        true => approve::trusted_start(paths),
+        false => None,
+    };
+    match said {
+        Some(Ok(said)) => eprintln!("sekimore-vm: {cmd}: {said}"),
+        Some(Err(e)) => eprintln!("sekimore-vm: {cmd}: {e}"),
+        None => {}
+    }
     let wait = Wait {
         closed: rules.is_ok() && approve::closed(paths),
     };
