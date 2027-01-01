@@ -135,6 +135,8 @@ struct World {
     /// what the agent in the zone VM was handed, and what it answers
     handed: Vec<Set>,
     refuses: Option<&'static str>,
+    /// Named zone VMs (runtime/named_tests.rs).
+    named: named_tests::NamedWorld,
 }
 
 fn sizes_of(memory: u64) -> ZoneSizes {
@@ -239,6 +241,10 @@ impl Host for Fake {
             let l = format!("with {} {}", spec.mem, spec.cpus);
             self.w().calls.push(l);
         }
+        if !spec.vsock_listen.is_empty() {
+            let l = format!("ports {} {}", spec.name, spec.vsock_listen.len());
+            self.w().calls.push(l);
+        }
         if self.w().kills_other_on_start.as_deref() == Some(spec.name.as_str()) {
             let other = if spec.name == "gw" { "zone" } else { "gw" };
             self.proc(other).lock().unwrap().exited = Some(1);
@@ -294,8 +300,40 @@ impl Host for Fake {
         });
         Ok(host)
     }
+    fn named_zones(&self) -> bool {
+        self.w().named.on
+    }
+    fn memory(&self) -> Result<u64, String> {
+        Ok(named_tests::MEMORY)
+    }
+    fn zone_slots(&self) -> Result<u32, String> {
+        Ok(named_tests::slots(&self.w()))
+    }
+    fn slot_listen(&self, slots: u32) -> Vec<(u32, std::path::PathBuf)> {
+        (0..2 * slots).map(|i| (1028 + 2 * i, "p".into())).collect()
+    }
+    fn start_slot_relay(
+        &self,
+        sw: &crate::config::SlotWire,
+        zone: &str,
+    ) -> Result<Box<dyn Relay>, String> {
+        let name = format!("relay-{zone}-{}", sw.name);
+        self.w()
+            .calls
+            .push(format!("slot relay {zone} {} {}", sw.name, sw.gw_port));
+        drop(self.add_proc(&name));
+        let st = self.proc(&name);
+        let (late, zone_off) = {
+            let w = self.w();
+            (w.late.clone(), w.zone_off.clone())
+        };
+        Ok(Box::new(FakeRelay(late, st, zone_off)))
+    }
     fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
         let mut w = self.0.lock().unwrap();
+        if let Some(r) = named_tests::gateway(&mut w, vm, cmd) {
+            return r;
+        }
         if cmd.contains("SEKIVM_READY") {
             w.calls.push(format!("ready {vm}"));
             return w.ready.clone().unwrap_or(Ok((String::new(), 0)));
@@ -428,6 +466,9 @@ fn states(st: &Status) -> Vec<(String, VmState)> {
 fn all(st: &Status, s: VmState) -> bool {
     st.vms.iter().all(|v| v.state == s)
 }
+
+#[path = "named_tests.rs"]
+mod named_tests;
 
 #[test]
 fn up_checks_the_pin_clears_starts_relays_then_vms_and_waits_for_ctl() {

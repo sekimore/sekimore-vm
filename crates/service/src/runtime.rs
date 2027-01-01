@@ -57,6 +57,7 @@ impl std::fmt::Display for ApiError {
 }
 
 mod gateway;
+mod named;
 
 /// What the REST handlers call.
 pub trait Api: Send + Sync {
@@ -118,6 +119,14 @@ pub trait Api: Send + Sync {
     /// Deletes a zone VM that does not run ([`crate::vms::destroy`]).
     fn destroy_vm(&self, _name: &str) -> Result<Destroyed, VmsError> {
         Err(VmsError::Failed("zone VMs: not supported".into()))
+    }
+    /// Starts one named zone VM, and the gw VM with it when none runs ([`named`]).
+    fn up_vm(&self, name: &str) -> Result<ZoneVm, ApiError> {
+        Err(ApiError::Failed(format!("up {name}: not supported")))
+    }
+    /// Stops one named zone VM, and the gw VM with it when it was the last zone VM.
+    fn down_vm(&self, name: &str) -> Result<ZoneVm, ApiError> {
+        Err(ApiError::Failed(format!("down {name}: not supported")))
     }
     /// Gives a zone VM that does not run another name ([`crate::vms::rename`]).
     fn rename_vm(&self, _name: &str, _to: &str) -> Result<ZoneVm, VmsError> {
@@ -281,6 +290,8 @@ struct Inner {
     sizes: Option<(ZoneSizes, ZoneSizes)>,
     /// What its start had to say.
     notes: Vec<String>,
+    /// The named zone VMs that run.
+    named: named::Zones,
 }
 
 pub struct Service<H: Host> {
@@ -327,6 +338,7 @@ impl<H: Host> Service<H> {
                 verified: None,
                 sizes: None,
                 notes: Vec::new(),
+                named: Default::default(),
             }),
             exit: AtomicBool::new(false),
             info,
@@ -410,6 +422,7 @@ impl<H: Host> Service<H> {
             let r = self.host.start_relay(w)?;
             self.lock().relays[i] = Some(r);
         }
+        let slots = self.gw_fresh_ports()?;
         {
             let mut g = self.lock();
             for i in 0..g.vms.len() {
@@ -419,6 +432,7 @@ impl<H: Host> Service<H> {
                 g.vms[i].proc = Some(p);
             }
             g.verified = Some(verified);
+            g.named.slots = slots;
         }
         self.wait_ctl(None)?;
         if let Some(s) = sizes {
@@ -607,6 +621,10 @@ impl<H: Host> Service<H> {
                     if let Some(vm) = g.vms.iter_mut().find(|v| v.name == name) {
                         vm.on(Event::CtlReady);
                     }
+                    drop(g);
+                    if name == DEFAULT_VM {
+                        self.tell_default_wires();
+                    }
                 }
             }
             if Instant::now() >= end {
@@ -626,6 +644,7 @@ impl<H: Host> Service<H> {
         if let Some(f) = &self.folders {
             f.stop();
         }
+        let named_left = self.stop_all_named();
         let running: Vec<&'static str> = {
             let mut g = self.lock();
             for vm in g.vms.iter_mut() {
@@ -695,6 +714,7 @@ impl<H: Host> Service<H> {
         g.notes.clear();
         drop(g);
         let _ = self.host.clean();
+        left.extend(named_left);
         if left.is_empty() {
             Ok(())
         } else {
@@ -796,6 +816,22 @@ impl<H: Host> Service<H> {
             let Some(i) = g.vms.iter().position(|v| v.name == vm) else {
                 return Err((false, format!("no VM named {vm}")));
             };
+            // their wires go through it, and a restart would not add them again
+            let named: Vec<String> = g.named.names();
+            if i == 0 && !named.is_empty() {
+                return Err((
+                    false,
+                    format!(
+                        "restart gw: {} run on it: {} first",
+                        named.join(", "),
+                        named
+                            .iter()
+                            .map(|n| format!("sekimore-vm down {n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            }
             let relays_up = g
                 .relays
                 .iter()
@@ -814,6 +850,10 @@ impl<H: Host> Service<H> {
                 ));
             }
             i
+        };
+        let slots = match i {
+            0 => self.gw_fresh_ports().map_err(|e| (false, e))?,
+            _ => self.lock().named.slots,
         };
         let spec = self.lock().vms[i].spec.clone();
         // a VM whose next boot cannot be prepared is left running
@@ -842,10 +882,43 @@ impl<H: Host> Service<H> {
                 .start_vm(verified, &v.spec, direct)
                 .map_err(|e| (true, e))?;
             v.proc = Some(p);
+            if i == 0 {
+                g.named.slots = slots;
+            }
         }
         let name = self.lock().vms[i].name;
         self.wait_ctl(Some(name)).map_err(|e| (true, e))?;
         Ok(forced)
+    }
+
+    /// 409 while an up or down is under way (it may be copying or starting a disk, or about to)
+    /// and while the named zone VM `name` runs: its disk is in use. Held until the guard drops.
+    fn not_running(
+        &self,
+        paths: &crate::config::Paths,
+        name: &str,
+    ) -> Result<Release<'_, H>, VmsError> {
+        drop(self.claim().map_err(|e| {
+            VmsError::Conflict(format!("{e}: nothing changed, {name} is as it was"))
+        })?);
+        let release = self.release_on_drop();
+        match vms::find(paths, name) {
+            Ok(f) if self.named_busy(&f.id) => Err(VmsError::Conflict(format!(
+                "{name} runs: sekimore-vm down {name} first"
+            ))),
+            _ => Ok(release),
+        }
+    }
+
+    /// The zone VM `name` as `ls` shows it.
+    fn one_vm(&self, name: &str) -> Result<ZoneVm, ApiError> {
+        let l = self
+            .zone_vms()
+            .map_err(|e| ApiError::Failed(e.to_string()))?;
+        l.vms
+            .into_iter()
+            .find(|v| v.name == name)
+            .ok_or_else(|| ApiError::Failed(format!("{name}: no zone VM of that name")))
     }
 
     fn open(&self, vm: &str) -> Result<Stream, ApiError> {
@@ -897,7 +970,8 @@ impl<H: Host> Api for Service<H> {
             .iter()
             .find(|v| v.name == DEFAULT_VM)
             .map_or(VmState::Stopped, |v| v.state);
-        vms::list(paths, state)
+        let g = self.lock();
+        vms::list_with(paths, state, &|id| g.named.state(id))
     }
     fn create_vm(&self, c: &CreateVm) -> Result<ZoneVm, VmsError> {
         let paths = self
@@ -911,7 +985,7 @@ impl<H: Host> Api for Service<H> {
             .host
             .paths()
             .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
-        // none but the default one runs yet, and that one is not deleted
+        let _held = self.not_running(paths, name)?;
         vms::destroy(paths, name)
     }
     fn rename_vm(&self, name: &str, to: &str) -> Result<ZoneVm, VmsError> {
@@ -919,8 +993,16 @@ impl<H: Host> Api for Service<H> {
             .host
             .paths()
             .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
-        // none but the default one runs yet, and that one is not renamed
+        let _held = self.not_running(paths, name)?;
         vms::rename(paths, name, to)
+    }
+    fn up_vm(&self, name: &str) -> Result<ZoneVm, ApiError> {
+        self.up_named(name)?;
+        self.one_vm(name)
+    }
+    fn down_vm(&self, name: &str) -> Result<ZoneVm, ApiError> {
+        self.down_named(name)?;
+        self.one_vm(name)
     }
     fn host_config(&self) -> Result<HostConfig, ConfigError> {
         let paths = self
@@ -1043,6 +1125,13 @@ impl<H: Host> Api for Service<H> {
                 self.start_folders();
                 return Ok(self.status());
             }
+            drop(g);
+            // the gw VM runs for named zone VMs: the default one starts beside them
+            if self.named_beside() {
+                let _release = self.release_on_drop();
+                return self.up_beside();
+            }
+            let mut g = self.lock();
             ends = g.vms.iter_mut().map(|v| v.note.take()).collect();
             let leftovers =
                 g.vms.iter().any(|v| v.proc.is_some()) || g.relays.iter().any(|r| r.is_some());
