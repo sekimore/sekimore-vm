@@ -18,7 +18,7 @@ use sekimore_gw_config::rules::{effective, forges_of, Added, Project};
 use sekimore_gw_core::{parse_cidr, Pattern, RuleSet};
 use serde::Serialize;
 
-use crate::review::{review, Warning};
+use crate::review::{self, review, Warning};
 use crate::store::{sha256_hex, Approval, Approved, Store};
 use crate::Checked;
 
@@ -130,8 +130,9 @@ pub struct Waiting {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown: Option<&'static str>,
     /// What `approve` says of this version directly before its question, in its order, for both
-    /// zones (the same in each), from the same code: empty when there is nothing to say. None when
-    /// it is not known, as when `unknown` is there.
+    /// zones (the same in each), from the same code and against what it reviews the file against
+    /// ([`Context::in_force`]): empty when there is nothing to say. None when the file does not
+    /// read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<Warning>>,
 }
@@ -163,6 +164,11 @@ pub struct Context<'a> {
     pub signing_key: Option<&'a str>,
     /// The settings have an upstream proxy.
     pub proxy: bool,
+    /// What the settings kept closed at the approval and do not any more, made safe.
+    pub limits_gone: &'a [String],
+    /// The approved version is in force in every zone: the waiting one's warnings are against
+    /// it then, and against nothing otherwise, as `approve` reviews it ([`review::against`]).
+    pub in_force: bool,
 }
 
 /// A copy read as `approve` reads it: with the keys named at the approval, and those of the file
@@ -219,6 +225,7 @@ fn checked(old: Option<&Project>, new: &Project, s: &Settings, project: &str) ->
 /// The same for a file, the approved copy and the person's settings document, as the gateway
 /// answers a check: what a stand-in for it answers in a test. An approved copy that does not read
 /// is left out (the gateway says why; this does not).
+#[cfg(any(test, feature = "test-support"))]
 pub fn check_here(
     config: &[u8],
     approved: Option<&[u8]>,
@@ -244,15 +251,16 @@ pub fn check_here(
 /// it without `--all`.
 fn warnings(
     bytes: &[u8],
-    old: &Project,
+    approved: Option<&Project>,
     caller_keys: &[String],
     c: &Context,
     project: &str,
 ) -> Option<Vec<Warning>> {
     let (new, keys) = read_with_keys(bytes, caller_keys)?;
-    let ch = checked(Some(old), &new, c.settings, project)?;
+    let old = review::against(approved, c.in_force);
+    let ch = checked(old, &new, c.settings, project)?;
     let r = review(bytes, &ch, &keys, c.signing_key, false).ok()?;
-    Some(r.warnings(c.proxy))
+    Some(r.warnings(c.limits_gone, c.proxy))
 }
 
 /// What `new` changes against `old`, in every zone.
@@ -671,10 +679,8 @@ pub fn of_zones(
                 compare(Some(old), &new, &a.project, c).ok_or(unknown::UNREADABLE)
             }
         };
-        let warned = match (&found, of(last)) {
-            (Ok(_), Ok(old)) => warnings(b, old, &a.caller_keys, c, &a.project),
-            _ => None,
-        };
+        // a copy before it that does not read is nothing to compare with, as for `approve`
+        let warned = warnings(b, of(last).as_ref().ok(), &a.caller_keys, c, &a.project);
         (sha256_hex(b), found, warned)
     });
     let changes = |x: &Compared, zone: &str| {
@@ -786,6 +792,8 @@ mod tests {
             zones: &zones,
             signing_key: None,
             proxy: false,
+            limits_gone: &[],
+            in_force: true,
         };
         let old = read(old.as_bytes(), &[]).unwrap();
         compare(Some(&old), &read(new.as_bytes(), &[]).unwrap(), "shop", &c).unwrap()
@@ -970,6 +978,8 @@ mod tests {
             zones: &zones,
             signing_key: None,
             proxy: false,
+            limits_gone: &[],
+            in_force: true,
         };
         let z = &of_zones(&store, &a, None, &c)[0];
         // the torn line may have been an approval between the two

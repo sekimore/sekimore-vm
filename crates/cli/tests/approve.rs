@@ -2411,13 +2411,31 @@ fn status_gives_the_warnings_approve_shows_before_its_question_in_its_order() {
         ],
         "{list:?}"
     );
-    // what the terminal shows, in the same order, directly before the question
+    same_as_terminal(&h, &list);
+    assert!(
+        list[1]["lines"].to_string().contains("pr:merge"),
+        "{list:?}"
+    );
+    assert!(
+        list[3]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("behind a wildcard:"),
+        "{list:?}"
+    );
+}
+
+/// `approve` at a terminal says `list` directly before its question, in its order, and the lines
+/// each stands for are on its screen.
+fn same_as_terminal(h: &Host, list: &[Value]) {
+    let applied = h.applied();
     let args = ["approve", "shop", "--file", &h.file()];
     let (code, screen) = h.at_terminal(&args, "", "n\n");
-    assert_eq!((code, h.applied()), (1, 2), "{screen}");
+    assert_eq!((code, h.applied()), (1, applied), "{screen}");
     let question = screen.find("[y/N] ").unwrap();
-    let mut at = screen.find("\nopens ").unwrap();
-    for w in &list {
+    // after the review, which ends with an empty line
+    let mut at = screen[..question].rfind("\n\n").unwrap();
+    for w in list {
         let text = w["text"].as_str().unwrap();
         let found = screen[at..question].find(text);
         let found = found.unwrap_or_else(|| panic!("{text}\n--\n{screen}"));
@@ -2432,17 +2450,76 @@ fn status_gives_the_warnings_approve_shows_before_its_question_in_its_order() {
             assert!(screen.contains(&block), "{block}\n--\n{screen}");
         }
     }
-    assert!(
-        list[1]["lines"].to_string().contains("pr:merge"),
+    // and nothing else that warns
+    let before = screen[..question].rfind("\n\n").unwrap();
+    for word in [
+        "can do harm",
+        "opens later",
+        "behind a wildcard",
+        "no longer keep",
+    ] {
+        let said = list
+            .iter()
+            .any(|w| w["text"].as_str().unwrap().contains(word));
+        let shown = screen[before..question].contains(word);
+        assert_eq!(shown, said, "{word}\n--\n{screen}");
+    }
+}
+
+fn kinds_of(list: &[Value]) -> Vec<&str> {
+    list.iter().map(|w| w["kind"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn approved_and_not_in_force_the_warnings_are_of_all_of_the_file_as_at_the_terminal() {
+    let h = with_proxy("warnings-closed");
+    h.world.lock().unwrap().real_check = true;
+    let base = forged(
+        ", permissions: {allow: [pr:merge]}",
+        "allow_private:\n  - host: git.corp.example\n    range: 10.20.0.0/16\n",
+    );
+    std::fs::write(h.file(), &base).unwrap();
+    h.approve();
+    std::fs::write(
+        h.file(),
+        format!("{base}trusted:\n  add: [deploy.example]\n"),
+    )
+    .unwrap();
+    // in force: against the approved version, which has them already
+    let (list, _) = warnings(&h);
+    assert_eq!(list, Vec::<Value>::new());
+    same_as_terminal(&h, &list);
+    // one of the two zones lost its rules: all of the file opens
+    h.world.lock().unwrap().tenants.pop();
+    let (list, _) = warnings(&h);
+    assert_eq!(kinds_of(&list), ["private_harm", "forge_harm"], "{list:?}");
+    same_as_terminal(&h, &list);
+}
+
+#[test]
+fn what_the_settings_no_longer_keep_closed_comes_first_as_at_the_terminal() {
+    let h = with_proxy("warnings-limits");
+    h.world.lock().unwrap().real_check = true;
+    h.settings(&format!("{PROXY}[ceiling]\ndeny_private = true\n"));
+    std::fs::write(h.file(), forged("", "")).unwrap();
+    h.approve();
+    h.settings(PROXY);
+    let rest = "trusted:\n  add: [.cloud.example]\n";
+    std::fs::write(h.file(), forged("", rest)).unwrap();
+    let (list, _) = warnings(&h);
+    assert_eq!(
+        kinds_of(&list),
+        ["limits_gone", "proxy_wildcard"],
         "{list:?}"
     );
     assert!(
-        list[3]["text"]
+        list[0]["text"]
             .as_str()
             .unwrap()
-            .starts_with("behind a wildcard:"),
+            .contains("hosts at private addresses"),
         "{list:?}"
     );
+    same_as_terminal(&h, &list);
 }
 
 #[test]

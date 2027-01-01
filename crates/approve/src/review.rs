@@ -251,6 +251,10 @@ fn cut(out: &mut String, c: &Cut, zone: &str) {
 
 /// The kinds of [`Warning`], stable words for a client.
 pub mod warning {
+    /// What the person's settings kept closed at the approval and do not any more.
+    pub const LIMITS_GONE: &str = "limits_gone";
+    /// The gateway says that something opens, and not by which line: nothing else can be told.
+    pub const UNKNOWN: &str = "unknown";
     /// Hosts in the person's own network that the version opens.
     pub const PRIVATE_HARM: &str = "private_harm";
     /// Rules for a forge that can do harm (merge, delete, push to the default branch, ...).
@@ -273,6 +277,15 @@ pub struct Warning {
     pub lines: Vec<String>,
 }
 
+/// What a file is reviewed against: the approved copy while it is in force; nothing (all of the
+/// file is new) when it is approved and not in force, as all of it opens then. `approved`: the
+/// copy, when it reads. The one rule for the terminal and for `status --json`.
+pub fn against<T>(approved: Option<T>, in_force: bool) -> Option<T> {
+    approved.filter(|_| in_force)
+}
+
+const OPENS_UNSAID: &str = "opens something, and the gateway did not say by which line";
+
 const PROXY_WILDCARD: &str = "behind a wildcard: where only your upstream proxy knows a name, its address is not checked, and it can be a host inside that network";
 
 /// What a person is shown.
@@ -291,11 +304,23 @@ pub struct Review {
 }
 
 impl Review {
-    /// What is said directly before the question, in its order: the parts of `count` that warn,
-    /// then what a wildcard can reach when the settings have an upstream proxy. The one source of
-    /// these lines for the terminal and for `status --json`.
-    pub fn warnings(&self, proxy: bool) -> Vec<Warning> {
-        let mut v = self.harm.clone();
+    /// What is said directly before the question, in its order: what the settings no longer keep
+    /// closed (`limits_gone`, made safe), the parts of `count` that warn, then what a wildcard can
+    /// reach when the settings have an upstream proxy. The one source of these lines for the
+    /// terminal and for `status --json`.
+    pub fn warnings(&self, limits_gone: &[String], proxy: bool) -> Vec<Warning> {
+        let mut v = Vec::new();
+        if !limits_gone.is_empty() {
+            v.push(Warning {
+                kind: warning::LIMITS_GONE,
+                text: format!(
+                    "your settings no longer keep closed, as they did when you approved: {}",
+                    limits_gone.join(", ")
+                ),
+                lines: Vec::new(),
+            });
+        }
+        v.extend(self.harm.iter().cloned());
         if proxy && self.wildcards {
             v.push(Warning {
                 kind: warning::PROXY_WILDCARD,
@@ -409,12 +434,17 @@ pub fn review(
         let _ = write!(count, ": {new} by new lines, {gone} by lines taken out");
     }
     if ch.opens && new + gone == 0 {
-        count = "opens something, and the gateway did not say by which line".into();
-        // not said before the question then
-        harm.clear();
-    }
-    for w in &harm {
-        let _ = write!(count, "; {}", w.text);
+        count = OPENS_UNSAID.into();
+        // nothing else is said before the question then
+        harm = vec![Warning {
+            kind: warning::UNKNOWN,
+            text: OPENS_UNSAID.into(),
+            lines: Vec::new(),
+        }];
+    } else {
+        for w in &harm {
+            let _ = write!(count, "; {}", w.text);
+        }
     }
     let rest: Vec<&Change> = ch
         .added
@@ -519,6 +549,53 @@ mod tests {
         ] {
             assert_eq!(l.find(k, e), n, "{k} {e}");
         }
+    }
+
+    #[test]
+    fn what_opens_by_no_line_is_the_one_warning_of_the_count() {
+        let held = Cut {
+            key: SIGNING.into(),
+            entry: "true".into(),
+            whole: true,
+            by: vec!["no git_signing.key in the settings".into()],
+            by_count: 1,
+        };
+        let r = review(
+            b"allow_domains: [pypi.org]\n",
+            &Checked {
+                ok: true,
+                errors: vec![],
+                others_keys: None,
+                changes: Some(crate::Changes {
+                    opens: true,
+                    added: vec![],
+                    removed: vec![],
+                    forges: Some(Forges::default()),
+                }),
+                over_ceiling: None,
+                held_back: Some(vec![held]),
+                approved_error: None,
+            },
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let w = r.warnings(&["hosts at private addresses".into()], true);
+        let kinds: Vec<&str> = w.iter().map(|w| w.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                warning::LIMITS_GONE,
+                warning::UNKNOWN,
+                warning::GIT_SIGNING_LATER
+            ]
+        );
+        assert_eq!(w[1].text, OPENS_UNSAID);
+        assert_eq!(
+            r.count,
+            format!("{OPENS_UNSAID}; git_signing opens later, without a question: see above")
+        );
     }
 
     #[test]
