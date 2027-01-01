@@ -58,42 +58,103 @@ pub fn load(exe: &Path) -> Result<Option<Packaged>, String> {
         .join("Resources")
         .join("sekimore-vm")
         .join("helpers.sha256");
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+    }
     let refuse = |why: String| {
         Err(format!(
             "{}: {why}; the list of re-signed helpers is not used",
             path.display()
         ))
     };
-    if !meta.file_type().is_file() {
-        return refuse("not a regular file".into());
+    // the two folders between the executable's and the list: no link (whoever made it would
+    // choose the list), and safe themselves; `safe` then takes Contents and everything above
+    for d in [
+        contents.join("Resources"),
+        contents.join("Resources").join("sekimore-vm"),
+    ] {
+        let m = match std::fs::symlink_metadata(&d) {
+            Ok(m) => m,
+            Err(e) => return refuse(format!("{}: {e}", d.display())),
+        };
+        if m.file_type().is_symlink() {
+            return refuse(format!("{} is a link", d.display()));
+        }
+        if let Err(why) = check_meta(&d, &m) {
+            return refuse(why);
+        }
     }
-    if meta.len() > MAX {
-        return refuse(format!("larger than {MAX} bytes"));
+    if let Some(parent) = path.parent() {
+        if let Err(why) = safe(parent) {
+            return refuse(why);
+        }
     }
-    if let Err(why) = safe(&path) {
-        return refuse(why);
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    match parse(&text) {
-        Ok(sums) => Ok(Some(Packaged { path, sums })),
+    // what is checked is what is read: the same open file, which a link cannot stand in for
+    match read_checked(&path) {
+        Ok(text) => match parse(&text) {
+            Ok(sums) => Ok(Some(Packaged { path, sums })),
+            Err(why) => refuse(why),
+        },
         Err(why) => refuse(why),
     }
 }
+
+/// Opens the list without following a link, checks the open file (a regular file, its owner and
+/// mode, the size) and reads that same file.
+#[cfg(unix)]
+fn read_checked(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => "a link, not a regular file".to_string(),
+            _ => e.to_string(),
+        })?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if !m.file_type().is_file() {
+        return Err("not a regular file".into());
+    }
+    if m.len() > MAX {
+        return Err(format!("larger than {MAX} bytes"));
+    }
+    check_meta(path, &m)?;
+    let mut text = String::new();
+    f.take(MAX + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX {
+        return Err(format!("larger than {MAX} bytes"));
+    }
+    Ok(text)
+}
+
+#[cfg(not(unix))]
+fn read_checked(_: &Path) -> Result<String, String> {
+    Err("not on this system".into())
+}
+
+/// The helpers a list may name.
+const NAMES: [&str; 2] = ["vfkit", "gvproxy"];
 
 /// `<sha256>  <name>` per line, as `sha256sum` writes it (a `*` before the name too). Names are
 /// plain file names; each once.
 pub fn parse(text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut sums = BTreeMap::new();
-    for (i, line) in text.lines().enumerate() {
+    // not lines(): it takes a "\r\n" as the end of a line too
+    for (i, line) in text.split('\n').enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let bad = || format!("line {}: not \"<sha256>  <name>\"", i + 1);
+        // a list written on Windows, or bytes that would read differently elsewhere
+        if line.contains(['\r', '\t', '\0']) {
+            return Err(bad());
+        }
         let (sha, name) = line.split_once(' ').ok_or_else(bad)?;
         let name = name.trim_start_matches(' ');
         let name = name.strip_prefix('*').unwrap_or(name);
@@ -103,6 +164,13 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, String>, String> {
             || name.starts_with('.')
         {
             return Err(bad());
+        }
+        if !NAMES.contains(&name) {
+            return Err(format!(
+                "line {}: {name:?} is not a helper ({})",
+                i + 1,
+                NAMES.join(", ")
+            ));
         }
         if sums.insert(name.to_string(), sha.to_string()).is_some() {
             return Err(format!("line {}: {name} a second time", i + 1));
@@ -118,28 +186,41 @@ pub fn parse(text: &str) -> Result<BTreeMap<String, String>, String> {
 /// /Applications): their members can become root anyway.
 #[cfg(unix)]
 pub fn safe(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
     let real = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // SAFETY: no arguments, cannot fail
-    let me = unsafe { libc::getuid() };
     for p in real.ancestors() {
         let m = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        let mode = m.mode();
-        if m.uid() != 0 && m.uid() != me {
-            return Err(format!("{} belongs to another user", p.display()));
-        }
-        // a sticky folder (/tmp): others may add entries, not rename or remove ours (checked above)
-        if m.is_dir() && mode & 0o1000 != 0 {
-            continue;
-        }
-        if mode & 0o002 != 0 {
-            return Err(format!("{} is writable by others", p.display()));
-        }
-        if mode & 0o020 != 0 && !system_group(m.gid()) {
-            return Err(format!("{} is writable by its group", p.display()));
-        }
+        check_meta(p, &m)?;
     }
     Ok(())
+}
+
+/// One file or folder of [`safe`]: owned by root or this user, not writable by others (unless a
+/// sticky folder), group write only for the system's groups.
+#[cfg(unix)]
+fn check_meta(p: &Path, m: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: no arguments, cannot fail
+    let me = unsafe { libc::getuid() };
+    let mode = m.mode();
+    if m.uid() != 0 && m.uid() != me {
+        return Err(format!("{} belongs to another user", p.display()));
+    }
+    // a sticky folder (/tmp): others may add entries, not rename or remove ours (checked above)
+    if m.is_dir() && mode & 0o1000 != 0 {
+        return Ok(());
+    }
+    if mode & 0o002 != 0 {
+        return Err(format!("{} is writable by others", p.display()));
+    }
+    if mode & 0o020 != 0 && !system_group(m.gid()) {
+        return Err(format!("{} is writable by its group", p.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_meta(_: &Path, _: &std::fs::Metadata) -> Result<(), String> {
+    Err("not on this system".into())
 }
 
 #[cfg(unix)]
@@ -250,6 +331,39 @@ mod tests {
         // too large
         std::fs::write(&list, "x".repeat(5000)).unwrap();
         assert!(load(&exe).unwrap_err().contains("larger than"));
+        std::fs::remove_file(&list).unwrap();
+        // a FIFO in its place: refused without waiting for a writer
+        let c = std::ffi::CString::new(list.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid C string
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert!(load(&exe).unwrap_err().contains("not a regular file"));
+        std::fs::remove_file(&list).unwrap();
+        // the Contents folder above (and the ones above it) its group can write
+        std::fs::write(&list, format!("{A}  vfkit\n")).unwrap();
+        let contents = res.parent().unwrap().parent().unwrap();
+        std::fs::set_permissions(contents, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let e = load(&exe).unwrap_err();
+        assert!(e.contains("Contents is writable by its group"), "{e}");
+        std::fs::set_permissions(contents, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(load(&exe).is_ok());
+    }
+
+    /// A link between the executable's folder and the list would let whoever made it choose the
+    /// list, though the place it leads to is safe.
+    #[test]
+    fn a_link_on_the_way_to_the_list_is_refused() {
+        if !tmp_is_safe() {
+            return;
+        }
+        let (exe, res) = tree("link-dir");
+        let real = res.with_file_name("elsewhere");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(real.join("helpers.sha256"), format!("{A}  vfkit\n")).unwrap();
+        std::fs::remove_dir(&res).unwrap();
+        std::os::unix::fs::symlink(&real, &res).unwrap();
+        let e = load(&exe).unwrap_err();
+        assert!(e.contains("sekimore-vm is a link"), "{e}");
     }
 
     #[test]
@@ -265,6 +379,13 @@ mod tests {
             format!("{A}  "),
             A.to_string(),
             format!("{A}  vfkit\n{A}  vfkit"),
+            // only the helpers the daemon starts
+            format!("{A}  openvmm"),
+            format!("{A}  vfkit2"),
+            // written on Windows, or other bytes that read differently elsewhere
+            format!("{A}  vfkit\r\n{A}  gvproxy\r\n"),
+            format!("{A}\tvfkit"),
+            format!("{A}  vfkit\0"),
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
