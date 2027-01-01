@@ -100,8 +100,10 @@ pub fn locate(path: Option<&std::ffi::OsStr>, synced: &[PathBuf]) -> Result<Path
 }
 
 /// Whether `p` may run with the person's rights: absolute, not in a folder synced with a zone (by
-/// its own path or where its links lead), and, on Unix, neither it nor a folder above it writable
-/// by others or owned by another user (a folder with the sticky bit, such as /tmp, is not counted).
+/// its own path or where its links lead), and, on Unix, neither it nor a folder above it owned by
+/// another user than root or the person, nor writable by everyone (a folder with the sticky bit,
+/// such as /tmp, is not counted). The group may write: the computer is taken to be the person's
+/// alone, where `/usr/local` of Homebrew is the admin group's and a home may have umask 002.
 pub fn trusted(p: &Path, synced: &[PathBuf]) -> Result<(), String> {
     let shown = || one_line(&p.display().to_string());
     if !p.is_absolute() {
@@ -127,9 +129,9 @@ pub fn trusted(p: &Path, synced: &[PathBuf]) -> Result<(), String> {
         while let Some(x) = at {
             let m = std::fs::metadata(x).map_err(|e| format!("{}: {e}", x.display()))?;
             let sticky = m.is_dir() && m.mode() & 0o1000 != 0;
-            if (m.mode() & 0o022 != 0 && !sticky) || (m.uid() != 0 && m.uid() != me) {
+            if (m.mode() & 0o002 != 0 && !sticky) || (m.uid() != 0 && m.uid() != me) {
                 return Err(format!(
-                    "{} is in {}, which others can write: the AWS CLI has to be where only you or the system can",
+                    "{} is in {}, which everyone can write, or another user has: the AWS CLI has to be where only you or the system can",
                     shown(),
                     one_line(&x.display().to_string())
                 ));
@@ -467,12 +469,16 @@ mod tests {
         let e = locate(Some(&path(&[d.join("synced/bin"), bin.clone()])), &synced).unwrap_err();
         assert!(e.contains("synced with a zone"), "{e}");
         let e = locate(Some(&path(&[d.join("open/bin"), bin.clone()])), &synced).unwrap_err();
-        assert!(e.contains("which others can write"), "{e}");
+        assert!(e.contains("which everyone can write"), "{e}");
         // nor by a link from a folder of its own
         std::os::unix::fs::symlink(d.join("synced/bin/aws"), d.join("rel/aws")).unwrap();
         let e = trusted(&d.join("rel/aws"), &synced).unwrap_err();
         assert!(e.contains("synced with a zone"), "{e}");
         assert!(trusted(Path::new("rel/aws"), &synced).is_err());
+        // the group may write, as in /usr/local of Homebrew
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(trusted(&bin.join(PROGRAM), &synced), Ok(()));
         let e = locate(Some(&path(&[d.join("none")])), &synced).unwrap_err();
         assert!(e.starts_with("no AWS CLI"), "{e}");
         let _ = std::fs::remove_dir_all(&d);

@@ -955,6 +955,6 @@ fn an_aws_cli_that_others_can_write_is_refused() {
     h.approve(vec![approved("sandbox", "bedrock", "aws-sigv4", &BEDROCK)]);
     let (code, t) = h.says(&["credentials", "set", "bedrock", "--profile", "dev"]);
     assert_eq!(code, 1, "{t}");
-    assert!(t.contains("which others can write"), "{t}");
+    assert!(t.contains("which everyone can write"), "{t}");
     assert!(!h.0.join("open/bin/args").exists(), "it ran");
 }
