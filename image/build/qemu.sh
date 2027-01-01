@@ -58,11 +58,11 @@ nic_mac() { case $1 in gw) echo 02:5e:c0:00:00:01 ;; zone) echo 02:5e:c0:00:00:0
 vm_cid() { case $1 in gw) echo 3 ;; zone) echo 4 ;; esac; }
 
 # the files the kit pushes (agent_files, sync_files) and take_boot
-# shellcheck source=../../test/accept/enter.sh
+# shellcheck source=SCRIPTDIR/../../test/accept/enter.sh
 . "$REPO/test/accept/enter.sh"
-# shellcheck source=../../test/accept/sync.sh
+# shellcheck source=SCRIPTDIR/../../test/accept/sync.sh
 . "$REPO/test/accept/sync.sh"
-# shellcheck source=../../test/accept/boot.sh
+# shellcheck source=SCRIPTDIR/../../test/accept/boot.sh
 . "$REPO/test/accept/boot.sh"
 
 # push_file <socket> <file> <path in the guest> <mode>: as accept-gw.sh's; prints the error
@@ -80,7 +80,7 @@ push_file() {
 case $ARCH in
   amd64) GOARCH=amd64 QEMU=qemu-system-x86_64 MACHINE=q35
     FW_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd FW_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd ;;
-  arm64) GOARCH=arm64 QEMU=qemu-system-aarch64 MACHINE=virt
+  arm64) GOARCH=arm64 QEMU=qemu-system-aarch64 MACHINE=virt,gic-version=max
     FW_CODE=/usr/share/AAVMF/AAVMF_CODE.fd FW_VARS=/usr/share/AAVMF/AAVMF_VARS.fd ;;
   *) die "--arch amd64 or arm64" ;;
 esac
