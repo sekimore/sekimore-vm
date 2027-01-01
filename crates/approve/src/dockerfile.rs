@@ -115,7 +115,9 @@ pub fn check(b: &[u8]) -> Vec<String> {
             continue;
         }
         if matches!(kw.as_str(), "RUN" | "COPY" | "ADD") && heredoc(rest) {
-            say("a here-document (<<): write the lines another way, e.g. with printf".into());
+            say(format!(
+                "more than one < in a {kw}: BuildKit may read a here-document. Put such commands, an arithmetic << too, in a shell script (e.g. ADD with --checksum)"
+            ));
             continue;
         }
         // a parser takes quotes and escapes out of a flag, this check would not: none there
@@ -304,20 +306,11 @@ fn remote(src: &str) -> bool {
 }
 
 /// Whether a here-document may begin. BuildKit takes every word that matches `^\d*<<-?[^<]*$`
-/// after its quotes, escapes and variables are worked out, so `<<#`, `<<-.E`, `2<<x` and `$A<<x`
-/// all begin one: any `<<` is refused, but in a shell's arithmetic, `$((1<<2))`.
+/// once its quotes, escapes and variables are worked out, so `<<#`, `2<<x`, `<\<x`, `<"<"x` and
+/// `<${A:+ }<x` all begin one. No exception, not even in quotes or a shell's arithmetic: more than
+/// one `<` in the instruction is refused.
 fn heredoc(s: &str) -> bool {
-    let mut rest = s;
-    while let Some(i) = rest.find("$((") {
-        if rest[..i].contains("<<") {
-            return true;
-        }
-        match rest[i..].find("))") {
-            Some(j) => rest = &rest[i + j + 2..],
-            None => return true,
-        }
-    }
-    rest.contains("<<")
+    s.matches('<').count() > 1
 }
 
 /// `--a=b --c rest` as [(a, b), (c, "")] and `rest`: Docker's flags are `--name=value`.
@@ -508,7 +501,7 @@ mod tests {
             assert!(r.iter().any(|l| l.starts_with(want)), "{t:?}: {r:?}");
         }
         let r = refused(&format!("FROM a@sha256:{D}\nRUN <<EOF\nFROM evil\nEOF\n"));
-        assert!(r[0].starts_with("line 2: a here-document"), "{r:?}");
+        assert!(r[0].starts_with("line 2: more than one <"), "{r:?}");
         let r = refused(&format!(
             "FROM a@sha256:{D}\nRUN --security=insecure true\n"
         ));
@@ -532,8 +525,8 @@ mod tests {
             ["line 2: a character that is not shown as it is (\\u{202e})"]
         );
         assert_eq!(check(b"FROM \xff\n"), ["not UTF-8 text"]);
-        // a shift in arithmetic is no here-document
-        assert!(refused(&format!("FROM a@sha256:{D}\nRUN echo $((1<<2))\n")).is_empty());
+        // one < is a redirection
+        assert!(refused(&format!("FROM a@sha256:{D}\nRUN wc -l < /etc/passwd\n")).is_empty());
         // every way BuildKit begins one, whatever the word after the <<
         for w in [
             "cat <<-# >/f",
@@ -546,11 +539,24 @@ mod tests {
             "cat \"<<\"x",
             "echo $((1))<<x",
             "echo $((1<<x",
+            "echo $((1<<2))",
+            "echo '$((' <<# '))'",
+            "echo \"$((\" <<# \"))\"",
+            "cat <\\<#",
+            "cat <\"<\"#",
+            "cat <'<'#",
+            "cat <$A<#",
+            "cat <${A:+ x}<#",
+            "cat < <(true) <#",
+            "[\"sh\", \"-c\", \"cat <<#\"]",
         ] {
             let r = refused(&format!(
                 "FROM a@sha256:{D}\nRUN {w}\nRUN x\n\t#\nFROM evil:latest\n"
             ));
-            assert!(r[0].starts_with("line 2: a here-document"), "{w}: {r:?}");
+            assert!(
+                r[0].starts_with("line 2: more than one < in a RUN"),
+                "{w}: {r:?}"
+            );
         }
         // a download is fixed by its checksum, git by its commit
         for (add, want) in [
@@ -575,8 +581,25 @@ mod tests {
             assert_eq!(r.len(), 1, "{add}: {r:?}");
             assert!(r[0].starts_with(want), "{add}: {r:?}");
         }
+        // the case that was read through: the << in quotes after an arithmetic's start
+        let r = refused(&format!(
+            "FROM a@sha256:{D}\nRUN echo '$((' <<# '))'\nRUN x \\\n#\nCOPY --from=a@sha256:{D} /a /b\n"
+        ));
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert!(
+            r[0].starts_with("line 2: more than one < in a RUN"),
+            "{r:?}"
+        );
+        for w in [
+            "COPY <<# /f",
+            "COPY --from=scratch <\"<\"# /f",
+            "ADD [\"<<#\", \"/f\"]",
+        ] {
+            let r = refused(&format!("FROM a@sha256:{D}\n{w}\nx\n#\n"));
+            assert!(r[0].starts_with("line 2: more than one <"), "{w}: {r:?}");
+        }
         let r = refused(&format!("FROM a@sha256:{D}\nCOPY <<# /f\nx\n#\n"));
-        assert!(r[0].starts_with("line 2: a here-document"), "{r:?}");
+        assert!(r[0].starts_with("line 2: more than one <"), "{r:?}");
     }
 
     #[test]

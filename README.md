@@ -232,8 +232,8 @@ Trusted from a Dockerfile of the project: `.sekimore/trusted.Dockerfile`, beside
   keeps the bytes it showed with the approval. Without a terminal `--id` and `--trusted-id` name both versions.
 - Every `FROM` (and `COPY --from`, `RUN --mount=from=`) names its image by digest: `name@sha256:...`.
   Nothing comes from the project's folder (no `COPY` or `ADD` of a local file), no parser directive, no
-  here-document (no `<<` outside `$((...))`). `ADD` of a URL needs `--checksum` (`sha256:...`; git: the
-  commit). `approve` refuses anything else, with the line.
+  here-document (not two `<` in one `RUN`, `COPY` or `ADD`: put those in a script). `ADD` of a URL
+  needs `--checksum` (`sha256:...`; git: the commit). `approve` refuses anything else, with the line.
 - `build trusted` builds the approved copy, never the file as it is now, in trusted itself: trusted's
   network, rules and limits. The new one is taken at the next `down` and `up`; `/home` and `/work` are
   kept. A build that fails, or whose Dockerfile is no longer the approved one when it ends, leaves trusted
