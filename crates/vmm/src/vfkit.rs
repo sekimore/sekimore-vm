@@ -850,13 +850,13 @@ mod tests {
             !j.contains("virtio-rng") && !j.contains("--restore-from"),
             "{j}"
         );
-        s.restore = Some(PathBuf::from("/h/vm/zone/saved/state.restoring"));
+        s.restore = Some(PathBuf::from("/h/vm/zone/saved/restoring.vzvmsave"));
         let restore = args(&s, Some(Path::new("/n")), false, None).unwrap();
         // the same VM as at the save, only told where its state is
         assert_eq!(&restore[..boot.len()], &boot[..]);
         assert_eq!(
             &restore[boot.len()..],
-            ["--restore-from", "/h/vm/zone/saved/state.restoring"]
+            ["--restore-from", "/h/vm/zone/saved/restoring.vzvmsave"]
         );
         s.machine_id = None;
         assert!(matches!(

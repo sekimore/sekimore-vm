@@ -4,7 +4,8 @@
 //! <disks>/<vm>/machine-id          the VM's machine identifier (vfkit keeps it; a restore needs it)
 //! <disks>/<vm>/saved/              open to the user only
 //!   state.vzvmsave                 the zone VM's memory and devices, as the VMM saved them
-//!   state.writing, state.restoring the same while it is written, and once it is taken to restore
+//!   writing.vzvmsave, restoring.vzvmsave
+//!                                  the same while it is written, and once it is taken to restore
 //! <home>/state.sqlite3, saves      one row per saved VM: when, how large, and what it is bound to
 //! ```
 //!
@@ -92,14 +93,15 @@ pub fn file(paths: &Paths, vm: &str) -> PathBuf {
     dir(paths, vm).join("state.vzvmsave")
 }
 
-/// Where the VMM writes it; it becomes [`file`] once it is whole.
+/// Where the VMM writes it; it becomes [`file`] once it is whole. Every name keeps vz's
+/// `.vzvmsave`, as the spike's did: with another one vz refused the save ("permission denied").
 pub fn writing(paths: &Paths, vm: &str) -> PathBuf {
-    dir(paths, vm).join("state.writing")
+    dir(paths, vm).join("writing.vzvmsave")
 }
 
 /// Where it is while it is restored.
 pub fn restoring(paths: &Paths, vm: &str) -> PathBuf {
-    dir(paths, vm).join("state.restoring")
+    dir(paths, vm).join("restoring.vzvmsave")
 }
 
 /// The VM's machine identifier, kept across its starts.
