@@ -51,12 +51,6 @@ fn ask<T: DeserializeOwned>(
     };
     Some(match code {
         200 => serde_json::from_slice(&b).map_err(|e| format!("bad answer from the daemon: {e}")),
-        404 | 405
-            if serde_json::from_slice::<ErrorBody>(&b)
-                .is_ok_and(|e| e.error.starts_with("no such path")) =>
-        {
-            Err("the daemon is an older one: down, then up, brings the new daemon".into())
-        }
         _ => Err(serde_json::from_slice::<ErrorBody>(&b)
             .map(|e| e.error)
             .unwrap_or_else(|_| format!("the daemon answered {code}"))),

@@ -37,9 +37,7 @@ pub enum Msg {
     Hello {
         protocol: u32,
         kind: String,
-        /// Which one below the agent's own folder; empty: that one itself. An older host sends
-        /// none: the agent can still read it and say which protocol it speaks.
-        #[serde(default)]
+        /// Which one below the agent's own folder; empty: that one itself.
         folder: String,
     },
     Scan {
@@ -688,18 +686,6 @@ mod tests {
         c.remote().wake();
         assert_eq!(c.recv_by(past).unwrap(), Some(None));
         assert_eq!(c.recv_by(Instant::now()).unwrap(), None);
-    }
-
-    /// An older host names no folder: it is told the protocol, not cut off.
-    #[test]
-    fn a_hello_without_a_folder_is_read() {
-        let mut c = over(&frame(b'j', br#"{"hello":{"protocol":1,"kind":"sync"}}"#));
-        let want = Msg::Hello {
-            protocol: 1,
-            kind: "sync".into(),
-            folder: String::new(),
-        };
-        assert_eq!(c.recv().unwrap(), want);
     }
 
     fn over(bytes: &[u8]) -> Conn {

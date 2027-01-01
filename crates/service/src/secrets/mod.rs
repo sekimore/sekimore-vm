@@ -502,7 +502,6 @@ impl Secrets {
             ask(&mut s, "GET", "/v1/events", b"").map_err(|e| one_line(&e.to_string()))?;
         match code {
             200 => {}
-            404 => return Err(TOO_OLD.into()),
             _ => return Err(format!("the gateway takes no answers now ({code})")),
         }
         let mut lines = Lines(BufReader::new(rest.as_slice().chain(&s)));
@@ -546,7 +545,6 @@ impl Secrets {
 const NO_SIGN_IN: &str = "this version of sekimore-vm can only sign in to a forge";
 const NOT_APPROVED: &str = "the approved rules do not have it";
 const NOT_RUNNING: &str = "the gw VM does not run";
-const TOO_OLD: &str = "the gw VM's sekimore-gw takes no secrets: build the gw image again";
 
 /// What the person types.
 pub fn command(id: &SecretId) -> String {

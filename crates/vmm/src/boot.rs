@@ -289,8 +289,8 @@ fn copy_name(vm: &str, file: &str) -> String {
     format!("{vm}-{}-{file}", N.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Whether `name`, in the folder of the copies, is one: a daemon that was killed leaves them, and
-/// earlier versions left `<vm>-vmlinuz` and `<vm>-initrd.img` there.
+/// Whether `name`, in the folder of the copies, is one: a daemon that was killed leaves its
+/// `<vm>-<n>-<file>` there. Any `<name>-<file>` counts, as nothing else of that form is put there.
 pub fn is_copy(name: &str) -> bool {
     [KERNEL, INITRD].iter().any(|f| {
         name.strip_suffix(f)

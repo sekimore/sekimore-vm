@@ -23,9 +23,6 @@ pub const USAGE: &str =
 const FILE: &str = ".sekimore/Dockerfile";
 /// What `ct-build.sh` takes.
 const FILE_MAX: u64 = 1024 * 1024;
-/// How `ct-build.sh` refuses its arguments: those of a newer client, as the client checks them.
-const USAGE_CODE: u8 = 2;
-const OLD_IMAGE: &str = "the zone VM has no build of this version: build the zone VM's image again";
 
 #[derive(Debug, PartialEq)]
 struct Args {
@@ -139,22 +136,12 @@ pub fn main(args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        // what ct-build.sh says when it does not know --live or --log
-        Ok(USAGE_CODE) => {
-            eprintln!("sekimore-vm: build: {OLD_IMAGE}");
-            ExitCode::from(enter::FAILED)
-        }
         Ok(c) => {
             if !a.req.log {
                 let z = a.zone.as_str();
                 eprintln!("sekimore-vm: no new {z} from this build; the {z} in use stays as it is");
             }
             ExitCode::from(c)
-        }
-        // a zone VM from before ct-build.sh
-        Err(e) if e.contains("the build: ") && e.contains("(os error 2)") => {
-            eprintln!("sekimore-vm: build: {OLD_IMAGE}");
-            ExitCode::from(enter::FAILED)
         }
         Err(e) => {
             eprintln!("sekimore-vm: build: {e}");

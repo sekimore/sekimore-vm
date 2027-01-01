@@ -34,8 +34,6 @@ use crate::term::one_line;
 pub(super) const EVENT: &str = "proxy_password";
 pub(super) const NOT_THIS: &str = "the host config has another proxy: sekimore-vm up";
 const COMMAND: &str = "sekimore-vm proxy password";
-const TOO_OLD: &str =
-    "the gw VM's sekimore-gw knows no upstream proxy: build the gw image again, or take it out of the host config: sekimore-vm config proxy.url --unset";
 /// The gateway takes no longer one.
 const MAX_PASSWORD: usize = 1024;
 const MAX_CA: u64 = 256 * 1024;
@@ -195,10 +193,9 @@ impl Secrets {
             .map_err(|e| e.to_string())?;
         match a.code {
             200 => Ok(ProxyTold { taken: true }),
-            // it goes out as it always did, or as its own file says
-            404 | 409 if !there => Ok(ProxyTold { taken: true }),
+            // it goes out as its own file says
+            409 if !there => Ok(ProxyTold { taken: true }),
             409 => Ok(ProxyTold { taken: false }),
-            404 => Err(TOO_OLD.into()),
             _ => Err(refused(&a)),
         }
     }

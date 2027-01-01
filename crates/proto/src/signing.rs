@@ -42,8 +42,9 @@ pub fn start<S: Read + Write>(s: &mut S, kind: u8) -> Result<Result<(), String>,
     match ToHost::read(s)? {
         Some(ToHost::Started) => Ok(Ok(())),
         Some(ToHost::Failed(m)) => Ok(Err(m)),
-        // a control channel without the guest agent takes the request for a command
-        Some(_) => Ok(Err("the VM's image is too old for this".into())),
+        Some(_) => Ok(Err(
+            "the VM's agent answered something else than it was asked".into(),
+        )),
         None => Ok(Err("the VM closed the connection".into())),
     }
 }

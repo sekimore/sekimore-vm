@@ -275,7 +275,7 @@ fn up_says_whether_the_zone_was_restored_and_fails_when_its_state_was_not_used()
         out.contains("resumed (saved 2026-12-31 18:02 UTC)"),
         "{out}"
     );
-    // without --fresh no body, as before; with it, the option
+    // the options always, with --fresh or without
     let (code, _, err) = h.cli(&["up", "--fresh"]);
     assert_eq!(code, 0, "{err}");
     let ups: Vec<String> = calls
@@ -285,7 +285,13 @@ fn up_says_whether_the_zone_was_restored_and_fails_when_its_state_was_not_used()
         .filter(|c| c.starts_with("POST /v1/up "))
         .cloned()
         .collect();
-    assert_eq!(ups, ["POST /v1/up ", r#"POST /v1/up {"fresh":true}"#]);
+    assert_eq!(
+        ups,
+        [
+            r#"POST /v1/up {"fresh":false}"#,
+            r#"POST /v1/up {"fresh":true}"#
+        ]
+    );
 
     // not used: the zone VM runs, booted from its disk, and up says what was lost
     let h = Home::new();
