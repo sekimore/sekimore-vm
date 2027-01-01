@@ -509,3 +509,33 @@ fn creates_from_several_clis_at_once() {
     assert_eq!(disks.len(), 6);
     assert_eq!(h.names().len(), 7);
 }
+
+/// What the zone VM's disk has is read only from a record that says what was asked: one without
+/// is nothing recorded, so a number for a part is refused until `up` has asked the VM.
+#[test]
+fn a_record_of_the_disk_without_what_was_asked_is_not_read() {
+    use serde_json::json;
+    let h = Home::new();
+    let disk = h.paths.disk("zone");
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::File::create(&disk)
+        .unwrap()
+        .set_len(160 << 30)
+        .unwrap();
+    let part = |mib: u64| json!({"memory_mib": 1024, "cpus": 1, "processes": 100, "disk_mib": mib});
+    let mut record = json!({
+        "memory_mib": 4096, "cpus": 2, "disk_mib": 160 << 10, "work_mib": 100 << 10,
+        "sandbox": part(12 << 10), "trusted": part(4 << 10),
+    });
+    let sizes = disk.with_file_name("sizes.json");
+    std::fs::write(&sizes, record.to_string()).unwrap();
+    h.ok(&["config", "vm.sandbox.disk", "60G"]);
+    let refused = "the next up will refuse the settings: vm.sandbox.disk: nothing is recorded";
+    let out = h.ok(&["status"]);
+    assert!(out.contains(refused), "{out}");
+    record["asked"] =
+        json!({"disk": 160 << 10, "work": 100 << 10, "sandbox": 12 << 10, "trusted": 4 << 10});
+    std::fs::write(&sizes, record.to_string()).unwrap();
+    let out = h.ok(&["status"]);
+    assert!(!out.contains("next up will refuse"), "{out}");
+}
