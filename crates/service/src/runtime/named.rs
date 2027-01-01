@@ -41,8 +41,9 @@ pub(super) struct Zones {
 }
 
 impl Zones {
+    /// Whether a named zone VM's VMM runs (an entry kept for what a down left in the gw VM does not).
     fn running(&self) -> bool {
-        !self.list.is_empty()
+        self.list.iter().any(|n| n.vm.proc.is_some())
     }
 
     /// The state of the named zone VM with this id.
@@ -75,7 +76,7 @@ fn intern(id: &str) -> &'static str {
 }
 
 /// `2G`, `2048M` (as a spec has it) in MiB.
-fn mib_of(mem: &str) -> u64 {
+pub(super) fn mib_of(mem: &str) -> u64 {
     let (n, unit) = match mem.strip_suffix('G') {
         Some(n) => (n, 1024),
         None => (mem.strip_suffix('M').unwrap_or(mem), 1),
@@ -220,33 +221,55 @@ impl<H: Host> Service<H> {
             .host
             .paths()
             .ok_or_else(|| ApiError::Failed("no home folder".into()))?;
-        let found = vms::find(paths, name).map_err(failed)?;
+        // claimed before it is looked up: a destroy or rename waits for none of this (409)
         drop(self.claim()?);
         let release = self.release_on_drop();
+        let found = vms::find(paths, name).map_err(failed)?;
         self.reap_named();
         if self.named_busy(&found.id) {
-            let st = self.lock().named.state(&found.id);
-            drop(release);
-            return match st {
-                VmState::Running => Ok(()),
-                s => Err(ApiError::Busy(format!("{name} is {}", s.as_str()))),
-            };
+            let id = intern(&found.id);
+            match self.with_named(id, |n| (n.vm.proc.is_some(), n.vm.state)) {
+                Some((true, VmState::Running)) => return Ok(()),
+                Some((true, s)) => return Err(ApiError::Busy(format!("{name} is {}", s.as_str()))),
+                // what a down left in the gw VM goes first: its tenants hold the slot's MACs
+                _ => {
+                    let left = self.stop_named(id, self.gw_runs());
+                    if !left.is_empty() {
+                        return Err(ApiError::Failed(format!(
+                            "{name}: what its last run left is not cleared: {}. down {name}, then up {name}",
+                            left.join("; ")
+                        )));
+                    }
+                }
+            }
         }
         let want = found.memory_mib.unwrap_or(sizes::NAMED_MEMORY);
         self.admit(name, want)?;
         let started_gw = !self.gw_runs();
         if started_gw {
-            if self.default_runs() {
-                return Err(ApiError::Busy(
-                    "the gw VM does not run: sekimore-vm up starts it again".into(),
-                ));
+            // starting it clears the run directory, where the running VMs' sockets are
+            let running: Vec<String> = {
+                let g = self.lock();
+                let mut r: Vec<String> = g.named.list.iter().map(|n| n.name.clone()).collect();
+                if g.vms[1].proc.is_some() {
+                    r.insert(0, DEFAULT_VM.into());
+                }
+                r
+            };
+            if !running.is_empty() {
+                return Err(ApiError::Busy(format!(
+                    "the gw VM does not run while {} do: sekimore-vm down, then up",
+                    running.join(", ")
+                )));
             }
             self.start_gw_alone().map_err(ApiError::Failed)?;
         }
         let r = self.start_named(paths, &found, want);
         if r.is_err() && started_gw && !self.default_runs() && !self.lock().named.running() {
             let _ = self.stop_one(0);
-            self.lock().named.slots = 0;
+            let mut g = self.lock();
+            g.named.list.retain(|n| n.vm.proc.is_some());
+            g.named.slots = 0;
         }
         drop(release);
         r?;
@@ -256,7 +279,7 @@ impl<H: Host> Service<H> {
     /// As plain `up`: returns when its containers can be used. One that cannot in time is said,
     /// and the VM keeps running, so a person can look into it.
     fn named_ready(&self, name: &str, id: &'static str) -> Result<(), ApiError> {
-        let not_ready = match self.host.exec(
+        let mut not_ready = match self.host.exec(
             id,
             &sizes::ready_script(super::READY_LIMIT),
             super::READY_TIMEOUT,
@@ -265,6 +288,22 @@ impl<H: Host> Service<H> {
             Ok((_, code)) => vec![format!("the containers were not asked: exit {code}")],
             Err(e) => vec![format!("the containers were not asked: {e}")],
         };
+        // wire-id.sh waits 60 s for the note: a control channel later than that leaves the
+        // containers on the wires of the last boot, which the gw VM has no tenant for
+        let slot = self.with_named(id, |n| n.slot).unwrap_or(0);
+        let [a, b] = slot_wires(slot);
+        let want = format!("{} {}", a.n, b.n);
+        match self
+            .host
+            .exec(id, "cat /var/lib/sekivm/wires-now", self.timing.probe)
+        {
+            Ok((out, 0)) if out.trim() == want => {}
+            Ok((out, _)) => not_ready.push(format!(
+                "its containers are on wires {}, not {want}: it answered after the 60 s they wait (down {name}, then up {name})",
+                out.trim().chars().take(40).collect::<String>()
+            )),
+            Err(e) => not_ready.push(format!("its wires were not asked: {e}")),
+        }
         if not_ready.is_empty() {
             return Ok(());
         }
@@ -595,23 +634,34 @@ impl<H: Host> Service<H> {
             }
         }
         let slot = self.with_named(id, |n| n.slot).unwrap_or(0);
+        let mut in_gw = Vec::new();
         if gw && slot > 0 {
-            left.extend(self.gw_remove(id, slot));
+            in_gw = self.gw_remove(id, slot);
         }
-        let gone = {
-            let mut g = self.lock();
-            match g.named.list.iter().position(|n| n.vm.name == id) {
-                // a VMM that does not end keeps its entry: nothing may start on its disk
-                Some(i) if g.named.list[i].vm.proc.is_none() => Some(g.named.list.remove(i)),
-                _ => None,
-            }
-        };
-        if let Some(mut n) = gone {
-            for r in n.relays.iter_mut() {
-                r.stop();
-            }
+        let ended = self
+            .with_named(id, |n| {
+                for r in n.relays.iter_mut() {
+                    r.stop();
+                }
+                n.relays.clear();
+                n.vm.proc.is_none()
+            })
+            .unwrap_or(false);
+        if ended {
             let _ = self.host.clean_vm(id);
         }
+        {
+            let mut g = self.lock();
+            match g.named.list.iter().position(|n| n.vm.name == id) {
+                // a VMM that does not end keeps its entry: nothing may start on its disk. What
+                // stays in the gw VM keeps it too, with its slot: a down or up again clears it
+                Some(i) if ended && in_gw.is_empty() => {
+                    g.named.list.remove(i);
+                }
+                _ => {}
+            }
+        }
+        left.extend(in_gw);
         left
     }
 
@@ -621,9 +671,9 @@ impl<H: Host> Service<H> {
             .host
             .paths()
             .ok_or_else(|| ApiError::Failed("no home folder".into()))?;
-        let found = vms::find(paths, name).map_err(failed)?;
         drop(self.claim()?);
         let release = self.release_on_drop();
+        let found = vms::find(paths, name).map_err(failed)?;
         self.reap_named();
         if !self.named_busy(&found.id) {
             return Ok(());
@@ -634,7 +684,12 @@ impl<H: Host> Service<H> {
         let last = !self.default_runs() && !self.lock().named.running();
         if last {
             match self.stop_one(0) {
-                Ok(_) => self.lock().named.slots = 0,
+                Ok(_) => {
+                    // with the gw VM, what was left in it is gone
+                    let mut g = self.lock();
+                    g.named.list.retain(|n| n.vm.proc.is_some());
+                    g.named.slots = 0;
+                }
                 Err(e) => left.push(e),
             }
         }
@@ -664,6 +719,12 @@ impl<H: Host> Service<H> {
     /// Plain `up` while the gw VM runs for named zone VMs: the default zone VM and its wires start
     /// beside them, nothing is torn down.
     pub(super) fn up_beside(&self) -> Result<Status, ApiError> {
+        // as a named one: it has to fit beside what runs
+        let want = match self.host.sizes() {
+            Ok(Some(s)) => s.memory_mib,
+            _ => mib_of(&self.lock().vms[1].spec.mem),
+        };
+        self.admit(DEFAULT_VM, want)?;
         let r = (|| -> Result<(), String> {
             let sizes = self.host.sizes()?;
             let spec = self.lock().vms[1].spec.clone();

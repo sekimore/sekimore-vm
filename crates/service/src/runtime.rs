@@ -872,13 +872,22 @@ impl<H: Host> Service<H> {
         Ok(forced)
     }
 
-    /// 409 while the named zone VM `name` runs: its disk is in use.
-    fn not_running(&self, paths: &crate::config::Paths, name: &str) -> Result<(), VmsError> {
+    /// 409 while an up or down is under way (it may be copying or starting a disk, or about to)
+    /// and while the named zone VM `name` runs: its disk is in use. Held until the guard drops.
+    fn not_running(
+        &self,
+        paths: &crate::config::Paths,
+        name: &str,
+    ) -> Result<Release<'_, H>, VmsError> {
+        drop(self.claim().map_err(|e| {
+            VmsError::Conflict(format!("{e}: nothing changed, {name} is as it was"))
+        })?);
+        let release = self.release_on_drop();
         match vms::find(paths, name) {
             Ok(f) if self.named_busy(&f.id) => Err(VmsError::Conflict(format!(
                 "{name} runs: sekimore-vm down {name} first"
             ))),
-            _ => Ok(()),
+            _ => Ok(release),
         }
     }
 
@@ -957,7 +966,7 @@ impl<H: Host> Api for Service<H> {
             .host
             .paths()
             .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
-        self.not_running(paths, name)?;
+        let _held = self.not_running(paths, name)?;
         vms::destroy(paths, name)
     }
     fn rename_vm(&self, name: &str, to: &str) -> Result<ZoneVm, VmsError> {
@@ -965,7 +974,7 @@ impl<H: Host> Api for Service<H> {
             .host
             .paths()
             .ok_or_else(|| VmsError::Failed("no home folder".into()))?;
-        self.not_running(paths, name)?;
+        let _held = self.not_running(paths, name)?;
         vms::rename(paths, name, to)
     }
     fn up_vm(&self, name: &str) -> Result<ZoneVm, ApiError> {

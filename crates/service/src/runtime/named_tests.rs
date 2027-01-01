@@ -17,6 +17,12 @@ pub(super) struct NamedWorld {
     pub tenants: Vec<String>,
     /// The zone image has no gate for its wires.
     pub old_image: bool,
+    /// The gateway fails every DELETE of a tenant.
+    pub delete_fails: bool,
+    /// The zone VMs answer after the 60 s their gate waits: their containers keep wires 1 and 2.
+    pub late: bool,
+    /// The wires each zone VM was told, as wire-id.sh leaves them in wires-now.
+    pub told: Vec<(String, String)>,
 }
 
 /// The fake gateway's answer to a request to its API in the gw VM, and the zone VMs' gate; `None`
@@ -42,6 +48,7 @@ pub(super) fn gateway(w: &mut World, vm: &str, cmd: &str) -> Option<Result<(Stri
                 w.named.tenants.push(t);
                 200
             }
+            _ if w.named.delete_fails => 500,
             _ if w.named.tenants.contains(&t) => {
                 w.named.tenants.retain(|x| *x != t);
                 200
@@ -57,7 +64,18 @@ pub(super) fn gateway(w: &mut World, vm: &str, cmd: &str) -> Option<Result<(Stri
     if cmd.contains("/run/sekivm/wires.new") {
         let note = cmd.lines().find(|l| l.starts_with("printf"))?.to_string();
         w.calls.push(format!("wires {vm} {note}"));
+        let n: Vec<&str> = note.split(['=', '\\']).collect();
+        let now = format!("{} {}", n.get(1)?, n.get(3)?);
+        w.named.told.retain(|(v, _)| v != vm);
+        w.named.told.push((vm.to_string(), now));
         return Some(Ok((String::new(), 0)));
+    }
+    if cmd == "cat /var/lib/sekivm/wires-now" {
+        let now = match w.named.told.iter().find(|(v, _)| v == vm) {
+            Some((_, n)) if !w.named.late => n.clone(),
+            _ => "1 2".into(),
+        };
+        return Some(Ok((format!("{now}\n"), 0)));
     }
     if vm == "gw" && cmd.contains("sekivm-fwd-s") {
         let slot = cmd.split("sekivm-fwd-s").nth(1)?.chars().next()?;
@@ -363,4 +381,143 @@ fn one_whose_containers_cannot_be_used_is_said_and_keeps_running() {
     );
     assert_eq!(h.state("shop"), VmState::Running);
     assert!(h.gw_alive());
+}
+
+#[test]
+fn a_destroy_or_rename_during_an_up_or_down_is_refused_and_changes_nothing() {
+    let h = home(|_| {});
+    h.create("shop");
+    h.svc.lock().phase = Phase::Busy;
+    let e = h.svc.destroy_vm("shop").unwrap_err();
+    assert_eq!(e.code(), 409, "{e}");
+    assert!(
+        e.to_string().contains("another up or down is under way"),
+        "{e}"
+    );
+    assert_eq!(h.svc.rename_vm("shop", "store").unwrap_err().code(), 409);
+    h.svc.lock().phase = Phase::Idle;
+    assert_eq!(h.state("shop"), VmState::Stopped);
+    // and an up holds them off until it is done (the phase is back to idle)
+    h.svc.up_vm("shop").unwrap();
+    assert_eq!(h.svc.lock().phase, Phase::Idle);
+    h.svc.down_vm("shop").unwrap();
+    h.svc.rename_vm("shop", "store").unwrap();
+    h.svc.destroy_vm("store").unwrap();
+}
+
+#[test]
+fn what_a_down_left_in_the_gw_vm_is_cleared_by_the_next_down_or_up() {
+    let h = home(|_| {});
+    h.create("a");
+    h.create("b");
+    h.svc.up_vm("a").unwrap();
+    h.svc.up_vm("b").unwrap();
+    h.f.w().named.delete_fails = true;
+    let e = h.svc.down_vm("a").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("a is stopped, but not all is cleared") && m.contains("z2-sandbox")),
+        "{e:?}"
+    );
+    assert!(h.f.proc("z2").lock().unwrap().exited.is_some());
+    // its slot stays taken: nothing else starts on those MACs
+    h.create("c");
+    h.svc.up_vm("c").unwrap();
+    assert!(
+        h.f.calls()
+            .iter()
+            .any(|x| x.starts_with("wires z4 printf 'A=7")),
+        "{:?}",
+        h.f.calls()
+    );
+    // a second down clears it
+    h.f.w().named.delete_fails = false;
+    let n = h.f.calls().len();
+    h.svc.down_vm("a").unwrap();
+    let c = h.since(n);
+    assert!(c.iter().any(|x| x == "tenant DELETE z2-sandbox"), "{c:?}");
+    assert!(!h.f.w().named.tenants.iter().any(|t| t.starts_with("z2-")));
+    assert!(h.svc.down_vm("a").is_ok());
+    // or the next up does, then starts
+    h.f.w().named.delete_fails = true;
+    h.svc.down_vm("c").unwrap_err();
+    h.f.w().named.delete_fails = false;
+    let n = h.f.calls().len();
+    h.svc.up_vm("c").unwrap();
+    let c = h.since(n);
+    let pos = |s: &str| {
+        c.iter()
+            .position(|x| x == s)
+            .unwrap_or_else(|| panic!("{s}: {c:?}"))
+    };
+    assert!(pos("tenant DELETE z4-trusted") < pos("start z4"), "{c:?}");
+    assert_eq!(h.state("c"), VmState::Running);
+}
+
+#[test]
+fn with_the_gw_vm_gone_while_a_named_one_runs_another_is_refused_and_no_socket_is_cleared() {
+    let h = home(|_| {});
+    h.create("a");
+    h.create("b");
+    h.svc.up_vm("a").unwrap();
+    {
+        let mut g = h.svc.lock();
+        g.vms[0].proc = None;
+        g.vms[0].state = VmState::Failed;
+    }
+    let n = h.f.calls().len();
+    let e = h.svc.up_vm("b").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Busy(m) if m == "the gw VM does not run while a do: sekimore-vm down, then up"),
+        "{e:?}"
+    );
+    assert!(
+        !h.since(n)
+            .iter()
+            .any(|x| x == "clean" || x.starts_with("start")),
+        "{:?}",
+        h.since(n)
+    );
+    assert_eq!(h.state("a"), VmState::Running);
+}
+
+#[test]
+fn one_that_answered_after_its_containers_stopped_waiting_is_said() {
+    let h = home(|w| w.named.late = true);
+    h.create("shop");
+    let e = h.svc.up_vm("shop").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("its containers are on wires 1 2, not 3 4")),
+        "{e:?}"
+    );
+    assert_eq!(h.state("shop"), VmState::Running);
+}
+
+#[test]
+fn plain_up_beside_named_ones_is_weighed_too() {
+    let h = home(|_| {});
+    h.create("big");
+    let p = h.f.1.as_ref().unwrap();
+    // the gw VM, big and the default zone VM do not fit together
+    let spec_mem = named::mib_of(&h.svc.lock().vms[1].spec.mem);
+    let big = MEMORY - MEMORY / 4 - named::mib_of(&h.svc.lock().vms[0].spec.mem) - spec_mem / 2;
+    rusqlite::Connection::open(crate::vms::file(p))
+        .unwrap()
+        .execute(
+            "UPDATE vms SET memory_mib = ?1 WHERE name = 'big'",
+            [big as i64],
+        )
+        .unwrap();
+    h.svc.up_vm("big").unwrap();
+    let n = h.f.calls().len();
+    let e = h.svc.up().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Busy(m) if m.starts_with("zone needs") && m.contains("Nothing was stopped")),
+        "{e:?}"
+    );
+    assert!(
+        !h.since(n).iter().any(|x| x == "start zone"),
+        "{:?}",
+        h.since(n)
+    );
+    assert_eq!(h.state("big"), VmState::Running);
 }
