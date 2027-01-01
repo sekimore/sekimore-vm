@@ -201,8 +201,6 @@ impl Paths {
             gvproxy: a(self.gvproxy),
             disks: a(self.disks),
             approvals: a(self.approvals),
-            settings: a(self.settings),
-            take_settings: self.take_settings,
             user: self.user.map(a),
         }
     }
