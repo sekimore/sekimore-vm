@@ -217,6 +217,10 @@ trusted:                      # what differs for the trusted zone
   approved, the image's own rules are in force; `status` says that, too.
 - After a withdrawal `up` and `restart gw` end with 0: the zones stay closed until you approve something.
 - One project at a time: approving another one replaces it.
+- `approve --history <project>` and `status --json` (`rules.versions`) tell what each approved version
+  opened and closed against the one before it, from the kept copies. What the approved version allows
+  (`rules`) is worked out on this computer with your settings of now: a gateway that still has the
+  settings of before, until the next `up`, may allow otherwise.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
 

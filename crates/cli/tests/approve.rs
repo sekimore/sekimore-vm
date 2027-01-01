@@ -1903,7 +1903,7 @@ fn status_gives_a_private_range_and_a_name_cut_out_of_a_wildcard() {
     assert_eq!(v[0]["waiting"]["changes"], json!([db("sandbox")]));
     assert_eq!(
         v[1]["waiting"]["changes"],
-        json!([a(80), a(443), db("trusted")])
+        json!([db("trusted"), a(80), a(443)])
     );
     assert_eq!(v[1]["waiting"]["opens"], json!(2));
     for line in [
@@ -2199,6 +2199,17 @@ fn the_approved_version_lists_what_each_zone_allows_after_the_ceiling() {
     assert_eq!(v[1]["approved"]["rules"], json!(trusted));
     assert!(v[0]["approved"].get("rules_left_out").is_none());
 
+    // a forge's host that the ceiling closes with the forge is taken out of a wildcard
+    let forge = "name: shop\nallow_domains: [.github.com]\nforges: [{host: github.com, repos: [{name: o/r}]}]\n";
+    std::fs::write(h.file(), forge).unwrap();
+    h.settings("[ceiling]\ndeny_domains = [\"api.github.com\"]\n");
+    h.approve();
+    let (v, _) = versions(&h);
+    let cut = json!([{"kind": "domain", "host": ".github.com", "except": ["api.github.com", "github.com"]}]);
+    for z in v.as_array().unwrap() {
+        assert_eq!(z["approved"]["rules"], cut, "{}", z["zone"]);
+    }
+
     // the cap
     let many: Vec<String> = (0..250).map(|n| format!("h{n:03}.example")).collect();
     std::fs::write(
@@ -2215,4 +2226,114 @@ fn the_approved_version_lists_what_each_zone_allows_after_the_ceiling() {
         assert_eq!(a["rules_left_out"], json!(50));
         assert_eq!(a["rules"][199], domain("h199.example"));
     }
+}
+
+#[test]
+fn a_version_after_a_history_line_that_does_not_read_is_not_taken_for_the_first() {
+    let h = Host::new("history-torn");
+    std::fs::create_dir_all(h.dir.join("approvals")).unwrap();
+    // an approval of this project may have been on it
+    std::fs::write(
+        h.dir.join("approvals/history.jsonl"),
+        b"{\"at_unix\": 1, \"eve\n",
+    )
+    .unwrap();
+    h.approve();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let a = &z["approved"];
+        assert_eq!(a["unknown"], json!("previous_not_in_history"), "{a}");
+        assert!(
+            a.get("opens").is_none() && a.get("changes").is_none(),
+            "{a}"
+        );
+    }
+    // and one between two approvals
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(h.dir.join("approvals/history.jsonl"))
+        .unwrap();
+    f.write_all(b"\xff\n").unwrap();
+    drop(f);
+    std::fs::write(
+        h.file(),
+        format!("{CONFIG}allow_tcp: [\"git.example:22\"]\n"),
+    )
+    .unwrap();
+    h.approve();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        assert_eq!(
+            z["approved"]["unknown"],
+            json!("previous_not_in_history"),
+            "{z}"
+        );
+        assert_eq!(
+            z["earlier"][0]["unknown"],
+            json!("previous_not_in_history"),
+            "{z}"
+        );
+        assert_eq!(z["history_unreadable"], json!(2), "{z}");
+    }
+    let out = history(&h);
+    assert_eq!(
+        out.matches("\n  not known: a line of the history before it does not read\n")
+            .count(),
+        2,
+        "{out}"
+    );
+}
+
+#[test]
+fn a_cap_leaves_private_ranges_and_openings_in_before_closings() {
+    let h = Host::new("history-cap-order");
+    h.approve();
+    let many: Vec<String> = (0..60).map(|n| format!("h{n:03}.example")).collect();
+    let text = format!(
+        "name: shop\nallow_domains: [{}]\nallow_private:\n  - {{ host: db.example, range: 10.20.0.0/16, ports: [22] }}\ntrusted:\n  add: [deploy.example]\n",
+        many.join(", ")
+    );
+    std::fs::write(h.file(), text).unwrap();
+    let (v, _) = versions(&h);
+    for z in v.as_array().unwrap() {
+        let w = &z["waiting"];
+        let c = w["changes"].as_array().unwrap();
+        assert_eq!(c.len(), 100, "{z}");
+        // 1 private, 120 opening, 2 closing
+        assert_eq!(w["changes_left_out"], json!(23), "{z}");
+        assert_eq!(c[0]["host"], json!("db.example"), "{z}");
+        assert_eq!(c[0]["range"], json!("10.20.0.0/16"), "{z}");
+        assert!(
+            c[1..]
+                .iter()
+                .all(|i| i["op"] == "+" && i.get("range").is_none()),
+            "{z}"
+        );
+        assert_eq!(c[1]["host"], json!("h000.example"), "{z}");
+    }
+}
+
+#[test]
+fn after_a_withdrawal_a_copy_with_keys_the_gateway_does_not_have_yet_still_reads() {
+    let h = Host::new("history-keys");
+    h.world.lock().unwrap().check["others_keys"] = json!([
+        {"key": "name", "shown": "name", "callers": false},
+        {"key": "description", "shown": "description", "callers": false}
+    ]);
+    std::fs::write(h.file(), format!("{CONFIG}description: a shop\n")).unwrap();
+    h.approve();
+    let c: Value =
+        serde_json::from_slice(&std::fs::read(h.dir.join("approvals/current.json")).unwrap())
+            .unwrap();
+    assert_eq!(c["caller_keys"], json!(["name", "description"]));
+    let with_keys = history(&h);
+    assert!(
+        with_keys.contains("  + pypi.org 80 sandbox\n"),
+        "{with_keys}"
+    );
+    let (code, out, err) = h.run(&["approve", "--withdraw"]);
+    assert_eq!(code, 0, "{out}{err}");
+    // without current.json, and so without its keys: the same changes
+    let out = history(&h);
+    assert_eq!(out, with_keys.replacen("approved", "last    ", 1));
 }

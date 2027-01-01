@@ -27,10 +27,22 @@ pub const HISTORY_KEPT: usize = 64;
 /// What [`Store::approvals`] read.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct History {
-    /// (when, version), oldest first.
-    pub approvals: Vec<(u64, String)>,
+    /// Oldest first.
+    pub approvals: Vec<Approved>,
     /// Lines passed over.
     pub unreadable: usize,
+    /// A line passed over after the last of `approvals`: another approval may have come after it.
+    pub unreadable_at_end: bool,
+}
+
+/// One approval in the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approved {
+    pub at_unix: u64,
+    pub sha256: String,
+    /// A line passed over since the approval of the project before it (or since the start): which
+    /// version came before this one is not known.
+    pub after_unreadable: bool,
 }
 
 pub fn sha256_hex(b: &[u8]) -> String {
@@ -218,9 +230,10 @@ impl Store {
     }
 
     /// The approvals of `project` in the history, oldest first: when, and which version; the same
-    /// version again in a row is one, and only the last [`HISTORY_KEPT`] are kept. A line that
-    /// does not read (one cut off, or longer than [`LINE_MAX`]) is passed over and counted, of
-    /// whichever project it was. Reads only, a line at a time, each bounded.
+    /// version again in a row, with no line passed over between, is one, and only the last
+    /// [`HISTORY_KEPT`] are kept. A line that does not read (one cut off, or longer than
+    /// [`LINE_MAX`]) is passed over and counted, of whichever project it was. Reads only, a line
+    /// at a time, each bounded.
     pub fn approvals(&self, project: &str) -> History {
         #[derive(Deserialize)]
         struct Line {
@@ -234,10 +247,13 @@ impl Store {
             return h;
         };
         let mut r = io::BufReader::new(f);
+        // a line passed over since the last approval kept
+        let mut gap = false;
         loop {
             let mut l = Vec::new();
             let Ok(n) = (&mut r).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut l) else {
                 h.unreadable += 1;
+                gap = true;
                 break;
             };
             if n == 0 {
@@ -253,6 +269,7 @@ impl Store {
                     }
                 }
                 h.unreadable += 1;
+                gap = true;
                 continue;
             }
             if l.iter().all(u8::is_ascii_whitespace) {
@@ -260,22 +277,30 @@ impl Store {
             }
             let Ok(l) = serde_json::from_slice::<Line>(&l) else {
                 h.unreadable += 1;
+                gap = true;
                 continue;
             };
             let Some(sha) = l.sha256 else { continue };
             if l.event != "approved" || l.project.as_deref() != Some(project) {
                 continue;
             }
-            if h.approvals.last().is_some_and(|(_, s)| *s == sha) {
+            // the same again, with nothing unknown between: one
+            if !gap && h.approvals.last().is_some_and(|a| a.sha256 == sha) {
                 continue;
             }
-            h.approvals.push((l.at_unix, sha));
+            h.approvals.push(Approved {
+                at_unix: l.at_unix,
+                sha256: sha,
+                after_unreadable: gap,
+            });
+            gap = false;
             if h.approvals.len() > 2 * HISTORY_KEPT {
                 h.approvals.drain(..HISTORY_KEPT);
             }
         }
         let over = h.approvals.len().saturating_sub(HISTORY_KEPT);
         h.approvals.drain(..over);
+        h.unreadable_at_end = gap;
         h
     }
 

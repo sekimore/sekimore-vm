@@ -18,7 +18,7 @@ use sekimore_gw_config::rules::{effective, forges_of, Added, Project};
 use sekimore_gw_core::{parse_cidr, Pattern, RuleSet};
 use serde::Serialize;
 
-use crate::store::{sha256_hex, Approval, Store};
+use crate::store::{sha256_hex, Approval, Approved, Store};
 
 /// Earlier versions shown, newest first.
 pub const EARLIER_MAX: usize = 10;
@@ -51,7 +51,7 @@ pub struct Rule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<String>,
     /// Of a domain entry, the entries of `trusted.remove` and of the ceiling that take names out
-    /// of it here.
+    /// of it here, and a forge's host closed with its forge.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub except: Vec<String>,
 }
@@ -64,6 +64,8 @@ pub mod unknown {
     pub const PREVIOUS_ALTERED: &str = "previous_altered";
     /// It is what was approved, and does not read as a project's file (any more).
     pub const PREVIOUS_UNREADABLE: &str = "previous_unreadable";
+    /// A line of the history before it does not read: which version came before it is not known.
+    pub const PREVIOUS_NOT_IN_HISTORY: &str = "previous_not_in_history";
     pub const MISSING: &str = "missing";
     pub const ALTERED: &str = "altered";
     pub const UNREADABLE: &str = "unreadable";
@@ -92,9 +94,10 @@ pub struct Version {
     /// Why the counts and `changes` are not there: one of [`unknown`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown: Option<&'static str>,
-    /// Only for the approved version: what it allows in the zone, with the person's settings of
-    /// now. Hosts at private addresses first, then `host:port`, then domains; each by host, port
-    /// and range. None: its copy does not read.
+    /// Only for the approved version: what it allows in the zone, worked out here with the
+    /// person's settings of now. A gateway that still has the settings of before (until the next
+    /// `up`) may allow otherwise. Hosts at private addresses first, then `host:port`, then
+    /// domains; each by host, port and range. None: its copy does not read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<Rule>>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -108,8 +111,8 @@ pub struct Waiting {
     pub opens: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closes: Option<usize>,
-    /// Each once, ordered by host, port, range and op; at most [`CHANGES_MAX`]. None: the file or
-    /// the approved copy does not read.
+    /// Each once: hosts at private addresses first, then what opens, then what closes, each by
+    /// host, port and range; at most [`CHANGES_MAX`]. None: the file or the approved copy does not read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<Item>>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -171,12 +174,20 @@ struct Compared {
 }
 
 impl Compared {
+    /// Those of `zone`, the riskiest first so that a cap leaves them in: hosts at private
+    /// addresses, then what opens, then what closes; each by host, port and range.
     fn of(&self, zone: &str) -> Vec<Item> {
-        self.items
+        let mut v: Vec<Item> = self
+            .items
             .iter()
             .filter(|i| i.zone == zone)
             .cloned()
-            .collect()
+            .collect();
+        v.sort_by(|a, b| {
+            let key = |i: &Item| (i.range.is_none(), i.op != "+");
+            key(a).cmp(&key(b)).then_with(|| a.cmp(b))
+        });
+        v
     }
 
     /// Hosts opened and hosts closed in `zone`.
@@ -379,13 +390,21 @@ fn names_of(p: &Pattern) -> Vec<String> {
 
 /// What `p` allows in a zone with the settings `s`: the entries of `allow_domains` and of the
 /// `trusted` diffs that still open a name there after the removals and the ceiling, each with the
-/// entries that take names out of it; the `log_hosts` of the forges it reaches, at 443; and the
-/// `host:port` pairs and hosts at private addresses in effect.
+/// entries that take names out of it (also a forge's host that the ceiling closed with the forge);
+/// the `log_hosts` of the forges it reaches, at 443; and the `host:port` pairs and hosts at
+/// private addresses in effect.
 fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<Vec<Rule>> {
     let set = effective(p, s, project, trusted).ok()?;
     let mut out = BTreeSet::new();
     let mut entries: Vec<&str> = p.allow_domains.iter().map(String::as_str).collect();
     let mut taken: Vec<&str> = s.ceiling.deny_domains.iter().map(String::as_str).collect();
+    // a forge's hosts, which a ceiling that closes one of them closes together
+    let forges = p.relays().ok()?;
+    taken.extend(
+        forges
+            .iter()
+            .flat_map(|f| [f.host.as_str(), f.api.as_str()]),
+    );
     if trusted {
         let own = s.projects.get(project).map(|o| &o.trusted);
         for d in std::iter::once(&p.trusted).chain(own) {
@@ -505,20 +524,29 @@ pub fn of_zones(
     let history = store.approvals(&a.project);
     let mut chain = history.approvals;
     match chain.last_mut() {
-        Some(last) if last.1 == a.sha256 => last.0 = a.at_unix,
-        _ => chain.push((a.at_unix, a.sha256.clone())),
+        // what current.json names is the last approval, whatever line after it does not read
+        Some(last) if last.sha256 == a.sha256 => last.at_unix = a.at_unix,
+        _ => chain.push(Approved {
+            at_unix: a.at_unix,
+            sha256: a.sha256.clone(),
+            after_unreadable: history.unreadable_at_end,
+        }),
     }
     // those shown, and the one before the oldest of them, which it is compared with
     let chain = chain.split_off(chain.len().saturating_sub(EARLIER_MAX + 2));
     let projects: BTreeMap<&str, Result<Project, &'static str>> = chain
         .iter()
-        .map(|(_, s)| (s.as_str(), copy(store, s, &a.caller_keys)))
+        .map(|x| (x.sha256.as_str(), copy(store, &x.sha256, &a.caller_keys)))
         .collect();
-    let of = |i: usize| &projects[chain[i].1.as_str()];
+    let of = |i: usize| &projects[chain[i].sha256.as_str()];
     // what each one changes against the one before it
     let compared: Vec<Result<Compared, &'static str>> = (0..chain.len())
         .map(|i| {
             let new = of(i).as_ref().map_err(|w| *w)?;
+            // not the first approval for certain: a line before it may have been one
+            if chain[i].after_unreadable {
+                return Err(unknown::PREVIOUS_NOT_IN_HISTORY);
+            }
             let old = match i.checked_sub(1).map(of) {
                 Some(Err(w)) => return Err(previous(w)),
                 Some(Ok(p)) => Some(p),
@@ -570,8 +598,8 @@ pub fn of_zones(
                 let ((opens, closes, changes, changes_left_out, changed), unknown) =
                     of_result(&compared[i], zone);
                 Version {
-                    version: chain[i].1.clone(),
-                    approved_at: rfc3339(chain[i].0),
+                    version: chain[i].sha256.clone(),
+                    approved_at: rfc3339(chain[i].at_unix),
                     opens,
                     closes,
                     changes,
@@ -659,11 +687,11 @@ mod tests {
         let old = "allow_domains: [pypi.org, .old.example]\nallow_tcp: [\"git.example:22\"]\n";
         let new = "allow_domains: [\"*.cloud.example\", pypi.org]\nallow_private:\n  - { host: db.example, range: 10.20.0.0/16, ports: [22] }\n";
         let want = [
+            "+ db.example 22 10.20.0.0/16",
             "+ *.cloud.example 80",
             "+ *.cloud.example 443",
             "- .old.example 80",
             "- .old.example 443",
-            "+ db.example 22 10.20.0.0/16",
             "- git.example 22",
         ];
         assert_eq!(items(old, new, "", "sandbox"), want);
@@ -777,7 +805,10 @@ mod tests {
             zones: &zones,
         };
         let z = &of_zones(&store, &a, None, &c)[0];
-        assert_eq!((z.approved.opens, z.approved.closes), (Some(1), Some(0)));
+        // the torn line may have been an approval between the two
+        assert_eq!((z.approved.opens, z.approved.closes), (None, None));
+        assert_eq!(z.approved.unknown, Some(unknown::PREVIOUS_NOT_IN_HISTORY));
+        assert_eq!(z.history_unreadable, 2);
         assert_eq!(z.earlier.len(), 1);
         assert_eq!(
             (z.earlier[0].opens, z.earlier[0].closes),
@@ -785,9 +816,9 @@ mod tests {
         );
         std::fs::remove_file(d.join("approved").join(&old.sha256).join("config.yml")).unwrap();
         let z = &of_zones(&store, &a, None, &c)[0];
-        assert_eq!((z.approved.opens, z.approved.closes), (None, None));
         assert_eq!(z.earlier[0].version, old.sha256);
         assert_eq!(z.earlier[0].opens, None);
+        assert_eq!(z.earlier[0].unknown, Some(unknown::MISSING));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
