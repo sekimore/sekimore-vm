@@ -28,6 +28,8 @@ libc.workspace = true
 
 [dev-dependencies]
 sekimore-vm-approve = { workspace = true, features = ["test-support"] }
+ruzstd.workspace = true
+sha2.workspace = true
 sekimore-vm-service = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(windows)'.dependencies]
