@@ -497,11 +497,7 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
             return fail("up", e);
         }
     }
-    // the options only when there are any: a daemon of an older version takes no body
-    let body = match o.fresh {
-        true => serde_json::to_vec(&Up { fresh: true }).unwrap_or_default(),
-        false => Vec::new(),
-    };
+    let body = serde_json::to_vec(&Up { fresh: o.fresh }).unwrap_or_default();
     // up to 40s for a VM that is ending; the boot waits up to 300s for the control channels, 240s
     // for the sizes; a failed one adds the shutdown; a restore that fails, 120s more
     match call_with(paths, "POST", PATH_UP, &body, Duration::from_secs(820)) {
