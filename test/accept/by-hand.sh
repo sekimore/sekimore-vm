@@ -12,7 +12,7 @@ by_hand_rows() {
   by_hand_block | WORK=$WORK awk '/^W=/ { $0 = "W=" ENVIRON["WORK"] } { print; print "echo \"@@ $? line " NR "\"" }' > "$_f"
   _n=$(grep -c '^echo "@@' "$_f")
   # nothing of this run's environment: the commands must bring what they need
-  (cd "$REPO" && env -u SEKIMORE_VM_HOME -u SEKIMORE_VM_DISKS -u SEKIMORE_VM_VFKIT -u SEKIMORE_VM_GVPROXY -u SEKIMORE_VM_CONFIG \
+  (cd "$REPO" && env -u SEKIMORE_VM_HOME -u SEKIMORE_VM_DISKS -u SEKIMORE_VM_VFKIT -u SEKIMORE_VM_GVPROXY \
     WORK="$WORK" bash "$_f" </dev/null) > "$R/by-hand.log" 2>&1
   _bad=$(grep '^@@ ' "$R/by-hand.log" | grep -v '^@@ 0 ' | tr '\n' ' ')
   # its results are a part of this run's, and not the newest run

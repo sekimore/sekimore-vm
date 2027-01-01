@@ -561,7 +561,6 @@ impl<H: Host> Service<H> {
         {
             notes.push(n);
         }
-        notes.extend(self.host.paths().and_then(hostconfig::untaken));
         (sizes, notes)
     }
 

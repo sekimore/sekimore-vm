@@ -59,9 +59,29 @@ function Native([string]$exe, [string[]]$argv) {
   return @{ Code = $LASTEXITCODE; Out = $o.Trim() }
 }
 function Svm([string[]]$argv) { return Native $SekimoreVm $argv }
+# Kit-Config <key> <value> ...: these keys in place of the host config (what was set is unset first)
+function Kit-Config([string[]]$pairs) {
+  $l = Svm @('config', '--list', '--json')
+  if ($l.Code -ne 0) { throw "config --list: $($l.Out)" }
+  foreach ($k in ($l.Out | ConvertFrom-Json).keys) {
+    if ($null -ne $k.value) {
+      $c = Svm @('config', $k.key, '--unset')
+      if ($c.Code -ne 0) { throw "config $($k.key) --unset: $($c.Out)" }
+    }
+  }
+  for ($i = 0; $i -lt $pairs.Count; $i += 2) {
+    $c = Svm @('config', $pairs[$i], $pairs[$i + 1])
+    if ($c.Code -ne 0) { throw "config $($pairs[$i]): $($c.Out)" }
+  }
+}
+# the images' sizes, so that the rows fill disks and memory quickly
+function Kit-Small { Kit-Config @('vm.memory', '2560M', 'vm.cpus', '2', 'vm.disk', '20G', 'vm.work', '4G', 'vm.sandbox.memory', '768M', 'vm.sandbox.disk', '4G', 'vm.trusted.memory', '768M', 'vm.trusted.disk', '4G') }
+# slice 1 (accept.ps1): the VM's memory and CPUs only. Its zone VM has no containers, so no part of its
+# disk is ever recorded; numbers for the parts are refused on a disk that was reused without a record
+function Kit-Slice1 { Kit-Config @('vm.memory', '2560M', 'vm.cpus', '2') }
 # Reset-State: the runtime's state of an earlier run goes, after the down: a build of another branch
 # may have written a schema this one refuses ("written by a newer sekimore-vm"), and the host config
-# is imported anew. Only this kit's own home, below its work folder
+# is set anew. Only this kit's own home, below its work folder
 function Reset-State {
   $want = [IO.Path]::GetFullPath((Join-Path $Work 'home'))
   if ([IO.Path]::GetFullPath($VmHome) -ne $want) { throw "the kit's home is not ${want}: $VmHome" }

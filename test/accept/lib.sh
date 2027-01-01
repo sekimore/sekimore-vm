@@ -32,10 +32,8 @@ ROWS=$R/rows.txt
 META=$R/meta.txt
 NOTES=$R/notes.md
 : > "$ROWS"; : > "$META"; : > "$NOTES"
-# neither the ssh-agent nor the settings of the person whose Mac this is: the daemon would have the
-# agent, and the first command would take their settings file of before into the run's host config
+# not the ssh-agent of the person whose Mac this is: the daemon would have it
 unset SSH_AUTH_SOCK SSH_AGENT_PID
-export SEKIMORE_VM_CONFIG=$WORK/no-settings.toml
 # Ctrl-C goes to every process of the terminal, so also to this tee. It must outlive the script:
 # without it the first echo of finish ends the script (SIGPIPE), and the VMs stay up. -i: some tees
 # do not keep an INT that is ignored
@@ -74,6 +72,20 @@ except Exception:
     sys.exit(1)
 v = eval(sys.argv[1])
 print("" if v is None else v)' "$1" 2>/dev/null; }
+
+# kit_config <key> <value> ...: these keys in place of the host config (what was set is unset first)
+kit_config() {
+  "$SVM" config --list --json | "$PY" -c 'import json, sys
+for k in json.load(sys.stdin)["keys"]:
+    if k.get("value") is not None:
+        print(k["key"])' | while IFS= read -r _k; do "$SVM" config "$_k" --unset || return 1; done
+  while [ $# -ge 2 ]; do "$SVM" config "$1" "$2" || return 1; shift 2; done
+}
+# the images' sizes, so that the rows fill disks and memory quickly
+kit_small() { kit_config vm.memory 2560M vm.cpus 2 vm.disk 20G vm.work 4G vm.sandbox.memory 768M vm.sandbox.disk 4G vm.trusted.memory 768M vm.trusted.disk 4G; }
+# slice 1 (accept.sh): the VM's memory and CPUs only. Its zone VM has no containers, so no part of its
+# disk is ever recorded; numbers for the parts are refused on a disk that was reused without a record
+kit_slice1() { kit_config vm.memory 2560M vm.cpus 2; }
 
 svm() { "$SVM" "$@" 2>&1; }
 status_json() { "$SVM" status --json 2>/dev/null; }
@@ -301,12 +313,12 @@ init_kit() {
   export SEKIMORE_VM_HOME=$VMHOME SEKIMORE_VM_DISKS=$DISKS SEKIMORE_VM_VFKIT=$VFKIT SEKIMORE_VM_GVPROXY=$GVPROXY
   "$SVM" down >/dev/null 2>&1   # a daemon left by an earlier run of this script
   # the runtime's state of an earlier run goes: a build of another branch may have written a schema
-  # this one refuses ("written by a newer sekimore-vm"), and the host config is imported anew below.
+  # this one refuses ("written by a newer sekimore-vm"), and the host config is set anew below.
   # Only this kit's own home, below its work folder, and only after the down
   [ "$VMHOME" = "$WORK/home" ] || die "the kit's home is not $WORK/home: $VMHOME"
   rm -f "${VMHOME:?}/state.sqlite3" "${VMHOME:?}/state.sqlite3-wal" "${VMHOME:?}/state.sqlite3-shm"
   # the images' sizes, not those this Mac would give, in place of what an earlier run set
-  "$SVM" config --import "$HERE/${KIT_SETTINGS:-small.toml}" || die "config --import ${KIT_SETTINGS:-small.toml} failed"
+  "${KIT_SETTINGS:-kit_small}" || die "${KIT_SETTINGS:-kit_small} failed"
 }
 
 # wan_start <vm>: a gvproxy for the VM's provisioning boot, as the gw VM has one at work, with the

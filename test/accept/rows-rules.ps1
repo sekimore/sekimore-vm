@@ -6,8 +6,7 @@ $ApDir = Join-Path $Work 'approve'
 New-Item -ItemType Directory -Force $ApDir | Out-Null
 $ApFile = Join-Path $ApDir 'config.yml'
 # the host config with the sizes the disks have, and nothing else
-$c = Svm @('config', '--import', (Join-Path $Here 'small.toml'))
-if ($c.Code -ne 0) { throw "rows-rules.ps1: config --import small.toml: $($c.Out)" }
+Kit-Small
 # Ap-Config <key> [<value>]: set, or without a value unset, through the CLI
 function Ap-Config([string]$key, [string]$value) {
   $c = if ($PSBoundParameters.ContainsKey('value')) { Svm @('config', $key, $value) } else { Svm @('config', $key, '--unset') }

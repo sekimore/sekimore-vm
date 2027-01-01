@@ -6,9 +6,7 @@
 //! ROW sync.<step> PASS|FAIL|INFO <detail>
 //! ```
 //!
-//! SEKIMORE_VM_HOME and SEKIMORE_VM_CONFIG are the running daemon's; the second (a settings file of
-//! before, which the host config would take in) must lie next to the first, so these are never a
-//! person's settings. The folder is a new one in cargo's target folder,
+//! SEKIMORE_VM_HOME is the running daemon's. The folder is a new one in cargo's target folder,
 //! deleted at the end; a run that was cut off leaves it to the runner's next checkout.
 
 use std::fs;
@@ -558,12 +556,7 @@ fn zone_folder(dir: &Path) -> Res {
 #[ignore = "needs running VMs"]
 fn rows() {
     let env = |k: &str| PathBuf::from(std::env::var_os(k).unwrap_or_else(|| panic!("no {k}")));
-    let (vms, config) = (env("SEKIMORE_VM_HOME"), env("SEKIMORE_VM_CONFIG"));
-    // without the paths, which would name the person
-    assert!(
-        vms.parent() == config.parent(),
-        "not the acceptance's own settings"
-    );
+    let vms = env("SEKIMORE_VM_HOME");
     let home = env(HOME);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let dir = dir.join(format!("sync-accept-{}", std::process::id()));

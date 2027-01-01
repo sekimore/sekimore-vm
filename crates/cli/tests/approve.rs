@@ -372,21 +372,20 @@ impl Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"));
         c.args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env(
-                "SEKIMORE_VM_CONFIG",
-                self.dir.join("sekimore-vm/config.toml"),
-            )
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(Stdio::null());
         c
     }
 
-    /// The host config `t` in place of what was set, as the evaluation kits set it.
+    /// The host config `t` in place of what was set.
     fn settings(&self, t: &str) {
-        let f = self.dir.join("import.toml");
-        std::fs::write(&f, t).unwrap();
-        let (code, out, err) = self.run(&["config", "--import", f.to_str().unwrap()]);
-        assert_eq!(code, 0, "{out}{err}");
+        let home = self.dir.clone();
+        let paths = sekimore_vm_service::config::Paths::from_lookup(|k| match k {
+            "SEKIMORE_VM_HOME" => Some(home.clone()),
+            k => std::env::var_os(k).map(Into::into),
+        })
+        .unwrap();
+        sekimore_vm_service::hostconfig::import_text(&paths, t).unwrap();
     }
 
     /// The exit code, stdout and stderr.
@@ -427,10 +426,6 @@ impl Host {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"))
             .args(args)
             .env("SEKIMORE_VM_HOME", &self.dir)
-            .env(
-                "SEKIMORE_VM_CONFIG",
-                self.dir.join("sekimore-vm/config.toml"),
-            )
             .env_remove("SEKIMORE_VM_APPROVALS")
             .stdin(end.try_clone().unwrap())
             .stdout(end.try_clone().unwrap())
@@ -964,38 +959,33 @@ fn the_approved_copy_is_compared_with_the_keys_it_was_approved_with() {
     assert_eq!(w.applied[2]["caller_keys"], json!([]));
 }
 
-/// A settings file of before with a line that is not right: neither the ceiling nor the sizes in it
-/// are left out unseen. Nothing is moved in, the file stays, the line is named.
+/// A `config.toml` with keys, left in the home by an earlier version, changes nothing: `config`
+/// shows the defaults, `up` runs, and the file is neither read nor touched.
 #[test]
-fn a_settings_file_that_cannot_be_moved_in_is_refused() {
-    let h = Host::new("named");
+fn a_leftover_config_toml_changes_nothing_for_up() {
+    let h = Host::new("leftover");
     h.approve();
-    let applied = h.applied();
+    let text = "[ceiling]\ndeny_domains = [\"gist.example\"]\n\n[vm]\nmemory = \"8G\"\n";
     let f = h.dir.join("sekimore-vm/config.toml");
-    let text = "[ceiling]\ndeny_domains = [\"gist.example\"]\n\n[vm]\nmemry = \"8G\"\n";
-    std::fs::write(&f, text).unwrap();
-    for args in [
-        &["up"][..],
-        &["approve", "shop", "--file", &h.file()],
-        &["config", "--list"],
-    ] {
-        let (code, out, err) = h.run(args);
-        assert_eq!(code, 1, "{args:?}: {out}{err}");
-        assert!(
-            err.contains("config.toml: line 5: vm.memry: no such key; nothing was moved in"),
-            "{err}"
-        );
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    for f in [f.clone(), h.dir.join("config.toml")] {
+        std::fs::write(f, text).unwrap();
     }
-    assert_eq!(h.applied(), applied);
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
-    // put right, the next command moves it in
-    std::fs::write(&f, text.replace("memry", "memory")).unwrap();
-    let (code, out, err) = h.run(&["config", "ceiling.deny_domains"]);
-    assert_eq!(
-        (code, out.as_str(), err.as_str()),
-        (0, "[\"gist.example\"]\n", "")
-    );
-    assert!(!f.exists() && h.dir.join("sekimore-vm/config.toml.migrated").exists());
+    let (code, out, err) = h.run(&["config", "--list", "--json"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(v["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|k| k.get("value").is_none_or(Value::is_null)));
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!err.contains("config.toml"), "{err}");
+    for f in [f, h.dir.join("config.toml")] {
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+    }
+    assert!(!h.dir.join("config.toml.migrated").exists());
 }
 
 /// A wire that is late keeps no zone closed: the rules are in force before the wait.
@@ -2560,9 +2550,18 @@ fn each_warning_comes_only_with_its_cause_and_the_proxy_flag_follows_the_setting
     let (list, proxy) = warnings(&h);
     assert_eq!((list, proxy), (vec![], json!(false)));
     // a host config that does not read: whether there is a proxy is not known
-    std::fs::write(h.dir.join("sekimore-vm/config.toml"), "[proxy\n").unwrap();
-    let (code, out, err) = h.run(&["status", "--json"]);
-    assert_eq!(code, 0, "{out}{err}");
-    let v: Value = serde_json::from_str(&out).unwrap();
-    assert!(v["rules"].get("proxy").is_none(), "{v}");
+    #[cfg(target_os = "linux")]
+    {
+        let db = rusqlite::Connection::open(h.dir.join("state.sqlite3")).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO config (key, value, changed) VALUES ('proxy.url', '3', 0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let (code, out, err) = h.run(&["status", "--json"]);
+        assert_eq!(code, 0, "{out}{err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert!(v["rules"].get("proxy").is_none(), "{v}");
+    }
 }

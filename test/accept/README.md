@@ -171,10 +171,9 @@ Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so s
 | `rules.large` | a file of over 200 KB gets through the control channel whole: its last line is in force |
 | `rules.withdraw`, `rules.back` | after `approve --withdraw` the gateway itself has both tenants stopped, `status` says so and no name resolves; then the image's own rules again, for the rows that follow |
 | `rules.withdraw.start` | with nothing approved `down` and `up`, and `restart gw`, end with 0 and both zones stay closed; `approve` then opens them without another `up` |
-| `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the sizes of `small.toml`, which all other rows use: asked inside (memory, CPUs, processes, file systems) |
+| `sizes.given` | (Windows: `sizes.ps1`, macOS: `sizes.sh`) the zone VM and its containers have the small sizes (`kit_small` in `lib.sh`, `Kit-Small` in `lib.ps1`), which all other rows use: asked inside (memory, CPUs, processes, file systems) |
 | `sizes.keep` | on a copy of the disks, the sizes gone from the settings: the disk and its parts stay as they are, memory follows the default, files are there |
 | `sizes.no-record` | the same with the disk's record gone: nothing grows, and `up` says what to write to make it larger |
-| `sizes.old-file` | a settings file of before (`SEKIMORE_VM_CONFIG`) with a wrong line: `up` refuses it and names the line, no VM starts, the file stays and nothing of it is in the host config |
 | `sizes.default`, `sizes.default.net` | the same copy marked as new, as the image build leaves it, and without sizes in the settings: this computer's defaults are in force inside, each part as large as the README says (worked out in the test, not taken from `status`), no note on sizes in `status`, files from before are there, sandbox has its network |
 | `sizes.memory` | INFO: with the defaults, what the zone VM takes of the computer's memory when idle, while sandbox does what a large build does to memory and files, at its end, a minute later, and once the caches in the VM are dropped |
 | `sizes.both-full` | with the defaults, sandbox and trusted at their memory limits at the same time, then over them: each is stopped by its own limit, the VM as a whole does not run out of memory, sandbox has its network after it |
@@ -408,8 +407,11 @@ bash test/accept/accept-gw.sh --images-only
 W=~/.sekimore-vm-accept
 export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
 SEKIMORE_VM_GVPROXY=$(ls -t $W/bin/gvproxy-v* | head -n 1)
-export SEKIMORE_VM_GVPROXY SEKIMORE_VM_CONFIG=$W/no-settings.toml
-target/release/sekimore-vm config --import test/accept/small.toml
+export SEKIMORE_VM_GVPROXY
+target/release/sekimore-vm config vm.memory 2560M
+target/release/sekimore-vm config vm.cpus 2
+target/release/sekimore-vm config vm.disk 20G
+target/release/sekimore-vm config vm.work 4G
 target/release/sekimore-vm up
 python3 test/accept/ctl.py $W/home/run/zone.sock 120 'systemctl is-system-running --wait; incus exec sandbox -- curl -sSI --retry 20 --retry-delay 1 --retry-all-errors https://github.com/'
 target/release/sekimore-vm down

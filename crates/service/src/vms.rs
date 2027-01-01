@@ -534,7 +534,6 @@ mod tests {
         let h = home.to_path_buf();
         Paths::from_lookup(|k| match k {
             "SEKIMORE_VM_HOME" => Some(h.clone()),
-            "SEKIMORE_VM_CONFIG" => Some(h.join("config.toml")),
             "HOME" | "USERPROFILE" => Some(h.join("user")),
             _ => None,
         })

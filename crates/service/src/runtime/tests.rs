@@ -973,18 +973,16 @@ fn a_restart_whose_boot_cannot_be_prepared_is_refused_and_leaves_the_vm_running(
 #[test]
 fn folders_are_synced_between_up_and_the_poweroff() {
     let d = sekimore_vm_sync::testdir::TestDir::new();
-    let config = d.join("config.toml");
     let paths = crate::config::Paths::from_lookup(|k| match k {
         "SEKIMORE_VM_HOME" => Some(d.join("state")),
-        "SEKIMORE_VM_CONFIG" => Some(config.clone()),
         _ => None,
     })
     .unwrap();
     std::fs::create_dir(d.join("state")).unwrap();
     let host = d.join("shop");
-    std::fs::write(
-        &config,
-        format!(
+    crate::hostconfig::import_text(
+        &paths,
+        &format!(
             "[projects.shop.folders.work]\nhost = '{}'\n",
             host.display()
         ),
@@ -1028,10 +1026,8 @@ fn folders_are_synced_between_up_and_the_poweroff() {
 #[test]
 fn a_sync_that_hangs_leaves_the_secrets_and_down_alone() {
     let d = sekimore_vm_sync::testdir::TestDir::new();
-    let config = d.join("config.toml");
     let paths = crate::config::Paths::from_lookup(|k| match k {
         "SEKIMORE_VM_HOME" => Some(d.join("state")),
-        "SEKIMORE_VM_CONFIG" => Some(config.clone()),
         _ => None,
     })
     .unwrap();
@@ -1040,7 +1036,14 @@ fn a_sync_that_hangs_leaves_the_secrets_and_down_alone() {
         "[projects.shop.folders.work]\nhost = '{}'\n",
         d.join("shop").display()
     );
-    std::fs::write(&config, format!("{work}hots = 1\n")).unwrap();
+    crate::hostconfig::import_text(&paths, &work).unwrap();
+    // a row that a newer version wrote and this one does not know
+    let db = rusqlite::Connection::open(crate::vms::file(&paths)).unwrap();
+    db.execute(
+        "INSERT INTO config (key, value, changed) VALUES ('projects.shop.folders.work.hots', '1', 0)",
+        [],
+    )
+    .unwrap();
     let f = Fake::new(|_| {});
     let calls = f.clone();
     let (go, held) = std::sync::mpsc::channel::<()>();
@@ -1077,7 +1080,11 @@ fn a_sync_that_hangs_leaves_the_secrets_and_down_alone() {
     assert!(s.error.unwrap().contains("hots"));
     assert_eq!(named(), "github");
     // and now it waits for the zone VM for ever
-    std::fs::write(&config, work).unwrap();
+    db.execute(
+        "DELETE FROM config WHERE key = 'projects.shop.folders.work.hots'",
+        [],
+    )
+    .unwrap();
     svc.up().unwrap();
     let end = Instant::now() + Duration::from_secs(10);
     while !f.calls().iter().any(|c| c == "sync") {

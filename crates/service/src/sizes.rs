@@ -1100,25 +1100,21 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// The daemon's own look, whatever the command line checked before: a settings file of before
-    /// that cannot be moved in starts nothing; moved in, its sizes count.
+    /// A `config.toml` is not read: its sizes do not count, and it stays.
     #[test]
-    fn the_daemon_starts_nothing_with_a_settings_file_it_cannot_take() {
+    fn a_leftover_settings_file_is_not_read() {
         let d = std::env::temp_dir().join(format!("sekivm-named-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let f = d.join("c.toml");
+        let f = d.join("config.toml");
         let paths = Paths::from_lookup(|k| match k {
             "SEKIMORE_VM_HOME" => Some(d.clone()),
-            "SEKIMORE_VM_CONFIG" => Some(f.clone()),
             _ => None,
         })
         .unwrap();
         std::fs::write(&f, "[vm]\ncpus = 1\nmemory = 3\n").unwrap();
-        let e = wanted(&paths).unwrap_err();
-        assert!(e.contains("c.toml: line 3: vm.memory: a size"), "{e}");
-        std::fs::write(&f, "[vm]\ncpus = 1\nmemory = \"3G\"\n").unwrap();
-        assert_eq!(wanted(&paths).unwrap().cpus, 1);
-        assert!(!f.exists());
+        let w = wanted(&paths).unwrap();
+        assert_ne!(w.cpus, 1);
+        assert!(f.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
