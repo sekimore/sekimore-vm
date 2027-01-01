@@ -411,7 +411,12 @@ pings() { _o=$(in_ct "$1" "$2" "ping -c 2 -W 1 $3 >/dev/null 2>&1; echo \$?"); e
 # and none to another, and stop without disturbing the rest (Issue #101). accept-gw.sh, after
 # approve.sh (the gateway takes new tenants over its API only when it is managed)
 vms_run_rows() {
-  for _n in accept-n1 accept-n2 accept-big; do svm down "$_n" >/dev/null; svm destroy "$_n" --yes >/dev/null; done
+  for _n in accept-n1 accept-n2 accept-x accept-big; do svm down "$_n" >/dev/null; svm destroy "$_n" --yes >/dev/null; done
+  # the gateway takes tenants over its API only when managed: approve.sh's version again (it ends
+  # on the image's own rules), the image's own rules again at the end
+  _ap=$(svm approve accept --file "$AP_FILE" --id "$ID"); _apc=$?
+  for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
+  row vms.approved INFO "approve accept --id $SHORT: exit $_apc $(echo "$_ap" | tail -n 1); sandbox reaches https://$ALLOW/: $_h"
   # vms.slots: the gw VM was started with the ports of vm.zones.max slots (4 unless set)
   _gp=$(vm_get gw pid); _args=$(ps -o args= -p "$_gp" 2>/dev/null)
   _want=; for _s in 1 2 3 4; do _want="$_want $((1024 + 4 * _s)) $((1026 + 4 * _s))"; done
@@ -476,14 +481,18 @@ vms_run_rows() {
   _v=FAIL; [ $_c = 0 ] && [ "$_st" = '2 2' ] && _v=PASS; row vms.down-named "$_v" "down accept-n2: exit $_c ($_r); the gw and the default zone VM running with ctl, wires linked: $_st"
   # vms.slots-most: how many slots this Mac's VMM takes. The gw VM starts again with the most
   # (31: 62 vsock ports), then with 4 again
-  _cf=$(svm config vm.zones.max 31); _cfc=$?
+  _cf=$(svm config vm.zones.max 31); _cfc=$?; _cfr=$(svm config vm.zones.max)
   _r=$(svm restart gw); _c=$?; _r=$(echo "$_r" | tail -n 1)
   _args=$(ps -o args= -p "$(vm_get gw pid)" 2>/dev/null); _np=$(echo "$_args" | grep -o 'virtio-vsock,port=' | wc -l | tr -d ' ')
   _ctl=$(ex gw 'echo ok' 10)
   svm config vm.zones.max 4 >/dev/null
   _r2=$(svm restart gw); _c2=$?; _r2=$(echo "$_r2" | tail -n 1)
-  row vms.slots-most INFO "config vm.zones.max 31: exit $_cfc ${_cf}, then $(svm config vm.zones.max); restart gw exit $_c ($_r), vfkit has $_np vsock devices, control channel: ${_ctl:-none}; back to 4: restart gw exit $_c2 ($_r2)"
-  for _n in accept-n1 accept-n2 accept-big; do svm destroy "$_n" --yes >/dev/null; done
+  row vms.slots-most INFO "config vm.zones.max 31: exit $_cfc ${_cf}, then $_cfr; restart gw exit $_c ($_r), vfkit has $_np vsock devices, control channel: ${_ctl:-none}; back to 4: restart gw exit $_c2 ($_r2)"
+  for _n in accept-n1 accept-n2 accept-x accept-big; do svm destroy "$_n" --yes >/dev/null; done
+  _r=$(svm approve accept --withdraw) || note "vms: withdraw: $_r"
+  _o=$(gw own-rules 60)
+  for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
+  ok23 "$_h"; _v=$?; row vms.rules-back "$(verdict_of $_v)" "the image's own rules again: sandbox reaches https://$ALLOW/: $_h; gateway.yml $_o"
 }
 
 # vms_rows: named zone VMs are recorded, listed and deleted while both VMs run, and the running
