@@ -223,12 +223,7 @@ fn fetch(
     also: u64,
     on: &mut dyn FnMut(Event),
 ) -> Result<PathBuf, String> {
-    if let Some(d) = done_dir(paths, t) {
-        for f in &t.files {
-            on(Event::Blob(&f.title, f.size, false));
-        }
-        return Ok(d);
-    }
+    // every blob is hashed again, done.json or not: one that changed in the cache since is taken again
     let Some(hexd) = pin::digest_hex(&t.manifest) else {
         return Err(format!("manifest {}: not a digest", t.manifest));
     };
@@ -237,6 +232,13 @@ fn fetch(
     let partial = root.join("partial");
     for d in [&root, &dir, &partial] {
         fs::create_dir_all(d).map_err(at(d))?;
+    }
+    if done_dir(paths, t).is_some()
+        && t.files
+            .iter()
+            .any(|f| file_digest(&dir.join(&f.title), f.size).as_deref() != Some(&f.blob))
+    {
+        let _ = fs::remove_file(dir.join("done.json"));
     }
     // what is there and checked stays; the rest is fetched
     let mut todo = Vec::new();
@@ -325,6 +327,12 @@ fn unpack(src: &Path, f: &File, to: &Path) -> Result<(), String> {
 }
 
 fn unpack_to(src: &Path, f: &File, to: &Path) -> Result<(), String> {
+    // what is at the temporary name goes first: never write through a link left there
+    match fs::remove_file(to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", to.display())),
+    }
     let input = fs::File::open(src).map_err(at(src))?;
     let mut r: Box<dyn Read> = match f.compression.as_deref() {
         Some("zstd") => Box::new(
@@ -333,7 +341,11 @@ fn unpack_to(src: &Path, f: &File, to: &Path) -> Result<(), String> {
         ),
         _ => Box::new(input),
     };
-    let mut out = fs::File::create(to).map_err(at(to))?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(at(to))?;
     crate::sys::make_sparse(&out).map_err(at(to))?;
     let mut h = Sha256::new();
     let mut total: u64 = 0;
