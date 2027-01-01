@@ -400,6 +400,8 @@ impl Credentials {
             (Secret::Token(t), ends)
         });
         {
+            // not while a round has the value before it in hand: it would count this one as given
+            let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
             let mut g = self.lock();
             g.held.insert(
                 s.name.clone(),
@@ -432,12 +434,21 @@ impl Credentials {
             return Err("not the name of a credential".into());
         }
         let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let held = self.lock().held.remove(&c.name);
+        let (held, approved) = {
+            let mut g = self.lock();
+            let of = g.approved.credentials.iter().filter(|a| a.name == c.name);
+            let zones: Vec<String> = of.map(|a| a.zone.clone()).collect();
+            (g.held.remove(&c.name), zones)
+        };
         let had = held.is_some();
-        // the value is wiped as it goes
-        let zones: Vec<String> = held
+        // every zone that may have it: also one whose answer to a PUT was lost. The value is wiped
+        // as it goes
+        let mut zones: Vec<String> = held
             .map(|h| h.sent.into_keys().collect())
             .unwrap_or_default();
+        zones.extend(approved);
+        zones.sort();
+        zones.dedup();
         let mut failed = Vec::new();
         for zone in zones {
             if let Err(e) = self.delete(api, &zone, &c.name) {
