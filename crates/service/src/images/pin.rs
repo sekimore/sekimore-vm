@@ -1,5 +1,6 @@
-//! Which images: `third_party/vm-images/pin.json`, compiled in. `SEKIMORE_VM_IMAGES_PIN` names
-//! another file (the tests' mock registry, a build of the images not yet pinned).
+//! Which images: `third_party/vm-images/pin.json`, compiled in. Only a test build (the feature
+//! `test-support`) reads another file from `SEKIMORE_VM_IMAGES_PIN` (the mock registry): in a
+//! product an environment variable must not change which gw image runs.
 
 use std::path::Path;
 
@@ -66,9 +67,13 @@ pub fn this_target() -> String {
     format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
-/// The pin in force: the compiled one, or the file `SEKIMORE_VM_IMAGES_PIN` names.
+/// The pin in force: the compiled one, or in a test build the file `SEKIMORE_VM_IMAGES_PIN` names.
 pub fn current() -> Result<Pin, String> {
-    match std::env::var_os("SEKIMORE_VM_IMAGES_PIN") {
+    #[cfg(any(test, feature = "test-support"))]
+    let other = std::env::var_os("SEKIMORE_VM_IMAGES_PIN");
+    #[cfg(not(any(test, feature = "test-support")))]
+    let other: Option<std::ffi::OsString> = None;
+    match other {
         Some(f) => {
             let p = Path::new(&f);
             let text = std::fs::read_to_string(p)

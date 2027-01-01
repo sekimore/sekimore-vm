@@ -281,6 +281,53 @@ fn a_file_longer_than_pinned_leaves_nothing_half_written() {
     assert!(!p.disks.join("gw/disk.raw").exists());
 }
 
+#[test]
+fn a_cached_blob_that_changed_is_taken_again() {
+    let d = TestDir::new();
+    let p = paths(&d);
+    let i = mock::images();
+    let s = i.serve(Opts::default());
+    let (pin, t) = pin_of(&i, &s.url);
+    go(&p, &pin, &t, None).0.unwrap();
+    // the cache keeps done.json; a blob in it changes, the same size; the disks go
+    let hexd = pin::digest_hex(&t.manifest).unwrap();
+    let blob = p.home.join("images").join(hexd).join("zone/disk.raw.zst");
+    let mut b = fs::read(&blob).unwrap();
+    b[10] ^= 0xff;
+    fs::write(&blob, &b).unwrap();
+    for v in ["gw", "zone", "image/zone"] {
+        fs::remove_file(p.disks.join(v).join("disk.raw")).unwrap();
+    }
+    let (r, ev) = go(&p, &pin, &t, None);
+    assert_eq!(r.unwrap(), 3, "{ev:?}");
+    assert!(
+        ev.contains(&"blob zone/disk.raw.zst fetched".to_string()),
+        "{ev:?}"
+    );
+    assert!(
+        ev.contains(&"blob gw/disk.raw.zst had".to_string()),
+        "{ev:?}"
+    );
+    assert!(fs::read(p.disks.join("zone/disk.raw")).unwrap() == file(&i, "zone/disk.raw"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_temporary_name_is_not_written_through() {
+    let d = TestDir::new();
+    let p = paths(&d);
+    let i = mock::images();
+    let s = i.serve(Opts::default());
+    let (pin, t) = pin_of(&i, &s.url);
+    let outside = d.join("outside");
+    fs::write(&outside, b"keep me").unwrap();
+    fs::create_dir_all(p.disks.join("gw")).unwrap();
+    std::os::unix::fs::symlink(&outside, p.disks.join("gw/disk.raw.new")).unwrap();
+    go(&p, &pin, &t, None).0.unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+    assert!(fs::read(p.disks.join("gw/disk.raw")).unwrap() == file(&i, "gw/disk.raw"));
+}
+
 fn t_sha(b: &[u8]) -> String {
     hex(&Sha256::digest(b))
 }
