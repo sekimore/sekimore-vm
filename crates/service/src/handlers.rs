@@ -110,6 +110,12 @@ fn waits(body: &[u8], f: impl FnOnce(Wait) -> Status) -> (u16, Vec<u8>) {
 }
 
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    if let Some(vm) = sekimore_vm_api::suspend_of(path) {
+        if method != "POST" {
+            return error(405, format!("{path} takes POST"));
+        }
+        return answer(api.suspend(vm));
+    }
     if let Some(r) = vms_route(api, method, path, body) {
         return r;
     }
@@ -139,7 +145,10 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
     }
     match path {
         PATH_STATUS => answer(Ok(api.status())),
-        PATH_UP => answer(api.up()),
+        PATH_UP => match body {
+            b"" => answer(api.up()),
+            b => with_body(b, |o| api.up_with(o)),
+        },
         PATH_READY => waits(body, |w| api.ready(w)),
         PATH_WIRES => waits(body, |w| api.wires(w)),
         PATH_RESTART_GW => answer(api.restart("gw")),
@@ -197,6 +206,8 @@ mod tests {
                 error: None,
                 disk: String::new(),
                 console: String::new(),
+                saved: None,
+                resumed: None,
             }],
             wires: vec![],
             folders: vec![],
@@ -214,6 +225,20 @@ mod tests {
         fn up(&self) -> Result<Status, ApiError> {
             self.calls.lock().unwrap().push("up");
             self.up.clone().map(|_| st(VmState::Running))
+        }
+        fn up_with(&self, o: sekimore_vm_api::Up) -> Result<Status, ApiError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(if o.fresh { "up, fresh" } else { "up" });
+            self.up.clone().map(|_| st(VmState::Running))
+        }
+        fn suspend(&self, vm: &str) -> Result<Status, ApiError> {
+            self.calls.lock().unwrap().push("suspend");
+            match vm {
+                "zone" => Ok(st(VmState::Suspended)),
+                _ => Err(ApiError::Bad(format!("{vm}: no"))),
+            }
         }
         fn ready(&self, w: Wait) -> Status {
             let call = if w.closed { "ready, closed" } else { "ready" };
@@ -378,6 +403,27 @@ mod tests {
             }
             assert_eq!(*a.calls.lock().unwrap(), [all, all, closed]);
         }
+    }
+
+    #[test]
+    fn suspend_is_a_post_on_the_zones_path_and_up_may_be_told_to_boot_fresh() {
+        let a = api(Ok(()));
+        let (code, body) = route(&a, "POST", "/v1/vms/zone/suspend", b"");
+        assert_eq!(code, 200);
+        let s: Status = serde_json::from_slice(&body).unwrap();
+        assert_eq!(s.vms[0].state, VmState::Suspended);
+        assert_eq!(route(&a, "POST", "/v1/vms/gw/suspend", b"").0, 400);
+        assert_eq!(route(&a, "GET", "/v1/vms/zone/suspend", b"").0, 405);
+        assert_eq!(route(&a, "POST", "/v1/vms/zone/x/suspend", b"").0, 404);
+        assert_eq!(route(&a, "POST", "/v1/vms//suspend", b"").0, 404);
+        for b in ["", "{}", r#"{"fresh":false}"#, r#"{"fresh":true}"#] {
+            assert_eq!(route(&a, "POST", PATH_UP, b.as_bytes()).0, 200);
+        }
+        assert_eq!(route(&a, "POST", PATH_UP, b"fresh").0, 400);
+        assert_eq!(
+            *a.calls.lock().unwrap(),
+            ["suspend", "suspend", "up", "up", "up", "up, fresh"]
+        );
     }
 
     #[test]

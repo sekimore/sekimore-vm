@@ -5,6 +5,7 @@
 //!                       |                      |
 //!                       +------Exited----------+------------> failed (not asked for)
 //! any --Fail--> failed;  failed --Start--> starting;  failed --Stop--> stopping
+//! suspended --Start--> starting (suspended: stopped, with its state saved; the status says it)
 //! ```
 
 use sekimore_vm_api::VmState;
@@ -28,7 +29,7 @@ pub fn next(s: VmState, ev: Event) -> Option<VmState> {
     use Event::*;
     use VmState::*;
     match (s, ev) {
-        (Stopped | Failed, Start) => Some(Starting),
+        (Stopped | Failed | Suspended, Start) => Some(Starting),
         (Starting, CtlReady) => Some(Running),
         (Starting | Running | Failed, Stop) => Some(Stopping),
         (Stopping, Exited) => Some(Stopped),

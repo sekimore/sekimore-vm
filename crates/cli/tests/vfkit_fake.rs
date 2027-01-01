@@ -82,6 +82,8 @@ fn spec(d: &Path, vm: &str, nic: bool) -> VmSpec {
         api: d.join(format!("run/{vm}-vfkit.sock")),
         console: d.join(format!("log/{vm}-com1.log")),
         console_sock: d.join(format!("run/{vm}-com1.sock")),
+        machine_id: None,
+        restore: None,
     }
 }
 
@@ -389,5 +391,99 @@ fn vfkit_under_the_guard_with_gvproxy() {
         false
     )
     .is_ok()));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Save and restore through the adapter (vfkit-suspend.patch's REST call and options): the gw VM
+/// cannot be saved, a refused save leaves the VM running, a save ends vfkit, and the restore is the
+/// same boot.
+#[test]
+fn a_zone_vm_saved_and_restored() {
+    if !have_python() {
+        eprintln!("skipped: no python3 for the stand-ins");
+        return;
+    }
+    let d = std::env::temp_dir().join(format!("svs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for sub in ["run", "net", "log", "bin", "exe", "saved"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+        std::fs::set_permissions(d.join(sub), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(d.join("gw.raw"), b"").unwrap();
+    std::fs::write(d.join("zone.raw"), b"").unwrap();
+    let (vfkit, vf_sha) = install(&d.join("bin"), "vfkit.py");
+    let (gvproxy, gv_sha) = install(&d.join("bin"), "gvproxy.py");
+    let guard = PathBuf::from(env!("CARGO_BIN_EXE_sekimore-vm"));
+    let vmm = Vfkit::new(vfkit, gvproxy, guard, d.join("exe"), Some(vf_sha))
+        .with_vfkit_pin_for_tests(None)
+        .with_gvproxy_pin_for_tests(&gv_sha);
+    let v = vmm.verify().unwrap();
+    let ask = |s: &VmSpec, cmd: &str| {
+        sekimore_vm_service::host::exec(&s.vsock, false, cmd, Duration::from_secs(5)).unwrap()
+    };
+
+    // the gw VM has no machine identifier: refused before vfkit is asked, and it runs on
+    let gw = spec(&d, "gw", false);
+    let mut p = vmm.start(&v, &gw, None, &d.join("log/gw.log")).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || gw.vsock.exists()));
+    let e = p.save(&d.join("saved/gw.state")).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert!(!d.join("saved/gw.state").exists());
+    assert_eq!(ask(&gw, "echo hi").0, "echo hi");
+    p.kill().unwrap();
+    drop(p);
+
+    let mut zone = spec(&d, "zone", false);
+    zone.machine_id = Some(d.join("saved/machine-id"));
+    let log = d.join("log/zone.log");
+    let mut p = vmm.start(&v, &zone, None, &log).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || zone.vsock.exists()));
+    assert!(d.join("saved/machine-id").exists());
+    let boot = ask(&zone, "boot-id").0;
+    assert_eq!(boot.len(), 16, "{boot}");
+    let args = std::fs::read_to_string(log.with_extension("out")).unwrap();
+    assert!(
+        args.contains("--machine-id") && !args.contains("virtio-rng"),
+        "{args}"
+    );
+
+    // vfkit refuses: the error says why, nothing is written, the VM answers as before
+    std::fs::write(d.join("zone.raw.nosave"), b"").unwrap();
+    let state = d.join("saved/state");
+    let e = p.save(&state).unwrap_err().to_string();
+    assert!(e.contains("the test refuses it"), "{e}");
+    assert!(!e.contains("paused"), "{e}");
+    assert!(!state.exists());
+    assert_eq!(ask(&zone, "boot-id").0, boot);
+    std::fs::remove_file(d.join("zone.raw.nosave")).unwrap();
+
+    // saved: vfkit exits by itself
+    p.save(&state).unwrap();
+    assert!(state.exists());
+    assert!(
+        wait_until(Duration::from_secs(10), || matches!(
+            p.try_wait(),
+            Ok(Some(_))
+        )),
+        "vfkit did not exit after the save"
+    );
+    drop(p);
+
+    // restored: the same boot, under the same identifier
+    zone.restore = Some(state.clone());
+    let mut p = vmm.start(&v, &zone, None, &log).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || zone.vsock.exists()));
+    assert_eq!(ask(&zone, "boot-id").0, boot);
+    p.kill().unwrap();
+    drop(p);
+
+    // a file that is not a save: vfkit exits with an error, as a refused restore does
+    std::fs::write(&state, b"garbage").unwrap();
+    let mut p = vmm.start(&v, &zone, None, &log).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || matches!(
+        p.try_wait(),
+        Ok(Some(c)) if c != 0
+    )));
+    drop(p);
     std::fs::remove_dir_all(&d).unwrap();
 }
