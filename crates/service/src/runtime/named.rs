@@ -37,7 +37,7 @@ const GW_STEP: Duration = Duration::from_secs(60);
 pub(super) struct Zones {
     list: Vec<Named>,
     /// Of the running gw VM; 0 while it does not run.
-    slots: u32,
+    pub(super) slots: u32,
 }
 
 impl Zones {
@@ -179,13 +179,22 @@ impl<H: Host> Service<H> {
     }
 
     /// The default zone VM keeps the image's wires (1 and 2). An image that waits for the host's
-    /// word (wire-id.sh) is told at once instead of after its wait; an older one has nothing to hear.
+    /// word (wire-id.sh) is told as soon as it answers, at every start, instead of after its
+    /// wait; an older one has nothing to hear. A reboot from inside waits the 60 s, then keeps them.
     pub(super) fn tell_default_wires(&self) {
         let cmd = format!(
             "test -x {GATE} || exit 0\n{}",
             tell_script(&wires_note_default())
         );
         let _ = self.host.exec(DEFAULT_VM, &cmd, Duration::from_secs(10));
+    }
+
+    /// The slots the gw VM is started with (vm.zones.max): what start_named may use until its
+    /// next start, whatever the host config says meanwhile.
+    pub(super) fn gw_slots(&self) -> Result<u32, String> {
+        self.host
+            .paths()
+            .map_or(Ok(crate::config::SLOTS_DEFAULT), sizes::slots)
     }
 
     /// Whether plain `up` has to start the default zone VM beside the gw VM and named ones that run:
@@ -224,7 +233,7 @@ impl<H: Host> Service<H> {
             };
         }
         let want = found.memory_mib.unwrap_or(sizes::NAMED_MEMORY);
-        self.admit(paths, name, want)?;
+        self.admit(name, want)?;
         let started_gw = !self.gw_runs();
         if started_gw {
             if self.default_runs() {
@@ -240,12 +249,36 @@ impl<H: Host> Service<H> {
             self.lock().named.slots = 0;
         }
         drop(release);
-        r
+        r?;
+        self.named_ready(name, intern(&found.id))
+    }
+
+    /// As plain `up`: returns when its containers can be used. One that cannot in time is said,
+    /// and the VM keeps running, so a person can look into it.
+    fn named_ready(&self, name: &str, id: &'static str) -> Result<(), ApiError> {
+        let not_ready = match self.host.exec(
+            id,
+            &sizes::ready_script(super::READY_LIMIT),
+            super::READY_TIMEOUT,
+        ) {
+            Ok((out, 0)) => sizes::not_ready(&out),
+            Ok((_, code)) => vec![format!("the containers were not asked: exit {code}")],
+            Err(e) => vec![format!("the containers were not asked: {e}")],
+        };
+        if not_ready.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError::Failed(format!(
+            "{name} runs, but not all of it can be used: {}",
+            not_ready.join("; ")
+        )))
     }
 
     /// A start that does not fit in memory beside what runs is refused with the numbers.
-    fn admit(&self, paths: &crate::config::Paths, name: &str, want: u64) -> Result<(), ApiError> {
-        let computer = crate::sys::computer(&paths.disks)
+    fn admit(&self, name: &str, want: u64) -> Result<(), ApiError> {
+        let memory = self
+            .host
+            .memory()
             .map_err(|e| ApiError::Failed(format!("this computer's size: {e}")))?;
         let running: Vec<(String, u64)> = {
             let g = self.lock();
@@ -256,7 +289,7 @@ impl<H: Host> Service<H> {
             r.extend(g.named.list.iter().map(|n| (n.name.clone(), n.memory_mib)));
             r
         };
-        sizes::admit(name, want, &running, computer.memory).map_err(ApiError::Busy)
+        sizes::admit(name, want, &running, memory).map_err(ApiError::Busy)
     }
 
     /// The gw VM alone, when no zone VM runs: nothing is left to tear down, so what a run before
@@ -269,10 +302,7 @@ impl<H: Host> Service<H> {
             .clean()
             .map_err(|e| format!("clearing the run directory: {e}"))?;
         let direct = self.host.prepare_boot(&spec)?;
-        let slots = self
-            .host
-            .paths()
-            .map_or(Ok(crate::config::SLOTS_DEFAULT), sizes::slots)?;
+        let slots = self.gw_slots()?;
         {
             let mut g = self.lock();
             let p = self.host.start_vm(&verified, &spec, direct)?;
@@ -669,7 +699,6 @@ impl<H: Host> Service<H> {
                 g.vms[1].proc = Some(p);
             }
             self.wait_ctl(Some(DEFAULT_VM))?;
-            self.tell_default_wires();
             if let Some(s) = sizes {
                 self.apply_sizes(s)?;
             }

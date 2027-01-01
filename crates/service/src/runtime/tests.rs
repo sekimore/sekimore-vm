@@ -299,6 +299,9 @@ impl Host for Fake {
     fn named_zones(&self) -> bool {
         self.w().named.on
     }
+    fn memory(&self) -> Result<u64, String> {
+        Ok(named_tests::MEMORY)
+    }
     fn start_slot_relay(
         &self,
         sw: &crate::config::SlotWire,

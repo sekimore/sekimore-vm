@@ -320,9 +320,10 @@ if [ -n "$TODO" ]; then
 fi
 for vm in $VMS; do [ -f "$DISKS/$vm/provisioned.ok" ] || die "provisioning failed; see the rows above"; done
 # the zone image, from which a named zone VM's disk is made at its first start (vms_run_rows): the
-# zone's disk as its provisioning left it, before an up changes it. Again when the recipe changed
+# zone's disk as its provisioning left it, before an up puts anything in it. So only right after
+# its provisioning; never from a disk that was used (its /work and sign-ins would be copied)
 _img=$DISKS/image/zone
-if [ "$(cat "$_img/recipe.txt" 2>/dev/null)" != "$(cat "$DISKS/zone/recipe.txt")" ] || [ ! -f "$_img/disk.raw" ]; then
+if has "$TODO" zone; then
   mkdir -p "$_img"
   rm -f "${_img:?}/disk.raw" "${_img:?}/recipe.txt"
   rm -rf "${_img:?}/boot"
@@ -331,6 +332,7 @@ if [ "$(cat "$_img/recipe.txt" 2>/dev/null)" != "$(cat "$DISKS/zone/recipe.txt")
   cp "$DISKS/zone/recipe.txt" "$_img/recipe.txt"
   row zone.image.placed INFO "the zone image for named zone VMs: $_img (a clone of the provisioned zone disk)"
 fi
+[ "$(cat "$_img/recipe.txt" 2>/dev/null)" = "$(cat "$DISKS/zone/recipe.txt")" ] || row zone.image.placed INFO "the zone image for named zone VMs is not this recipe's: --reprovision places it"
 [ "$IMAGES_ONLY" = 0 ] || finish 0
 
 # --- up ------------------------------------------------------------------------------------------

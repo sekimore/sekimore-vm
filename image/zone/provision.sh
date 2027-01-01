@@ -556,6 +556,8 @@ while :; do
   if read -r pid start 2>/dev/null < "/run/sekivm/ct-$w" && [ "$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20)" = "$start" ]; then
     /usr/local/lib/sekivm/confined.sh "$CT" "$pid" || exit 1
     if [ -n "$(nsenter -t "$pid" -n ip -o link show dev eth0 type tun 2>/dev/null)" ]; then
+      # again: wire-id.sh may have given the wire another MAC since this began
+      . "/etc/sekivm/wire-$w.env"
       exec nsenter -t "$pid" -n /usr/local/bin/sekivm-cable fwd -connect "vsock:2:$PORT" -dev eth0 -mac "$MAC" -mtu "$MTU" -state "/run/sekivm/fwd-$w.state"
     fi
   fi
@@ -570,6 +572,8 @@ cat > /etc/systemd/system/sekivm-fwd@.service.d/sekivm-zone.conf <<'EOF'
 [Unit]
 # retried until the container runs, without giving up
 StartLimitIntervalSec=0
+# with the MAC of this boot's wires
+After=sekivm-wire-id.service
 
 [Service]
 ExecStart=

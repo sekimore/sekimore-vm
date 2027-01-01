@@ -4,6 +4,9 @@ use super::*;
 use sekimore_vm_api::CreateVm;
 use sekimore_vm_sync::testdir::TestDir;
 
+/// The fake computer's memory in MiB: 32 GiB, whatever the one the tests run on has.
+pub(super) const MEMORY: u64 = 32 << 10;
+
 /// What the fake's gateway and named zone VMs do.
 #[derive(Default)]
 pub(super) struct NamedWorld {
@@ -150,6 +153,8 @@ fn the_first_named_one_starts_the_gw_vm_alone_then_its_wires_then_itself() {
         "{c:?}"
     );
     assert!(c.iter().any(|x| x == "with 4096M 2"), "{c:?}");
+    // it returns once its containers can be used
+    assert!(pos("gate z2") < pos("ready z2"), "{c:?}");
     // the default zone VM is not started for it
     assert!(
         !c.iter().any(|x| x == "start zone" || x == "relay a"),
@@ -286,7 +291,7 @@ fn a_start_that_does_not_fit_is_refused_with_the_numbers_and_nothing_stops() {
     h.create("big");
     h.svc.up_vm("a").unwrap();
     let p = h.f.1.as_ref().unwrap();
-    let memory = crate::sys::computer(&p.disks).unwrap().memory;
+    let memory = MEMORY;
     rusqlite::Connection::open(crate::vms::file(p))
         .unwrap()
         .execute(
@@ -332,9 +337,30 @@ fn plain_up_starts_the_default_one_beside_and_plain_down_stops_all() {
     );
     assert_eq!(h.f.calls().iter().filter(|x| *x == "start gw").count(), 1);
     assert_eq!(h.state("shop"), VmState::Running);
+    // the default zone VM is told its wires (the image's own) as soon as it answers
+    let c = h.f.calls();
+    let pos = |s: &str| {
+        c.iter()
+            .position(|x| x == s)
+            .unwrap_or_else(|| panic!("{s}: {c:?}"))
+    };
+    assert!(pos("exec zone true") < pos("gate zone"), "{c:?}");
     // down stops the default one only when named: plain down is everything
     h.svc.down().unwrap();
     assert!(h.f.proc("z2").lock().unwrap().exited.is_some());
     assert!(h.f.proc("relay-z2-b").lock().unwrap().exited.is_some());
     assert_eq!(h.state("shop"), VmState::Stopped);
+}
+
+#[test]
+fn one_whose_containers_cannot_be_used_is_said_and_keeps_running() {
+    let h = home(|w| w.ready = Some(Ok(("waits sandbox: not running\n".into(), 0))));
+    h.create("shop");
+    let e = h.svc.up_vm("shop").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m == "shop runs, but not all of it can be used: sandbox: not running"),
+        "{e:?}"
+    );
+    assert_eq!(h.state("shop"), VmState::Running);
+    assert!(h.gw_alive());
 }

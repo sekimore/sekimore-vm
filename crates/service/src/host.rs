@@ -69,6 +69,13 @@ pub trait Host: Send + Sync {
     fn named_zones(&self) -> bool {
         false
     }
+    /// This computer's memory in MiB, which a named zone VM's start is weighed against.
+    fn memory(&self) -> Result<u64, String> {
+        let p = self.paths().ok_or("no home folder")?;
+        crate::sys::computer(&p.disks)
+            .map(|c| c.memory)
+            .map_err(|e| e.to_string())
+    }
     /// The relay of a named zone VM's wire: the gw VM's slot port and the zone VM's `zone` own.
     fn start_slot_relay(&self, w: &SlotWire, zone: &str) -> Result<Box<dyn Relay>, String> {
         Err(format!("wire {} of {zone}: not supported", w.name))

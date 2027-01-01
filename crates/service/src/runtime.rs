@@ -422,6 +422,7 @@ impl<H: Host> Service<H> {
             let r = self.host.start_relay(w)?;
             self.lock().relays[i] = Some(r);
         }
+        let slots = self.gw_slots()?;
         {
             let mut g = self.lock();
             for i in 0..g.vms.len() {
@@ -431,9 +432,9 @@ impl<H: Host> Service<H> {
                 g.vms[i].proc = Some(p);
             }
             g.verified = Some(verified);
+            g.named.slots = slots;
         }
         self.wait_ctl(None)?;
-        self.tell_default_wires();
         if let Some(s) = sizes {
             self.apply_sizes(s)?;
         }
@@ -619,6 +620,10 @@ impl<H: Host> Service<H> {
                     let mut g = self.lock();
                     if let Some(vm) = g.vms.iter_mut().find(|v| v.name == name) {
                         vm.on(Event::CtlReady);
+                    }
+                    drop(g);
+                    if name == DEFAULT_VM {
+                        self.tell_default_wires();
                     }
                 }
             }
@@ -831,6 +836,7 @@ impl<H: Host> Service<H> {
             i
         };
         let spec = self.lock().vms[i].spec.clone();
+        let slots = self.gw_slots().map_err(|e| (false, e))?;
         // a VM whose next boot cannot be prepared is left running
         let direct = self.host.prepare_boot(&spec).map_err(|e| (false, e))?;
         let forced = self.stop_one(i).map_err(|e| (true, e))?;
@@ -857,6 +863,9 @@ impl<H: Host> Service<H> {
                 .start_vm(verified, &v.spec, direct)
                 .map_err(|e| (true, e))?;
             v.proc = Some(p);
+            if i == 0 {
+                g.named.slots = slots;
+            }
         }
         let name = self.lock().vms[i].name;
         self.wait_ctl(Some(name)).map_err(|e| (true, e))?;
