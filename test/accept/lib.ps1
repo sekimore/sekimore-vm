@@ -372,6 +372,7 @@ function Initialize-Kit {
 # are not touched (Issue #101). accept.ps1 and accept-gw.ps1
 function Vms-Rows {
   Svm @('destroy', 'accept-a', '--yes') | Out-Null # left by a run that stopped half-way
+  Svm @('destroy', 'accept-b', '--yes') | Out-Null
   $vmsLs = Svm @('ls', '--json')
   $vmsFirst = ''
   try { $v0 = @(($vmsLs.Out | ConvertFrom-Json).vms)[0]; $vmsFirst = "$($v0.name) $($v0.default) $($v0.state)" } catch { $vmsFirst = $vmsLs.Out }
@@ -384,6 +385,17 @@ function Vms-Rows {
   $vc4 = Svm @('create', 'Bad_Name')
   $vmsDetail = "create: exit $($vc1.Code) $($vc1.Out); listed: $vmsSeen; again: exit $($vc2.Code) $($vc2.Out); gw: exit $($vc3.Code); Bad_Name: exit $($vc4.Code)"
   Row 'vms.create' $(if ($vc1.Code -eq 0 -and $vmsSeen -eq 'stopped 4096 1 False' -and $vc2.Code -eq 1 -and $vc3.Code -eq 1 -and $vc4.Code -eq 1) { 'PASS' } else { 'FAIL' }) $vmsDetail
+  # rename: the name only; the same disk and sizes, and a taken or reserved name changes nothing
+  $vmsDisk0 = ''
+  try { $vmsDisk0 = (@(((Svm @('ls', '--json')).Out | ConvertFrom-Json).vms | Where-Object { $_.name -eq 'accept-a' }))[0].disk } catch { }
+  $vr1 = Svm @('rename', 'accept-a', 'accept-b')
+  $vmsSeen = ''
+  try { $vmsSeen = (@(((Svm @('ls', '--json')).Out | ConvertFrom-Json).vms | Where-Object { $_.name -like 'accept-*' }) | ForEach-Object { "$($_.name) $($_.disk) $($_.memory_mib)" }) -join '; ' } catch { }
+  $vr2 = Svm @('rename', 'accept-b', 'zone')
+  $vr3 = Svm @('rename', 'zone', 'accept-c')
+  $vr4 = Svm @('rename', 'accept-b', 'accept-a')
+  $vmsDetail = "rename: exit $($vr1.Code) $($vr1.Out); listed: $vmsSeen; to zone: exit $($vr2.Code); the default one: exit $($vr3.Code); back: exit $($vr4.Code)"
+  Row 'vms.rename' $(if ($vr1.Code -eq 0 -and $vmsDisk0 -and $vmsSeen -eq "accept-b $vmsDisk0 4096" -and $vr2.Code -eq 1 -and $vr3.Code -eq 1 -and $vr4.Code -eq 0) { 'PASS' } else { 'FAIL' }) $vmsDetail
   $vd1 = Svm @('destroy', 'accept-a')
   $vd2 = Svm @('destroy', 'accept-a', '--yes')
   $vmsGone = $false

@@ -20,6 +20,7 @@
 //! | POST | `/v1/zones/bundles` | takes [`Bundles`]; a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
 //! | GET | `/v1/vms` | [`ZoneVms`]: every zone VM, the default one first |
 //! | POST | `/v1/vms` | takes [`CreateVm`]; the new [`ZoneVm`]. 400: a name or size it cannot take; 409: the name is taken |
+//! | POST | `/v1/vms/{name}/rename` | takes [`RenameVm`]; the [`ZoneVm`] under its new name, with the same disk. 400: a name it cannot take; 404: no such zone VM; 409: the new name is taken, it runs, or it is the default one |
 //! | DELETE | `/v1/vms/{name}` | [`Destroyed`]. 404: no such zone VM; 409: it runs, or it is the default one; 500: something stays, named in the error, and the zone VM with it |
 //!
 //! An error answers with a 4xx or 5xx status and an [`ErrorBody`].
@@ -66,6 +67,15 @@ pub const PATH_CONFIG: &str = "/v1/config";
 pub fn vm_of(path: &str) -> Option<&str> {
     path.strip_prefix(PATH_VMS)?
         .strip_prefix('/')
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+}
+
+/// The zone VM of a `POST` on `/v1/vms/{name}/rename`; `None` for any other path. The name is not
+/// checked here.
+pub fn renamed_of(path: &str) -> Option<&str> {
+    path.strip_prefix(PATH_VMS)?
+        .strip_prefix('/')?
+        .strip_suffix("/rename")
         .filter(|n| !n.is_empty() && !n.contains('/'))
 }
 
@@ -495,6 +505,12 @@ pub struct CreateVm {
     pub disk_mib: Option<u64>,
 }
 
+/// Another name for a zone VM that does not run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameVm {
+    pub to: String,
+}
+
 /// A zone VM is gone, with its disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Destroyed {
@@ -643,6 +659,16 @@ mod tests {
     #[test]
     fn a_zone_vm_is_named_by_one_part_of_the_path() {
         assert_eq!(vm_of("/v1/vms/shop"), Some("shop"));
+        assert_eq!(renamed_of("/v1/vms/shop/rename"), Some("shop"));
+        for p in [
+            "/v1/vms/rename",
+            "/v1/vms//rename",
+            "/v1/vms/a/b/rename",
+            "/v1/vms/a/renamex",
+            "/v1/vms/a",
+        ] {
+            assert_eq!(renamed_of(p), None, "{p}");
+        }
         for p in [
             "/v1/vms",
             "/v1/vms/",

@@ -1,4 +1,4 @@
-//! Named zone VMs as a person sees them: `ls`, `create` and `destroy` of the real CLI, without a
+//! Named zone VMs as a person sees them: `ls`, `create`, `rename` and `destroy` of the real CLI, without a
 //! daemon and through the daemon's routes. None of them starts a VM.
 #![cfg(target_os = "linux")]
 
@@ -110,6 +110,9 @@ impl Api for Daemon {
     }
     fn destroy_vm(&self, name: &str) -> Result<Destroyed, VmsError> {
         vms::destroy(&self.paths, name)
+    }
+    fn rename_vm(&self, name: &str, to: &str) -> Result<ZoneVm, VmsError> {
+        vms::rename(&self.paths, name, to)
     }
 }
 
@@ -314,6 +317,80 @@ fn through_the_daemon_the_same_and_the_default_ones_state() {
     assert_eq!(h.names(), ["zone", "shop"]);
 }
 
+#[test]
+fn rename_keeps_the_disk_and_refuses_what_it_cannot_take() {
+    let h = Home::new();
+    h.ok(&["create", "shop", "--memory", "4G"]);
+    h.ok(&["create", "app"]);
+    let l: ZoneVms = serde_json::from_str(&h.ok(&["ls", "--json"])).unwrap();
+    let disk = PathBuf::from(&l.vms.iter().find(|v| v.name == "shop").unwrap().disk);
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(&disk, b"disk").unwrap();
+
+    assert_eq!(
+        h.ok(&["rename", "shop", "store"]),
+        "renamed shop to store\n"
+    );
+    assert_eq!(h.names(), ["zone", "app", "store"]);
+    let l: ZoneVms = serde_json::from_str(&h.ok(&["ls", "--json"])).unwrap();
+    let v = l.vms.iter().find(|v| v.name == "store").unwrap();
+    // the same disk, its sizes with it
+    assert_eq!(
+        (PathBuf::from(&v.disk), v.disk_made, v.memory_mib),
+        (disk.clone(), true, Some(4096))
+    );
+    assert_eq!(std::fs::read(&disk).unwrap(), b"disk");
+
+    for (args, said) in [
+        (
+            &["rename", "store", "app"][..],
+            "sekimore-vm: rename: app is there already: nothing changed\n",
+        ),
+        (&["rename", "store", "Bad_Name"], "a name is a-z 0-9 -"),
+        (
+            &["rename", "store", "zone"],
+            "zone: that name is the runtime's own",
+        ),
+        (
+            &["rename", "store", "gw"],
+            "gw: that name is the runtime's own",
+        ),
+        (&["rename", "nope", "x"], "nope: no zone VM of that name"),
+        (&["rename", "Nope", "x"], "no zone VM of that name"),
+        (
+            &["rename", "zone", "x"],
+            "zone is the default zone VM: this version does not rename it",
+        ),
+    ] {
+        let (code, out, err) = h.cli(args);
+        assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
+        assert!(err.contains(said), "{args:?}: {err}");
+    }
+    for args in [
+        &["rename"][..],
+        &["rename", "a"],
+        &["rename", "a", "b", "c"],
+        &["rename", "-a", "b"],
+    ] {
+        assert_eq!(h.cli(args).0, 2, "{args:?}");
+    }
+    assert_eq!(h.names(), ["zone", "app", "store"]);
+
+    // through the daemon the same
+    h.daemon(VmState::Running);
+    let v: ZoneVm = serde_json::from_str(&h.ok(&["rename", "store", "shop", "--json"])).unwrap();
+    assert_eq!((v.name.as_str(), PathBuf::from(&v.disk)), ("shop", disk));
+    let (code, _, err) = h.cli(&["rename", "shop", "app"]);
+    assert_eq!(
+        (code, err.as_str()),
+        (
+            1,
+            "sekimore-vm: rename: app is there already: nothing changed\n"
+        )
+    );
+    assert_eq!(h.names(), ["zone", "app", "shop"]);
+}
+
 /// A daemon from before named zone VMs: the routes are not there.
 #[test]
 fn an_older_daemon_is_named() {
@@ -328,7 +405,12 @@ fn an_older_daemon_is_named() {
             let _ = write_response(&mut c, 404, b.as_bytes());
         }
     });
-    for args in [&["ls"][..], &["create", "a"], &["destroy", "a", "--yes"]] {
+    for args in [
+        &["ls"][..],
+        &["create", "a"],
+        &["rename", "a", "b"],
+        &["destroy", "a", "--yes"],
+    ] {
         let (code, _, err) = h.cli(args);
         assert_eq!(code, 1, "{args:?}");
         assert!(

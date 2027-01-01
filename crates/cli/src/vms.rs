@@ -1,12 +1,13 @@
-//! `sekimore-vm ls`, `create` and `destroy`: the zone VMs and their names. Through the daemon when
-//! one runs, else with the same functions the daemon calls ([`sekimore_vm_service::vms`]).
+//! `sekimore-vm ls`, `create`, `rename` and `destroy`: the zone VMs and their names. Through the
+//! daemon when one runs, else with the same functions the daemon calls
+//! ([`sekimore_vm_service::vms`]).
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use sekimore_vm_api::{
-    CreateVm, Destroyed, ErrorBody, VmState, ZoneVm, ZoneVms, DEFAULT_VM, PATH_VMS,
+    CreateVm, Destroyed, ErrorBody, RenameVm, VmState, ZoneVm, ZoneVms, DEFAULT_VM, PATH_VMS,
 };
 use sekimore_vm_service::config::Paths;
 use sekimore_vm_service::sizes::{gib, parse_size};
@@ -16,6 +17,7 @@ use serde::de::DeserializeOwned;
 
 pub const USAGE: &str = "usage: sekimore-vm ls [--json]
        sekimore-vm create <name> [--memory <16G>] [--cpus <n>] [--disk <160G>] [--json]
+       sekimore-vm rename <name> <new name> [--json]
        sekimore-vm destroy <name> [--yes] [--json]";
 
 fn usage() -> ExitCode {
@@ -107,6 +109,33 @@ pub fn main(cmd: &str, paths: &Paths, args: &[String]) -> ExitCode {
                 }
                 Ok(v) => {
                     println!("created {}", v.name);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(cmd, e),
+            }
+        }
+        "rename" => {
+            let [old, new] = args[..] else {
+                return usage();
+            };
+            if old.starts_with('-') {
+                return usage();
+            }
+            // it goes into the request's path: only a name that can be one
+            if !vms::valid_name(old) {
+                return fail(cmd, format!("{old:?}: no zone VM of that name"));
+            }
+            let body = serde_json::to_vec(&RenameVm { to: new.clone() }).unwrap_or_default();
+            let path = format!("{PATH_VMS}/{old}/rename");
+            let r = ask::<ZoneVm>(paths, "POST", &path, &body)
+                .unwrap_or_else(|| local(vms::rename(paths, old, new)));
+            match r {
+                Ok(v) if json_out => {
+                    json(&v);
+                    ExitCode::SUCCESS
+                }
+                Ok(v) => {
+                    println!("renamed {old} to {}", v.name);
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(cmd, e),
