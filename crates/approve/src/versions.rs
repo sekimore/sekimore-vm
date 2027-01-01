@@ -40,8 +40,8 @@ pub struct Item {
     pub op: &'static str,
 }
 
-/// What a version allows in a zone: a domain entry (at 80 and 443, no port given), a `host:port`,
-/// or a host at a private address at one of its ports.
+/// What a version allows in a zone: a domain entry (at 80 and 443, no port given; a forge's
+/// `log_hosts` at 443), a `host:port`, or a host at a private address at one of its ports.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Rule {
     pub kind: &'static str,
@@ -50,6 +50,10 @@ pub struct Rule {
     pub port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<String>,
+    /// Of a domain entry, the entries of `trusted.remove` and of the ceiling that take names out
+    /// of it here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
 }
 
 /// Why what a version changes is not known.
@@ -89,7 +93,8 @@ pub struct Version {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown: Option<&'static str>,
     /// Only for the approved version: what it allows in the zone, with the person's settings of
-    /// now. Ordered by kind, host, port and range. None: its copy does not read.
+    /// now. Hosts at private addresses first, then `host:port`, then domains; each by host, port
+    /// and range. None: its copy does not read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<Rule>>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -328,7 +333,8 @@ fn one(ch: &Change, old: Option<&Project>, new: &Project, sides: &[Sides], out: 
             let Some((host, ports, range)) = target(entry) else {
                 return;
             };
-            let range = range.map(|r| r.0);
+            // as the rules list has it, whatever way it was written
+            let range = range.map(|(_, (net, len))| format!("{net}/{len}"));
             let of_zone = |z: &&Sides| z.trusted || !key.starts_with("trusted.");
             let zones: Vec<&Sides> = sides.iter().filter(of_zone).collect();
             let working: Vec<&&Sides> = zones.iter().filter(|z| works(entry, op, z)).collect();
@@ -365,14 +371,21 @@ pub fn rfc3339(unix: u64) -> String {
     )
 }
 
+/// A name of the pattern and one under it, which stand for all, as sekimore-gw judges it.
+fn names_of(p: &Pattern) -> Vec<String> {
+    let names = [p.base().to_string(), format!("?.{}", p.base())];
+    names.into_iter().filter(|n| p.matches(n)).collect()
+}
+
 /// What `p` allows in a zone with the settings `s`: the entries of `allow_domains` and of the
-/// `trusted` diffs that still open a name there after the removals and the ceiling (one taken out
-/// of a wildcard leaves the wildcard), the `log_hosts` of the forges it reaches at 443, and the
+/// `trusted` diffs that still open a name there after the removals and the ceiling, each with the
+/// entries that take names out of it; the `log_hosts` of the forges it reaches, at 443; and the
 /// `host:port` pairs and hosts at private addresses in effect.
-fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<BTreeSet<Rule>> {
+fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<Vec<Rule>> {
     let set = effective(p, s, project, trusted).ok()?;
     let mut out = BTreeSet::new();
     let mut entries: Vec<&str> = p.allow_domains.iter().map(String::as_str).collect();
+    let mut taken: Vec<&str> = s.ceiling.deny_domains.iter().map(String::as_str).collect();
     if trusted {
         let own = s.projects.get(project).map(|o| &o.trusted);
         for d in std::iter::once(&p.trusted).chain(own) {
@@ -380,20 +393,37 @@ fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<B
                 Added::Text(t) => Some(t.as_str()),
                 Added::Private(_) => None,
             }));
+            taken.extend(d.remove.iter().map(String::as_str));
         }
     }
-    for e in entries.into_iter().filter(|e| !e.contains(':')) {
-        let Ok(pat) = Pattern::parse(e) else { continue };
-        let names = [pat.base().to_string(), format!("?.{}", pat.base())];
-        let mut names = names.iter().filter(|n| pat.matches(n));
-        if names.any(|n| set.allows_public_name(n)) {
-            out.insert(Rule {
-                kind: "domain",
-                host: pat.to_string(),
-                port: None,
-                range: None,
-            });
+    let domains = |v: Vec<&str>| -> Vec<Pattern> {
+        let v = v.into_iter().filter(|e| !e.contains(':'));
+        v.filter_map(|e| Pattern::parse(e).ok()).collect()
+    };
+    let taken = domains(taken);
+    for pat in domains(entries) {
+        if !names_of(&pat).iter().any(|n| set.allows_public_name(n)) {
+            continue;
         }
+        let mut except: Vec<String> = taken
+            .iter()
+            .filter(|t| {
+                let names = names_of(t);
+                names
+                    .iter()
+                    .any(|n| pat.matches(n) && !set.allows_public_name(n))
+            })
+            .map(ToString::to_string)
+            .collect();
+        except.sort();
+        except.dedup();
+        out.insert(Rule {
+            kind: "domain",
+            host: pat.to_string(),
+            port: None,
+            range: None,
+            except,
+        });
     }
     for f in forges_of(p, &set).ok()? {
         for pat in f.log_hosts.patterns() {
@@ -402,6 +432,7 @@ fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<B
                 host: pat.to_string(),
                 port: Some(443),
                 range: None,
+                except: Vec::new(),
             });
         }
     }
@@ -411,6 +442,7 @@ fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<B
             host: host.clone(),
             port: Some(*port),
             range: None,
+            except: Vec::new(),
         });
     }
     for e in set.private() {
@@ -421,9 +453,17 @@ fn rules_of(p: &Project, s: &Settings, project: &str, trusted: bool) -> Option<B
                 host: e.host().into(),
                 port: Some(*port),
                 range: Some(format!("{net}/{len}")),
+                except: Vec::new(),
             });
         }
     }
+    let rank = |r: &Rule| match r.kind {
+        "private" => 0,
+        "tcp" => 1,
+        _ => 2,
+    };
+    let mut out: Vec<Rule> = out.into_iter().collect();
+    out.sort_by_key(rank);
     Some(out)
 }
 
@@ -548,7 +588,7 @@ pub fn of_zones(
                 .ok()
                 .and_then(|p| rules_of(p, c.settings, &a.project, *trusted));
             if let Some(r) = rules {
-                let (r, left_out) = capped(&r.into_iter().collect::<Vec<_>>(), RULES_MAX);
+                let (r, left_out) = capped(&r, RULES_MAX);
                 approved.rules = Some(r);
                 approved.rules_left_out = left_out;
             }

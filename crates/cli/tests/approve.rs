@@ -2010,6 +2010,13 @@ fn the_first_approval_opens_all_it_has_and_the_history_says_so() {
     assert_eq!(code, 2);
     let (code, _, _) = h.run(&["approve", "--history", "shop", "--withdraw"]);
     assert_eq!(code, 2);
+    // withdrawn: still told, and not as approved
+    let (code, out, err) = h.run(&["approve", "--withdraw"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let out = history(&h);
+    let first = format!("last     {id} {at}\n  + pypi.org 80 sandbox\n");
+    assert!(out.starts_with(&first), "{out}");
+    assert!(!out.contains("approved"), "{out}");
 }
 
 #[test]
@@ -2164,34 +2171,32 @@ fn the_changes_of_a_version_have_a_cap_and_a_count_of_the_rest() {
 #[test]
 fn the_approved_version_lists_what_each_zone_allows_after_the_ceiling() {
     let h = Host::new("rules-list");
-    let config = "name: shop\nallow_domains: [pypi.org, gist.example, .x.example]\nallow_tcp: [\"git.example:22\"]\nallow_private:\n  - { host: db.example, range: 10.20.0.0/16, ports: [22, 443] }\ntrusted:\n  add: [deploy.example]\n  remove: [pypi.org]\n";
+    let config = "name: shop\nallow_domains: [pypi.org, gist.example, .x.example, github.com, api.github.com]\nallow_tcp: [\"git.example:22\"]\nallow_private:\n  - { host: db.example, range: 10.20.0.0/16, ports: [22, 443] }\nforges: [{host: github.com, log_hosts: [.logs.example], repos: [{name: o/r}]}]\ntrusted:\n  add: [deploy.example]\n  remove: [pypi.org, a.x.example]\n";
     std::fs::write(h.file(), config).unwrap();
-    h.settings("[ceiling]\ndeny_domains = [\"gist.example\"]\n");
+    h.settings("[ceiling]\ndeny_domains = [\"gist.example\", \"b.x.example\"]\n");
     h.approve();
     let (v, _) = versions(&h);
     let domain = |host: &str| json!({"kind": "domain", "host": host});
     let db = |port: u16| json!({"kind": "private", "host": "db.example", "port": port, "range": "10.20.0.0/16"});
     let git = json!({"kind": "tcp", "host": "git.example", "port": 22});
-    assert_eq!(
-        v[0]["approved"]["rules"],
-        json!([
-            domain(".x.example"),
-            domain("pypi.org"),
-            db(22),
-            db(443),
-            git
-        ])
-    );
-    assert_eq!(
-        v[1]["approved"]["rules"],
-        json!([
-            domain(".x.example"),
-            domain("deploy.example"),
-            db(22),
-            db(443),
-            git
-        ])
-    );
+    // a wildcard says which names are taken out of it, here
+    let x = |except: &[&str]| json!({"kind": "domain", "host": ".x.example", "except": except});
+    let logs = json!({"kind": "domain", "host": ".logs.example", "port": 443});
+    let gh = [domain("api.github.com"), domain("github.com")];
+    let mut sandbox = vec![
+        db(22),
+        db(443),
+        git.clone(),
+        logs.clone(),
+        x(&["b.x.example"]),
+    ];
+    sandbox.extend(gh.clone());
+    sandbox.push(domain("pypi.org"));
+    assert_eq!(v[0]["approved"]["rules"], json!(sandbox));
+    let mut trusted = vec![db(22), db(443), git, logs];
+    trusted.push(x(&["a.x.example", "b.x.example"]));
+    trusted.extend([gh[0].clone(), domain("deploy.example"), gh[1].clone()]);
+    assert_eq!(v[1]["approved"]["rules"], json!(trusted));
     assert!(v[0]["approved"].get("rules_left_out").is_none());
 
     // the cap

@@ -889,13 +889,15 @@ fn render_versions(out: &mut String, z: &ZoneVersions) {
 /// `approve --history`: what each approved version of `project` opened and closed against the one
 /// approved before it, newest first, and what waits. From the approval store and the project's
 /// file only. A project that is not the one approved now is read from the history, without a
-/// waiting version.
+/// waiting version; its last version is not called approved, and its copies are read without the
+/// keys named at their approval (only `current.json` has those).
 fn history(paths: &Paths, project: &str) -> Result<bool, String> {
     if !valid_project(project) {
         return Err("a project's name is a-z 0-9 -".into());
     }
     let store = Store::new(paths.approvals.clone());
     let now = current(&store)?.filter(|a| a.project == project);
+    let word = if now.is_some() { "approved" } else { "last" };
     let a = match now {
         Some(a) => a,
         None => {
@@ -933,7 +935,10 @@ fn history(paths: &Paths, project: &str) -> Result<bool, String> {
     };
     print!(
         "{}",
-        render_history(&versions::of_zones(&store, &a, waiting.as_deref(), &c))
+        render_history(
+            &versions::of_zones(&store, &a, waiting.as_deref(), &c),
+            word
+        )
     );
     Ok(true)
 }
@@ -953,7 +958,8 @@ fn unknown_text(why: &str) -> &'static str {
 
 /// One line for each version, newest first, and under it one for each host and port it opens
 /// (`+`) or closes (`-`), zone by zone.
-fn render_history(zs: &[ZoneVersions]) -> String {
+/// `last`: the word for the newest approved version.
+fn render_history(zs: &[ZoneVersions], last: &'static str) -> String {
     let mut out = String::new();
     let Some(first) = zs.first() else {
         return out;
@@ -1004,7 +1010,7 @@ fn render_history(zs: &[ZoneVersions]) -> String {
                 .collect(),
         })
     };
-    all.extend(version("approved", None));
+    all.extend(version(last, None));
     all.extend((0..first.earlier.len()).filter_map(|i| version("earlier", Some(i))));
     for e in &all {
         let at = e.at.map_or(String::new(), |t| format!(" {t}"));
