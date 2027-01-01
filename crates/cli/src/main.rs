@@ -195,7 +195,9 @@ fn main() -> ExitCode {
                     return fail(cmd, "no home folder: set SEKIMORE_VM_HOME");
                 };
                 if cmd == "up" {
-                    if let Err(e) = fetch::before_up(&paths, false) {
+                    if let Err(e) =
+                        fetch::before_up(&paths, sekimore_vm_service::images::Need::Named, false)
+                    {
                         return fail(cmd, e);
                     }
                 }
@@ -512,7 +514,7 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
         Ok(Some(_)) => {}
     }
     // the pinned images, when a disk is missing (Issue #240)
-    if let Err(e) = fetch::before_up(paths, o.verbose) {
+    if let Err(e) = fetch::before_up(paths, sekimore_vm_service::images::Need::Up, o.verbose) {
         return fail("up", e);
     }
     if !daemon::running(paths) {

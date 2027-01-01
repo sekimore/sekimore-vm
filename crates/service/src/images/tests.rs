@@ -33,10 +33,7 @@ fn go(
             Event::Kept(d) => format!("kept {}", d.display()),
         })
     };
-    let r = fetch(paths, p, t, proxy, false, &mut on).and_then(|d| place(paths, t, &d, &mut on));
-    if r.is_ok() {
-        sweep(paths, p);
-    }
+    let r = fetch_and_place(paths, p, t, proxy, false, &mut on);
     (r, ev)
 }
 
@@ -261,6 +258,25 @@ fn a_file_that_decompresses_to_other_bytes_is_refused() {
     assert!(!p.disks.join("gw/disk.raw.new").exists());
 }
 
+#[test]
+fn a_file_longer_than_pinned_leaves_nothing_half_written() {
+    let d = TestDir::new();
+    let p = paths(&d);
+    let i = mock::images();
+    let s = i.serve(Opts::default());
+    let (pin, mut t) = pin_of(&i, &s.url);
+    let f = t
+        .files
+        .iter_mut()
+        .find(|f| f.title == "gw/disk.raw.zst")
+        .unwrap();
+    f.raw_size = 2 << 20;
+    let e = go(&p, &pin, &t, None).0.unwrap_err();
+    assert!(e.contains("gw/disk.raw: longer than its"), "{e}");
+    assert!(!p.disks.join("gw/disk.raw.new").exists());
+    assert!(!p.disks.join("gw/disk.raw").exists());
+}
+
 fn t_sha(b: &[u8]) -> String {
     hex(&Sha256::digest(b))
 }
@@ -322,6 +338,20 @@ fn through_a_proxy_with_a_password() {
 }
 
 #[test]
+fn up_and_a_named_zone_need_their_own_disks() {
+    let d = TestDir::new();
+    let p = paths(&d);
+    assert!(missing(&p, Need::Up) && missing(&p, Need::Named));
+    for dir in [p.disks.join("gw"), p.disks.join("zone")] {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("disk.raw"), b"").unwrap();
+    }
+    // disks built here: `up` has what it needs, though the zone image is not there
+    assert!(!missing(&p, Need::Up));
+    assert!(missing(&p, Need::Named));
+}
+
+#[test]
 fn too_little_room_is_said_before_anything_is_fetched() {
     let d = TestDir::new();
     let p = paths(&d);
@@ -336,8 +366,27 @@ fn too_little_room_is_said_before_anything_is_fetched() {
         .unwrap();
     f.data_size = 200 << 40;
     let e = go(&p, &pin, &t, None).0.unwrap_err();
-    assert!(e.contains("MiB free, the disks need"), "{e}");
+    assert!(e.contains("MiB free, the images need"), "{e}");
     assert!(!p.disks.join("gw/disk.raw").exists());
+    let log = s.log.lock().unwrap().clone();
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("/blobs/") || l.contains("/blob/")),
+        "no blob was asked for: {log:?}"
+    );
+
+    // the disks elsewhere: said for them, still before any blob
+    let elsewhere = TestDir::new();
+    let mut q = paths(&d);
+    q.disks = elsewhere.join("disks");
+    let e = go(&q, &pin, &t, None).0.unwrap_err();
+    assert!(e.contains("MiB free, the disks need"), "{e}");
+    let log = s.log.lock().unwrap().clone();
+    assert!(
+        !log.iter()
+            .any(|l| l.contains("/blobs/") || l.contains("/blob/")),
+        "no blob was asked for: {log:?}"
+    );
 }
 
 #[test]
@@ -384,4 +433,26 @@ fn pins_that_are_refused() {
     }
     let empty = r#"{"registry":"ghcr.io","repository":"sekimore/vm-images","version":"","made_from":"","targets":[]}"#;
     assert!(pin::parse(empty).unwrap().targets.is_empty());
+}
+
+/// A frame made by the reference zstd (libzstd through Python 3.14's `compression.zstd`, level 10,
+/// with the content checksum and size, as the build's `zstd -10`), not by ruzstd's own encoder.
+#[test]
+fn a_frame_of_the_reference_zstd_is_read() {
+    let d = TestDir::new();
+    let src =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/images/testdata/python-zstd-10.raw.zst");
+    let f = File {
+        title: "gw/disk.raw.zst".into(),
+        media_type: "application/vnd.sekimore.vm-image.disk.v1+zstd".into(),
+        blob: "sha256:51e46fd71c77f7b4e05041f1403d48b40d9c4c9f80705cabecf60a88be63c141".into(),
+        size: 17732,
+        compression: Some("zstd".into()),
+        sha256: "767acff7db87b63169c32892985cc25ddfef92608abfc58b940557ed27b24cf7".into(),
+        raw_size: 3162112,
+        data_size: 3 << 20,
+    };
+    let to = d.join("disk.raw");
+    unpack(&src, &f, &to).unwrap();
+    assert_eq!(fs::metadata(&to).unwrap().len(), 3162112);
 }

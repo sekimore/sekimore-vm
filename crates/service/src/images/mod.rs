@@ -95,11 +95,33 @@ fn places(paths: &Paths) -> [Place; 3] {
     ]
 }
 
-/// Whether a disk the pinned images would place is missing.
-pub fn missing(paths: &Paths) -> bool {
+/// What a command needs of the images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// `up`: the gw VM's and the default zone VM's disks
+    Up,
+    /// `up <name>`: the zone image that a named zone VM's disk is copied from
+    Named,
+}
+
+/// Whether a disk that `need` wants is missing.
+pub fn missing(paths: &Paths, need: Need) -> bool {
+    let [gw, zone, image] = places(paths);
+    let want = match need {
+        Need::Up => vec![gw, zone],
+        Need::Named => vec![image],
+    };
+    want.iter().any(|p| !p.dir.join("disk.raw").is_file())
+}
+
+/// What the missing disks take, written sparse.
+fn place_need(paths: &Paths, t: &Target) -> u64 {
     places(paths)
         .iter()
-        .any(|p| !p.dir.join("disk.raw").is_file())
+        .filter(|p| !p.dir.join("disk.raw").is_file())
+        .flat_map(|p| t.files.iter().filter(|f| f.path().starts_with(p.from)))
+        .map(|f| f.data_size)
+        .sum()
 }
 
 fn cache(paths: &Paths) -> PathBuf {
@@ -197,6 +219,8 @@ fn fetch(
     t: &Target,
     proxy: Option<&ProxyConf>,
     verbose: bool,
+    // what the disks will take when they are on the same file system
+    also: u64,
     on: &mut dyn FnMut(Event),
 ) -> Result<PathBuf, String> {
     if let Some(d) = done_dir(paths, t) {
@@ -229,12 +253,12 @@ fn fetch(
         todo.push(f);
     }
     let room = free(&root)?;
-    if need + SPARE > room {
+    if need + also + SPARE > room {
         return Err(format!(
             "{}: {} MiB free, the images need {} MiB more",
             root.display(),
             mib(room),
-            mib(need + SPARE)
+            mib(need + also + SPARE)
         ));
     }
     if !todo.is_empty() {
@@ -291,7 +315,16 @@ fn sweep(paths: &Paths, pin: &Pin) {
 }
 
 /// Decompresses `src` (the blob of `f`) to `to`, sparse, and checks the file's sha256 and size.
+/// On an error nothing is left at `to`: a disk half written would hold gigabytes.
 fn unpack(src: &Path, f: &File, to: &Path) -> Result<(), String> {
+    let r = unpack_to(src, f, to);
+    if r.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    r
+}
+
+fn unpack_to(src: &Path, f: &File, to: &Path) -> Result<(), String> {
     let input = fs::File::open(src).map_err(at(src))?;
     let mut r: Box<dyn Read> = match f.compression.as_deref() {
         Some("zstd") => Box::new(
@@ -341,7 +374,6 @@ fn unpack(src: &Path, f: &File, to: &Path) -> Result<(), String> {
     out.sync_all().map_err(at(to))?;
     let got = hex(&h.finalize());
     if total != f.raw_size || got != f.sha256 {
-        let _ = fs::remove_file(to);
         return Err(format!(
             "{}: after decompression sha256 {got} and {total} bytes, not the pinned {} and {}",
             f.path(),
@@ -434,6 +466,37 @@ fn place(
     Ok(todo.len())
 }
 
+/// The free space first, for the blobs and the disks, then the fetch, the placing and the sweep.
+fn fetch_and_place(
+    paths: &Paths,
+    pin: &Pin,
+    t: &Target,
+    proxy: Option<&ProxyConf>,
+    verbose: bool,
+    on: &mut dyn FnMut(Event),
+) -> Result<usize, String> {
+    let disks = place_need(paths, t);
+    // the default layout has the disks below the home: one file system, counted together
+    let together = paths.disks.starts_with(&paths.home);
+    if !together && disks > 0 {
+        fs::create_dir_all(&paths.disks).map_err(at(&paths.disks))?;
+        let room = free(&paths.disks)?;
+        if disks + SPARE > room {
+            return Err(format!(
+                "{}: {} MiB free, the disks need {} MiB",
+                paths.disks.display(),
+                mib(room),
+                mib(disks + SPARE)
+            ));
+        }
+    }
+    let also = if together { disks } else { 0 };
+    let dir = fetch(paths, pin, t, proxy, verbose, also, on)?;
+    let placed = place(paths, t, &dir, on)?;
+    sweep(paths, pin);
+    Ok(placed)
+}
+
 /// The lock of the cache: one fetch at a time.
 fn lock(paths: &Paths) -> Result<fs::File, String> {
     let root = cache(paths);
@@ -469,9 +532,7 @@ pub fn run(
         Some(p) => Some(p.for_host()?),
         None => None,
     };
-    let dir = fetch(paths, &pin, &t, proxy.as_ref(), verbose, on)?;
-    let placed = place(paths, &t, &dir, on)?;
-    sweep(paths, &pin);
+    let placed = fetch_and_place(paths, &pin, &t, proxy.as_ref(), verbose, on)?;
     Ok(Some(Done {
         version: pin.version.clone(),
         target: t.target.clone(),

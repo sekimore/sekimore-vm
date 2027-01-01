@@ -70,8 +70,8 @@ pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
 }
 
 /// For `up`: when the pin has images for this computer and a disk is missing, fetch first.
-pub fn before_up(paths: &Paths, verbose: bool) -> Result<(), String> {
-    if !images::missing(paths) || images::pinned()?.is_none() {
+pub fn before_up(paths: &Paths, need: images::Need, verbose: bool) -> Result<(), String> {
+    if !images::missing(paths, need) || images::pinned()?.is_none() {
         return Ok(());
     }
     if let Some(d) = run(paths, verbose)? {
