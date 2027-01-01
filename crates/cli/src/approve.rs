@@ -600,10 +600,6 @@ fn trusted_back(paths: &Paths) -> Result<String, String> {
         Ok((0, said)) => Ok(format!(
             "trusted: {said}. It is taken at the next sekimore-vm down and up"
         )),
-        // a zone VM from before --image
-        Ok((2, _)) => Err(not_back(
-            "the zone VM's image is too old for this: build it again",
-        )),
         Ok((c, _)) => Err(not_back(&format!("exit {c}; the next up does it"))),
         Err(e) => Err(not_back(&format!("{e}; the next up does it"))),
     }
@@ -632,8 +628,6 @@ pub fn trusted_start(paths: &Paths) -> Option<Result<String, String>> {
     match ask_zone(paths, &req) {
         Ok((0, said)) if said.is_empty() => None,
         Ok((0, said)) => Some(Ok(format!("trusted: {said}"))),
-        // a zone VM from before it, which never held a built trusted
-        Ok((2, _)) => None,
         Ok((c, said)) => Some(Err(format!("trusted is not started (exit {c}): {said}"))),
         Err(e) => Some(Err(format!("trusted is not started: {e}"))),
     }
@@ -961,11 +955,10 @@ fn gateway_side(paths: &Paths, store: &Store, a: Option<&Approval>, r: &mut Rule
     r.way = way(paths).ok();
 }
 
-/// What the gateway says of the way out. One that knows no upstream proxy has none.
+/// What the gateway says of the way out.
 pub fn way(paths: &Paths) -> Result<Value, String> {
     match Rest(paths).call("GET", "/v1/upstream-proxy", None)? {
         (200, v) => Ok(v),
-        (404, _) => Ok(serde_json::json!({"state": "none"})),
         (code, _) => Err(format!("the gateway answered {code}")),
     }
 }

@@ -193,8 +193,8 @@ impl Secrets {
             .map_err(|e| e.to_string())?;
         match a.code {
             200 => Ok(ProxyTold { taken: true }),
-            // it goes out as it always did, or as its own file says
-            404 | 409 if !there => Ok(ProxyTold { taken: true }),
+            // it goes out as its own file says
+            409 if !there => Ok(ProxyTold { taken: true }),
             409 => Ok(ProxyTold { taken: false }),
             _ => Err(refused(&a)),
         }

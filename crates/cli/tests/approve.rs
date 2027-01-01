@@ -526,15 +526,16 @@ fn rules_for_a_forge_are_put_together_and_all_are_there_on_request() {
 }
 
 #[test]
-fn a_gateway_that_cannot_put_them_together_is_too_old() {
+fn a_gateway_that_refuses_the_form_is_said_as_it_says_it() {
     let h = Host::new("oldgw");
     h.world.lock().unwrap().old_gateway = true;
     let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
     assert_eq!(code, 1, "{out}{err}");
     assert!(
-        err.contains("too old for this sekimore-vm: build the gw image again"),
+        err.contains("check: body: unknown field `forges_together`"),
         "{err}"
     );
+    assert!(!err.contains("too old"), "{err}");
 }
 
 #[test]

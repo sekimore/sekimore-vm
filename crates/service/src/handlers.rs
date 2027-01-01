@@ -105,12 +105,8 @@ fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u1
     })
 }
 
-/// Without a body, as an older program asks: for all.
 fn waits(body: &[u8], f: impl FnOnce(Wait) -> Status) -> (u16, Vec<u8>) {
-    match body {
-        b"" => answer(Ok(f(Wait::default()))),
-        b => with_body(b, |w| Ok(f(w))),
-    }
+    with_body(body, |w| Ok(f(w)))
 }
 
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
@@ -328,8 +324,8 @@ mod tests {
         for (method, path, body, code, does) in [
             ("GET", PATH_STATUS, "", 200, "status"),
             ("POST", PATH_UP, "", 200, "up"),
-            ("POST", PATH_READY, "", 200, "ready"),
-            ("POST", PATH_WIRES, "", 200, "wires"),
+            ("POST", PATH_READY, "{}", 200, "ready"),
+            ("POST", PATH_WIRES, "{}", 200, "wires"),
             ("POST", PATH_DOWN, "", 200, "down"),
             ("POST", PATH_RESTART_GW, "", 200, "restart"),
             ("POST", PATH_FOLDERS, "", 200, "folders"),
@@ -373,11 +369,14 @@ mod tests {
             (PATH_WIRES, "wires", "wires, closed"),
         ] {
             let a = api(Ok(()));
-            for b in ["", "{}", r#"{"closed":false}"#, r#"{"closed":true}"#] {
+            for b in ["{}", r#"{"closed":false}"#, r#"{"closed":true}"#] {
                 assert_eq!(route(&a, "POST", path, b.as_bytes()).0, 200);
             }
-            assert_eq!(route(&a, "POST", path, b"closed").0, 400);
-            assert_eq!(*a.calls.lock().unwrap(), [all, all, all, closed]);
+            // a body is asked for: every client of now sends one
+            for b in ["", "closed"] {
+                assert_eq!(route(&a, "POST", path, b.as_bytes()).0, 400, "{b:?}");
+            }
+            assert_eq!(*a.calls.lock().unwrap(), [all, all, closed]);
         }
     }
 

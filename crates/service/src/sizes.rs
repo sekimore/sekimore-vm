@@ -316,7 +316,8 @@ fn compute(v: &Vm, c: &Computer, have: &Have) -> Result<ZoneSizes, String> {
                 return first(key);
             }
         }
-        let known = have.asked.is_some() || parts.iter().all(|p| p.2 > 0);
+        // parts are read only from a record that says what was asked
+        let known = have.asked.is_some();
         if !known && given.is_some_and(|d| d > have.disk) {
             return first("vm.disk");
         }
@@ -1012,20 +1013,6 @@ mod tests {
                 assert!(e.contains("run up once: it asks the VM"), "{e}");
             }
         }
-        // a record without what was asked: the parts it has, also when they are uneven
-        let early = Have {
-            disk: 160 * GIB,
-            work: 100 * GIB,
-            sandbox: 12 * GIB,
-            trusted: 4 * GIB,
-            ..Default::default()
-        };
-        assert_eq!(of("", &early), [160, 100, 12, 4]);
-        // sandbox alone makes the whole disk larger
-        assert_eq!(
-            of("[vm.sandbox]\ndisk = \"60G\"\n", &early),
-            [174, 100, 60, 4]
-        );
     }
 
     #[test]
