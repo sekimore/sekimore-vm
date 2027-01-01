@@ -19,6 +19,8 @@ python3 image/build/sources.py out/licences.tsv third_party/sekimore-gw/pin.json
 | `files.py` | sha256, size and sparse size of each file; `licences.tsv` |
 | `sources.py` | the corresponding source: the Debian source package of each version in `licences.tsv` (every `.dsc` checked against snapshot.debian.org's index), the Go modules of Compose and buildx (`go-modules.tsv`, checked against the h1 sums in the programs) with their licence texts, and the sekimore-gw tarball |
 
+`python3 image/build/test_build.py`: the parts that run without a VM or the network (the Go module list, module paths, the h1 sum).
+
 The gw image gets the `gateway.yml` of `sekimore-vm gw-config` with no names allowed (the kit
 builds its own with test names): until a project's rules are approved (`sekimore-vm approve`),
 the zones reach nothing.

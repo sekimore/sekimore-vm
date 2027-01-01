@@ -67,20 +67,30 @@ def licences():
 
 
 def gomods(program):
-    rows = []
+    """Every module must end with an h1 sum: its own, or that of the module it is replaced by. A
+    module without one (a program built from vendor/ or a folder) stops it: its source could not be
+    checked."""
+    rows, waiting = [], None
     for line in sys.stdin:
         f = line.strip().split("\t")
+        if waiting and f[0] != "=>":
+            sys.exit("files.py: %s: %s %s has no sum and is not replaced by a module that has one (built from vendor/?)" % (program, *waiting))
+        waiting = None
         if f[0] == "mod" and len(f) == 4:
             rows.append(f[1:])
         elif f[0] == "dep" and len(f) == 4:
             rows.append(f[1:])
-        elif f[0] == "=>":
-            # the module a `dep` line without a sum is replaced by
-            if len(f) != 4:
-                sys.exit("files.py: %s: a module replaced by a folder: %r" % (program, line))
-            rows.append(f[1:])
-        elif f[0] == "dep" and len(f) != 3:
+        elif f[0] == "dep" and len(f) == 3:
+            # its sum is on the `=>` line that must follow
+            waiting = f[1:]
+        elif f[0] == "dep":
             sys.exit("files.py: %s: not a dep line: %r" % (program, line))
+        elif f[0] == "=>":
+            if len(f) != 4:
+                sys.exit("files.py: %s: a module replaced by a folder or without a sum: %r" % (program, line))
+            rows.append(f[1:])
+    if waiting:
+        sys.exit("files.py: %s: %s %s has no sum and is not replaced by a module that has one (built from vendor/?)" % (program, *waiting))
     if not rows:
         sys.exit("files.py: %s: no modules (not a Go program?)" % program)
     for r in rows:

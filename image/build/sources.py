@@ -135,6 +135,16 @@ def h1(z):
     return "h1:" + base64.b64encode(hashlib.sha256("".join(lines).encode()).digest()).decode()
 
 
+def module_path(mod):
+    """A module path as Go allows it (golang.org/x/mod/module.CheckPath, the part that matters
+    here): a domain with a dot first, segments of letters, digits and -._~, none empty, . or ..,
+    none starting or ending with a dot. It becomes a path under the out folder."""
+    segs = mod.split("/")
+    if not re.fullmatch(r"[a-z0-9.-]+", segs[0]) or "." not in segs[0] or segs[0].startswith(("-", ".")):
+        return False
+    return all(re.fullmatch(r"[A-Za-z0-9_~.-]+", s) and not s.startswith(".") and not s.endswith(".") for s in segs)
+
+
 def go_modules(tsv):
     """(module, version, h1) of go-modules.tsv: binary, module, version, sum."""
     want = set()
@@ -144,7 +154,7 @@ def go_modules(tsv):
             if len(r) != 4:
                 sys.exit("sources.py: %s: not a row: %r" % (tsv, line))
             _, mod, ver, s = r
-            if not re.fullmatch(r"[A-Za-z0-9.~/_+-]+", mod) or not re.fullmatch(r"v[0-9A-Za-z.+-]+", ver) or not s.startswith("h1:"):
+            if not module_path(mod) or not re.fullmatch(r"v[0-9A-Za-z.+-]+", ver) or not re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=", s):
                 sys.exit("sources.py: %s: %r: not a module, version and h1 sum" % (tsv, line))
             want.add((mod, ver, s))
     return want
