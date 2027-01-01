@@ -95,8 +95,9 @@ fn fetches_with_a_token_follows_the_redirect_without_it_and_places_everything() 
         cdn.iter().all(|l| l.contains("auth=false range=-")),
         "{log:?}"
     );
-    // the disk is sparse where it is zeros (where the file system can say)
-    #[cfg(unix)]
+    // the disk is sparse where it is zeros. Linux only: on the macOS runner a 4 MiB file with holes
+    // of 3.6 MiB showed all 4 allocated; APFS on a real disk is a real-machine check
+    #[cfg(target_os = "linux")]
     {
         let a = crate::sys::allocated_mib(&p.disks.join("zone/disk.raw")).unwrap();
         assert!(a < 4, "{a} MiB allocated of 4");
@@ -145,7 +146,10 @@ fn a_missing_disk_alone_is_placed_and_the_others_stay() {
     assert_eq!(fs::read(p.disks.join("zone/sizes.json")).unwrap(), b"{}");
     assert!(fs::read(p.disks.join("image/zone/disk.raw")).unwrap() == file(&i, "zone/disk.raw"));
     assert!(
-        ev.contains(&format!("kept {}", p.disks.join("zone/disk.raw").display())),
+        ev.contains(&format!(
+            "kept {}",
+            p.disks.join("zone").join("disk.raw").display()
+        )),
         "{ev:?}"
     );
 }
