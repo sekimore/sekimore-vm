@@ -29,6 +29,8 @@
 //!   bin/                 Windows: openvmm.exe and MSVM.fd unless named by SEKIMORE_VM_OPENVMM
 //!                        and SEKIMORE_VM_FIRMWARE. macOS: vfkit and gvproxy unless named by
 //!                        SEKIMORE_VM_VFKIT and SEKIMORE_VM_GVPROXY
+//!   images/              the prebuilt images fetched by digest ([`crate::images`]): <manifest
+//!                        hex>/ with the checked blobs, partial/ with those being fetched
 //!   approvals/           what the person approved, with the approval key (sekimore_vm_approve;
 //!                        SEKIMORE_VM_APPROVALS for another folder). The daemon does not use it
 //! ```
