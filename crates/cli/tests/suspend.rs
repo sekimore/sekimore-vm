@@ -45,7 +45,6 @@ impl Home {
             .args(args)
             .envs(Home::env(&self.d))
             .env_remove("XDG_CONFIG_HOME")
-            .env_remove("SEKIMORE_VM_CONFIG")
             .current_dir(self.d.join("u"))
             .output()
             .unwrap();

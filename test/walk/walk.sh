@@ -46,8 +46,6 @@ export VM=$REPO W=$WORK KIT=$WALK
 export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
 export PATH=$VM/target/release:$PATH
 [ ! -e "$HOME/.config/sekimore-vm/config.toml" ] || die "this user has settings of their own (~/.config/sekimore-vm/config.toml): not touched"
-# as in a person's new terminal: no settings file of before is named (lib.sh names one that is not there)
-unset SEKIMORE_VM_CONFIG
 
 # lookup <name>: the first name lookup in each container right after a command returned, as a program
 # there does it. trusted first: it was the late one (Issue #138). The time is the lookup's own
