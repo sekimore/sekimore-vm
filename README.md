@@ -40,6 +40,7 @@ sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenan
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
 sekimore-vm build sandbox            # a new sandbox from .sekimore/Dockerfile of this folder
+sekimore-vm config vm.memory 12G   # the host config: set a key; without a value read it, --unset, --list
 sekimore-vm config shop.folders.work ~/src/shop    # sync this folder with the zones' /work; --unset ends it
 sekimore-vm config shop.folders.work ~/src/shop --vm /work/workspace/shop    # with this folder in it
 sekimore-vm sync shop       # the answer to a paused folder: go on
@@ -48,6 +49,35 @@ sekimore-vm restore shop    # or put the files back
 
 `exec` and `shell` run as `dev` in `/work`; `--root` makes it the container's root. Nothing of the host's
 environment goes in except the terminal's kind.
+
+## The host config
+
+Your settings for this computer: the sizes, the ceiling, a folder to sync, the signing key, the proxy.
+They are in `state.sqlite3` of sekimore-vm's state folder, and only `config` (or the daemon's API)
+changes them. `up` puts a change in force.
+
+```
+sekimore-vm config --list                       # every key, what is set and the defaults (--json)
+sekimore-vm config vm.memory 12G                # set
+sekimore-vm config vm.memory                    # read
+sekimore-vm config vm.memory --unset            # the default again
+sekimore-vm config ceiling.deny_domains '["gist.example"]'      # a list, as in TOML
+sekimore-vm config 'forges."ghes.example".oauth_client_id' ...  # a name with a dot is quoted
+sekimore-vm config --log                        # when each key changed; never a value
+```
+
+- Each key has a kind (text, true or false, a number, a size such as `8G`, a list) and is checked when
+  it is written, also against the others: `proxy.ca` needs a `proxy.url` at `https://`. An unknown key is
+  refused with its name. Nothing is changed by a command that is refused.
+- `~/.config/sekimore-vm/config.toml` of an earlier version (`SEKIMORE_VM_CONFIG` for another file) is
+  taken in by the first command, all of it or nothing, and renamed `config.toml.migrated`. A home named
+  by `SEKIMORE_VM_HOME` takes it only when `SEKIMORE_VM_CONFIG` names it; else `status` says how to
+  load it, and `up` refuses while nothing is set in that home. A line that is not right stops it and is named; put it right and run the command again. If
+  both the file and keys set here are there, nothing starts until you take the file away.
+- A folder to sync that holds sekimore-vm's state, the approvals, the disks, your home or the settings of
+  programs is refused when it is set, by any key.
+- `config --import <file>` puts the keys of such a file in place of all that are set. It is for tests and
+  the evaluation kit.
 
 - What a container writes on your terminal is cleaned: no clipboard, no window title, no links.
   `exec` on a terminal keeps text and colours only.
@@ -76,13 +106,10 @@ environment goes in except the terminal's kind.
 
 ## A folder of the host in `/work`
 
-```toml
-# ~/.config/sekimore-vm/config.toml; `sekimore-vm config` writes the first three lines
-[projects.shop.folders.work]
-host = "~/src/shop"
-vm = "/work/workspace/shop"         # the zone's folder; without this line, all of /work
-options.exclude = ["logs", "tmp"]   # left out besides the names below
-options.history = "5G"              # of replaced and removed files; this is the default
+```
+sekimore-vm config shop.folders.work ~/src/shop --vm /work/workspace/shop   # the zone's folder; without --vm all of /work
+sekimore-vm config projects.shop.folders.work.options.exclude '["logs", "tmp"]'   # left out besides the names below
+sekimore-vm config projects.shop.folders.work.options.history 5G   # of replaced and removed files; the default
 ```
 
 - Changes go both ways while the zone VM is up. `status` shows the state, `status -v` what is left out
@@ -205,17 +232,14 @@ The containers get the files of their gateway, each only its own, read-only in `
 > over the gw VM can run commands with them in both containers, `trusted` too. The zones do not check who
 > made them.
 
-What no project may open, and your own differences, are in `~/.config/sekimore-vm/config.toml`
-(`SEKIMORE_VM_CONFIG` for another file). It needs no approval; `up` puts a change in force. If an entry that keeps something closed
-is gone (or the whole file), `up` closes both zones and asks you to approve again:
+What no project may open, and your own differences, are in the host config. It needs no approval; `up`
+puts a change in force. If an entry that keeps something closed is gone, `up` closes both zones and asks
+you to approve again:
 
-```toml
-[ceiling]
-deny_domains = ["gist.example"]
-deny_private = true                   # no host at a private address, whatever is approved
-
-[projects.shop]
-trusted.add = ["status.example"]
+```
+sekimore-vm config ceiling.deny_domains '["gist.example"]'
+sekimore-vm config ceiling.deny_private true          # no host at a private address, whatever is approved
+sekimore-vm config projects.shop.trusted.add '["status.example"]'
 ```
 
 The approval key, the approved copies and their history are in `approvals/` of sekimore-vm's state folder
@@ -306,19 +330,16 @@ The gw VM has 2 GiB more. Of 160 GiB of disk, sandbox may use 83, `/work` 51, tr
 **The computer gets the memory back only at `down`.** What the VM has used once stays with it, also when
 the work in it is over. If you need more of it for other programs, give the VM less: `memory` below.
 
-Other sizes go into the settings file; what you leave out is worked out from the rest:
+Other sizes go into the host config; what you leave out is worked out from the rest:
 
-```toml
-[vm]
-memory = "12G"
-cpus = 8
-disk = "300G"
-work = "100G"         # /work, which both containers have
-
-[vm.sandbox]          # also [vm.trusted]
-memory = "10G"
-cpus = 6
-disk = "150G"         # its root, home and nested containers
+```
+sekimore-vm config vm.memory 12G
+sekimore-vm config vm.cpus 8
+sekimore-vm config vm.disk 300G
+sekimore-vm config vm.work 100G             # /work, which both containers have
+sekimore-vm config vm.sandbox.memory 10G    # also vm.trusted.*
+sekimore-vm config vm.sandbox.cpus 6
+sekimore-vm config vm.sandbox.disk 150G     # its root, home and nested containers
 ```
 
 - `up` puts the approved rules in force first and returns when both containers can be used. One that cannot within two minutes: exit 1 and its name, the
@@ -331,7 +352,6 @@ disk = "150G"         # its root, home and nested containers
   settings each time, both ways.
 - What the disk's parts have is in `sizes.json` next to `disk.raw`. Put both back together from a copy. Without the
   record a disk stays as it is, and numbers for it are refused until one `up` without them has asked the VM.
-- If `SEKIMORE_VM_CONFIG` names a file that is not there, `up` and `approve` refuse.
 - The disk is a sparse file and takes space only as it fills. When the computer itself has little left,
   `up` and `status` say so. With less than 5 GiB left, `up` starts nothing.
 - A backup or copy program that does not know sparse files writes the disk's full size, up to 160 GiB: leave
@@ -353,11 +373,10 @@ Git in the sandbox can sign commits and tags with your SSH key, which stays in y
 until both of these are there:
 
 - in the project's `config.yml`, which you approve: `git_signing: true`
-- in your settings file, the key's fingerprint, as `ssh-keygen -lf ~/.ssh/id_ed25519.pub` prints it:
+- in the host config, the key's fingerprint, as `ssh-keygen -lf ~/.ssh/id_ed25519.pub` prints it:
 
-  ```toml
-  [git_signing]
-  key = "SHA256:..."
+  ```
+  sekimore-vm config git_signing.key SHA256:...
   ```
 
 `approve` says what this gives, also while no key is there. Your yes counts for a key you write later,
@@ -411,12 +430,11 @@ sekimore-vm logout github    # forgets it here, and says where to revoke it
 - `log/daemon.log` has when a token was given to which zone, at most one line a minute; never the token.
 
 The sign-in runs as an OAuth app. On github.com it is the GitHub CLI's, unless you name another one in
-`~/.config/sekimore-vm/config.toml`:
+the host config:
 
-```toml
-[forges."github.com"]
-oauth_client_id = "..."
-scopes = ["repo", "project", "security_events"]    # the default
+```
+sekimore-vm config 'forges."github.com".oauth_client_id' ...
+sekimore-vm config 'forges."github.com".scopes' '["repo", "project", "security_events"]'   # the default
 ```
 
 - GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token that was never used,
@@ -426,24 +444,19 @@ scopes = ["repo", "project", "security_events"]    # the default
 For administrators:
 
 - A GitHub Enterprise Server needs an OAuth app of its own: register one there with the device flow
-  switched on, and give your people its client ID for `[forges."<host>"]`. It is not a secret.
+  switched on, and give your people its client ID for `forges."<host>".oauth_client_id`. It is not a secret.
   Without it `login` stops and says so. A GitHub App will not do: its tokens end after hours.
 - An organisation that restricts OAuth apps has to approve the app once. Until then its private
   repositories are refused or not found, though the sign-in worked.
 
 ### An upstream proxy
 
-For a network that lets nothing out but through its proxy, also one behind a VPN of this computer. In
-`~/.config/sekimore-vm/config.toml`:
-
-```toml
-[proxy]
-url = "http://proxy.example:8080"      # https:// for one that is spoken to over TLS
-user = "gateway"                       # if it wants a name and a password (Basic)
-ca = "/path/to/proxy-ca.pem"           # with https://, if no public CA signed its certificate
-```
+For a network that lets nothing out but through its proxy, also one behind a VPN of this computer:
 
 ```
+sekimore-vm config proxy.url http://proxy.example:8080   # https:// for one that is spoken to over TLS
+sekimore-vm config proxy.user gateway                    # if it wants a name and a password (Basic)
+sekimore-vm config proxy.ca /path/to/proxy-ca.pem        # with https://, if no public CA signed its certificate
 sekimore-vm proxy password             # asks for it; or give it on stdin
 sekimore-vm up                         # puts the proxy in force
 sekimore-vm proxy check                # whether the gateway reaches it

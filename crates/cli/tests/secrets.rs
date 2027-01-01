@@ -15,6 +15,7 @@ use sekimore_vm_api::{
     Status, PATH_LOGIN, PATH_PROXY, PATH_SECRETS_APPROVED,
 };
 use sekimore_vm_guest_agent::Config;
+use sekimore_vm_service::config::Paths;
 use sekimore_vm_service::handlers::route;
 use sekimore_vm_service::http::{read_request, roundtrip, write_response};
 use sekimore_vm_service::runtime::{Api, ApiError};
@@ -115,10 +116,16 @@ fn daemon() {
     let Some(home) = std::env::var_os("SEKIMORE_VM_HOME").map(PathBuf::from) else {
         return;
     };
+    let config = Paths::from_lookup(|k| match k {
+        "SEKIMORE_VM_HOME" => Some(home.clone()),
+        "SEKIMORE_VM_CONFIG" => Some(home.join("config.toml")),
+        _ => None,
+    })
+    .unwrap();
     let secrets = Arc::new(Secrets::new(
         Box::<Lasting>::default(),
         home.join("secrets.json"),
-        home.join("config.toml"),
+        config,
     ));
     let vm = Arc::new(Vm(home.join("gw.sock"), secrets.clone()));
     let api: Arc<dyn Api> = vm.clone();
@@ -262,6 +269,17 @@ impl Home {
         pid
     }
 
+    /// The host config `t`, in place of what was set, as the kits set it.
+    fn settings(&self, t: &str) {
+        let f = self.0.join("import.toml");
+        std::fs::write(&f, t).unwrap();
+        let o = self
+            .cli(&["config", "--import", f.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
     fn says(&self, args: &[&str]) -> String {
         let o = self.cli(args).output().unwrap();
         let t = [o.stdout, o.stderr].concat();
@@ -290,7 +308,7 @@ fn the_token_is_in_no_file_no_log_no_argument_and_no_output_of_the_host() {
     let mut h = Home(d.clone(), None);
     // never the app that real sign-ins use
     let settings = "[forges.\"github.com\"]\noauth_client_id = \"test-id\"\nscopes = [\"repo\"]\n";
-    std::fs::write(d.join("config.toml"), settings).unwrap();
+    h.settings(settings);
     gateway(&d);
     let pid = h.starts();
     let socket = d.join("api/api.sock");
@@ -387,16 +405,15 @@ fn the_password_of_the_proxy_is_kept_checked_and_shown_nowhere() {
     std::fs::create_dir_all(d.join("api")).unwrap();
     std::fs::create_dir_all(d.join("log")).unwrap();
     let mut h = Home(d.clone(), None);
-    std::fs::write(d.join("config.toml"), "").unwrap();
     gateway(&d);
     let pid = h.starts();
     let t = h.says(&["proxy", "check"]);
     assert!(
-        t.contains("no upstream proxy in ") && t.contains("[proxy]\n"),
+        t.contains("no upstream proxy: sekimore-vm config proxy.url http://"),
         "{t}"
     );
-    let settings = format!("[proxy]\nurl = \"{PROXY}\"\nuser = \"gateway\"\n");
-    std::fs::write(d.join("config.toml"), settings).unwrap();
+    assert_eq!(h.says(&["config", "proxy.url", PROXY]), "");
+    assert_eq!(h.says(&["config", "proxy.user", "gateway"]), "");
     let t = h.says(&["status"]);
     let line = format!("proxy  {PROXY} as gateway");
     assert!(
@@ -487,10 +504,12 @@ fn a_real_gateway_signs_in_and_is_answered() {
         name: "npm".into(),
         host: var("FORGE"),
     };
+    let none = std::env::temp_dir().join(format!("svm-no-home-{}", std::process::id()));
+    let config = Paths::from_lookup(|k| (k == "SEKIMORE_VM_HOME").then(|| none.clone())).unwrap();
     let s = Arc::new(Secrets::new(
         Box::<Memory>::default(),
         PathBuf::new(),
-        PathBuf::new(),
+        config,
     ));
     let api: Arc<dyn Api> = Arc::new(Vm(var("SEKIMORE_GW_API").into(), s.clone()));
     s.approve(ApprovedSecrets {

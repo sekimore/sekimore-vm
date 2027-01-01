@@ -1,11 +1,10 @@
 //! Signatures of git with the person's ssh-agent, for a zone: the daemon opens a stream to
 //! sekimore-gw in the gw VM ([`sekimore_vm_proto::signing`]) and answers what comes over it.
 //!
-//! Off unless the person's settings name the one key to sign with, looked up for each request:
+//! Off unless the host config names the one key to sign with, looked up for each request:
 //!
-//! ```toml
-//! [git_signing]
-//! key = "SHA256:..."      # as ssh-keygen -l prints it
+//! ```text
+//! sekimore-vm config git_signing.key SHA256:...      # as ssh-keygen -l prints it
 //! ```
 //!
 //! The gateway filters what a zone asks. The host trusts neither VM, so the same filter
@@ -40,6 +39,7 @@ use sekimore_gw_signing::{
 use sekimore_vm_proto::signing;
 use serde::Deserialize;
 
+use crate::config::Paths;
 use crate::host::{tolerate_closed, Deadline};
 use crate::runtime::{Api, ApiError};
 use crate::term::one_line;
@@ -113,7 +113,7 @@ fn agent_path(var: Option<PathBuf>) -> Option<PathBuf> {
     var
 }
 
-/// The settings file has other parts too, which are not this program's to judge.
+/// The host config has other parts too, which are not this program's to judge.
 #[derive(Deserialize, Default)]
 struct File {
     git_signing: Option<Section>,
@@ -140,22 +140,21 @@ impl TryFrom<String> for Key {
 /// Where the key is named.
 #[derive(Clone, Default)]
 struct Settings {
-    file: Option<PathBuf>,
+    config: Option<Paths>,
     /// There is no log for the lines of the signatures.
     no_log: bool,
 }
 
 impl Settings {
-    /// The key as the file has it now; none: signing is off.
+    /// The key as the host config has it now; none: signing is off.
     fn key(&self) -> Result<Option<Fingerprint>, String> {
-        let Some(file) = &self.file else {
+        let Some(config) = &self.config else {
             return Ok(None);
         };
-        let at = |e: String| one_line(&format!("{}: {e}", file.display()));
-        let text = match std::fs::read_to_string(file) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            r => r.map_err(|e| at(e.to_string()))?,
+        let Some(text) = crate::hostconfig::text(config).map_err(|e| one_line(&e))? else {
+            return Ok(None);
         };
+        let at = |e: String| one_line(&format!("the host config: {e}"));
         let f: File = toml::from_str(&text).map_err(|e| at(crate::settings::mistake(&text, &e)))?;
         match f.git_signing {
             Some(_) if self.no_log => {
@@ -189,21 +188,21 @@ fn lock(m: &Mutex<Now>) -> MutexGuard<'_, Now> {
 
 impl Signing {
     /// With the agent of the environment.
-    pub fn from_env(settings: PathBuf) -> Signing {
+    pub fn from_env(config: Paths) -> Signing {
         let agent = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
-        let mut s = Signing::new(settings, agent_path(agent));
+        let mut s = Signing::new(config, agent_path(agent));
         s.settings.no_log = nowhere(&io::stderr());
         s
     }
 
-    pub fn new(settings: PathBuf, agent: Option<PathBuf>) -> Signing {
+    pub fn new(config: Paths, agent: Option<PathBuf>) -> Signing {
         let now = Now {
             stopped: None,
             stream: Some("no stream to the gateway yet".into()),
         };
         Signing {
             settings: Settings {
-                file: Some(settings),
+                config: Some(config),
                 no_log: false,
             },
             agent: Agent::new(agent),

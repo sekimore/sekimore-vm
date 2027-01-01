@@ -46,7 +46,7 @@ export VM=$REPO W=$WORK KIT=$WALK
 export SEKIMORE_VM_HOME=$W/home SEKIMORE_VM_DISKS=$W/vm-gw SEKIMORE_VM_VFKIT=$W/bin/vfkit-pinned
 export PATH=$VM/target/release:$PATH
 [ ! -e "$HOME/.config/sekimore-vm/config.toml" ] || die "this user has settings of their own (~/.config/sekimore-vm/config.toml): not touched"
-# as in a person's new terminal: lib.sh names a file that is not there, and `up` refuses one
+# as in a person's new terminal: no settings file of before is named (lib.sh names one that is not there)
 unset SEKIMORE_VM_CONFIG
 
 # lookup <name>: the first name lookup in each container right after a command returned, as a program
@@ -114,11 +114,10 @@ step down '' 'sekimore-vm down'
 step up.again "rules sandbox +demo .* in force" 'sekimore-vm up'
 lookup up.again.lookup pypi.org
 
-# a larger disk, by the line a person writes; here in a file of the run, not in ~/.config
+# a larger disk, as a person sets it; in this run's home
 step still.there "walk" 'sekimore-vm exec sandbox -- bash -lc "cat /work/workspace/walk.txt && rustc --version && claude --version"'
 step down.grow '' 'sekimore-vm down'
-step grow.setting 'disk = "200G"' 'printf "[vm]\ndisk = \"200G\"\n" > $W/config.toml && cat $W/config.toml'
-export SEKIMORE_VM_CONFIG=$W/config.toml
+step grow.setting '^200G$' 'sekimore-vm config vm.disk 200G && sekimore-vm config vm.disk'
 step up.grow "zone  running.*disk 200 GiB" 'sekimore-vm up'
 step grow.inside "/work$" 'sekimore-vm exec sandbox -- df -h / /work'
 step restart.gw "rules sandbox +demo .* in force" 'sekimore-vm restart gw'

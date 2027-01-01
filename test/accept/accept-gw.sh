@@ -145,7 +145,7 @@ zones_rows() {
 }
 
 # the disks go with the run when asked to: also after a failure, but not from under a VM
-# after the last `down`. approve/settings.toml has [vm], which an older build cannot read
+# after the last `down`. approve/settings.toml is what an older version of the kit left
 at_finish() { rm -f "$WORK/approve/settings.toml"; [ "$REMOVE_DISKS" = 0 ] || [ "$DOWN_FAILED" = 1 ] || rm -rf "${DISKS:?}"; [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"; }
 
 assert_host

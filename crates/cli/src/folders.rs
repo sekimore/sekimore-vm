@@ -1,5 +1,5 @@
-//! The folders synced with a zone, for the person: `config` (which folder of the host), `sync` and
-//! `restore` (the answer to a paused one), and their lines in `status`.
+//! The folders synced with a zone, for the person: `config <project>.folders.work` (which folder of
+//! the host), `sync` and `restore` (the answer to a paused one), and their lines in `status`.
 
 use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal, Write as _};
@@ -12,20 +12,19 @@ use sekimore_vm_api::{
     PATH_FOLDER_ANSWER, PATH_STATUS,
 };
 use sekimore_vm_service::config::Paths;
-use sekimore_vm_service::folders::{set_places, settings, valid_name};
+use sekimore_vm_service::folders::{settings, valid_name};
+use sekimore_vm_service::hostconfig;
 use sekimore_vm_service::{daemon, sys};
 
 use crate::{call, fail};
 
-pub const USAGE: &str = "       sekimore-vm config <project>.folders.work [<folder> [--vm <the zone's, /work or in it>] | --unset]
-       sekimore-vm sync|restore [<project>] [--id <question>]";
+pub const USAGE: &str = "       sekimore-vm sync|restore [<project>] [--id <question>]";
 
 /// Paths listed before a question and with `-v`.
 const LISTED: usize = 20;
 
 pub fn main(cmd: &str, paths: &Paths, args: &[String]) -> ExitCode {
     let r = match cmd {
-        "config" => config(paths, args),
         "sync" => answer(paths, args, FolderChoice::Apply),
         _ => answer(paths, args, FolderChoice::Restore),
     };
@@ -211,7 +210,8 @@ pub fn stopped(paths: &Paths) -> Vec<FolderStatus> {
     }
 }
 
-fn config(paths: &Paths, args: &[String]) -> Option<Result<bool, String>> {
+/// `config <project>.folders.<folder> ...`; `None` for another key, or another form.
+pub fn config(paths: &Paths, args: &[String]) -> Option<Result<bool, String>> {
     let (key, value, vm) = match args {
         [k] => (k, None, None),
         [k, v] if v == "--unset" => (k, Some(None), None),
@@ -256,13 +256,13 @@ fn configure(
         ),
         v => v.map(str::to_owned),
     };
-    let file = &paths.settings;
-    let text = match std::fs::read_to_string(file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        r => r.map_err(|e| format!("{}: {e}", file.display()))?,
-    };
-    let new = set_places(&text, (project, name), host.as_deref(), vm)
-        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let key = |what: &str| format!("projects.{project}.folders.{name}.{what}");
+    let (host_key, vm_key) = (key("host"), key("vm"));
+    let mut changes = vec![(host_key.as_str(), host.map(serde_json::Value::from))];
+    if let Some(v) = vm {
+        changes.push((vm_key.as_str(), Some(v.into())));
+    }
+    let new = hostconfig::preview(paths, &changes)?;
     let f = of(sekimore_vm_service::folders::parse(
         &new,
         paths.user.as_deref(),
@@ -280,32 +280,13 @@ fn configure(
             return Err(format!("{}: {why}", f.host.display()));
         }
     }
-    if new != text {
-        write(file, &new).map_err(|e| format!("{}: {e}", file.display()))?;
-    }
+    hostconfig::set_many(paths, &changes)?;
     match call(paths, "POST", PATH_FOLDERS, Duration::from_secs(60)) {
         Ok(Some(st)) => print!("{}", render(&st.folders, false)),
         Ok(None) => print!("{}", render(&stopped(paths), false)),
         Err(e) => return Err(format!("set, but not in force yet: {e}")),
     }
     Ok(true)
-}
-
-/// Whole or not at all. A settings file that is a link stays one.
-fn write(file: &Path, text: &str) -> std::io::Result<()> {
-    let file = file.canonicalize().unwrap_or_else(|_| file.to_owned());
-    if let Some(d) = file.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let tmp = file.with_extension(format!("new-{}", std::process::id()));
-    let mut f = std::fs::File::create(&tmp)?;
-    if let Ok(m) = std::fs::metadata(&file) {
-        f.set_permissions(m.permissions())?;
-    }
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, &file)
 }
 
 fn answer(paths: &Paths, args: &[String], choice: FolderChoice) -> Option<Result<bool, String>> {
