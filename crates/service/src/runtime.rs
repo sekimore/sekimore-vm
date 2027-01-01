@@ -422,8 +422,7 @@ impl<H: Host> Service<H> {
             let r = self.host.start_relay(w)?;
             self.lock().relays[i] = Some(r);
         }
-        self.gw_fresh_ports();
-        let slots = self.gw_slots()?;
+        let slots = self.gw_fresh_ports()?;
         {
             let mut g = self.lock();
             for i in 0..g.vms.len() {
@@ -817,6 +816,22 @@ impl<H: Host> Service<H> {
             let Some(i) = g.vms.iter().position(|v| v.name == vm) else {
                 return Err((false, format!("no VM named {vm}")));
             };
+            // their wires go through it, and a restart would not add them again
+            let named: Vec<String> = g.named.names();
+            if i == 0 && !named.is_empty() {
+                return Err((
+                    false,
+                    format!(
+                        "restart gw: {} run on it: {} first",
+                        named.join(", "),
+                        named
+                            .iter()
+                            .map(|n| format!("sekimore-vm down {n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            }
             let relays_up = g
                 .relays
                 .iter()
@@ -836,11 +851,11 @@ impl<H: Host> Service<H> {
             }
             i
         };
-        if i == 0 {
-            self.gw_fresh_ports();
-        }
+        let slots = match i {
+            0 => self.gw_fresh_ports().map_err(|e| (false, e))?,
+            _ => self.lock().named.slots,
+        };
         let spec = self.lock().vms[i].spec.clone();
-        let slots = self.gw_slots().map_err(|e| (false, e))?;
         // a VM whose next boot cannot be prepared is left running
         let direct = self.host.prepare_boot(&spec).map_err(|e| (false, e))?;
         let forced = self.stop_one(i).map_err(|e| (true, e))?;

@@ -227,7 +227,7 @@ impl Host for Fake {
             cpus: 2,
             vsock: format!("{vm}.sock").into(),
             ctl_port: 1025,
-            vsock_listen: named_tests::listen(&self.w(), vm),
+            vsock_listen: vec![],
             nic_mac: None,
             nat_dir: "net".into(),
             api: format!("{vm}-vmm.sock").into(),
@@ -305,6 +305,12 @@ impl Host for Fake {
     }
     fn memory(&self) -> Result<u64, String> {
         Ok(named_tests::MEMORY)
+    }
+    fn zone_slots(&self) -> Result<u32, String> {
+        Ok(named_tests::slots(&self.w()))
+    }
+    fn slot_listen(&self, slots: u32) -> Vec<(u32, std::path::PathBuf)> {
+        (0..2 * slots).map(|i| (1028 + 2 * i, "p".into())).collect()
     }
     fn start_slot_relay(
         &self,

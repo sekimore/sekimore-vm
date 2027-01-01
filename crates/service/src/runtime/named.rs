@@ -46,6 +46,11 @@ impl Zones {
         self.list.iter().any(|n| n.vm.proc.is_some())
     }
 
+    /// The names of the named zone VMs it has, running or not.
+    pub(super) fn names(&self) -> Vec<String> {
+        self.list.iter().map(|n| n.name.clone()).collect()
+    }
+
     /// The state of the named zone VM with this id.
     pub(super) fn state(&self, id: &str) -> VmState {
         self.list
@@ -192,17 +197,14 @@ impl<H: Host> Service<H> {
 
     /// The gw VM's vsock ports as the host config has them now: its spec was made when the daemon
     /// started, and vm.zones.max counts from the gw VM's next start.
-    pub(super) fn gw_fresh_ports(&self) {
-        let listen = self.host.spec("gw").vsock_listen;
+    /// Read once, so the ports it declares and the slots start_named may use until its next start
+    /// are the same number.
+    pub(super) fn gw_fresh_ports(&self) -> Result<u32, String> {
+        let slots = self.host.zone_slots()?;
+        let mut listen = self.host.spec("gw").vsock_listen;
+        listen.extend(self.host.slot_listen(slots));
         self.lock().vms[0].spec.vsock_listen = listen;
-    }
-
-    /// The slots the gw VM is started with (vm.zones.max): what start_named may use until its
-    /// next start, whatever the host config says meanwhile.
-    pub(super) fn gw_slots(&self) -> Result<u32, String> {
-        self.host
-            .paths()
-            .map_or(Ok(crate::config::SLOTS_DEFAULT), sizes::slots)
+        Ok(slots)
     }
 
     /// Whether plain `up` has to start the default zone VM beside the gw VM and named ones that run:
@@ -342,14 +344,13 @@ impl<H: Host> Service<H> {
     /// left is cleared first.
     fn start_gw_alone(&self) -> Result<(), String> {
         let verified = self.host.verify()?;
-        self.gw_fresh_ports();
+        let slots = self.gw_fresh_ports()?;
         let spec = self.lock().vms[0].spec.clone();
         self.host.wait_free(&spec)?;
         self.host
             .clean()
             .map_err(|e| format!("clearing the run directory: {e}"))?;
         let direct = self.host.prepare_boot(&spec)?;
-        let slots = self.gw_slots()?;
         {
             let mut g = self.lock();
             let p = self.host.start_vm(&verified, &spec, direct)?;
@@ -386,11 +387,7 @@ impl<H: Host> Service<H> {
         }
         let slot = {
             let g = self.lock();
-            let slots = if g.named.slots == 0 {
-                sizes::slots(paths).unwrap_or(crate::config::SLOTS_DEFAULT)
-            } else {
-                g.named.slots
-            };
+            let slots = g.named.slots;
             (1..=slots)
                 .find(|s| g.named.list.iter().all(|n| n.slot != *s))
                 .ok_or_else(|| {

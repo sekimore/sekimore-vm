@@ -23,17 +23,15 @@ pub(super) struct NamedWorld {
     pub late: bool,
     /// The wires each zone VM was told, as wire-id.sh leaves them in wires-now.
     pub told: Vec<(String, String)>,
-    /// The slots' vsock ports the gw VM would be given now (vm.zones.max of the host config).
-    pub gw_ports: usize,
+    /// vm.zones.max of the fake host config; 0: not set (4).
+    pub slots: u32,
 }
 
-/// The gw VM's slot ports as the fake host config has them.
-pub(super) fn listen(w: &World, vm: &str) -> Vec<(u32, std::path::PathBuf)> {
-    match vm {
-        "gw" => (0..w.named.gw_ports)
-            .map(|i| (1028 + 2 * i as u32, "p".into()))
-            .collect(),
-        _ => Vec::new(),
+/// The slots the gw VM would be given now.
+pub(super) fn slots(w: &World) -> u32 {
+    match w.named.slots {
+        0 => crate::config::SLOTS_DEFAULT,
+        n => n,
     }
 }
 
@@ -536,24 +534,46 @@ fn plain_up_beside_named_ones_is_weighed_too() {
 
 #[test]
 fn the_gw_vm_takes_the_slots_of_the_host_config_at_each_start() {
-    let h = home(|w| w.named.gw_ports = 8);
-    h.create("shop");
-    h.svc.up_vm("shop").unwrap();
+    let h = home(|w| w.named.slots = 1);
+    h.create("a");
+    h.create("b");
+    h.svc.up_vm("a").unwrap();
     assert!(
-        h.f.calls().iter().any(|x| x == "ports gw 8"),
+        h.f.calls().iter().any(|x| x == "ports gw 2"),
         "{:?}",
         h.f.calls()
     );
-    h.svc.down_vm("shop").unwrap();
-    // vm.zones.max changed: the next start has its ports, a restart too
-    h.f.w().named.gw_ports = 62;
+    // read once at the start: a change meanwhile opens no slot it has no ports for
+    h.f.w().named.slots = 2;
+    let e = h.svc.up_vm("b").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Busy(m) if m.contains("all 1 slots")),
+        "{e:?}"
+    );
+    // nor is it restarted under them
+    let e = h.svc.restart("gw").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "restart gw: a run on it: sekimore-vm down a first"
+    );
+    assert_eq!(h.state("a"), VmState::Running);
+    h.svc.down_vm("a").unwrap();
+    // the next start has the new number, a restart too
+    h.svc.up_vm("b").unwrap();
+    assert!(
+        h.f.calls().iter().any(|x| x == "ports gw 4"),
+        "{:?}",
+        h.f.calls()
+    );
+    h.svc.down_vm("b").unwrap();
+    h.f.w().named.slots = 31;
     h.svc.up().unwrap();
     assert!(
         h.f.calls().iter().any(|x| x == "ports gw 62"),
         "{:?}",
         h.f.calls()
     );
-    h.f.w().named.gw_ports = 10;
+    h.f.w().named.slots = 5;
     let n = h.f.calls().len();
     h.svc.restart("gw").unwrap();
     assert!(

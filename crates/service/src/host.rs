@@ -76,6 +76,17 @@ pub trait Host: Send + Sync {
             .map(|c| c.memory)
             .map_err(|e| e.to_string())
     }
+    /// How many named zone VMs the gw VM is to take at its next start (vm.zones.max).
+    fn zone_slots(&self) -> Result<u32, String> {
+        self.paths()
+            .map_or(Ok(crate::config::SLOTS_DEFAULT), sizes::slots)
+    }
+    /// The gw VM's ports of `slots` slots, for its spec: a VMM that declares each port when the VM
+    /// starts (vfkit) gets them all then. OpenVMM needs none: a guest reaches any port that has a
+    /// listener.
+    fn slot_listen(&self, _slots: u32) -> Vec<(u32, std::path::PathBuf)> {
+        Vec::new()
+    }
     /// The relay of a named zone VM's wire: the gw VM's slot port and the zone VM's `zone` own.
     fn start_slot_relay(&self, w: &SlotWire, zone: &str) -> Result<Box<dyn Relay>, String> {
         Err(format!("wire {} of {zone}: not supported", w.name))
@@ -144,21 +155,7 @@ pub struct RealHost {
     pub commit: String,
 }
 
-impl RealHost {
-    /// The gw VM's ports of the named zone VMs' slots: a VMM that declares each port when the VM
-    /// starts (vfkit) gets them all now, as many as `vm.zones.max` says. OpenVMM needs none: a guest
-    /// reaches any port that has a listener.
-    fn slot_ports(&self, vm: &str) -> Vec<(u32, std::path::PathBuf)> {
-        if vm != "gw" || self.vmm.hybrid_vsock() {
-            return Vec::new();
-        }
-        let n = sizes::slots(&self.paths).unwrap_or(crate::config::SLOTS_DEFAULT);
-        (1..=n)
-            .flat_map(slot_wires)
-            .map(|w| (w.gw_port, self.paths.vsock_port("gw", w.gw_port)))
-            .collect()
-    }
-}
+impl RealHost {}
 
 impl Host for RealHost {
     fn paths(&self) -> Option<&crate::config::Paths> {
@@ -217,7 +214,6 @@ impl Host for RealHost {
             vsock_listen: WIRES
                 .iter()
                 .map(|w| (w.port, p.vsock_port(vm, w.port)))
-                .chain(self.slot_ports(vm))
                 .collect(),
             nic_mac: def.nic_mac.map(String::from),
             nat_dir: p.nat_dir(),
@@ -254,6 +250,16 @@ impl Host for RealHost {
 
     fn named_zones(&self) -> bool {
         cfg!(target_os = "macos")
+    }
+
+    fn slot_listen(&self, slots: u32) -> Vec<(u32, std::path::PathBuf)> {
+        if self.vmm.hybrid_vsock() {
+            return Vec::new();
+        }
+        (1..=slots)
+            .flat_map(slot_wires)
+            .map(|w| (w.gw_port, self.paths.vsock_port("gw", w.gw_port)))
+            .collect()
     }
 
     fn start_slot_relay(&self, w: &SlotWire, zone: &str) -> Result<Box<dyn Relay>, String> {
