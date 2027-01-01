@@ -6,7 +6,7 @@
 #   image/build/qemu.sh --arch amd64|arm64 --base <genericcloud disk.raw> --go <go binary> --out <dir> [--snapshot <id>] [--work <dir>]
 #
 # --snapshot 20270101T000000Z: the Debian packages of snapshot.debian.org at that time, in the VMs and
-# in the containers' image (apt-snapshot.sh); the images keep deb.debian.org for later. Without it,
+# in the containers' image (apt-snapshot.sh, snapshot-zone.py); the images keep deb.debian.org for later. Without it,
 # the mirrors as they are today, as the acceptance kit.
 #
 # Needs: qemu-system-x86_64 or -aarch64 with its UEFI firmware (ovmf, qemu-efi-aarch64), socat with
@@ -142,7 +142,12 @@ done
 # start_image <vm>: the image stage, as accept-gw.sh's start_image; prints the error
 start_image() {
   _s=$PROV/$1.sock _dir=/opt/sekivm/image
-  _e=$(push_file "$_s" "$REPO/image/$1/provision.sh" $_dir/provision.sh 0755
+  _p=$REPO/image/$1/provision.sh
+  if [ -n "$SNAPSHOT" ] && [ "$1" = zone ]; then
+    _p=$WORK/zone-provision.sh
+    "$PY" "$HERE/snapshot-zone.py" "$REPO/image/zone/provision.sh" "$SNAPSHOT" > "$_p" 2>&1 || { echo "snapshot-zone.py: $(tail -n 1 "$_p")"; return; }
+  fi
+  _e=$(push_file "$_s" "$_p" $_dir/provision.sh 0755
     if [ "$1" = gw ]; then
       push_file "$_s" "$GW_YML" $_dir/gateway.yml 0644
       push_file "$_s" "$PIN_ENV" $_dir/pin.env 0644

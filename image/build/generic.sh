@@ -34,7 +34,7 @@ fi
 src=$r/etc/apt/sources.list.d/debian.sources
 if [ -f "$src.sekivm-own" ]; then
   mv "$src.sekivm-own" "$src"
-  rm -f "${r:?}/etc/apt/apt.conf.d/90sekivm-snapshot" "${r:?}/etc/sekivm-apt-snapshot"
+  rm -f "${r:?}/etc/apt/apt.conf.d/90sekivm-snapshot"
   find "$r/var/lib/apt/lists" -maxdepth 1 -type f -delete
 fi
 ! grep -rqs snapshot.debian.org "$r/etc/apt" || { echo "generic.sh: $disk: apt still names snapshot.debian.org" >&2; exit 1; }

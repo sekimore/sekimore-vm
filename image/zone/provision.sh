@@ -127,13 +127,6 @@ o=$(again 2 bash "$(dirname "$0")/layer/plugins.sh" "$plugins" 2>&1) || fail "Co
 # archive for this VM's architecture. With
 # trixie-security and trixie-updates, for the build and in the container: mmdebstrap adds neither
 # when it is given a mirror
-# A build of the published images takes the packages of one snapshot (image/build/apt-snapshot.sh):
-# the containers' image too, and it keeps deb.debian.org for later
-DEB=http://deb.debian.org/debian SEC=http://security.debian.org/debian-security OPT=''
-if [ -s /etc/sekivm-apt-snapshot ]; then
-  snap=$(cat /etc/sekivm-apt-snapshot)
-  DEB=http://snapshot.debian.org/archive/debian/$snap SEC=http://snapshot.debian.org/archive/debian-security/$snap OPT='[check-valid-until=no] '
-fi
 img=/var/lib/sekivm-image
 rm -rf "$img" && mkdir -p "$img/meta"
 incus image delete "$IMG" >/dev/null 2>&1
@@ -175,11 +168,10 @@ rootfs() {
   --customize-hook="install -D -m 0755 '$img/gateway-env' \"\$1/etc/systemd/system-environment-generators/50-sekimore-gateway\"" \
   --customize-hook='chroot "$1" systemctl mask -q ssh.service ssh.socket; mkdir -p "$1/etc/systemd/system-generators"; ln -s /dev/null "$1/etc/systemd/system-generators/systemd-ssh-generator"; ln -s /dev/null "$1/etc/tmpfiles.d/systemd-nologin.conf"; rm -f "$1"/etc/ssh/ssh_host_*' \
   --customize-hook='for n in trixie trixie-security trixie-updates; do chroot "$1" apt-cache policy | grep -q ",n=$n," || { echo "no $n among the package sources"; exit 1; }; done' \
-  --customize-hook='printf "deb http://deb.debian.org/debian trixie main\ndeb http://deb.debian.org/debian trixie-updates main\ndeb http://security.debian.org/debian-security trixie-security main\n" > "$1/etc/apt/sources.list"' \
   trixie "$img/rootfs.tar" \
-  "deb ${OPT}$DEB trixie main" \
-  "deb ${OPT}$DEB trixie-updates main" \
-  "deb ${OPT}$SEC trixie-security main" > /var/log/sekivm-mmdebstrap.log 2>&1 \
+  'deb http://deb.debian.org/debian trixie main' \
+  'deb http://deb.debian.org/debian trixie-updates main' \
+  'deb http://security.debian.org/debian-security trixie-security main' > /var/log/sekivm-mmdebstrap.log 2>&1 \
     || { grep -E '^(E:|no trixie)' /var/log/sekivm-mmdebstrap.log | head -n 6; return 1; }
 }
 again 2 rootfs || fail "mmdebstrap: $(grep -E '^(E:|no trixie)' /var/log/sekivm-mmdebstrap.log | head -n 2 | tr '\n' ' ' | cut -c1-200)"

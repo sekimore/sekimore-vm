@@ -2,8 +2,7 @@
 # apt-snapshot.sh <disk.raw> <mount point> <snapshot id>: as root, before the VM's first boot (Issue
 # #240). Points apt of Debian's genericcloud image at snapshot.debian.org as it was at <snapshot id>
 # (20270101T000000Z), so that a build takes the packages of one day, whenever it runs. Keeps the
-# image's own sources aside and writes the id to /etc/sekivm-apt-snapshot, which
-# image/zone/provision.sh reads for the containers' image. generic.sh puts the image's own back.
+# image's own sources aside. generic.sh puts them back. The containers' image: snapshot-zone.py.
 set -euo pipefail
 disk=${1:?usage: apt-snapshot.sh <disk.raw> <mount point> <snapshot id>}
 r=${2:?usage: apt-snapshot.sh <disk.raw> <mount point> <snapshot id>}
@@ -41,5 +40,4 @@ others=$(find "$r/etc/apt/sources.list.d" -type f \( -name '*.list' -o -name '*.
 [ -z "${others// /}" ] || { echo "apt-snapshot.sh: other package sources in the image:$others" >&2; exit 1; }
 # snapshot.debian.org is slow at times: apt waits longer and tries again
 printf 'Acquire::Retries "5";\nAcquire::http::Timeout "60";\n' > "$r/etc/apt/apt.conf.d/90sekivm-snapshot"
-echo "$id" > "$r/etc/sekivm-apt-snapshot"
 sed 's/^/apt-snapshot.sh: /' "$src"
