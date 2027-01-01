@@ -672,3 +672,107 @@ fn a_tenant_is_deleted_as_the_gateway_takes_it_named_by_its_instance() {
         w.named.leftovers
     );
 }
+
+/// A suspended default zone VM, then a named one started (the gw VM anew), then plain up: the
+/// default one is restored beside them, not booted from its disk, and told once.
+#[test]
+fn plain_up_beside_named_ones_restores_a_suspended_default_one() {
+    let h = home(|_| {});
+    let paths = h.f.1.clone().unwrap();
+    std::fs::create_dir_all(paths.disks.join("zone")).unwrap();
+    std::fs::write(paths.disk("zone"), b"disk").unwrap();
+    h.create("shop");
+    h.svc.up().unwrap();
+    h.svc.suspend("zone").unwrap();
+    assert!(crate::saves::read(&paths, "zone").unwrap().is_some());
+    // a new daemon, as after the suspend's exit
+    let svc = Service::new(h.f.clone(), fast());
+    svc.up_vm("shop").unwrap();
+    let n = h.f.calls().len();
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    let c = h.since(n);
+    assert!(c.contains(&"restore zone".to_string()), "{c:?}");
+    assert!(!c.contains(&"start zone".to_string()), "{c:?}");
+    assert!(!c.contains(&"start gw".to_string()), "{c:?}");
+    let z = st.vms.iter().find(|v| v.name == "zone").unwrap();
+    assert!(z.resumed.as_ref().is_some_and(|r| r.restored), "{z:?}");
+    assert_eq!(crate::saves::read(&paths, "zone").unwrap(), None);
+    svc.down().unwrap();
+}
+
+/// A suspend with named zone VMs running is refused, names them and touches nothing: it would
+/// power them off with the gw VM, unsaved.
+#[test]
+fn a_suspend_beside_named_ones_is_refused_and_names_them() {
+    let h = home(|_| {});
+    let paths = h.f.1.clone().unwrap();
+    std::fs::create_dir_all(paths.disks.join("zone")).unwrap();
+    std::fs::write(paths.disk("zone"), b"disk").unwrap();
+    h.create("shop");
+    h.svc.up_vm("shop").unwrap();
+    h.svc.up().unwrap();
+    let n = h.f.calls().len();
+    let e = h.svc.suspend("zone").unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("shop run beside it") && m.contains("sekimore-vm down shop first")),
+        "{e:?}"
+    );
+    assert!(h.since(n).is_empty(), "{:?}", h.since(n));
+    assert_eq!(h.state("shop"), VmState::Running);
+    assert!(all(&h.svc.status(), VmState::Running));
+    assert_eq!(crate::saves::read(&paths, "zone").unwrap(), None);
+    assert!(!h.svc.exit_requested());
+    // once it is down, the suspend goes through
+    h.svc.down_vm("shop").unwrap();
+    h.svc.suspend("zone").unwrap();
+    assert!(crate::saves::read(&paths, "zone").unwrap().is_some());
+}
+
+/// Beside named ones, a restore that fails boots the default zone VM from its disk; the gw VM and
+/// the named one run on, and up says why.
+#[test]
+fn plain_up_beside_named_ones_whose_restore_fails_boots_the_default_one_from_its_disk() {
+    let h = home(|_| {});
+    let paths = h.f.1.clone().unwrap();
+    std::fs::create_dir_all(paths.disks.join("zone")).unwrap();
+    std::fs::write(paths.disk("zone"), b"disk").unwrap();
+    h.create("shop");
+    h.svc.up().unwrap();
+    h.svc.suspend("zone").unwrap();
+    let svc = Service::new(h.f.clone(), fast());
+    svc.up_vm("shop").unwrap();
+    h.f.w().restore_fails = true;
+    let gw = h.f.proc("gw");
+    let n = h.f.calls().len();
+    let st = svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    let c = h.since(n);
+    let at = |s: &str| {
+        c.iter()
+            .position(|x| x == s)
+            .unwrap_or_else(|| panic!("{s}: {c:?}"))
+    };
+    assert!(at("restore zone") < at("start zone"), "{c:?}");
+    assert!(
+        gw.lock().unwrap().exited.is_none(),
+        "the gw VM was not restarted"
+    );
+    let shop = svc
+        .zone_vms()
+        .unwrap()
+        .vms
+        .into_iter()
+        .find(|v| v.name == "shop");
+    assert_eq!(shop.map(|v| v.state), Some(VmState::Running));
+    let z = st.vms.iter().find(|v| v.name == "zone").unwrap();
+    assert!(
+        z.resumed
+            .as_ref()
+            .is_some_and(|r| !r.restored && r.why.is_some()),
+        "{z:?}"
+    );
+    assert_eq!(crate::saves::read(&paths, "zone").unwrap(), None);
+    assert!(!crate::saves::restoring(&paths, "zone").exists());
+    svc.down().unwrap();
+}

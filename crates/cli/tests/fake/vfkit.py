@@ -9,8 +9,14 @@
   own end next to it as vfkit does
 - the console (virtio-serial,logFilePath=...): a boot's first line and, at the end, a last one;
   with a file <first disk>.flood, lines without end in between
+- save and restore (vfkit-suspend.patch): POST /vm/save {"path": P} writes P (the boot's id) and
+  exits as after a stop; with a file <first disk>.nosave it answers 500 and runs on.
+  --restore-from P takes the boot's id from P instead of making one, and needs --machine-id's file
+  (made when missing at a boot); a P that is not a save makes it exit 1. The control command
+  "boot-id" answers the id
 Prints its arguments on stdout first.
 """
+import json
 import os
 import socket
 import struct
@@ -40,6 +46,28 @@ for i, a in enumerate(args):
         s.bind(own_end)
 if not ctl or not rest:
     sys.exit("missing the control or the REST socket")
+machine_id = restore_from = None
+for i, a in enumerate(args):
+    if a == "--machine-id":
+        machine_id = args[i + 1]
+    if a == "--restore-from":
+        restore_from = args[i + 1]
+boot_id = os.urandom(8).hex()
+if restore_from:
+    if not machine_id or not os.path.exists(machine_id):
+        sys.exit("--restore-from needs the --machine-id file of the saved VM")
+    try:
+        with open(restore_from, "rb") as f:
+            saved = f.read()
+    except OSError as e:
+        sys.exit("restore from %s: %s" % (restore_from, e))
+    if not saved.startswith(b"saved:"):
+        sys.exit("restore from %s: not a saved state" % restore_from)
+    boot_id = saved[len(b"saved:"):].decode()
+    print("restored " + boot_id, flush=True)
+elif machine_id and not os.path.exists(machine_id):
+    with open(machine_id, "wb") as f:
+        f.write(os.urandom(16))
 
 
 def recv_exact(c, n):
@@ -85,7 +113,8 @@ def serve_ctl(l):
         try:
             _, n = struct.unpack(">II", recv_exact(c, 8))
             cmd = recv_exact(c, n)
-            c.sendall(b"o" + struct.pack(">I", len(cmd)) + cmd + b"x" + struct.pack(">Ii", 4, 0))
+            out = boot_id.encode() if cmd == b"boot-id" else cmd
+            c.sendall(b"o" + struct.pack(">I", len(out)) + out + b"x" + struct.pack(">Ii", 4, 0))
             c.close()
             if cmd == b"systemctl poweroff":
                 bye()
@@ -103,6 +132,20 @@ def serve_rest(l):
             if not x:
                 break
             req += x
+        if req.startswith(b"POST /vm/save "):
+            path = json.loads(req.split(b"\r\n\r\n", 1)[1])["path"]
+            if os.path.exists(disk + ".nosave"):
+                body = b'{"error":"save: the test refuses it","resumed":true}'
+                c.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+                c.close()
+                continue
+            with open(path, "wb") as f:
+                f.write(b"saved:" + boot_id.encode())
+            body = b'{"pauseMs":1,"saveMs":2}'
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
+            c.close()
+            time.sleep(0.2)
+            bye()
         if b"HardStop" in req:
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             c.close()

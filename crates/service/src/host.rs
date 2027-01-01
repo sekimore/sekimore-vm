@@ -220,6 +220,10 @@ impl Host for RealHost {
             api: p.vmm_api(vm),
             console: p.console(vm),
             console_sock: p.console_sock(vm),
+            // only a zone VM is saved, and only vfkit saves yet (Issue #204)
+            machine_id: (vm != "gw" && !self.vmm.hybrid_vsock())
+                .then(|| crate::saves::machine_id(p, vm)),
+            restore: None,
         }
     }
 

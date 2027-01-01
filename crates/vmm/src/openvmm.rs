@@ -615,6 +615,8 @@ mod tests {
             api: PathBuf::from(r"C:\run\zone-vmm.sock"),
             console: PathBuf::from(r"C:\r\com1.log"),
             console_sock: PathBuf::from(r"C:\run\zone-com1.sock"),
+            machine_id: None,
+            restore: None,
         }
     }
 
