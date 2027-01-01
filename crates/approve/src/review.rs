@@ -3,6 +3,8 @@
 
 use std::fmt::Write;
 
+use serde::Serialize;
+
 use sekimore_gw_config::rules::{effective, Project, Settings};
 
 use crate::groups::OfMany;
@@ -247,6 +249,32 @@ fn cut(out: &mut String, c: &Cut, zone: &str) {
     out.push('\n');
 }
 
+/// The kinds of [`Warning`], stable words for a client.
+pub mod warning {
+    /// Hosts in the person's own network that the version opens.
+    pub const PRIVATE_HARM: &str = "private_harm";
+    /// Rules for a forge that can do harm (merge, delete, push to the default branch, ...).
+    pub const FORGE_HARM: &str = "forge_harm";
+    /// `git_signing` is held back by the settings and opens later, without a question.
+    pub const GIT_SIGNING_LATER: &str = "git_signing_later";
+    /// An upstream proxy and a wildcard: the wildcard may reach hosts behind the proxy.
+    pub const PROXY_WILDCARD: &str = "proxy_wildcard";
+}
+
+/// What `approve` says directly before its question, a line or a part of its line each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Warning {
+    /// One of [`warning`].
+    pub kind: &'static str,
+    /// As the terminal has it.
+    pub text: String,
+    /// The lines of the review it stands for, as the terminal has them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+}
+
+const PROXY_WILDCARD: &str = "behind a wildcard: where only your upstream proxy knows a name, its address is not checked, and it can be a host inside that network";
+
 /// What a person is shown.
 #[derive(Debug)]
 pub struct Review {
@@ -258,6 +286,29 @@ pub struct Review {
     pub together: bool,
     /// Something opens by a wildcard.
     pub wildcards: bool,
+    /// Those of `count` that warn, in its order.
+    harm: Vec<Warning>,
+}
+
+impl Review {
+    /// What is said directly before the question, in its order: the parts of `count` that warn,
+    /// then what a wildcard can reach when the settings have an upstream proxy. The one source of
+    /// these lines for the terminal and for `status --json`.
+    pub fn warnings(&self, proxy: bool) -> Vec<Warning> {
+        let mut v = self.harm.clone();
+        if proxy && self.wildcards {
+            v.push(Warning {
+                kind: warning::PROXY_WILDCARD,
+                text: PROXY_WILDCARD.into(),
+                lines: Vec::new(),
+            });
+        }
+        v
+    }
+}
+
+fn lines_of(text: &str) -> Vec<String> {
+    text.lines().map(String::from).collect()
 }
 
 /// The review: every line that opens or closes something, what is cut off, and the keys that do
@@ -296,17 +347,32 @@ pub fn review(
     let hosts = private_of_trusted(config, others);
     let private = |v: &[Change]| v.iter().filter(|c| c.harm()).count();
     let private = private(&ch.added) + private(&ch.removed);
+    let mut harm = Vec::new();
     if private > 0 {
         out.push_str("opens in your own network, and can do harm:\n");
+        let mut section = String::new();
         for (v, added) in [(&ch.added, true), (&ch.removed, false)] {
             let harm = v.iter().filter(|c| c.harm());
-            harm.for_each(|c| change(&mut out, &lines, c, added, key, &hosts));
+            harm.for_each(|c| change(&mut section, &lines, c, added, key, &hosts));
         }
+        out.push_str(&section);
+        harm.push(Warning {
+            kind: warning::PRIVATE_HARM,
+            text: format!("{private} in your own network can do harm"),
+            lines: lines_of(&section),
+        });
     }
     let harmful = forges.count(OfMany::harm);
     if harmful > 0 {
         out.push_str("opens on a forge, and can do harm:\n");
-        forges.write(&mut out, each, OfMany::harm);
+        let mut section = String::new();
+        forges.write(&mut section, each, OfMany::harm);
+        out.push_str(&section);
+        harm.push(Warning {
+            kind: warning::FORGE_HARM,
+            text: format!("{harmful} on a forge can do harm"),
+            lines: lines_of(&section),
+        });
     }
     for (title, effect) in [("opens", "opens"), ("closes", "closes")] {
         let here = |l: &OfMany| l.effect == effect && !l.harm();
@@ -342,14 +408,13 @@ pub fn review(
     if gone > 0 {
         let _ = write!(count, ": {new} by new lines, {gone} by lines taken out");
     }
-    if private > 0 {
-        let _ = write!(count, "; {private} in your own network can do harm");
-    }
-    if harmful > 0 {
-        let _ = write!(count, "; {harmful} on a forge can do harm");
-    }
     if ch.opens && new + gone == 0 {
         count = "opens something, and the gateway did not say by which line".into();
+        // not said before the question then
+        harm.clear();
+    }
+    for w in &harm {
+        let _ = write!(count, "; {}", w.text);
     }
     let rest: Vec<&Change> = ch
         .added
@@ -372,8 +437,18 @@ pub fn review(
     }
     // before the question, as nothing asks again when it opens
     let signing = |c: &Cut| c.key == SIGNING;
-    if c.held_back.iter().flatten().any(signing) {
-        count += "; git_signing opens later, without a question: see above";
+    if let Some(s) = c.held_back.iter().flatten().find(|c| signing(c)) {
+        let w = Warning {
+            kind: warning::GIT_SIGNING_LATER,
+            text: "git_signing opens later, without a question: see above".into(),
+            lines: {
+                let mut l = String::new();
+                cut(&mut l, s, zones(&s.key));
+                lines_of(&l)
+            },
+        };
+        let _ = write!(count, "; {}", w.text);
+        harm.push(w);
     }
     for (title, v, held) in [
         ("cut off by your ceiling:", &c.over_ceiling, false),
@@ -411,6 +486,7 @@ pub fn review(
         text: out,
         count,
         wildcards: wild > 0,
+        harm,
         together: !each && forges.lines.iter().any(|l| l.of.len() > 1),
     })
 }

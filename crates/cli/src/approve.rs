@@ -15,7 +15,7 @@ use sekimore_vm_api::{
 };
 use sekimore_vm_api::{ProxyStatus, ProxyTold, PATH_PROXY};
 use sekimore_vm_approve::key::Key;
-use sekimore_vm_approve::review::{review, safe};
+use sekimore_vm_approve::review::{review, safe, warning};
 use sekimore_vm_approve::settings::Settings;
 use sekimore_vm_approve::store::{short, Approval, Request, Store};
 use sekimore_vm_approve::versions::{self, Version, ZoneVersions};
@@ -308,8 +308,11 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         println!("{l}");
     }
     println!("{}", r.count);
-    if settings.proxy && r.wildcards {
-        println!("behind a wildcard: where only your upstream proxy knows a name, its address is not checked, and it can be a host inside that network");
+    // the rest of what `status --json` gives as the waiting version's warnings; the others are in
+    // the count
+    let later = r.warnings(settings.proxy);
+    for w in later.iter().filter(|w| w.kind == warning::PROXY_WILDCARD) {
+        println!("{}", w.text);
     }
     // the command again as it was given, for a caller without a terminal
     let mut again = format!("sekimore-vm approve {project}");
@@ -594,6 +597,10 @@ pub struct Rules {
     /// The key for signatures of git that the settings name now.
     #[serde(skip_serializing_if = "Option::is_none")]
     signing_key: Option<String>,
+    /// The settings have an upstream proxy, as `approve` reads them for its warnings. None: the
+    /// host config does not read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<bool>,
     /// For each zone: when the approved version and the ones before it were approved, and what
     /// each changes; from the approval store and the project's file, not from the gateway.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -637,6 +644,7 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
                 r.ceiling = Some(s.describe());
                 r.limits_gone = limits_gone(a, &s);
             }
+            r.proxy = Some(s.proxy);
             r.signing_key = s.signing_key;
         }
         Err(e) if a.is_some() => r.errors.push(e),
@@ -662,6 +670,8 @@ pub fn look(paths: &Paths, st: Option<&Status>) -> Rules {
             let c = versions::Context {
                 settings,
                 zones: &zs,
+                signing_key: r.signing_key.as_deref(),
+                proxy: r.proxy.unwrap_or(false),
             };
             r.versions = versions::of_zones(&store, a, waiting.as_deref(), &c);
         }
@@ -933,6 +943,8 @@ fn history(paths: &Paths, project: &str) -> Result<bool, String> {
     let c = versions::Context {
         settings: &settings,
         zones: &zs,
+        signing_key: s.signing_key.as_deref(),
+        proxy: s.proxy,
     };
     print!(
         "{}",
