@@ -563,7 +563,7 @@ dependencies = [
 [[package]]
 name = "sekimore-gw-approval"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=8bdf9180b254c3e3603078a2d712dfdee46fd837#8bdf9180b254c3e3603078a2d712dfdee46fd837"
 dependencies = [
  "base64",
  "ring",
@@ -572,7 +572,7 @@ dependencies = [
 [[package]]
 name = "sekimore-gw-config"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=8bdf9180b254c3e3603078a2d712dfdee46fd837#8bdf9180b254c3e3603078a2d712dfdee46fd837"
 dependencies = [
  "sekimore-gw-approval",
  "sekimore-gw-core",
@@ -585,12 +585,12 @@ dependencies = [
 [[package]]
 name = "sekimore-gw-core"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=8bdf9180b254c3e3603078a2d712dfdee46fd837#8bdf9180b254c3e3603078a2d712dfdee46fd837"
 
 [[package]]
 name = "sekimore-gw-forge"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=8bdf9180b254c3e3603078a2d712dfdee46fd837#8bdf9180b254c3e3603078a2d712dfdee46fd837"
 dependencies = [
  "base64",
  "flate2",
@@ -604,7 +604,7 @@ dependencies = [
 [[package]]
 name = "sekimore-gw-signing"
 version = "0.5.0-dev"
-source = "git+https://github.com/sekimore/sekimore-gw?rev=7ffa05a1f5552cb743947f2c760016c6125a0792#7ffa05a1f5552cb743947f2c760016c6125a0792"
+source = "git+https://github.com/sekimore/sekimore-gw?rev=8bdf9180b254c3e3603078a2d712dfdee46fd837#8bdf9180b254c3e3603078a2d712dfdee46fd837"
 dependencies = [
  "base64",
  "ring",
