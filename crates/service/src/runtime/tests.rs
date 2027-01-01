@@ -1637,78 +1637,32 @@ fn a_page_of_the_gateways_records_goes_with_its_query() {
     assert!(f.w().calls.is_empty(), "{:?}", f.w().calls);
 }
 
-/// The host notes which containers were handed files, for `up` to know whether a zone VM too old to
-/// take them can have any: before a set with files, gone after an empty one was taken, kept when
-/// that failed; and of the disk it was put for.
+/// What the agent says when it does not take a set is what the daemon says, approved or not: a
+/// withdrawal that did not get there is never taken for one that did.
 #[test]
-fn a_note_says_which_containers_may_have_the_gateways_files() {
-    use crate::bundle::{maybe_given, OLD};
-    use sekimore_vm_proto::enter::Zone;
+fn an_agent_that_does_not_take_the_files_is_said_whole() {
     let bundle =
         serde_json::json!({"format": 1, "name": "sandbox", "folder": "/opt/sekimore/gateway",
         "files": [{"path": "ca.crt", "mode": "0444", "content_base64": "UEVN"}], "env": []})
         .to_string();
-    let d = sekimore_vm_sync::testdir::TestDir::new();
-    let paths = crate::config::Paths::from_lookup(|k| match k {
-        "SEKIMORE_VM_HOME" => Some(d.join("state")),
-        "HOME" => Some(d.join("u")),
-        _ => None,
-    })
-    .unwrap();
-    let disk = paths.disk("zone");
-    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
-    std::fs::write(&disk, b"").unwrap();
-    let mut f = Fake::new(|w| {
+    let f = Fake::new(|w| {
         w.bundles.insert("sandbox", (200, bundle.clone()));
         w.bundles.insert("trusted", (404, "{}".into()));
     });
-    f.1 = Some(paths);
     let s = Service::new(f.clone(), fast());
     s.up().unwrap();
     let errors = |approved| -> Vec<Option<String>> {
         let v = Api::bundles(&s, &Bundles { approved }).unwrap();
         v.into_iter().map(|z| z.error).collect()
     };
-    let noted = || [Zone::Sandbox, Zone::Trusted].map(|z| maybe_given(&disk, z));
-    assert_eq!(noted(), [false, false]);
-    // an agent that does not know the request: the note was put before, and stays
+    let said = Some("malformed session stream: unknown kind".to_string());
     f.w().refuses = Some("malformed session stream: unknown kind");
-    let old = Some(OLD.to_string());
-    assert_eq!(errors(true), [old.clone(), old.clone()]);
-    assert_eq!(noted(), [true, false]);
-    // nothing approved: the daemon says what the agent said; the note stays
-    assert_eq!(errors(false), [old.clone(), old.clone()]);
-    assert_eq!(noted(), [true, false]);
-    // only those words, whole: a container's hook says more
-    f.w().refuses = Some("the files are there, but the container did not take them in: malformed session stream: unknown kind");
-    assert_ne!(errors(false)[0], old);
-    assert_eq!(noted(), [true, false]);
-    // an empty set taken: the note goes
+    assert_eq!(errors(true), [said.clone(), said.clone()]);
+    assert_eq!(errors(false), [said.clone(), said]);
     f.w().refuses = None;
     assert_eq!(errors(false), [None, None]);
-    assert_eq!(noted(), [false, false]);
-    assert_eq!(errors(true)[0], None);
-    assert_eq!(noted(), [true, false]);
-    // a disk made again has none; a note that is not whole is taken to be one. Windows gives a file
-    // made again under the same name within 15 s the old one's creation time (tunnelling), and has
-    // no inode here: the note stays, on the safe side
-    std::fs::remove_file(&disk).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    std::fs::write(&disk, b"").unwrap();
-    assert_eq!(noted(), [cfg!(windows), false]);
-    std::fs::write(disk.with_file_name("gateway-files.sandbox"), "made 1").unwrap();
-    assert_eq!(noted(), [true, false]);
-    // both zones with files: noted at once, each in its own
-    f.w()
-        .bundles
-        .insert("trusted", (200, bundle.replace("sandbox", "trusted")));
-    for _ in 0..50 {
-        assert_eq!(errors(false), [None, None]);
-        assert_eq!(errors(true), [None, None]);
-        assert_eq!(noted(), [true, true]);
-    }
-    // a disk that cannot be told apart: noted all the same, and so taken to have them
-    std::fs::remove_file(&disk).unwrap();
-    crate::bundle::note_given(&disk, Zone::Sandbox).unwrap();
-    assert_eq!(noted(), [true, true]);
+    assert_eq!(
+        errors(true),
+        [None, Some("the gateway has no rules for it".into())]
+    );
 }

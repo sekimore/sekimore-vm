@@ -459,9 +459,9 @@ fn up_and_down_of_a_named_one_say_its_state() {
     }
 }
 
-/// A daemon from before named zone VMs: the routes are not there.
+/// A daemon without the routes: what it said, and no guess at its age.
 #[test]
-fn an_older_daemon_is_named() {
+fn a_daemon_without_the_routes_is_said_as_it_says_it() {
     let h = Home::new();
     std::fs::create_dir_all(h.paths.api_dir()).unwrap();
     let l = UnixListener::bind(h.paths.api_socket()).unwrap();
@@ -482,7 +482,7 @@ fn an_older_daemon_is_named() {
         let (code, _, err) = h.cli(args);
         assert_eq!(code, 1, "{args:?}");
         assert!(
-            err.contains("the daemon is an older one: down, then up"),
+            err.contains("no such path: /v1/vms") && !err.contains("older"),
             "{args:?}: {err}"
         );
     }

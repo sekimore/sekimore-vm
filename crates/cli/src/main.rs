@@ -419,11 +419,7 @@ fn call_with(
     let e = serde_json::from_slice::<ErrorBody>(&body)
         .map(|b| b.error)
         .unwrap_or_else(|_| format!("the daemon answered {code}"));
-    Err(match code {
-        // it was started by an older sekimore-vm
-        404 => format!("{e}. The daemon is an older one: down, then up, brings the new daemon"),
-        _ => e,
-    })
+    Err(e)
 }
 
 fn start_daemon(paths: &Paths) -> Result<(), String> {
@@ -535,15 +531,7 @@ fn named(paths: &Paths, cmd: &str, name: &str, json: bool) -> ExitCode {
         let e = serde_json::from_slice::<ErrorBody>(&body)
             .map(|b| b.error)
             .unwrap_or_else(|_| format!("the daemon answered {code}"));
-        return fail(
-            cmd,
-            match code {
-                404 if e.starts_with("no such path") => {
-                    "the daemon is an older one: down, then up, brings the new daemon".into()
-                }
-                _ => e,
-            },
-        );
+        return fail(cmd, e);
     }
     let v: sekimore_vm_api::ZoneVm = match serde_json::from_slice(&body) {
         Ok(v) => v,

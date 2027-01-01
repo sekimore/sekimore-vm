@@ -960,7 +960,7 @@ fn a_gateway_that_knows_no_proxy_is_fine_only_without_one() {
         let r = tell(code);
         assert_eq!(r.as_ref().ok().map(|t| t.taken), with_one, "{r:?}");
         if with_one.is_none() {
-            assert!(r.unwrap_err().contains("build the gw image again"));
+            assert_eq!(r.unwrap_err(), "the upstream proxy: ca_pem: not PEM");
         }
     }
     assert_eq!(
