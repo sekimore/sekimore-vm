@@ -189,6 +189,7 @@ fn build_args(s: &Start) -> Vec<String> {
     let option = match s.work {
         Work::BuildLog => "--log",
         Work::BuildImage => "--image",
+        Work::BuildStart => "--start",
         _ => "--live",
     };
     let mut a = vec![option.to_owned(), s.zone.as_str().to_owned()];

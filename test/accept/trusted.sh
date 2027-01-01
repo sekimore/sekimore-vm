@@ -51,11 +51,28 @@ ap_has "$_b" "^sekimore-vm: build: trusted from the trusted.Dockerfile approved 
   && ap_has "$_s" 'trusted.Dockerfile [0-9a-f]{12} waits for you' && [ "${_v%% *}" = v1 ]
 row trusted.build-after-change "$(verdict_of $?)" "the file says v2, nobody approved it: the build's log has v1 only ($(printf '%s' "$_l" | grep -c 'echo v1') lines, $(printf '%s' "$_l" | grep -c 'echo v2') of v2), status: $(printf '%s' "$_s" | grep 'waits for you'); trusted has ${_v%% *}"
 
+# withdrawn while the zone VM is down: its next start holds the built trusted until the host says
+# what is approved, and starts the image's own in its place, at once
+_o=$(svm down); _r=$(svm approve accept --withdraw); _c=$?
+_u=$(svm up); _uc=$?; _rd=$(zn ready 110)
+_v=$(td_in sh -c 'cat /svm-trusted 2>/dev/null || echo none; cat /work/svm-trusted-kept' | tr '\n' ' ')
+[ $_c = 0 ] && [ $_uc = 0 ] && [ "$_rd" = ok ] && ap_has "$_u" "trusted: the image's own trusted" && [ "$_v" = 'none kept ' ]
+row trusted.withdraw-down "$(verdict_of $?)" "withdrawn while down (exit $_c: $(printf '%s' "$_r" | grep trusted | tr '\n' ' ')); the next up (exit $_uc, containers $_rd): $(printf '%s' "$_u" | grep 'trusted:' | tr '\n' ' '); trusted has '$_v' (want none kept)"
+
+# built again from v2, approved: a start after down takes it; then withdrawn while it runs
+_r=$(svm approve accept --file "$AP_FILE" </dev/null)
+read -r _id _tid <<EOF
+$(td_ids "$_r")
+EOF
+_o=$(svm approve accept --file "$AP_FILE" --id "$_id" --trusted-id "${_tid:-none}"); _c0=$?
+_b=$(svm build trusted); _bc=$?
+{ svm down; svm up && zn ready 110; } >> "$R/trusted-build.txt" 2>&1
+_v0=$(td_in cat /svm-trusted | tr -d '\r')
 _r=$(svm approve accept --withdraw); _c=$?
 { svm down; svm up && zn ready 110; } >> "$R/trusted-build.txt" 2>&1
 _v=$(td_in sh -c 'cat /svm-trusted 2>/dev/null || echo none; cat /work/svm-trusted-kept' | tr '\n' ' ')
-[ $_c = 0 ] && ap_has "$_r" "the image's own trusted is ready" && [ "$_v" = 'none kept ' ]
-row trusted.withdraw "$(verdict_of $?)" "withdrawn: exit $_c, $(printf '%s' "$_r" | grep trusted | tr '\n' ' '); after down and up: '$_v' (want none kept)"
+[ $_c0 = 0 ] && [ $_bc = 0 ] && [ "$_v0" = v2 ] && [ $_c = 0 ] && ap_has "$_r" "the image's own trusted is ready" && [ "$_v" = 'none kept ' ]
+row trusted.withdraw "$(verdict_of $?)" "v2 approved (exit $_c0), built (exit $_bc), after down and up trusted has '$_v0' (want v2); withdrawn while it runs: exit $_c, $(printf '%s' "$_r" | grep trusted | tr '\n' ' '); after down and up: '$_v' (want none kept)"
 
 # as before: no file, nothing of it in trusted, the image's own rules
 rm -f "$TD_FILE"

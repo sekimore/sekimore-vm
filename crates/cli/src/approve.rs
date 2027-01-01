@@ -366,17 +366,10 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
             settings.limits(&project),
         )
         .map_err(|e| format!("keeping the approval: {e}"))?;
-    // trusted built from a Dockerfile that is no longer approved goes back to the image's own:
-    // noted now, done once the rules are in force (or by the next up)
-    let back = current
-        .as_ref()
-        .is_some_and(|c| c.trusted_dockerfile.is_some())
-        && approval.trusted_dockerfile.is_none();
-    if back {
-        store
-            .set_trusted_back_due(true)
-            .map_err(|e| format!("keeping the approval: {e}"))?;
-    }
+    // trusted built from a Dockerfile that is no longer approved is not taken again: done once the
+    // rules are in force. Every start checks it all the same (`trusted_start`)
+    let before = current.as_ref().and_then(|c| c.trusted_dockerfile.as_ref());
+    let back = before.is_some() && before != approval.trusted_dockerfile.as_ref();
     let named = name_secrets(paths, &approval, &req.bytes);
     let applied = way_out(&gw, &zs, &key, settings.proxy)
         .and_then(|()| apply(&gw, &zs, &key, &approval, &req.bytes, &settings.document));
@@ -396,7 +389,7 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     // in force, whatever comes of these
     let files = both(named, bring(paths, true));
     let back = match back {
-        true => trusted_back(paths, &store).map(|said| println!("{said}")),
+        true => trusted_back(paths).map(|said| println!("{said}")),
         false => Ok(()),
     };
     if approval.trusted_dockerfile.is_some() && trusted.is_some() {
@@ -500,11 +493,6 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
             )
         }
     };
-    if back {
-        store
-            .set_trusted_back_due(true)
-            .map_err(|e| e.to_string())?;
-    }
     let (named, (closed, files)) = no_secrets_and(paths, || {
         let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30));
         let runs = |name: &str| {
@@ -542,7 +530,7 @@ fn withdraw(paths: &Paths, a: &Args) -> Result<bool, String> {
     bad.extend(files.err());
     // after the zones are closed: nothing waits for this
     if back {
-        match trusted_back(paths, &store) {
+        match trusted_back(paths) {
             Ok(said) => println!("{said}"),
             Err(e) => bad.push(e),
         }
@@ -601,10 +589,9 @@ fn show_dockerfile(
 }
 
 /// Has the zone VM make trusted's next container the image's own, so that one built from a
-/// Dockerfile that is no longer approved is not taken again. The caller has noted it as due: when
-/// the zone VM does not run, or does not answer, the next `up` asks it ([`back_if_due`]).
-fn trusted_back(paths: &Paths, store: &Store) -> Result<String, String> {
-    let not = |e: String| format!("trusted is not taken back to the image's own container: {e}");
+/// Dockerfile that is no longer approved is not taken again. When the zone VM does not run, its next
+/// start does not take it either ([`trusted_start`]).
+fn trusted_back(paths: &Paths) -> Result<String, String> {
     let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30));
     let zone = st
         .iter()
@@ -612,63 +599,65 @@ fn trusted_back(paths: &Paths, store: &Store) -> Result<String, String> {
         .flat_map(|s| &s.vms)
         .any(|v| v.name == "zone" && v.state == VmState::Running);
     if !zone {
-        return Ok("trusted goes back to the image's own container: the next up tells the zone VM, and the down and up after it take it".into());
+        return Ok("trusted is the image's own container from the next up on".into());
     }
-    let said = ask_back(paths).map_err(|e| not(format!("{e}; the next up tries again")))?;
-    store
-        .set_trusted_back_due(false)
-        .map_err(|e| not(e.to_string()))?;
-    Ok(said)
-}
-
-/// After `up`: what [`trusted_back`] could not do then. None: nothing was due.
-pub fn back_if_due(paths: &Paths) -> Option<Result<String, String>> {
-    let store = Store::new(paths.approvals.clone());
-    if !store.trusted_back_due() {
-        return None;
-    }
-    // approved with a Dockerfile since: that is what trusted is to be built from
-    if matches!(store.current(), Ok(Some(a)) if a.trusted_dockerfile.is_some()) {
-        return store
-            .set_trusted_back_due(false)
-            .err()
-            .map(|e| Err(e.to_string()));
-    }
-    let said = ask_back(paths).map_err(|e| {
-        format!(
-            "trusted is not taken back to the image's own container: {e}; the next up tries again"
-        )
-    });
-    Some(said.and_then(|s| {
-        store
-            .set_trusted_back_due(false)
-            .map_err(|e| e.to_string())?;
-        Ok(s)
-    }))
-}
-
-/// The zone VM's `ct-build.sh --image trusted`, through the daemon.
-fn ask_back(paths: &Paths) -> Result<String, String> {
     let req = BuildRequest {
         image: true,
         ..BuildRequest::default()
     };
-    let body = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+    match ask_zone(paths, &req) {
+        Ok((0, said)) => Ok(format!(
+            "trusted: {said}. It is taken at the next sekimore-vm down and up"
+        )),
+        // a zone VM from before --image
+        Ok((2, _)) => Err(not_back(
+            "the zone VM's image is too old for this: build it again",
+        )),
+        Ok((c, _)) => Err(not_back(&format!("exit {c}; the next up does it"))),
+        Err(e) => Err(not_back(&format!("{e}; the next up does it"))),
+    }
+}
+
+fn not_back(e: &str) -> String {
+    format!("trusted is not taken back to the image's own container now: {e}")
+}
+
+/// At each `up`, before the containers are waited for: the zone VM starts trusted, which it holds
+/// at its boot when it is built from a Dockerfile, only if that is the Dockerfile approved now;
+/// otherwise the image's own in its place. None: nothing to say.
+pub fn trusted_start(paths: &Paths) -> Option<Result<String, String>> {
+    let store = Store::new(paths.approvals.clone());
+    // what cannot be read approves nothing
+    let approved = store
+        .current()
+        .ok()
+        .flatten()
+        .and_then(|a| a.trusted_dockerfile);
+    let req = BuildRequest {
+        start: true,
+        approved,
+        ..BuildRequest::default()
+    };
+    match ask_zone(paths, &req) {
+        Ok((0, said)) if said.is_empty() => None,
+        Ok((0, said)) => Some(Ok(format!("trusted: {said}"))),
+        // a zone VM from before it, which never held a built trusted
+        Ok((2, _)) => None,
+        Ok((c, said)) => Some(Err(format!("trusted is not started (exit {c}): {said}"))),
+        Err(e) => Some(Err(format!("trusted is not started: {e}"))),
+    }
+}
+
+/// One of the zone VM's `ct-build.sh` without a Dockerfile, for trusted: its exit code and stdout.
+fn ask_zone(paths: &Paths, req: &BuildRequest) -> Result<(u8, String), String> {
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     let conn = crate::enter::ask(paths, &build_path(Tenant::Trusted.as_str()), &body)?;
     let mut out = Vec::new();
     let code = crate::enter::session(conn, false, Some(Vec::new()), |b| {
         out.extend_from_slice(b);
         Ok(())
     })?;
-    let said = safe(String::from_utf8_lossy(&out).trim());
-    match code {
-        0 => Ok(format!(
-            "trusted: {said}. It is taken at the next sekimore-vm down and up"
-        )),
-        // a zone VM from before --image
-        2 => Err("the zone VM's image is too old for this: build it again".into()),
-        c => Err(format!("exit {c}")),
-    }
+    Ok((code, safe(String::from_utf8_lossy(&out).trim())))
 }
 
 /// For `build trusted`: the project, the version and the bytes of the trusted Dockerfile that is

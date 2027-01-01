@@ -46,6 +46,14 @@ pub struct BuildRequest {
     /// before is not taken. Left out when false, for a daemon from before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub image: bool,
+    /// Builds nothing: starts the zone's container if it does not run, with the image's own in
+    /// place of one built from another Dockerfile than `approved` (none: than any). Left out when
+    /// false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start: bool,
+    /// With `start`: the sha256 of the Dockerfile that is approved for the zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

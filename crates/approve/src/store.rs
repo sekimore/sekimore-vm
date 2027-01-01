@@ -390,26 +390,6 @@ impl Store {
         self.record("withdrawn", a)
     }
 
-    fn back_file(&self) -> PathBuf {
-        self.dir.join("trusted-back")
-    }
-
-    /// Whether trusted is still to go back to the image's own container: a Dockerfile was approved,
-    /// and no longer is, and the zone VM has not been told yet.
-    pub fn trusted_back_due(&self) -> bool {
-        self.back_file().exists()
-    }
-
-    pub fn set_trusted_back_due(&self, due: bool) -> io::Result<()> {
-        match due {
-            true => write(&self.back_file(), b""),
-            false => match std::fs::remove_file(self.back_file()) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-        }
-    }
-
     /// Whether anything was ever approved here: only then can the gateway have rules from here.
     pub fn used(&self) -> bool {
         self.dir.join("history.jsonl").exists()

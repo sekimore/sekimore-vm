@@ -82,19 +82,28 @@ fn build_of(method: &str, zone: &str, body: &[u8]) -> Result<Start, Refusal> {
             "trusted is built from its approved Dockerfile alone, without build arguments".into(),
         ));
     }
-    if req.image && (req.log || !req.args.is_empty()) {
-        return Err((400, "the image's own container takes nothing else".into()));
+    let others = req.log || !req.args.is_empty();
+    if (req.image && (others || req.start)) || (req.start && others) {
+        return Err((
+            400,
+            "the image's own container and a start take nothing else".into(),
+        ));
     }
+    if req.approved.is_some() && !req.start {
+        return Err((400, "approved goes with start".into()));
+    }
+    let (work, argv) = match (req.start, req.image, req.log) {
+        (true, _, _) => (Work::BuildStart, req.approved.into_iter().collect()),
+        (_, true, _) => (Work::BuildImage, req.args),
+        (_, _, true) => (Work::BuildLog, req.args),
+        _ => (Work::Build, req.args),
+    };
     Ok(Start {
-        work: match (req.image, req.log) {
-            (true, _) => Work::BuildImage,
-            (false, true) => Work::BuildLog,
-            (false, false) => Work::Build,
-        },
+        work,
         zone,
         root: false,
         tty: None,
-        argv: req.args,
+        argv,
     })
 }
 
@@ -248,6 +257,15 @@ mod tests {
         assert_eq!(e.0, 400);
         assert!(e.1.contains("without build arguments"), "{e:?}");
         assert_eq!(b(r#"{"image": true, "log": true}"#).unwrap_err().0, 400);
+        let sha = "0123456789abcdef".repeat(4);
+        let s = b(&format!(r#"{{"start": true, "approved": "{sha}"}}"#)).unwrap();
+        assert_eq!((s.work, s.argv), (Work::BuildStart, vec![sha.clone()]));
+        assert!(b(r#"{"start": true}"#).unwrap().argv.is_empty());
+        assert_eq!(
+            b(&format!(r#"{{"approved": "{sha}"}}"#)).unwrap_err().0,
+            400
+        );
+        assert_eq!(b(r#"{"start": true, "image": true}"#).unwrap_err().0, 400);
         let s = build_of("POST", "sandbox", br#"{"args": ["A=b"]}"#).unwrap();
         assert_eq!((s.zone, s.argv), (Zone::Sandbox, vec!["A=b".to_string()]));
     }

@@ -115,6 +115,10 @@ pub enum Work {
     /// The zone's next container from the image's own, with nothing built: what was built before
     /// is not taken any more. No arguments, no stdin.
     BuildImage,
+    /// The zone's container before its first start, against the sha256 of the Dockerfile that is
+    /// approved for it (`argv`: that, or nothing when none is): one built from another is not
+    /// started, the image's own is in its place. No stdin.
+    BuildStart,
 }
 
 /// What to run, and where.
@@ -220,6 +224,14 @@ const ROOT: u8 = 1;
 const TTY: u8 = 2;
 const LOG: u8 = 4;
 const IMAGE: u8 = 8;
+const START: u8 = 16;
+
+/// A sha256 as hex, as [`Work::BuildStart`] takes it.
+pub fn is_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 impl Start {
     /// Why it cannot be asked for, if so.
@@ -240,6 +252,10 @@ impl Start {
             Work::BuildImage if !self.argv.is_empty() => {
                 return Err("the image's own container with arguments")
             }
+            Work::BuildStart if self.argv.len() > 1 || !self.argv.iter().all(|a| is_sha256(a)) => {
+                return Err("a start takes one sha256 at most")
+            }
+            Work::BuildStart => {}
             _ if !self.argv.iter().all(|a| is_build_arg(a)) => {
                 return Err("a build argument is NAME=value, in one line")
             }
@@ -259,7 +275,8 @@ impl Start {
             flag(self.root, ROOT)
                 | flag(self.tty.is_some(), TTY)
                 | flag(self.work == Work::BuildLog, LOG)
-                | flag(self.work == Work::BuildImage, IMAGE),
+                | flag(self.work == Work::BuildImage, IMAGE)
+                | flag(self.work == Work::BuildStart, START),
         );
         if let Some(t) = &self.tty {
             b.extend_from_slice(&size_bytes(t.size));
@@ -277,7 +294,7 @@ impl Start {
         v.extend_from_slice(&PROTOCOL.to_be_bytes());
         v.push(match self.work {
             Work::Exec => KIND_EXEC,
-            Work::Build | Work::BuildLog | Work::BuildImage => KIND_BUILD,
+            Work::Build | Work::BuildLog | Work::BuildImage | Work::BuildStart => KIND_BUILD,
         });
         v.extend_from_slice(&(b.len() as u32).to_be_bytes());
         v.extend_from_slice(&b);
@@ -308,14 +325,15 @@ impl Start {
             _ => return Err(EnterError::Malformed("unknown zone")),
         };
         let flags = take(&mut b, 1)?[0];
-        let work = match (build, flags & LOG != 0, flags & IMAGE != 0) {
-            (false, false, false) => Work::Exec,
-            (true, false, false) => Work::Build,
-            (true, true, false) => Work::BuildLog,
-            (true, false, true) => Work::BuildImage,
+        let work = match (build, flags & (LOG | IMAGE | START)) {
+            (false, 0) => Work::Exec,
+            (true, 0) => Work::Build,
+            (true, LOG) => Work::BuildLog,
+            (true, IMAGE) => Work::BuildImage,
+            (true, START) => Work::BuildStart,
             _ => return Err(EnterError::Malformed("unknown flags")),
         };
-        if flags & !(ROOT | TTY | LOG | IMAGE) != 0 {
+        if flags & !(ROOT | TTY | LOG | IMAGE | START) != 0 {
             return Err(EnterError::Malformed("unknown flags"));
         }
         let tty = if flags & TTY != 0 {
@@ -552,6 +570,18 @@ mod tests {
         let flags = b.len() - 1;
         b[flags] |= LOG;
         assert!(read_start(&b).is_err());
+        s.work = Work::BuildStart;
+        assert_eq!(read_start(&s.encode().unwrap()).unwrap(), s);
+        s.argv = vec!["0123456789abcdef".repeat(4)];
+        assert_eq!(read_start(&s.encode().unwrap()).unwrap(), s);
+        for bad in [
+            vec!["0123456789ABCDEF".repeat(4)],
+            vec!["--image".into()],
+            vec!["0".repeat(64), "1".repeat(64)],
+        ] {
+            s.argv = bad;
+            assert!(s.encode().is_err(), "{:?}", s.argv);
+        }
     }
 
     #[test]

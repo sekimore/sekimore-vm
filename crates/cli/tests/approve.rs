@@ -87,6 +87,10 @@ struct World {
     /// The bodies of the builds asked for, with their zone; each is answered as the zone VM's
     /// `ct-build.sh --image` does when it made the image's own container.
     builds: Vec<(String, Value)>,
+    /// What the zone VM says to a start (`ct-build.sh --start`); nothing when all was as approved.
+    start_says: Option<&'static str>,
+    /// How many builds had been asked for at each wait for the containers.
+    waited: Vec<usize>,
 }
 
 impl World {
@@ -216,6 +220,9 @@ impl World {
             "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
                 self.applied_at_ready = self.applied.len();
+                if path == "/v1/ready" {
+                    self.waited.push(self.builds.len());
+                }
                 let mut gw = vm("gw");
                 if self.gw_gone {
                     gw["state"] = "failed".into();
@@ -317,6 +324,8 @@ impl Host {
             order: vec![],
             real_check: false,
             builds: vec![],
+            start_says: None,
+            waited: vec![],
             applied: vec![],
             checks: vec![],
             secrets: Value::Null,
@@ -345,13 +354,17 @@ impl Host {
                         }
                     }
                     if let Some(z) = sekimore_vm_api::enter::build_zone(&r.path) {
-                        let body = serde_json::from_slice(&r.body).unwrap();
+                        let body: Value = serde_json::from_slice(&r.body).unwrap();
+                        let start = body["start"] == true;
                         w.lock().unwrap().builds.push((z.into(), body));
                         let head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: sekimore-vm-session\r\n\r\n";
                         c.write_all(head.as_bytes()).unwrap();
-                        let said = format!(
-                            "the image's own {z} is ready: {z} uses it from its next start on\n"
-                        );
+                        let said = match start {
+                            true => w.lock().unwrap().start_says.unwrap_or_default().to_string(),
+                            false => format!(
+                                "the image's own {z} is ready: {z} uses it from its next start on\n"
+                            ),
+                        };
                         ToHost::Stdout(said.into_bytes()).write(&mut c).unwrap();
                         ToHost::Exit(0).write(&mut c).unwrap();
                         return;
@@ -2867,15 +2880,18 @@ fn a_trusted_dockerfile_without_digests_or_as_a_link_is_refused() {
     assert!(!h.dir.join("approvals/current.json").exists());
 }
 
-/// A withdrawal, or an approval without the file, takes trusted back to the image's own container;
-/// when the zone VM does not run, the next `up` does.
+/// A withdrawal, or an approval without the file or with another, makes the image's own trusted
+/// wait while the zone VM runs; and every start tells the zone VM what is approved before the
+/// containers are waited for, so that a trusted built from another Dockerfile is never started.
 #[test]
-fn without_an_approved_dockerfile_trusted_goes_back_to_the_images_own() {
+fn without_the_approved_dockerfile_trusted_is_the_images_own() {
     let h = Host::new("df-back");
     let f = h.file();
+    let builds = |h: &Host| h.world.lock().unwrap().builds.clone();
+    let tr = |v: Value| ("trusted".to_string(), v);
     h.dockerfile(PINNED);
     let (id, tid) = h.ids();
-    let (code, _, err) = h.run(&[
+    let both = [
         "approve",
         "shop",
         "--file",
@@ -2884,8 +2900,20 @@ fn without_an_approved_dockerfile_trusted_goes_back_to_the_images_own() {
         &id,
         "--trusted-id",
         &tid,
-    ]);
+    ];
+    let (code, _, err) = h.run(&both);
     assert_eq!(code, 0, "{err}");
+    assert!(builds(&h).is_empty());
+    // a start: the zone VM hears which Dockerfile is approved, before the wait
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        builds(&h),
+        [tr(
+            json!({"args": [], "log": false, "start": true, "approved": tid})
+        )]
+    );
+    assert_eq!(h.world.lock().unwrap().waited, [1], "told before the wait");
     let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -2893,50 +2921,66 @@ fn without_an_approved_dockerfile_trusted_goes_back_to_the_images_own() {
         "{out}"
     );
     assert_eq!(
-        h.world.lock().unwrap().builds,
-        [(
-            "trusted".to_string(),
-            json!({"args": [], "log": false, "image": true})
-        )]
+        builds(&h)[1],
+        tr(json!({"args": [], "log": false, "image": true}))
     );
-    assert!(!h.dir.join("approvals/trusted-back").exists());
-
-    // approved again without the file, while the zone VM does not run
-    let (code, _, err) = h.run(&[
+    // withdrawn while the zone VM does not run: its next start is told that nothing is approved
+    let (code, _, err) = h.run(&both);
+    assert_eq!(code, 0, "{err}");
+    h.world.lock().unwrap().zone_stopped = true;
+    let (code, out, err) = h.run(&["approve", "shop", "--withdraw"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.ends_with("trusted is the image's own container from the next up on\n"),
+        "{out}"
+    );
+    assert_eq!(builds(&h).len(), 2);
+    {
+        let mut w = h.world.lock().unwrap();
+        w.zone_stopped = false;
+        w.start_says =
+            Some("the image's own trusted: no Dockerfile of it is approved, or another one, now");
+    }
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        builds(&h)[2],
+        tr(json!({"args": [], "log": false, "start": true}))
+    );
+    assert!(
+        err.contains("sekimore-vm: up: trusted: the image's own trusted: no Dockerfile of it is approved, or another one, now\n"),
+        "{err}"
+    );
+    // another Dockerfile approved: the one built from the first is not taken again either
+    h.world.lock().unwrap().start_says = None;
+    let (code, _, err) = h.run(&both);
+    assert_eq!(code, 0, "{err}");
+    h.dockerfile(&format!("{PINNED}USER 1000\n"));
+    let (id2, tid2) = h.ids();
+    let other = [
         "approve",
         "shop",
         "--file",
         &f,
         "--id",
-        &id,
+        &id2,
         "--trusted-id",
-        &tid,
-    ]);
+        &tid2,
+    ];
+    let (code, out, err) = h.run(&other);
     assert_eq!(code, 0, "{err}");
-    std::fs::remove_file(h.dir.join("trusted.Dockerfile")).unwrap();
-    h.world.lock().unwrap().zone_stopped = true;
-    let (code, out, err) = h.run(&["approve", "shop", "--file", &f, "--id", &id]);
-    assert_eq!(code, 0, "{out}{err}");
     assert!(
-        out.contains(
-            "trusted goes back to the image's own container: the next up tells the zone VM"
-        ),
+        out.contains("It is taken at the next sekimore-vm down and up\n"),
         "{out}"
     );
-    assert!(h.current()["trusted_dockerfile"].is_null());
-    assert_eq!(h.world.lock().unwrap().builds.len(), 1);
-    assert!(h.dir.join("approvals/trusted-back").exists());
-    h.world.lock().unwrap().zone_stopped = false;
-    let (code, _, err) = h.run(&["up"]);
-    assert_eq!(code, 0, "{err}");
     assert!(
-        err.contains("sekimore-vm: up: trusted: the image's own trusted is ready"),
-        "{err}"
+        out.contains("build trusted from it: sekimore-vm build trusted\n"),
+        "{out}"
     );
-    assert_eq!(h.world.lock().unwrap().builds.len(), 2);
-    assert!(!h.dir.join("approvals/trusted-back").exists());
-    // nothing more at the next one
-    let (_, _, err) = h.run(&["up"]);
-    assert!(!err.contains("trusted"), "{err}");
-    assert_eq!(h.world.lock().unwrap().builds.len(), 2);
+    assert_eq!(builds(&h).last().unwrap().1["image"], true);
+    // the same one again: nothing
+    let n = builds(&h).len();
+    let (code, _, _) = h.run(&other);
+    assert_eq!(code, 0);
+    assert_eq!(builds(&h).len(), n);
 }

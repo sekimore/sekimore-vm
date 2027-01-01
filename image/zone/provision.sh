@@ -702,6 +702,8 @@ cat > /usr/local/lib/sekivm/ct-start.sh <<'EOF'
 # the next: with an unmarked <container>, <container>-old is the last good one; with a marked one, a
 # leftover. So the one that is kept when a new one takes over has always passed.
 set -u
+# --boot: one built from a Dockerfile waits for the host (ct-build.sh --start), which knows what is approved
+boot=; [ "$1" != --boot ] || { boot=1; shift; }
 c=$1 say=
 fail() { echo "ERROR: $*" >&2; exit 1; }
 # what programs say can be the container's words, without end: cut while it is read, the rest is let
@@ -719,6 +721,14 @@ mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock 9
 mkdir -p "/run/sekivm/gateway/$c"
 look
+if [ -n "$boot" ]; then
+  built() { [ -n "$(incus config get "$1" user.sekivm.dockerfile </dev/null 2>/dev/null)" ]; }
+  for x in "$c-next" "$c" "$c-old"; do
+    has "$x" || continue
+    [ "$x" != "$c-next" ] || [ "$(incus config get "$x" user.sekivm.made </dev/null)" = true ] || continue
+    if built "$x"; then touch "/run/sekivm/held-$c"; echo "$c is built from a Dockerfile: it starts when the host says which is approved"; exit 0; fi
+  done
+fi
 # homes: what the image has in /home and the volume has not. Only here, where no container uses the
 # volume: a link put there meanwhile would lead this copy out of it. What does not work leaves that home
 # out, until the next start: the volume is the container's, which could stop its replacement otherwise
@@ -805,6 +815,9 @@ cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 # ct-build.sh --cancel <container> [<pid>]                      stops the build that runs; only if <pid> is its
 # ct-build.sh --image <container>                               the image's own container from the next start on:
 #                                                               what was built is not taken any more
+# ct-build.sh --start <container> [<sha256>]                     starts it unless it runs; one built from another
+#                                                               Dockerfile than <sha256> (none: than any) is not
+#                                                               started nor kept: the image's own in its place
 # Builds from exactly the bytes on stdin, in the container's own dockerd: so what the Dockerfile runs
 # has this container's wire, rules, limits and confinement, and nothing of it runs in the VM. There is
 # no build context: COPY and ADD of local files fail. The result becomes <container>-next (ct-make.sh),
@@ -815,8 +828,8 @@ cat > /usr/local/lib/sekivm/ct-build.sh <<'EOF'
 set -eu
 LOG_KIB=2048 FILE_KIB=1024 SECS=${BUILD_SECS:-3600} FREE_MIB=1024 KEEP_MIB=512
 lib=/usr/local/lib/sekivm tag=sekivm-build:latest
-cancel='' live='' log='' image=''
-case ${1:-} in --cancel) cancel=1; shift ;; --live) live=1; shift ;; --log) log=1; shift ;; --image) image=1; shift ;; esac
+cancel='' live='' log='' image='' start=''
+case ${1:-} in --cancel) cancel=1; shift ;; --live) live=1; shift ;; --log) log=1; shift ;; --image) image=1; shift ;; --start) start=1; shift ;; esac
 # trusted too: the host sends only the Dockerfile the person approved, and nothing in a zone reaches this
 c=${1:-}; [ -f "/etc/sekivm/ct-$c.env" ] || { echo "usage: ct-build.sh [--live|--log|--cancel|--image] sandbox|trusted [<name>=<value> ...] < Dockerfile" >&2; exit 2; }
 shift
@@ -832,6 +845,36 @@ if [ -n "$image" ]; then
   fi
   o=$("$lib/ct-make.sh" "$c" sekivm-zone 2>&1) || { echo "ERROR: $(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | tr -d '\000-\037\177' | cut -c1-300)" >&2; exit 1; }
   echo "the image's own $c is ready: $c uses it from its next start on"
+  exit 0
+fi
+if [ -n "$start" ]; then
+  # the host's word on what is approved, at each up: a container held at boot (ct-start.sh --boot)
+  # starts only after it. Nothing built from another Dockerfile starts or stays to go back to
+  want=
+  if [ -n "${1:-}" ]; then [[ $1 =~ ^[0-9a-f]{64}$ ]] || { echo "usage: ct-build.sh --start $c [<sha256>]" >&2; exit 2; }; want=sha256:$1; fi
+  exec 8> "/run/sekivm/build-$c.lock"; flock -n 8 || { echo "ERROR: a build of $c runs" >&2; exit 1; }
+  has() { incus list -c n -f csv </dev/null | grep -qx "$1"; }
+  made() { [ "$(incus config get "$1" user.sekivm.made </dev/null 2>/dev/null)" = true ]; }
+  other() { has "$1" && { f=$(incus config get "$1" user.sekivm.dockerfile </dev/null 2>/dev/null) || return 0; [ -n "$f" ] && [ "$f" != "$want" ]; }; }
+  running() { [ "$(incus list "^$c\$" -c s -f csv </dev/null)" = RUNNING ]; }
+  said=
+  if { made "$c-next" && other "$c-next"; } || { ! made "$c-next" && other "$c"; }; then
+    o=$("$lib/ct-make.sh" "$c" sekivm-zone 2>&1) || { echo "ERROR: the image's own $c: $(echo "$o" | tail -n 1 | sed 's/^ERROR: //' | tr -d '\000-\037\177' | cut -c1-300)" >&2; exit 1; }
+    said="the image's own $c: no Dockerfile of it is approved, or another one"
+  fi
+  if running; then
+    rm -f "/run/sekivm/held-$c"
+    [ -z "$said" ] || echo "$said, from its next start on"
+    exit 0
+  fi
+  # nor one to go back to when the image's own does not start
+  for x in "$c" "$c-old"; do
+    ! other "$x" || incus delete -f "$x" </dev/null >/dev/null 2>&1 || { echo "ERROR: $x is built from another Dockerfile and is not deleted" >&2; exit 1; }
+  done
+  rm -f "/run/sekivm/held-$c"
+  o=$("$lib/ct-start.sh" "$c" 2>&1); r=$?
+  [ $r = 0 ] || { echo "$o" | tail -n 3 | tr -d '\000-\011\013-\037\177' >&2; exit $r; }
+  [ -z "$said" ] || echo "$said, now"
   exit 0
 fi
 if [ -n "$log" ]; then
@@ -1039,9 +1082,9 @@ RemainAfterExit=yes
 ExecStart=/usr/bin/incus admin waitready --timeout 60
 # with a new container that was made meanwhile, or the one before when that one does not start
 ExecStart=-/usr/local/lib/sekivm/ct-start.sh sandbox
-ExecStart=-/usr/local/lib/sekivm/ct-start.sh trusted
-# fails when one does not run, or not confined (that one is stopped)
-ExecStart=/bin/sh -c 'r=0; for c in sandbox trusted; do /usr/local/lib/sekivm/confined.sh $$c || r=1; done; exit $$r'
+ExecStart=-/usr/local/lib/sekivm/ct-start.sh --boot trusted
+# fails when one does not run, or not confined (that one is stopped); one held for the host is not there yet
+ExecStart=/bin/sh -c 'r=0; for c in sandbox trusted; do [ -e /run/sekivm/held-$$c ] || /usr/local/lib/sekivm/confined.sh $$c || r=1; done; exit $$r'
 
 [Install]
 WantedBy=multi-user.target
