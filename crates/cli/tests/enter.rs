@@ -46,8 +46,10 @@ const BUILD: &str = r#"#!/bin/bash
 d=$0.d; mkdir -p "$d"
 if [ "$1" = --cancel ]; then echo "$2 $3" > "$d/cancel"; for _ in {1..100}; do [ -e "$d/ended" ] && exit; sleep 0.05; done; exit 1; fi
 if [ "$1" = --log ]; then echo "the log of $2"; exit; fi
-echo "arguments: $*"; sha256sum | cut -d' ' -f1 > "$d/sum"; echo "sum $(cat "$d/sum")"
+if [ "$1" = --image ]; then echo "image $2" >> "$d/image"; echo "the image's own $2 is ready"; exit; fi
+echo "arguments: $*"; cat > "$d/input"; sha256sum < "$d/input" | cut -d' ' -f1 > "$d/sum"; echo "sum $(cat "$d/sum")"
 printf 'step \033]0;title\007one\n' >&2
+! grep -q '^RUN fail' "$d/input" || { echo "ERROR: step [2/2] RUN fail: exit code: 1" >&2; exit 1; }
 [ "$3" != WAIT=1 ] || { echo $$ > "$d/pid"; while [ ! -e "$d/cancel" ]; do sleep 0.05; done; echo gone > "$d/ended"; exit 1; }
 [ "$3" != FAIL=1 ] || { echo "ERROR: step [2/3] RUN false: exit code: 1" >&2; exit 1; }
 "#;
@@ -759,10 +761,114 @@ fn a_build_gets_the_files_bytes_and_shows_its_progress() {
     let o = h.run(&["build", "sandbox", "--file", f], b"");
     assert_eq!(o.status.code(), Some(125));
     assert!(text(&o.stderr).contains("larger than 1 MiB"));
+    // trusted takes no file and no argument: it is built from what is approved
     std::fs::write(&file, "FROM x\n").unwrap();
-    let o = h.run(&["build", "trusted", "--file", f], b"");
+    for args in [
+        &["build", "trusted", "--file", f][..],
+        &["build", "trusted", "--build-arg", "A=b"],
+    ] {
+        let o = h.run(args, b"");
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(text(&o.stderr).contains("sekimore-vm build trusted\n"));
+    }
+}
+
+const PINNED: &str =
+    "FROM debian@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+
+/// A project's `config.yml` and `trusted.Dockerfile`, with `dockerfile` approved (as `approve`
+/// keeps it), and the file changed afterwards to `now`.
+fn approved(h: &Home, dockerfile: Option<&str>, now: &str) -> PathBuf {
+    use sekimore_vm_approve::store::{Request, Store};
+    let project = h.0.join("project/.sekimore");
+    std::fs::create_dir_all(&project).unwrap();
+    let config = project.join("config.yml");
+    std::fs::write(&config, "allow_domains: [pypi.org]\n").unwrap();
+    std::fs::write(project.join("trusted.Dockerfile"), now).unwrap();
+    std::fs::create_dir_all(h.0.join("approvals")).unwrap();
+    let store = Store::new(h.0.join("approvals"));
+    let req = Request::read(&config).unwrap();
+    let d = dockerfile.map(str::as_bytes);
+    store
+        .approve("shop", &config, &req, d, vec![], vec![])
+        .unwrap();
+    config
+}
+
+fn sha256(b: &[u8]) -> String {
+    sekimore_vm_approve::store::sha256_hex(b)
+}
+
+/// `build trusted` sends the approved copy, never the project's file as it is now, and the build
+/// runs in trusted; one that fails leaves trusted as it is.
+#[test]
+fn trusted_is_built_in_trusted_from_the_approved_copy() {
+    let h = Home::agent("btrusted");
+    let d = Home::build("btrusted").with_extension("d");
+    // nothing approved, or nothing for trusted: nothing goes to the VM
+    let o = h.run(&["build", "trusted"], b"");
     assert_eq!(o.status.code(), Some(125));
-    assert!(text(&o.stderr).contains("only sandbox can be built"));
+    assert!(
+        text(&o.stderr).contains("nothing is approved"),
+        "{}",
+        text(&o.stderr)
+    );
+    approved(&h, None, PINNED);
+    let o = h.run(&["build", "trusted"], b"");
+    assert_eq!(o.status.code(), Some(125));
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("no trusted.Dockerfile is approved with shop: write one beside "),
+        "{err}"
+    );
+    assert!(!d.join("sum").exists());
+
+    let v1 = format!("{PINNED}RUN echo one\n");
+    approved(&h, Some(&v1), &format!("{PINNED}RUN echo two\n"));
+    let o = h.run(&["build", "trusted"], b"ignored");
+    let (out, err) = (text(&o.stdout), text(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    let sum = sha256(v1.as_bytes());
+    assert_eq!(out, format!("arguments: --live trusted\nsum {sum}\n"));
+    assert!(
+        err.starts_with(&format!(
+            "sekimore-vm: build: trusted from the trusted.Dockerfile approved with shop, {}\n",
+            &sum[..12]
+        )),
+        "{err}"
+    );
+    assert!(err.contains("the new trusted is ready. It is taken at the next `sekimore-vm down`"));
+
+    let bad = format!("{PINNED}RUN fail\n");
+    approved(&h, Some(&bad), &bad);
+    let o = h.run(&["build", "trusted"], b"");
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(
+        err.ends_with(
+            "sekimore-vm: no new trusted from this build; the trusted in use stays as it is\n"
+        ),
+        "{err}"
+    );
+
+    // a copy that is not what was approved is not built
+    std::fs::write(
+        h.0.join("approvals/trusted")
+            .join(sha256(bad.as_bytes()))
+            .join("Dockerfile"),
+        &v1,
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(d.join("sum"));
+    let o = h.run(&["build", "trusted"], b"");
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(125), "{err}");
+    assert!(
+        err.contains("is not what was approved: approve it again"),
+        "{err}"
+    );
+    assert!(!d.join("sum").exists());
+    assert!(h.run(&["build", "trusted", "--log"], b"").status.success());
 }
 
 #[test]

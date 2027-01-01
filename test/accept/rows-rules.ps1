@@ -298,3 +298,7 @@ try {
 $h = ''
 for ($i = 0; $i -lt 20 -and $h -notmatch '^ok [23]\d\d'; $i++) { $h = Zn "https $SB $AllowHost $ip" 30 }
 Row 'rules.back' $(if ($h -match '^ok [23]\d\d') { 'PASS' } else { 'FAIL' }) "the image's own rules again: sandbox reaches https://$AllowHost/: $h; gateway.yml $own"
+# trusted from an approved Dockerfile (Issue #227): the macOS rows first (trusted.sh)
+foreach ($k in @('trusted.from-digest-refused', 'trusted.dockerfile-approve', 'trusted.build', 'trusted.build-after-change', 'trusted.withdraw')) {
+  Row $k 'INFO' 'not yet on Windows: the rows run on macOS (trusted.sh)'
+}

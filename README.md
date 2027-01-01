@@ -42,6 +42,7 @@ sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenan
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
 sekimore-vm build sandbox            # a new sandbox from .sekimore/Dockerfile of this folder
+sekimore-vm build trusted            # a new trusted from the approved .sekimore/trusted.Dockerfile
 sekimore-vm config vm.memory 12G   # the host config: set a key; without a value read it, --unset, --list
 sekimore-vm config shop.folders.work ~/src/shop    # sync this folder with the zones' /work; --unset ends it
 sekimore-vm config shop.folders.work ~/src/shop --vm /work/workspace/shop    # with this folder in it
@@ -224,6 +225,21 @@ trusted:                      # what differs for the trusted zone
   settings of before, until the next `up`, may allow otherwise.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
+
+Trusted from a Dockerfile of the project: `.sekimore/trusted.Dockerfile`, beside `config.yml`.
+
+- It is part of the request. `approve` shows it (all of it when new, the changed lines otherwise), and
+  keeps the bytes it showed with the approval. Without a terminal `--id` and `--trusted-id` name both versions.
+- Every `FROM` (and `COPY --from`, `RUN --mount=from=`) names its image by digest: `name@sha256:...`.
+  Nothing comes from the project's folder (no `COPY` or `ADD` of a local file), no parser directive, no
+  here-document. `approve` refuses anything else, with the line.
+- `build trusted` builds the approved copy, never the file as it is now, in trusted itself: trusted's
+  network, rules and limits. The new one is taken at the next `down` and `up`; `/home` and `/work` are
+  kept. A build that fails leaves trusted as it is.
+- A later edit waits for the next `approve`; `status` and `status --json` say so
+  (`rules.versions[].waiting.trusted_dockerfile`, warning `trusted_image`).
+- `approve --withdraw`, or an approval without the file, makes the image's own trusted wait; it is taken
+  at the next `down` and `up`. If the zone VM does not run then, the next `up` asks it.
 
 The containers get the files of their gateway, each only its own, read-only in `/opt/sekimore/gateway`:
 

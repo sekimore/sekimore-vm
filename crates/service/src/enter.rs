@@ -233,3 +233,22 @@ fn relay(client: &Stream, s: &Session) -> io::Result<()> {
     }
     last.write(&mut &*client)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_is_built_without_arguments_and_its_own_container_with_nothing_else() {
+        let b = |s: &str| build_of("POST", "trusted", s.as_bytes());
+        assert_eq!(b("{}").unwrap().work, Work::Build);
+        assert_eq!(b(r#"{"log": true}"#).unwrap().work, Work::BuildLog);
+        assert_eq!(b(r#"{"image": true}"#).unwrap().work, Work::BuildImage);
+        let e = b(r#"{"args": ["A=b"]}"#).unwrap_err();
+        assert_eq!(e.0, 400);
+        assert!(e.1.contains("without build arguments"), "{e:?}");
+        assert_eq!(b(r#"{"image": true, "log": true}"#).unwrap_err().0, 400);
+        let s = build_of("POST", "sandbox", br#"{"args": ["A=b"]}"#).unwrap();
+        assert_eq!((s.zone, s.argv), (Zone::Sandbox, vec!["A=b".to_string()]));
+    }
+}
