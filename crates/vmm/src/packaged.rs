@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 pub const RELATIVE: &str = "../Resources/sekimore-vm/helpers.sha256";
 
 /// The list's size limit: a few lines.
+#[cfg(unix)]
 const MAX: u64 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
