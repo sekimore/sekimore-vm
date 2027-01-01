@@ -36,6 +36,7 @@ impl Api for Vm {
                 signing: Default::default(),
                 secrets: self.1.status(),
                 proxy: self.1.proxy_status(),
+                credentials: vec![],
             }),
             // as it says what the gateway has, too
             vms: vec![serde_json::from_value(serde_json::json!({

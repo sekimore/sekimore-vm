@@ -3,7 +3,9 @@
 use std::fmt::Write;
 
 use sekimore_vm_api::ProxyStatus;
-use sekimore_vm_api::{ContainerSizes, SecretStatus, Status, VmState, VmStatus, WireStatus};
+use sekimore_vm_api::{
+    ContainerSizes, CredentialStatus, SecretStatus, Status, VmState, VmStatus, WireStatus,
+};
 use sekimore_vm_approve::review::safe;
 use sekimore_vm_service::sizes::{gib, summary};
 
@@ -59,6 +61,39 @@ fn secret_line(r: &SecretStatus) -> String {
         false => r.zones.join(", "),
     };
     let _ = write!(s, "  {zones}");
+    if let Some(w) = &r.why {
+        let _ = write!(s, "  {}", safe(w));
+    }
+    s
+}
+
+/// How long until `t`.
+fn left(now: u64, t: u64) -> String {
+    match t.saturating_sub(now) {
+        0 => "ended".into(),
+        s @ 1..=5399 => format!("ends in {} min", s.div_ceil(60)),
+        s @ 5400..=172_799 => format!("ends in {} h", (s + 1800) / 3600),
+        s => format!("ends in {} days", (s + 43_200) / 86_400),
+    }
+}
+
+/// One credential for a model provider: never its value. The gateway chose some of the words.
+pub fn credential_line(r: &CredentialStatus, now: u64) -> String {
+    let mut s = format!("credential {}", safe(&r.name));
+    if !r.kind.is_empty() {
+        let _ = write!(s, "  {}", safe(&r.kind));
+    }
+    let zones = match r.zones.is_empty() {
+        true => "in no rules now".into(),
+        false => r.zones.join(", "),
+    };
+    let _ = write!(s, "  {zones}  {}", safe(&r.state));
+    if let (Some(t), "set" | "expiring") = (r.expires_unix, r.state.as_str()) {
+        let _ = write!(s, ", {}", left(now, t));
+    }
+    if let Some(src) = &r.source {
+        let _ = write!(s, "  {}", safe(src));
+    }
     if let Some(w) = &r.why {
         let _ = write!(s, "  {}", safe(w));
     }
@@ -196,6 +231,13 @@ pub fn render(st: &Status, verbose: bool) -> String {
         if verbose || !r.zones.is_empty() {
             out.push_str(&secret_line(r));
             out.push('\n');
+        }
+    }
+    for r in st.daemon.iter().flat_map(|d| &d.credentials) {
+        out.push_str(&credential_line(r, now));
+        out.push('\n');
+        if verbose && !r.variables.is_empty() {
+            let _ = writeln!(out, "  in the containers as {}", r.variables.join(", "));
         }
     }
     for w in &st.wires {
@@ -437,6 +479,7 @@ mod tests {
                 signing: Default::default(),
                 secrets: vec![],
                 proxy: None,
+                credentials: vec![],
             }),
             vms: vec![vm("gw", VmState::Starting, Some(1), false, None)],
             wires: vec![wire("a", 1024, true, false, false, [0, 0])],
@@ -464,6 +507,7 @@ mod tests {
                 signing: Default::default(),
                 secrets: vec![],
                 proxy: None,
+                credentials: vec![],
             }),
             folders: vec![],
             vms: vec![
@@ -495,6 +539,7 @@ mod tests {
                 signing: Default::default(),
                 secrets: vec![],
                 proxy: None,
+                credentials: vec![],
             }),
             folders: vec![],
             vms: vec![],

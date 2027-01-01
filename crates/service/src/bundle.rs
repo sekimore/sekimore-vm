@@ -7,7 +7,7 @@ use std::net::Shutdown;
 use std::time::{Duration, Instant};
 
 use base64::prelude::{Engine, BASE64_STANDARD};
-use sekimore_vm_proto::enter::{ToHost, Zone, GATEWAY_VARS};
+use sekimore_vm_proto::enter::{ToHost, Zone, GATEWAY_VARS, MODEL_VARS};
 use sekimore_vm_proto::files::{File, Set, BYTES_MAX};
 use serde::Deserialize;
 
@@ -85,7 +85,9 @@ pub fn read(zone: Zone, answer: &[u8]) -> Result<Set, String> {
         });
     }
     // by its name here: the gateway and this version do not fit, and the person has to know why
-    if let Some(v) = b.env.iter().find(|v| !GATEWAY_VARS.contains(&&*v.name)) {
+    // those of the models are the host's to add ([`crate::credentials`])
+    let theirs = |n: &str| GATEWAY_VARS.contains(&n) && !MODEL_VARS.contains(&n);
+    if let Some(v) = b.env.iter().find(|v| !theirs(&v.name)) {
         return Err(format!("it may not set the variable {}", one_line(&v.name)));
     }
     let set = Set {
@@ -198,6 +200,11 @@ mod tests {
             (
                 with("/env/0/name", json!("LD_PRELOAD")),
                 "not set the variable LD_PRELOAD",
+            ),
+            // the host's to give, for the credentials it approved
+            (
+                with("/env/0/name", json!("ANTHROPIC_API_KEY")),
+                "not set the variable ANTHROPIC_API_KEY",
             ),
             (with("/env/0/value", json!("a\nB=1")), "not allowed"),
             (

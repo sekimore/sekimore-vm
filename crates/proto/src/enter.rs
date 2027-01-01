@@ -63,9 +63,35 @@ pub const START_MAX: usize = 128 * 1024;
 /// Settings for git, as `git -c` hands them to its own children: `'name=value'`, separated by spaces.
 /// All of them hold, and the last one wins.
 pub const GIT_VAR: &str = "GIT_CONFIG_PARAMETERS";
-/// The variables that a gateway may set for all programs of its zone: who writes them and who reads
-/// them take no other. `image/zone/provision.sh` has the list again, for the container's services.
-pub const GATEWAY_VARS: &[&str] = &[GIT_VAR];
+/// The variables for a credential of a model provider: the gateway's placeholders and the provider's
+/// settings. The host adds them, for the zones whose approved rules have the credential; the
+/// gateway's own bundle may not set them.
+pub const MODEL_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_USE_BEDROCK",
+];
+/// The variables set for all programs of a zone: [`GIT_VAR`] from the gateway, then [`MODEL_VARS`].
+/// Who writes them and who reads them take no other. `image/zone/provision.sh` has the list again,
+/// for the container's services.
+pub const GATEWAY_VARS: &[&str] = &[
+    GIT_VAR,
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_USE_BEDROCK",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
@@ -502,6 +528,12 @@ impl ToHost {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn the_variables_are_gits_then_those_of_the_models() {
+        assert_eq!(GATEWAY_VARS[0], GIT_VAR);
+        assert_eq!(&GATEWAY_VARS[1..], MODEL_VARS);
+    }
 
     fn start() -> Start {
         Start {

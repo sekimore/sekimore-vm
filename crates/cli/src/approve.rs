@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use sekimore_vm_api::enter::{build_path, BuildRequest};
 use sekimore_vm_api::{
-    ApprovedSecret, ApprovedSecrets, Bundles, ErrorBody, GatewayAnswer, GatewayCall, GatewayKeys,
-    Status, VmState, ZoneFiles, PATH_BUNDLES, PATH_GATEWAY, PATH_GATEWAY_KEYS,
-    PATH_SECRETS_APPROVED, PATH_STATUS,
+    ApprovedCredential, ApprovedCredentials, ApprovedSecret, ApprovedSecrets, Bundles, ErrorBody,
+    GatewayAnswer, GatewayCall, GatewayKeys, Status, VmState, ZoneFiles, PATH_BUNDLES,
+    PATH_CREDENTIALS_APPROVED, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_SECRETS_APPROVED, PATH_STATUS,
 };
 use sekimore_vm_api::{ProxyStatus, ProxyTold, PATH_PROXY};
 use sekimore_vm_approve::dockerfile;
@@ -683,8 +683,59 @@ fn not_told(e: String) -> String {
     format!("the daemon was not told that it may give no secrets ({e}): sekimore-vm down ends it")
 }
 
-/// Tells the daemon which secrets the approved rules have: only those does it give the gateway.
+/// Tells the daemon which secrets and which credentials for model providers the approved rules
+/// have: only those does it give the gateway, and a credential only for the hosts read here.
 fn name_secrets(paths: &Paths, a: &Approval, config: &[u8]) -> Result<(), String> {
+    both(
+        name_only_secrets(paths, a, config),
+        name_models(paths, a, config),
+    )
+}
+
+fn name_models(paths: &Paths, a: &Approval, config: &[u8]) -> Result<(), String> {
+    let all = match sekimore_vm_approve::models(config, &a.caller_keys) {
+        Ok(v) => v,
+        Err(e) => {
+            send_models(paths, &ApprovedCredentials::default())?;
+            return Err(format!("model credentials: {e}"));
+        }
+    };
+    let zs = zones();
+    let credentials = zs.iter().flat_map(|z| {
+        all.iter()
+            .filter(|m| m.trusted == z.trusted)
+            .map(|m| ApprovedCredential {
+                zone: z.name.clone(),
+                name: m.name.clone(),
+                kind: m.kind.clone(),
+                region: m.region.clone(),
+                header: m.header.clone(),
+                hosts: m.hosts.clone(),
+            })
+    });
+    send_models(
+        paths,
+        &ApprovedCredentials {
+            project: a.project.clone(),
+            credentials: credentials.collect(),
+        },
+    )
+}
+
+fn send_models(paths: &Paths, c: &ApprovedCredentials) -> Result<(), String> {
+    match Rest(paths).post::<Value>(PATH_CREDENTIALS_APPROVED, c) {
+        Ok(_) => Ok(()),
+        // a daemon of before, which gives none: nothing lost while there are none
+        Err(e) if e.contains("no such path") && c.credentials.is_empty() => Ok(()),
+        Err(e) if e.contains("no such path") => Err(
+            "model credentials: the daemon is an older one: down, then up, brings the new daemon"
+                .into(),
+        ),
+        Err(e) => Err(format!("model credentials: {e}")),
+    }
+}
+
+fn name_only_secrets(paths: &Paths, a: &Approval, config: &[u8]) -> Result<(), String> {
     let all = match sekimore_vm_approve::secrets(config, &a.caller_keys) {
         Ok(v) => v,
         Err(e) => {
@@ -717,7 +768,10 @@ fn name_secrets(paths: &Paths, a: &Approval, config: &[u8]) -> Result<(), String
 fn no_secrets_and<T>(paths: &Paths, close: impl FnOnce() -> T) -> (Result<(), String>, T) {
     std::thread::scope(|t| {
         let named = t.spawn(|| match daemon::running(paths) {
-            true => send_secrets(paths, &ApprovedSecrets::default()),
+            true => both(
+                send_secrets(paths, &ApprovedSecrets::default()),
+                send_models(paths, &ApprovedCredentials::default()),
+            ),
             false => Ok(()),
         });
         let closed = close();

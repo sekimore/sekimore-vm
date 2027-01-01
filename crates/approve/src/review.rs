@@ -135,10 +135,12 @@ fn error_line(text: &str, e: &str) -> String {
 /// Not a rule about names: git in the sandbox can sign.
 const SIGNING: &str = "git_signing";
 
-fn zones(key: &str) -> &'static str {
-    if key.starts_with("trusted.") {
+/// The zones a line is for. A secret's and a model credential's line ends with its zone.
+fn zones(key: &str, entry: &str) -> &'static str {
+    let bound = matches!(key, "secrets" | "model_credentials");
+    if key.starts_with("trusted.") || (bound && entry.ends_with("(trusted)")) {
         "trusted"
-    } else if key == SIGNING {
+    } else if key == SIGNING || (bound && entry.ends_with("(sandbox)")) {
         "sandbox"
     } else {
         "both zones"
@@ -170,7 +172,7 @@ fn change(
     let _ = writeln!(
         out,
         "  {:<10}  {:<14} {}{}{}  ({at})",
-        zones(&c.key),
+        zones(&c.key, &c.entry),
         safe(&c.key),
         safe(&c.entry),
         if is_wildcard(&c.entry) {
@@ -516,7 +518,7 @@ pub fn review(
             text: "git_signing opens later, without a question: see above".into(),
             lines: {
                 let mut l = String::new();
-                cut(&mut l, s, zones(&s.key));
+                cut(&mut l, s, zones(&s.key, &s.entry));
                 lines_of(&l)
             },
         };
@@ -536,7 +538,15 @@ pub fn review(
             for c in v {
                 // `remove` in the settings is for trusted alone, whichever key the entry is of
                 let trusted = held && !signing(c);
-                cut(&mut out, c, if trusted { "trusted" } else { zones(&c.key) });
+                cut(
+                    &mut out,
+                    c,
+                    if trusted {
+                        "trusted"
+                    } else {
+                        zones(&c.key, &c.entry)
+                    },
+                );
             }
         }
     }
@@ -575,6 +585,18 @@ mod tests {
             safe("a\u{1b}[2K\rb\u{202e}\u{430}\n"),
             "a\\u{1b}[2K\\u{d}b\\u{202e}\\u{430}\\u{a}"
         );
+    }
+
+    #[test]
+    fn a_secret_and_a_model_credential_are_for_the_zone_their_line_names() {
+        let line = "bedrock -> bedrock-runtime.us-east-1.amazonaws.com as aws-sigv4, model calls only, signed with the AWS credential the host gives";
+        for key in ["model_credentials", "secrets"] {
+            assert_eq!(zones(key, &format!("{line} (sandbox)")), "sandbox");
+            assert_eq!(zones(key, &format!("{line} (trusted)")), "trusted");
+        }
+        assert_eq!(zones("allow_domains", "a.example (trusted)"), "both zones");
+        assert_eq!(zones("trusted.add", "a.example"), "trusted");
+        assert_eq!(zones(SIGNING, "true"), "sandbox");
     }
 
     const FILE: &str = "# pypi.org is a comment\nallow_domains:\n  - x.pypi.org\n  - pypi.org  # here\n  - \"*.git.example\"\nallow_tcp: [\"git.example:22\"]\ntrusted:\n  add:\n    - deploy.example\n  remove: [pypi.org]\n";

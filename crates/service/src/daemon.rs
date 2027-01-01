@@ -12,6 +12,7 @@ use sekimore_vm_api::PATH_LOGIN;
 use zeroize::Zeroize;
 
 use crate::config::Paths;
+use crate::credentials::Credentials;
 use crate::enter;
 use crate::folders::Folders;
 use crate::handlers::route;
@@ -30,6 +31,11 @@ fn ctx(what: &str, e: impl std::fmt::Display) -> io::Error {
 /// Runs the daemon until `down`. Returns an error when it cannot start.
 pub fn run(paths: Paths) -> io::Result<()> {
     sys::no_core_dumps().map_err(|e| ctx("no core dumps", e))?;
+    // not the folder of the shell that ran `up`, which may be one a zone writes: nothing the
+    // daemon starts looks there
+    let paths = paths.absolute();
+    std::env::set_current_dir(if cfg!(windows) { "\\" } else { "/" })
+        .map_err(|e| ctx("the root folder", e))?;
     for d in paths.private_dirs() {
         sys::private_dir(&d).map_err(|e| ctx(&d.display().to_string(), e))?;
     }
@@ -71,14 +77,24 @@ pub fn run(paths: Paths) -> io::Result<()> {
         paths.home.join("secrets.json"),
         paths.clone(),
     ));
+    let of = paths.clone();
+    let credentials = Arc::new(Credentials::new(Box::new(move || {
+        let all = crate::folders::settings(&of)?;
+        Ok(all.into_iter().map(|f| f.host).collect())
+    })));
     let svc = Service::new(host, Timing::default())
         .with_folders(folders)
         .with_signing(signing.clone())
-        .with_secrets(secrets.clone());
+        .with_secrets(secrets.clone())
+        .with_credentials(credentials.clone());
     let svc = Arc::new(svc);
     {
         let api: Arc<dyn Api> = svc.clone();
         std::thread::spawn(move || secrets.run(&api));
+    }
+    {
+        let api: Arc<dyn Api> = svc.clone();
+        std::thread::spawn(move || credentials.run(&api));
     }
     {
         let svc = svc.clone();
@@ -101,6 +117,10 @@ pub fn run(paths: Paths) -> io::Result<()> {
             // only the thread that answered down exits, after its answer is written
             if serve(&*svc, conn) && svc.exit_requested() {
                 let _ = std::fs::remove_file(&api);
+                // wiped, not only freed with the process
+                if let Some(c) = svc.credentials() {
+                    c.forget_all();
+                }
                 eprintln!("sekimore-vm daemon: down, exiting");
                 std::process::exit(0);
             }

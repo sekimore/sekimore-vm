@@ -2,7 +2,8 @@
 //! tests need no socket.
 
 use sekimore_vm_api::{
-    ErrorBody, RenameVm, SetConfig, Status, Wait, PATH_BUNDLES, PATH_CONFIG, PATH_DOWN,
+    ErrorBody, RenameVm, SetConfig, Status, Wait, PATH_BUNDLES, PATH_CONFIG, PATH_CREDENTIALS,
+    PATH_CREDENTIALS_APPROVED, PATH_CREDENTIALS_CLEAR, PATH_CREDENTIALS_SET, PATH_DOWN,
     PATH_FOLDERS, PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY,
     PATH_PROXY_PASSWORD, PATH_READY, PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
     PATH_VMS, PATH_WIRES,
@@ -33,6 +34,18 @@ fn answer<T: Serialize>(r: Result<T, ApiError>) -> (u16, Vec<u8>) {
     }
 }
 
+/// Where a body is not what it should be, and which kind of mistake: never its words, which may
+/// quote a value of the body.
+fn body_error(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let what = match e.classify() {
+        Category::Io | Category::Eof => "it ends too early",
+        Category::Syntax => "not JSON",
+        Category::Data => "a field is missing, unknown or of the wrong type",
+    };
+    format!("body: {what} at line {} column {}", e.line(), e.column())
+}
+
 /// A request with a JSON body.
 fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
     body: &[u8],
@@ -40,7 +53,7 @@ fn with_body<A: serde::de::DeserializeOwned, T: Serialize>(
 ) -> (u16, Vec<u8>) {
     match serde_json::from_slice(body) {
         Ok(a) => answer(f(a)),
-        Err(e) => error(400, format!("body: {e}")),
+        Err(e) => error(400, body_error(&e)),
     }
 }
 
@@ -63,7 +76,7 @@ fn config_route(api: &dyn Api, method: &str, body: &[u8]) -> (u16, Vec<u8>) {
         "GET" => config_answer(api.host_config()),
         "POST" => match serde_json::from_slice::<SetConfig>(body) {
             Ok(c) => config_answer(api.set_config(&c)),
-            Err(e) => error(400, format!("body: {e}")),
+            Err(e) => error(400, body_error(&e)),
         },
         _ => error(405, format!("{method} {PATH_CONFIG}: GET or POST")),
     }
@@ -76,7 +89,7 @@ fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u1
             "GET" => vms_answer(api.zone_vms()),
             "POST" => match serde_json::from_slice(body) {
                 Ok(c) => vms_answer(api.create_vm(&c)),
-                Err(e) => error(400, format!("body: {e}")),
+                Err(e) => error(400, body_error(&e)),
             },
             _ => error(405, format!("{method} {path}: GET or POST")),
         });
@@ -92,7 +105,7 @@ fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u1
         return Some(match method {
             "POST" => match serde_json::from_slice::<RenameVm>(body) {
                 Ok(r) => vms_answer(api.rename_vm(name, &r.to)),
-                Err(e) => error(400, format!("body: {e}")),
+                Err(e) => error(400, body_error(&e)),
             },
             _ => error(405, format!("{method} {path}: POST")),
         });
@@ -123,7 +136,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         return config_route(api, method, body);
     }
     let want = match path {
-        PATH_STATUS => "GET",
+        PATH_STATUS | PATH_CREDENTIALS => "GET",
         PATH_UP
         | PATH_READY
         | PATH_WIRES
@@ -135,6 +148,9 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         | PATH_GATEWAY_KEYS
         | PATH_BUNDLES
         | PATH_SECRETS_APPROVED
+        | PATH_CREDENTIALS_APPROVED
+        | PATH_CREDENTIALS_SET
+        | PATH_CREDENTIALS_CLEAR
         | PATH_PROXY
         | PATH_PROXY_PASSWORD
         | PATH_LOGOUT => "POST",
@@ -157,6 +173,22 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         PATH_SECRETS_APPROVED => with_body(body, |a| {
             let r = api.secrets().map_or(Ok(()), |s| s.approve(a));
             r.map(|()| serde_json::json!({})).map_err(ApiError::Failed)
+        }),
+        PATH_CREDENTIALS => answer(Ok(api
+            .credentials()
+            .map(|c| c.status())
+            .unwrap_or_default())),
+        PATH_CREDENTIALS_APPROVED => with_body(body, |a| {
+            let r = api.credentials().map_or(Ok(()), |c| c.approve(a));
+            r.map(|()| serde_json::json!({})).map_err(ApiError::Bad)
+        }),
+        PATH_CREDENTIALS_SET => with_body(body, |s| match api.credentials() {
+            Some(c) => c.set(api, s).map_err(ApiError::Bad),
+            None => Err(ApiError::Failed("no credentials here".into())),
+        }),
+        PATH_CREDENTIALS_CLEAR => with_body(body, |s| match api.credentials() {
+            Some(c) => c.clear(api, s).map_err(ApiError::Bad),
+            None => Err(ApiError::Failed("no credentials here".into())),
         }),
         PATH_PROXY => answer(match api.secrets() {
             Some(s) => s.tell_proxy(api).map_err(ApiError::Failed),
@@ -182,6 +214,28 @@ mod tests {
     use super::*;
     use sekimore_vm_api::{VmState, VmStatus};
     use std::sync::Mutex;
+
+    /// A body that is not what it should be: never its words back, which may have a value in them.
+    #[test]
+    fn a_wrong_body_is_answered_without_what_it_had() {
+        for body in [
+            &br#"{"name": "a", "value_base64": 5, "secret": "sk-secret-1"}"#[..],
+            br#"{"name": "sk-secret-1", "value_base64": "sk-secret-1", "other": "sk-secret-1"}"#,
+            br#"{"name": "sk-secret-1"#,
+            br#"sk-secret-1"#,
+        ] {
+            let (code, b) = with_body(body, |s: sekimore_vm_api::SetCredential| {
+                Ok::<_, ApiError>(s.name)
+            });
+            let t = String::from_utf8(b).unwrap();
+            if code == 200 {
+                continue;
+            }
+            assert_eq!(code, 400, "{t}");
+            assert!(t.contains("body: ") && t.contains("line 1 column"), "{t}");
+            assert!(!t.contains("sk-secret"), "{t}");
+        }
+    }
 
     struct FakeApi {
         up: Result<(), ApiError>,

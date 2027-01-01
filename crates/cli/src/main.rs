@@ -44,6 +44,11 @@
 //! sekimore-vm logout <name> [--host <forge>] [--json]   forget that token
 //!                                  --json: one JSON object on a line for each step, for a client
 //!                                  without a terminal
+//! sekimore-vm credentials set <name> [--profile <AWS profile>] [--expires <n>m|h|d]
+//!                                  the value of a credential for a model provider that the approved
+//!                                  rules name: from stdin or typed (never an argument), or an AWS
+//!                                  profile's; kept in the daemon's memory until down
+//! sekimore-vm credentials clear <name> | ls [--json]
 //! sekimore-vm proxy password [--forget]        keep the password for the upstream proxy
 //! sekimore-vm proxy check                      whether the gateway reaches it
 //! sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:22,...]
@@ -69,6 +74,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 mod approve;
 mod build;
 mod config;
+mod credentials;
 mod enter;
 mod fetch;
 mod folders;
@@ -135,6 +141,12 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "login" | "logout") {
         return login::main(Paths::from_env(), cmd, &args[1..]);
+    }
+    if cmd == "credentials" {
+        return match Paths::from_env() {
+            Some(p) => credentials::main(&p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
     }
     if cmd == "proxy" {
         return match Paths::from_env() {
@@ -236,11 +248,12 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!(
-            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             fetch::USAGE,
             vms::USAGE,
             config::USAGE,
             login::USAGE,
+            credentials::USAGE,
             proxy::USAGE,
             enter::USAGE,
             build::USAGE,
@@ -464,6 +477,58 @@ fn call_with(
     Err(e)
 }
 
+/// What of the environment the daemon gets: what finds the person's folders and programs, the
+/// agent that signs, and the system's own.
+fn daemon_keeps(k: &str) -> bool {
+    const KEEP: &[&str] = &[
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "PATH",
+        "TMPDIR",
+        "SSH_AUTH_SOCK",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_RUNTIME_DIR",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CA_BUNDLE",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "RUST_BACKTRACE",
+        "USERPROFILE",
+        "USERNAME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "SystemRoot",
+        "SystemDrive",
+        "windir",
+        "TEMP",
+        "TMP",
+        "ComSpec",
+        "PATHEXT",
+        "NUMBER_OF_PROCESSORS",
+    ];
+    let windows = cfg!(windows);
+    KEEP.iter().any(|w| {
+        if windows {
+            w.eq_ignore_ascii_case(k)
+        } else {
+            *w == k
+        }
+    }) || k.starts_with("SEKIMORE_VM_")
+        || k.starts_with("SVM_")
+}
+
 fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     sys::private_dir(&paths.log_dir())
@@ -474,6 +539,14 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
         .open(paths.log_dir().join("daemon.log"))
         .map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
+    // not the whole environment of this shell, which a folder's tools (mise, direnv) may have set
+    // from files a zone writes. The daemon leaves this folder itself, once it has its paths
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if k.to_str().is_some_and(daemon_keeps) {
+            cmd.env(k, v);
+        }
+    }
     cmd.arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -42,6 +42,7 @@ sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the
 sekimore-vm approve <project> --withdraw    # close both zones
 sekimore-vm approve --history <project>    # what each approved version opened and closed, newest first
 sekimore-vm login github    # sign in to a forge, for the zones' requests; logout github forgets the token
+sekimore-vm credentials set anthropic    # the value of a model provider's credential the rules name: typed or on stdin
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
 sekimore-vm exec sandbox -- git log  # one command there, with its stdin, stdout, stderr and exit code
@@ -536,6 +537,51 @@ sekimore-vm proxy password --forget
 - `up` before anything is approved closes the zones too: the image's own rules know no proxy.
 - What this computer itself does, such as building the images, does not use it.
 - Not supported: a proxy on this computer (`127.0.0.1`), one that opens TLS itself, Kerberos, NTLM, PAC.
+
+### Credentials for model providers
+
+The approved rules can name credentials for a model provider (`model_credentials:`, see sekimore-gw's
+README). The zone never has the value: the gateway puts it on the requests to the provider, and the
+zone has placeholders.
+
+```
+sekimore-vm credentials set anthropic                  # asks for the value; or give it on stdin
+sekimore-vm credentials set anthropic --expires 8h     # ends then (at most 7d; 7d without it)
+sekimore-vm credentials set bedrock --profile dev      # aws-sigv4: an AWS profile on this computer
+sekimore-vm credentials ls                             # names, kinds, zones, state; never a value
+sekimore-vm credentials clear anthropic
+```
+
+- **The value is in the daemon's memory only**, and in the gateway's. `down` drops it; set it again after
+  the next `up`. A restart of the gw VM or the gateway gets it again from the daemon.
+- **It goes to the hosts the approved rules had when you set it**, read from the host's own copy of them.
+  Rules approved later that send it to other hosts, or as another kind, drop it, and so do rules that no
+  longer name it and the rules of another project: set it again.
+- **An AWS profile is read here with the AWS CLI v2** (`aws configure export-credentials`): SSO, a
+  role, a `credential_process`, access keys. The daemon reads it again before what it
+  gave ends, while it runs. Of access keys only a session of STS (12 hours) goes to the gateway. After
+  `aws sso login` has expired, `status` says so; sign in again and it is read again within a minute.
+- **The AWS CLI runs with your rights, so it has to be yours.** `set` takes the first `aws` on the
+  daemon's `PATH` and keeps its absolute path (`ls` shows it). It refuses one in a synced folder, or where
+  everyone can write or another user has (Unix; the group may write, as in Homebrew's `/usr/local`: the
+  computer is taken to be yours alone), and AWS settings files (`AWS_CONFIG_FILE`, `~/.aws`, `AWS_CA_BUNDLE`) in a
+  synced folder. The AWS CLI starts in `/` with `HOME`, the AWS settings files, the proxy variables and
+  little else: a `credential_process` that needs more of your shell fails there. The daemon itself
+  starts in `/`, with only the variables it needs.
+- The zones whose rules have a credential get its placeholders and the provider's settings as variables,
+  in their containers only:
+
+  | Credential | Variables |
+  |---|---|
+  | `aws-sigv4` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `CLAUDE_CODE_USE_BEDROCK=1` |
+  | `bearer` to `bedrock-runtime.REGION.amazonaws.com` | `AWS_BEARER_TOKEN_BEDROCK`, `AWS_REGION`, `CLAUDE_CODE_USE_BEDROCK=1` |
+  | `header:x-api-key` to `api.anthropic.com` | `ANTHROPIC_API_KEY` |
+  | `bearer` to `api.anthropic.com` | `ANTHROPIC_AUTH_TOKEN` |
+  | `bearer` to `api.openai.com` | `OPENAI_API_KEY` |
+
+  Others get none; `status -v` shows which a credential has. Of two that want one variable, the first in
+  the rules has it. A zone image from before these variables refuses them: build it again.
+- `status` and `status --json` (`daemon.credentials`) say which are set, missing, expiring or expired.
 
 ## Spikes
 
