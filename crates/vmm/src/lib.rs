@@ -21,6 +21,7 @@ pub mod console;
 pub mod guard;
 pub mod gvproxy;
 pub mod openvmm;
+pub mod packaged;
 pub mod pin;
 pub mod stub;
 pub mod vfkit;

@@ -206,6 +206,9 @@ pub struct Vfkit {
     target: String,
     /// The expected sha256 of vfkit, used only while the pin has no build at all.
     dev_sha256: Option<String>,
+    /// The sha256s of vfkit and gvproxy signed again by whoever packaged this binary, from the
+    /// fixed place beside it ([`crate::packaged`]); an error when a list is there but cannot count.
+    packaged: Result<Option<crate::packaged::Packaged>, String>,
 }
 
 impl Vfkit {
@@ -219,6 +222,8 @@ impl Vfkit {
         Vfkit {
             exe,
             gvproxy,
+            // the guard is this binary: the list is beside it
+            packaged: crate::packaged::load(&guard),
             guard,
             exec_dir,
             pin: pin::vfkit(),
@@ -292,10 +297,17 @@ impl Vfkit {
     }
 
     fn check(&self) -> Result<Verified, VmmError> {
+        let packaged = self
+            .packaged
+            .as_ref()
+            .map_err(|e| VmmError::Spec(e.clone()))?
+            .as_ref();
         let (want, pinned) = self.want()?;
+        let extra = packaged.and_then(|p| p.sha256("vfkit"));
+        let wants: Vec<&str> = std::iter::once(want.as_str()).chain(extra).collect();
         let mut v = self
             .pin
-            .verify_sha256_copy(&want, &self.exe, &self.exec_dir)
+            .verify_any_copy(&wants, &self.exe, &self.exec_dir)
             .map_err(|e| self.refused(e))?;
         v.pinned_by = if pinned {
             format!(
@@ -306,17 +318,43 @@ impl Vfkit {
         } else {
             "SEKIMORE_VM_VFKIT_SHA256 (no pinned vfkit build)".into()
         };
+        signed_again(&mut v, packaged, &want, &self.exe)?;
         let gv_want = self.gvproxy_pin.artifact(&self.target)?.sha256.clone();
-        let mut gv =
-            self.gvproxy_pin
-                .verify_sha256_copy(&gv_want, &self.gvproxy, &self.exec_dir)?;
+        let extra = packaged.and_then(|p| p.sha256("gvproxy"));
+        let wants: Vec<&str> = std::iter::once(gv_want.as_str()).chain(extra).collect();
+        let mut gv = self
+            .gvproxy_pin
+            .verify_any_copy(&wants, &self.gvproxy, &self.exec_dir)?;
         gv.pinned_by = format!(
             "third_party/gvproxy/pin.json ({})",
             self.gvproxy_pin.version()
         );
+        signed_again(&mut gv, packaged, &gv_want, &self.gvproxy)?;
         v.helpers.push(("gvproxy", gv));
         Ok(v)
     }
+}
+
+/// A helper that matched the packager's sha256, not the pinned one: it has to be where only root
+/// or this user can change it, like the list; the log names the list.
+fn signed_again(
+    v: &mut Verified,
+    packaged: Option<&crate::packaged::Packaged>,
+    pinned: &str,
+    path: &Path,
+) -> Result<(), VmmError> {
+    let Some(p) = packaged.filter(|_| v.sha256 != pinned) else {
+        return Ok(());
+    };
+    crate::packaged::safe(path).map_err(|why| {
+        VmmError::Spec(format!(
+            "{}: {why}; a helper accepted by {} must be where only root or you can change it",
+            path.display(),
+            p.path.display()
+        ))
+    })?;
+    v.pinned_by = format!("{} (signed again by the packager)", p.path.display());
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1004,6 +1042,113 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("no such file") && e.contains(ABC), "{e}");
+    }
+
+    /// A packager signed vfkit and gvproxy again and listed their sha256s beside the executable
+    /// (the guard is the daemon's own binary): both accepted, the log names the list. One not in
+    /// the list is still refused; a list others can write refuses the start.
+    #[cfg(unix)]
+    #[test]
+    fn helpers_signed_again_by_a_packager_are_accepted_from_the_list_beside_the_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::packaged::safe(&std::env::temp_dir()).is_err() {
+            return;
+        }
+        let d = std::env::temp_dir()
+            .join(format!("sekimore-vm-vfkit-{}", std::process::id()))
+            .join("packaged");
+        let contents = d.join("App.app/Contents");
+        let res = contents.join("Resources/sekimore-vm");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        std::fs::create_dir_all(&res).unwrap();
+        for a in res.ancestors().take(5) {
+            std::fs::set_permissions(a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let guard = contents.join("MacOS/sekimore-vm");
+        std::fs::write(&guard, b"").unwrap();
+        let vf = res.join("vfkit");
+        let gv = res.join("gvproxy");
+        std::fs::write(&vf, b"vfkit signed again").unwrap();
+        std::fs::write(&gv, b"gvproxy signed again").unwrap();
+        let sha = |b: &[u8]| pin::sha256_hex(&mut &b[..]).unwrap();
+        let list = res.join("helpers.sha256");
+        std::fs::write(
+            &list,
+            format!(
+                "{}  vfkit\n{}  gvproxy\n",
+                sha(b"vfkit signed again"),
+                sha(b"gvproxy signed again")
+            ),
+        )
+        .unwrap();
+        let exec = d.join("exec");
+        std::fs::create_dir_all(&exec).unwrap();
+        let make = || {
+            Vfkit::new(vf.clone(), gv.clone(), guard.clone(), exec.clone(), None)
+                .with_vfkit_pin_for_tests(Some(ABC))
+                .with_gvproxy_pin_for_tests(ABC)
+        };
+        let v = make().check().unwrap();
+        assert_eq!(v.sha256, sha(b"vfkit signed again"));
+        assert!(
+            v.pinned_by.contains("helpers.sha256 (signed again"),
+            "{}",
+            v.pinned_by
+        );
+        let g = v.helper("gvproxy").unwrap();
+        assert!(g.pinned_by.contains("helpers.sha256"), "{}", g.pinned_by);
+        drop(v);
+        // the pinned bytes still pass, named by the pin
+        let pinned = res.join("vfkit-pinned");
+        std::fs::write(&pinned, b"abc").unwrap();
+        let v = Vfkit::new(
+            pinned.clone(),
+            gv.clone(),
+            guard.clone(),
+            exec.clone(),
+            None,
+        )
+        .with_vfkit_pin_for_tests(Some(ABC))
+        .with_gvproxy_pin_for_tests(ABC)
+        .check()
+        .unwrap();
+        assert!(v.pinned_by.contains("vfkit/pin.json"), "{}", v.pinned_by);
+        drop(v);
+        // bytes in neither: refused, the message names both
+        std::fs::write(&pinned, b"something else").unwrap();
+        let e = Vfkit::new(pinned, gv.clone(), guard.clone(), exec.clone(), None)
+            .with_vfkit_pin_for_tests(Some(ABC))
+            .with_gvproxy_pin_for_tests(ABC)
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("want {ABC} or {}", sha(b"vfkit signed again"))),
+            "{e}"
+        );
+        // a listed helper in a folder others can write
+        let open_dir = d.join("open");
+        std::fs::create_dir_all(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let loose = open_dir.join("vfkit");
+        std::fs::copy(&vf, &loose).unwrap();
+        let e = Vfkit::new(loose, gv.clone(), guard.clone(), exec.clone(), None)
+            .with_vfkit_pin_for_tests(Some(ABC))
+            .with_gvproxy_pin_for_tests(ABC)
+            .check()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("writable by others") && e.contains("must be where"),
+            "{e}"
+        );
+        // the list itself writable by others: no VM starts, and the reason is said
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let e = make().check().unwrap_err().to_string();
+        assert!(
+            e.contains("writable by others") && e.contains("is not used"),
+            "{e}"
+        );
     }
 
     #[test]
