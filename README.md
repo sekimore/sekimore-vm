@@ -561,15 +561,16 @@ sekimore-vm credentials clear anthropic
 - **It goes to the hosts the approved rules had when you set it**, read from the host's own copy of them.
   Rules approved later that send it to other hosts, or as another kind, drop it, and so do rules that no
   longer name it and the rules of another project: set it again.
-- **An AWS profile is read here with the AWS CLI v2** (`aws configure export-credentials`), as your
-  shell would: SSO, a role, a `credential_process`, access keys. The daemon reads it again before what it
+- **An AWS profile is read here with the AWS CLI v2** (`aws configure export-credentials`): SSO, a
+  role, a `credential_process`, access keys. The daemon reads it again before what it
   gave ends, while it runs. Of access keys only a session of STS (12 hours) goes to the gateway. After
   `aws sso login` has expired, `status` says so; sign in again and it is read again within a minute.
 - **The AWS CLI runs with your rights, so it has to be yours.** `set` takes the first `aws` on the
   daemon's `PATH` and keeps its absolute path (`ls` shows it). It refuses one in a synced folder, or where
-  others can write, and AWS settings files (`AWS_CONFIG_FILE`, `~/.aws`) in a synced folder. The AWS CLI
-  starts in `/` with `HOME`, the AWS settings files and little else. The daemon itself starts in `/`, with
-  only the variables it needs.
+  others can write (Unix), and AWS settings files (`AWS_CONFIG_FILE`, `~/.aws`, `AWS_CA_BUNDLE`) in a
+  synced folder. The AWS CLI starts in `/` with `HOME`, the AWS settings files, the proxy variables and
+  little else: a `credential_process` that needs more of your shell fails there. The daemon itself
+  starts in `/`, with only the variables it needs.
 - The zones whose rules have a credential get its placeholders and the provider's settings as variables,
   in their containers only:
 

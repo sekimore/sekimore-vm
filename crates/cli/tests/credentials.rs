@@ -558,7 +558,12 @@ fn a_typed_value_goes_to_the_gateway_is_given_again_after_a_restart_and_is_in_no
     for p in [pid, set.id()] {
         for f in ["cmdline", "environ"] {
             let f = PathBuf::from(format!("/proc/{p}/{f}"));
-            seen.push((f.clone(), std::fs::read(&f).unwrap()));
+            match std::fs::read(&f) {
+                Ok(b) => seen.push((f.clone(), b)),
+                // set has turned core dumps off, and with them the reading of its memory
+                Err(e) if p == set.id() && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => panic!("{}: {e}", f.display()),
+            }
         }
     }
     set.stdin

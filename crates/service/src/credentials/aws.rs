@@ -171,20 +171,32 @@ impl Env {
         } else {
             &["HOME", "USER", "LOGNAME", "LANG"]
         };
+        // the way to AWS, as the shell has it: a sign-in behind a proxy works as in the terminal
+        let proxy: &[&'static str] = &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let keep: Vec<&'static str> = keep.iter().chain(proxy).copied().collect();
         for k in keep {
             if let Some(v) = get(k) {
                 vars.push((k, v));
             }
         }
         for (key, default) in [
-            ("AWS_CONFIG_FILE", "config"),
-            ("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+            ("AWS_CONFIG_FILE", Some("config")),
+            ("AWS_SHARED_CREDENTIALS_FILE", Some("credentials")),
+            // whom the AWS CLI believes
+            ("AWS_CA_BUNDLE", None),
         ] {
             let named = get(key).filter(|v| !v.is_empty()).map(PathBuf::from);
-            let Some(f) = named
-                .clone()
-                .or_else(|| home.as_ref().map(|h| h.join(".aws").join(default)))
-            else {
+            let Some(f) = named.clone().or_else(|| {
+                let (h, d) = (home.as_ref()?, default?);
+                Some(h.join(".aws").join(d))
+            }) else {
                 continue;
             };
             if !f.is_absolute() {

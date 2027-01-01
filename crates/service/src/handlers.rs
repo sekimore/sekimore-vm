@@ -213,6 +213,28 @@ mod tests {
     use sekimore_vm_api::{VmState, VmStatus};
     use std::sync::Mutex;
 
+    /// A body that is not what it should be: never its words back, which may have a value in them.
+    #[test]
+    fn a_wrong_body_is_answered_without_what_it_had() {
+        for body in [
+            &br#"{"name": "a", "value_base64": 5, "secret": "sk-secret-1"}"#[..],
+            br#"{"name": "sk-secret-1", "value_base64": "sk-secret-1", "other": "sk-secret-1"}"#,
+            br#"{"name": "sk-secret-1"#,
+            br#"sk-secret-1"#,
+        ] {
+            let (code, b) = with_body(body, |s: sekimore_vm_api::SetCredential| {
+                Ok::<_, ApiError>(s.name)
+            });
+            let t = String::from_utf8(b).unwrap();
+            if code == 200 {
+                continue;
+            }
+            assert_eq!(code, 400, "{t}");
+            assert!(t.contains("body: ") && t.contains("line 1 column"), "{t}");
+            assert!(!t.contains("sk-secret"), "{t}");
+        }
+    }
+
     struct FakeApi {
         up: Result<(), ApiError>,
         calls: Mutex<Vec<&'static str>>,

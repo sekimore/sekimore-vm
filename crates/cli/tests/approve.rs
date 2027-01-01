@@ -31,6 +31,8 @@ struct World {
     secrets: Value,
     /// The credentials for model providers it may give, and for which hosts.
     models: Value,
+    /// Every list of them it was told, in turn: an empty one drops the values
+    model_lists: Vec<Value>,
     /// One that knows nothing of secrets.
     old_daemon: bool,
     /// It answers of the secrets only once the zones are closed and the containers without the
@@ -275,6 +277,7 @@ impl World {
             }
             "/v1/credentials/approved" => {
                 self.models = serde_json::from_slice(body).unwrap();
+                self.model_lists.push(self.models.clone());
                 json!({})
             }
             p => panic!("{p}"),
@@ -336,6 +339,7 @@ impl Host {
             checks: vec![],
             secrets: Value::Null,
             models: Value::Null,
+            model_lists: vec![],
             old_daemon: false,
             waits_for_closed: false,
             ready_held: false,
@@ -820,9 +824,23 @@ fn the_daemon_learns_which_secrets_are_approved() {
     .unwrap();
     h.world.lock().unwrap().secrets = Value::Null;
     h.world.lock().unwrap().models = Value::Null;
+    h.world.lock().unwrap().model_lists.clear();
     h.run(&["up"]);
     assert_eq!(h.world.lock().unwrap().secrets, both);
     assert_eq!(h.world.lock().unwrap().models, sandbox);
+    // never an empty list, nor another project's, on the way: either would drop the values set
+    let lists = h.world.lock().unwrap().model_lists.clone();
+    assert!(
+        !lists.is_empty() && lists.iter().all(|l| *l == sandbox),
+        "{lists:?}"
+    );
+    h.world.lock().unwrap().model_lists.clear();
+    assert_eq!(h.run(&["restart", "gw"]).0, 0);
+    let lists = h.world.lock().unwrap().model_lists.clone();
+    assert!(
+        !lists.is_empty() && lists.iter().all(|l| *l == sandbox),
+        "{lists:?}"
+    );
     h.run(&["approve", "shop", "--withdraw"]);
     assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
     assert_eq!(h.world.lock().unwrap().models["credentials"], json!([]));

@@ -709,6 +709,19 @@ pub struct ConfigChange {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_value_to_set_is_not_in_its_debug() {
+        let s = super::SetCredential {
+            name: "anthropic".into(),
+            value_base64: Some(zeroize::Zeroizing::new("c2stc2VjcmV0".into())),
+            profile: None,
+            expires_unix: None,
+        };
+        let d = format!("{s:?}");
+        assert!(d.contains("anthropic") && d.contains("(hidden)"), "{d}");
+        assert!(!d.contains("c2stc2VjcmV0"), "{d}");
+    }
+
     use super::*;
 
     #[test]
