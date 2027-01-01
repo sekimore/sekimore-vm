@@ -6,6 +6,13 @@
 # Windows.
 # shellcheck disable=SC2154,SC2319,SC2012,SC2086
 
+# what comes after needs both VMs and the containers again, whatever happened in these rows
+_suspend_after() {
+  if [ "$(vm_get gw state) $(vm_get zone state)" != 'running running' ]; then
+    _r=$(svm up) || die "after the suspend rows the VMs do not run again: $(echo "$_r" | tail -n 3 | oneline)"
+    [ "$(zn ready 110)" = ok ] || die "after the suspend rows the containers do not run again"
+  fi
+}
 _zst() { status_json | json_get "[v for v in s['vms'] if v['name'] == 'zone'][0]['state']"; }
 _boot() { ex "$1" 'cat /proc/sys/kernel/random/boot_id' 10; }
 _saved=$DISKS/zone/saved
@@ -36,9 +43,17 @@ if [ $_c != 0 ] && [[ $_r == *'permission denied'* ]] && [ "$_con" = root ] && [
   _cannot="runner cannot save: locked keychain, no GUI user (console $_con; the verdict is suspend-probe.sh's on a person's Mac)"
 fi
 if [ -n "$_cannot" ]; then
-  row suspend.save INFO "$_cannot; suspend exit $_c: $(echo "$_r" | grep -E '^sekimore-vm: ' | cut -c1-300 | oneline); status: $_line"
+  # the save is not judged here, but what a failed save must leave is: both VMs running on, the zone
+  # VM the same boot with the same process in sandbox, the daemon up
+  _b1=$(_boot zone); _p1=$(zn "marked $_tag" 30); _p1=${_p1#pid }
+  _st=$(vm_get gw state) _d=$(svm status -v | head -n 1)
+  [ "$_zs" = running ] && [ "$_st" = running ] && [ "${#_b0}" = 36 ] && [ "$_b1" = "$_b0" ] && [ "$_p1" = "$_p0" ] \
+    && [[ $_d != 'daemon not running' ]]
+  case $? in 0) _sv=INFO ;; *) _sv=FAIL ;; esac
+  row suspend.save $_sv "$_cannot; suspend exit $_c: $(echo "$_r" | grep -E '^sekimore-vm: ' | cut -c1-300 | oneline); after it: zone $_zs (boot $_b0 -> $_b1, sandbox's marked process pid $_p0 -> ${_p1:-none}), gw $_st, $_d"
   for _sr in resume.restore resume.gw-fresh resume.stale-refused; do row "$_sr" INFO "not tried: $_cannot"; done
   zn "unmark $_tag" >/dev/null
+  _suspend_after
   return 0
 fi
 row suspend.save "$(verdict_of $_v)" "suspend exit $_c: $(echo "$_r" | grep -E '^(gw|zone) |^sekimore-vm: ' | oneline); vz can save it: ${_can:-no line in zone-vfkit.err}; status: $_line (JSON $_zs); state file mode ${_mode}, folder ${_dmode}; under gw/saved: ${_gws:-nothing}; $_d; VM processes left: ${_vz:-none}; sandbox's marked process before: pid $_p0$_why"
@@ -82,8 +97,4 @@ _left=$(ls -A "$_saved" 2>/dev/null | oneline); _zs=$(_zst)
   && [ "${#_b3}" = 36 ] && [ "$_b3" != "$_b2" ] && [ "$_rd" = ok ] && [ "$_zs" = running ] && [ -z "$_left" ]
 row resume.stale-refused "$(verdict_of $?)" "suspend exit $_c0$([ $_c0 = 0 ] || echo " ($(echo "$_r0" | grep '^sekimore-vm: ' | oneline))"), the disk touched, up exit $_c: $(echo "$_r" | grep -E '^sekimore-vm: |^zone ' | oneline); zone boot $_b2 -> $_b3; containers $_rd; sandbox's marked process: $_p1; left in the saved folder: ${_left:-nothing}"
 
-# what comes after needs both VMs and the containers again, whatever happened above
-if [ "$(vm_get gw state) $(vm_get zone state)" != 'running running' ]; then
-  _r=$(svm up) || die "after the suspend rows the VMs do not run again: $(echo "$_r" | tail -n 3 | oneline)"
-  [ "$(zn ready 110)" = ok ] || die "after the suspend rows the containers do not run again"
-fi
+_suspend_after
