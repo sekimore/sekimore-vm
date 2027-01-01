@@ -89,6 +89,13 @@ fn build_of(method: &str, zone: &str, body: &[u8]) -> Result<Start, Refusal> {
             "the image's own container and a start take nothing else".into(),
         ));
     }
+    // a start weighs trusted against its approved Dockerfile: sandbox's are not approved
+    if req.start && zone != Zone::Trusted {
+        return Err((
+            400,
+            "only trusted is started against its approved Dockerfile".into(),
+        ));
+    }
     if req.approved.is_some() && !req.start {
         return Err((400, "approved goes with start".into()));
     }
@@ -266,6 +273,12 @@ mod tests {
             400
         );
         assert_eq!(b(r#"{"start": true, "image": true}"#).unwrap_err().0, 400);
+        let sb = build_of("POST", "sandbox", br#"{"start": true}"#);
+        assert_eq!(
+            sb.unwrap_err().0,
+            400,
+            "sandbox is not started against anything"
+        );
         let s = build_of("POST", "sandbox", br#"{"args": ["A=b"]}"#).unwrap();
         assert_eq!((s.zone, s.argv), (Zone::Sandbox, vec!["A=b".to_string()]));
     }

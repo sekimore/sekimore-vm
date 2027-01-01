@@ -232,14 +232,18 @@ Trusted from a Dockerfile of the project: `.sekimore/trusted.Dockerfile`, beside
   keeps the bytes it showed with the approval. Without a terminal `--id` and `--trusted-id` name both versions.
 - Every `FROM` (and `COPY --from`, `RUN --mount=from=`) names its image by digest: `name@sha256:...`.
   Nothing comes from the project's folder (no `COPY` or `ADD` of a local file), no parser directive, no
-  here-document. `approve` refuses anything else, with the line.
+  here-document (no `<<` outside `$((...))`). `ADD` of a URL needs `--checksum` (`sha256:...`; git: the
+  commit). `approve` refuses anything else, with the line.
 - `build trusted` builds the approved copy, never the file as it is now, in trusted itself: trusted's
   network, rules and limits. The new one is taken at the next `down` and `up`; `/home` and `/work` are
-  kept. A build that fails leaves trusted as it is.
+  kept. A build that fails, or whose Dockerfile is no longer the approved one when it ends, leaves trusted
+  as it is.
 - A later edit waits for the next `approve`; `status` and `status --json` say so
   (`rules.versions[].waiting.trusted_dockerfile`, warning `trusted_image`).
-- `approve --withdraw`, or an approval without the file, makes the image's own trusted wait; it is taken
-  at the next `down` and `up`. If the zone VM does not run then, the next `up` asks it.
+- At its start the zone VM holds a trusted built from a Dockerfile until `up` (or `restart`) says which
+  one is approved: it starts only if that is the one, and the image's own starts in its place otherwise.
+  So `approve --withdraw`, or an approval without the file or with another, is in force at the next
+  `up` when the VMs are down, and at the next `down` and `up` when they run.
 
 The containers get the files of their gateway, each only its own, read-only in `/opt/sekimore/gateway`:
 

@@ -49,6 +49,7 @@ if [ "$1" = --log ]; then echo "the log of $2"; exit; fi
 if [ "$1" = --image ]; then echo "image $2" >> "$d/image"; echo "the image's own $2 is ready"; exit; fi
 echo "arguments: $*"; cat > "$d/input"; sha256sum < "$d/input" | cut -d' ' -f1 > "$d/sum"; echo "sum $(cat "$d/sum")"
 printf 'step \033]0;title\007one\n' >&2
+! grep -q '^RUN hold' "$d/input" || { touch "$d/held"; while [ ! -e "$d/go" ]; do sleep 0.05; done; }
 ! grep -q '^RUN fail' "$d/input" || { echo "ERROR: step [2/2] RUN fail: exit code: 1" >&2; exit 1; }
 [ "$3" != WAIT=1 ] || { echo $$ > "$d/pid"; while [ ! -e "$d/cancel" ]; do sleep 0.05; done; echo gone > "$d/ended"; exit 1; }
 [ "$3" != FAIL=1 ] || { echo "ERROR: step [2/3] RUN false: exit code: 1" >&2; exit 1; }
@@ -869,6 +870,36 @@ fn trusted_is_built_in_trusted_from_the_approved_copy() {
     );
     assert!(!d.join("sum").exists());
     assert!(h.run(&["build", "trusted", "--log"], b"").status.success());
+
+    // approved anew while it builds: this build is not the approved one any more
+    let hold = format!("{PINNED}RUN hold\n");
+    approved(&h, Some(&hold), &hold);
+    let c = h
+        .cli(&["build", "trusted"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if d.join("held").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(d.join("held").exists());
+    approved(&h, Some(&v1), &v1);
+    std::fs::write(d.join("go"), "").unwrap();
+    let o = c.wait_with_output().unwrap();
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(125), "{err}");
+    assert!(
+        err.contains(&format!(
+            "sekimore-vm: build: trusted.Dockerfile {} is not approved any more: trusted does not start from this build",
+            &sha256(hold.as_bytes())[..12]
+        )),
+        "{err}"
+    );
 }
 
 #[test]

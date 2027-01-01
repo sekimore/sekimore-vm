@@ -7,7 +7,7 @@
 TD_FILE=$AP_DIR/trusted.Dockerfile
 rm -f "$TD_FILE"
 TD_NONE=busybox@sha256:0000000000000000000000000000000000000000000000000000000000000000
-printf 'name: accept\nallow_domains:\n  - %s\ntrusted:\n  add: [%s, "*.docker.io", "*.docker.com", "*.cloudflarestorage.com"]\n' "$ALLOW" "$TRUSTED_ONLY" > "$AP_FILE"
+printf 'name: accept\nallow_domains:\n  - %s\ntrusted:\n  add: [%s, "*.docker.io", "*.docker.com", "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"]\n' "$ALLOW" "$TRUSTED_ONLY" > "$AP_FILE"
 td_in() { "$SVM" exec trusted --root -- "$@" 2>&1; }
 # td_ids <what a look printed>: "<id> <trusted id>"
 td_ids() { printf '%s\n' "$1" | sed -nE 's/.*--id ([0-9a-f]{64}) --trusted-id ([0-9a-f]{64}).*/\1 \2/p' | head -n 1; }

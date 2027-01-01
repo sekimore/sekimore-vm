@@ -173,10 +173,12 @@ which end what runs in both zones.
 }
 
 fn run(paths: &Paths, a: &Args) -> Result<u8, String> {
+    let mut built_from = None;
     let file = match (a.req.log, a.zone) {
         (true, _) => Vec::new(),
         (false, Zone::Trusted) => {
             let (project, version, b) = crate::approve::approved_dockerfile(paths)?;
+            built_from = Some(version.clone());
             eprintln!(
                 "sekimore-vm: build: trusted from the {} approved with {project}, {}",
                 sekimore_vm_approve::dockerfile::FILE,
@@ -188,9 +190,23 @@ fn run(paths: &Paths, a: &Args) -> Result<u8, String> {
     };
     let body = serde_json::to_vec(&a.req).map_err(|e| e.to_string())?;
     let conn = enter::ask(paths, &build_path(a.zone.as_str()), &body)?;
-    enter::session(conn, false, Some(file), |b| {
+    let code = enter::session(conn, false, Some(file), |b| {
         tty::write(&mut io::stdout(), b)
-    })
+    })?;
+    // approved anew meanwhile: the zone VM starts trusted only from the Dockerfile approved then,
+    // so this one is never taken
+    if let (0, Some(v)) = (code, built_from) {
+        let now = crate::approve::approved_dockerfile(paths)
+            .ok()
+            .map(|(_, v, _)| v);
+        if now.as_ref() != Some(&v) {
+            return Err(format!(
+                "trusted.Dockerfile {} is not approved any more: trusted does not start from this build",
+                sekimore_vm_approve::store::short(&v)
+            ));
+        }
+    }
+    Ok(code)
 }
 
 #[cfg(test)]

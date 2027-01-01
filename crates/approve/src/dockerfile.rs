@@ -160,6 +160,7 @@ pub fn check(b: &[u8]) -> Vec<String> {
             "COPY" | "ADD" => {
                 let (flags, body) = split_flags(rest);
                 let mut from = false;
+                let mut pinned = false;
                 for (k, v) in &flags {
                     match k.as_str() {
                         "from" => {
@@ -169,7 +170,16 @@ pub fn check(b: &[u8]) -> Vec<String> {
                                 .ok();
                         }
                         "chown" | "chmod" | "link" | "exclude" | "parents" => {}
-                        "checksum" | "keep-git-dir" | "unpack" if kw == "ADD" => {}
+                        "checksum" if kw == "ADD" => {
+                            pinned = checksum_ok(v);
+                            if !pinned {
+                                say(format!(
+                                    "ADD --checksum={}: sha256:<64 hex> for a download, the commit's <40 hex> for git",
+                                    shown(v)
+                                ));
+                            }
+                        }
+                        "keep-git-dir" | "unpack" if kw == "ADD" => {}
                         _ => say(format!(
                             "{kw} --{}: not a flag this program knows",
                             shown(k)
@@ -189,6 +199,13 @@ pub fn check(b: &[u8]) -> Vec<String> {
                 }
                 for src in &srcs[..srcs.len() - 1] {
                     if kw == "ADD" && remote(src) {
+                        // what is fetched is fixed by the approval as an image's digest is
+                        if !pinned && !flags.iter().any(|(k, _)| k == "checksum") {
+                            say(format!(
+                                "ADD {}: a download without --checksum (git: the commit) can change after it is approved",
+                                shown(src)
+                            ));
+                        }
                         continue;
                     }
                     say(format!(
@@ -267,6 +284,16 @@ fn image_ok(image: &str, stages: &[String], what: &str) -> Result<(), String> {
     }
 }
 
+/// `sha256:<64 hex>` (a download) or a commit's 40 or 64 hex (git): what BuildKit checks.
+fn checksum_ok(v: &str) -> bool {
+    let hex = |h: &str, n: &[usize]| {
+        n.contains(&h.len())
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    v.strip_prefix("sha256:").is_some_and(|h| hex(h, &[64])) || hex(v, &[40, 64])
+}
+
 fn remote(src: &str) -> bool {
     let scheme = src.split_once("://").is_some_and(|(s, _)| {
         s.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -276,18 +303,21 @@ fn remote(src: &str) -> bool {
     scheme || src.starts_with("git@")
 }
 
-/// `<<WORD`, `<<-WORD`, `<<"WORD"`: how BuildKit begins a here-document.
+/// Whether a here-document may begin. BuildKit takes every word that matches `^\d*<<-?[^<]*$`
+/// after its quotes, escapes and variables are worked out, so `<<#`, `<<-.E`, `2<<x` and `$A<<x`
+/// all begin one: any `<<` is refused, but in a shell's arithmetic, `$((1<<2))`.
 fn heredoc(s: &str) -> bool {
     let mut rest = s;
-    while let Some(i) = rest.find("<<") {
-        let after = rest[i + 2..].trim_start_matches('-').trim_start();
-        let after = after.trim_start_matches(['"', '\'']);
-        if after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+    while let Some(i) = rest.find("$((") {
+        if rest[..i].contains("<<") {
             return true;
         }
-        rest = &rest[i + 2..];
+        match rest[i..].find("))") {
+            Some(j) => rest = &rest[i + j + 2..],
+            None => return true,
+        }
     }
-    false
+    rest.contains("<<")
 }
 
 /// `--a=b --c rest` as [(a, b), (c, "")] and `rest`: Docker's flags are `--name=value`.
@@ -407,6 +437,7 @@ mod tests {
     use super::*;
 
     const D: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const C: &str = "0123456789abcdef0123456789abcdef01234567";
 
     fn refused(t: &str) -> Vec<String> {
         check(t.as_bytes())
@@ -415,7 +446,7 @@ mod tests {
     #[test]
     fn a_pinned_file_passes() {
         let t = format!(
-            "# tools for trusted\nARG V=1\nFROM --platform=linux/arm64 debian@sha256:{D} AS base\nRUN apt-get update && \\\n    # a comment in between\n    apt-get install -y git\nFROM base\nCOPY --from=base /etc/os-release /x\nCOPY --from=0 /a /b\nCOPY --from=ghcr.io/o/tool:1@sha256:{D} /bin/t /usr/local/bin/\nADD https://example.com/a.tgz /opt/\nRUN --mount=type=cache,target=/var/cache/apt true\nFROM scratch\nUSER 1000\n"
+            "# tools for trusted\nARG V=1\nFROM --platform=linux/arm64 debian@sha256:{D} AS base\nRUN apt-get update && \\\n    # a comment in between\n    apt-get install -y git\nFROM base\nCOPY --from=base /etc/os-release /x\nCOPY --from=0 /a /b\nCOPY --from=ghcr.io/o/tool:1@sha256:{D} /bin/t /usr/local/bin/\nADD --checksum=sha256:{D} https://example.com/a.tgz /opt/\nADD --checksum={C} git@example.com:o/r.git /src\nRUN --mount=type=cache,target=/var/cache/apt true\nFROM scratch\nUSER 1000\n"
         );
         assert_eq!(refused(&t), Vec::<String>::new());
     }
@@ -503,6 +534,49 @@ mod tests {
         assert_eq!(check(b"FROM \xff\n"), ["not UTF-8 text"]);
         // a shift in arithmetic is no here-document
         assert!(refused(&format!("FROM a@sha256:{D}\nRUN echo $((1<<2))\n")).is_empty());
+        // every way BuildKit begins one, whatever the word after the <<
+        for w in [
+            "cat <<-# >/f",
+            "cat <<# >/f",
+            "cat <<.E",
+            "cat <<1",
+            "cat 2<<x",
+            "cat $A<<x",
+            "cat \\<<x",
+            "cat \"<<\"x",
+            "echo $((1))<<x",
+            "echo $((1<<x",
+        ] {
+            let r = refused(&format!(
+                "FROM a@sha256:{D}\nRUN {w}\nRUN x\n\t#\nFROM evil:latest\n"
+            ));
+            assert!(r[0].starts_with("line 2: a here-document"), "{w}: {r:?}");
+        }
+        // a download is fixed by its checksum, git by its commit
+        for (add, want) in [
+            (
+                "ADD https://example.com/a /a",
+                "line 2: ADD https://example.com/a: a download without --checksum",
+            ),
+            (
+                "ADD git@example.com:o/r.git /r",
+                "line 2: ADD git@example.com:o/r.git: a download without --checksum",
+            ),
+            (
+                "ADD --checksum=md5:00 https://example.com/a /a",
+                "line 2: ADD --checksum=md5:00: sha256:<64 hex>",
+            ),
+            (
+                "ADD --checksum=main git@example.com:o/r.git /r",
+                "line 2: ADD --checksum=main: sha256:<64 hex>",
+            ),
+        ] {
+            let r = refused(&format!("FROM a@sha256:{D}\n{add}\n"));
+            assert_eq!(r.len(), 1, "{add}: {r:?}");
+            assert!(r[0].starts_with(want), "{add}: {r:?}");
+        }
+        let r = refused(&format!("FROM a@sha256:{D}\nCOPY <<# /f\nx\n#\n"));
+        assert!(r[0].starts_with("line 2: a here-document"), "{r:?}");
     }
 
     #[test]

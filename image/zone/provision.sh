@@ -721,7 +721,8 @@ mkdir -p /run/sekivm
 exec 9> "/run/sekivm/ct-$c.lock"; flock 9
 mkdir -p "/run/sekivm/gateway/$c"
 look
-if [ -n "$boot" ]; then
+# already running (the host's word came first): nothing to hold
+if [ -n "$boot" ] && ! running; then
   built() { [ -n "$(incus config get "$1" user.sekivm.dockerfile </dev/null 2>/dev/null)" ]; }
   for x in "$c-next" "$c" "$c-old"; do
     has "$x" || continue
