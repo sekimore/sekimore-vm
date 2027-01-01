@@ -119,7 +119,6 @@ fn daemon() {
     };
     let config = Paths::from_lookup(|k| match k {
         "SEKIMORE_VM_HOME" => Some(home.clone()),
-        "SEKIMORE_VM_CONFIG" => Some(home.join("config.toml")),
         _ => None,
     })
     .unwrap();
@@ -271,9 +270,7 @@ impl Drop for Home {
 impl Home {
     fn cli(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-vm"));
-        c.args(args)
-            .env("SEKIMORE_VM_HOME", &self.0)
-            .env("SEKIMORE_VM_CONFIG", self.0.join("config.toml"));
+        c.args(args).env("SEKIMORE_VM_HOME", &self.0);
         c
     }
 
@@ -297,15 +294,15 @@ impl Home {
         pid
     }
 
-    /// The host config `t`, in place of what was set, as the kits set it.
+    /// The host config `t`, in place of what was set.
     fn settings(&self, t: &str) {
-        let f = self.0.join("import.toml");
-        std::fs::write(&f, t).unwrap();
-        let o = self
-            .cli(&["config", "--import", f.to_str().unwrap()])
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let home = self.0.clone();
+        let paths = Paths::from_lookup(|k| match k {
+            "SEKIMORE_VM_HOME" => Some(home.clone()),
+            k => std::env::var_os(k).map(Into::into),
+        })
+        .unwrap();
+        sekimore_vm_service::hostconfig::import_text(&paths, t).unwrap();
     }
 
     fn says(&self, args: &[&str]) -> String {

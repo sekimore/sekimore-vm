@@ -4,9 +4,7 @@
 //!
 //! ```text
 //! config       one row per key that is set: its value (JSON) and when it was set
-//! config_log   when a key changed, and how (set, unset, import, migrate); never a value
-//! config_moved the settings file that was moved in, by its SHA-256, so a move that was cut off
-//!              after its commit is finished, and the file not taken twice
+//! config_log   when a key changed, and how (set, unset, import); never a value
 //! ```
 //!
 //! Every key has a kind and is checked when it is written; an unknown key is refused with its name.
@@ -15,21 +13,17 @@
 //! value that one of them would refuse is never kept. Rows are checked again on every read: the file
 //! is the person's.
 //!
-//! The settings file of earlier versions (`~/.config/sekimore-vm/config.toml`, `SEKIMORE_VM_CONFIG`
-//! for another one) is moved in by the first command that reads the host config: in one
-//! transaction, after which it is renamed `config.toml.migrated`. A line that is not right stops
-//! the move, names the line, and leaves nothing half-written. A home named by `SEKIMORE_VM_HOME`
-//! moves it in only when `SEKIMORE_VM_CONFIG` names it; else the file stays where it is, and
-//! `status` says how to load it (`config --import`).
+//!
+//! A `config.toml` of an earlier version is not read and not deleted: only this file holds the host
+//! config.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use sekimore_vm_api::{ConfigChange, ConfigKey, HostConfig};
 use serde_json::Value as Json;
-use sha2::{Digest, Sha256};
 
 use crate::config::Paths;
 use crate::settings::line;
@@ -45,12 +39,7 @@ CREATE TABLE IF NOT EXISTS config (
 CREATE TABLE IF NOT EXISTS config_log (
     at INTEGER NOT NULL,
     key TEXT NOT NULL,
-    change TEXT NOT NULL CHECK (change IN ('set', 'unset', 'import', 'migrate'))
-) STRICT;
-CREATE TABLE IF NOT EXISTS config_moved (
-    file TEXT NOT NULL,
-    sha256 TEXT NOT NULL,
-    at INTEGER NOT NULL
+    change TEXT NOT NULL CHECK (change IN ('set', 'unset', 'import'))
 ) STRICT;
 ";
 
@@ -463,13 +452,10 @@ fn rows(paths: &Paths, c: &Connection) -> Result<BTreeMap<String, Json>, ConfigE
 
 fn broken(paths: &Paths, key: &str, why: &str) -> ConfigError {
     let unset = match key_of(key) {
-        Ok(_) => format!("unset it (sekimore-vm config {key} --unset), or "),
+        Ok(_) => format!(": unset it (sekimore-vm config {key} --unset)"),
         Err(_) => String::new(),
     };
-    ConfigError::Failed(format!(
-        "{}: {why}: {unset}load all keys anew (sekimore-vm config --import <file>)",
-        vms::file(paths).display()
-    ))
+    ConfigError::Failed(format!("{}: {why}{unset}", vms::file(paths).display()))
 }
 
 /// The rows that are right, and those that are not with why: by key.
@@ -596,17 +582,13 @@ fn shareable(
     Ok(())
 }
 
-/// One change of the rows, in one transaction that no other writer shares. An import does not
-/// move the settings file in first: it is what is done when both are there.
+/// One change of the rows, in one transaction that no other writer shares.
 fn change(
     paths: &Paths,
     touched: Option<&[String]>,
     f: impl FnOnce(&mut BTreeMap<String, Json>) -> Result<(), ConfigError>,
     how: &str,
 ) -> Result<Vec<String>, ConfigError> {
-    if how != "import" {
-        moved_in(paths)?;
-    }
     let mut db = vms::open(paths, true)
         .map_err(from_vms)?
         .ok_or_else(|| ConfigError::Failed("no state".into()))?;
@@ -719,7 +701,6 @@ pub fn get(paths: &Paths, key: &str) -> Result<Option<Json>, ConfigError> {
 
 /// Every key that is set.
 fn current(paths: &Paths) -> Result<BTreeMap<String, Json>, ConfigError> {
-    moved_in(paths)?;
     match vms::open(paths, false).map_err(from_vms)? {
         Some(c) => rows(paths, &c),
         None => Ok(BTreeMap::new()),
@@ -745,7 +726,6 @@ pub fn text(paths: &Paths) -> Result<Option<String>, String> {
 
 /// Every key, the patterns with a placeholder, and what is set.
 pub fn list(paths: &Paths) -> Result<HostConfig, ConfigError> {
-    moved_in(paths)?;
     let (rows, at) = match vms::open(paths, false).map_err(from_vms)? {
         Some(c) => (rows(paths, &c)?, changed_at(paths, &c)?),
         None => Default::default(),
@@ -789,7 +769,6 @@ pub fn list(paths: &Paths) -> Result<HostConfig, ConfigError> {
 
 /// The log of changes, oldest first: when, how, which key.
 pub fn log(paths: &Paths) -> Result<Vec<(i64, String, String)>, ConfigError> {
-    moved_in(paths)?;
     let Some(c) = vms::open(paths, false).map_err(from_vms)? else {
         return Ok(Vec::new());
     };
@@ -871,18 +850,10 @@ fn json_of(v: &toml::de::DeValue<'_>) -> Option<Json> {
     })
 }
 
-fn read_file(f: &Path) -> Result<String, ConfigError> {
-    std::fs::read_to_string(f).map_err(|e| ConfigError::Failed(format!("{}: {e}", f.display())))
-}
-
-/// For the tests and the evaluation kits, until the host config can be exported: the keys of a
-/// settings file in place of all that are set, checked as each `config <key> <value>` is.
-pub fn import(paths: &Paths, file: &Path) -> Result<Vec<String>, ConfigError> {
-    let text = read_file(file)?;
-    import_text(paths, &text).map_err(|e| ConfigError::Invalid(format!("{}: {e}", file.display())))
-}
-
-/// [`import`] of a text.
+/// For tests: the keys of a settings text in place of all that are set, checked as each
+/// `config <key> <value>` is.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub fn import_text(paths: &Paths, text: &str) -> Result<Vec<String>, ConfigError> {
     let keys = keys_of_file(text).map_err(ConfigError::Invalid)?;
     change(
@@ -896,117 +867,18 @@ pub fn import_text(paths: &Paths, text: &str) -> Result<Vec<String>, ConfigError
     )
 }
 
-/// For tests: a home in `dir` with nothing to move in, its host config `text`.
+/// For tests: a home in `dir`, its host config `text`.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn test_home(dir: &Path, text: &str) -> Paths {
     let at = |p: &str| Some(dir.join(p));
     let paths = Paths::from_lookup(|k| match k {
         "SEKIMORE_VM_HOME" => at("home"),
-        "SEKIMORE_VM_CONFIG" => at("no-settings.toml"),
         _ => None,
     })
     .expect("a home");
     import_text(&paths, text).expect("a host config");
     paths
-}
-
-/// The name the settings file gets once it is moved in.
-pub fn migrated(file: &Path) -> PathBuf {
-    let mut n = file.as_os_str().to_owned();
-    n.push(".migrated");
-    PathBuf::from(n)
-}
-
-fn sha256(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-/// When the person's settings file of earlier versions is there but not this home's to move in: what
-/// to do with it.
-pub fn untaken(paths: &Paths) -> Option<String> {
-    let file = &paths.settings;
-    (!paths.take_settings && matches!(file.try_exists(), Ok(true))).then(|| {
-        format!(
-            "{} is not taken into this home (SEKIMORE_VM_HOME): sekimore-vm config --import {} loads it",
-            file.display(),
-            file.display()
-        )
-    })
-}
-
-/// Moves the settings file of earlier versions in, when there is one; see the module's text.
-fn moved_in(paths: &Paths) -> Result<(), ConfigError> {
-    let file = &paths.settings;
-    if !paths.take_settings || !matches!(file.try_exists(), Ok(true)) {
-        return Ok(());
-    }
-    let shown = file.display();
-    let both = |why: &str| {
-        ConfigError::Failed(format!(
-            "{shown} is there, and {why}: the host config is in {} now. Take {shown} away (sekimore-vm config --import {shown} loads it first, in place of what is set)",
-            vms::file(paths).display()
-        ))
-    };
-    let done = migrated(file);
-    let mut db = vms::open(paths, true)
-        .map_err(from_vms)?
-        .ok_or_else(|| ConfigError::Failed("no state".into()))?;
-    // the lock is held until the file is renamed: no other command moves it or looks at it meanwhile
-    let t = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(failed(paths))?;
-    // another command may have moved it while this one waited
-    if !matches!(file.try_exists(), Ok(true)) {
-        return Ok(());
-    }
-    let text = read_file(file)?;
-    let hash = sha256(&text);
-    let moved: Option<String> = t
-        .query_row(
-            "SELECT sha256 FROM config_moved WHERE file = ?1 ORDER BY rowid DESC LIMIT 1",
-            params![file.to_string_lossy()],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(failed(paths))?;
-    if moved.as_deref() == Some(hash.as_str()) {
-        // moved in before; only the rename did not happen
-        return rename(file, &done);
-    }
-    if done.exists() {
-        return Err(both(&format!("{} too", done.display())));
-    }
-    let old = rows(paths, &t)?;
-    if !old.is_empty() || moved.is_some() {
-        return Err(both("keys are set already"));
-    }
-    let new = keys_of_file(&text)
-        .map_err(|e| ConfigError::Failed(format!("{shown}: {e}; nothing was moved in")))?;
-    write(paths, &t, &old, &new, "migrate")?;
-    t.execute(
-        "INSERT INTO config_moved (file, sha256, at) VALUES (?1, ?2, ?3)",
-        params![file.to_string_lossy(), hash, now()],
-    )
-    .map_err(failed(paths))?;
-    t.commit().map_err(failed(paths))?;
-    rename(file, &done)
-}
-
-/// Renames the file that was moved in. One gone already, with its new name there, was renamed by
-/// another command.
-fn rename(file: &Path, done: &Path) -> Result<(), ConfigError> {
-    match std::fs::rename(file, done) {
-        Ok(()) => Ok(()),
-        Err(_) if !matches!(file.try_exists(), Ok(true)) && done.exists() => Ok(()),
-        Err(e) => Err(ConfigError::Failed(format!(
-            "{} was moved into the host config, but not renamed {}: {e}",
-            file.display(),
-            done.display()
-        ))),
-    }
 }
 
 #[cfg(test)]
