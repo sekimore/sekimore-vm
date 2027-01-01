@@ -814,10 +814,11 @@ impl<H: Host> Service<H> {
                 g.vms[1].on(Event::Start);
                 g.vms[1].proc = Some(p);
             }
-            match (&file, &saved) {
-                (Some(f), Some(s)) => self.restored(f, s.at)?,
-                _ => self.wait_ctl(Some(DEFAULT_VM), self.timing.ctl)?,
+            if let (Some(f), Some(s)) = (&file, &saved) {
+                // a restore that fails boots it from its disk, which is waited for below
+                self.restored(f, s.at)?;
             }
+            self.wait_ctl(Some(DEFAULT_VM), self.timing.ctl)?;
             if let Some(s) = sizes {
                 self.apply_sizes(s)?;
             }

@@ -1498,6 +1498,20 @@ impl<H: Host> Api for Service<H> {
         }
         drop(self.claim()?);
         let release = self.release_on_drop();
+        // a suspend powers the gw VM off, and with it named zone VMs, which are not saved: what
+        // is in their memory would be lost without a word
+        let named: Vec<String> = self.lock().named.names();
+        if !named.is_empty() {
+            return Err(ApiError::Failed(format!(
+                "{} run beside it and would be powered off, not saved: {} first",
+                named.join(", "),
+                named
+                    .iter()
+                    .map(|n| format!("sekimore-vm down {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
         self.save_zone()?;
         // the rest as with down: the gw VM powers off, the relays stop, the daemon exits
         self.tear_down(true).map_err(|e| {
