@@ -131,6 +131,7 @@ const KEYS: &[(&str, Kind, &str)] = &[
     ("vm.trusted.disk", Kind::Size, "by the zone VM's"),
     ("vm.trusted.memory", Kind::Size, "by the zone VM's"),
     ("vm.work", Kind::Size, "by the zone VM's"),
+    ("vm.zones.max", Kind::Count, "4"),
 ];
 
 /// How a pattern's `*` is shown.

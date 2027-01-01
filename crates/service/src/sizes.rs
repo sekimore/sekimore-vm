@@ -54,6 +54,16 @@ pub(crate) struct Vm {
     sandbox: Part,
     #[serde(default)]
     trusted: Part,
+    #[serde(default)]
+    zones: Zones,
+}
+
+/// `[vm.zones]`: the named zone VMs.
+#[derive(Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Zones {
+    /// How many can run at once: the gw VM is started with their wires' ports.
+    max: Option<u32>,
 }
 
 /// The file has other parts too (the ceiling, the projects), which are not this program's to judge.
@@ -396,9 +406,59 @@ fn read(paths: &Paths) -> Result<Vm, String> {
 
 /// The `[vm]` of a settings document.
 pub(crate) fn parse(text: &str) -> Result<Vm, String> {
-    toml::from_str::<File>(text)
+    let vm = toml::from_str::<File>(text)
         .map(|f| f.vm)
-        .map_err(|e| crate::settings::mistake(text, &e))
+        .map_err(|e| crate::settings::mistake(text, &e))?;
+    let most = crate::config::SLOTS_MOST;
+    match vm.zones.max {
+        Some(n) if !(1..=most).contains(&n) => {
+            Err(format!("vm.zones.max = {n}: a number from 1 to {most}"))
+        }
+        _ => Ok(vm),
+    }
+}
+
+/// How many named zone VMs can run at once ([`crate::config::slot_wires`]): `vm.zones.max`, or
+/// [`crate::config::SLOTS_DEFAULT`]. An error when the host config cannot be read.
+pub fn slots(paths: &Paths) -> Result<u32, String> {
+    Ok(read(paths)?
+        .zones
+        .max
+        .unwrap_or(crate::config::SLOTS_DEFAULT))
+}
+
+/// The memory a named zone VM is given when it was created without one.
+pub const NAMED_MEMORY: u64 = 4 * GIB;
+/// And its CPUs.
+pub const NAMED_CPUS: u32 = 2;
+
+/// What the host keeps for itself of its memory: a quarter, 4 GiB at least.
+pub fn host_keeps(memory: u64) -> u64 {
+    (memory / 4).max(4 * GIB)
+}
+
+/// Whether a zone VM of `want` MiB fits beside what runs (each a name and its MiB, the gw VM among
+/// them) on a computer of `memory` MiB. The refusal gives the numbers; nothing is stopped for it.
+pub fn admit(name: &str, want: u64, running: &[(String, u64)], memory: u64) -> Result<(), String> {
+    let keep = host_keeps(memory);
+    let used: u64 = running.iter().map(|(_, m)| m).sum();
+    let free = memory.saturating_sub(keep).saturating_sub(used);
+    if want <= free {
+        return Ok(());
+    }
+    let list: Vec<String> = running
+        .iter()
+        .map(|(n, m)| format!("{n} {}", gib(*m)))
+        .collect();
+    Err(format!(
+        "{name} needs {} of memory and {} is free: this computer has {}, keeps {} for itself, and {} run ({}). Nothing was stopped; stop one (down <name>) or give {name} less (destroy and create it again with --memory)",
+        gib(want),
+        gib(free),
+        gib(memory),
+        gib(keep),
+        gib(used),
+        list.join(", ")
+    ))
 }
 
 /// What `sizes.sh` last said the disk has.
@@ -1153,5 +1213,31 @@ mod tests {
         assert!(full(3 * GIB, 100 * GIB)
             .unwrap()
             .contains("only 3 GiB left on its disk: no start"));
+    }
+
+    #[test]
+    fn a_start_that_does_not_fit_is_refused_with_the_numbers() {
+        let run = vec![("gw".to_string(), 2 * GIB), ("zone".to_string(), 16 * GIB)];
+        // 64 GiB keeps 16: 30 are free
+        assert!(admit("a", 30 * GIB, &run, 64 * GIB).is_ok());
+        let e = admit("a", 31 * GIB, &run, 64 * GIB).unwrap_err();
+        assert!(
+            e.starts_with("a needs 31 GiB of memory and 30 GiB is free: this computer has 64 GiB, keeps 16 GiB for itself, and 18 GiB run (gw 2 GiB, zone 16 GiB)"),
+            "{e}"
+        );
+        // a small one keeps 4 GiB
+        assert!(admit("a", 2 * GIB, &[], 6 * GIB).is_ok());
+        assert!(admit("a", 3 * GIB, &[], 6 * GIB).is_err());
+        assert!(admit("a", 1, &run, 8 * GIB).is_err());
+    }
+
+    #[test]
+    fn the_slots_are_from_1_to_the_most() {
+        assert_eq!(parse("[vm.zones]\nmax = 8\n").unwrap().zones.max, Some(8));
+        for bad in ["0", "32"] {
+            let e = parse(&format!("[vm.zones]\nmax = {bad}\n")).unwrap_err();
+            assert!(e.contains("vm.zones.max"), "{e}");
+        }
+        assert!(parse("[vm.zones]\nmin = 1\n").is_err());
     }
 }

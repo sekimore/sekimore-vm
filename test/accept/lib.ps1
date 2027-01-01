@@ -417,6 +417,12 @@ function Vms-Rows {
   $vr4 = Svm @('rename', 'accept-b', 'accept-a')
   $vmsDetail = "rename: exit $($vr1.Code) $($vr1.Out); listed: $vmsSeen; to zone: exit $($vr2.Code); the default one: exit $($vr3.Code); back: exit $($vr4.Code)"
   Row 'vms.rename' $(if ($vr1.Code -eq 0 -and $vmsDisk0 -and $vmsSeen -eq "accept-b $vmsDisk0 4096" -and $vr2.Code -eq 1 -and $vr3.Code -eq 1 -and $vr4.Code -eq 0) { 'PASS' } else { 'FAIL' }) $vmsDetail
+  # vms.start-named: not on this system yet; the running ones are as they were (Issue #101)
+  $vu = Svm @('up', 'accept-a')
+  $vuSt = ''
+  try { $vuSt = ((Svm @('ls', '--json')).Out | ConvertFrom-Json).vms | ForEach-Object { "$($_.name) $($_.state)" } } catch { }
+  $vuSt = @($vuSt) -join ', '
+  Row 'vms.start-named' $(if ($vu.Code -eq 1 -and $vu.Out -like '*does not start on this system yet*' -and $vuSt -like '*zone running*' -and $vuSt -like '*accept-a stopped*') { 'PASS' } else { 'FAIL' }) "up accept-a: exit $($vu.Code) $($vu.Out); ls: $vuSt"
   $vd1 = Svm @('destroy', 'accept-a')
   $vd2 = Svm @('destroy', 'accept-a', '--yes')
   $vmsGone = $false

@@ -318,10 +318,52 @@ fn row_vm(paths: &Paths, r: &Row) -> ZoneVm {
     }
 }
 
+/// A named zone VM as a start needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    /// Its folder of disks, and the name of its sockets and logs: `z<id>`.
+    pub id: String,
+    pub memory_mib: Option<u64>,
+    pub cpus: Option<u32>,
+    pub disk_mib: Option<u64>,
+}
+
+/// The named zone VM `name`: 404 when there is none.
+pub fn find(paths: &Paths, name: &str) -> Result<Found, VmsError> {
+    let missing = || VmsError::Missing(format!("{name}: no zone VM of that name"));
+    if !valid_name(name) || RESERVED.contains(&name) {
+        return Err(missing());
+    }
+    let Some(c) = open(paths, false)? else {
+        return Err(missing());
+    };
+    let (rows, _) = rows(paths, &c)?;
+    let r = rows
+        .into_iter()
+        .find(|r| r.name == name)
+        .ok_or_else(missing)?;
+    Ok(Found {
+        id: folder(r.id),
+        name: r.name,
+        memory_mib: r.memory_mib,
+        cpus: r.cpus,
+        disk_mib: r.disk_mib,
+    })
+}
+
 /// Every zone VM, the default one first and the others by name. `default` is the default one's
-/// state, as the daemon knows it (stopped when none runs). None of the others runs yet. A list
-/// makes no file.
+/// state, as the daemon knows it (stopped when none runs). A list makes no file.
 pub fn list(paths: &Paths, default: VmState) -> Result<ZoneVms, VmsError> {
+    list_with(paths, default, &|_| VmState::Stopped)
+}
+
+/// [`list`] with the state of each named one by its id (`z<id>`), as the daemon knows it.
+pub fn list_with(
+    paths: &Paths,
+    default: VmState,
+    state: &dyn Fn(&str) -> VmState,
+) -> Result<ZoneVms, VmsError> {
     let rows = match open(paths, false)? {
         Some(c) => rows(paths, &c)?.0,
         None => Vec::new(),
@@ -334,7 +376,10 @@ pub fn list(paths: &Paths, default: VmState) -> Result<ZoneVms, VmsError> {
         first.disk_mib = Some(s.disk_mib);
     }
     let mut vms = vec![first];
-    vms.extend(rows.iter().map(|r| row_vm(paths, r)));
+    vms.extend(rows.iter().map(|r| ZoneVm {
+        state: state(&folder(r.id)),
+        ..row_vm(paths, r)
+    }));
     Ok(ZoneVms { vms })
 }
 
