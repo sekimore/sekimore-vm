@@ -468,14 +468,14 @@ mod tests {
             ..f.clone()
         };
         let broken = FolderStatus {
-            error: Some("config.toml: line 3".into()),
+            error: Some("vm.cpus: a whole number from 1".into()),
             ..FolderStatus::default()
         };
         assert_eq!(
             render(&[f.clone(), refused, broken], false),
             "folder shop.work  synced  1 conflict copy  2 not synced\n\
              folder shop.work  refused  it is or contains your home folder\n\
-             folders  config.toml: line 3\n"
+             folders  vm.cpus: a whole number from 1\n"
         );
         let s = render(&[f], true);
         for want in [

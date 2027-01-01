@@ -3,7 +3,6 @@
 # small one). Leaves nothing.
 
 $SzDisks = Join-Path $Work 'vm-sizes'
-$SzConfig = Join-Path $Work 'sizes.toml'
 $SzRounds = 2
 function Sz-Num([string]$cmd) { $n = 0L; [void][long]::TryParse((Ex 'zone' $cmd 40).Out.Trim(), [ref]$n); return $n }
 # No " in a command: Windows PowerShell 5.1 drops it from a program's arguments
@@ -93,7 +92,7 @@ function Sz-Cut([string]$s, [int]$n) {
   if ($s.Length -gt $n) { $s = '... ' + ($s.Substring($s.Length - $n) -replace '^\S*\s*', '') }
   return $s
 }
-# a VM's disk with all that belongs to it. Its record, too: without it `up` refuses the numbers of small.toml
+# a VM's disk with all that belongs to it. Its record, too: without it `up` refuses the numbers of the small sizes
 function Sz-Copy($vm) {
   $from = Join-Path $Disks $vm.Name; $to = Join-Path $SzDisks $vm.Name
   New-Item -ItemType Directory -Force $to | Out-Null
@@ -104,14 +103,12 @@ function Sz-Copy($vm) {
 }
 function Sz-Text($is) { return (($is.Keys | Sort-Object | ForEach-Object { "$_ $($is[$_])" }) -join ', ') }
 
-# Sz-Set <settings>: in place of the host config, through the CLI
-function Sz-Set([string]$text) {
-  [IO.File]::WriteAllText($SzConfig, $text, $Utf8)
-  $c = Svm @('config', '--import', $SzConfig)
-  if ($c.Code -ne 0) { Write-Host "== config --import of the sizes failed: $($c.Out)" }
+# Sz-Set <key> <value> ...: in place of the host config, through the CLI
+function Sz-Set([string[]]$pairs) {
+  try { Kit-Config $pairs } catch { Write-Host "== setting the sizes failed: $_" }
 }
-$old = @($env:SEKIMORE_VM_DISKS, $env:SEKIMORE_VM_CONFIG); $szJob = $null
-Sz-Set ([IO.File]::ReadAllText((Join-Path $Here 'small.toml')))
+$old = @($env:SEKIMORE_VM_DISKS); $szJob = $null
+Sz-Set @('vm.memory', '2560M', 'vm.cpus', '2', 'vm.disk', '20G', 'vm.work', '4G', 'vm.sandbox.memory', '768M', 'vm.sandbox.disk', '4G', 'vm.trusted.memory', '768M', 'vm.trusted.disk', '4G')
 try {
   foreach ($vm in $Vms) { Sz-Copy $vm }
   $env:SEKIMORE_VM_DISKS = $SzDisks
@@ -121,12 +118,11 @@ try {
   $small = Sz-Is; $s0 = (Sz-Status $r).sizes
   $bad = @(Sz-Bad $s0 $small)
   $f0 = Sz-Files; $written = $f0 -eq 'kept work'
-  Row 'sizes.given' $(if ($r.Code -eq 0 -and $bad.Count -eq 0 -and $written) { 'PASS' } else { 'FAIL' }) "the sizes of small.toml: $(Sz-Text $small)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); two files to keep written: $(if ($written) { 'yes' } else { "no ($f0)" }); $($r.Said)"
+  Row 'sizes.given' $(if ($r.Code -eq 0 -and $bad.Count -eq 0 -and $written) { 'PASS' } else { 'FAIL' }) "the small sizes: $(Sz-Text $small)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); two files to keep written: $(if ($written) { 'yes' } else { "no ($f0)" }); $($r.Said)"
   $null = Svm @('down')
 
-  # settings without sizes: the disk stays as it is, memory follows. Then a settings file of before
-  # that cannot be taken in
-  Sz-Set ''
+  # settings without sizes: the disk stays as it is, memory follows.
+  Sz-Set @()
   $r = Sz-Up; $s = (Sz-Status $r).sizes; $is = Sz-Is; $bad = @(Sz-Bad $s $is); $kept = Sz-Kept $written
   $got = "$($s.disk_mib) $($s.work_mib) $($s.sandbox.disk_mib) $($s.trusted.disk_mib)"; $def = @(Sz-Defaults)
   $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $got -eq '20480 4096 4096 4096' -and $s.memory_mib -eq $def[0]
@@ -139,16 +135,6 @@ try {
   $ok = $r.Code -eq 0 -and $bad.Count -eq 0 -and $kept -eq 'kept' -and $got -eq '20480 4096 4096 4096' -and $r.Out -match 'nothing is recorded of the zone VM.*sekimore-vm config vm\.disk 60G'
   Row 'sizes.no-record' $(if ($ok) { 'PASS' } else { 'FAIL' }) "no sizes in the settings and no record: the disk keeps 20480 4096 4096 4096, is $got; inside: $(Sz-Text $is)$(if ($bad) { "; not as wanted: $($bad -join ', ')" }); files: $kept; $($r.Said), $(@($r.Out -split "`n" | Where-Object { $_ -match '^note' }) -join ' ')"
   $null = Svm @('down')
-  $oldFile = Join-Path $Work 'old-settings.toml'
-  [IO.File]::WriteAllText($oldFile, "[vm]`nmemory = `"3G`"`nmemry = `"3G`"`n", $Utf8)
-  $env:SEKIMORE_VM_CONFIG = $oldFile
-  $r = Sz-Up
-  $env:SEKIMORE_VM_CONFIG = $old[1]
-  $n = @((Get-Status).vms | Where-Object { $_.PSObject.Properties['pid'] -and $_.pid }).Count
-  $m = Svm @('config', 'vm.memory'); $stays = Test-Path $oldFile
-  $ok = $r.Code -eq 1 -and $r.Out -match 'old-settings\.toml: line 3: vm\.memry: no such key; nothing was moved in' -and $n -eq 0 -and $stays -and $m.Out -match 'vm\.memory: not set'
-  Row 'sizes.old-file' $(if ($ok) { 'PASS' } else { 'FAIL' }) "a settings file of before with a wrong line: up exits $($r.Code), VMs running: $n, the file stays: $stays, vm.memory: $($m.Out); $($r.Out)"
-  Remove-Item -Force -ErrorAction SilentlyContinue $oldFile
 
   # this computer's defaults, on a disk marked as new, as the image build leaves it
   [IO.File]::WriteAllText("$SzDisks\zone\sizes.json", '{"new": true, "disk_mib": 20480}', $Utf8)
@@ -211,7 +197,7 @@ try {
   $null = Svm @('down')
 
   $null = Svm @('down')
-  Sz-Set "[vm]`ndisk = `"20G`"`n"
+  Sz-Set @('vm.disk', '20G')
   $r = Sz-Up
 
   $s1 = Get-Status
@@ -219,7 +205,7 @@ try {
 
   # larger again by the settings, less memory: at the next start, nothing lost
   $null = Svm @('down')
-  Sz-Set "[vm]`nmemory = `"3G`"`ndisk = `"$([int]($s.disk_mib / 1024) + 10)G`"`nwork = `"$([int][Math]::Ceiling($s.work_mib / 1024) + 5)G`"`n"
+  Sz-Set @('vm.memory', '3G', 'vm.disk', "$([int]($s.disk_mib / 1024) + 10)G", 'vm.work', "$([int][Math]::Ceiling($s.work_mib / 1024) + 5)G")
   $r = Sz-Up
   $st = Sz-Status $r; $s2 = $st.sizes; $is = Sz-Is
   $kept = Sz-Kept $written
@@ -229,8 +215,7 @@ try {
 } finally {
   if ($szJob) { Remove-Job -Force $szJob }
   $null = Svm @('down')
-  $env:SEKIMORE_VM_DISKS = $old[0]; $env:SEKIMORE_VM_CONFIG = $old[1]
-  Sz-Set ([IO.File]::ReadAllText((Join-Path $Here 'small.toml')))
-  Remove-Item -Force -ErrorAction SilentlyContinue $SzConfig
+  $env:SEKIMORE_VM_DISKS = $old[0]
+  Sz-Set @('vm.memory', '2560M', 'vm.cpus', '2', 'vm.disk', '20G', 'vm.work', '4G', 'vm.sandbox.memory', '768M', 'vm.sandbox.disk', '4G', 'vm.trusted.memory', '768M', 'vm.trusted.disk', '4G')
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $SzDisks
 }

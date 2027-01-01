@@ -56,7 +56,7 @@ zn() { echo ok; }; gw() { echo ok; }; ex() { echo '{}'; }; https() { echo 'ok 20
 sleep() { :; }
 set -u
 . "$HERE/sign.sh"
-echo "AFTER agent=${SSH_AUTH_SOCK-none} settings=${SEKIMORE_VM_CONFIG-none} pid=${SIGN_PID:-none}"
+echo "AFTER agent=${SSH_AUTH_SOCK-none} pid=${SIGN_PID:-none}"
 """
 
 
@@ -119,7 +119,6 @@ class Sign(unittest.TestCase):
     def run_rows(self):
         env = dict(os.environ, T=str(self.d), HERE=str(HERE), SSH_AUTH_SOCK=str(self.door),
                    HOME=str(self.d / "home"), PATH=f"{self.d}/bin:{os.environ['PATH']}")
-        env.pop("SEKIMORE_VM_CONFIG", None)
         p = subprocess.run(["/bin/bash", "-c", BEFORE], env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         out = p.stdout + p.stderr
         rows = {l.split()[1]: l.split()[2] for l in out.splitlines() if l.startswith("ROW ")}
@@ -129,7 +128,7 @@ class Sign(unittest.TestCase):
         for text in out, keys.read_text() if keys.exists() else "":
             for private in COMMENT, self.blob, self.fp:
                 self.assertNotIn(private, text)
-        self.assertIn("AFTER agent=none settings=none pid=none", out)
+        self.assertIn("AFTER agent=none pid=none", out)
         # the key was in the host config while the rows ran, and is not after them
         self.assertFalse((self.d / "fp").exists(), out)
         self.assertIn("config git_signing.key --unset", (self.d / "calls").read_text())
