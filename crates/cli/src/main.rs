@@ -31,6 +31,7 @@
 //! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
 //!                                  what the project's rules would change; put in force after a yes
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
+//! sekimore-vm approve --history <project>     what each approved version opened and closed
 //! sekimore-vm login <name> [--host <forge>]    sign in to a forge, for the secret of that name
 //! sekimore-vm logout <name> [--host <forge>]   forget that token
 //! sekimore-vm proxy password [--forget]        keep the password for the upstream proxy
@@ -72,6 +73,7 @@ const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm restart gw [-v] [--json]
        sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>] [--all]
        sekimore-vm approve [<project>] --withdraw
+       sekimore-vm approve --history <project>
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
        sekimore-vm boot-files <folder> --release <uname -r> --root <partuuid> --kernel-sha256 <hex> --initrd-sha256 <hex>";
 

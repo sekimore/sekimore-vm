@@ -38,6 +38,7 @@ sekimore-vm down shop   # stop it alone; the gw VM stops with the last
 sekimore-vm destroy shop    # delete one that does not run, and its disk; asks you to type the name (--yes)
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
+sekimore-vm approve --history <project>    # what each approved version opened and closed, newest first
 sekimore-vm login github    # sign in to a forge, for the zones' requests; logout github forgets the token
 sekimore-vm gw-config     # print the gw VM's gateway.yml: one sekimore-gw tenant per wire
 sekimore-vm shell sandbox            # a login shell in a container of the zone VM: sandbox or trusted
@@ -219,6 +220,10 @@ trusted:                      # what differs for the trusted zone
   approved, the image's own rules are in force; `status` says that, too.
 - After a withdrawal `up` and `restart gw` end with 0: the zones stay closed until you approve something.
 - One project at a time: approving another one replaces it.
+- `approve --history <project>` and `status --json` (`rules.versions`) tell what each approved version
+  opened and closed against the one before it, from the kept copies. What the approved version allows
+  (`rules`) is worked out on this computer with your settings of now: a gateway that still has the
+  settings of before, until the next `up`, may allow otherwise.
 - Keys of older gateways (`domain_handlers`, `relay`, ...) are listed as not supported yet. Limits among
   them are **not enforced**.
 
