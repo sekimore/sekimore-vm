@@ -135,6 +135,8 @@ struct World {
     /// what the agent in the zone VM was handed, and what it answers
     handed: Vec<Set>,
     refuses: Option<&'static str>,
+    /// Named zone VMs (runtime/named_tests.rs).
+    named: named_tests::NamedWorld,
 }
 
 fn sizes_of(memory: u64) -> ZoneSizes {
@@ -294,8 +296,31 @@ impl Host for Fake {
         });
         Ok(host)
     }
+    fn named_zones(&self) -> bool {
+        self.w().named.on
+    }
+    fn start_slot_relay(
+        &self,
+        sw: &crate::config::SlotWire,
+        zone: &str,
+    ) -> Result<Box<dyn Relay>, String> {
+        let name = format!("relay-{zone}-{}", sw.name);
+        self.w()
+            .calls
+            .push(format!("slot relay {zone} {} {}", sw.name, sw.gw_port));
+        drop(self.add_proc(&name));
+        let st = self.proc(&name);
+        let (late, zone_off) = {
+            let w = self.w();
+            (w.late.clone(), w.zone_off.clone())
+        };
+        Ok(Box::new(FakeRelay(late, st, zone_off)))
+    }
     fn exec(&self, vm: &str, cmd: &str, _: Duration) -> Result<(String, i32), String> {
         let mut w = self.0.lock().unwrap();
+        if let Some(r) = named_tests::gateway(&mut w, vm, cmd) {
+            return r;
+        }
         if cmd.contains("SEKIVM_READY") {
             w.calls.push(format!("ready {vm}"));
             return w.ready.clone().unwrap_or(Ok((String::new(), 0)));
@@ -428,6 +453,9 @@ fn states(st: &Status) -> Vec<(String, VmState)> {
 fn all(st: &Status, s: VmState) -> bool {
     st.vms.iter().all(|v| v.state == s)
 }
+
+#[path = "named_tests.rs"]
+mod named_tests;
 
 #[test]
 fn up_checks_the_pin_clears_starts_relays_then_vms_and_waits_for_ctl() {

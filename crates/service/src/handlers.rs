@@ -81,6 +81,13 @@ fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u1
             _ => error(405, format!("{method} {path}: GET or POST")),
         });
     }
+    if let Some((name, action)) = sekimore_vm_api::vm_action_of(path) {
+        return Some(match (method, action) {
+            ("POST", "up") => answer(api.up_vm(name)),
+            ("POST", _) => answer(api.down_vm(name)),
+            _ => error(405, format!("{method} {path}: POST")),
+        });
+    }
     if let Some(name) = sekimore_vm_api::renamed_of(path) {
         return Some(match method {
             "POST" => match serde_json::from_slice::<RenameVm>(body) {

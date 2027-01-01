@@ -22,6 +22,8 @@
 //!   vm/<vm>/disk.raw     the disks (SEKIMORE_VM_DISKS for another folder); on macOS also
 //!                        vm/<vm>/efi-vars, the VM's EFI variable store, and
 //!                        vm/<vm>/disk.raw.lock, held by the vfkit using the disk
+//!   vm/image/zone/       the zone image (disk.raw, boot/): a named zone VM's disk (vm/z<id>/) is a
+//!                        copy of it, made at its first start
 //!   vm/<vm>/boot/        the image's kernel, initrd and boot.json (sekimore_vm_vmm::boot): with a
 //!                        boot.json the VM boots them directly, without one the disk with UEFI
 //!   bin/                 Windows: openvmm.exe and MSVM.fd unless named by SEKIMORE_VM_OPENVMM
@@ -112,6 +114,60 @@ pub const WIRES: [WireDef; 2] = [
         zone_addr: "10.100.2.2",
     },
 ];
+
+/// The most slots for named zone VMs a gw VM can be started with: each takes two tenants of
+/// sekimore-gw's 64, beside the default zone VM's two, and two wire numbers below 255.
+pub const SLOTS_MOST: u32 = 31;
+/// Slots when the host config does not say (`vm.zones.max`).
+pub const SLOTS_DEFAULT: u32 = 4;
+
+/// One wire of a named zone VM in slot `s` (from 1). The gw VM has its end on a vsock port of the
+/// slot, declared when the gw VM starts (vfkit takes no port later); the zone VM's forwarder keeps
+/// the image's port, on the zone VM's own vsock device. The wire's number `n` gives its MACs and
+/// addresses as the default wires have theirs (wire a is 1, b is 2): sekimore-gw takes no MAC or
+/// address twice, so each running zone VM has its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotWire {
+    /// `a` or `b`, as the image's wire of the same place.
+    pub name: &'static str,
+    pub n: u8,
+    /// The gw VM's end.
+    pub gw_port: u32,
+    /// The zone VM's end (the image's).
+    pub zone_port: u32,
+    pub gw_mac: String,
+    pub zone_mac: String,
+    pub gw_addr: String,
+    pub zone_addr: String,
+}
+
+/// The two wires of slot `s` (1 to [`SLOTS_MOST`]): numbers `2s+1` and `2s+2`, gw ports `1024+4s`
+/// and `1026+4s` (the control port 1025 and the default wires' 1024 and 1026 stay clear).
+pub fn slot_wires(s: u32) -> [SlotWire; 2] {
+    assert!((1..=SLOTS_MOST).contains(&s), "slot {s}");
+    let wire = |i: u32, w: &WireDef| {
+        let n = (2 * s + 1 + i) as u8;
+        SlotWire {
+            name: w.name,
+            n,
+            gw_port: w.port + 4 * s,
+            zone_port: w.port,
+            gw_mac: format!("02:5e:c0:00:{n:02x}:01"),
+            zone_mac: format!("02:5e:c0:00:{n:02x}:02"),
+            gw_addr: format!("10.100.{n}.1"),
+            zone_addr: format!("10.100.{n}.2"),
+        }
+    };
+    [wire(0, &WIRES[0]), wire(1, &WIRES[1])]
+}
+
+/// Whether `name` is a VM's name in the run directory: `gw`, `zone` or a named zone VM's id.
+pub fn is_vm_id(name: &str) -> bool {
+    matches!(name, "gw" | "zone")
+        || name
+            .strip_prefix('z')
+            .is_some_and(|d| !d.is_empty() && d.len() <= 9 && d.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The VMM of this system, as the log names use it.
 pub const VMM: &str = if cfg!(target_os = "macos") {
@@ -305,6 +361,11 @@ impl Paths {
     pub fn vsock_port(&self, vm: &str, port: u32) -> PathBuf {
         sekimore_vm_cable::hybrid_port_path(&self.vsock(vm), port)
     }
+    /// The zone image a named zone VM's disk is copied from at its first start (`disk.raw`, and
+    /// `boot/` as a VM's): the build, or the acceptance kit, puts it there.
+    pub fn zone_image(&self) -> PathBuf {
+        self.disks.join("image").join("zone")
+    }
     pub fn disk(&self, vm: &str) -> PathBuf {
         self.disks.join(vm).join("disk.raw")
     }
@@ -350,16 +411,17 @@ impl Paths {
     /// Whether `name` (a file in the run directory) is one of ours: a VM's base socket, a port
     /// socket of it, its console's, or its vfkit's REST socket.
     pub fn is_run_socket(name: &str) -> bool {
-        VMS.iter().any(|vm| {
-            let base = format!("{}.sock", vm.name);
+        let vm = name.split(['.', '-']).next().unwrap_or_default();
+        is_vm_id(vm) && {
+            let base = format!("{vm}.sock");
             name == base
-                || name == format!("{}-vfkit.sock", vm.name)
-                || name == format!("{}-com1.sock", vm.name)
+                || name == format!("{vm}-vfkit.sock")
+                || name == format!("{vm}-com1.sock")
                 || name
                     .strip_prefix(&base)
                     .and_then(|r| r.strip_prefix('_'))
                     .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        })
+        }
     }
 }
 

@@ -20,6 +20,8 @@
 //! | POST | `/v1/zones/bundles` | takes [`Bundles`]; a list of [`ZoneFiles`], once the gateway's files are in each zone's container, or why not |
 //! | GET | `/v1/vms` | [`ZoneVms`]: every zone VM, the default one first |
 //! | POST | `/v1/vms` | takes [`CreateVm`]; the new [`ZoneVm`]. 400: a name or size it cannot take; 409: the name is taken |
+//! | POST | `/v1/vms/{name}/up` | the [`ZoneVm`] once it runs: a named zone VM, beside the others; the gw VM starts with the first. 400: not on this system yet; 404: no such zone VM; 409: it does not fit in memory, no slot is free, the gateway takes no tenants over its API, or another up or down is under way |
+//! | POST | `/v1/vms/{name}/down` | the [`ZoneVm`] once it is stopped; the gw VM stops with the last zone VM |
 //! | POST | `/v1/vms/{name}/rename` | takes [`RenameVm`]; the [`ZoneVm`] under its new name, with the same disk. 400: a name it cannot take; 404: no such zone VM; 409: the new name is taken, it runs, or it is the default one |
 //! | DELETE | `/v1/vms/{name}` | [`Destroyed`]. 404: no such zone VM; 409: it runs, or it is the default one; 500: something stays, named in the error, and the zone VM with it |
 //!
@@ -77,6 +79,14 @@ pub fn renamed_of(path: &str) -> Option<&str> {
         .strip_prefix('/')?
         .strip_suffix("/rename")
         .filter(|n| !n.is_empty() && !n.contains('/'))
+}
+
+/// The zone VM and `up` or `down` of a `POST` on `/v1/vms/{name}/up` or `/down`; `None` for any
+/// other path. The name is not checked here.
+pub fn vm_action_of(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix(PATH_VMS)?.strip_prefix('/')?;
+    let (name, action) = rest.split_once('/')?;
+    (!name.is_empty() && matches!(action, "up" | "down")).then_some((name, action))
 }
 
 /// The zone VM that is there without being created: the one of a single project, as before zone
@@ -660,6 +670,17 @@ mod tests {
     fn a_zone_vm_is_named_by_one_part_of_the_path() {
         assert_eq!(vm_of("/v1/vms/shop"), Some("shop"));
         assert_eq!(renamed_of("/v1/vms/shop/rename"), Some("shop"));
+        assert_eq!(vm_action_of("/v1/vms/shop/up"), Some(("shop", "up")));
+        assert_eq!(vm_action_of("/v1/vms/shop/down"), Some(("shop", "down")));
+        for p in [
+            "/v1/vms/up",
+            "/v1/vms//up",
+            "/v1/vms/a/b/up",
+            "/v1/vms/gw/restart",
+            "/v1/up",
+        ] {
+            assert_eq!(vm_action_of(p), None, "{p}");
+        }
         for p in [
             "/v1/vms/rename",
             "/v1/vms//rename",
