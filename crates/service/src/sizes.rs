@@ -1171,10 +1171,12 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        std::fs::write(&f, "[vm]\ncpus = 1\nmemory = 3\n").unwrap();
-        let w = wanted(&paths).unwrap();
-        assert_ne!(w.cpus, 1);
-        assert!(f.exists());
+        // what this computer gives (it may refuse, as a small CI host does): the file changes nothing
+        let without = wanted(&paths);
+        let text = "[vm]\ncpus = 1\nmemory = 3\n";
+        std::fs::write(&f, text).unwrap();
+        assert_eq!(wanted(&paths), without);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
