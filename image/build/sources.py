@@ -6,8 +6,8 @@ as we distribute the binaries. Standard library only.
 
 For each source package and version in licences.tsv, its Debian source package (the .dsc and the
 files it names, each checked against the .dsc's Checksums-Sha256), from deb.debian.org, its
-security archive, or else snapshot.debian.org. A signed kernel (linux-signed-*) brings linux of
-the same version too. The sekimore-gw tarball of the pin, checked. Writes SOURCES.md: every file
+security archive, or else snapshot.debian.org. And the sources a package was built with
+(Built-Using: a signed kernel names linux, signed GRUB grub2). The sekimore-gw tarball of the pin, checked. Writes SOURCES.md: every file
 with its sha256 and where it came from. The caller adds the sekimore-vm source (git archive).
 Fails when any source is not found: a set without its source is not published.
 """
@@ -111,6 +111,17 @@ def sha256_of(p):
     return h.hexdigest()
 
 
+def built_using(field):
+    """(source, version) of each entry of a Built-Using field: `linux (= 6.12.43-1), grub2 (= 2.12-9)`."""
+    out = []
+    for part in filter(None, (p.strip() for p in field.split(","))):
+        m = re.fullmatch(r"(\S+) \(= (\S+)\)", part)
+        if not m:
+            sys.exit("sources.py: %r: not a Built-Using entry" % part)
+        out.append((m.group(1), m.group(2)))
+    return out
+
+
 def main(argv):
     if len(argv) != 4:
         sys.exit(__doc__)
@@ -119,14 +130,14 @@ def main(argv):
     with open(tsv) as f:
         next(f)
         for line in f:
-            place, pkg, ver, src, sver, lic = line.rstrip("\n").split("\t")
+            place, pkg, ver, src, sver, lic, built = line.rstrip("\n").split("\t")
             if src.startswith("github.com/") or src in ("sekimore-vm", "sekimore-gw"):
                 continue
-            if not re.fullmatch(r"[a-z0-9][a-z0-9.+-]+", src) or not re.fullmatch(r"[0-9A-Za-z.+~:-]+", sver):
-                sys.exit("sources.py: %r %r: not a Debian source name and version" % (src, sver))
-            want.add((src, sver))
-            if src.startswith("linux-signed-"):
-                want.add(("linux", sver))
+            pairs = [(src, sver)] + built_using(built)
+            for s, v in pairs:
+                if not re.fullmatch(r"[a-z0-9][a-z0-9.+-]+", s) or not re.fullmatch(r"[0-9A-Za-z.+~:-]+", v):
+                    sys.exit("sources.py: %r %r: not a Debian source name and version" % (s, v))
+                want.add((s, v))
     os.makedirs(out, exist_ok=True)
     done, failed = [], []
     with concurrent.futures.ThreadPoolExecutor(8) as ex:

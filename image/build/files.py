@@ -12,13 +12,13 @@ import json
 import sys
 
 BLOCK = 64 << 10
-HEADER = ["place", "package", "version", "source package", "source version", "licences"]
+HEADER = ["place", "package", "version", "source package", "source version", "licences", "built using"]
 # Parts of the images that no Debian package brings. sekimore-gw is a package, built in the gw VM
 # from its pinned source, whose copyright file may not name the licence.
 OTHERS = [
-    ["zone", "sekimore-vm-guest-agent", "(the image's sekimore-vm commit)", "sekimore-vm", "(the same)", "Apache-2.0"],
-    ["gw", "sekivm-cable", "(the image's sekimore-vm commit)", "sekimore-vm", "(the same)", "Apache-2.0 AND BSD-3-Clause"],
-    ["zone", "sekivm-cable", "(the image's sekimore-vm commit)", "sekimore-vm", "(the same)", "Apache-2.0 AND BSD-3-Clause"],
+    ["zone", "sekimore-vm-guest-agent", "(the image's sekimore-vm commit)", "sekimore-vm", "(the same)", "Apache-2.0", ""],
+    ["gw", "sekivm-cable", "(the image's sekimore-vm commit)", "sekimore-vm", "(the same)", "Apache-2.0 AND BSD-3-Clause", ""],
+    ["zone", "sekivm-cable", "(the image's sekimore-vm commit)", "sekimore-vm", "(the same)", "Apache-2.0 AND BSD-3-Clause", ""],
 ]
 KNOWN = {"sekimore-gw": "Apache-2.0"}
 
@@ -51,7 +51,7 @@ def licences():
     rows = set()
     for line in sys.stdin:
         r = line.rstrip("\n").split("\t")
-        if len(r) != 6:
+        if len(r) != 7:
             sys.exit("files.py: not a row of inventory.sh: %r" % line)
         if r[1] in KNOWN and r[5] == "NOASSERTION":
             r[5] = KNOWN[r[1]]
