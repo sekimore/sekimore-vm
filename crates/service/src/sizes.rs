@@ -316,7 +316,8 @@ fn compute(v: &Vm, c: &Computer, have: &Have) -> Result<ZoneSizes, String> {
                 return first(key);
             }
         }
-        let known = have.asked.is_some() || parts.iter().all(|p| p.2 > 0);
+        // parts are read only from a record that says what was asked
+        let known = have.asked.is_some();
         if !known && given.is_some_and(|d| d > have.disk) {
             return first("vm.disk");
         }
@@ -471,8 +472,7 @@ fn record(paths: &Paths) -> std::path::PathBuf {
 struct Record {
     #[serde(flatten)]
     is: ZoneSizes,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    asked: Option<Asked>,
+    asked: Asked,
 }
 
 /// The image build writes `{"new": true, "disk_mib": 20480}` in the record's place: of a disk of this
@@ -494,7 +494,7 @@ fn have(paths: &Paths) -> Have {
             trusted: r.is.trusted.disk_mib,
             work: r.is.work_mib,
             new: false,
-            asked: r.asked,
+            asked: Some(r.asked),
         },
         _ => Have {
             disk,
@@ -548,24 +548,11 @@ fn odd_disk(v: &Vm, have: &Have) -> Option<String> {
     if v.disk.is_some() || have.asked.is_some() || have.new || have.disk == 0 {
         return None;
     }
-    if have.work == 0 {
-        return Some(format!(
-            "nothing is recorded of the zone VM's disk, so it stays at {} and its parts as they are. To make it larger, for good: sekimore-vm config vm.disk {}G",
-            gib(have.disk),
-            have.disk.div_ceil(GIB) + 40
-        ));
-    }
-    // an early build gave one part what was the others'
-    let fair = share(
-        [None; 3],
-        have.disk.saturating_sub(vm_disk(have.disk)),
-        DISK_PARTS,
-    );
-    let given = v.work.is_some() || v.sandbox.disk.is_some() || v.trusted.disk.is_some();
-    let uneven = have.work > fair[0] || have.sandbox > fair[1] || have.trusted > fair[2];
-    (uneven && !given).then(|| {
-        "the parts of the zone VM's disk are not as they should be, from an early build: better build its image again, which makes a new disk (what is in the zones is lost)".into()
-    })
+    Some(format!(
+        "nothing is recorded of the zone VM's disk, so it stays at {} and its parts as they are. To make it larger, for good: sekimore-vm config vm.disk {}G",
+        gib(have.disk),
+        have.disk.div_ceil(GIB) + 40
+    ))
 }
 
 /// Makes the zone VM's disk as long as it is to be. The VM must not run. The image build's mark goes
@@ -696,12 +683,12 @@ fn write_aside(
 ) -> Result<std::path::PathBuf, String> {
     let r = Record {
         is: is.clone(),
-        asked: Some(Asked {
+        asked: Asked {
             disk: asked.disk_mib,
             work: asked.work_mib,
             sandbox: asked.sandbox.disk_mib,
             trusted: asked.trusted.disk_mib,
-        }),
+        },
     };
     let b = serde_json::to_vec_pretty(&r).map_err(|e| e.to_string())?;
     let tmp = record(paths).with_extension("new");
@@ -1026,20 +1013,6 @@ mod tests {
                 assert!(e.contains("run up once: it asks the VM"), "{e}");
             }
         }
-        // a record without what was asked: the parts it has, also when they are uneven
-        let early = Have {
-            disk: 160 * GIB,
-            work: 100 * GIB,
-            sandbox: 12 * GIB,
-            trusted: 4 * GIB,
-            ..Default::default()
-        };
-        assert_eq!(of("", &early), [160, 100, 12, 4]);
-        // sandbox alone makes the whole disk larger
-        assert_eq!(
-            of("[vm.sandbox]\ndisk = \"60G\"\n", &early),
-            [174, 100, 60, 4]
-        );
     }
 
     #[test]
@@ -1086,15 +1059,6 @@ mod tests {
             "{n}"
         );
         assert_eq!(say("[vm]\ndisk = \"100G\"\n", &h), None);
-        // a record of an early build: right, then with trusted's part too large
-        let mut h = Have {
-            asked: None,
-            ..after(&compute(&Vm::default(), &pc(32, 10, 1024), &Have::default()).unwrap())
-        };
-        assert_eq!(say("", &h), None);
-        h.trusted = 40 * GIB;
-        assert!(say("", &h).unwrap().contains("build its image again"));
-        assert_eq!(say("[vm.trusted]\ndisk = \"40G\"\n", &h), None);
     }
 
     #[test]
@@ -1148,11 +1112,11 @@ mod tests {
         let mut s = compute(&vm("[vm]\ndisk = \"20G\"\n"), &c, &have(&paths)).unwrap();
         remember(&paths, &s, &s).unwrap();
         assert_eq!(have(&paths), after(&s));
-        // the form of before: what it has, and no word of what was asked
-        let mut v = serde_json::to_value(&s).unwrap();
-        v["default_disk"] = 20480.into();
+        // one without what was asked is not read: nothing is recorded, and the disk is not new
+        let v = serde_json::to_value(&s).unwrap();
         std::fs::write(record(&paths), v.to_string()).unwrap();
-        assert_eq!((have(&paths).work, have(&paths).asked), (s.work_mib, None));
+        let h = have(&paths);
+        assert_eq!((h.work, h.asked, h.new), (0, None, false));
         // of a larger disk: not this one's
         s.disk_mib += 1;
         remember(&paths, &s, &s).unwrap();

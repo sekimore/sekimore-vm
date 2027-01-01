@@ -450,7 +450,7 @@ fn connect(open: &Opener) -> io::Result<Link> {
         Ok(Some(ToHost::Failed(m))) => return Err(other(one_line(&m))),
         Ok(Some(_)) => {
             return Err(other(
-                "the zone VM's image is too old for this: build it again".into(),
+                "the zone VM's agent answered something else than it was asked".into(),
             ))
         }
         Ok(None) => return Err(other("the zone VM closed the connection".into())),

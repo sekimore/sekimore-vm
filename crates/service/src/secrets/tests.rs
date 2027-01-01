@@ -941,14 +941,14 @@ fn what_cannot_be_a_password_is_not_kept() {
 }
 
 #[test]
-fn a_gateway_that_knows_no_proxy_is_fine_only_without_one() {
+fn a_gateway_without_a_proxy_of_its_own_is_fine_only_without_one() {
     let d = Dir::new("proxy-old");
     let s = stage_of(Box::<Memory>::default(), PathBuf::new(), d.settings(""));
     let tell = |code: u16| {
         *s.gw.proxy.lock().unwrap() = (code, "ca_pem: not PEM");
         s.s.tell_proxy(&*s.gw)
     };
-    for (code, with_one) in [(404, None), (409, Some(false)), (200, Some(true))] {
+    for (code, with_one) in [(409, Some(false)), (200, Some(true))] {
         d.settings("");
         assert!(tell(code).unwrap().taken, "{code}");
         assert_eq!(
@@ -959,14 +959,19 @@ fn a_gateway_that_knows_no_proxy_is_fine_only_without_one() {
         d.settings(&of_url(URL));
         let r = tell(code);
         assert_eq!(r.as_ref().ok().map(|t| t.taken), with_one, "{r:?}");
-        if with_one.is_none() {
-            assert!(r.unwrap_err().contains("build the gw image again"));
-        }
     }
     assert_eq!(
         tell(422).unwrap_err(),
         "the upstream proxy: ca_pem: not PEM"
     );
+    // one that does not know the route is refused, with a proxy in the settings or without
+    for settings in [String::new(), of_url(URL)] {
+        d.settings(&settings);
+        assert_eq!(
+            tell(404).unwrap_err(),
+            "the upstream proxy: ca_pem: not PEM"
+        );
+    }
 }
 
 #[test]

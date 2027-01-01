@@ -118,12 +118,8 @@ fn vms_route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> Option<(u1
     })
 }
 
-/// Without a body, as an older program asks: for all.
 fn waits(body: &[u8], f: impl FnOnce(Wait) -> Status) -> (u16, Vec<u8>) {
-    match body {
-        b"" => answer(Ok(f(Wait::default()))),
-        b => with_body(b, |w| Ok(f(w))),
-    }
+    with_body(body, |w| Ok(f(w)))
 }
 
 pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
@@ -165,10 +161,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
     }
     match path {
         PATH_STATUS => answer(Ok(api.status())),
-        PATH_UP => match body {
-            b"" => answer(api.up()),
-            b => with_body(b, |o| api.up_with(o)),
-        },
+        PATH_UP => with_body(body, |o| api.up_with(o)),
         PATH_READY => waits(body, |w| api.ready(w)),
         PATH_WIRES => waits(body, |w| api.wires(w)),
         PATH_RESTART_GW => answer(api.restart("gw")),
@@ -386,7 +379,7 @@ mod tests {
     #[test]
     fn routes_answer_status_json() {
         let a = api(Ok(()));
-        let (code, body) = route(&a, "POST", "/v1/up", b"");
+        let (code, body) = route(&a, "POST", "/v1/up", b"{}");
         assert_eq!(code, 200);
         let s: Status = serde_json::from_slice(&body).unwrap();
         assert_eq!(s.vms[0].state, VmState::Running);
@@ -406,9 +399,9 @@ mod tests {
         let call = r#"{"method":"GET","path":"/v1/tenants"}"#;
         for (method, path, body, code, does) in [
             ("GET", PATH_STATUS, "", 200, "status"),
-            ("POST", PATH_UP, "", 200, "up"),
-            ("POST", PATH_READY, "", 200, "ready"),
-            ("POST", PATH_WIRES, "", 200, "wires"),
+            ("POST", PATH_UP, "{}", 200, "up"),
+            ("POST", PATH_READY, "{}", 200, "ready"),
+            ("POST", PATH_WIRES, "{}", 200, "wires"),
             ("POST", PATH_DOWN, "", 200, "down"),
             ("POST", PATH_RESTART_GW, "", 200, "restart"),
             ("POST", PATH_FOLDERS, "", 200, "folders"),
@@ -452,11 +445,14 @@ mod tests {
             (PATH_WIRES, "wires", "wires, closed"),
         ] {
             let a = api(Ok(()));
-            for b in ["", "{}", r#"{"closed":false}"#, r#"{"closed":true}"#] {
+            for b in ["{}", r#"{"closed":false}"#, r#"{"closed":true}"#] {
                 assert_eq!(route(&a, "POST", path, b.as_bytes()).0, 200);
             }
-            assert_eq!(route(&a, "POST", path, b"closed").0, 400);
-            assert_eq!(*a.calls.lock().unwrap(), [all, all, all, closed]);
+            // a body is asked for: every client of now sends one
+            for b in ["", "closed"] {
+                assert_eq!(route(&a, "POST", path, b.as_bytes()).0, 400, "{b:?}");
+            }
+            assert_eq!(*a.calls.lock().unwrap(), [all, all, closed]);
         }
     }
 
@@ -471,13 +467,16 @@ mod tests {
         assert_eq!(route(&a, "GET", "/v1/vms/zone/suspend", b"").0, 405);
         assert_eq!(route(&a, "POST", "/v1/vms/zone/x/suspend", b"").0, 404);
         assert_eq!(route(&a, "POST", "/v1/vms//suspend", b"").0, 404);
-        for b in ["", "{}", r#"{"fresh":false}"#, r#"{"fresh":true}"#] {
+        for b in ["{}", r#"{"fresh":false}"#, r#"{"fresh":true}"#] {
             assert_eq!(route(&a, "POST", PATH_UP, b.as_bytes()).0, 200);
         }
-        assert_eq!(route(&a, "POST", PATH_UP, b"fresh").0, 400);
+        // a body is asked for: every client of now sends one
+        for b in ["", "fresh"] {
+            assert_eq!(route(&a, "POST", PATH_UP, b.as_bytes()).0, 400, "{b:?}");
+        }
         assert_eq!(
             *a.calls.lock().unwrap(),
-            ["suspend", "suspend", "up", "up", "up", "up, fresh"]
+            ["suspend", "suspend", "up", "up", "up, fresh"]
         );
     }
 
@@ -501,7 +500,7 @@ mod tests {
             (ApiError::Bad("query".into()), 400),
             (ApiError::Failed("pin".into()), 500),
         ] {
-            let (c, body) = route(&api(Err(e.clone())), "POST", "/v1/up", b"");
+            let (c, body) = route(&api(Err(e.clone())), "POST", "/v1/up", b"{}");
             assert_eq!(c, code);
             let b: ErrorBody = serde_json::from_slice(&body).unwrap();
             assert_eq!(b.error, e.to_string());

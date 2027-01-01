@@ -197,7 +197,6 @@ impl Secrets {
             let _ = rest.as_slice().chain((&gw).take(left)).read_to_end(&mut b);
             let why = serde_json::from_slice::<ErrorBody>(&b).map(|e| one_line(&e.error));
             return Err(match code {
-                404 => (500, super::TOO_OLD.into()),
                 409 => (
                     409,
                     "the gateway has no approved rules yet: sekimore-vm approve".into(),

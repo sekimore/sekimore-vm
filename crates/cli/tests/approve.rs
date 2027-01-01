@@ -72,8 +72,8 @@ struct World {
     zone_stopped: bool,
     /// It does not know the form of the answer that is asked for.
     old_gateway: bool,
-    /// A daemon from before the wait for the wires.
-    old: bool,
+    /// A route the daemon answers with 404 "no such path".
+    no_route: Option<&'static str>,
     /// The proxy of the settings, as the daemon would read it, and what the gateway has: `None`
     /// is one that starts and was not told yet.
     proxy: Value,
@@ -324,7 +324,7 @@ impl Host {
             gw_stopped: false,
             zone_stopped: false,
             old_gateway: false,
-            old: false,
+            no_route: None,
             proxy: Value::Null,
             way: None,
             from_host: false,
@@ -389,10 +389,8 @@ impl Host {
                     } else if r.path == "/v1/vms" {
                         // status asks for the named zone VMs; this daemon has none to tell
                         (404, json!({"error": "no such path: /v1/vms"}))
-                    } else if w.old && r.path == "/v1/wires" {
-                        (404, json!({"error": "no such path: /v1/wires"}))
-                    } else if (w.old || w.old_daemon) && r.path == "/v1/proxy" {
-                        (404, json!({"error": "no such path: /v1/proxy"}))
+                    } else if w.no_route == Some(r.path.as_str()) {
+                        (404, json!({"error": format!("no such path: {}", r.path)}))
                     } else if w.no_way.is_some() && r.path == "/v1/proxy" {
                         (500, json!({"error": w.no_way}))
                     } else if w.old_daemon && r.path == "/v1/secrets/approved" {
@@ -539,15 +537,16 @@ fn rules_for_a_forge_are_put_together_and_all_are_there_on_request() {
 }
 
 #[test]
-fn a_gateway_that_cannot_put_them_together_is_too_old() {
+fn a_gateway_that_refuses_the_form_is_said_as_it_says_it() {
     let h = Host::new("oldgw");
     h.world.lock().unwrap().old_gateway = true;
     let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file()]);
     assert_eq!(code, 1, "{out}{err}");
     assert!(
-        err.contains("too old for this sekimore-vm: build the gw image again"),
+        err.contains("check: body: unknown field `forges_together`"),
         "{err}"
     );
+    assert!(!err.contains("too old"), "{err}");
 }
 
 #[test]
@@ -647,46 +646,21 @@ fn the_containers_get_the_gateways_files_after_the_rules() {
     assert_eq!((w.brought.len(), w.brought[8].0), (9, false));
 }
 
-/// A zone VM whose image is too old to take files (slice 1's) has none to lose, unless the host
-/// noted that some went to its container on this disk: then `up` cannot say they are gone.
+/// Nothing approved, and a container that never had the gateway's files does not take the empty
+/// set: `up` does not say that none are there, whatever the agent answered.
 #[test]
-fn a_zone_vm_too_old_for_files_fails_up_only_if_it_had_some() {
-    use sekimore_vm_proto::enter::Zone;
-    use sekimore_vm_service::bundle;
-    let h = Host::new("filesold");
-    h.world.lock().unwrap().not_brought = Some(bundle::OLD);
+fn a_zone_vm_that_does_not_take_the_empty_set_fails_up() {
+    let h = Host::new("filesnone");
+    h.world.lock().unwrap().not_brought = Some("malformed session stream: unknown kind");
+    let (code, _, err) = h.run(&["up"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("nothing is approved, but the gateway's files are not out of every container: sandbox: malformed session stream: unknown kind"),
+        "{err}"
+    );
+    h.world.lock().unwrap().not_brought = None;
     let (code, _, err) = h.run(&["up"]);
     assert_eq!((code, err.as_str()), (0, ""));
-    let disk = h.dir.join("vm/zone/disk.raw");
-    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
-    std::fs::write(&disk, b"").unwrap();
-    bundle::note_given(&disk, Zone::Sandbox).unwrap();
-    let (code, _, err) = h.run(&["up"]);
-    assert_eq!(code, 1);
-    assert!(
-        err.contains("nothing is approved, but the gateway's files are not out of every container: sandbox: the zone VM's image is too old for this"),
-        "{err}"
-    );
-    // the note is of the other zone, or of a disk made before this one
-    bundle::forget_given(&disk, Zone::Sandbox).unwrap();
-    bundle::note_given(&disk, Zone::Trusted).unwrap();
-    assert_eq!(h.run(&["up"]).0, 0);
-    bundle::note_given(&disk, Zone::Sandbox).unwrap();
-    std::fs::remove_file(&disk).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-    std::fs::write(&disk, b"").unwrap();
-    assert_eq!(h.run(&["up"]).0, 0);
-    // files to bring do not get there, note or none
-    h.world.lock().unwrap().not_brought = None;
-    h.approve();
-    bundle::forget_given(&disk, Zone::Sandbox).unwrap();
-    h.world.lock().unwrap().not_brought = Some(bundle::OLD);
-    let (code, _, err) = h.run(&["up"]);
-    assert_eq!(code, 1);
-    assert!(
-        err.contains("not every container uses the gateway's files of now: sandbox: the zone VM's image is too old"),
-        "{err}"
-    );
 }
 
 /// They go when nobody can say whether the zone VM runs, not when it does not, and none come under
@@ -1203,18 +1177,17 @@ fn with_a_vm_gone_the_next_up_is_said_to_end_the_work_in_the_containers() {
     }
 }
 
+/// A route the daemon does not have is said as the daemon says it, with no guess at its age.
 #[test]
-fn restart_with_an_older_daemon_says_how_to_get_the_new_one() {
-    let h = Host::new("old");
+fn restart_says_what_the_daemon_said_of_a_route_it_does_not_have() {
+    let h = Host::new("noroute");
     h.approve();
-    h.world.lock().unwrap().old = true;
+    h.world.lock().unwrap().no_route = Some("/v1/wires");
     let (code, out, err) = h.run(&["restart", "gw"]);
     assert_eq!(code, 1, "{out}{err}");
     assert!(out.contains("in force"), "{out}");
-    assert!(
-        err.contains("no such path: /v1/wires. The daemon is an older one: down, then up, brings the new daemon\n"),
-        "{err}"
-    );
+    assert!(err.contains("no such path: /v1/wires\n"), "{err}");
+    assert!(!err.contains("older"), "{err}");
 }
 
 #[test]
@@ -1714,22 +1687,27 @@ fn with_a_proxy_the_images_own_rules_go_also_before_any_approval() {
 }
 
 #[test]
-fn without_a_proxy_a_start_tells_that_there_is_none_and_older_daemons_do() {
+fn without_a_proxy_a_start_tells_that_there_is_none() {
     let h = Host::new("proxy-none");
     let (code, _, err) = h.run(&["up"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(h.world.lock().unwrap().order, ["proxy"]);
     assert!(h.world.lock().unwrap().managed.is_none());
     h.approve();
-    h.world.lock().unwrap().old = true;
+    // a daemon that cannot say of the proxy is not taken for one without
+    h.world.lock().unwrap().no_route = Some("/v1/proxy");
     let (code, _, err) = h.run(&["up"]);
-    assert_eq!(code, 0, "{err}");
-    // a proxy it knows nothing of
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("the approved rules were not put in force: no such path: /v1/proxy"),
+        "{err}"
+    );
+    // with a proxy in the host config the zones are closed
     h.settings(PROXY);
     let (code, _, err) = h.run(&["up"]);
     assert_eq!(code, 1);
     assert!(
-        err.contains("the daemon knows no upstream proxy: down, then up, brings the new one (both zones are closed)"),
+        err.contains("no such path: /v1/proxy (both zones are closed)"),
         "{err}"
     );
 }

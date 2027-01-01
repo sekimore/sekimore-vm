@@ -43,7 +43,8 @@ pub const PATH_READY: &str = "/v1/ready";
 /// Waits until the wires are connected at both ends, or its time limit is over.
 pub const PATH_WIRES: &str = "/v1/wires";
 
-/// The body of [`PATH_READY`] and [`PATH_WIRES`]; without one all of it is waited for.
+/// The body of [`PATH_READY`] and [`PATH_WIRES`], which they require. `{}`: all of it is waited
+/// for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wait {
     /// Nothing is approved and the gateway has both zones closed. One that started so has no

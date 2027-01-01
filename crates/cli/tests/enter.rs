@@ -464,7 +464,7 @@ fn a_zone_that_lies_gets_an_error_and_nothing_of_it_on_the_terminal() {
             "the zone VM",
         ),
         ("ends", started.clone(), "ended"),
-        // an image without the agent: the control channel's server takes it for a command
+        // something else than the stream was asked for: the control channel's server takes it for a command
         (
             "old",
             [
@@ -472,7 +472,7 @@ fn a_zone_that_lies_gets_an_error_and_nothing_of_it_on_the_terminal() {
                 ctl::exit_record(127).to_vec(),
             ]
             .concat(),
-            "build it again",
+            "answered something else than it was asked",
         ),
     ];
     for (name, answer, want) in cases {
@@ -1000,26 +1000,29 @@ fn a_build_reads_no_link_and_says_where_it_looked() {
     assert!(sums.exists());
 }
 
-/// A zone VM whose image is older than the client: the person is told to build it again.
+/// `ct-build.sh` refusing its arguments, or not there: what it said, with its exit code, and no
+/// guess at the image's age.
 #[test]
-fn an_old_zone_image_is_named() {
+fn a_build_that_is_refused_is_said_as_it_is() {
     let h = Home::agent("bold");
     let script = Home::build("bold");
-    // ct-build.sh before --live and --log
-    let old = "#!/bin/bash\necho 'usage: ct-build.sh [--cancel] sandbox [<name>=<value> ...] < Dockerfile' >&2\nexit 2\n";
-    std::fs::write(&script, old).unwrap();
-    let again = "the zone VM has no build of this version: build the zone VM's image again";
-    for args in [
-        &["build", "sandbox", "--file", "-"][..],
-        &["build", "sandbox", "--log"],
-    ] {
-        let o = h.run(args, b"FROM x\n");
-        assert_eq!(o.status.code(), Some(125), "{args:?}");
-        assert!(text(&o.stderr).contains(again), "{}", text(&o.stderr));
-    }
-    // and before ct-build.sh
+    let refuses = "#!/bin/bash\necho 'usage: ct-build.sh sandbox' >&2\nexit 2\n";
+    std::fs::write(&script, refuses).unwrap();
+    let o = h.run(&["build", "sandbox", "--file", "-"], b"FROM x\n");
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("usage: ct-build.sh sandbox")
+            && err.contains("no new sandbox from this build")
+            && !err.contains("image again"),
+        "{err}"
+    );
     std::fs::remove_file(&script).unwrap();
     let o = h.run(&["build", "sandbox", "--file", "-"], b"FROM x\n");
+    let err = text(&o.stderr);
     assert_eq!(o.status.code(), Some(125));
-    assert!(text(&o.stderr).contains(again), "{}", text(&o.stderr));
+    assert!(
+        err.contains("sekimore-vm: build: ") && !err.contains("image again"),
+        "{err}"
+    );
 }

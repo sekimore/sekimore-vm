@@ -187,12 +187,9 @@ impl<H: Host> Service<H> {
 
     /// The default zone VM keeps the image's wires (1 and 2). An image that waits for the host's
     /// word (wire-id.sh) is told as soon as it answers, at every start, instead of after its
-    /// wait; an older one has nothing to hear. A reboot from inside waits the 60 s, then keeps them.
+    /// wait. A reboot from inside waits the 60 s, then keeps them.
     pub(super) fn tell_default_wires(&self) {
-        let cmd = format!(
-            "test -x {GATE} || exit 0\n{}",
-            tell_script(&wires_note_default())
-        );
+        let cmd = tell_script(&wires_note_default());
         let _ = self.host.exec(DEFAULT_VM, &cmd, Duration::from_secs(10));
     }
 
@@ -459,10 +456,12 @@ impl<H: Host> Service<H> {
             .exec(id, &format!("test -x {GATE}"), self.timing.probe)
         {
             Ok((_, 0)) => {}
-            Ok(_) => return Err(
-                "the zone image cannot take its wires from the host: build the zone image again"
-                    .into(),
-            ),
+            // without it the VM keeps the default zone VM's wires: it must not run
+            Ok(_) => {
+                return Err(format!(
+                    "the zone image has no {GATE}, so it cannot take its wires from the host"
+                ))
+            }
             Err(e) => return Err(e),
         }
         let (out, code) = self.host.exec(

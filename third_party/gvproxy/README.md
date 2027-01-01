@@ -10,3 +10,5 @@ VM's NIC is a vfkit `virtio-net` on gvproxy's unixgram socket).
   the file; the default is `bin/gvproxy` under the home folder).
 - The configuration the daemon writes was checked against v0.9.1's `cmd/gvproxy/config.go`
   (spike/vz-wiring `kit.py gvproxy-config`). Moving the pin means checking it again.
+- An app that ships sekimore-vm and signs gvproxy again lists the new sha256 beside the binary
+  (`crates/vmm/src/packaged.rs`); the pinned one stays accepted.

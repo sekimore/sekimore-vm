@@ -457,11 +457,7 @@ fn call_with(
     let e = serde_json::from_slice::<ErrorBody>(&body)
         .map(|b| b.error)
         .unwrap_or_else(|_| format!("the daemon answered {code}"));
-    Err(match code {
-        // it was started by an older sekimore-vm
-        404 => format!("{e}. The daemon is an older one: down, then up, brings the new daemon"),
-        _ => e,
-    })
+    Err(e)
 }
 
 /// What of the environment the daemon gets: what finds the person's folders and programs, the
@@ -562,11 +558,7 @@ fn up(paths: &Paths, o: &Opts) -> ExitCode {
             return fail("up", e);
         }
     }
-    // the options only when there are any: a daemon of an older version takes no body
-    let body = match o.fresh {
-        true => serde_json::to_vec(&Up { fresh: true }).unwrap_or_default(),
-        false => Vec::new(),
-    };
+    let body = serde_json::to_vec(&Up { fresh: o.fresh }).unwrap_or_default();
     // up to 40s for a VM that is ending; the boot waits up to 300s for the control channels, 240s
     // for the sizes; a failed one adds the shutdown; a restore that fails, 120s more
     match call_with(paths, "POST", PATH_UP, &body, Duration::from_secs(820)) {
@@ -663,15 +655,7 @@ fn named(paths: &Paths, cmd: &str, name: &str, json: bool) -> ExitCode {
         let e = serde_json::from_slice::<ErrorBody>(&body)
             .map(|b| b.error)
             .unwrap_or_else(|_| format!("the daemon answered {code}"));
-        return fail(
-            cmd,
-            match code {
-                404 if e.starts_with("no such path") => {
-                    "the daemon is an older one: down, then up, brings the new daemon".into()
-                }
-                _ => e,
-            },
-        );
+        return fail(cmd, e);
     }
     let v: sekimore_vm_api::ZoneVm = match serde_json::from_slice(&body) {
         Ok(v) => v,
