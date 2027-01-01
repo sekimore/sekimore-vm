@@ -12,7 +12,7 @@ python3 image/build/sources.py out/licences.tsv third_party/sekimore-gw/pin.json
 | Script | What |
 |---|---|
 | `qemu.sh` | builds `sekimore-vm` and `sekivm-cable`, boots both provisioning VMs, runs the image stages, takes the gw's kernel and initrd, lists the packages, makes the disks generic, compresses them |
-| `apt-snapshot.sh` | as root, on a disk before its first boot: apt takes the packages of snapshot.debian.org at the given time ; `generic.sh` puts the image's own sources back |
+| `apt-snapshot.sh` | as root, on a disk before its first boot: apt takes the packages of snapshot.debian.org at the given time; `generic.sh` puts the image's own sources back |
 | `snapshot-zone.py` | the zone's image script with mmdebstrap given the same snapshot, pushed in its place (the kit's recipe hashes the script, so it stays as it is) |
 | `inventory.sh` | in each VM: every package of the VM, the containers' image and the app layer, with its source package and the licences of its copyright file |
 | `generic.sh` | as root, on a disk whose VM is off: the image's own apt sources, no SSH host keys, machine ID, systemd seed and credential secret, Incus certificate, cloud-init and journal data of the build; lists key-like file names that are left |
