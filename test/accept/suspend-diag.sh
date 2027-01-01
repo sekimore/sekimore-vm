@@ -5,8 +5,8 @@
 # - suspend.diag.paths: the same VM, which runs on after a failed save, saved by hand over vfkit's
 #   REST socket to other places, from the nearest to ours to the farthest, until one works (the VM
 #   then stops, and `up` boots it again for the rows after)
-# - suspend.diag.process: a VM of this shell's own (no disk, no console pipe, no guard, no daemon),
-#   as the spike's kit started vfkit, saved to a folder like ours
+# - suspend.diag.process: VMs of this shell's own (no daemon, no guard), as the spike's kit started
+#   vfkit: the pinned build, a copy signed as the spike's was, and one kind of device each
 # vfkit-suspend.patch pauses before it saves; a failed pause answers "pause: ...", so an error that
 # starts with "save: " had the VM paused. Both rows are INFO: suspend.save has the verdict.
 # shellcheck disable=SC2154,SC2012
@@ -53,16 +53,80 @@ if [ -n "$_won" ]; then
   note "after the save by hand: up exit $_uc, zone ${_rd:-not ready}"
 fi
 
-# --- a VM of this shell's own, as the spike's kit started vfkit ------------------------------------
+# --- VMs of this shell's own, as the spike's kit started vfkit (no daemon, no guard) -------------
+# suspend.diag.process: the pinned vfkit with nothing but EFI, then a copy signed as the spike's was
+# (ad hoc, vfkit's own vf.entitlements, no hardened runtime), then the pinned one with one kind of
+# the zone VM's devices each. Which of them saves says where "permission denied" comes from.
 _md=$DISKS/$_dg; mkdir -p "$_md"; chmod 700 "$_md"
-"$VFKIT" --cpus 1 --memory 512 --bootloader "efi,variable-store=$_md/efi-vars,create" \
-  --restful-uri "unix://$_md/rest.sock" > "$_md/vfkit.log" 2>&1 &
-_vp=$!
-for _i in $(seq 30); do [ -S "$_md/rest.sock" ] && break; sleep 1; done
-sleep 3
-_a=$(_save_to "$_md/rest.sock" "$_md/state.vzvmsave")
-_sz=$(ls -ln "$_md/state.vzvmsave" 2>/dev/null | awk '{print $5}')
-sleep 2; kill "$_vp" 2>/dev/null; wait "$_vp" 2>/dev/null
-row suspend.diag.process INFO "vfkit started from this shell (pid $_vp, 512 MiB, EFI only), saved to $_md (drwx------): ${_a:-no answer}${_sz:+, $_sz bytes}; its log: $(grep -a -i -E 'save|paus|permission|error' "$_md/vfkit.log" | tail -n 4 | cut -c1-200 | oneline)"
-rm -f "$_md/state.vzvmsave" "$_md/efi-vars" "$_md/vfkit.log" "$_md/rest.sock"
+_state() { curl -sS -m 5 --unix-socket "$1" http://vfkit/vm/state 2>&1 | tr -d '\r\n' | cut -c1-120; }
+_try() { # label vfkit [device args...] -> one "label: result" line
+  _tl=$1 _tb=$2; shift 2
+  _td=$_md/$_tl; mkdir -p "$_td"; chmod 700 "$_td"
+  "$_tb" --cpus 1 --memory 512 --bootloader "efi,variable-store=$_td/efi-vars,create" \
+    --restful-uri "unix://$_td/rest.sock" "$@" > "$_td/vfkit.log" 2>&1 3> >(cat > /dev/null) &
+  _tp=$!
+  _st=
+  for _i in $(seq 40); do
+    kill -0 "$_tp" 2>/dev/null || break
+    [ -S "$_td/rest.sock" ] && _st=$(_state "$_td/rest.sock") && case $_st in *Running*) break ;; esac
+    sleep 1
+  done
+  if ! kill -0 "$_tp" 2>/dev/null; then
+    _res="vfkit exited before the save: $(grep -a -i -E 'error|fatal|fail' "$_td/vfkit.log" | tail -n 2 | cut -c1-200 | oneline)"
+  else
+    sleep 2
+    _a=$(curl -sS -m 120 --unix-socket "$_td/rest.sock" -X POST -H 'Content-Type: application/json' \
+      -d "{\"path\": \"$_td/state.vzvmsave\"}" -w ' (http %{http_code})' http://vfkit/vm/save 2>&1 | tr -d '\r' | cut -c1-200)
+    case $_a in *pauseMs*) _res="SAVED $(ls -ln "$_td/state.vzvmsave" 2>/dev/null | awk '{print $5}') bytes" ;; *) _res="state ${_st:-none}: ${_a:-no answer}" ;; esac
+  fi
+  kill "$_tp" 2>/dev/null; wait "$_tp" 2>/dev/null
+  rm -f "$_td/state.vzvmsave" "$_td/efi-vars" "$_td/rest.sock" "$_td/vfkit.log"
+  rmdir "$_td" 2>/dev/null
+  echo "$_tl: $_res"
+}
+# vfkit's own entitlements, from the pinned source (what its Makefile and the spike signed with)
+_pin=$REPO/third_party/vfkit/pin.json
+_su=$(pin_get "$_pin" "p['source_url']"); _ss=$(pin_get "$_pin" "p['source_sha256']")
+_ent=$_md/vf.entitlements _entfrom=
+if curl -fsSL --retry 2 -m 120 -o "$_md/src.tar.gz" "$_su" 2>/dev/null && [ "$(sha256 "$_md/src.tar.gz")" = "$_ss" ] \
+  && tar -xzf "$_md/src.tar.gz" -C "$_md" '*/vf.entitlements' 2>/dev/null; then
+  _ef=$(ls "$_md"/*/vf.entitlements | head -n 1)
+  cp "$_ef" "$_ent" && _entfrom="vfkit ${_su##*/}"
+  rm -f "$_ef"; rmdir "$(dirname "$_ef")" 2>/dev/null
+fi
+if [ -z "$_entfrom" ]; then
+  # the source was not to be had: vfkit's vf.entitlements as the kit knows it
+  cat > "$_ent" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.security.virtualization</key>
+	<true/>
+</dict>
+</plist>
+XML
+  _entfrom="the kit's copy (the source could not be fetched)"
+fi
+_adhoc=$_md/vfkit-adhoc
+cp "$VFKIT" "$_adhoc" && _cs=$(codesign --force -s - --entitlements "$_ent" "$_adhoc" 2>&1 | oneline)
+_adsig=$(codesign -dv "$_adhoc" 2>&1 | grep -E 'flags=' | oneline)
+_ents=$(grep -o 'com\.apple\.[a-z.-]*' "$_ent" | oneline)
+_res=$(
+  _try pinned "$VFKIT"
+  _try adhoc "$_adhoc"
+  dd if=/dev/zero of="$_md/blk.raw" bs=1m count=64 2>/dev/null
+  _try pinned+blk "$VFKIT" --device "virtio-blk,path=$_md/blk.raw"
+  _try pinned+serial-file "$VFKIT" --device "virtio-serial,logFilePath=$_md/serial.log"
+  _try pinned+serial-pipe "$VFKIT" --device "virtio-serial,logFilePath=/dev/fd/3"
+  _try pinned+vsock "$VFKIT" --device "virtio-vsock,port=1025,socketURL=$_md/v.sock,connect" --device "virtio-vsock,port=1024,socketURL=$_md/v.sock_1024,listen"
+  _try pinned+net-nat "$VFKIT" --device "virtio-net,nat,mac=02:5e:c0:00:00:7f"
+  _try adhoc+serial-pipe "$_adhoc" --device "virtio-serial,logFilePath=/dev/fd/3"
+)
+row suspend.diag.process INFO "$(echo "$_res" | tr -d '\r' | tr '\n' ';' | sed 's/;$//; s/;/; /g'); the copy: $_adsig, entitlements $_ents from $_entfrom${_cs:+ ($_cs)}"
+rm -f "$_md/blk.raw" "$_md/serial.log" "$_md/src.tar.gz" "$_adhoc" "$_ent" "$_md/v.sock" "$_md/v.sock_1024"
 rmdir "$_md" 2>/dev/null
