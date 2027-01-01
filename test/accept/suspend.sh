@@ -27,6 +27,20 @@ _can=$(grep -a 'save/restore support: ' "$VMHOME/log/zone-vfkit.err" 2>/dev/null
 _v=$?
 # on a failure, what vfkit logged of it and what the folder had (ls -le: owner, mode, ACL)
 _why=; [ $_c = 0 ] || _why="; vfkit: $(grep -a -i -E 'save|permission|error' "$VMHOME/log/zone-vfkit.err" 2>/dev/null | tail -n 4 | cut -c1-300 | oneline); folder: $(ls -lende "$_saved" 2>&1 | oneline)"
+# a runner with nobody at the GUI and the login keychain locked cannot save (vz answers "permission
+# denied" wherever the file goes, whatever the devices and the signature: the Mac runs of PR #216);
+# that is not the product's verdict, a person's Mac gives it (suspend-probe.sh)
+_kc=$(security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" 2>&1); _con=$(stat -f %Su /dev/console 2>&1)
+_cannot=
+if [ $_c != 0 ] && [[ $_r == *'permission denied'* ]] && [ "$_con" = root ] && [[ $_kc == *'User interaction is not allowed'* ]]; then
+  _cannot="runner cannot save: locked keychain, no GUI user (console $_con; the verdict is suspend-probe.sh's on a person's Mac)"
+fi
+if [ -n "$_cannot" ]; then
+  row suspend.save INFO "$_cannot; suspend exit $_c: $(echo "$_r" | grep -E '^sekimore-vm: ' | cut -c1-300 | oneline); status: $_line"
+  for _sr in resume.restore resume.gw-fresh resume.stale-refused; do row "$_sr" INFO "not tried: $_cannot"; done
+  zn "unmark $_tag" >/dev/null
+  return 0
+fi
 row suspend.save "$(verdict_of $_v)" "suspend exit $_c: $(echo "$_r" | grep -E '^(gw|zone) |^sekimore-vm: ' | oneline); vz can save it: ${_can:-no line in zone-vfkit.err}; status: $_line (JSON $_zs); state file mode ${_mode}, folder ${_dmode}; under gw/saved: ${_gws:-nothing}; $_d; VM processes left: ${_vz:-none}; sandbox's marked process before: pid $_p0$_why"
 
 # a failed save: what it depends on (suspend-diag.sh)
