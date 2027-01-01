@@ -414,9 +414,13 @@ vms_run_rows() {
   for _n in accept-n1 accept-n2 accept-x accept-big; do svm down "$_n" >/dev/null; svm destroy "$_n" --yes >/dev/null; done
   # the gateway takes tenants over its API only when managed: approve.sh's version again (it ends
   # on the image's own rules), the image's own rules again at the end
-  _ap=$(svm approve accept --file "$AP_FILE" --id "$ID"); _apc=$?
+  # the file as the rows after approve.sh left it: its version is read first (without a terminal
+  # approve only shows it), then approved by that id
+  _ap=$(svm approve accept --file "$AP_FILE" </dev/null); _vid=$(ap_id "$_ap")
+  _ap=$(svm approve accept --file "$AP_FILE" --id "$_vid"); _apc=$?
   for _i in $(seq 20); do _h=$(https $SB); ok23 "$_h" && break; sleep 1; done
-  row vms.approved INFO "approve accept --id $SHORT: exit $_apc $(echo "$_ap" | tail -n 1); sandbox reaches https://$ALLOW/: $_h"
+  _v=FAIL; [ $_apc = 0 ] && ok23 "$_h" && _v=PASS
+  row vms.approved "$_v" "approve accept --id $(printf %.12s "$_vid"): exit $_apc $(echo "$_ap" | tail -n 1); sandbox reaches https://$ALLOW/: $_h"
   # vms.slots: the gw VM was started with the ports of vm.zones.max slots (4 unless set)
   _gp=$(vm_get gw pid); _args=$(ps -o args= -p "$_gp" 2>/dev/null)
   _want=; for _s in 1 2 3 4; do _want="$_want $((1024 + 4 * _s)) $((1026 + 4 * _s))"; done
