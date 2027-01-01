@@ -30,6 +30,9 @@ rustls.workspace = true
 ureq.workspace = true
 webpki-root-certs.workspace = true
 
+[features]
+test-support = []
+
 [dev-dependencies]
 ring.workspace = true
 

@@ -62,8 +62,8 @@ vm_ip() { # vm wire
 . "$HERE/console.sh"
 
 assert_host
-# no parts of the disk: slice 1's zone VM has no containers (slice1.toml)
-KIT_SETTINGS=slice1.toml
+# no parts of the disk: slice 1's zone VM has no containers (kit_slice1)
+KIT_SETTINGS=kit_slice1
 init_kit
 # the gw kit (accept-gw.sh) approves in the same home; slice 1 has no gateway, and approvals of
 # a run before make up refuse what it cannot reach: a store of its own, never approved in

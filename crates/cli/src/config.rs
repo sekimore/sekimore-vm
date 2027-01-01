@@ -2,7 +2,6 @@
 //! It writes the state file itself, as the daemon's API does: a daemon that runs reads each change
 //! when it next needs it, and `up` puts the rules and the proxy in force.
 
-use std::path::Path;
 use std::process::ExitCode;
 
 use sekimore_vm_approve::review::safe;
@@ -14,7 +13,6 @@ use crate::folders;
 
 pub const USAGE: &str = "       sekimore-vm config <key> [<value> | --unset]
        sekimore-vm config --list [--json] | --log [--json]
-       sekimore-vm config --import <file>          (tests: a settings file in place of all keys)
        sekimore-vm config <project>.folders.work [<folder> [--vm <the zone's, /work or in it>] | --unset]";
 
 fn usage() -> ExitCode {
@@ -39,16 +37,11 @@ pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
         };
     }
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    // the person's own settings file, left alone by another home: said, not taken
-    if let Some(n) = hostconfig::untaken(paths).filter(|_| a.first() != Some(&"--import")) {
-        eprintln!("note: {}", safe(&n));
-    }
     let r = match a[..] {
         ["--list"] => list(paths, false),
         ["--list", "--json"] | ["--json", "--list"] => list(paths, true),
         ["--log"] => log(paths, false),
         ["--log", "--json"] | ["--json", "--log"] => log(paths, true),
-        ["--import", f] => hostconfig::import(paths, Path::new(f)).map(|_| ()),
         [k] if !k.starts_with('-') => get(paths, k),
         [k, "--unset"] if !k.starts_with('-') => hostconfig::unset(paths, k).map(|_| ()),
         [k, v] if !k.starts_with('-') => hostconfig::value_of_text(k, v)

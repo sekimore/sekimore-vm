@@ -441,11 +441,9 @@ fn an_image_without_the_sync_says_so() {
 fn the_acceptance_rows_pass_here() {
     use std::os::unix::fs::PermissionsExt;
     let mut h = Home::new();
-    // the settings file of before would lie next to the state, as in the acceptance
     let env = [
         ("HOME", h.d.join("u")),
         ("SEKIMORE_VM_HOME", h.d.join("accept/state")),
-        ("SEKIMORE_VM_CONFIG", h.d.join("accept/settings.toml")),
     ];
     std::fs::create_dir_all(h.d.join("accept/state/api")).unwrap();
     h.paths =

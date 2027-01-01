@@ -24,11 +24,10 @@ impl Home {
         Home { d }
     }
 
-    fn env(&self) -> [(&'static str, PathBuf); 3] {
+    fn env(&self) -> [(&'static str, PathBuf); 2] {
         [
             ("HOME", self.d.join("u")),
             ("SEKIMORE_VM_HOME", self.d.join("u/state")),
-            ("SEKIMORE_VM_CONFIG", self.old()),
         ]
     }
 
@@ -37,9 +36,9 @@ impl Home {
         Paths::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())).unwrap()
     }
 
-    /// The settings file of before.
+    /// A `config.toml` in the state folder, as an earlier version kept its settings there.
     fn old(&self) -> PathBuf {
-        self.d.join("config.toml")
+        self.d.join("u/state/config.toml")
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -265,136 +264,6 @@ fn a_wrong_value_or_key_is_refused_and_nothing_changes() {
     assert_eq!(h.log().len(), 2);
 }
 
-#[test]
-fn the_settings_file_of_before_is_moved_in_once() {
-    let h = Home::new();
-    let text = "# mine\n[vm]\nmemory = \"8G\"\ncpus = 4\n\n[ceiling]\ndeny_domains = [\"gist.example\"]\n\n[projects.shop]\ntrusted.add = [\"a.example\", { host = \"db.example\", range = \"10.20.0.0/16\", ports = [5432] }]\n\n[projects.shop.folders.work]\nhost = \"~/shop\"\noptions.exclude = [\"logs\"]\n\n[forges.\"ghes.example\"]\noauth_client_id = \"id-1\"\n";
-    std::fs::write(h.old(), text).unwrap();
-    let want = pairs(&[
-        ("ceiling.deny_domains", json!(["gist.example"])),
-        ("forges.\"ghes.example\".oauth_client_id", json!("id-1")),
-        ("projects.shop.folders.work.host", json!("~/shop")),
-        (
-            "projects.shop.folders.work.options.exclude",
-            json!(["logs"]),
-        ),
-        (
-            "projects.shop.trusted.add",
-            json!(["a.example", {"host": "db.example", "range": "10.20.0.0/16", "ports": [5432]}]),
-        ),
-        ("vm.cpus", json!(4)),
-        ("vm.memory", json!("8G")),
-    ]);
-    assert_eq!(h.set(), want);
-    assert!(!h.old().exists());
-    let moved = hostconfig::migrated(&h.old());
-    assert_eq!(std::fs::read_to_string(&moved).unwrap(), text);
-    assert!(h.log().iter().all(|(c, _)| c == "migrate"));
-    assert_eq!(h.log().len(), want.len());
-
-    // another file beside the one it became: neither is taken, and both are named
-    std::fs::write(h.old(), "[vm]\ncpus = 2\n").unwrap();
-    let err = h.refused(&["config", "vm.memory"]);
-    assert!(
-        err.contains("config.toml is there, and ") && err.contains("config.toml.migrated too"),
-        "{err}"
-    );
-    assert!(err.contains("Take ") && err.contains("away"), "{err}");
-    // the very file, not renamed yet (a move cut off after its commit): the rename is finished
-    std::fs::copy(&moved, h.old()).unwrap();
-    std::fs::remove_file(&moved).unwrap();
-    assert_eq!(h.set(), want);
-    assert!(!h.old().exists() && moved.exists());
-    assert_eq!(h.log().len(), want.len());
-    // another one, while keys are set: refused too
-    std::fs::remove_file(&moved).unwrap();
-    std::fs::write(h.old(), "[vm]\ncpus = 2\n").unwrap();
-    let err = h.refused(&["up"]);
-    assert!(
-        err.contains("config.toml is there, and keys are set already"),
-        "{err}"
-    );
-    std::fs::remove_file(h.old()).unwrap();
-    assert_eq!(h.set(), want);
-}
-
-/// Commands at once, each the first after an upgrade: the file is moved in once, and none fails.
-#[test]
-fn the_file_is_moved_in_once_by_commands_at_once() {
-    let h = Home::new();
-    std::fs::write(h.old(), "[vm]\ncpus = 4\n").unwrap();
-    let children: Vec<_> = (0..8)
-        .map(|_| {
-            h.command(&["config", "vm.cpus"])
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap()
-        })
-        .collect();
-    for c in children {
-        let o = c.wait_with_output().unwrap();
-        assert!(o.status.success());
-        assert_eq!(String::from_utf8(o.stdout).unwrap(), "4\n");
-    }
-    assert!(!h.old().exists() && hostconfig::migrated(&h.old()).exists());
-    assert_eq!(h.log(), [("migrate".to_owned(), "vm.cpus".to_owned())]);
-}
-
-/// A home of its own (SEKIMORE_VM_HOME, as a test or a second runtime has) leaves the person's own
-/// settings file alone, and says how to load it; the default home takes it.
-#[test]
-fn another_home_does_not_take_the_persons_own_file() {
-    let h = Home::new();
-    let own = h.d.join("u/.config/sekimore-vm/config.toml");
-    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
-    let text = "[ceiling]\ndeny_domains = [\"gist.example\"]\n";
-    std::fs::write(&own, text).unwrap();
-    let run = |home: bool, args: &[&str]| {
-        let mut c = h.command(args);
-        c.env_remove("SEKIMORE_VM_CONFIG")
-            .env_remove("XDG_STATE_HOME");
-        if !home {
-            c.env_remove("SEKIMORE_VM_HOME");
-        }
-        let o = c.output().unwrap();
-        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
-        (o.status.code().unwrap(), text(o.stdout), text(o.stderr))
-    };
-    let (code, out, err) = run(true, &["config", "vm.cpus", "2"]);
-    assert_eq!(code, 0, "{out}{err}");
-    let note = format!(
-        "{} is not taken into this home (SEKIMORE_VM_HOME): sekimore-vm config --import {} loads it",
-        own.display(),
-        own.display()
-    );
-    assert!(err.contains(&note), "{err}");
-    let (_, out, _) = run(true, &["config", "ceiling.deny_domains"]);
-    assert_eq!(out, "");
-    let (code, out, _) = run(true, &["status"]);
-    assert_eq!(code, 0);
-    assert!(out.contains(&note), "{out}");
-    // with nothing set in this home, up refuses before it starts anything: the ceiling would be gone
-    run(true, &["config", "vm.cpus", "--unset"]);
-    let (code, out, err) = run(true, &["up"]);
-    assert_eq!((code, out.as_str()), (1, ""), "{err}");
-    assert!(
-        err.contains(&format!("{note}; the host config of this home is empty")),
-        "{err}"
-    );
-    assert!(!h.d.join("u/state/log/daemon.log").exists());
-    assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
-    assert!(!hostconfig::migrated(&own).exists());
-
-    // the default home is the one it belongs to
-    let (code, out, err) = run(false, &["config", "ceiling.deny_domains"]);
-    assert_eq!((code, out.as_str()), (0, "[\"gist.example\"]\n"), "{err}");
-    assert!(!own.exists() && hostconfig::migrated(&own).exists());
-    assert!(h
-        .d
-        .join("u/.local/state/sekimore-vm/state.sqlite3")
-        .exists());
-}
-
 /// A folder to sync that the zones must not have is refused when its key is set, by any key and by
 /// the daemon's route, not only by the folder's shortcut.
 #[test]
@@ -448,84 +317,6 @@ fn a_proxy_user_without_its_url_says_what_to_set_first() {
     );
     h.ok(&["config", "proxy.url", "http://proxy.example:8080"]);
     h.ok(&["config", "proxy.user", "gateway"]);
-}
-
-#[test]
-fn a_settings_file_with_a_wrong_line_moves_nothing() {
-    let h = Home::new();
-    for (text, said) in [
-        (
-            "[vm]\nmemory = \"8G\"\n\n[ceiling]\ndeny = [\"a\"]\n",
-            "line 5: ceiling.deny: no such key",
-        ),
-        (
-            "[vm]\nmemory = \"8G\"\ncpus = \"4\"\n",
-            "line 3: vm.cpus: a whole number from 1",
-        ),
-        ("[vm]\nmemory = \"8G\"\n[vm\n", "line 3: "),
-        (
-            "[proxy]\nurl = \"http://p.example:8080\"\nca = \"/ca.pem\"\n",
-            "line 3: only for a proxy at https://",
-        ),
-        (
-            "[projects.Shop]\ntrusted.add = []\n",
-            "line 2: projects.Shop.trusted.add: <project> \"Shop\"",
-        ),
-    ] {
-        std::fs::write(h.old(), text).unwrap();
-        for args in [
-            &["config", "--list"][..],
-            &["config", "vm.memory", "4G"],
-            &["up"],
-        ] {
-            let err = h.refused(args);
-            assert!(
-                err.contains(&format!("config.toml: {said}")),
-                "{text}\n{args:?}: {err}"
-            );
-            assert!(err.contains("nothing was moved in"), "{err}");
-        }
-        let out = h.ok(&["status"]);
-        assert!(
-            out.contains("note  the next up will refuse the settings: "),
-            "{out}"
-        );
-        assert_eq!(std::fs::read_to_string(h.old()).unwrap(), text);
-    }
-    std::fs::remove_file(h.old()).unwrap();
-    assert_eq!(h.set(), []);
-    assert_eq!(h.log(), []);
-}
-
-#[test]
-fn a_file_is_imported_in_place_of_all_keys() {
-    let h = Home::new();
-    h.ok(&["config", "vm.cpus", "2"]);
-    let f = h.d.join("small.toml");
-    std::fs::write(&f, "[vm]\nmemory = \"6G\"\n").unwrap();
-    assert_eq!(h.ok(&["config", "--import", f.to_str().unwrap()]), "");
-    assert_eq!(h.set(), pairs(&[("vm.memory", json!("6G"))]));
-    assert_eq!(
-        h.log()[1..],
-        [
-            ("unset".into(), "vm.cpus".into()),
-            ("import".into(), "vm.memory".into())
-        ]
-    );
-    std::fs::write(&f, "[vm]\nmemory = \"6G\"\ndisk = 7\n").unwrap();
-    let err = h.refused(&["config", "--import", f.to_str().unwrap()]);
-    assert!(err.contains("small.toml: line 3: vm.disk: a size"), "{err}");
-    std::fs::write(&f, "").unwrap();
-    h.ok(&["config", "--import", f.to_str().unwrap()]);
-    assert_eq!(h.set(), []);
-    // a settings file of before may be loaded so, and taken away after
-    std::fs::write(h.old(), "[vm]\ncpus = 3\n").unwrap();
-    h.ok(&["config", "--import", h.old().to_str().unwrap()]);
-    assert!(h
-        .refused(&["config", "vm.cpus"])
-        .contains("keys are set already"));
-    std::fs::remove_file(h.old()).unwrap();
-    assert_eq!(h.ok(&["config", "vm.cpus"]), "3\n");
 }
 
 #[test]
@@ -606,4 +397,31 @@ fn the_route_sets_what_the_cli_reads() {
     let l: HostConfig = serde_json::from_slice(&b).unwrap();
     assert!(l.keys.iter().all(|k| k.value.is_none()));
     assert_eq!(route(&d, "DELETE", "/v1/config", b"").0, 405);
+}
+
+/// A `config.toml` is not the host config: with keys in it, in the state folder or where an earlier
+/// version kept it, nothing is read from it, nothing is changed in it, and `config` says nothing.
+#[test]
+fn a_leftover_config_toml_is_ignored() {
+    let h = Home::new();
+    let text = "[ceiling]\ndeny_domains = [\"gist.example\"]\n[vm]\ncpus = 4\n";
+    let earlier = h.d.join("u/.config/sekimore-vm/config.toml");
+    std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(h.d.join("u/state")).unwrap();
+    for f in [h.old(), earlier.clone()] {
+        std::fs::write(&f, text).unwrap();
+    }
+    assert_eq!(h.set(), []);
+    let l = h.list();
+    assert!(l.keys.iter().all(|k| k.value.is_none()));
+    assert_eq!(h.ok(&["config", "vm.cpus", "2"]), "");
+    assert_eq!(h.set(), pairs(&[("vm.cpus", json!(2))]));
+    assert_eq!(h.log(), [("set".to_owned(), "vm.cpus".to_owned())]);
+    for f in [h.old(), earlier] {
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), text);
+    }
+    assert!(!h.d.join("u/state/config.toml.migrated").exists());
+    // the way to load it is gone
+    let err = h.cli(&["config", "--import", h.old().to_str().unwrap()]);
+    assert_eq!(err.0, 2, "{err:?}");
 }

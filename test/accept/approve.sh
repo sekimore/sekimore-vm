@@ -7,7 +7,7 @@ AP_DIR=$WORK/approve
 mkdir -p "$AP_DIR"
 AP_FILE=$AP_DIR/config.yml
 # the host config with the sizes the disks have, and nothing else
-"$SVM" config --import "$HERE/small.toml" || note "config --import small.toml failed"
+kit_small || note "kit_small failed"
 
 ap_has() { printf '%s\n' "$1" | grep -qE -- "$2"; }
 # the whole version, as the command that is printed has it; status shows its first 12 digits

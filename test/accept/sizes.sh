@@ -3,12 +3,10 @@
 # copy of the disks (a disk does not shrink, and the other rows want the small one). Leaves nothing.
 # shellcheck disable=SC2154,SC2016,SC2086,SC2319,SC2034
 
-SZ_CONFIG=$WORK/sizes.toml
 SZ_ROUNDS=2
-SZ_WAS=$SEKIMORE_VM_CONFIG
-# sz_set <settings>: in place of the host config, through the CLI
-sz_set() { printf '%s' "$1" > "$SZ_CONFIG"; "$SVM" config --import "$SZ_CONFIG" || echo "== config --import of the sizes failed"; }
-sz_set "$(cat "$HERE/small.toml")"
+# sz_set <key> <value> ...: in place of the host config, through the CLI
+sz_set() { kit_config "$@" || echo "== setting the sizes failed"; }
+kit_small || echo "== setting the sizes failed"
 sz_num() { _v=$(ex zone "$1" 40 | tr -dc 0-9); echo "${_v:-0}"; }
 # sz_is: what the zone VM and its containers have, asked in there (MiB)
 sz_is() {
@@ -93,12 +91,11 @@ export SEKIMORE_VM_DISKS=$WORK/vm-sizes
 sz_up
 ex zone 'incus exec sandbox -- sh -c "echo kept > /root/sizes; echo work > /work/sizes-mark"' 40 >/dev/null
 SZ0=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ0" "$_is"); _f=$(sz_files); [ "$_f" = 'kept work' ] && SZ_WRITTEN=yes
-[ $_c = 0 ] && [ -z "$_b" ] && [ $SZ_WRITTEN = yes ]; row sizes.given "$(verdict_of $?)" "the sizes of small.toml: $_is${_b:+; not as wanted: $_b}; two files to keep written: $SZ_WRITTEN$([ $SZ_WRITTEN = yes ] || echo " ($_f)"); $SZ_SAID"
+[ $_c = 0 ] && [ -z "$_b" ] && [ $SZ_WRITTEN = yes ]; row sizes.given "$(verdict_of $?)" "the small sizes: $_is${_b:+; not as wanted: $_b}; two files to keep written: $SZ_WRITTEN$([ $SZ_WRITTEN = yes ] || echo " ($_f)"); $SZ_SAID"
 svm down >/dev/null
 
-# settings without sizes: the disk stays as it is, memory follows. Then a settings file of before
-# that cannot be taken in
-sz_set ""
+# settings without sizes: the disk stays as it is, memory follows.
+sz_set
 sz_up; _s1=$(status_json); _is=$(sz_is); _b=$(sz_bad "$_s1" "$_is"); _k=$(sz_kept)
 _p=$(printf '%s' "$_s1" | json_get '"%s %s %s %s" % (s["sizes"]["disk_mib"], s["sizes"]["work_mib"], s["sizes"]["sandbox"]["disk_mib"], s["sizes"]["trusted"]["disk_mib"])')
 read -r _dm _dk < <(sz_defaults)
@@ -112,13 +109,6 @@ _p=$(printf '%s' "$_s1" | json_get '"%s %s %s %s" % (s["sizes"]["disk_mib"], s["
 [ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ "$_p" = '20480 4096 4096 4096' ] && [[ $_r == *'nothing is recorded of the zone VM'*'sekimore-vm config vm.disk 60G'* ]]
 row sizes.no-record "$(verdict_of $?)" "no sizes in the settings and no record: the disk keeps 20480 4096 4096 4096, is $_p; inside: $_is${_b:+; not as wanted: $_b}; files: $_k; $SZ_SAID, $(printf '%s\n' "$_r" | grep '^note')"
 svm down >/dev/null
-printf '[vm]\nmemory = "3G"\nmemry = "3G"\n' > "$WORK/old-settings.toml"
-SEKIMORE_VM_CONFIG=$WORK/old-settings.toml
-sz_up; _p=$(SEKIMORE_VM_CONFIG=$SZ_WAS svm status --json | json_get "len([v for v in s['vms'] if v.get('pid')])")
-_m=$(SEKIMORE_VM_CONFIG=$SZ_WAS svm config vm.memory)
-[ $_c = 1 ] && [[ $_r == *'old-settings.toml: line 3: vm.memry: no such key; nothing was moved in'* ]] && [ "$_p" = 0 ] && [ -e "$WORK/old-settings.toml" ] && [[ $_m == *'vm.memory: not set'* ]]
-row sizes.old-file "$(verdict_of $?)" "a settings file of before with a wrong line: up exits $_c, VMs running: $_p, the file stays: $([ -e "$WORK/old-settings.toml" ] && echo yes || echo no), vm.memory: $_m; $_r"
-rm -f "$WORK/old-settings.toml"; SEKIMORE_VM_CONFIG=$SZ_WAS
 
 # this Mac's defaults, on a disk marked as new, as the image build leaves it
 echo '{"new": true, "disk_mib": 20480}' > "$WORK/vm-sizes/zone/sizes.json"
@@ -164,20 +154,19 @@ done
 [ $_same = yes ]; row sizes.again "$(verdict_of $?)" "down and up $SZ_ROUNDS times: the same sizes: $_p0$_each"
 svm down >/dev/null
 
-sz_set "$(printf '[vm]\ndisk = "20G"\n')"
+sz_set vm.disk 20G
 sz_up; _p=$(status_json | json_get "len([v for v in s['vms'] if v.get('pid')])")
 [ $_c = 1 ] && [[ $_r == *'a disk does not shrink'* ]] && [ "$_p" = 0 ]
 row sizes.shrink "$(verdict_of $?)" "a smaller disk is refused and no VM starts: exit $_c, $_r"
 svm down >/dev/null
 
 # larger again by the settings, less memory: at the next start, nothing lost
-sz_set "$(printf '[vm]\nmemory = "3G"\ndisk = "%sG"\nwork = "%sG"\n' $(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 + 10 )) $(( $(sz_get "$SZ1" '["work_mib"]') / 1024 + 6 )))"
+sz_set vm.memory 3G vm.disk "$(( $(sz_get "$SZ1" '["disk_mib"]') / 1024 + 10 ))G" vm.work "$(( $(sz_get "$SZ1" '["work_mib"]') / 1024 + 6 ))G"
 sz_up
 SZ2=$(status_json); _is=$(sz_is); _b=$(sz_bad "$SZ2" "$_is"); _k=$(sz_kept)
 [ $_c = 0 ] && [ -z "$_b" ] && [ "$_k" = kept ] && [ "$(sz_get "$SZ2" '["memory_mib"]')" = 3072 ] && [ "$(sz_get "$SZ2" '["work_mib"]')" -gt "$(sz_get "$SZ1" '["work_mib"]')" ] && [ -z "$(sz_notes "$SZ2")" ]
 row sizes.grow "$(verdict_of $?)" "new settings at the next start: $_is; files from before: $_k${_b:+; not as wanted: $_b}; $SZ_SAID; notes: $(sz_notes "$SZ2")"
 svm down >/dev/null || DOWN_FAILED=1
 [ "$DOWN_FAILED" = 1 ] || rm -rf "${WORK:?}/vm-sizes"
-sz_set "$(cat "$HERE/small.toml")"
-rm -f "$SZ_CONFIG"
+kit_small || echo "== setting the sizes failed"
 export SEKIMORE_VM_DISKS=$DISKS
