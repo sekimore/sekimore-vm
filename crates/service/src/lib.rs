@@ -13,6 +13,7 @@ pub mod handlers;
 pub mod host;
 pub mod hostconfig;
 pub mod http;
+pub mod images;
 pub mod relay;
 pub mod runtime;
 pub mod saves;

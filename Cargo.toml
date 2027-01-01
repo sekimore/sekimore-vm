@@ -39,6 +39,10 @@ unicode-normalization = "0.1"
 uds_windows = "1.2"
 windows-sys = "0.61"
 rusqlite = { version = "0.44", features = ["bundled"] }
+ruzstd = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-root-certs = "1"
+ureq = { version = "3.1", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 
 [profile.release]
 strip = "debuginfo"

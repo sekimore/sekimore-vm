@@ -7,6 +7,8 @@
 //!                                  first); macOS
 //! sekimore-vm down <name> [--json] stop it (and the gw VM with the last zone VM)
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
+//! sekimore-vm fetch [-v]           the pinned gw and zone VM images, from the registry, placed
+//!                                  where a disk is missing; up does it first when one is
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
 //! sekimore-vm suspend [<zone>] [-v] [--json]
 //!                                  save the zone VM's state to the disk; the gw VM powers off,
@@ -74,6 +76,7 @@ mod build;
 mod config;
 mod credentials;
 mod enter;
+mod fetch;
 mod folders;
 mod login;
 mod login_json;
@@ -129,6 +132,12 @@ fn main() -> ExitCode {
     }
     if cmd == "build" {
         return build::main(&args[1..]);
+    }
+    if cmd == "fetch" {
+        return match Paths::from_env() {
+            Some(p) => fetch::main(&p, &args[1..]),
+            None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
+        };
     }
     if matches!(cmd, "login" | "logout") {
         return login::main(Paths::from_env(), cmd, &args[1..]);
@@ -197,6 +206,13 @@ fn main() -> ExitCode {
                 let Some(paths) = Paths::from_env() else {
                     return fail(cmd, "no home folder: set SEKIMORE_VM_HOME");
                 };
+                if cmd == "up" {
+                    if let Err(e) =
+                        fetch::before_up(&paths, sekimore_vm_service::images::Need::Named, false)
+                    {
+                        return fail(cmd, e);
+                    }
+                }
                 return named(&paths, cmd, name, !others.is_empty());
             }
             rest = &[];
@@ -232,7 +248,8 @@ fn main() -> ExitCode {
     }
     if matches!(cmd, "-h" | "--help" | "help") {
         println!(
-            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "{USAGE}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            fetch::USAGE,
             vms::USAGE,
             config::USAGE,
             login::USAGE,
@@ -553,6 +570,10 @@ fn start_daemon(paths: &Paths) -> Result<(), String> {
 }
 
 fn up(paths: &Paths, o: &Opts) -> ExitCode {
+    // the pinned images, when a disk is missing (Issue #240)
+    if let Err(e) = fetch::before_up(paths, sekimore_vm_service::images::Need::Up, o.verbose) {
+        return fail("up", e);
+    }
     if !daemon::running(paths) {
         if let Err(e) = start_daemon(paths) {
             return fail("up", e);

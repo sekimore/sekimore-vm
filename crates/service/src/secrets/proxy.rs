@@ -121,6 +121,25 @@ impl Proxy {
         format!("upstream-proxy {user}@{}", self.url)
     }
 
+    /// For a fetch by the host itself ([`crate::images`]): the URL, the user, the password from
+    /// the store (none when it has none) and the certificates of `proxy.ca`.
+    pub fn for_host(&self) -> Result<crate::images::registry::ProxyConf, String> {
+        let password = match &self.user {
+            Some(u) => match super::store::system().get(&self.entry(u)) {
+                Ok(v) => v.map(|v| String::from_utf8_lossy(&v).into_owned()),
+                Err(e) => return Err(one_line(&format!("the proxy's password: {e}"))),
+            },
+            None => None,
+        };
+        let ca_pem = self.body()?["ca_pem"].as_str().map(str::to_string);
+        Ok(crate::images::registry::ProxyConf {
+            url: self.url.clone(),
+            user: self.user.clone(),
+            password,
+            ca_pem,
+        })
+    }
+
     fn body(&self) -> Result<Json, String> {
         let mut p = json!({"url": self.url});
         if let Some(u) = &self.user {
