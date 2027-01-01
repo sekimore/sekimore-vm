@@ -2,11 +2,12 @@
 """The corresponding source of a built image set (Issue #240): what the GPL and LGPL ask of us,
 as we distribute the binaries. Standard library only.
 
-  sources.py <licences.tsv> <sekimore-gw pin.json> <out folder>
+  sources.py <licences.tsv> <sekimore-gw pin.json> <out folder> [<snapshot id>]
 
 For each source package and version in licences.tsv, its Debian source package (the .dsc and the
-files it names, each checked against the .dsc's Checksums-Sha256), from deb.debian.org, its
-security archive, or else snapshot.debian.org. And the sources a package was built with
+files it names, each checked against the .dsc's Checksums-Sha256), from snapshot.debian.org at
+<snapshot id> (the build's packages came from there), deb.debian.org and its security archive, or
+else snapshot.debian.org by the source's version. And the sources a package was built with
 (Built-Using: a signed kernel names linux, signed GRUB grub2). The sekimore-gw tarball of the pin, checked. Writes SOURCES.md: every file
 with its sha256 and where it came from. The caller adds the sekimore-vm source (git archive).
 Fails when any source is not found: a set without its source is not published.
@@ -59,9 +60,9 @@ def dsc_files(dsc):
     return out
 
 
-def fetch_one(src, ver, out):
+def fetch_one(src, ver, out, archives):
     name = "%s_%s.dsc" % (src, no_epoch(ver))
-    bases = ["%s/%s/%s" % (a, pool_dir(src), src) for a in ARCHIVES]
+    bases = ["%s/%s/%s" % (a, pool_dir(src), src) for a in archives]
     for base in bases:
         try:
             dsc = get("%s/%s" % (base, name), 1 << 20)
@@ -123,9 +124,16 @@ def built_using(field):
 
 
 def main(argv):
-    if len(argv) != 4:
+    if len(argv) not in (4, 5):
         sys.exit(__doc__)
-    tsv, gw_pin, out = argv[1:]
+    tsv, gw_pin, out = argv[1:4]
+    archives = list(ARCHIVES)
+    if len(argv) == 5:
+        snap = argv[4]
+        if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", snap):
+            sys.exit("sources.py: %r: not a snapshot id" % snap)
+        archives = ["%s/archive/debian/%s/pool/main" % (SNAPSHOT, snap),
+                    "%s/archive/debian-security/%s/pool/updates/main" % (SNAPSHOT, snap)] + archives
     want = set()
     with open(tsv) as f:
         next(f)
@@ -141,7 +149,7 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
     done, failed = [], []
     with concurrent.futures.ThreadPoolExecutor(8) as ex:
-        futs = {ex.submit(fetch_one, s, v, out): (s, v) for s, v in sorted(want)}
+        futs = {ex.submit(fetch_one, s, v, out, archives): (s, v) for s, v in sorted(want)}
         for fu in concurrent.futures.as_completed(futs):
             try:
                 done.append(fu.result())

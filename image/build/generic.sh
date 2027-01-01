@@ -30,6 +30,14 @@ UNIT
   mkdir -p "$r/etc/systemd/system/ssh.service.d"
   printf '[Unit]\nWants=sekivm-ssh-keys.service\nAfter=sekivm-ssh-keys.service\n' > "$r/etc/systemd/system/ssh.service.d/sekivm-keys.conf"
 fi
+# apt of the image's own again, when the build took the packages of a snapshot (apt-snapshot.sh)
+src=$r/etc/apt/sources.list.d/debian.sources
+if [ -f "$src.sekivm-own" ]; then
+  mv "$src.sekivm-own" "$src"
+  rm -f "${r:?}/etc/apt/apt.conf.d/90sekivm-snapshot" "${r:?}/etc/sekivm-apt-snapshot"
+  find "$r/var/lib/apt/lists" -maxdepth 1 -type f -delete
+fi
+! grep -rqs snapshot.debian.org "$r/etc/apt" || { echo "generic.sh: $disk: apt still names snapshot.debian.org" >&2; exit 1; }
 # the machine's identity and systemd's secrets: made at the first boot
 : > "$r/etc/machine-id"
 [ -L "$r/var/lib/dbus/machine-id" ] || rm -f "${r:?}/var/lib/dbus/machine-id"

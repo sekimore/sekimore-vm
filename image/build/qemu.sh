@@ -3,7 +3,11 @@
 # publishes. The steps are accept-gw.sh's provisioning, with the same seed, image scripts and files
 # pushed over the control channel; QEMU instead of vfkit, vhost-vsock for the control channel.
 #
-#   image/build/qemu.sh --arch amd64|arm64 --base <genericcloud disk.raw> --go <go binary> --out <dir> [--work <dir>]
+#   image/build/qemu.sh --arch amd64|arm64 --base <genericcloud disk.raw> --go <go binary> --out <dir> [--snapshot <id>] [--work <dir>]
+#
+# --snapshot 20270101T000000Z: the Debian packages of snapshot.debian.org at that time, in the VMs and
+# in the containers' image (apt-snapshot.sh); the images keep deb.debian.org for later. Without it,
+# the mirrors as they are today, as the acceptance kit.
 #
 # Needs: qemu-system-x86_64 or -aarch64 with its UEFI firmware (ovmf, qemu-efi-aarch64), socat with
 # VSOCK, /dev/vhost-vsock, python3, cargo, zstd, and sudo for losetup and mount (the disks are made
@@ -15,7 +19,7 @@
 # shellcheck disable=SC2016,SC2034,SC2154,SC2024 # guest commands expand in the guest; STAGE_* and QEMU_* are set and read by eval; keys.txt is written as this user
 set -euo pipefail
 
-ARCH='' BASE='' GO='' OUT='' WORK=''
+ARCH='' BASE='' GO='' OUT='' WORK='' SNAPSHOT=''
 while [ $# -gt 0 ]; do
   case $1 in
     --arch) ARCH=$2; shift ;;
@@ -23,7 +27,8 @@ while [ $# -gt 0 ]; do
     --go) GO=$2; shift ;;
     --out) OUT=$2; shift ;;
     --work) WORK=$2; shift ;;
-    *) echo "usage: qemu.sh --arch amd64|arm64 --base <disk.raw> --go <go> --out <dir> [--work <dir>]" >&2; exit 2 ;;
+    --snapshot) SNAPSHOT=$2; shift ;;
+    *) echo "usage: qemu.sh --arch amd64|arm64 --base <disk.raw> --go <go> --out <dir> [--snapshot <id>] [--work <dir>]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -118,6 +123,8 @@ for vm in gw zone; do
   d=$DISKS/$vm; mkdir -p "$d"
   cp --sparse=always "$BASE" "$d/disk.raw"
   truncate -s "$(vm_disk_gb $vm)G" "$d/disk.raw"
+  [ -z "$SNAPSHOT" ] || sudo bash "$HERE/apt-snapshot.sh" "$d/disk.raw" "$WORK/mnt-$vm" "$SNAPSHOT" > "$R/apt-snapshot-$vm.log" 2>&1 \
+    || die "apt-snapshot.sh $vm: $(tail_of "$R/apt-snapshot-$vm.log")"
   cp "$FW_VARS" "$d/efi-vars.fd"
   "$TOOL" seed -out "$d/seed.iso" -vm "$vm" -mtu "$WIRE_MTU" -bin "$GUEST_BIN" -wires "$(vm_wires $vm)" > "$R/seed-$vm.log" 2>&1 || die "seed $vm: $(tail_of "$R/seed-$vm.log")"
   # shellcheck disable=SC2086 # ACCEL is words
