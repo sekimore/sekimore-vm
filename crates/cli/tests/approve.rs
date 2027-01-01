@@ -29,6 +29,8 @@ struct World {
     checks: Vec<Value>,
     /// What the daemon may give the gateway.
     secrets: Value,
+    /// The credentials for model providers it may give, and for which hosts.
+    models: Value,
     /// One that knows nothing of secrets.
     old_daemon: bool,
     /// It answers of the secrets only once the zones are closed and the containers without the
@@ -271,6 +273,10 @@ impl World {
                 self.secrets = serde_json::from_slice(body).unwrap();
                 json!({})
             }
+            "/v1/credentials/approved" => {
+                self.models = serde_json::from_slice(body).unwrap();
+                json!({})
+            }
             p => panic!("{p}"),
         }
     }
@@ -329,6 +335,7 @@ impl Host {
             applied: vec![],
             checks: vec![],
             secrets: Value::Null,
+            models: Value::Null,
             old_daemon: false,
             waits_for_closed: false,
             ready_held: false,
@@ -386,6 +393,11 @@ impl Host {
                         (500, json!({"error": w.no_way}))
                     } else if w.old_daemon && r.path == "/v1/secrets/approved" {
                         (404, json!({"error": "not found"}))
+                    } else if w.old_daemon && r.path == "/v1/credentials/approved" {
+                        (
+                            404,
+                            json!({"error": "no such path: /v1/credentials/approved"}),
+                        )
                     } else {
                         (200, w.daemon(&r.path, &r.body))
                     };
@@ -782,10 +794,12 @@ fn the_daemon_learns_which_secrets_are_approved() {
     let forge = "forges: [{host: github.com, repos: [{name: sekimore/x}]}]\n";
     let open = CONFIG.replace(
         "- pypi.org",
-        "- pypi.org\n  - github.com\n  - api.github.com",
+        "- pypi.org\n  - github.com\n  - api.github.com\n  - api.anthropic.com",
     );
+    let models =
+        "model_credentials: {anthropic: {to: [api.anthropic.com], as: 'header:X-Api-Key'}}\n";
     let yml = format!(
-        "{open}{forge}secrets: {{github: {{to: [api.github.com], as: forge, zone: both}}}}\n"
+        "{open}{forge}secrets: {{github: {{to: [api.github.com], as: forge, zone: both}}}}\n{models}"
     );
     std::fs::write(h.file(), yml).unwrap();
     h.approve();
@@ -793,6 +807,11 @@ fn the_daemon_learns_which_secrets_are_approved() {
         {"zone": "sandbox", "name": "github", "host": "github.com"},
         {"zone": "trusted", "name": "github", "host": "github.com"}]});
     assert_eq!(h.world.lock().unwrap().secrets, both);
+    // the sandbox's only, as the rules say by default, with the hosts of the approved copy
+    let sandbox = json!({"project": "shop", "credentials": [
+        {"zone": "sandbox", "name": "anthropic", "kind": "header", "header": "x-api-key",
+         "hosts": ["api.anthropic.com"]}]});
+    assert_eq!(h.world.lock().unwrap().models, sandbox);
     // a new daemon knows none; the file asks for more meanwhile
     std::fs::write(
         h.file(),
@@ -800,10 +819,13 @@ fn the_daemon_learns_which_secrets_are_approved() {
     )
     .unwrap();
     h.world.lock().unwrap().secrets = Value::Null;
+    h.world.lock().unwrap().models = Value::Null;
     h.run(&["up"]);
     assert_eq!(h.world.lock().unwrap().secrets, both);
+    assert_eq!(h.world.lock().unwrap().models, sandbox);
     h.run(&["approve", "shop", "--withdraw"]);
     assert_eq!(h.world.lock().unwrap().secrets["secrets"], json!([]));
+    assert_eq!(h.world.lock().unwrap().models["credentials"], json!([]));
 }
 
 /// The daemon waits for a value that is on its way to the gw VM.

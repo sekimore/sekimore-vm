@@ -142,15 +142,26 @@ fn set(
             Some(Zeroizing::new(BASE64_STANDARD.encode(&*v)))
         }
     };
-    let r: CredentialStatus = Rest(paths).post(
+    let set = SetCredential {
+        name: name.into(),
+        value_base64,
+        profile: profile.map(str::to_string),
+        expires_unix,
+    };
+    // in memory that is wiped: with room from the start, so it does not move
+    let mut body = Zeroizing::new(Vec::with_capacity(2 * VALUE_MAX + 1024));
+    serde_json::to_writer(&mut *body, &set).map_err(|e| e.to_string())?;
+    drop(set);
+    // the daemon reads a profile (up to a minute, twice for access keys) and asks the gateway
+    let r = daemon::request(
+        paths,
+        "POST",
         PATH_CREDENTIALS_SET,
-        &SetCredential {
-            name: name.into(),
-            value_base64,
-            profile: profile.map(str::to_string),
-            expires_unix,
-        },
-    )?;
+        &body,
+        std::time::Duration::from_secs(300),
+    );
+    drop(body);
+    let r: CredentialStatus = answer(r)?;
     println!("{}", render::credential_line(&r, now_unix()));
     let refused = r.why.as_ref().is_some_and(|w| w.contains(REFUSED));
     Ok(match r.state.as_str() {
@@ -175,17 +186,21 @@ fn clear(paths: &Paths, name: &str) -> Result<ExitCode, String> {
 }
 
 fn rows(paths: &Paths) -> Result<Vec<CredentialStatus>, String> {
-    let (code, b) = daemon::request(
+    answer(daemon::request(
         paths,
         "GET",
         PATH_CREDENTIALS,
         b"",
         std::time::Duration::from_secs(30),
-    )
-    .map_err(|e| e.to_string())?;
+    ))
+}
+
+/// The daemon's answer, or its error.
+fn answer<T: serde::de::DeserializeOwned>(r: std::io::Result<(u16, Vec<u8>)>) -> Result<T, String> {
+    let (code, b) = r.map_err(|e| e.to_string())?;
     if code != 200 {
         let e = serde_json::from_slice::<ErrorBody>(&b)
-            .map(|b| b.error)
+            .map(|b| safe(&b.error))
             .unwrap_or_else(|_| format!("the daemon answered {code}"));
         return Err(match code {
             404 => "the daemon is an older one: down, then up, brings the new daemon".into(),
