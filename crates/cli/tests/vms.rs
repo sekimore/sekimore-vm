@@ -520,21 +520,21 @@ fn a_record_of_the_disk_without_what_was_asked_is_not_read() {
     std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
     std::fs::File::create(&disk)
         .unwrap()
-        .set_len(160 << 30)
+        .set_len(24 << 30)
         .unwrap();
     let part = |mib: u64| json!({"memory_mib": 1024, "cpus": 1, "processes": 100, "disk_mib": mib});
     let mut record = json!({
-        "memory_mib": 4096, "cpus": 2, "disk_mib": 160 << 10, "work_mib": 100 << 10,
-        "sandbox": part(12 << 10), "trusted": part(4 << 10),
+        "memory_mib": 4096, "cpus": 2, "disk_mib": 24 << 10, "work_mib": 12 << 10,
+        "sandbox": part(6 << 10), "trusted": part(4 << 10),
     });
     let sizes = disk.with_file_name("sizes.json");
     std::fs::write(&sizes, record.to_string()).unwrap();
-    h.ok(&["config", "vm.sandbox.disk", "60G"]);
+    h.ok(&["config", "vm.sandbox.disk", "8G"]);
     let refused = "the next up will refuse the settings: vm.sandbox.disk: nothing is recorded";
     let out = h.ok(&["status"]);
     assert!(out.contains(refused), "{out}");
     record["asked"] =
-        json!({"disk": 160 << 10, "work": 100 << 10, "sandbox": 12 << 10, "trusted": 4 << 10});
+        json!({"disk": 24 << 10, "work": 12 << 10, "sandbox": 6 << 10, "trusted": 4 << 10});
     std::fs::write(&sizes, record.to_string()).unwrap();
     let out = h.ok(&["status"]);
     assert!(!out.contains("next up will refuse"), "{out}");
