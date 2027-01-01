@@ -30,6 +30,8 @@ sekimore-vm up        # start the daemon if needed, boot the gw VM and the zone 
 sekimore-vm status    # one line per VM and per wire (-v for details, --json)
 sekimore-vm down      # power off, stop the relays, remove the sockets; disks stay
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
+sekimore-vm suspend   # macOS: save the zone VM to the disk, power the gw VM off; the next up resumes the zone (--fresh boots it)
+                      #   needs you logged in at the Mac with the login keychain unlocked (as far as is known)
 sekimore-vm ls        # the zone VMs: zone (the default one) and those created by name
 sekimore-vm create shop --memory 8G --cpus 4    # record a zone VM; it does not start yet (Issue #101)
 sekimore-vm rename shop store    # another name for one that does not run; its disk stays

@@ -23,6 +23,7 @@ use sekimore_vm_vmm::VmSpec;
 use super::{Api, ApiError, Service, Vm};
 use crate::config::{slot_wires, SlotWire, WIRES, WIRE_PREFIX};
 use crate::host::{Host, Relay};
+use crate::saves;
 use crate::sizes;
 use crate::state::Event;
 use crate::vms::{self, Found, VmsError};
@@ -361,7 +362,7 @@ impl<H: Host> Service<H> {
             g.verified = Some(verified);
             g.named.slots = slots;
         }
-        self.wait_ctl(Some("gw"))
+        self.wait_ctl(Some("gw"), self.timing.ctl)
     }
 
     fn start_named(
@@ -747,7 +748,7 @@ impl<H: Host> Service<H> {
 
     /// Plain `up` while the gw VM runs for named zone VMs: the default zone VM and its wires start
     /// beside them, nothing is torn down.
-    pub(super) fn up_beside(&self) -> Result<Status, ApiError> {
+    pub(super) fn up_beside(&self, fresh: bool) -> Result<Status, ApiError> {
         // as a named one: it has to fit beside what runs
         let want = match self.host.sizes() {
             Ok(Some(s)) => s.memory_mib,
@@ -758,6 +759,10 @@ impl<H: Host> Service<H> {
             let sizes = self.host.sizes()?;
             let spec = self.lock().vms[1].spec.clone();
             self.host.wait_free(&spec)?;
+            // its saved state, as plain up would restore it: the gw VM that runs was started anew
+            // after the save (a suspend stops everything), so only the zone VM comes back
+            let sha = self.lock().verified.as_ref().map(|v| v.sha256.clone());
+            let saved = sha.and_then(|sha| self.usable_save(&sha, sizes.as_ref(), fresh));
             if let Some(s) = &sizes {
                 self.host.fit_disk(s)?;
                 let mut g = self.lock();
@@ -774,8 +779,19 @@ impl<H: Host> Service<H> {
             self.host
                 .clean_vm(DEFAULT_VM)
                 .map_err(|e| format!("clearing zone's socket: {e}"))?;
-            let spec = self.lock().vms[1].spec.clone();
-            let direct = self.host.prepare_boot(&spec)?;
+            let mut spec = self.lock().vms[1].spec.clone();
+            let file = saved.as_ref().and_then(|s| self.take_save(s));
+            spec.restore = file.clone();
+            let direct = self.host.prepare_boot(&spec);
+            let direct = match direct {
+                Ok(d) => d,
+                Err(e) => {
+                    if let Some(f) = &file {
+                        let _ = saves::remove_any(f);
+                    }
+                    return Err(e);
+                }
+            };
             {
                 let mut g = self.lock();
                 let g = &mut *g;
@@ -783,12 +799,26 @@ impl<H: Host> Service<H> {
                     .verified
                     .as_ref()
                     .ok_or("the VMM is not verified: run up")?;
-                let p = self.host.start_vm(verified, &spec, direct)?;
+                let p = self.host.start_vm(verified, &spec, direct);
+                let p = match p {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // used once: not left for a later up
+                        if let Some(f) = &file {
+                            let _ = saves::remove_any(f);
+                        }
+                        return Err(e);
+                    }
+                };
                 g.vms[1].error = None;
                 g.vms[1].on(Event::Start);
                 g.vms[1].proc = Some(p);
             }
-            self.wait_ctl(Some(DEFAULT_VM))?;
+            if let (Some(f), Some(s)) = (&file, &saved) {
+                // a restore that fails boots it from its disk, which is waited for below
+                self.restored(f, s.at)?;
+            }
+            self.wait_ctl(Some(DEFAULT_VM), self.timing.ctl)?;
             if let Some(s) = sizes {
                 self.apply_sizes(s)?;
             }
