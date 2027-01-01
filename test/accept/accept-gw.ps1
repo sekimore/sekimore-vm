@@ -239,9 +239,16 @@ try {
   if ($Images -eq 'fetched') {
     $vmPin = [IO.File]::ReadAllText((Join-Path $Repo 'third_party\vm-images\pin.json')) | ConvertFrom-Json
     $mine = @($vmPin.targets | Where-Object { $_.target -eq 'x86_64-windows' })
+    # images made from other image inputs than this checkout's would not test them: built then
+    $inputs = @('image', 'spike/vz-wiring/guest', 'crates/cable', 'crates/guest-agent', 'crates/proto', 'crates/sync', 'Cargo.toml', 'Cargo.lock', 'third_party/sekimore-gw')
     if ($mine.Count -eq 1) {
-      $Fetched = $mine[0].manifest
-      Row 'images.way' 'INFO' "fetched: the pinned images $Fetched (third_party/vm-images/pin.json); -Images built to build them here"
+      & git -C $Repo diff --quiet $vmPin.made_from -- @inputs 2>$null
+      $same = $LASTEXITCODE
+      if ($same -eq 0) {
+        $Fetched = $mine[0].manifest
+        Row 'images.way' 'INFO' "fetched: the pinned images $Fetched (third_party/vm-images/pin.json); -Images built to build them here"
+      } elseif ($same -eq 1) { Row 'images.way' 'INFO' "built here: the image inputs changed since the pinned images were made ($($vmPin.made_from))" }
+      else { Row 'images.way' 'INFO' "built here: cannot compare the image inputs with $($vmPin.made_from), which the pinned images were made from" }
     } else { Row 'images.way' 'INFO' 'built here: third_party/vm-images/pin.json pins no images for x86_64-windows yet' }
   } else { Row 'images.way' 'INFO' 'built here (-Images built)' }
 

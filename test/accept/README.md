@@ -58,7 +58,7 @@ Which images (Issue #240), on both systems (`-Images` here, `--images` in `accep
 
 | Value | Images |
 |---|---|
-| `fetched` (default) | those that `third_party/vm-images/pin.json` pins, taken by `sekimore-vm fetch`; the kit's `gateway.yml` goes into the gw VM after `up`. While the pin has none for this system: built here, and `images.way` says so |
+| `fetched` (default) | those that `third_party/vm-images/pin.json` pins, taken by `sekimore-vm fetch`; the kit's `gateway.yml` goes into the gw VM after `up`. Built here instead, and `images.way` says why, while the pin has none for this system or when the image inputs (`image/`, the guest agent, sync, cable, the sekimore-gw pin, ...) differ from the commit the images were made from: a change to them is tested with its own images |
 | `built` | built here, as below |
 
 

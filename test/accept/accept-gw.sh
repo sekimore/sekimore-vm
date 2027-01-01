@@ -175,10 +175,19 @@ printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$GW_COMMIT" "$(pin_get 
 
 # --- which images: fetched by digest (Issue #240), or built here -----------------------------------
 FETCHED=
+# what the images are made from: a change in any of them is tested with images built here
+IMAGE_INPUTS="image spike/vz-wiring/guest crates/cable crates/guest-agent crates/proto crates/sync Cargo.toml Cargo.lock third_party/sekimore-gw"
 if [ "$IMAGES" = fetched ]; then
   FETCHED=$(pin_get "$REPO/third_party/vm-images/pin.json" '"".join(t["manifest"] for t in p["targets"] if t["target"] == "aarch64-macos")')
+  # images made from other image inputs than this checkout's would not test them: built then
+  _made=$(pin_get "$REPO/third_party/vm-images/pin.json" 'p["made_from"]')
   if [ -n "$FETCHED" ]; then
-    row images.way INFO "fetched: the pinned images $FETCHED (third_party/vm-images/pin.json); --images built to build them here"
+    git -C "$REPO" diff --quiet "$_made" -- $IMAGE_INPUTS 2>/dev/null; _c=$?
+    case $_c in
+      0) row images.way INFO "fetched: the pinned images $FETCHED (third_party/vm-images/pin.json); --images built to build them here" ;;
+      1) FETCHED=; row images.way INFO "built here: the image inputs changed since the pinned images were made ($_made)" ;;
+      *) FETCHED=; row images.way INFO "built here: cannot compare the image inputs with $_made, which the pinned images were made from" ;;
+    esac
   else
     row images.way INFO "built here: third_party/vm-images/pin.json pins no images for aarch64-macos yet"
   fi
@@ -202,7 +211,7 @@ keep_zone() {
   d=$DISKS/zone
   [ "$REPROVISION$REDO_CHANGED" = 00 ] && [ -f "$d/provisioned.ok" ] && [ -f "$d/disk.raw" ] || return 0
   [ "$(cat "$d/recipe.txt" 2>/dev/null)" != "$(recipe zone)" ] || return 0
-  die "no disk was changed: this sekimore-vm makes the zone VM's disk anew, and that deletes everything in the zone (/work, tools, sign-ins): $d/disk.raw. Take out what you want to keep, then run again with --reprovision; or go back to the sekimore-vm you had"
+  die "no disk was changed: this sekimore-vm makes the zone VM's disk anew, and that deletes everything in the zone (/work, tools, sign-ins): $d/disk.raw. Take out what you want to keep, then run again with --reprovision; or go back to the sekimore-vm you had; or --images built to keep building the images here"
 }
 keep_zone
 TODO=
