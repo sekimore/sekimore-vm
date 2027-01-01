@@ -34,13 +34,17 @@ _can=$(grep -a 'save/restore support: ' "$VMHOME/log/zone-vfkit.err" 2>/dev/null
 _v=$?
 # on a failure, what vfkit logged of it and what the folder had (ls -le: owner, mode, ACL)
 _why=; [ $_c = 0 ] || _why="; vfkit: $(grep -a -i -E 'save|permission|error' "$VMHOME/log/zone-vfkit.err" 2>/dev/null | tail -n 4 | cut -c1-300 | oneline); folder: $(ls -lende "$_saved" 2>&1 | oneline)"
-# a runner with nobody at the GUI and the login keychain locked cannot save (vz answers "permission
-# denied" wherever the file goes, whatever the devices and the signature: the Mac runs of PR #216);
-# that is not the product's verdict, a person's Mac gives it (suspend-probe.sh)
+# a user who is not the one at the GUI, or whose login keychain is locked, cannot save (vz answers
+# "permission denied" wherever the file goes, whatever the devices and the signature: the Mac runs
+# of PR #216), as a runner's user: nobody at the GUI (console root), or another person logged in at
+# it. That is not the product's verdict, a person's Mac gives it (suspend-probe.sh)
 _kc=$(security show-keychain-info "$HOME/Library/Keychains/login.keychain-db" 2>&1); _con=$(stat -f %Su /dev/console 2>&1)
+_me=$(id -un)
 _cannot=
-if [ $_c != 0 ] && [[ $_r == *'permission denied'* ]] && [ "$_con" = root ] && [[ $_kc == *'User interaction is not allowed'* ]]; then
-  _cannot="runner cannot save: locked keychain, no GUI user (console $_con; the verdict is suspend-probe.sh's on a person's Mac)"
+if [ $_c != 0 ] && [[ $_r == *'permission denied'* ]] \
+  && { [ "$_con" != "$_me" ] || [[ $_kc == *'User interaction is not allowed'* ]]; }; then
+  _locked=unlocked; [[ $_kc == *'User interaction is not allowed'* ]] && _locked=locked
+  _cannot="runner cannot save: locked keychain, no GUI user (console $_con, this user $_me, keychain $_locked; the verdict is suspend-probe.sh's on a person's Mac)"
 fi
 if [ -n "$_cannot" ]; then
   # the save is not judged here, but what a failed save must leave is: both VMs running on, the zone
