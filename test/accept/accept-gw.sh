@@ -3,8 +3,11 @@
 # zone VM image with Incus, on Apple silicon. The rows are accept-gw.ps1's (Windows), named alike;
 # a row that has no counterpart here is INFO and says why.
 #
-#   bash test/accept/accept-gw.sh [--reprovision] [--redo-changed] [--images-only] [--remove-disks] [--work DIR] [--results DIR]
+#   bash test/accept/accept-gw.sh [--images fetched|built] [--reprovision] [--redo-changed] [--images-only] [--remove-disks] [--work DIR] [--results DIR]
 #
+# --images fetched (the default): the images that third_party/vm-images/pin.json pins, taken by
+# `sekimore-vm fetch` (Issue #240); while it pins none for this Mac, they are built as with
+# --images built. The kit's gateway.yml goes into the gw VM after the up.
 # The images are made by the same scripts as on Windows (image/gw/provision.sh and boot.sh,
 # image/zone/provision.sh), in Debian's arm64 image, by the pinned vfkit. Its own disks (vm-gw/ in
 # the work folder), so slice 1b's stay as they are; --remove-disks removes them at the end. --images-only
@@ -21,6 +24,7 @@ set -u
 REPROVISION=0
 REDO_CHANGED=0
 REMOVE_DISKS=0
+IMAGES=${IMAGES:-fetched}
 IMAGES_ONLY=0
 WORK=${WORK:-$HOME/.sekimore-vm-accept}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -31,12 +35,14 @@ while [ $# -gt 0 ]; do
     --redo-changed) REDO_CHANGED=1 ;;
     --images-only) IMAGES_ONLY=1 ;;
     --remove-disks) REMOVE_DISKS=1 ;;
+    --images) IMAGES=$2; shift ;;
     --work) WORK=$2; shift ;;
     --results) RESULTS=$2; shift ;;
-    *) echo "usage: accept-gw.sh [--reprovision] [--redo-changed] [--images-only] [--remove-disks] [--work DIR] [--results DIR]" >&2; exit 2 ;;
+    *) echo "usage: accept-gw.sh [--images fetched|built] [--reprovision] [--redo-changed] [--images-only] [--remove-disks] [--work DIR] [--results DIR]" >&2; exit 2 ;;
   esac
   shift
 done
+case $IMAGES in fetched|built) ;; *) echo "accept-gw.sh: --images fetched or built" >&2; exit 2 ;; esac
 
 SELF=accept-gw.sh
 TITLE="sekimore-vm slice 2: the gw and zone VM images on macOS (Issue #79)"
@@ -167,10 +173,24 @@ done
 PIN_ENV=$R/pin.env
 printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$GW_COMMIT" "$(pin_get "$GW_PIN" 'p["tarball_url"]')" "$(pin_get "$GW_PIN" 'p["tarball_sha256"]')" > "$PIN_ENV"
 
+# --- which images: fetched by digest (Issue #240), or built here -----------------------------------
+FETCHED=
+if [ "$IMAGES" = fetched ]; then
+  FETCHED=$(pin_get "$REPO/third_party/vm-images/pin.json" '"".join(t["manifest"] for t in p["targets"] if t["target"] == "aarch64-macos")')
+  if [ -n "$FETCHED" ]; then
+    row images.way INFO "fetched: the pinned images $FETCHED (third_party/vm-images/pin.json); --images built to build them here"
+  else
+    row images.way INFO "built here: third_party/vm-images/pin.json pins no images for aarch64-macos yet"
+  fi
+else
+  row images.way INFO "built here (--images built)"
+fi
+
 # --- disks: the seed method, then each image's second stage in the same provisioning boot --------
 # A disk is redone when its recipe changed: the scripts, the seed's wires and MTU, the disk's size,
 # and for the gw VM gateway.yml and the sekimore-gw pin.
 recipe() {
+  [ -z "$FETCHED" ] || { echo "fetched $FETCHED"; return; }
   _x="$(sha256 "$SPIKE/guest/provision.sh") $(sha256 "$REPO/image/$1/provision.sh") $(vm_wires "$1") mtu $WIRE_MTU disk $(vm_disk_gb "$1")"
   [ "$1" = gw ] && _x="$_x $(sha256 "$GW_YML") $(sha256 "$PIN_ENV") $(sha256 "$REPO/image/gw/boot.sh")"
   [ "$1" = zone ] && _x="$_x $(sync_hash)"
@@ -194,7 +214,7 @@ for vm in $VMS; do
     rm -rf "${d:?}/boot"
     # its sizes are decided at the first start; without this mark a disk keeps what it has
     [ "$vm" != zone ] || printf '{"new": true, "disk_mib": %s}' $(($(vm_disk_gb zone) * 1024)) > "$d/sizes.json"
-    new_disk "$vm" "$(vm_disk_gb "$vm")" "$(vm_wires "$vm")"
+    [ -n "$FETCHED" ] || new_disk "$vm" "$(vm_disk_gb "$vm")" "$(vm_wires "$vm")"
     TODO="$TODO $vm"
   else
     row "$vm.provision" INFO "reused the provisioned disk (same recipe); --reprovision to redo"
@@ -262,7 +282,16 @@ prov_step() {
 }
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 
-if [ -n "$TODO" ]; then
+# fetched: sekimore-vm places the pinned images where the disks are missing
+if [ -n "$TODO" ] && [ -n "$FETCHED" ]; then
+  t0=$(date +%s)
+  _o=$("$SVM" fetch -v 2>&1); _c=$?
+  echo "$_o" > "$R/fetch.txt"
+  [ $_c = 0 ] || { row images.fetch FAIL "$(echo "$_o" | tail -n 1)"; die "sekimore-vm fetch failed (fetch.txt in the results)"; }
+  row images.fetch PASS "$(( $(date +%s) - t0 ))s: $(echo "$_o" | tail -n 1)"
+  for vm in $TODO; do recipe "$vm" > "$DISKS/$vm/recipe.txt"; echo "fetched $FETCHED" > "$DISKS/$vm/provisioned.ok"; done
+fi
+if [ -n "$TODO" ] && [ -z "$FETCHED" ]; then
   # Building is most of what these boots do: up to 8 CPUs, and no more than half the Mac's (two boots
   # at once). The first failure ends the other VM too: the run cannot go on with one.
   PROV_CPUS=$(( $(sysctl -n hw.ncpu) / 2 )); [ "$PROV_CPUS" -gt 8 ] && PROV_CPUS=8; [ "$PROV_CPUS" -lt 2 ] && PROV_CPUS=2
@@ -361,6 +390,11 @@ _e=$(for f in "$HERE/guest/zone.sh" "$HERE/guest/probe.py" "$HERE/guest/vsock-pr
 
 # ... and its rules approved, and the gateway waiting for them instead of the image's own
 [ ! -d "$VMHOME/approvals" ] || svm approve --withdraw >/dev/null
+# fetched images have no names allowed: the kit's gateway.yml becomes the image's own rules
+if [ -n "$FETCHED" ]; then
+  _e=$(push_file "$VMHOME/run/gw.sock" "$GW_YML" /opt/sekivm/image/gateway.yml 0644)
+  [ -z "$_e" ] || die "the kit's gateway.yml into the gw VM: $_e"
+fi
 _o=$(gw own-rules 60)
 case $_o in ok*) note "the image's own rules: $_o" ;; *) die "the gw VM did not get the image's own rules back: $_o" ;; esac
 

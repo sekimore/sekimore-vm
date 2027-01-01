@@ -54,6 +54,14 @@ Results go to `test\accept\results\<timestamp>\`: `summary.md`, `run.log`, seria
 powershell -ExecutionPolicy Bypass -File test\accept\accept-gw.ps1
 ```
 
+Which images (Issue #240), on both systems (`-Images` here, `--images` in `accept-gw.sh`):
+
+| Value | Images |
+|---|---|
+| `fetched` (default) | those that `third_party/vm-images/pin.json` pins, taken by `sekimore-vm fetch`; the kit's `gateway.yml` goes into the gw VM after `up`. While the pin has none for this system: built here, and `images.way` says so |
+| `built` | built here, as below |
+
+
 Same prerequisites as slice 1. Its own disks (`vm-gw\` in the work folder), so slice 1's stay.
 
 - The gw VM: Debian 13 genericcloud, the guest provisioning of slice 1, then `image\gw\provision.sh` in the same boot. It builds the sekimore-gw `.deb` from `third_party\sekimore-gw\pin.json` with Debian's cargo, installs it and `gateway.yml` (`sekimore-vm gw-config`: one tenant per wire, found by MAC), and removes the toolchain. At boot each wire's TAP is created down; the gateway moves it into its tenant's namespace, and the wire's forwarder attaches to it there. No Docker.
@@ -389,7 +397,7 @@ How the runtime differs from Windows:
 ## Slice 2 on macOS (Issue #79)
 
 ```
-bash test/accept/accept-gw.sh                  # --reprovision, --images-only, --remove-disks
+bash test/accept/accept-gw.sh                  # --images fetched|built, --reprovision, --images-only, --remove-disks
 ```
 
 Prerequisites, tools and environment variables are slice 1b's (`lib.sh` is what the two scripts share). The images are made by the scripts of slice 2, unchanged, in Debian's arm64 image; the disks (`vm-gw/` in the work folder) are made again when a recipe changes, and `--remove-disks` removes them at the end of the run.
