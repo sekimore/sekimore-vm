@@ -8,7 +8,7 @@
 //!   history.jsonl                every approval and withdrawal, one line each
 //! ```
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,33 @@ use sha2::{Digest, Sha256};
 
 /// What sekimore-gw reads at most.
 pub const REQUEST_MAX: usize = 256 * 1024;
+
+/// A line of the history read at most: a line has a project's name, a version and a path.
+pub const LINE_MAX: usize = 64 * 1024;
+
+/// Approvals of a project kept from the history, the last ones.
+pub const HISTORY_KEPT: usize = 64;
+
+/// What [`Store::approvals`] read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct History {
+    /// Oldest first.
+    pub approvals: Vec<Approved>,
+    /// Lines passed over.
+    pub unreadable: usize,
+    /// A line passed over after the last of `approvals`: another approval may have come after it.
+    pub unreadable_at_end: bool,
+}
+
+/// One approval in the history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approved {
+    pub at_unix: u64,
+    pub sha256: String,
+    /// A line passed over since the approval of the project before it (or since the start): which
+    /// version came before this one is not known.
+    pub after_unreadable: bool,
+}
 
 pub fn sha256_hex(b: &[u8]) -> String {
     Sha256::digest(b)
@@ -176,29 +203,38 @@ impl Store {
     /// The approved copy, if it still is what was approved.
     pub fn approved(&self, a: &Approval) -> io::Result<Vec<u8>> {
         let f = self.copy(&a.sha256);
-        let b = std::fs::read(&f)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", f.display())))?;
-        if sha256_hex(&b) != a.sha256 {
-            return Err(io::Error::other(format!(
-                "{} is not what was approved",
-                f.display()
-            )));
-        }
-        Ok(b)
+        self.copy_of(&a.sha256).map_err(|e| {
+            let colon = if e.kind() == io::ErrorKind::InvalidData {
+                ""
+            } else {
+                ":"
+            };
+            io::Error::new(e.kind(), format!("{}{colon} {e}", f.display()))
+        })
     }
 
-    /// The kept copy of `sha256`, if it still is that version. Reads only.
+    /// The kept copy of `sha256`, if it still is that version: `InvalidData` when it is not, or is
+    /// larger than any request. Reads only, and no more than that.
     pub fn copy_of(&self, sha256: &str) -> io::Result<Vec<u8>> {
-        let b = std::fs::read(self.copy(sha256))?;
-        if sha256_hex(&b) != sha256 {
-            return Err(io::Error::other("not what was approved"));
+        let mut b = Vec::new();
+        std::fs::File::open(self.copy(sha256))?
+            .take(REQUEST_MAX as u64 + 1)
+            .read_to_end(&mut b)?;
+        if b.len() > REQUEST_MAX || sha256_hex(&b) != sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "is not what was approved",
+            ));
         }
         Ok(b)
     }
 
-    /// The approvals of `project` in the history, oldest first: when, and which version. A line
-    /// that does not read (one cut off) is passed over. Reads only.
-    pub fn approvals(&self, project: &str) -> Vec<(u64, String)> {
+    /// The approvals of `project` in the history, oldest first: when, and which version; the same
+    /// version again in a row, with no line passed over between, is one, and only the last
+    /// [`HISTORY_KEPT`] are kept. A line that does not read (one cut off, or longer than
+    /// [`LINE_MAX`]) is passed over and counted, of whichever project it was. Reads only, a line
+    /// at a time, each bounded.
+    pub fn approvals(&self, project: &str) -> History {
         #[derive(Deserialize)]
         struct Line {
             at_unix: u64,
@@ -206,16 +242,66 @@ impl Store {
             project: Option<String>,
             sha256: Option<String>,
         }
+        let mut h = History::default();
         let Ok(f) = std::fs::File::open(self.dir.join("history.jsonl")) else {
-            return Vec::new();
+            return h;
         };
-        // each line by itself: one that is broken, or not even text, takes no other with it
-        io::BufRead::split(io::BufReader::new(f), b'\n')
-            .map_while(Result::ok)
-            .filter_map(|l| serde_json::from_slice::<Line>(&l).ok())
-            .filter(|l| l.event == "approved" && l.project.as_deref() == Some(project))
-            .filter_map(|l| Some((l.at_unix, l.sha256?)))
-            .collect()
+        let mut r = io::BufReader::new(f);
+        // a line passed over since the last approval kept
+        let mut gap = false;
+        loop {
+            let mut l = Vec::new();
+            let Ok(n) = (&mut r).take(LINE_MAX as u64 + 1).read_until(b'\n', &mut l) else {
+                h.unreadable += 1;
+                gap = true;
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            if l.len() > LINE_MAX {
+                // the rest of it, a bounded piece at a time
+                while !l.ends_with(b"\n") {
+                    l.clear();
+                    match (&mut r).take(LINE_MAX as u64).read_until(b'\n', &mut l) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                h.unreadable += 1;
+                gap = true;
+                continue;
+            }
+            if l.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(l) = serde_json::from_slice::<Line>(&l) else {
+                h.unreadable += 1;
+                gap = true;
+                continue;
+            };
+            let Some(sha) = l.sha256 else { continue };
+            if l.event != "approved" || l.project.as_deref() != Some(project) {
+                continue;
+            }
+            // the same again, with nothing unknown between: one
+            if !gap && h.approvals.last().is_some_and(|a| a.sha256 == sha) {
+                continue;
+            }
+            h.approvals.push(Approved {
+                at_unix: l.at_unix,
+                sha256: sha,
+                after_unreadable: gap,
+            });
+            gap = false;
+            if h.approvals.len() > 2 * HISTORY_KEPT {
+                h.approvals.drain(..HISTORY_KEPT);
+            }
+        }
+        let over = h.approvals.len().saturating_sub(HISTORY_KEPT);
+        h.approvals.drain(..over);
+        h.unreadable_at_end = gap;
+        h
     }
 
     /// Keeps the bytes of `req` as the approved ones.
