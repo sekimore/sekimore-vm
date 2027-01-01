@@ -280,7 +280,16 @@ fn rules_then_wait(
     let rules = rules_again(paths, o);
     // before the wait: trusted may be held until the zone VM is told what is approved. Not a
     // failure of the start: the wait says whether trusted runs
-    match approve::trusted_start(paths) {
+    // of the default zone VM, and only when it runs (a restart of the gw VM alone may leave it down)
+    let zone = st
+        .vms
+        .iter()
+        .any(|v| v.name == "zone" && v.state == sekimore_vm_api::VmState::Running);
+    let said = match zone {
+        true => approve::trusted_start(paths),
+        false => None,
+    };
+    match said {
         Some(Ok(said)) => eprintln!("sekimore-vm: {cmd}: {said}"),
         Some(Err(e)) => eprintln!("sekimore-vm: {cmd}: {e}"),
         None => {}
