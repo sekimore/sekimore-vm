@@ -234,10 +234,22 @@ impl Window {
 /// Runs until the command ends, with `input` or our own stdin for its stdin and its stdout for `out`.
 /// The threads for stdin and the size end with the process.
 pub fn session(
+    conn: Stream,
+    shell: bool,
+    input: Option<Vec<u8>>,
+    out: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Result<u8, String> {
+    let mut err = io::stderr();
+    session_with(conn, shell, input, out, |b| tty::write(&mut err, b))
+}
+
+/// The same, with its stderr for `err`.
+pub fn session_with(
     mut conn: Stream,
     shell: bool,
     input: Option<Vec<u8>>,
     mut out: impl FnMut(&[u8]) -> io::Result<()>,
+    mut err: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> Result<u8, String> {
     let to = conn.try_clone().map_err(|e| e.to_string())?;
     let to = Arc::new(Mutex::new(to));
@@ -281,11 +293,10 @@ pub fn session(
             }
         });
     }
-    let mut err = io::stderr();
     loop {
         let written = match ToHost::read(&mut conn) {
             Ok(Some(ToHost::Stdout(b))) => out(&b),
-            Ok(Some(ToHost::Stderr(b))) => tty::write(&mut err, &b),
+            Ok(Some(ToHost::Stderr(b))) => err(&b),
             Ok(Some(ToHost::Taken(n))) => {
                 window.take(n as usize);
                 Ok(())
