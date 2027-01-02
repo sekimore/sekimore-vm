@@ -1673,6 +1673,100 @@ pub fn again(paths: &Paths, say: impl Fn(&str)) -> Result<Option<String>, String
     Ok(named.err().map(without))
 }
 
+/// The approved copy, to be put back in force in trusted alone, over a clone's temporary rule
+/// (`clone`). Read before the clone opens anything: what cannot be put back is refused first.
+pub struct Back {
+    pub approval: Approval,
+    config: Vec<u8>,
+    key: Key,
+    /// The instance of trusted's tenant that ran when this was read, whose files its containers
+    /// have.
+    pub files_of: Option<String>,
+}
+
+/// What is approved, if anything, and that it can be put back as `up` would: the copy, the key and
+/// the person's limits of then. Under the approval lock.
+pub fn approved_back(paths: &Paths, store: &Store) -> Result<Option<Back>, String> {
+    let Some(a) = current(store)? else {
+        return Ok(None);
+    };
+    let config = store
+        .approved(&a)
+        .map_err(|e| format!("{e}: approve again"))?;
+    limits_kept(&a, &host_settings(paths)?)?;
+    let key = Key::load(&store.key_file())
+        .map_err(|e| format!("{}: {e}", store.key_file().display()))?
+        .ok_or_else(|| "the approval key is gone: approve again".to_string())?;
+    Ok(Some(Back {
+        approval: a,
+        config,
+        key,
+        files_of: instance(&Rest(paths), &trusted_zone()),
+    }))
+}
+
+fn limits_kept(a: &Approval, s: &Settings) -> Result<(), String> {
+    let gone = limits_gone(a, s);
+    if gone.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the host config no longer keeps {} closed, as it did when you approved {}: put it back (sekimore-vm config), or approve again",
+        gone.join(", "),
+        a.project
+    ))
+}
+
+impl Back {
+    /// Puts it in force in trusted, over whatever is there, with a new signature and the person's
+    /// settings of now; the sandbox is not touched. When trusted's tenant is then another instance
+    /// than `files_of` (it was stopped, or that is not known), the containers get its files too.
+    pub fn put(&self, paths: &Paths, files_of: Option<&str>) -> Result<(), String> {
+        let settings = host_settings(paths)?;
+        limits_kept(&self.approval, &settings)?;
+        let (gw, tz) = (Rest(paths), [trusted_zone()]);
+        apply(
+            &gw,
+            &tz,
+            &self.key,
+            &self.approval,
+            &self.config,
+            &settings.document,
+        )?;
+        if instance(&gw, &tz[0]).as_deref() != files_of {
+            bring(paths, true)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the gateway has it in force in trusted now.
+    pub fn in_force(&self, paths: &Paths) -> Result<bool, String> {
+        let tz = [trusted_zone()];
+        let now = in_force(&Rest(paths), &tz, &self.key.public())?;
+        Ok(
+            matches!(now.first(), Some(InForce::Approved { version, ours: true, .. })
+            if *version == self.approval.sha256),
+        )
+    }
+}
+
+pub fn trusted_zone() -> Zone {
+    zones()
+        .into_iter()
+        .find(|z| z.trusted)
+        .expect("a trusted wire")
+}
+
+/// The instance of a zone's tenant that runs, as the gateway says.
+fn instance(gw: &Rest, z: &Zone) -> Option<String> {
+    let (code, v) = gw.call("GET", "/v1/tenants", None).ok()?;
+    let rows = v["tenants"].as_array().filter(|_| code == 200)?;
+    let row = rows.iter().find(|r| r["name"] == z.name.as_str())?;
+    (row["state"] != "stopped" && row["state"] != "failed")
+        .then(|| row["instance"].as_str().map(str::to_string))
+        .flatten()
+}
+
 /// What the containers get from the gateway: brought there again, as each start of the gateway and
 /// each approval can change it. `rules`: how [`again`] ended. With nothing approved they are left
 /// with none of it, also when the gateway does not answer or a withdrawal did not reach them.

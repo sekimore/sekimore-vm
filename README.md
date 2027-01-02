@@ -159,7 +159,12 @@ sekimore-vm clone https://git.example/org/shop shop --to ~/sekimore/shop   # --j
 - The clone goes to the zones' `/work/<project>`; a broken one leaves nothing. Then the folder of the host
   is made (an empty one is taken, one with anything in it refused), `<project>.folders.work` is set to
   it, and `clone` waits until it is synced. Next: `approve <project> --file <folder>/.sekimore/config.yml`.
-- Only while nothing is approved and no folder is synced yet (Issue #254), in the default zone VM.
+- While another project is approved, trusted gets its approved rules back afterwards instead of being
+  closed (signed again, as `up` does), in every one of those cases; the sandbox keeps its rules
+  throughout. If they cannot be put back, trusted is closed and the guard keeps trying; `up` puts them
+  back too. What could not be put back (a limit of the host config that is gone, no key) is refused
+  before anything opens.
+- Only while no folder is synced yet (Issue #254), in the default zone VM.
 
 ### The same repository on both sides
 

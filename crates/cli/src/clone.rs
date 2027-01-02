@@ -7,22 +7,32 @@
 //! The rule is closed in every case: after git, on an error, at the time limit, on SIGINT, SIGTERM
 //! and SIGHUP, and when this process is killed, by a guard: this binary again, in a process group
 //! of its own, that closes it when our end of its stdin goes without a word. `up` closes anything
-//! that is left all the same, as nothing is approved.
+//! that is left all the same.
+//!
+//! While another project is approved (Issue #254), closing is putting its approved copy back in
+//! force in trusted, signed again as `up` does; the sandbox keeps its rules throughout. What cannot
+//! be put back (the copy, the key, a limit of the host config that is gone) is refused before
+//! anything opens. When putting it back fails, trusted is closed, and the guard tries to put it
+//! back until its time is over.
 //!
 //! `--json`, for a client without a terminal: one JSON object on a line for each step, on stdout,
 //! and nothing else. The end of stdin cancels, as for `login --json`.
 //!
 //! - `{"event":"opened","host","zone":"trusted"}`: the host is open for trusted, git starts.
 //! - `{"event":"progress","text","percent"}`: git's progress, at most four times a second.
-//! - `{"event":"closed","host"}`: the gateway says trusted is closed again.
+//! - `{"event":"closed","host","approved"}`: the gateway says the rule is gone from trusted;
+//!   `approved` is the project whose approved rules are in force there again, or null.
 //! - `{"event":"syncing","folder","zone_folder"}`: the host's folder is set to be synced.
 //! - last: `{"event":"done","project","url","folder","zone_folder","commit","config"}` (exit 0),
 //!   `config` the host's path of `.sekimore/config.yml`, or null when the repository has none;
-//!   or `{"event":"error","reason","error","closed","https"}` (exit 1): `closed` is whether the
-//!   gateway said the rule is gone (null: it was not opened), `https` for `reason` `ssh` only.
+//!   or `{"event":"error","reason","error","closed","https","restored"}` (exit 1): `closed` is
+//!   whether the gateway said the rule is gone (null: it was not opened), `https` for `reason`
+//!   `ssh` only, `restored` only while a project is approved: whether its rules are in force in
+//!   trusted again.
 //!
 //! Reasons: `url`, `ssh`, `project`, `folder`, `folder-taken`, `approved`, `not-running`, `ceiling`,
-//! `gateway`, `exists`, `git`, `timeout`, `cancelled`, `not-closed`, `sync`, `failed`.
+//! `gateway`, `exists`, `git`, `timeout`, `cancelled`, `not-closed`, `not-restored`, `sync`,
+//! `failed`.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -37,14 +47,14 @@ use sekimore_vm_approve::clone::{self, Https};
 use sekimore_vm_approve::key::Key;
 use sekimore_vm_approve::review::safe;
 use sekimore_vm_approve::store::{sha256_hex, Approval, Request, Store};
-use sekimore_vm_approve::{apply, check, close, in_force, way_out, InForce, Zone};
+use sekimore_vm_approve::{apply, check, close, in_force, way_out, InForce};
 use sekimore_vm_proto::enter::Zone as Tenant;
 use sekimore_vm_service::config::Paths;
 use sekimore_vm_service::folders::valid_name;
 use sekimore_vm_service::sock::Stream;
 use serde::Serialize;
 
-use crate::approve::{host_settings, open_store, zones, Rest};
+use crate::approve::{approved_back, host_settings, open_store, trusted_zone, zones, Back, Rest};
 
 pub const USAGE: &str =
     "       sekimore-vm clone <https URL> <project> --to <folder> [--timeout <n>s|m|h] [--json]";
@@ -166,6 +176,7 @@ enum Event<'a> {
     },
     Closed {
         host: &'a str,
+        approved: Option<&'a str>,
     },
     Syncing {
         folder: String,
@@ -188,6 +199,9 @@ enum Event<'a> {
         /// The zone's folder, when the clone is there and stays: `clone` again says `exists`.
         #[serde(skip_serializing_if = "Option::is_none")]
         kept: Option<String>,
+        /// While a project is approved: whether its rules are in force in trusted again.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restored: Option<bool>,
     },
 }
 
@@ -200,6 +214,8 @@ struct Fail {
     closed: Option<bool>,
     https: Option<String>,
     kept: Option<String>,
+    /// `None`: nothing is approved, or the rule was not opened.
+    restored: Option<bool>,
 }
 
 fn fail(reason: &'static str, error: impl Into<String>) -> Fail {
@@ -209,6 +225,7 @@ fn fail(reason: &'static str, error: impl Into<String>) -> Fail {
         closed: None,
         https: None,
         kept: None,
+        restored: None,
     }
 }
 
@@ -242,7 +259,12 @@ impl Out {
         match e {
             Event::Opened { host, zone } => eprintln!("opened {host} for {zone} while git runs"),
             Event::Progress { .. } => {}
-            Event::Closed { host } => eprintln!("closed {host} again"),
+            Event::Closed { host, approved } => match approved {
+                Some(p) => {
+                    eprintln!("closed {host} again: {p}'s approved rules are in force in trusted")
+                }
+                None => eprintln!("closed {host} again"),
+            },
             Event::Syncing {
                 folder,
                 zone_folder,
@@ -393,17 +415,11 @@ pub fn main(paths: Option<Paths>, args: &[String]) -> ExitCode {
                 closed: f.closed,
                 https: f.https,
                 kept: f.kept,
+                restored: f.restored,
             });
             ExitCode::FAILURE
         }
     }
-}
-
-fn trusted() -> Zone {
-    zones()
-        .into_iter()
-        .find(|z| z.trusted)
-        .expect("a trusted wire")
 }
 
 fn shown(p: &Path) -> String {
@@ -501,25 +517,23 @@ fn run(paths: &Paths, a: &Args, out: &mut Out) -> Result<(), Fail> {
 
     let store = open_store(paths).map_err(|e| fail("failed", e))?;
     let lock = store.lock().map_err(|e| fail("failed", e.to_string()))?;
-    match store.current() {
-        Ok(None) => {}
-        Ok(Some(c)) => {
-            return Err(fail(
-                "approved",
-                format!(
-                "{} is approved: a clone needs trusted's rules, and would close it (Issue #254)",
-                c.project
-            ),
-            ))
-        }
-        Err(e) => {
-            return Err(fail(
-                "approved",
-                format!("what is approved cannot be read: {e}"),
-            ))
-        }
-    }
-    let cloned = opened(paths, &store, a, &url, &rule_settings, &settings, out);
+    // trusted gets the approved rules back afterwards: what could not be put back is not opened
+    let back = approved_back(paths, &store).map_err(|e| {
+        fail(
+            "approved",
+            format!("the approved rules could not be put back in trusted after the clone: {e}"),
+        )
+    })?;
+    let cloned = opened(
+        paths,
+        &store,
+        a,
+        &url,
+        &rule_settings,
+        &settings,
+        back.as_ref(),
+        out,
+    );
     drop(lock);
     let cloned = cloned?;
 
@@ -575,8 +589,9 @@ struct Cloned {
     config: bool,
 }
 
-/// Opens the host for trusted, clones, and closes it again: the guard closes it if this process
-/// ends before.
+/// Opens the host for trusted, clones, and closes it again (puts `back` in force there again): the
+/// guard does it if this process ends before.
+#[allow(clippy::too_many_arguments)]
 fn opened(
     paths: &Paths,
     store: &Store,
@@ -584,15 +599,19 @@ fn opened(
     url: &Https,
     rule_settings: &[u8],
     settings: &sekimore_vm_approve::settings::Settings,
+    back: Option<&Back>,
     out: &mut Out,
 ) -> Result<Cloned, Fail> {
     let gw = Rest(paths);
-    let tz = [trusted()];
+    let tz = [trusted_zone()];
     let gateway = |e: String| fail("gateway", e);
-    // a rule that a clone killed with its guard left; nothing is approved, so it is nobody's
-    let left = in_force(&gw, &tz, "").map_err(gateway)?;
-    if let Some(InForce::Approved { .. }) = left.first() {
-        close(&gw, &tz).map_err(gateway)?;
+    // a rule that a clone killed with its guard left; with nothing approved it is nobody's (with an
+    // approval, the rule of this clone is replaced by it at the end)
+    if back.is_none() {
+        let left = in_force(&gw, &tz, "").map_err(gateway)?;
+        if let Some(InForce::Approved { .. }) = left.first() {
+            close(&gw, &tz).map_err(gateway)?;
+        }
     }
     let rule = Request {
         bytes: clone::rule(&url.host),
@@ -659,40 +678,70 @@ fn opened(
         }
     };
     // also when the apply failed: part of it may be in force
-    let closed = close(&gw, &tz);
-    if closed.is_ok() {
+    let ended = end(paths, back);
+    if ended.is_ok() {
         guard.done();
     }
-    // otherwise the guard is not told: when it is dropped, its stdin ends and it closes trusted
-    // again until its time is over
-    match (cloned, closed) {
-        (Ok(c), Ok(())) => {
-            out.line(&Event::Closed { host: &url.host });
-            Ok(c)
-        }
-        (Err(f), Ok(())) => {
-            out.line(&Event::Closed { host: &url.host });
-            Err(f.after(true))
-        }
-        (Ok(_), Err(e)) => Err(Fail {
+    // otherwise the guard is not told: when it is dropped, its stdin ends and it closes trusted (puts
+    // the approved rules back) again until its time is over
+    let approved = back.map(|b| b.approval.project.as_str());
+    let restored = back.map(|_| ended.is_ok());
+    let closed = !matches!(ended, Err((false, _)));
+    if closed {
+        let host = &url.host;
+        out.line(&Event::Closed {
+            host,
+            approved: approved.filter(|_| ended.is_ok()),
+        });
+    }
+    let up = match approved {
+        Some(p) => format!("sekimore-vm up puts {p}'s approved rules back"),
+        None => "sekimore-vm up closes it".into(),
+    };
+    let left = |e: &str| match closed {
+        true => format!(
+            "{} is closed again, but {}'s approved rules are not in force in trusted ({e}): {up}",
+            url.host,
+            approved.unwrap_or_default()
+        ),
+        false => format!("{} may still be open for trusted ({e}): {up}", url.host),
+    };
+    let done = |f: Fail| Fail { restored, ..f }.after(closed);
+    match (cloned, ended) {
+        (Ok(c), Ok(())) => Ok(c),
+        (Err(f), Ok(())) => Err(done(f)),
+        (Ok(_), Err((_, e))) => Err(done(Fail {
             kept: Some(format!("{WORK}/{}", a.project)),
             ..fail(
-                "not-closed",
+                if closed { "not-restored" } else { "not-closed" },
                 format!(
-                    "cloned into the zones' {WORK}/{}, but {} may still be open for trusted ({e}): sekimore-vm up closes it",
-                    a.project, url.host
+                    "cloned into the zones' {WORK}/{}, but {}",
+                    a.project,
+                    left(&e)
                 ),
             )
-            .after(false)
-        }),
-        (Err(f), Err(e)) => Err(Fail {
-            error: format!(
-                "{}. And {} may still be open for trusted ({e}): sekimore-vm up closes it",
-                f.error, url.host
-            ),
+        })),
+        (Err(f), Err((_, e))) => Err(done(Fail {
+            error: format!("{}. And {}", f.error, left(&e)),
             ..f
-        }
-        .after(false)),
+        })),
+    }
+}
+
+/// Ends the rule in trusted: puts the approved rules back in force there, or closes it when nothing
+/// is approved. When they cannot be put back, trusted is closed. `Err`: whether the rule is gone
+/// all the same, and why it did not end well.
+fn end(paths: &Paths, back: Option<&Back>) -> Result<(), (bool, String)> {
+    let (gw, tz) = (Rest(paths), [trusted_zone()]);
+    let Some(b) = back else {
+        return close(&gw, &tz).map_err(|e| (false, e));
+    };
+    let Err(e) = b.put(paths, b.files_of.as_deref()) else {
+        return Ok(());
+    };
+    match close(&gw, &tz) {
+        Ok(()) => Err((true, e)),
+        Err(c) => Err((false, format!("{e}; closing trusted: {c}"))),
     }
 }
 
@@ -889,7 +938,10 @@ impl Drop for Guard {
 }
 
 /// The guard: waits for its stdin to end. Without [`DONE`] before, it closes trusted if the rule
-/// with this id is what is in force there; whatever came after it (an approval) stays.
+/// with this id is what is in force there; whatever came after it (an approval) stays. While a
+/// project is approved, it puts its rules back in trusted instead, whenever they are not in force
+/// there, until its time is over: the rule may still be on its way, and the approved rules are
+/// what was there before it, too.
 pub fn guard(paths: Option<Paths>, args: &[String]) -> ExitCode {
     let mut told = Vec::new();
     let _ = std::io::stdin().take(64).read_to_end(&mut told);
@@ -901,7 +953,7 @@ pub fn guard(paths: Option<Paths>, args: &[String]) -> ExitCode {
     };
     let store = Store::new(paths.approvals.clone());
     let gw = Rest(&paths);
-    let tz = [trusted()];
+    let tz = [trusted_zone()];
     // the client may have been killed while the rule was on its way to the gateway: until it is
     // there, or something else is (an approval), or the daemon's time for it is over
     let end = Instant::now() + GUARD_WAITS;
@@ -910,16 +962,39 @@ pub fn guard(paths: Option<Paths>, args: &[String]) -> ExitCode {
     loop {
         if let Ok(lock) = store.lock() {
             let now = in_force(&gw, &tz, "");
-            match now.as_deref().map(<[InForce]>::first) {
-                Ok(Some(InForce::Approved { version, .. })) if version == id => {
+            let ours = matches!(now.as_deref().map(<[InForce]>::first),
+                Ok(Some(InForce::Approved { version, .. })) if version == id);
+            match approved_back(&paths, &store) {
+                Ok(Some(b)) => {
+                    // which files trusted's containers have is not known here: they get them
+                    failed =
+                        !matches!(b.in_force(&paths), Ok(true)) && b.put(&paths, None).is_err();
+                    // what cannot be put back does not leave the clone's host open
+                    if failed && ours {
+                        let _ = close(&gw, &tz);
+                    }
+                }
+                // cannot be put back: nothing of the clone stays, at least
+                Err(_) => {
+                    if ours {
+                        let _ = close(&gw, &tz);
+                    }
+                    failed = true;
+                }
+                Ok(None) if ours => {
                     if close(&gw, &tz).is_ok() {
                         return ExitCode::SUCCESS;
                     }
                     failed = true;
                 }
-                Ok(Some(InForce::Approved { .. })) => return ExitCode::SUCCESS,
-                // not there (yet), or the gateway did not answer
-                _ => {}
+                Ok(None) => {
+                    if let Ok(Some(InForce::Approved { .. })) =
+                        now.as_deref().map(<[InForce]>::first)
+                    {
+                        return ExitCode::SUCCESS;
+                    }
+                    // not there (yet), or the gateway did not answer
+                }
             }
             drop(lock);
         } else {

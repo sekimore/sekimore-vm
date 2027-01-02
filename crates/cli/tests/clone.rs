@@ -42,6 +42,16 @@ struct World {
     has_config: bool,
     /// So many stops of a tenant fail first.
     stop_fails: u32,
+    /// The tenants stopped, in order.
+    stops: Vec<String>,
+    /// How often the zones were given the gateway's files.
+    bundles: u32,
+    /// So many rules of this project fail first.
+    rules_fail: Option<(&'static str, u32)>,
+    /// Rules of this project reach the gateway so late; `putting` while one is on its way.
+    rules_late: Option<(&'static str, Duration)>,
+    putting: bool,
+    instances: u32,
 }
 
 impl World {
@@ -73,22 +83,44 @@ impl World {
                 );
                 (200, v.unwrap())
             }
+            // a tenant that runs is left as it is, with its rules; a stopped one starts again as
+            // another instance, closed
             ("PUT", ["tenants", t]) => {
+                if let Some(r) = self
+                    .tenants
+                    .iter()
+                    .find(|r| r["name"] == *t && r["state"] == "up")
+                {
+                    return (200, r.clone());
+                }
                 self.tenants.retain(|r| r["name"] != *t);
-                let row = json!({"name": t, "state": "up", "instance": format!("i-{t}"), "token": token,
-                    "applied": null, "allow_domains": 0, "allow_tcp": 0});
+                self.instances += 1;
+                let row = json!({"name": t, "state": "up", "instance": format!("i-{t}-{}", self.instances),
+                    "token": token, "applied": null, "allow_domains": 0, "allow_tcp": 0});
                 self.tenants.push(row.clone());
                 (201, row)
             }
             ("PUT", ["tenants", t, "rules"]) => {
+                if let Some((p, n)) = &mut self.rules_fail {
+                    if *n > 0 && body["project"] == *p {
+                        *n -= 1;
+                        return (500, json!({"error": "tenant trusted: no random numbers"}));
+                    }
+                }
                 let key = self.managed.as_ref().unwrap()[0].clone();
                 let row = self.tenants.iter_mut().find(|r| r["name"] == *t).unwrap();
                 assert_eq!(body["token"], row["token"]);
                 row["applied"] = json!({"project": body["project"], "trusted": body["trusted"],
                     "approval_id": body["approval_id"], "key": key});
                 row["allow_domains"] = 1.into();
+                // each rules have their own token
+                row["token"] = token.clone().into();
                 self.applied.push((t.to_string(), body.clone()));
-                (200, json!({"name": t, "token": token}))
+                (
+                    200,
+                    json!({"name": t, "instance": row["instance"], "project": body["project"],
+                    "approval_id": body["approval_id"], "key": key, "token": token}),
+                )
             }
             ("POST", ["tenants", _, "stop"]) if self.stop_fails > 0 => {
                 self.stop_fails -= 1;
@@ -99,11 +131,26 @@ impl World {
                 assert_eq!(body["instance"], row["instance"]);
                 row["state"] = "stopped".into();
                 row["applied"] = Value::Null;
+                row["token"] = Value::Null;
                 row["allow_domains"] = 0.into();
+                self.stops.push(t.to_string());
                 (200, row.clone())
             }
             _ => (404, json!({"error": "not found"})),
         }
+    }
+
+    /// The rules in force in a tenant that runs: their project and version.
+    fn rules(&self, t: &str) -> Option<(String, String)> {
+        let r = self
+            .tenants
+            .iter()
+            .find(|r| r["name"] == t && r["state"] == "up")?;
+        let a = &r["applied"];
+        Some((
+            a["project"].as_str()?.into(),
+            a["approval_id"].as_str()?.into(),
+        ))
     }
 
     fn trusted_open(&self) -> bool {
@@ -161,6 +208,15 @@ impl World {
                 (200, json!({}))
             }
             "/v1/proxy" => (200, json!({ "taken": true })),
+            "/v1/zones/bundles" => {
+                let b: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(b, json!({"approved": true}));
+                self.bundles += 1;
+                (
+                    200,
+                    json!([{"zone": "sandbox", "files": 3}, {"zone": "trusted", "files": 3}]),
+                )
+            }
             "/v1/vms" => (404, json!({"error": "no such path: /v1/vms"})),
             p => panic!("{p}"),
         }
@@ -200,6 +256,12 @@ impl Host {
             folder_state: None,
             has_config: true,
             stop_fails: 0,
+            stops: vec![],
+            bundles: 0,
+            rules_fail: None,
+            rules_late: None,
+            putting: false,
+            instances: 0,
         }));
         let l = UnixListener::bind(dir.join("api/api.sock")).unwrap();
         let (w, home) = (world.clone(), dir.clone());
@@ -238,6 +300,17 @@ impl Host {
                             }
                         }
                         return;
+                    }
+                    if r.path == "/v1/vms/gw/gateway" {
+                        let c: Value = serde_json::from_slice(&r.body).unwrap();
+                        let late = w.lock().unwrap().rules_late;
+                        if let Some((p, d)) = late {
+                            let path = c["path"].as_str().unwrap();
+                            if path.ends_with("/rules") && c["body"]["project"] == p {
+                                w.lock().unwrap().putting = true;
+                                std::thread::sleep(d);
+                            }
+                        }
                     }
                     let mut w = w.lock().unwrap();
                     if r.path == "/v1/folders" {
@@ -559,23 +632,290 @@ fn what_cannot_be_cloned_is_refused_before_anything_opens() {
     assert_eq!(lines[0]["reason"], "not-running", "{lines:?}");
     h.world.lock().unwrap().zone_stopped = false;
 
-    // something is approved: its rules would go
+    h.untouched();
+}
+
+/// `blog` approved and in force in both zones, with a key of the test: its version.
+fn approved(h: &Host, limits: Vec<String>) -> String {
+    use sekimore_vm_approve::store::{Request, Store};
     let paths = paths_of(&h.dir);
     std::fs::create_dir_all(&paths.approvals).unwrap();
-    let store = sekimore_vm_approve::store::Store::new(paths.approvals.clone());
+    let store = Store::new(paths.approvals.clone());
+    let key = sekimore_vm_approve::key::Key::load_or_create(&store.key_file()).unwrap();
     let file = h.dir.join("config.yml");
     std::fs::write(&file, "allow_domains: [pypi.org]\n").unwrap();
-    let req = sekimore_vm_approve::store::Request::read(&file).unwrap();
-    store
-        .approve("blog", &file, &req, None, vec![], vec![])
+    let req = Request::read(&file).unwrap();
+    let a = store
+        .approve("blog", &file, &req, None, vec![], limits)
         .unwrap();
+    let mut w = h.world.lock().unwrap();
+    w.managed = Some(json!([key.public()]));
+    for (t, trusted) in [("sandbox", false), ("trusted", true)] {
+        w.tenants.push(
+            json!({"name": t, "state": "up", "instance": format!("i-{t}-0"),
+            "token": format!("token-{t}"), "allow_domains": 1, "allow_tcp": 0,
+            "applied": {"project": "blog", "trusted": trusted, "approval_id": a.sha256,
+                        "key": key.public()}}),
+        );
+    }
+    a.sha256
+}
+
+fn config_of(body: &Value, key: &str) -> String {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::STANDARD
+        .decode(body[key].as_str().unwrap())
+        .unwrap();
+    String::from_utf8(b).unwrap()
+}
+
+/// The approved rules are in force in trusted again, the sandbox's were never touched.
+fn back(h: &Host, version: &str, sandbox: &Value) {
+    let w = h.world.lock().unwrap();
+    assert_eq!(
+        w.rules("trusted"),
+        Some(("blog".into(), version.into())),
+        "{:?}",
+        w.tenants
+    );
+    let s = w.tenants.iter().find(|r| r["name"] == "sandbox").unwrap();
+    assert_eq!(s, sandbox);
+    assert!(w.applied.iter().all(|(t, _)| t == "trusted"));
+    assert!(w.stops.iter().all(|t| t == "trusted"), "{:?}", w.stops);
+}
+
+fn sandbox_row(h: &Host) -> Value {
+    let w = h.world.lock().unwrap();
+    w.tenants
+        .iter()
+        .find(|r| r["name"] == "sandbox")
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn while_a_project_is_approved_its_rules_are_back_in_trusted_after_the_clone() {
+    let h = Host::new("approved");
+    h.settings("[projects.blog]\ntrusted.add = [\"more.example\"]\n");
+    let version = approved(&h, vec![]);
+    let sandbox = sandbox_row(&h);
+    let (code, lines, err) = h.clone_json("https://git.example/org/app", &[]);
+    assert_eq!(code, 0, "{lines:?} {err}");
+    assert_eq!(
+        events(&lines),
+        ["opened", "progress", "closed", "syncing", "done"],
+        "{lines:?}"
+    );
+    let closed = lines.iter().find(|l| l["event"] == "closed").unwrap();
+    assert_eq!(
+        *closed,
+        json!({"event": "closed", "host": "git.example", "approved": "blog"})
+    );
+    back(&h, &version, &sandbox);
+    let w = h.world.lock().unwrap();
+    // the clone's rule, then the approved copy again with the person's whole settings, signed anew
+    assert_eq!(w.applied.len(), 2);
+    let (rule, again) = (&w.applied[0].1, &w.applied[1].1);
+    assert_eq!(rule["project"], "shop");
+    assert!(!config_of(rule, "settings_base64").contains("more.example"));
+    assert_eq!(
+        (&again["project"], &again["trusted"], &again["approval_id"]),
+        (&json!("blog"), &json!(true), &json!(version))
+    );
+    assert_eq!(
+        config_of(again, "config_base64"),
+        "allow_domains: [pypi.org]\n"
+    );
+    assert!(config_of(again, "settings_base64").contains("more.example"));
+    assert_ne!(rule["signature_base64"], again["signature_base64"]);
+    // git ran under the clone's rule; trusted was never stopped, so its files stay as they are
+    assert!(w.execs[0].2);
+    assert!(w.stops.is_empty() && w.bundles == 0);
+    let t = w.tenants.iter().find(|r| r["name"] == "trusted").unwrap();
+    assert_eq!(t["instance"], "i-trusted-0");
+    drop(w);
+    let store = sekimore_vm_approve::store::Store::new(paths_of(&h.dir).approvals);
+    assert_eq!(store.current().unwrap().unwrap().project, "blog");
+
+    // for a person
+    std::fs::remove_dir_all(&h.to).unwrap();
+    h.settings("[projects.blog]\ntrusted.add = [\"more.example\"]\n");
+    let h2 = Host::new("approved-text");
+    let version = approved(&h2, vec![]);
+    let to = h2.to.display().to_string();
+    let (code, out, err) = h2.run(&["clone", "https://git.example/org/app", "shop", "--to", &to]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("closed git.example again: blog's approved rules are in force in trusted"),
+        "{err}"
+    );
+    assert_eq!(
+        h2.world.lock().unwrap().rules("trusted"),
+        Some(("blog".into(), version))
+    );
+}
+
+#[test]
+fn while_a_project_is_approved_a_failed_or_cancelled_clone_puts_its_rules_back() {
+    let h = Host::new("approved-fail");
+    let version = approved(&h, vec![]);
+    let sandbox = sandbox_row(&h);
+    h.world.lock().unwrap().zone = Zone::Ends("fatal: repository not found\n", "", 128);
+    let (code, lines, _) = h.clone_json("https://git.example/org/none", &[]);
+    assert_eq!(code, 1);
+    let e = lines.last().unwrap();
+    assert_eq!(
+        (&e["reason"], &e["closed"], &e["restored"]),
+        (&json!("git"), &json!(true), &json!(true)),
+        "{lines:?}"
+    );
+    back(&h, &version, &sandbox);
+
+    let c = started(&h);
+    unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+    let (code, e) = last_line(c);
+    assert_eq!(
+        (code, &e["reason"], &e["closed"], &e["restored"]),
+        (1, &json!("cancelled"), &json!(true), &json!(true))
+    );
+    back(&h, &version, &sandbox);
+
+    let mut c = started(&h);
+    drop(c.stdin.take());
+    let (_, e) = last_line(c);
+    assert_eq!(
+        (&e["reason"], &e["restored"]),
+        (&json!("cancelled"), &json!(true))
+    );
+    back(&h, &version, &sandbox);
+    assert!(h.world.lock().unwrap().stops.is_empty());
+}
+
+#[test]
+fn while_a_project_is_approved_the_guard_puts_its_rules_back_for_a_killed_client() {
+    let h = Host::new("approved-killed");
+    let version = approved(&h, vec![]);
+    let sandbox = sandbox_row(&h);
+    let mut c = started(&h);
+    c.kill().unwrap();
+    c.wait().unwrap();
+    until("the guard puts blog back", || {
+        h.world.lock().unwrap().rules("trusted") == Some(("blog".into(), version.clone()))
+    });
+    back(&h, &version, &sandbox);
+    assert!(!h.to.exists());
+}
+
+#[test]
+fn a_rule_on_its_way_when_the_client_is_killed_is_replaced_by_the_approved_one() {
+    let h = Host::new("approved-late");
+    let version = approved(&h, vec![]);
+    let sandbox = sandbox_row(&h);
+    h.world.lock().unwrap().rules_late = Some(("shop", Duration::from_secs(3)));
+    let to = h.to.display().to_string();
+    let mut c = h
+        .command(&[
+            "clone",
+            "https://git.example/a",
+            "shop",
+            "--to",
+            &to,
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the rule is on its way", || h.world.lock().unwrap().putting);
+    // the approved rules are what the guard sees first: it does not take them for the end
+    c.kill().unwrap();
+    c.wait().unwrap();
+    until("the late rule is in force", || {
+        h.world
+            .lock()
+            .unwrap()
+            .rules("trusted")
+            .is_some_and(|(p, _)| p == "shop")
+    });
+    until("the guard puts blog back over it", || {
+        h.world.lock().unwrap().rules("trusted") == Some(("blog".into(), version.clone()))
+    });
+    back(&h, &version, &sandbox);
+    assert!(h.world.lock().unwrap().execs.is_empty());
+}
+
+#[test]
+fn approved_rules_that_do_not_go_back_leave_trusted_closed_until_the_guard_puts_them_back() {
+    let h = Host::new("approved-notback");
+    let version = approved(&h, vec![]);
+    let sandbox = sandbox_row(&h);
+    // the client's try and the guard's first one fail
+    h.world.lock().unwrap().rules_fail = Some(("blog", 2));
+    let (code, lines, _) = h.clone_json("https://git.example/a", &[]);
+    assert_eq!(code, 1);
+    let e = lines.last().unwrap();
+    assert_eq!(
+        (&e["reason"], &e["closed"], &e["restored"], &e["kept"]),
+        (
+            &json!("not-restored"),
+            &json!(true),
+            &json!(false),
+            &json!("/work/shop")
+        ),
+        "{lines:?}"
+    );
+    assert!(e["error"]
+        .as_str()
+        .unwrap()
+        .contains("sekimore-vm up puts blog's approved rules back"));
+    // the rule is gone: closed, not the approved rules
+    let closed = lines.iter().find(|l| l["event"] == "closed").unwrap();
+    assert_eq!(closed["approved"], Value::Null);
+    {
+        let w = h.world.lock().unwrap();
+        assert!(!w.trusted_open());
+        assert_eq!(w.stops, ["trusted"]);
+    }
+    until("the guard puts blog back", || {
+        h.world.lock().unwrap().rules("trusted") == Some(("blog".into(), version.clone()))
+    });
+    back(&h, &version, &sandbox);
+    assert_eq!(h.world.lock().unwrap().rules_fail, Some(("blog", 0)));
+    // trusted is another instance of the gateway now: its containers get its files
+    until("the files go to the containers", || {
+        h.world.lock().unwrap().bundles >= 1
+    });
+}
+
+#[test]
+fn what_is_approved_and_cannot_go_back_is_refused_before_anything_opens() {
+    let h = Host::new("approved-refused");
+    // a limit of the host config that was there at the approval is gone
+    approved(&h, vec!["gone.example".into()]);
+    let before = h.world.lock().unwrap().tenants.clone();
+    let (code, lines, _) = h.clone_json("https://git.example/a", &[]);
+    assert_eq!(code, 1);
+    assert_eq!(lines[0]["reason"], "approved", "{lines:?}");
+    assert_eq!(lines[0]["closed"], Value::Null);
+    assert!(lines[0]["error"].as_str().unwrap().contains("gone.example"));
+    let w = h.world.lock().unwrap();
+    assert!(w.applied.is_empty() && w.execs.is_empty());
+    assert_eq!(w.tenants, before);
+    drop(w);
+
+    // the approval key is gone
+    let h = Host::new("approved-nokey");
+    approved(&h, vec![]);
+    let store = sekimore_vm_approve::store::Store::new(paths_of(&h.dir).approvals);
+    std::fs::remove_file(store.key_file()).unwrap();
     let (_, lines, _) = h.clone_json("https://git.example/a", &[]);
     assert_eq!(lines[0]["reason"], "approved", "{lines:?}");
     assert!(lines[0]["error"]
         .as_str()
         .unwrap()
-        .starts_with("blog is approved"));
-    h.untouched();
+        .contains("the approval key is gone"));
+    assert!(h.world.lock().unwrap().applied.is_empty());
 }
 
 /// Waits until `f` holds, for up to 20 s.
@@ -606,7 +946,7 @@ fn started(h: &Host) -> Child {
         .unwrap();
     until("git runs with the host open", || {
         let w = h.world.lock().unwrap();
-        !w.execs.is_empty() && w.trusted_open()
+        !w.execs.is_empty() && w.rules("trusted").is_some_and(|(p, _)| p == "shop")
     });
     c
 }
