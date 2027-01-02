@@ -175,10 +175,15 @@ fn rules_that_send_a_value_elsewhere_drop_it() {
     // the same rules again keep it
     c.approve(approved()).unwrap();
     assert_eq!(c.status()[1].state, "set");
+    // the hosts and the header of the rules are in the status: a program that keeps a value for one
+    // provider gives it only when the rules send it there and nowhere else
+    assert_eq!(c.status()[1].hosts, ["api.anthropic.com"]);
+    assert_eq!(c.status()[1].headers, ["x-api-key"]);
     let mut other = approved();
     other.credentials[1].hosts = vec!["api.anthropic.com".into(), "evil.example".into()];
     c.approve(other).unwrap();
     let st = c.status();
+    assert_eq!(st[1].hosts, ["api.anthropic.com", "evil.example"]);
     assert_eq!(
         (st[1].name.as_str(), st[1].state.as_str()),
         ("anthropic", "missing")
@@ -246,4 +251,23 @@ fn what_is_not_of_rules_is_refused() {
     let mut a = approved();
     a.credentials[1].header = Some("x_api-key2".into());
     assert!(c.approve(a).is_ok());
+}
+
+/// One name in two zones: the status has the hosts and the header names of both, not the first's
+#[test]
+fn a_credential_in_two_zones_shows_the_hosts_and_headers_of_both() {
+    let c = Credentials::new(Box::new(|| Ok(vec![])));
+    let mut two = approved();
+    let mut t = cred("trusted", "anthropic", "header", &["gateway.example"]);
+    t.header = Some("authorization".into());
+    two.credentials.push(t);
+    c.approve(two).unwrap();
+    let st = c.status();
+    let a = st.iter().find(|r| r.name == "anthropic").unwrap();
+    assert_eq!(a.zones, ["sandbox", "trusted"]);
+    assert_eq!(a.hosts, ["api.anthropic.com", "gateway.example"]);
+    assert_eq!(a.headers, ["authorization", "x-api-key"]);
+    let j = serde_json::to_value(a).unwrap();
+    assert_eq!(j["headers"], json!(["authorization", "x-api-key"]));
+    assert!(j.get("header").is_none());
 }

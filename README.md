@@ -602,6 +602,9 @@ sekimore-vm credentials clear anthropic
   Others get none; `status -v` shows which a credential has. Of two that want one variable, the first in
   the rules has it. A zone image from before these variables refuses them: build it again.
 - `status` and `status --json` (`daemon.credentials`) say which are set, missing, expiring or expired.
+  `--json` and `credentials ls --json` also have the hosts the approved rules send each to (`hosts`, and
+  `headers`, the header names, for a header), so a program that keeps a value for one provider can refuse rules that send it
+  anywhere else.
 
 ## Spikes
 
