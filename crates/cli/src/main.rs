@@ -3,8 +3,10 @@
 //! ```text
 //! sekimore-vm up [-v] [--fresh]    start the daemon if needed, boot the gw VM and the zone VM; a
 //!                                  suspended zone VM is restored (--fresh: booted from its disk)
-//! sekimore-vm up --daemon [--json] start the daemon alone, if none runs: no image is fetched and
-//!                                  no VM boots. For a client that talks to it first; down ends it
+//! sekimore-vm up --gateway [-v] [--json]
+//!                                  start the daemon if needed and the gw VM alone, no zone VM; the
+//!                                  approved rules in force again. Its disk has to be there. Plain
+//!                                  up starts the default zone VM beside it; macOS
 //! sekimore-vm up <name> [--json]   start a named zone VM beside the others (and the gw VM with the
 //!                                  first); macOS
 //! sekimore-vm down <name> [--json] stop it (and the gw VM with the last zone VM)
@@ -83,10 +85,10 @@ mod approve;
 mod build;
 mod config;
 mod credentials;
-mod daemon_only;
 mod enter;
 mod fetch;
 mod folders;
+mod gateway_only;
 mod login;
 mod login_json;
 mod proxy;
@@ -97,7 +99,7 @@ mod vms;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm up --fresh [-v] [--json]
-       sekimore-vm up --daemon [--json]
+       sekimore-vm up --gateway [-v] [--json]
        sekimore-vm suspend [<zone>] [-v] [--json]
        sekimore-vm up|down <name> [--json]
        sekimore-vm restart gw [-v] [--json]
@@ -194,8 +196,8 @@ fn main() -> ExitCode {
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
         };
     }
-    if cmd == "up" && args.iter().any(|a| a == "--daemon") {
-        return daemon_only::main(&args[1..]);
+    if cmd == "up" && args.iter().any(|a| a == "--gateway") {
+        return gateway_only::main(&args[1..]);
     }
     let mut rest = &args[1..];
     let mut zone = DEFAULT_VM;
@@ -542,9 +544,7 @@ fn daemon_keeps(k: &str) -> bool {
         || k.starts_with("SVM_")
 }
 
-/// The pid of the process it started. That may not be the daemon that answers: of two started at
-/// once, the later exits.
-fn start_daemon(paths: &Paths) -> Result<u32, String> {
+fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     sys::private_dir(&paths.log_dir())
         .map_err(|e| format!("{}: {e}", paths.log_dir().display()))?;
@@ -571,7 +571,7 @@ fn start_daemon(paths: &Paths) -> Result<u32, String> {
     let end = Instant::now() + Duration::from_secs(15);
     while Instant::now() < end {
         if daemon::running(paths) {
-            return Ok(child.id());
+            return Ok(());
         }
         if let Ok(Some(s)) = child.try_wait() {
             return Err(format!(

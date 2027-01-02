@@ -27,7 +27,7 @@ Work in progress.
 
 ```
 sekimore-vm up        # start the daemon if needed, boot the gw VM and the zone VM, link wires a and b
-sekimore-vm up --daemon    # start the daemon alone, no VM (--json); for a program that talks to it first
+sekimore-vm up --gateway    # macOS: the gw VM alone, no zone VM: approve before any project code runs; up starts the rest
 sekimore-vm status    # one line per VM and per wire (-v for details, --json)
 sekimore-vm down      # power off, stop the relays, remove the sockets; disks stay
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
@@ -468,24 +468,24 @@ sekimore-vm config 'forges."github.com".scopes' '["repo", "project", "security_e
   or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
   same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
 
-For a program that talks to sekimore-vm before anything is started, `up --daemon` starts the daemon
-alone: no image is fetched and no VM boots. A daemon that runs already is left as it is; `down` ends it.
+To look at a project's rules and approve them before any of its code runs, start the gw VM alone
+(macOS for now):
 
 ```
-{"started":true,"daemon":{"pid":4242,"version":"0.1.0","openvmm_commit":"...","vmm":"openvmm ...","signing":{"on":false}}}
+sekimore-vm up --gateway --json
+sekimore-vm approve shop --file ~/src/shop/.sekimore/config.yml --json    # the look, changes nothing
+sekimore-vm approve shop --file ~/src/shop/.sekimore/config.yml --id <version> --json
+sekimore-vm up    # the zone VM beside it; the gw VM keeps running
 ```
 
-- `started` is false when a daemon ran already, also one that another call started at the same moment.
-  `daemon` has the shape of `daemon` in `status --json`.
-- Exit codes: 0 when a daemon runs; 1 when it cannot be started (`sekimore-vm: up: ...` on stderr,
-  nothing on stdout); 2 for a usage error (any other argument: `--fresh`, `-v`, a name).
-- With the daemon alone, `config` and `credentials ls` work. `credentials set` refuses every name until
-  the next `up`: the daemon learns which are approved from `approve` or `up`.
-- The daemon keeps the environment it was started with (`PATH`, `SSH_AUTH_SOCK`, the proxy variables)
-  until `down`. Started by a program, it signs, finds `aws` and uses proxies by that program's values,
-  also for a later `up` from a terminal.
-- `approve` does not: the gateway in the gw VM reads the rules, for the look (`--json`) and for `--id`.
-  It fails with `the gw VM does not run: run up`, exit 1, and keeps nothing.
+- `up --gateway` starts the daemon if needed and the gw VM, and puts the approved rules in force again,
+  as every start of the gw VM does. No zone VM starts, no image is fetched: without the gw VM's disk it
+  stops and says `sekimore-vm fetch` (`fetch --json` for a program). One that runs is left as it is,
+  and so is what runs beside it.
+- `--json` prints the object of `status --json`. Exit codes: 0 when the gw VM runs and the approved
+  rules are in force; 1 with `sekimore-vm: up: ...` on stderr; 2 for a usage error (`--fresh`, a name).
+- While no zone VM runs, the containers get the gateway's files at the next `up`. `credentials set`
+  works once rules that name the credential are approved. `down` stops everything.
 
 For a program without a terminal, `login <name> --json` and `logout <name> --json` write one JSON object
 on a line for each step to stdout, and nothing else. An error is a line too. The app and the scopes come
