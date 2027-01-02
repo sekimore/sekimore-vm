@@ -505,6 +505,18 @@ fn what_cannot_be_cloned_is_refused_before_anything_opens() {
     }
     let (code, _, err) = h.run(&["clone", "https://git.example/a", "shop"]);
     assert_eq!(code, 2, "{err}");
+    // a name that is never synced is refused before the clone, not after it
+    let to = h.to.display().to_string();
+    let (code, out, _) = h.run(&[
+        "clone",
+        "https://git.example/a",
+        "target",
+        "--to",
+        &to,
+        "--json",
+    ]);
+    let e: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!((code, &e["reason"]), (1, &json!("project")), "{e}");
 
     // a folder with something in it is not cloned over
     std::fs::create_dir_all(&h.to).unwrap();
@@ -671,12 +683,13 @@ fn a_sync_that_stops_is_said() {
         .as_str()
         .unwrap()
         .contains("The clone stays in the zones' /work/shop"));
+    assert_eq!(e["kept"], "/work/shop");
 }
 
 #[test]
 fn a_client_gets_the_folder_as_it_is_named() {
     let mut h = Host::new("unicode");
-    h.to = h.to.parent().unwrap().join("ショップ");
+    h.to = h.to.parent().unwrap().join("café");
     let (code, lines, err) = h.clone_json("https://git.example/org/app", &[]);
     assert_eq!(code, 0, "{lines:?} {err}");
     let done = lines.last().unwrap();

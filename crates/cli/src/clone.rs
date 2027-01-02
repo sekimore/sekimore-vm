@@ -53,6 +53,8 @@ pub const GUARD: &str = "__clone-guard";
 /// What we tell the guard when the rule is closed, or was never opened.
 const DONE: &[u8] = b"done\n";
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How long the guard looks for the rule: the daemon gives a step in the gw VM 90 s.
+const GUARD_WAITS: Duration = Duration::from_secs(120);
 /// How often the folder's state is looked at.
 const POLL: Duration = Duration::from_millis(500);
 /// Progress lines of `--json`, at most one in this time.
@@ -61,26 +63,32 @@ const PROGRESS: Duration = Duration::from_millis(250);
 const WORK: &str = "/work";
 
 /// What runs in trusted, as `dev`: `sh -c SCRIPT sekimore-clone <url> <project>`. The URL is an
-/// argument, never a part of the script. Git writes into a hidden folder beside the target, which
+/// argument, never a part of the script. Git runs in the background, so that the hang-up of a
+/// cancelled session, which reaches `sh`, ends it at once (`sh` runs a trap only between commands).
+/// Git writes into a hidden folder beside the target, which
 /// is renamed into place only when complete and removed otherwise (or by the next clone, when the
 /// zone VM stopped in between). Exit 90: the target is there; 91: no git; 92: no room for the
 /// temporary folder, or the rename failed; otherwise git's. Last on stdout: `commit=` and `config=`.
 const SCRIPT: &str = r#"set -u
 url=$1 p=$2
 dest=/work/$p
-for d in /work/.sekimore-clone-*; do [ -d "$d" ] && rm -rf -- "$d"; done
+for d in /work/.sekimore-clone-*; do [ -d "$d" ] && rm -rf -- "${d:?}"; done
 if [ -e "$dest" ] || [ -L "$dest" ]; then echo "$dest is there already" >&2; exit 90; fi
 command -v git >/dev/null 2>&1 || { echo "no git in this container" >&2; exit 91; }
 tmp=$(mktemp -d /work/.sekimore-clone-XXXXXXXX) || exit 92
-trap 'rm -rf -- "$tmp"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+kid=
+trap 'rm -rf -- "${tmp:?}"' EXIT
+trap '[ -z "$kid" ] || { kill $kid; wait $kid; }; exit 129' HUP
+trap '[ -z "$kid" ] || { kill $kid; wait $kid; }; exit 130' INT
+trap '[ -z "$kid" ] || { kill $kid; wait $kid; }; exit 143' TERM
 env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
   GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false GIT_LFS_SKIP_SMUDGE=1 GIT_ALLOW_PROTOCOL=https \
   git -c protocol.allow=never -c protocol.https.allow=always -c credential.helper= \
   -c core.hooksPath=/dev/null -c submodule.recurse=false \
-  clone --progress --no-recurse-submodules -- "$url" "$tmp/r" || exit $?
+  clone --progress --no-recurse-submodules -- "$url" "$tmp/r" &
+kid=$!
+wait $kid || exit $?
+kid=
 head=$(git -C "$tmp/r" rev-parse --verify -q HEAD 2>/dev/null || true)
 if [ -e "$dest" ] || [ -L "$dest" ]; then echo "$dest is there already" >&2; exit 90; fi
 mv -T -- "$tmp/r" "$dest" || exit 92
@@ -167,6 +175,9 @@ enum Event<'a> {
         closed: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         https: Option<String>,
+        /// The zone's folder, when the clone is there and stays: `clone` again says `exists`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kept: Option<String>,
     },
 }
 
@@ -178,6 +189,7 @@ struct Fail {
     /// `None`: the rule was not opened.
     closed: Option<bool>,
     https: Option<String>,
+    kept: Option<String>,
 }
 
 fn fail(reason: &'static str, error: impl Into<String>) -> Fail {
@@ -186,6 +198,7 @@ fn fail(reason: &'static str, error: impl Into<String>) -> Fail {
         error: error.into(),
         closed: None,
         https: None,
+        kept: None,
     }
 }
 
@@ -369,6 +382,7 @@ pub fn main(paths: Option<Paths>, args: &[String]) -> ExitCode {
                 error: f.error,
                 closed: f.closed,
                 https: f.https,
+                kept: f.kept,
             });
             ExitCode::FAILURE
         }
@@ -419,10 +433,8 @@ fn folder(paths: &Paths, to: &str) -> Result<PathBuf, Fail> {
 fn run(paths: &Paths, a: &Args, out: &mut Out) -> Result<(), Fail> {
     let deadline = Instant::now() + a.timeout;
     let url = clone::parse(&a.url).map_err(|e| Fail {
-        reason: e.reason,
-        error: e.error,
-        closed: None,
         https: e.https,
+        ..fail(e.reason, e.error)
     })?;
     if !valid_name(&a.project) {
         return Err(fail(
@@ -443,6 +455,15 @@ fn run(paths: &Paths, a: &Args, out: &mut Out) -> Result<(), Fail> {
             ),
         ));
     }
+    let zone_folder = format!("{WORK}/{}", a.project);
+    // what the settings would refuse after the clone is refused before it (a name never synced)
+    crate::folders::check(
+        paths,
+        (&a.project, "work"),
+        &to.display().to_string(),
+        &zone_folder,
+    )
+    .map_err(|e| fail("project", e))?;
     let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30))
         .map_err(|e| fail("not-running", e))?
         .ok_or_else(|| {
@@ -492,11 +513,14 @@ fn run(paths: &Paths, a: &Args, out: &mut Out) -> Result<(), Fail> {
     drop(lock);
     let cloned = cloned?;
 
-    let zone_folder = format!("{WORK}/{}", a.project);
     let made = !to.exists();
     let keep = |f: Fail| {
         Fail {
-            error: format!("{}. The clone stays in the zones' {zone_folder}", f.error),
+            error: format!(
+                "{}. The clone stays in the zones' {zone_folder}: sekimore-vm config {}.folders.work <folder> --vm {zone_folder} syncs it",
+                f.error, a.project
+            ),
+            kept: Some(zone_folder.clone()),
             ..f
         }
         .after(true)
@@ -636,14 +660,17 @@ fn opened(
             out.line(&Event::Closed { host: &url.host });
             Err(f.after(true))
         }
-        (Ok(_), Err(e)) => Err(fail(
-            "not-closed",
-            format!(
-                "cloned, but {} may still be open for trusted ({e}): sekimore-vm up closes it",
-                url.host
-            ),
-        )
-        .after(false)),
+        (Ok(_), Err(e)) => Err(Fail {
+            kept: Some(format!("{WORK}/{}", a.project)),
+            ..fail(
+                "not-closed",
+                format!(
+                    "cloned into the zones' {WORK}/{}, but {} may still be open for trusted ({e}): sekimore-vm up closes it",
+                    a.project, url.host
+                ),
+            )
+            .after(false)
+        }),
         (Err(f), Err(e)) => Err(Fail {
             error: format!(
                 "{}. And {} may still be open for trusted ({e}): sekimore-vm up closes it",
@@ -859,19 +886,29 @@ pub fn guard(paths: Option<Paths>, args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let store = Store::new(paths.approvals.clone());
-    let Ok(_lock) = store.lock() else {
-        return ExitCode::FAILURE;
-    };
     let gw = Rest(&paths);
     let tz = [trusted()];
-    let ours = |v: &[InForce]| matches!(v.first(), Some(InForce::Approved { version, .. }) if version == id);
-    match in_force(&gw, &tz, "") {
-        Ok(v) if ours(&v) => match close(&gw, &tz) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        },
-        Ok(_) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+    // the client may have been killed while the rule was on its way to the gateway: until it is
+    // there, or something else is (an approval), or the daemon's time for it is over
+    let end = Instant::now() + GUARD_WAITS;
+    loop {
+        let Ok(lock) = store.lock() else {
+            return ExitCode::FAILURE;
+        };
+        let now = in_force(&gw, &tz, "");
+        match now.as_deref().map(<[InForce]>::first) {
+            Ok(Some(InForce::Approved { version, .. })) if version == id => {
+                return match close(&gw, &tz) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => ExitCode::FAILURE,
+                };
+            }
+            Ok(Some(InForce::Approved { .. })) => return ExitCode::SUCCESS,
+            _ if Instant::now() >= end => return ExitCode::SUCCESS,
+            _ => {}
+        }
+        drop(lock);
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 

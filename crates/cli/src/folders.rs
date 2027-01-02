@@ -264,6 +264,32 @@ fn configure(
     Ok(true)
 }
 
+/// Whether a folder's host side and zone's side would be taken, as [`set`] judges them, but without
+/// the host's folder being there yet, and changing nothing.
+pub fn check(
+    paths: &Paths,
+    (project, name): (&str, &str),
+    host: &str,
+    vm: &str,
+) -> Result<(), String> {
+    let key = |what: &str| format!("projects.{project}.folders.{name}.{what}");
+    let (host_key, vm_key) = (key("host"), key("vm"));
+    let changes = [
+        (host_key.as_str(), Some(host.into())),
+        (vm_key.as_str(), Some(vm.into())),
+    ];
+    let new = hostconfig::preview(paths, &changes)?;
+    let all = sekimore_vm_service::folders::parse(&new, paths.user.as_deref())?;
+    let f = all
+        .into_iter()
+        .find(|f| f.project == project && f.name == name)
+        .ok_or("not read back from the host config")?;
+    match paths.not_shareable(&f.host).or(f.wrong) {
+        Some(why) => Err(format!("{} is not synced: {why}", f.host.display())),
+        None => Ok(()),
+    }
+}
+
 /// Sets a folder's host side (`None`: unsets it), and its zone's side if given, after the checks a
 /// person's `config` gets; then has the daemon follow. The outer error: nothing was set. The inner
 /// one: set, but the daemon did not take it; `Ok(None)`: no daemon runs.
