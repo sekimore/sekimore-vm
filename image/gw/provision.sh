@@ -13,6 +13,9 @@
 #      its requests to the API
 #   5. removes the toolchain and the build. No Docker in this VM.
 # Inputs in /opt/sekivm/image/: pin.env (COMMIT, TARBALL_URL, TARBALL_SHA256), gateway.yml, agent.sh.
+# With DEB_SHA256 (and DEB_FROM, what made it) in pin.env, step 1 installs sekimore-gw.deb next to it
+# instead, checked against that sha256: the package image/build/gw-cross.sh cross-built from the
+# same pin, for an arm64 image built under emulation (Issue #257).
 # The wires: /etc/sekivm/wire-<name>.env (PORT, MAC, MTU) from the guest provisioning.
 # Writes "ok <detail>" or "FAIL <why>" to /var/lib/sekivm/gw-image; the log is
 # /var/log/sekivm-gw-image.log.
@@ -32,36 +35,53 @@ fail() { set -- "$*$(no_network)"; log "FAIL $*"; echo "FAIL $*" > "$out"; exit 
 t0=$(date +%s)
 pin() { sed -n "s/^$1=//p" "$here/pin.env"; }
 COMMIT=$(pin COMMIT); TARBALL_URL=$(pin TARBALL_URL); TARBALL_SHA256=$(pin TARBALL_SHA256)
+DEB_SHA256=$(pin DEB_SHA256); DEB_FROM=$(pin DEB_FROM)
 [ -f "$here/gateway.yml" ] || fail "no $here/gateway.yml"
 case $COMMIT in *[!0-9a-f]*|'') fail "bad COMMIT in pin.env" ;; esac
 case $TARBALL_SHA256 in *[!0-9a-f]*|'') fail "bad TARBALL_SHA256 in pin.env" ;; esac
 case $TARBALL_URL in https://github.com/sekimore/sekimore-gw/archive/"$COMMIT".tar.gz) ;; *) fail "TARBALL_URL is not the archive of $COMMIT" ;; esac
 
 build_pkgs="cargo rustc gcc libc6-dev binutils"
-# shellcheck disable=SC2086 # a list of packages
-packages() { apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $build_pkgs curl ca-certificates; }
-again 5 packages || fail "apt-get install $build_pkgs"
-t_apt=$(date +%s)
-# what of that was the downloads: "<lists>, <packages>", as apt says it
-fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
-
 b=/var/tmp/sekimore-gw-build
-rm -rf "$b"; mkdir -p "$b"
-again 3 curl -fsSL --proto '=https' --retry 3 --retry-max-time 300 --connect-timeout 20 -m 300 -o "$b/src.tar.gz" "$TARBALL_URL" || fail "download $TARBALL_URL"
-echo "$TARBALL_SHA256  $b/src.tar.gz" | sha256sum -c --quiet || fail "the source archive is not the pinned one (sha256 $(sha256sum "$b/src.tar.gz" | cut -d' ' -f1))"
-tar -xzf "$b/src.tar.gz" -C "$b" || fail "unpack the source"
-src=$b/sekimore-gw-$COMMIT
-[ -f "$src/packaging/deb/build.sh" ] || fail "no packaging/deb/build.sh in the source"
-log "building sekimore-gw $COMMIT with $(rustc --version)"
-# the service, and the command for the containers, which the package has too
-export CARGO_HOME=$b/cargo
-crates() ( cd "$src" && cargo fetch -q --locked --target "$(rustc -vV | sed -n 's/^host: //p')" )
-again 3 crates || fail "cargo fetch"
-deb=$(set -o pipefail; cd "$src" && bash packaging/deb/build.sh | tail -n 1) || fail "packaging/deb/build.sh ($(rustc --version))"
-t_build=$(date +%s)
-[ -f "$src/$deb" ] || fail "no package from build.sh ($deb)"
-# apt installs the package's dependencies (iproute2, nftables) as well
-DEBIAN_FRONTEND=noninteractive again 3 apt-get -q install -y "$src/$deb" || fail "apt-get install $(basename "$deb")"
+if [ -n "$DEB_SHA256" ]; then
+  # the cross-built package: checked, then apt installs it with its dependencies
+  case $DEB_SHA256 in *[!0-9a-f]*) fail "bad DEB_SHA256 in pin.env" ;; esac
+  [ ${#DEB_SHA256} = 64 ] || fail "bad DEB_SHA256 in pin.env"
+  deb=$here/sekimore-gw.deb
+  echo "$DEB_SHA256  $deb" | sha256sum -c --quiet || fail "sekimore-gw.deb is not the given one (sha256 $(sha256sum "$deb" | cut -d' ' -f1))"
+  [ "$(dpkg-deb -f "$deb" Package)" = sekimore-gw ] || fail "sekimore-gw.deb is not sekimore-gw"
+  [ "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)" ] || fail "sekimore-gw.deb is for $(dpkg-deb -f "$deb" Architecture)"
+  again 5 apt-get -q update || fail "apt-get update"
+  t_apt=$(date +%s)
+  DEBIAN_FRONTEND=noninteractive again 3 apt-get -q install -y "$deb" || fail "apt-get install sekimore-gw.deb"
+  fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
+  made="cross-built ($DEB_FROM), sha256 $DEB_SHA256"
+else
+  # shellcheck disable=SC2086 # a list of packages
+  packages() { apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $build_pkgs curl ca-certificates; }
+  again 5 packages || fail "apt-get install $build_pkgs"
+  t_apt=$(date +%s)
+  # what of that was the downloads: "<lists>, <packages>", as apt says it
+  fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
+
+  rm -rf "${b:?}"; mkdir -p "$b"
+  again 3 curl -fsSL --proto '=https' --retry 3 --retry-max-time 300 --connect-timeout 20 -m 300 -o "$b/src.tar.gz" "$TARBALL_URL" || fail "download $TARBALL_URL"
+  echo "$TARBALL_SHA256  $b/src.tar.gz" | sha256sum -c --quiet || fail "the source archive is not the pinned one (sha256 $(sha256sum "$b/src.tar.gz" | cut -d' ' -f1))"
+  tar -xzf "$b/src.tar.gz" -C "$b" || fail "unpack the source"
+  src=$b/sekimore-gw-$COMMIT
+  [ -f "$src/packaging/deb/build.sh" ] || fail "no packaging/deb/build.sh in the source"
+  log "building sekimore-gw $COMMIT with $(rustc --version)"
+  # the service, and the command for the containers, which the package has too
+  export CARGO_HOME=$b/cargo
+  crates() ( cd "$src" && cargo fetch -q --locked --target "$(rustc -vV | sed -n 's/^host: //p')" )
+  again 3 crates || fail "cargo fetch"
+  deb=$(set -o pipefail; cd "$src" && bash packaging/deb/build.sh | tail -n 1) || fail "packaging/deb/build.sh ($(rustc --version))"
+  t_build=$(date +%s)
+  [ -f "$src/$deb" ] || fail "no package from build.sh ($deb)"
+  # apt installs the package's dependencies (iproute2, nftables) as well
+  DEBIAN_FRONTEND=noninteractive again 3 apt-get -q install -y "$src/$deb" || fail "apt-get install $(basename "$deb")"
+  made="built in $((t_build - t_apt))s with Debian's rustc"
+fi
 # the package starts the service with its default configuration (no tenants): stop it until
 # the wires exist at the next boot
 systemctl stop sekimore-gw.service
@@ -187,5 +207,5 @@ bash "$(dirname "$0")/boot.sh" || fail "boot.sh"
 t_kernel=$(date +%s)
 sync
 ver=$(dpkg-query -W -f '${Version}' sekimore-gw)
-echo "ok sekimore-gw $ver ($COMMIT) built in $((t_build - t_apt))s with Debian's rustc, apt $((t_apt - t0))s ($fetched), kernel and boot $((t_kernel - t_boot))s, total $(($(date +%s) - t0))s; $chk" > "$out"
+echo "ok sekimore-gw $ver ($COMMIT) $made, apt $((t_apt - t0))s ($fetched), kernel and boot $((t_kernel - t_boot))s, total $(($(date +%s) - t0))s; $chk" > "$out"
 log "$(cat "$out")"
