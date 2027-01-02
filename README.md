@@ -39,6 +39,7 @@ sekimore-vm rename shop store    # another name for one that does not run; its d
 sekimore-vm up shop     # start one beside the others (macOS); the gw VM starts with the first
 sekimore-vm down shop   # stop it alone; the gw VM stops with the last
 sekimore-vm destroy shop    # delete one that does not run, and its disk; asks you to type the name (--yes)
+sekimore-vm clone https://git.example/org/shop shop --to ~/sekimore/shop    # the first repository, fetched in trusted; then synced
 sekimore-vm approve <project> --file <folder>/.sekimore/config.yml    # what the project's rules would change; in force after a yes
 sekimore-vm approve <project> --withdraw    # close both zones
 sekimore-vm approve --history <project>    # what each approved version opened and closed, newest first
@@ -144,6 +145,22 @@ sekimore-vm config projects.shop.folders.work.options.history 5G   # of replaced
   files are refused.
 - **What the zone writes there is not to be trusted.** Programs of the host act on some files by
   themselves: `.vscode/tasks.json`, `.envrc`, a `Makefile`. They are synced; look before you open or run.
+
+### The first clone
+
+```
+sekimore-vm clone https://git.example/org/shop shop --to ~/sekimore/shop   # --json for a client, --timeout 30m the default
+```
+
+- git runs in trusted, never on the host. While it runs, the URL's host alone is open, for trusted
+  alone; the ceiling still holds. Then it is closed again: also after an error, the time limit, Ctrl-C,
+  and when `clone` is killed (a guard process closes it; `up` closes anything left). It approves nothing.
+- Only `https://<name>/<path>` URLs, without a user or password. An ssh URL is refused with its https
+  form: no key may be in a zone. Private repositories cannot be cloned yet (Issue #253).
+- The clone goes to the zones' `/work/<project>`; a broken one leaves nothing. Then the folder of the host
+  is made (an empty one is taken, one with anything in it refused), `<project>.folders.work` is set to
+  it, and `clone` waits until it is synced. Next: `approve <project> --file <folder>/.sekimore/config.yml`.
+- Only while nothing is approved and no folder is synced yet (Issue #254), in the default zone VM.
 
 ### The same repository on both sides
 

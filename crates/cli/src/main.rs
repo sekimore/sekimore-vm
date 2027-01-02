@@ -33,6 +33,10 @@
 //!                                  a terminal in the zone's container
 //! sekimore-vm exec sandbox|trusted [--root] [--raw] [--] <command> [<argument>...]
 //!                                  a command in it: stdin, stdout, stderr and the exit code
+//! sekimore-vm clone <https URL> <project> --to <folder> [--timeout <n>s|m|h] [--json]
+//!                                  a project's first repository: git fetches it in trusted while
+//!                                  the URL's host alone is open for trusted; then the folder is
+//!                                  synced with the zones' /work/<project>. Approves nothing
 //! sekimore-vm config <key> [<value> | --unset] | --list [--json] | --log [--json]
 //!                                  the host config, kept in <home>/state.sqlite3
 //! sekimore-vm config <project>.folders.work [<folder> [--vm <the zone's>] | --unset]
@@ -83,6 +87,7 @@ use sekimore_vm_vmm::boot::{self, Taken};
 
 mod approve;
 mod build;
+mod clone;
 mod config;
 mod credentials;
 mod enter;
@@ -144,6 +149,12 @@ fn main() -> ExitCode {
     }
     if cmd == "build" {
         return build::main(&args[1..]);
+    }
+    if cmd == "clone" {
+        return clone::main(Paths::from_env(), &args[1..]);
+    }
+    if cmd == clone::GUARD {
+        return clone::guard(Paths::from_env(), &args[1..]);
     }
     if cmd == "fetch" {
         return match Paths::from_env() {

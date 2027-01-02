@@ -8,6 +8,7 @@
 //! has no key. It needs from the runtime only [`Gateway`], the way to sekimore-gw's API. An
 //! orchestrator takes over the crate, or the folder it keeps and the key in it.
 
+pub mod clone;
 pub mod dockerfile;
 pub mod groups;
 pub mod key;
