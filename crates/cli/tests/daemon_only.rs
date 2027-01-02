@@ -1,6 +1,7 @@
 //! `up --daemon`: the real binary starts the real daemon, and no VM. What a client can do with it
 //! before anything else is started, and what it cannot: `approve` needs the gateway in the gw VM.
-#![cfg(unix)]
+//! Linux only: elsewhere the real daemon would open the system's key store.
+#![cfg(target_os = "linux")]
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -97,6 +98,8 @@ impl Drop for Home {
 #[test]
 fn it_starts_the_daemon_alone_once_and_down_ends_it() {
     let h = Home::new("once");
+    let (code, before, err) = h.run(&["fetch", "--check", "--json"]);
+    assert_eq!(code, 0, "{err}");
     let first = h.json(&["up", "--daemon", "--json"]);
     assert_eq!(first["started"], true, "{first}");
     let pid = first["daemon"]["pid"].as_u64().unwrap();
@@ -126,6 +129,9 @@ fn it_starts_the_daemon_alone_once_and_down_ends_it() {
         .collect();
     assert_eq!(states, ["stopped", "stopped"], "{out}");
     h.no_disks();
+    // the images are as they were: a fetch or an up after it finds what it would have found
+    let (code, after, err) = h.run(&["fetch", "--check", "--json"]);
+    assert_eq!((code, after), (0, before), "{err}");
 
     let (code, _, err) = h.run(&["down"]);
     assert_eq!(code, 0, "{err}");
@@ -207,7 +213,7 @@ fn approve_needs_the_gateway_and_keeps_nothing_without_it() {
 }
 
 #[test]
-fn folders_and_credentials_need_the_daemon_alone() {
+fn folders_and_the_list_of_credentials_work_with_the_daemon_alone() {
     let h = Home::new("creds");
     // without a daemon: the values are kept only while one runs
     let (code, _, err) = h.run(&["credentials", "ls", "--json"]);
@@ -221,7 +227,8 @@ fn folders_and_credentials_need_the_daemon_alone() {
         serde_json::from_str::<Value>(&out).unwrap(),
         Value::Array(vec![])
     );
-    // what no approved rules name is refused before a value is read
+    // the daemon learns what is approved from approve or up, neither of which runs without the gw
+    // VM: every name is refused, before a value is read
     let (code, out, err) = h.run(&["credentials", "set", "anthropic"]);
     assert_eq!((code, out.as_str()), (1, ""));
     assert_eq!(

@@ -2,9 +2,10 @@
 //! anything is started. No image is fetched, no VM boots; a daemon that runs already is taken as
 //! it is. `down` ends it, as after `up`.
 //!
-//! What works with the daemon alone: `config`, `credentials ls`, and `credentials set` of what the
-//! daemon was told is approved. `approve` does not: the gateway in the gw VM reads the rules, both
-//! for the look and for `--id`, and nothing is kept before it has (`the gw VM does not run`).
+//! What works with the daemon alone: `config` and `credentials ls`. `credentials set` refuses every
+//! name: the daemon learns which are approved from `approve` or `up`. `approve` does not work: the
+//! gateway in the gw VM reads the rules, both for the look and for `--id`, and nothing is kept
+//! before it has (`the gw VM does not run`).
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};

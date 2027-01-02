@@ -479,8 +479,11 @@ alone: no image is fetched and no VM boots. A daemon that runs already is left a
   `daemon` has the shape of `daemon` in `status --json`.
 - Exit codes: 0 when a daemon runs; 1 when it cannot be started (`sekimore-vm: up: ...` on stderr,
   nothing on stdout); 2 for a usage error (any other argument: `--fresh`, `-v`, a name).
-- With the daemon alone, `config`, `credentials ls` and `credentials set` work. `credentials set` takes
-  only the names the daemon was told are approved, by `approve` or `up` since it started.
+- With the daemon alone, `config` and `credentials ls` work. `credentials set` refuses every name until
+  the next `up`: the daemon learns which are approved from `approve` or `up`.
+- The daemon keeps the environment it was started with (`PATH`, `SSH_AUTH_SOCK`, the proxy variables)
+  until `down`. Started by a program, it signs, finds `aws` and uses proxies by that program's values,
+  also for a later `up` from a terminal.
 - `approve` does not: the gateway in the gw VM reads the rules, for the look (`--json`) and for `--id`.
   It fails with `the gw VM does not run: run up`, exit 1, and keeps nothing.
 
