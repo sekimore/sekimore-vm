@@ -86,7 +86,7 @@ impl Gateway for Rest<'_> {
     }
 }
 
-fn zones() -> Vec<Zone> {
+pub(crate) fn zones() -> Vec<Zone> {
     WIRES
         .iter()
         .map(|w| Zone {
@@ -179,7 +179,7 @@ pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
     }
 }
 
-fn open_store(paths: &Paths) -> Result<Store, String> {
+pub(crate) fn open_store(paths: &Paths) -> Result<Store, String> {
     sys::private_dir(&paths.approvals)
         .map_err(|e| format!("{}: {e}", paths.approvals.display()))?;
     Ok(Store::new(paths.approvals.clone()))

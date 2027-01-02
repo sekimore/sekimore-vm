@@ -256,6 +256,27 @@ fn configure(
         ),
         v => v.map(str::to_owned),
     };
+    match set(paths, (project, name), host, vm)? {
+        Ok(Some(st)) => print!("{}", render(&st.folders, false)),
+        Ok(None) => print!("{}", render(&stopped(paths), false)),
+        Err(e) => return Err(format!("set, but not in force yet: {e}")),
+    }
+    Ok(true)
+}
+
+/// Sets a folder's host side (`None`: unsets it), and its zone's side if given, after the checks a
+/// person's `config` gets; then has the daemon follow. The outer error: nothing was set. The inner
+/// one: set, but the daemon did not take it; `Ok(None)`: no daemon runs.
+pub fn set(
+    paths: &Paths,
+    (project, name): (&str, &str),
+    host: Option<String>,
+    vm: Option<&str>,
+) -> Result<Result<Option<sekimore_vm_api::Status>, String>, String> {
+    let of = |v: Vec<sekimore_vm_service::folders::Folder>| {
+        v.into_iter()
+            .find(|f| f.project == project && f.name == name)
+    };
     let key = |what: &str| format!("projects.{project}.folders.{name}.{what}");
     let (host_key, vm_key) = (key("host"), key("vm"));
     let mut changes = vec![(host_key.as_str(), host.map(serde_json::Value::from))];
@@ -281,12 +302,7 @@ fn configure(
         }
     }
     hostconfig::set_many(paths, &changes)?;
-    match call(paths, "POST", PATH_FOLDERS, Duration::from_secs(60)) {
-        Ok(Some(st)) => print!("{}", render(&st.folders, false)),
-        Ok(None) => print!("{}", render(&stopped(paths), false)),
-        Err(e) => return Err(format!("set, but not in force yet: {e}")),
-    }
-    Ok(true)
+    Ok(call(paths, "POST", PATH_FOLDERS, Duration::from_secs(60)))
 }
 
 fn answer(paths: &Paths, args: &[String], choice: FolderChoice) -> Option<Result<bool, String>> {
