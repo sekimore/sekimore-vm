@@ -504,6 +504,8 @@ impl Credentials {
                 source: None,
                 expires_unix: None,
                 variables: vec![],
+                hosts: vec![],
+                header: None,
                 why: None,
             });
         if !failed.is_empty() {
@@ -529,6 +531,9 @@ impl Credentials {
         for a in &g.approved.credentials {
             if let Some(r) = rows.iter_mut().find(|r| r.name == a.name) {
                 r.zones.push(a.zone.clone());
+                r.hosts.extend(a.hosts.iter().cloned());
+                r.hosts.sort();
+                r.hosts.dedup();
                 continue;
             }
             let held = g.held.get(&a.name);
@@ -547,6 +552,13 @@ impl Credentials {
                 source: held.map(|h| h.source.shown()),
                 expires_unix: held.and_then(Held::expires),
                 variables: names(a).into_iter().map(|(n, _)| n.to_string()).collect(),
+                hosts: {
+                    let mut h = a.hosts.clone();
+                    h.sort();
+                    h.dedup();
+                    h
+                },
+                header: a.header.clone(),
                 why,
             });
         }
@@ -560,6 +572,8 @@ impl Credentials {
                     source: Some(h.source.shown()),
                     expires_unix: h.expires(),
                     variables: vec![],
+                    hosts: vec![],
+                    header: None,
                     why: None,
                 });
             }

@@ -422,6 +422,13 @@ pub struct CredentialStatus {
     /// The variables the zones' containers get for it
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
+    /// Where the approved rules send it, in all of its zones, sorted; empty: in no rules now.
+    /// A program that gives a value it keeps for one provider checks these first
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// Of `header`: its name, in lower case
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
     /// Why a zone gets nothing with it now, and what to do
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,

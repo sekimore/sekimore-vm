@@ -175,10 +175,15 @@ fn rules_that_send_a_value_elsewhere_drop_it() {
     // the same rules again keep it
     c.approve(approved()).unwrap();
     assert_eq!(c.status()[1].state, "set");
+    // the hosts and the header of the rules are in the status: a program that keeps a value for one
+    // provider gives it only when the rules send it there and nowhere else
+    assert_eq!(c.status()[1].hosts, ["api.anthropic.com"]);
+    assert_eq!(c.status()[1].header.as_deref(), Some("x-api-key"));
     let mut other = approved();
     other.credentials[1].hosts = vec!["api.anthropic.com".into(), "evil.example".into()];
     c.approve(other).unwrap();
     let st = c.status();
+    assert_eq!(st[1].hosts, ["api.anthropic.com", "evil.example"]);
     assert_eq!(
         (st[1].name.as_str(), st[1].state.as_str()),
         ("anthropic", "missing")
