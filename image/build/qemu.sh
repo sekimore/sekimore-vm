@@ -16,10 +16,15 @@
 # <out>: gw/disk.raw.zst, gw/boot/{vmlinuz,initrd.img,boot.json}, zone/disk.raw.zst, licences.tsv,
 # files.json (per file: sha256, size, data_size), keys.txt (names of key files left, for review),
 # provision-<vm>.log, inventory-<vm>.tsv, go-modules.tsv (the Go modules of Compose and buildx).
+#
+# --gw-deb <dir> --gw-deb-sha256 <sha256>: the gw VM installs <dir>/sekimore-gw.deb, which gw-cross.sh
+# cross-built from the same pin, instead of building sekimore-gw (Issue #257: the arm64 images, built
+# under emulation). Its toolchain rows (inventory-gw-build.tsv) go into licences.tsv, and
+# gw-cross.txt to <out>.
 # shellcheck disable=SC2016,SC2034,SC2154,SC2024 # guest commands expand in the guest; STAGE_* and QEMU_* are set and read by eval; keys.txt is written as this user
 set -euo pipefail
 
-ARCH='' BASE='' GO='' OUT='' WORK='' SNAPSHOT=''
+ARCH='' BASE='' GO='' OUT='' WORK='' SNAPSHOT='' GW_DEB='' GW_DEB_SHA256=''
 while [ $# -gt 0 ]; do
   case $1 in
     --arch) ARCH=$2; shift ;;
@@ -28,11 +33,20 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift ;;
     --work) WORK=$2; shift ;;
     --snapshot) SNAPSHOT=$2; shift ;;
-    *) echo "usage: qemu.sh --arch amd64|arm64 --base <disk.raw> --go <go> --out <dir> [--snapshot <id>] [--work <dir>]" >&2; exit 2 ;;
+    --gw-deb) GW_DEB=$2; shift ;;
+    --gw-deb-sha256) GW_DEB_SHA256=$2; shift ;;
+    *) echo "usage: qemu.sh --arch amd64|arm64 --base <disk.raw> --go <go> --out <dir> [--snapshot <id>] [--work <dir>] [--gw-deb <dir> --gw-deb-sha256 <sha256>]" >&2; exit 2 ;;
   esac
   shift
 done
 [ -n "$ARCH" ] && [ -f "$BASE" ] && [ -x "$GO" ] && [ -n "$OUT" ] || { echo "qemu.sh: --arch, --base, --go and --out are needed" >&2; exit 2; }
+if [ -n "$GW_DEB$GW_DEB_SHA256" ]; then
+  [[ $GW_DEB_SHA256 =~ ^[0-9a-f]{64}$ ]] || { echo "qemu.sh: --gw-deb needs --gw-deb-sha256 <sha256>" >&2; exit 2; }
+  for f in sekimore-gw.deb gw-cross.txt inventory-gw-build.tsv; do
+    [ -f "$GW_DEB/$f" ] || { echo "qemu.sh: no $GW_DEB/$f (gw-cross.sh's output)" >&2; exit 2; }
+  done
+  echo "$GW_DEB_SHA256  $GW_DEB/sekimore-gw.deb" | sha256sum -c --quiet || { echo "qemu.sh: $GW_DEB/sekimore-gw.deb is not $GW_DEB_SHA256" >&2; exit 1; }
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 WORK=${WORK:-$(mktemp -d)}
@@ -113,6 +127,14 @@ GW_YML=$WORK/gateway.yml PIN_ENV=$WORK/pin.env
 GW_PIN=$REPO/third_party/sekimore-gw/pin.json
 printf 'COMMIT=%s\nTARBALL_URL=%s\nTARBALL_SHA256=%s\n' "$(pin_get "$GW_PIN" 'p["commit"]')" \
   "$(pin_get "$GW_PIN" 'p["tarball_url"]')" "$(pin_get "$GW_PIN" 'p["tarball_sha256"]')" > "$PIN_ENV"
+if [ -n "$GW_DEB" ]; then
+  # provision.sh installs the given package, checked against this sha256; DEB_FROM for its result line
+  _from=$(sed -n 's/^rustc: \(rustc [^ ]*\).*/\1/p' "$GW_DEB/gw-cross.txt" | head -n 1 | tr -cd 'A-Za-z0-9 .+~-')
+  [ -n "$_from" ] || die "$GW_DEB/gw-cross.txt names no rustc"
+  printf 'DEB_SHA256=%s\nDEB_FROM=%s on amd64\n' "$GW_DEB_SHA256" "$_from" >> "$PIN_ENV"
+  cp "$GW_DEB/inventory-gw-build.tsv" "$GW_DEB/gw-cross.txt" "$OUT/"
+  note "the gw VM installs the cross-built sekimore-gw ($_from on amd64), sha256 $GW_DEB_SHA256"
+fi
 
 # --- the disks and the provisioning boots -----------------------------------------------------------
 CPUS=$(( $(nproc) / 2 )); [ "$CPUS" -lt 1 ] && CPUS=1
@@ -151,6 +173,7 @@ start_image() {
     if [ "$1" = gw ]; then
       push_file "$_s" "$GW_YML" $_dir/gateway.yml 0644
       push_file "$_s" "$PIN_ENV" $_dir/pin.env 0644
+      [ -z "$GW_DEB" ] || push_file "$_s" "$GW_DEB/sekimore-gw.deb" $_dir/sekimore-gw.deb 0644
       push_file "$_s" "$REPO/image/gw/boot.sh" $_dir/boot.sh 0755
     fi
     if [ "$1" = zone ]; then push_sync "$_s"; fi

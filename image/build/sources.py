@@ -28,6 +28,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import urllib.error
 import urllib.request
@@ -307,11 +308,18 @@ def main(argv):
     gw_name = "sekimore-gw-%s.tar.gz" % p["commit"]
     with open(os.path.join(out, "sekimore-gw", gw_name), "wb") as f:
         f.write(b)
+    # the arm64 package, cross-built (gw-cross.sh): what built it
+    cross = os.path.join(os.path.dirname(os.path.abspath(tsv)), "gw-cross.txt")
+    if os.path.exists(cross):
+        shutil.copyfile(cross, os.path.join(out, "sekimore-gw", "gw-cross.txt"))
     with open(os.path.join(out, "SOURCES.md"), "w") as f:
         f.write("# Corresponding source\n\n")
         f.write("The source of every package in licences.tsv, as the images were built.\n\n")
         f.write("- `debian/<source>/`: the Debian source package of each version (`dpkg-source -x <file>.dsc`).\n")
-        f.write("- `sekimore-gw/%s`: sekimore-gw at %s, built into a package in the gw VM.\n" % (gw_name, p["commit"]))
+        if os.path.exists(cross):
+            f.write("- `sekimore-gw/%s`: sekimore-gw at %s, cross-built into an arm64 package on amd64 (image/build/gw-cross.sh: `sekimore-gw/gw-cross.txt` names the toolchain; its packages are the `gw-build` rows of licences.tsv), installed in the gw VM.\n" % (gw_name, p["commit"]))
+        else:
+            f.write("- `sekimore-gw/%s`: sekimore-gw at %s, built into a package in the gw VM.\n" % (gw_name, p["commit"]))
         f.write("- `sekimore-vm.tar.gz`: sekimore-vm at the commit the images were made from: the image scripts, the guest agent, sekivm-cable, and `image/zone/layer.sh`, which is what was done to the programs of the app layer (a new loader and library path, written by patchelf).\n")
         f.write("- Docker Compose and buildx (Apache-2.0): the tags named in licences.tsv, at github.com/docker/compose and github.com/docker/buildx.\n")
         f.write("- `go-modules/`: the Go modules those two programs are built from (`go version -m`), as proxy.golang.org serves them; `go-licences/<module>@<version>/`: each module's licence files.\n")
