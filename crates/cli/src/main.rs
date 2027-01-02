@@ -35,9 +35,11 @@
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
 //! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>
-//!                  [--trusted-id <version>]] [--all]
+//!                  [--trusted-id <version>]] [--all] [--json]
 //!                                  what the project's rules (and trusted.Dockerfile beside them)
-//!                                  would change; put in force after a yes
+//!                                  would change; put in force after a yes. --json without --id:
+//!                                  what a terminal shows, as one JSON object, changing nothing;
+//!                                  with --id: the result as one JSON object
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm approve --history <project>     what each approved version opened and closed
 //! sekimore-vm login <name> [--host <forge>] [--json]    sign in to a forge, for the secret of that name
@@ -91,7 +93,7 @@ const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm suspend [<zone>] [-v] [--json]
        sekimore-vm up|down <name> [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version> [--trusted-id <version>]] [--all]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version> [--trusted-id <version>]] [--all] [--json]
        sekimore-vm approve [<project>] --withdraw
        sekimore-vm approve --history <project>
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
