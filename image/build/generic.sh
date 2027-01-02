@@ -34,6 +34,7 @@ fi
 src=$r/etc/apt/sources.list.d/debian.sources
 if [ -f "$src.sekivm-own" ]; then
   mv "$src.sekivm-own" "$src"
+  [ ! -f "$r/etc/apt/sources.list.sekivm-own" ] || mv "$r/etc/apt/sources.list.sekivm-own" "$r/etc/apt/sources.list"
   rm -f "${r:?}/etc/apt/apt.conf.d/90sekivm-snapshot"
   find "$r/var/lib/apt/lists" -maxdepth 1 -type f -delete
 fi
