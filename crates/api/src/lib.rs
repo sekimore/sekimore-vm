@@ -77,6 +77,9 @@ pub fn suspend_of(path: &str) -> Option<&str> {
 pub const PATH_FOLDERS: &str = "/v1/folders";
 pub const PATH_FOLDER_ANSWER: &str = "/v1/folders/answer";
 pub const PATH_RESTART_GW: &str = "/v1/vms/gw/restart";
+/// Starts the gw VM alone, when it does not run: no zone VM starts. Not under `/v1/vms/`, where a
+/// daemon of before would take `gw` for the name of a zone VM.
+pub const PATH_UP_GW: &str = "/v1/gw/up";
 pub const PATH_GATEWAY: &str = "/v1/vms/gw/gateway";
 pub const PATH_GATEWAY_KEYS: &str = "/v1/vms/gw/gateway/keys";
 pub const PATH_BUNDLES: &str = "/v1/zones/bundles";

@@ -3,6 +3,10 @@
 //! ```text
 //! sekimore-vm up [-v] [--fresh]    start the daemon if needed, boot the gw VM and the zone VM; a
 //!                                  suspended zone VM is restored (--fresh: booted from its disk)
+//! sekimore-vm up --gateway [-v] [--json]
+//!                                  start the daemon if needed and the gw VM alone, no zone VM; the
+//!                                  approved rules in force again. Its disk has to be there. Plain
+//!                                  up starts the default zone VM beside it; macOS
 //! sekimore-vm up <name> [--json]   start a named zone VM beside the others (and the gw VM with the
 //!                                  first); macOS
 //! sekimore-vm down <name> [--json] stop it (and the gw VM with the last zone VM)
@@ -84,6 +88,7 @@ mod credentials;
 mod enter;
 mod fetch;
 mod folders;
+mod gateway_only;
 mod login;
 mod login_json;
 mod proxy;
@@ -94,6 +99,7 @@ mod vms;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm up --fresh [-v] [--json]
+       sekimore-vm up --gateway [-v] [--json]
        sekimore-vm suspend [<zone>] [-v] [--json]
        sekimore-vm up|down <name> [--json]
        sekimore-vm restart gw [-v] [--json]
@@ -189,6 +195,9 @@ fn main() -> ExitCode {
             Some(p) => approve::main(&p, &args[1..]),
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
         };
+    }
+    if cmd == "up" && args.iter().any(|a| a == "--gateway") {
+        return gateway_only::main(&args[1..]);
     }
     let mut rest = &args[1..];
     let mut zone = DEFAULT_VM;

@@ -100,6 +100,10 @@ pub trait Api: Send + Sync {
     fn suspend(&self, vm: &str) -> Result<Status, ApiError> {
         Err(ApiError::Failed(format!("suspend {vm}: not supported")))
     }
+    /// Starts the gw VM alone when it does not run, no zone VM ([`named`]).
+    fn up_gw(&self) -> Result<Status, ApiError> {
+        Err(ApiError::Failed("up gw: not supported".into()))
+    }
     /// Powers `vm` off when it runs and boots it again. The other VM and the relays keep
     /// running, so it needs them up.
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {
@@ -1090,6 +1094,7 @@ impl<H: Host> Service<H> {
             }
         }
         g.verified = None;
+        g.named.alone = false;
         g.sizes = None;
         g.notes.clear();
         g.resumed = None;
@@ -1638,6 +1643,11 @@ impl<H: Host> Api for Service<H> {
             not_ready: self.wait_wires(wait),
             ..self.status()
         }
+    }
+
+    fn up_gw(&self) -> Result<Status, ApiError> {
+        self.up_gateway()?;
+        Ok(self.status())
     }
 
     fn restart(&self, vm: &str) -> Result<Status, ApiError> {

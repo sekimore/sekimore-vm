@@ -777,3 +777,86 @@ fn plain_up_beside_named_ones_whose_restore_fails_boots_the_default_one_from_its
     assert!(!crate::saves::restoring(&paths, "zone").exists());
     svc.down().unwrap();
 }
+
+#[test]
+fn the_gw_vm_starts_alone_then_plain_up_starts_the_default_one_beside_it() {
+    let h = home(|_| {});
+    let st = h.svc.up_gw().unwrap();
+    assert_eq!(
+        states(&st),
+        [
+            ("gw".to_string(), VmState::Running),
+            ("zone".to_string(), VmState::Stopped)
+        ]
+    );
+    let c = h.f.calls();
+    assert!(c.iter().any(|x| x == "start gw"), "{c:?}");
+    // no zone VM, not even its wires
+    assert!(
+        !c.iter()
+            .any(|x| x == "start zone" || x.starts_with("relay")),
+        "{c:?}"
+    );
+    // again: nothing more
+    let n = h.f.calls().len();
+    h.svc.up_gw().unwrap();
+    assert!(
+        !h.since(n).iter().any(|x| x.starts_with("start")),
+        "{:?}",
+        h.since(n)
+    );
+    let gw = h.f.proc("gw");
+    let st = h.svc.up().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    assert!(st.wires.iter().all(|w| w.linked()), "{:?}", st.wires);
+    assert!(
+        gw.lock().unwrap().exited.is_none(),
+        "the gw VM was not restarted"
+    );
+    assert_eq!(h.f.calls().iter().filter(|x| *x == "start gw").count(), 1);
+    // with both running it is left as it is
+    let n = h.f.calls().len();
+    let st = h.svc.up_gw().unwrap();
+    assert!(all(&st, VmState::Running), "{:?}", states(&st));
+    assert!(!h.since(n).iter().any(|x| x.starts_with("start")));
+    h.svc.down().unwrap();
+    assert!(!h.gw_alive());
+    assert!(h.f.proc("zone").lock().unwrap().exited.is_some());
+}
+
+#[test]
+fn down_stops_the_gw_vm_that_runs_alone() {
+    let h = home(|_| {});
+    h.svc.up_gw().unwrap();
+    let st = h.svc.down().unwrap();
+    assert!(all(&st, VmState::Stopped), "{:?}", states(&st));
+    assert!(!h.gw_alive());
+    assert!(h.svc.exit_requested());
+}
+
+#[test]
+fn the_gw_vm_alone_is_refused_where_named_ones_do_not_start_and_a_failed_start_says_why() {
+    let h = home(|w| w.named.on = false);
+    let e = h.svc.up_gw().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Bad(m) if m.contains("macOS only")),
+        "{e:?}"
+    );
+    assert!(h.f.calls().is_empty(), "{:?}", h.f.calls());
+
+    let h = home(|w| w.verify_error = Some("not the pinned build".into()));
+    let e = h.svc.up_gw().unwrap_err();
+    assert!(
+        matches!(&e, ApiError::Failed(m) if m.contains("pinned")),
+        "{e:?}"
+    );
+    assert!(!h.f.calls().iter().any(|x| x.starts_with("start")));
+    let st = h.svc.status();
+    assert_eq!(st.vms[0].state, VmState::Failed);
+    assert!(st.vms[0]
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("pinned")));
+    // a plain up is not taken for one beside it
+    assert!(!h.svc.named_beside());
+}

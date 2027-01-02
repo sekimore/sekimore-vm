@@ -27,6 +27,7 @@ Work in progress.
 
 ```
 sekimore-vm up        # start the daemon if needed, boot the gw VM and the zone VM, link wires a and b
+sekimore-vm up --gateway    # macOS: the gw VM alone, no zone VM: approve before any project code runs; up starts the rest
 sekimore-vm status    # one line per VM and per wire (-v for details, --json)
 sekimore-vm down      # power off, stop the relays, remove the sockets; disks stay
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
@@ -466,6 +467,25 @@ sekimore-vm config 'forges."github.com".scopes' '["repo", "project", "security_e
 - GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token that was never used,
   or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
   same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
+
+To look at a project's rules and approve them before any of its code runs, start the gw VM alone
+(macOS for now):
+
+```
+sekimore-vm up --gateway --json
+sekimore-vm approve shop --file ~/src/shop/.sekimore/config.yml --json    # the look, changes nothing
+sekimore-vm approve shop --file ~/src/shop/.sekimore/config.yml --id <version> --json
+sekimore-vm up    # the zone VM beside it; the gw VM keeps running
+```
+
+- `up --gateway` starts the daemon if needed and the gw VM, and puts the approved rules in force again,
+  as every start of the gw VM does. No zone VM starts, no image is fetched: without the gw VM's disk it
+  stops and says `sekimore-vm fetch` (`fetch --json` for a program). One that runs is left as it is,
+  and so is what runs beside it.
+- `--json` prints the object of `status --json`. Exit codes: 0 when the gw VM runs and the approved
+  rules are in force; 1 with `sekimore-vm: up: ...` on stderr; 2 for a usage error (`--fresh`, a name).
+- While no zone VM runs, the containers get the gateway's files at the next `up`. `credentials set`
+  works once rules that name the credential are approved. `down` stops everything.
 
 For a program without a terminal, `login <name> --json` and `logout <name> --json` write one JSON object
 on a line for each step to stdout, and nothing else. An error is a line too. The app and the scopes come

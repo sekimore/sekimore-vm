@@ -1688,6 +1688,17 @@ pub fn files(paths: &Paths, rules: Result<Option<String>, String>) -> Result<(),
 }
 
 fn bring(paths: &Paths, approved: bool) -> Result<(), String> {
+    // with the gw VM alone (`up --gateway`) no container runs: each up brings them after the rules
+    let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30));
+    if let Ok(Some(st)) = &st {
+        if !st
+            .vms
+            .iter()
+            .any(|v| v.name == "zone" && v.state == VmState::Running)
+        {
+            return Ok(());
+        }
+    }
     let not = |e: String| {
         let what = if approved {
             "not every container uses the gateway's files of now"

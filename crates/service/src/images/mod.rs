@@ -113,6 +113,8 @@ pub enum Need {
     Up,
     /// `up <name>`: the zone image that a named zone VM's disk is copied from
     Named,
+    /// `up --gateway`: the gw VM's disk
+    Gw,
 }
 
 /// Whether a disk that `need` wants is missing.
@@ -121,6 +123,7 @@ pub fn missing(paths: &Paths, need: Need) -> bool {
     let want = match need {
         Need::Up => vec![gw, zone],
         Need::Named => vec![image],
+        Need::Gw => vec![gw],
     };
     want.iter().any(|p| !p.dir.join("disk.raw").is_file())
 }

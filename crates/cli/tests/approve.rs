@@ -221,6 +221,13 @@ impl World {
                 }
                 json!({"daemon": daemon, "vms": [gw, zone], "wires": []})
             }
+            // the gw VM alone: no zone VM starts
+            "/v1/gw/up" => {
+                self.order.push("gw up");
+                self.gw_stopped = false;
+                self.zone_stopped = true;
+                self.daemon("/v1/status", body)
+            }
             "/v1/ready" | "/v1/wires" => {
                 // the rules do not wait for a container
                 self.applied_at_ready = self.applied.len();
@@ -494,6 +501,17 @@ impl Host {
             c.wait().unwrap().code().unwrap(),
             String::from_utf8_lossy(&screen).replace("\r\n", "\n"),
         )
+    }
+
+    /// The gw VM's disk, as a fetch or a build leaves it.
+    fn gw_disk(&self) -> PathBuf {
+        let home = self.dir.clone();
+        let paths = sekimore_vm_service::config::Paths::from_lookup(|k| match k {
+            "SEKIMORE_VM_HOME" => Some(home.clone()),
+            k => std::env::var_os(k).map(Into::into),
+        })
+        .unwrap();
+        paths.disk("gw")
     }
 
     fn applied(&self) -> usize {
@@ -3335,4 +3353,146 @@ fn approve_json_at_a_terminal_asks_nothing_and_changes_nothing() {
     assert_eq!(v["version"], sha256(CONFIG));
     assert_eq!(h.applied(), 0);
     assert!(!h.dir.join("approvals/current.json").exists());
+}
+
+/// `up --gateway`: the rules are looked at and approved with the gw VM alone, before any zone VM
+/// runs; what the person sees and what the gateway gets are as with both running.
+#[test]
+fn with_the_gw_vm_alone_rules_are_looked_at_and_approved_before_any_zone_vm_runs() {
+    let h = Host::new("gwalone");
+    let disk = h.gw_disk();
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(&disk, b"").unwrap();
+    let models =
+        "model_credentials: {anthropic: {to: [api.anthropic.com], as: 'header:X-Api-Key'}}\n";
+    let open = CONFIG.replace("- pypi.org", "- pypi.org\n  - api.anthropic.com");
+    std::fs::write(h.file(), format!("{open}{models}")).unwrap();
+    let (code, out, err) = h.run(&["up", "--gateway", "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let st: Value = serde_json::from_str(&out).unwrap();
+    let vms: Vec<(&str, &str)> = st["vms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (v["name"].as_str().unwrap(), v["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(vms, [("gw", "running"), ("zone", "stopped")]);
+    assert_eq!(st["rules"]["zones"][0]["in_force"], false, "{out}");
+    {
+        let w = h.world.lock().unwrap();
+        // and the gateway told of the way out, as after every start of the gw VM
+        assert_eq!(w.order, ["gw up", "proxy"]);
+        // nothing approved, no container: nothing brought
+        assert!(w.brought.is_empty() && w.applied.is_empty());
+    }
+
+    // the look, as a client without a terminal has it
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &h.file(), "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let look: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(look["now"], "sandbox closed, trusted closed");
+    let command = look["command"].as_str().unwrap();
+    let id = look["version"].as_str().unwrap().to_string();
+    assert!(command.ends_with(&format!(" --id {id}")), "{command}");
+    assert!(h.world.lock().unwrap().applied.is_empty());
+    // --trusted-id alone is still no approval
+    let (code, _, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &h.file(),
+        "--trusted-id",
+        &id,
+        "--json",
+    ]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--trusted-id goes with --id"), "{err}");
+
+    let (code, out, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &h.file(),
+        "--id",
+        &id,
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    let done: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(done["approved"], id.as_str());
+    assert_eq!(done["in_force"], true, "{out}{err}");
+    assert!(done["error"].is_null(), "{out}");
+    {
+        let w = h.world.lock().unwrap();
+        assert_eq!(w.applied.len(), 2);
+        // the containers get the gateway's files at the next up
+        assert!(w.brought.is_empty(), "{:?}", w.brought);
+        // what credentials set takes
+        assert_eq!(w.models["credentials"][0]["name"], "anthropic");
+    }
+
+    // again: the approved version in force again, nothing else starts
+    let (code, _, err) = h.run(&["up", "--gateway"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(h.applied(), 4);
+    assert!(h.world.lock().unwrap().brought.is_empty());
+
+    // plain up: the zone VM, its containers with the gateway's files
+    h.world.lock().unwrap().zone_stopped = false;
+    let (code, out, err) = h.run(&["up"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let w = h.world.lock().unwrap();
+    assert_eq!(w.order.iter().filter(|o| **o == "gw up").count(), 2);
+    assert_eq!(w.brought.last(), Some(&(true, 6)));
+}
+
+#[test]
+fn up_gateway_refuses_what_it_cannot_do_and_says_why() {
+    let h = Host::new("gwrefuse");
+    for args in [
+        &["up", "--gateway", "--fresh"][..],
+        &["up", "--gateway", "shop"],
+        &["up", "shop", "--gateway"],
+        &["up", "--gateway", "--x"],
+    ] {
+        let (code, out, err) = h.run(args);
+        assert_eq!(code, 2, "{args:?}: {out}{err}");
+        assert_eq!(out, "", "{args:?}");
+        assert!(err.starts_with("usage: "), "{args:?}: {err}");
+    }
+    // with a pin for this computer the disk has to be there: fetch places it, this does not, and
+    // nothing is asked of a registry
+    let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let file = |title: &str, n: char| {
+        let sha = n.to_string().repeat(64);
+        json!({"title": title, "media_type": "application/octet-stream", "blob": format!("sha256:{sha}"),
+            "size": 1, "sha256": sha, "raw_size": 1, "data_size": 1})
+    };
+    let pin = json!({"registry": "127.0.0.1:9", "repository": "x/vm-images", "version": "0.0.1",
+        "made_from": "0000000", "targets": [{"target": target, "tag": "0.0.1", "manifest":
+        format!("sha256:{}", "0".repeat(64)),
+        "files": [file("gw/disk.raw", '1'), file("zone/disk.raw", '2')]}]});
+    std::fs::write(h.dir.join("pin.json"), pin.to_string()).unwrap();
+    let o = h
+        .command(&["up", "--gateway", "--json"])
+        .env("SEKIMORE_VM_IMAGES_PIN", h.dir.join("pin.json"))
+        .output()
+        .unwrap();
+    assert_eq!((o.status.code(), o.stdout.as_slice()), (Some(1), &b""[..]));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "sekimore-vm: up: the gw VM's disk is missing: sekimore-vm fetch places it\n"
+    );
+    assert!(h.world.lock().unwrap().order.is_empty());
+    let disk = h.gw_disk();
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    std::fs::write(&disk, b"").unwrap();
+    // a daemon of before has no such route
+    h.world.lock().unwrap().no_route = Some("/v1/gw/up");
+    let (code, out, err) = h.run(&["up", "--gateway", "--json"]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "sekimore-vm: up: the daemon is an older one: sekimore-vm down, then up --gateway, brings the new daemon\n"
+    );
 }
