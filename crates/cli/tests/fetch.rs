@@ -354,7 +354,7 @@ fn a_stopped_fetch_goes_on_from_where_it_was_and_check_tells_the_states() {
         let some = std::fs::read_dir(&partial)
             .map(|rd| {
                 rd.flatten()
-                    .any(|e| e.metadata().is_ok_and(|m| m.len() > 0))
+                    .any(|e| std::fs::metadata(e.path()).is_ok_and(|m| m.len() > 0))
             })
             .unwrap_or(false);
         if some {
@@ -419,4 +419,23 @@ fn fetch_check_takes_no_other_words() {
         assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
         assert!(err.starts_with("usage: sekimore-vm fetch"), "{err}");
     }
+}
+
+#[test]
+fn a_lock_held_for_a_moment_as_check_does_is_waited_for() {
+    let i = mock::images();
+    let s = i.serve(mock::Opts::default());
+    let h = Home::new(&i.pin(&s.url, &target()));
+    let dir = h.d.join("u/state/images");
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = std::fs::File::create(dir.join("lock")).unwrap();
+    f.lock_shared().unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        f.unlock().unwrap();
+    });
+    let (code, out, err) = h.cli(&["fetch", "--json"]);
+    t.join().unwrap();
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert_eq!(lines(&out).last().unwrap()["placed"], 3, "{out}");
 }

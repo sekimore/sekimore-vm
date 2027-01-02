@@ -7,7 +7,7 @@
 //! - `{"event":"start","version","target","total","have"}` first: the bytes of all blobs, and
 //!   those there already (checked in the cache, or the start of a partial blob).
 //! - `{"event":"progress","title","bytes","total"}`: the bytes of all blobs so far, at most four
-//!   times a second and at the end of each blob. It can fall back when a server sends a blob
+//!   times a second and at the end of each blob (the last has `bytes == total`). It can fall back when a server sends a blob
 //!   from its start again.
 //! - `{"event":"placing","dir"}`: before a VM's files are decompressed into that folder.
 //! - last: `{"event":"done","version","target","placed"}` (exit 0),
@@ -85,7 +85,7 @@ pub fn main(paths: &Paths, args: &[String]) -> ExitCode {
         return check_main(paths, json);
     }
     if json {
-        return json_main(paths);
+        return json_main(paths, verbose);
     }
     match run(paths, verbose) {
         Ok(Some(d)) => {
@@ -177,10 +177,10 @@ enum Line<'a> {
     },
 }
 
-fn json_main(paths: &Paths) -> ExitCode {
+fn json_main(paths: &Paths, verbose: bool) -> ExitCode {
     let mut out = Out::default();
     let mut total = 0;
-    let mut last: Option<Instant> = None;
+    let mut last: Option<(Instant, u64)> = None;
     let mut on = |e: Event| match e {
         Event::Start {
             version,
@@ -197,11 +197,12 @@ fn json_main(paths: &Paths) -> ExitCode {
             });
         }
         Event::Progress(t, n, size, bytes) => {
-            // the end of a blob always, else at most every EVERY
-            if n < size && last.is_some_and(|l| l.elapsed() < EVERY) {
+            // the end of a blob always, else at most every EVERY; never the same twice
+            let early = last.is_some_and(|(at, _)| at.elapsed() < EVERY);
+            if last.is_some_and(|(_, b)| b == bytes) || (n < size && early) {
                 return;
             }
-            last = Some(Instant::now());
+            last = Some((Instant::now(), bytes));
             out.line(&Line::Progress {
                 title: &safe(t),
                 bytes,
@@ -213,7 +214,8 @@ fn json_main(paths: &Paths) -> ExitCode {
         }),
         Event::Blob(..) | Event::Placed(_) | Event::Kept(_) => {}
     };
-    let r = images::run(paths, false, &mut on);
+    // with -v, what the registry client says goes to stderr
+    let r = images::run(paths, verbose, &mut on);
     match r {
         Ok(Some(d)) => {
             out.line(&Line::Done {

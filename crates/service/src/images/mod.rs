@@ -300,6 +300,8 @@ fn fetch(
             let mut tick = |n| on(Event::Progress(&f.title, n, f.size, base + n));
             c.blob(f, &part, &mut tick)?;
             got += f.size;
+            // a partial blob that was whole already had no tick
+            on(Event::Progress(&f.title, f.size, f.size, got));
             let to = dir.join(&f.title);
             if let Some(up) = to.parent() {
                 fs::create_dir_all(up).map_err(at(up))?;
@@ -598,7 +600,8 @@ fn busy(paths: &Paths) -> Result<bool, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("{}: {e}", p.display())),
     };
-    match f.try_lock() {
+    // shared: two checks at once do not see each other
+    match f.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(fs::TryLockError::WouldBlock) => Ok(true),
         Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", p.display())),
