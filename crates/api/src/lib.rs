@@ -426,9 +426,10 @@ pub struct CredentialStatus {
     /// A program that gives a value it keeps for one provider checks these first
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
-    /// Of `header`: its name, in lower case
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header: Option<String>,
+    /// Of `header`: the header's names in the approved rules, in lower case and sorted; more than
+    /// one when its zones send it under different names
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<String>,
     /// Why a zone gets nothing with it now, and what to do
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,

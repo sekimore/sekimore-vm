@@ -505,7 +505,7 @@ impl Credentials {
                 expires_unix: None,
                 variables: vec![],
                 hosts: vec![],
-                header: None,
+                headers: vec![],
                 why: None,
             });
         if !failed.is_empty() {
@@ -534,6 +534,9 @@ impl Credentials {
                 r.hosts.extend(a.hosts.iter().cloned());
                 r.hosts.sort();
                 r.hosts.dedup();
+                r.headers.extend(a.header.iter().cloned());
+                r.headers.sort();
+                r.headers.dedup();
                 continue;
             }
             let held = g.held.get(&a.name);
@@ -558,7 +561,7 @@ impl Credentials {
                     h.dedup();
                     h
                 },
-                header: a.header.clone(),
+                headers: a.header.iter().cloned().collect(),
                 why,
             });
         }
@@ -573,7 +576,7 @@ impl Credentials {
                     expires_unix: h.expires(),
                     variables: vec![],
                     hosts: vec![],
-                    header: None,
+                    headers: vec![],
                     why: None,
                 });
             }
