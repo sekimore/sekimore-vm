@@ -3,12 +3,20 @@
 //! ```text
 //! sekimore-vm up [-v] [--fresh]    start the daemon if needed, boot the gw VM and the zone VM; a
 //!                                  suspended zone VM is restored (--fresh: booted from its disk)
+//! sekimore-vm up --gateway [-v] [--json]
+//!                                  start the daemon if needed and the gw VM alone, no zone VM; the
+//!                                  approved rules in force again. Its disk has to be there. Plain
+//!                                  up starts the default zone VM beside it; macOS
 //! sekimore-vm up <name> [--json]   start a named zone VM beside the others (and the gw VM with the
 //!                                  first); macOS
 //! sekimore-vm down <name> [--json] stop it (and the gw VM with the last zone VM)
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
-//! sekimore-vm fetch [-v]           the pinned gw and zone VM images, from the registry, placed
-//!                                  where a disk is missing; up does it first when one is
+//! sekimore-vm fetch [-v] [--json]  the pinned gw and zone VM images, from the registry, placed
+//!                                  where a disk is missing; up does it first when one is.
+//!                                  --json: one JSON object on a line for each step, for a client
+//!                                  without a terminal
+//! sekimore-vm fetch --check [--json]
+//!                                  ready, missing, busy or none, and the bytes there; no network
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
 //! sekimore-vm suspend [<zone>] [-v] [--json]
 //!                                  save the zone VM's state to the disk; the gw VM powers off,
@@ -35,9 +43,11 @@
 //!                                  the SSH configuration for editors, for ~/.ssh/config to include
 //! sekimore-vm ssh-proxy <zone>     ssh's connection to a container; ssh runs it
 //! sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version>
-//!                  [--trusted-id <version>]] [--all]
+//!                  [--trusted-id <version>]] [--all] [--json]
 //!                                  what the project's rules (and trusted.Dockerfile beside them)
-//!                                  would change; put in force after a yes
+//!                                  would change; put in force after a yes. --json without --id:
+//!                                  what a terminal shows, as one JSON object, changing nothing;
+//!                                  with --id: the result as one JSON object
 //! sekimore-vm approve [<project>] --withdraw   close the zones again
 //! sekimore-vm approve --history <project>     what each approved version opened and closed
 //! sekimore-vm login <name> [--host <forge>] [--json]    sign in to a forge, for the secret of that name
@@ -78,6 +88,7 @@ mod credentials;
 mod enter;
 mod fetch;
 mod folders;
+mod gateway_only;
 mod login;
 mod login_json;
 mod proxy;
@@ -88,10 +99,11 @@ mod vms;
 
 const USAGE: &str = "usage: sekimore-vm up|status|down [-v] [--json]
        sekimore-vm up --fresh [-v] [--json]
+       sekimore-vm up --gateway [-v] [--json]
        sekimore-vm suspend [<zone>] [-v] [--json]
        sekimore-vm up|down <name> [--json]
        sekimore-vm restart gw [-v] [--json]
-       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version> [--trusted-id <version>]] [--all]
+       sekimore-vm approve [<project>] [--file <.sekimore/config.yml>] [--id <version> [--trusted-id <version>]] [--all] [--json]
        sekimore-vm approve [<project>] --withdraw
        sekimore-vm approve --history <project>
        sekimore-vm gw-config [--allow <tenant>=<name>,...] [--allow-tcp <tenant>=<host>:<port>,...]
@@ -183,6 +195,9 @@ fn main() -> ExitCode {
             Some(p) => approve::main(&p, &args[1..]),
             None => fail(cmd, "no home folder: set SEKIMORE_VM_HOME"),
         };
+    }
+    if cmd == "up" && args.iter().any(|a| a == "--gateway") {
+        return gateway_only::main(&args[1..]);
     }
     let mut rest = &args[1..];
     let mut zone = DEFAULT_VM;

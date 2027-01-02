@@ -130,6 +130,8 @@ struct Args {
     /// Every rule for a forge by itself
     all: bool,
     history: bool,
+    /// For a client without a terminal: the look, or with `--id` the result, as one JSON object
+    json: bool,
 }
 
 fn parse(args: &[String]) -> Option<Args> {
@@ -143,11 +145,12 @@ fn parse(args: &[String]) -> Option<Args> {
             "--withdraw" => a.withdraw = true,
             "--all" => a.all = true,
             "--history" => a.history = true,
+            "--json" => a.json = true,
             p if !p.starts_with('-') && a.project.is_none() => a.project = Some(p.into()),
             _ => return None,
         }
     }
-    let alone = a.file.is_none() && a.id.is_none() && a.trusted_id.is_none() && !a.all;
+    let alone = a.file.is_none() && a.id.is_none() && a.trusted_id.is_none() && !a.all && !a.json;
     let ok = match (a.withdraw, a.history) {
         (true, true) => false,
         (true, false) => alone,
@@ -265,25 +268,24 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     };
 
     let zs = zones();
-    println!("project {project}  {}", shown(&file));
-    println!(
-        "zones   {}",
-        zs.iter()
-            .map(|z| z.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    println!("version {}", short(&version));
     let (now, in_force) = now_line(&gw, &store, &zs, current.as_ref())?;
-    println!("now     {now}");
-    if let Some(c) = current.as_ref().filter(|c| c.project != project) {
-        println!("        the rules of {} go", c.project);
+    let head = Head {
+        project: project.clone(),
+        file: shown(&file),
+        zones: zs.iter().map(|z| z.name.clone()).collect(),
+        version: version.clone(),
+        trusted_id: df_version.clone(),
+        now,
+        others_go: current
+            .as_ref()
+            .filter(|c| c.project != project)
+            .map(|c| c.project.clone()),
+        damaged,
+        settings: settings.describe(),
+    };
+    if !a.json {
+        print!("{}", head.text());
     }
-    if let Some(e) = damaged {
-        println!("        all of the file counts as new: {e}");
-    }
-    println!("{}", settings.describe());
-    println!();
     let (mut r, others) = look_at(approved)?;
     // what is approved but closed opens as well: then all of it is shown, not the difference
     let mut again = None;
@@ -300,44 +302,54 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
         });
         r = look_at(basis)?.0;
     }
-    print!("{}", r.text);
-    if r.together {
-        println!("each rule for a forge by itself: --all");
-    }
-    println!();
     // against what trusted may be built from now: of whichever project is approved
     let df_before = current
         .as_ref()
         .and_then(|c| c.trusted_dockerfile.as_deref());
     let trusted = TrustedImage::of(df_before, df_version.as_deref());
-    if let Some(t) = show_dockerfile(&store, same, &df_path, df.as_deref()) {
-        print!("{t}");
-        println!();
-    }
     // last, directly before the question: what a long list above may have scrolled away. What
     // `status --json` gives as the waiting version's warnings; those of the count are in it
     let gone = same.map_or(Vec::new(), |c| limits_gone(c, &settings));
     let said = r.warnings(&gone, settings.proxy, trusted);
-    let line = |kind| said.iter().filter(move |w| w.kind == kind);
-    line(warning::LIMITS_GONE).for_each(|w| println!("{}", w.text));
-    if let Some(l) = again {
-        println!("{l}");
-    }
-    println!("{}", r.count);
-    line(warning::PROXY_WILDCARD).for_each(|w| println!("{}", w.text));
-    line(warning::TRUSTED_IMAGE).for_each(|w| println!("{}", w.text));
     // the command again as it was given, for a caller without a terminal
-    let mut again = format!("sekimore-vm approve {project}");
+    let mut command = format!("sekimore-vm approve {project}");
     if a.file.is_some() {
         let f = shown(&file);
         let q = if f.contains(' ') { "\"" } else { "" };
-        let _ = write!(again, " --file {q}{f}{q}");
+        let _ = write!(command, " --file {q}{f}{q}");
     }
+    let _ = write!(command, " --id {version}");
+    if let Some(d) = &df_version {
+        let _ = write!(command, " --trusted-id {d}");
+    }
+    let body = Body {
+        lines: r.text.lines().map(str::to_string).collect(),
+        together: r.together,
+        again,
+        count: r.count.clone(),
+        warnings: said.into_iter().map(Into::into).collect(),
+        dockerfile: show_dockerfile(&store, same, &df_path, df.as_deref()).map(|t| TrustedFile {
+            path: shown(&df_path),
+            lines: t.lines().map(str::to_string).collect(),
+        }),
+        command,
+    };
     let asked = Asked {
         id: a.id.as_deref(),
         trusted_id: a.trusted_id.as_deref(),
     };
-    if !agreed(asked, &version, df_version.as_deref(), &again)? {
+    if a.json && asked.id.is_none() {
+        // the look alone, changing nothing: `--id` stays the only way without a terminal
+        if asked.trusted_id.is_some() {
+            return Err("--trusted-id goes with --id".into());
+        }
+        json_line(&Look { head, body });
+        return Ok(true);
+    }
+    if !a.json {
+        print!("{}", body.text());
+    }
+    if !agreed(asked, &version, df_version.as_deref(), &body.command)? {
         return Ok(false);
     }
 
@@ -364,30 +376,190 @@ fn approve(paths: &Paths, a: &Args) -> Result<bool, String> {
     let named = name_secrets(paths, &approval, &req.bytes);
     let applied = way_out(&gw, &zs, &key, settings.proxy)
         .and_then(|()| apply(&gw, &zs, &key, &approval, &req.bytes, &settings.document));
-    applied.map_err(|e| {
-        format!(
-            "approved {}, but not in force (up tries again): {e}",
-            short(&version)
-        )
-    })?;
-    let named = named.map_err(|e| {
-        format!(
-            "approved {} and in force, but without its secrets: {e}",
-            short(&version)
-        )
-    });
-    print!("{}", render(&look(paths, None), false));
-    // in force, whatever comes of these
-    let files = both(named, bring(paths, true));
-    let back = match back {
-        true => trusted_back(paths).map(|said| println!("{said}")),
-        false => Ok(()),
+    // with --json, stdout has the result alone: what a person reads goes to stderr
+    let say = |t: &str| match a.json {
+        true => eprint!("{t}"),
+        false => print!("{t}"),
     };
-    if approval.trusted_dockerfile.is_some() && trusted.is_some() {
-        println!("build trusted from it: sekimore-vm build trusted");
+    let in_force = applied.is_ok();
+    let done = applied
+        .map_err(|e| {
+            format!(
+                "approved {}, but not in force (up tries again): {e}",
+                short(&version)
+            )
+        })
+        .and_then(|()| {
+            let named = named.map_err(|e| {
+                format!(
+                    "approved {} and in force, but without its secrets: {e}",
+                    short(&version)
+                )
+            });
+            say(&render(&look(paths, None), false));
+            // in force, whatever comes of these
+            let files = both(named, bring(paths, true));
+            let back = match back {
+                true => trusted_back(paths).map(|said| say(&format!("{said}\n"))),
+                false => Ok(()),
+            };
+            if approval.trusted_dockerfile.is_some() && trusted.is_some() {
+                say("build trusted from it: sekimore-vm build trusted\n");
+            }
+            say(&format!(
+                "withdraw it: sekimore-vm approve {project} --withdraw\n"
+            ));
+            both(files, back)
+        });
+    if a.json {
+        json_line(&Approved {
+            approved: &version,
+            in_force,
+            error: done.as_ref().err().map(String::as_str),
+        });
     }
-    println!("withdraw it: sekimore-vm approve {project} --withdraw");
-    both(files, back).map(|()| true)
+    done.map(|()| true)
+}
+
+/// What `approve --json` prints of the file before anything is approved: what the terminal
+/// shows before its question, made from the same values ([`Head::text`], [`Body::text`]).
+#[derive(Serialize)]
+struct Look {
+    #[serde(flatten)]
+    head: Head,
+    #[serde(flatten)]
+    body: Body,
+}
+
+/// What comes before the review.
+#[derive(Serialize)]
+struct Head {
+    project: String,
+    file: String,
+    zones: Vec<String>,
+    /// All 64 digits; the terminal shows the first 12
+    version: String,
+    /// The trusted Dockerfile's beside the file, all 64 digits
+    trusted_id: Option<String>,
+    now: String,
+    /// The other approved project whose rules go
+    others_go: Option<String>,
+    /// Why the approved copy is nothing to compare with
+    damaged: Option<String>,
+    settings: String,
+}
+
+impl Head {
+    fn text(&self) -> String {
+        let mut t = String::new();
+        let _ = writeln!(t, "project {}  {}", self.project, self.file);
+        let _ = writeln!(t, "zones   {}", self.zones.join(", "));
+        let _ = writeln!(t, "version {}", short(&self.version));
+        let _ = writeln!(t, "now     {}", self.now);
+        if let Some(p) = &self.others_go {
+            let _ = writeln!(t, "        the rules of {p} go");
+        }
+        if let Some(e) = &self.damaged {
+            let _ = writeln!(t, "        all of the file counts as new: {e}");
+        }
+        let _ = writeln!(t, "{}\n", self.settings);
+        t
+    }
+}
+
+/// The review and what stands before the question.
+#[derive(Serialize)]
+struct Body {
+    /// The review's lines: all of the file when nothing of the project is approved or in force,
+    /// else what changes against that
+    lines: Vec<String>,
+    together: bool,
+    again: Option<String>,
+    count: String,
+    /// As `status --json` has them for a waiting version
+    warnings: Vec<Warned>,
+    dockerfile: Option<TrustedFile>,
+    /// What approves this version without a terminal
+    command: String,
+}
+
+impl Body {
+    fn text(&self) -> String {
+        let mut t = String::new();
+        self.lines.iter().for_each(|l| {
+            let _ = writeln!(t, "{l}");
+        });
+        if self.together {
+            let _ = writeln!(t, "each rule for a forge by itself: --all");
+        }
+        t.push('\n');
+        if let Some(d) = &self.dockerfile {
+            d.lines.iter().for_each(|l| {
+                let _ = writeln!(t, "{l}");
+            });
+            t.push('\n');
+        }
+        let mut kind = |k: &str| {
+            self.warnings.iter().filter(|w| w.kind == k).for_each(|w| {
+                let _ = writeln!(t, "{}", w.text);
+            })
+        };
+        kind(warning::LIMITS_GONE);
+        if let Some(l) = &self.again {
+            let _ = writeln!(t, "{l}");
+        }
+        let _ = writeln!(t, "{}", self.count);
+        let mut kind = |k: &str| {
+            self.warnings.iter().filter(|w| w.kind == k).for_each(|w| {
+                let _ = writeln!(t, "{}", w.text);
+            })
+        };
+        kind(warning::PROXY_WILDCARD);
+        kind(warning::TRUSTED_IMAGE);
+        t
+    }
+}
+
+/// A warning before the question; `lines` is there also when it is empty.
+#[derive(Serialize)]
+struct Warned {
+    kind: &'static str,
+    text: String,
+    lines: Vec<String>,
+}
+
+impl From<sekimore_vm_approve::review::Warning> for Warned {
+    fn from(w: sekimore_vm_approve::review::Warning) -> Warned {
+        Warned {
+            kind: w.kind,
+            text: w.text,
+            lines: w.lines,
+        }
+    }
+}
+
+/// Trusted's Dockerfile as the terminal shows it.
+#[derive(Serialize)]
+struct TrustedFile {
+    path: String,
+    lines: Vec<String>,
+}
+
+/// What `approve --id .. --json` prints once the approval is kept. An error before that is on
+/// stderr, and stdout has nothing.
+#[derive(Serialize)]
+struct Approved<'a> {
+    approved: &'a str,
+    in_force: bool,
+    error: Option<&'a str>,
+}
+
+/// One JSON object on a line on stdout.
+fn json_line(v: &impl Serialize) {
+    if let Ok(t) = serde_json::to_string(v) {
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{t}").and_then(|()| o.flush());
+    }
 }
 
 /// The versions given on the command line.
@@ -404,12 +576,8 @@ fn agreed(
     given: Asked,
     version: &str,
     dockerfile: Option<&str>,
-    again: &str,
+    command: &str,
 ) -> Result<bool, String> {
-    let ids = match dockerfile {
-        Some(d) => format!("--id {version} --trusted-id {d}"),
-        None => format!("--id {version}"),
-    };
     if let Some(g) = given.id {
         if g != version {
             return Err(format!(
@@ -434,12 +602,12 @@ fn agreed(
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(format!(
-            "not a terminal, nothing changed. To approve this version: {again} {ids}"
+            "not a terminal, nothing changed. To approve this version: {command}"
         ));
     }
     // an answer from before the question is not one
     sys::drop_typed().map_err(|e| {
-        format!("this terminal cannot be asked ({e}), nothing changed. To approve this version: {again} {ids}")
+        format!("this terminal cannot be asked ({e}), nothing changed. To approve this version: {command}")
     })?;
     print!("approve? [y/N] ");
     let _ = std::io::stdout().flush();
@@ -1520,6 +1688,17 @@ pub fn files(paths: &Paths, rules: Result<Option<String>, String>) -> Result<(),
 }
 
 fn bring(paths: &Paths, approved: bool) -> Result<(), String> {
+    // with the gw VM alone (`up --gateway`) no container runs: each up brings them after the rules
+    let st = crate::call(paths, "GET", PATH_STATUS, Duration::from_secs(30));
+    if let Ok(Some(st)) = &st {
+        if !st
+            .vms
+            .iter()
+            .any(|v| v.name == "zone" && v.state == VmState::Running)
+        {
+            return Ok(());
+        }
+    }
     let not = |e: String| {
         let what = if approved {
             "not every container uses the gateway's files of now"

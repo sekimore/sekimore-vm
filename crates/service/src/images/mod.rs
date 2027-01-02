@@ -36,10 +36,21 @@ const SPARE: u64 = 512 << 20;
 
 /// What a fetch tells as it goes.
 pub enum Event<'a> {
-    /// A blob being fetched: title, bytes so far, its size.
-    Progress(&'a str, u64, u64),
+    /// Before any blob is fetched: the pin's version, the target, the bytes of all blobs, and
+    /// those already there (checked in the cache, or the start of a partial blob).
+    Start {
+        version: &'a str,
+        target: &'a str,
+        total: u64,
+        have: u64,
+    },
+    /// A blob being fetched: title, its bytes so far, its size, and the bytes of all blobs so far.
+    /// The last falls back when a server sends a blob from its start again.
+    Progress(&'a str, u64, u64, u64),
     /// A blob fetched and checked, or found checked in the cache: title, size, fetched now.
     Blob(&'a str, u64, bool),
+    /// A VM's files about to be decompressed and placed: the folder.
+    Placing(&'a Path),
     /// A VM's files placed: the folder.
     Placed(&'a Path),
     /// A VM's disk that was there and stays: the disk.
@@ -102,6 +113,8 @@ pub enum Need {
     Up,
     /// `up <name>`: the zone image that a named zone VM's disk is copied from
     Named,
+    /// `up --gateway`: the gw VM's disk
+    Gw,
 }
 
 /// Whether a disk that `need` wants is missing.
@@ -110,6 +123,7 @@ pub fn missing(paths: &Paths, need: Need) -> bool {
     let want = match need {
         Need::Up => vec![gw, zone],
         Need::Named => vec![image],
+        Need::Gw => vec![gw],
     };
     want.iter().any(|p| !p.dir.join("disk.raw").is_file())
 }
@@ -242,17 +256,31 @@ fn fetch(
     }
     // what is there and checked stays; the rest is fetched
     let mut todo = Vec::new();
+    let mut had = Vec::new();
     let mut need = 0;
+    // the bytes of all blobs that are there: checked ones, and what is not fetched yet of the rest
+    let mut got = 0;
     for f in &t.files {
         let p = dir.join(&f.title);
         if file_digest(&p, f.size).as_deref() == Some(&f.blob) {
-            on(Event::Blob(&f.title, f.size, false));
+            had.push(f);
+            got += f.size;
             continue;
         }
         let part = partial.join(&f.blob["sha256:".len()..]);
         let have = fs::metadata(&part).map_or(0, |m| m.len().min(f.size));
         need += f.size - have;
-        todo.push(f);
+        got += have;
+        todo.push((f, have));
+    }
+    on(Event::Start {
+        version: &pin.version,
+        target: &t.target,
+        total: t.files.iter().map(|f| f.size).sum(),
+        have: got,
+    });
+    for f in had {
+        on(Event::Blob(&f.title, f.size, false));
     }
     let room = free(&root)?;
     if need + also + SPARE > room {
@@ -267,10 +295,16 @@ fn fetch(
         let mut c = Client::new(pin, proxy, verbose)?;
         let m = c.manifest(&t.manifest)?;
         check_manifest(&m, t)?;
-        for f in todo {
+        for (f, start) in todo {
             let part = partial.join(&f.blob["sha256:".len()..]);
-            let mut tick = |n| on(Event::Progress(&f.title, n, f.size));
+            // what the blob has so far comes with each tick
+            got -= start;
+            let base = got;
+            let mut tick = |n| on(Event::Progress(&f.title, n, f.size, base + n));
             c.blob(f, &part, &mut tick)?;
+            got += f.size;
+            // a partial blob that was whole already had no tick
+            on(Event::Progress(&f.title, f.size, f.size, got));
             let to = dir.join(&f.title);
             if let Some(up) = to.parent() {
                 fs::create_dir_all(up).map_err(at(up))?;
@@ -430,6 +464,7 @@ fn place(
         ));
     }
     for p in &todo {
+        on(Event::Placing(&p.dir));
         if cfg!(unix) {
             crate::sys::private_dir(&p.dir).map_err(at(&p.dir))?;
         } else {
@@ -520,13 +555,104 @@ fn lock(paths: &Paths) -> Result<fs::File, String> {
         .write(true)
         .open(&p)
         .map_err(at(&p))?;
-    match f.try_lock() {
-        Ok(()) => Ok(f),
-        Err(fs::TryLockError::WouldBlock) => {
-            Err("another sekimore-vm fetches the images now".into())
+    // `fetch --check` holds the lock for a moment to see whether it is free: a client that asks
+    // often must not make a fetch fail, so a lock held that briefly is waited for
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err("another sekimore-vm fetches the images now".into())
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", p.display())),
         }
+    }
+}
+
+/// What [`check`] found, without the network and without writing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    /// the pin has no images for this computer
+    None,
+    /// another fetch holds the lock of the cache
+    Busy,
+    /// no disk that `up` needs is missing
+    Ready,
+    /// a disk that `up` needs is missing
+    Missing,
+}
+
+/// What [`check`] found: the state, and the bytes of the pinned blobs, all and those there.
+pub struct Checked {
+    pub state: State,
+    pub target: String,
+    /// None when the pin has no images for this computer.
+    pub version: Option<String>,
+    pub total: u64,
+    pub have: u64,
+}
+
+/// Whether another process holds the lock of the cache. Creates nothing.
+fn busy(paths: &Paths) -> Result<bool, String> {
+    let p = cache(paths).join("lock");
+    let f = match fs::OpenOptions::new().write(true).open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
+    // shared: two checks at once do not see each other
+    match f.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
         Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", p.display())),
     }
+}
+
+/// The state of the images for `up`, and how much of the pinned blobs is there, by their sizes:
+/// nothing is hashed (a fetch hashes them again) and nothing is fetched or written.
+pub fn check(paths: &Paths) -> Result<Checked, String> {
+    let Some((pin, t)) = pinned()? else {
+        return Ok(Checked {
+            state: State::None,
+            target: pin::this_target(),
+            version: None,
+            total: 0,
+            have: 0,
+        });
+    };
+    let root = cache(paths);
+    let dir = pin::digest_hex(&t.manifest).map(|h| root.join(h));
+    let have = t
+        .files
+        .iter()
+        .map(|f| {
+            let done = dir
+                .as_ref()
+                .is_some_and(|d| fs::metadata(d.join(&f.title)).is_ok_and(|m| m.len() == f.size));
+            if done {
+                return f.size;
+            }
+            let part = root.join("partial").join(&f.blob["sha256:".len()..]);
+            fs::metadata(part).map_or(0, |m| m.len().min(f.size))
+        })
+        .sum();
+    let state = if busy(paths)? {
+        State::Busy
+    } else if missing(paths, Need::Up) {
+        State::Missing
+    } else {
+        State::Ready
+    };
+    Ok(Checked {
+        state,
+        target: t.target.clone(),
+        version: Some(pin.version.clone()),
+        total: t.files.iter().map(|f| f.size).sum(),
+        have,
+    })
 }
 
 /// Fetches the pinned images of this computer and places what is missing. `Ok(None)`: the pin

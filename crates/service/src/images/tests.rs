@@ -27,7 +27,7 @@ fn go(
     let mut ev = Vec::new();
     let mut on = |e: Event| {
         ev.push(match e {
-            Event::Progress(..) => return,
+            Event::Progress(..) | Event::Start { .. } | Event::Placing(_) => return,
             Event::Blob(t, _, now) => format!("blob {t} {}", if now { "fetched" } else { "had" }),
             Event::Placed(d) => format!("placed {}", d.display()),
             Event::Kept(d) => format!("kept {}", d.display()),
@@ -392,7 +392,12 @@ fn through_a_proxy_with_a_password() {
 fn up_and_a_named_zone_need_their_own_disks() {
     let d = TestDir::new();
     let p = paths(&d);
-    assert!(missing(&p, Need::Up) && missing(&p, Need::Named));
+    assert!(missing(&p, Need::Up) && missing(&p, Need::Named) && missing(&p, Need::Gw));
+    // the gw VM's alone is enough for the gw VM alone
+    fs::create_dir_all(p.disks.join("gw")).unwrap();
+    fs::write(p.disks.join("gw").join("disk.raw"), b"").unwrap();
+    assert!(!missing(&p, Need::Gw));
+    assert!(missing(&p, Need::Up));
     for dir in [p.disks.join("gw"), p.disks.join("zone")] {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("disk.raw"), b"").unwrap();

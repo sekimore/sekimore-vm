@@ -6,7 +6,7 @@ use sekimore_vm_api::{
     PATH_CREDENTIALS_APPROVED, PATH_CREDENTIALS_CLEAR, PATH_CREDENTIALS_SET, PATH_DOWN,
     PATH_FOLDERS, PATH_FOLDER_ANSWER, PATH_GATEWAY, PATH_GATEWAY_KEYS, PATH_LOGOUT, PATH_PROXY,
     PATH_PROXY_PASSWORD, PATH_READY, PATH_RESTART_GW, PATH_SECRETS_APPROVED, PATH_STATUS, PATH_UP,
-    PATH_VMS, PATH_WIRES,
+    PATH_UP_GW, PATH_VMS, PATH_WIRES,
 };
 use serde::Serialize;
 
@@ -144,6 +144,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         | PATH_FOLDERS
         | PATH_FOLDER_ANSWER
         | PATH_RESTART_GW
+        | PATH_UP_GW
         | PATH_GATEWAY
         | PATH_GATEWAY_KEYS
         | PATH_BUNDLES
@@ -165,6 +166,7 @@ pub fn route(api: &dyn Api, method: &str, path: &str, body: &[u8]) -> (u16, Vec<
         PATH_READY => waits(body, |w| api.ready(w)),
         PATH_WIRES => waits(body, |w| api.wires(w)),
         PATH_RESTART_GW => answer(api.restart("gw")),
+        PATH_UP_GW => answer(api.up_gw()),
         PATH_BUNDLES => with_body(body, |b| api.bundles(&b)),
         PATH_FOLDERS => answer(api.folders()),
         PATH_FOLDER_ANSWER => with_body(body, |a| api.answer_folder(&a)),
@@ -344,6 +346,10 @@ mod tests {
             self.calls.lock().unwrap().push("restart");
             Ok(st(VmState::Running))
         }
+        fn up_gw(&self) -> Result<Status, ApiError> {
+            self.calls.lock().unwrap().push("up gw");
+            Ok(st(VmState::Running))
+        }
         fn gateway(
             &self,
             c: &sekimore_vm_api::GatewayCall,
@@ -404,6 +410,7 @@ mod tests {
             ("POST", PATH_WIRES, "{}", 200, "wires"),
             ("POST", PATH_DOWN, "", 200, "down"),
             ("POST", PATH_RESTART_GW, "", 200, "restart"),
+            ("POST", PATH_UP_GW, "", 200, "up gw"),
             ("POST", PATH_FOLDERS, "", 200, "folders"),
             ("POST", PATH_FOLDER_ANSWER, answer, 200, "folder answer"),
             ("POST", PATH_GATEWAY, call, 200, "gateway"),

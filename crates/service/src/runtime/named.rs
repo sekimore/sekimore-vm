@@ -39,6 +39,9 @@ pub(super) struct Zones {
     list: Vec<Named>,
     /// Of the running gw VM; 0 while it does not run.
     pub(super) slots: u32,
+    /// The gw VM was started alone (`up --gateway`), for plain `up` to start the default zone VM
+    /// beside it.
+    pub(super) alone: bool,
 }
 
 impl Zones {
@@ -209,7 +212,9 @@ impl<H: Host> Service<H> {
     /// tearing down would stop them.
     pub(super) fn named_beside(&self) -> bool {
         let g = self.lock();
-        g.named.running() && g.vms[0].state == VmState::Running && g.vms[1].proc.is_none()
+        (g.named.running() || g.named.alone)
+            && g.vms[0].state == VmState::Running
+            && g.vms[1].proc.is_none()
     }
 
     /// Whether the named zone VM with this id runs (or starts, or stops).
@@ -336,6 +341,63 @@ impl<H: Host> Service<H> {
             r
         };
         sizes::admit(name, want, &running, memory).map_err(ApiError::Busy)
+    }
+
+    /// `up --gateway`: the gw VM alone, so that a project's rules can be looked at and approved
+    /// before any zone VM runs. One that runs is left as it is, with what runs beside it. Plain `up`
+    /// starts the default zone VM beside it ([`Self::up_beside`]); `down` stops it.
+    pub(super) fn up_gateway(&self) -> Result<(), ApiError> {
+        // the way a named zone VM starts it, which only systems with named zone VMs have
+        if !self.host.named_zones() {
+            return Err(ApiError::Bad(
+                "the gw VM does not start alone on this system yet (macOS only): sekimore-vm up"
+                    .into(),
+            ));
+        }
+        drop(self.claim()?);
+        let release = self.release_on_drop();
+        drop(self.reap_all());
+        self.reap_named();
+        if self.gw_runs() {
+            return Ok(());
+        }
+        // starting it clears the run directory, where a running VM's sockets are
+        let running: Vec<String> = {
+            let g = self.lock();
+            let mut r: Vec<String> = g.named.list.iter().map(|n| n.name.clone()).collect();
+            if g.vms[1].proc.is_some() {
+                r.insert(0, DEFAULT_VM.into());
+            }
+            r
+        };
+        if !running.is_empty() {
+            return Err(ApiError::Busy(format!(
+                "the gw VM does not run while {} do: sekimore-vm down, then up",
+                running.join(", ")
+            )));
+        }
+        // what a failed start left: a VMM that did not end, the default zone VM's relays
+        let left = {
+            let g = self.lock();
+            g.vms.iter().any(|v| v.proc.is_some()) || g.relays.iter().any(|r| r.is_some())
+        };
+        if left {
+            self.tear_down(true)
+                .map_err(|e| ApiError::Failed(format!("nothing was started: {e}")))?;
+        }
+        if let Err(e) = self.start_gw_alone() {
+            let _ = self.stop_one(0);
+            let mut g = self.lock();
+            g.named.slots = 0;
+            let v = &mut g.vms[0];
+            let _ = v.kill();
+            v.state = VmState::Failed;
+            v.error = Some(e.clone());
+            return Err(ApiError::Failed(e));
+        }
+        self.lock().named.alone = true;
+        drop(release);
+        Ok(())
     }
 
     /// The gw VM alone, when no zone VM runs: nothing is left to tear down, so what a run before
@@ -831,6 +893,7 @@ impl<H: Host> Service<H> {
             v.error = Some(e.clone());
             return Err(ApiError::Failed(e));
         }
+        self.lock().named.alone = false;
         self.start_folders();
         Ok(self.status())
     }
