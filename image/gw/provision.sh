@@ -43,6 +43,13 @@ case $TARBALL_URL in https://github.com/sekimore/sekimore-gw/archive/"$COMMIT".t
 
 build_pkgs="cargo rustc gcc libc6-dev binutils"
 b=/var/tmp/sekimore-gw-build
+# the toolchain either way: the guest agent is built here too (step 4)
+# shellcheck disable=SC2086 # a list of packages
+packages() { apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $build_pkgs curl ca-certificates; }
+again 5 packages || fail "apt-get install $build_pkgs"
+t_apt=$(date +%s)
+# what of that was the downloads: "<lists>, <packages>", as apt says it
+fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
 if [ -n "$DEB_SHA256" ]; then
   # the cross-built package: checked, then apt installs it with its dependencies
   case $DEB_SHA256 in *[!0-9a-f]*) fail "bad DEB_SHA256 in pin.env" ;; esac
@@ -51,19 +58,11 @@ if [ -n "$DEB_SHA256" ]; then
   echo "$DEB_SHA256  $deb" | sha256sum -c --quiet || fail "sekimore-gw.deb is not the given one (sha256 $(sha256sum "$deb" | cut -d' ' -f1))"
   [ "$(dpkg-deb -f "$deb" Package)" = sekimore-gw ] || fail "sekimore-gw.deb is not sekimore-gw"
   [ "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)" ] || fail "sekimore-gw.deb is for $(dpkg-deb -f "$deb" Architecture)"
-  again 5 apt-get -q update || fail "apt-get update"
-  t_apt=$(date +%s)
+  # made with the rustc this image's snapshot has (the same version as would have built it here)
+  case "$(rustc --version) " in "${DEB_FROM% on amd64} "*) ;; *) fail "sekimore-gw.deb was made with ${DEB_FROM:-?}, not this image's $(rustc --version)" ;; esac
   DEBIAN_FRONTEND=noninteractive again 3 apt-get -q install -y "$deb" || fail "apt-get install sekimore-gw.deb"
-  fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
   made="cross-built ($DEB_FROM), sha256 $DEB_SHA256"
 else
-  # shellcheck disable=SC2086 # a list of packages
-  packages() { apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q install -y --no-install-recommends $build_pkgs curl ca-certificates; }
-  again 5 packages || fail "apt-get install $build_pkgs"
-  t_apt=$(date +%s)
-  # what of that was the downloads: "<lists>, <packages>", as apt says it
-  fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
-
   rm -rf "${b:?}"; mkdir -p "$b"
   again 3 curl -fsSL --proto '=https' --retry 3 --retry-max-time 300 --connect-timeout 20 -m 300 -o "$b/src.tar.gz" "$TARBALL_URL" || fail "download $TARBALL_URL"
   echo "$TARBALL_SHA256  $b/src.tar.gz" | sha256sum -c --quiet || fail "the source archive is not the pinned one (sha256 $(sha256sum "$b/src.tar.gz" | cut -d' ' -f1))"
