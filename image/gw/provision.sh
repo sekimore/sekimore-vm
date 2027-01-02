@@ -17,12 +17,14 @@
 # image/build/gw-cross.sh cross-built from the same pin, for an arm64 image built under emulation
 # (Issue #257). It is checked against that sha256, DEB_COMMIT against COMMIT, and DEB_RUSTC (the
 # Debian version of the rustc that built it) against this image's; DEB_FROM names it.
-# SEKIVM_TEST_ROOT: a folder in place of / for the paths above, for image/build/test_build.py.
+# SEKIVM_TEST_ROOT: a folder in place of / for the paths above, for image/build/test_build.py only:
+# as root (the VM), it stops.
 # The wires: /etc/sekivm/wire-<name>.env (PORT, MAC, MTU) from the guest provisioning.
 # Writes "ok <detail>" or "FAIL <why>" to /var/lib/sekivm/gw-image; the log is
 # /var/log/sekivm-gw-image.log.
 set -u
 TR=${SEKIVM_TEST_ROOT:-}
+[ -z "$TR" ] || [ "$(id -u)" != 0 ] || { echo "provision.sh: SEKIVM_TEST_ROOT is for the tests, not as root" >&2; exit 2; }
 here=$TR/opt/sekivm/image
 out=$TR/var/lib/sekivm/gw-image
 mkdir -p "$TR/var/lib/sekivm"
