@@ -12,7 +12,8 @@ sha1 that snapshot.debian.org's index gives for it. And the sources a package wa
 (Built-Using: a signed kernel names linux, signed GRUB grub2).
 
 go-modules.tsv next to licences.tsv (written by qemu.sh from `go version -m` of Compose and buildx):
-each module's zip from proxy.golang.org, checked against the h1 sum the program itself carries,
+each module's zip from proxy.golang.org, checked against the h1 sum the program itself carries (for one built from vendor/, which
+carries none: the sum Go checked against sum.golang.org, files.py gosums),
 kept, with its licence files copied out to go-licences/<module>@<version>/.
 
 The sekimore-gw tarball of the pin, checked. Writes SOURCES.md: every file with its sha256 and
@@ -295,7 +296,7 @@ def main(argv):
         f.write("- `sekimore-gw/%s`: sekimore-gw at %s, built into a package in the gw VM.\n" % (gw_name, p["commit"]))
         f.write("- `sekimore-vm.tar.gz`: sekimore-vm at the commit the images were made from: the image scripts, the guest agent, sekivm-cable, and `image/zone/layer.sh`, which is what was done to the programs of the app layer (a new loader and library path, written by patchelf).\n")
         f.write("- Docker Compose and buildx (Apache-2.0): the tags named in licences.tsv, at github.com/docker/compose and github.com/docker/buildx.\n")
-        f.write("- `go-modules/`: the Go modules those two programs are built from (`go version -m`), as proxy.golang.org serves them, each checked against the h1 sum in the program; `go-licences/<module>@<version>/`: each module's licence files.\n\n")
+        f.write("- `go-modules/`: the Go modules those two programs are built from (`go version -m`), as proxy.golang.org serves them, each checked against the h1 sum in the program (for one built from vendor/, the sum Go checked against sum.golang.org); `go-licences/<module>@<version>/`: each module's licence files.\n\n")
         f.write("| Source | Version | File | sha256 | From |\n|---|---|---|---|---|\n")
         for src, ver, rows in sorted(done):
             for name, sha, url in rows:

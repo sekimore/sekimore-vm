@@ -203,7 +203,10 @@ while :; do
       : > "$OUT/go-modules.tsv"
       for p in docker-compose docker-buildx; do
         "$PY" "$CTL" "$PROV/zone.sock" 120 "cat /opt/sekimore/libexec/plugins/$p" > "$WORK/$p" 2> "$R/$p.err" || die "$p out of the zone VM: $(tail_of "$R/$p.err")"
-        "$GO" version -m "$WORK/$p" | "$PY" "$HERE/files.py" gomods "$p" >> "$OUT/go-modules.tsv" || die "go version -m $p"
+        "$GO" version -m "$WORK/$p" | "$PY" "$HERE/files.py" gomods "$p" > "$WORK/$p.mods" || die "go version -m $p"
+        # a program built from vendor/ carries no sums: those from sum.golang.org, through Go
+        "$PY" "$HERE/files.py" gosums "$GO" "$WORK/gomodcache-$p" < "$WORK/$p.mods" >> "$OUT/go-modules.tsv" 2> "$R/$p.sums" \
+          || die "the sums of $p's modules: $(tail_of "$R/$p.sums")"
       done
       # a row each in the licence list; the texts are in the source artifact (go-licences/)
       cut -f2,3 "$OUT/go-modules.tsv" | sort -u | awk -F'\t' '{ printf "layer\t%s\t%s\t%s\t%s\tNOASSERTION\t\n", $1, $2, $1, $2 }' > "$OUT/inventory-go.tsv"

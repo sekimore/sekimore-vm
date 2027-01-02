@@ -17,7 +17,7 @@ python3 image/build/sources.py out/licences.tsv third_party/sekimore-gw/pin.json
 | `inventory.sh` | in each VM: every package of the VM, the containers' image and the app layer, with its source package and the licences of its copyright file |
 | `generic.sh` | as root, on a disk whose VM is off: the image's own apt sources, no SSH host keys, machine ID, systemd seed and credential secret, Incus certificate, cloud-init and journal data of the build; lists key-like file names that are left |
 | `files.py` | sha256, size and sparse size of each file; `licences.tsv` |
-| `sources.py` | the corresponding source: the Debian source package of each version in `licences.tsv` (every `.dsc` checked against snapshot.debian.org's index), the Go modules of Compose and buildx (`go-modules.tsv`, checked against the h1 sums in the programs) with their licence texts, and the sekimore-gw tarball |
+| `sources.py` | the corresponding source: the Debian source package of each version in `licences.tsv` (every `.dsc` checked against snapshot.debian.org's index), the Go modules of Compose and buildx (`go-modules.tsv`, checked against the h1 sums in the programs, or for a program built from vendor/ the sums Go checked against sum.golang.org) with their licence texts, and the sekimore-gw tarball |
 
 `python3 image/build/test_build.py`: the parts that run without a VM or the network (the Go module list, module paths, the h1 sum).
 
