@@ -36,7 +36,13 @@ Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
 SOURCES
 # no other source: every package of the build from the snapshot
 others=$(find "$r/etc/apt/sources.list.d" -type f \( -name '*.list' -o -name '*.sources' \) -not -name debian.sources | sed "s|^$r||")
-[ ! -s "$r/etc/apt/sources.list" ] || others="$others /etc/apt/sources.list"
+# The genericcloud image ships a sources.list too: kept aside like debian.sources when it names a source
+# (generic.sh puts it back), left as it is when it holds only comments
+list=$r/etc/apt/sources.list
+if grep -Eqs '^[[:space:]]*deb(-src)?[[:space:]]' "$list"; then
+  grep -E '^[[:space:]]*deb(-src)?[[:space:]]' "$list" | sed 's/^/apt-snapshot.sh: kept aside from sources.list: /'
+  mv "$list" "$list.sekivm-own"
+fi
 [ -z "${others// /}" ] || { echo "apt-snapshot.sh: other package sources in the image:$others" >&2; exit 1; }
 # snapshot.debian.org is slow at times: apt waits longer and tries again
 printf 'Acquire::Retries "5";\nAcquire::http::Timeout "60";\n' > "$r/etc/apt/apt.conf.d/90sekivm-snapshot"
