@@ -27,7 +27,7 @@ fn go(
     let mut ev = Vec::new();
     let mut on = |e: Event| {
         ev.push(match e {
-            Event::Progress(..) => return,
+            Event::Progress(..) | Event::Start { .. } | Event::Placing(_) => return,
             Event::Blob(t, _, now) => format!("blob {t} {}", if now { "fetched" } else { "had" }),
             Event::Placed(d) => format!("placed {}", d.display()),
             Event::Kept(d) => format!("kept {}", d.display()),

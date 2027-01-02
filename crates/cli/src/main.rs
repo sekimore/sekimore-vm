@@ -7,8 +7,12 @@
 //!                                  first); macOS
 //! sekimore-vm down <name> [--json] stop it (and the gw VM with the last zone VM)
 //! sekimore-vm status [-v] [--json] one line per VM and per wire
-//! sekimore-vm fetch [-v]           the pinned gw and zone VM images, from the registry, placed
-//!                                  where a disk is missing; up does it first when one is
+//! sekimore-vm fetch [-v] [--json]  the pinned gw and zone VM images, from the registry, placed
+//!                                  where a disk is missing; up does it first when one is.
+//!                                  --json: one JSON object on a line for each step, for a client
+//!                                  without a terminal
+//! sekimore-vm fetch --check [--json]
+//!                                  ready, missing, busy or none, and the bytes there; no network
 //! sekimore-vm down [-v]            power the guests off; the daemon exits; disks stay
 //! sekimore-vm suspend [<zone>] [-v] [--json]
 //!                                  save the zone VM's state to the disk; the gw VM powers off,

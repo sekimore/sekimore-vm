@@ -27,6 +27,9 @@ pub struct Opts {
     pub no_range: bool,
     /// The CDN sends other bytes than the blob's.
     pub corrupt: bool,
+    /// The CDN sends this many bytes of each answer, then keeps the connection open for a minute
+    /// without sending more: a fetch that hangs, to be stopped.
+    pub stall: Option<usize>,
 }
 
 pub type Log = Arc<Mutex<Vec<String>>>;
@@ -166,7 +169,7 @@ pub fn registry(
                 .and_then(|v| v.strip_suffix('-'))
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|_| !o.no_range);
-            let send = o.cut_each.unwrap_or(usize::MAX);
+            let send = o.stall.or(o.cut_each).unwrap_or(usize::MAX);
             match from {
                 Some(n) if n < b.len() => {
                     let cr = format!("bytes {n}-{}/{}", b.len() - 1, b.len());
@@ -180,6 +183,9 @@ pub fn registry(
                 }
                 Some(_) => answer(s, "416 Range Not Satisfiable", &[], b"", 0),
                 None => answer(s, "200 OK", &[], &b, send),
+            }
+            if o.stall.is_some() {
+                thread::sleep(std::time::Duration::from_secs(60));
             }
         });
     }
