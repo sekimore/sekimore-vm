@@ -58,7 +58,7 @@ echo "$* GOENV=$GOENV GOMODCACHE=$GOMODCACHE" >> "$FAKE_LOG"
 case "$1" in
   env) printf '%s' "$FAKE_ENV" ;;
   mod) if [ -n "$FAKE_DL" ]; then printf '%s' "$FAKE_DL"; exit 0; fi
-       m=${4%@*}; v=${4#*@}; printf '{"Path": "%s", "Version": "%s", "Sum": "h1:%s="}' "$m" "$v" "$m" ;;
+       [ "$4" = -- ] || exit 9; m=${5%@*}; v=${5#*@}; printf '{"Path": "%s", "Version": "%s", "Sum": "h1:%s="}' "$m" "$v" "$m" ;;
 esac
 """
 GOOD_ENV = '{"GOFLAGS": "", "GONOSUMDB": "", "GOPRIVATE": "", "GOINSECURE": "", "GOSUMDB": "sum.golang.org"}'
@@ -86,11 +86,26 @@ class GoSums(unittest.TestCase):
     def test_fills_only_the_missing_sums(self):
         r = self.run_("p\tgithub.com/a/b\tv1.0.0\t-\np\tgithub.com/c/d\tv1.0.0\th1:ccc=\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout, "p\tgithub.com/a/b\tv1.0.0\th1:github.com/a/b=\np\tgithub.com/c/d\tv1.0.0\th1:ccc=\n")
+        self.assertEqual(r.stdout, "p\tgithub.com/a/b\tv1.0.0\th1:github.com/a/b=\tsum.golang.org\np\tgithub.com/c/d\tv1.0.0\th1:ccc=\tprogram\n")
         with open(self.log) as f:
             log = f.read()
-        self.assertIn("mod download -json github.com/a/b@v1.0.0 GOENV=off GOMODCACHE=" + os.path.join(self.d, "cache"), log)
+        self.assertIn("mod download -json -- github.com/a/b@v1.0.0 GOENV=off GOMODCACHE=" + os.path.join(self.d, "cache"), log)
         self.assertNotIn("github.com/c/d", log)
+
+    def test_a_module_or_version_of_another_shape_stops(self):
+        for m, v in [("-json", "v1.0.0"), ("../x", "v1.0.0"), ("github.com/a/../b", "v1.0.0"), ("github.com/a/./b", "v1.0.0"),
+                     ("GitHub.com/a", "v1.0.0"), ("github.com//a", "v1.0.0"), ("github.com/a", "latest"), ("github.com/a", "-x"),
+                     ("github.com/a", "v1.0.0@v2"), ("github.com/a b", "v1.0.0")]:
+            r = self.run_("p\t%s\t%s\t-\n" % (m, v))
+            self.assertEqual(r.returncode, 1, (m, v))
+            self.assertIn("not a module path and version", r.stderr)
+            self.assertFalse(os.path.exists(self.log) and "mod download" in open(self.log).read(), (m, v))
+
+    def test_versions_of_real_modules(self):
+        r = self.run_("p\tgolang.org/x/sys\tv0.0.0-20240513163218-0867130f1c46\t-\np\tgithub.com/docker/docker\tv28.0.0+incompatible\t-\n"
+                      "p\tgopkg.in/yaml.v3\tv3.0.1\t-\np\tgithub.com/Masterminds/semver/v3\tv3.4.0\t-\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("\tsum.golang.org\n"), 4)
 
     def test_a_setting_that_skips_the_check_stops(self):
         for k, v in [("GONOSUMDB", "github.com"), ("GOPRIVATE", "*"), ("GOINSECURE", "x"), ("GOFLAGS", "-mod=mod"), ("GOSUMDB", "off")]:
@@ -119,6 +134,30 @@ class GoSums(unittest.TestCase):
             self.assertEqual(r.returncode, 1, dl)
             self.assertIn("go mod download github.com/a/b@v1.0.0", r.stderr)
             self.assertEqual(r.stdout, "", dl)
+
+
+class GoModulesTsv(unittest.TestCase):
+    def test_where_each_program_took_its_sums(self):
+        h = "h1:" + "A" * 43 + "="
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "go-modules.tsv")
+            with open(p, "w") as f:
+                f.write("docker-compose\tgithub.com/a/b\tv1.0.0\t%s\tprogram\n" % h)
+                f.write("docker-buildx\tgithub.com/c/d\tv1.0.0\t%s\tsum.golang.org\n" % h)
+            want, origin = sources.go_modules(p)
+            self.assertEqual(want, {("github.com/a/b", "v1.0.0", h), ("github.com/c/d", "v1.0.0", h)})
+            notes = sources.go_note(origin)
+            self.assertTrue(notes[0].startswith("docker-buildx: built from vendor/"), notes)
+            self.assertIn("sum.golang.org gives", notes[0])
+            self.assertEqual(notes[1], "docker-compose: each module's zip checked against the h1 sum the program carries")
+
+    def test_a_row_without_its_origin_stops(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "go-modules.tsv")
+            with open(p, "w") as f:
+                f.write("docker-compose\tgithub.com/a/b\tv1.0.0\th1:%s=\n" % ("A" * 43))
+            with self.assertRaises(SystemExit):
+                sources.go_modules(p)
 
 
 class ModulePath(unittest.TestCase):

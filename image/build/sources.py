@@ -12,8 +12,9 @@ sha1 that snapshot.debian.org's index gives for it. And the sources a package wa
 (Built-Using: a signed kernel names linux, signed GRUB grub2).
 
 go-modules.tsv next to licences.tsv (written by qemu.sh from `go version -m` of Compose and buildx):
-each module's zip from proxy.golang.org, checked against the h1 sum the program itself carries (for one built from vendor/, which
-carries none: the sum Go checked against sum.golang.org, files.py gosums),
+each module's zip from proxy.golang.org, checked against the h1 sum the program itself carries,
+or for a program built from vendor/, which carries none, against the one sum.golang.org gives
+(files.py gosums: the fifth column says which),
 kept, with its licence files copied out to go-licences/<module>@<version>/.
 
 The sekimore-gw tarball of the pin, checked. Writes SOURCES.md: every file with its sha256 and
@@ -147,18 +148,34 @@ def module_path(mod):
 
 
 def go_modules(tsv):
-    """(module, version, h1) of go-modules.tsv: binary, module, version, sum."""
-    want = set()
+    """(module, version, h1) of go-modules.tsv, and for each program where its sums came from (program,
+    sum.golang.org, or both). Rows: program, module, version, sum, where the sum is from."""
+    want, origin = set(), {}
     with open(tsv) as f:
         for line in f:
             r = line.rstrip("\n").split("\t")
-            if len(r) != 4:
+            if len(r) != 5:
                 sys.exit("sources.py: %s: not a row: %r" % (tsv, line))
-            _, mod, ver, s = r
-            if not module_path(mod) or not re.fullmatch(r"v[0-9A-Za-z.+-]+", ver) or not re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=", s):
-                sys.exit("sources.py: %s: %r: not a module, version and h1 sum" % (tsv, line))
+            prog, mod, ver, s, frm = r
+            if not module_path(mod) or not re.fullmatch(r"v[0-9A-Za-z.+-]+", ver) or not re.fullmatch(r"h1:[A-Za-z0-9+/]{43}=", s) \
+                    or frm not in ("program", "sum.golang.org") or not re.fullmatch(r"[a-z0-9-]+", prog):
+                sys.exit("sources.py: %s: %r: not a program, module, version, h1 sum and its origin" % (tsv, line))
             want.add((mod, ver, s))
-    return want
+            origin.setdefault(prog, set()).add(frm)
+    return want, origin
+
+
+def go_note(origin):
+    """What SOURCES.md says of each program's modules: how their zips were checked."""
+    out = []
+    for prog, frm in sorted(origin.items()):
+        if frm == {"program"}:
+            out.append("%s: each module's zip checked against the h1 sum the program carries" % prog)
+        elif frm == {"sum.golang.org"}:
+            out.append("%s: built from vendor/, so the program carries no sums; each module's zip checked against the h1 sum sum.golang.org gives (`go mod download`, which checks it against the checksum database)" % prog)
+        else:
+            out.append("%s: each module's zip checked against the h1 sum the program carries, or where it carries none (a module from vendor/), against the one sum.golang.org gives" % prog)
+    return out
 
 
 def fetch_module(mod, ver, want_h1, out):
@@ -245,7 +262,8 @@ def main(argv):
     want = set()
     # the Go modules' rows: their sources come from the module proxy, below
     gm = os.path.join(os.path.dirname(os.path.abspath(tsv)), "go-modules.tsv")
-    go_rows = {(m, v) for m, v, _ in go_modules(gm)} if os.path.exists(gm) else set()
+    go_want, go_origin = go_modules(gm) if os.path.exists(gm) else (set(), {})
+    go_rows = {(m, v) for m, v, _ in go_want}
     with open(tsv) as f:
         next(f)
         for line in f:
@@ -272,7 +290,7 @@ def main(argv):
     mods, failed = [], []
     if os.path.exists(gm):
         with concurrent.futures.ThreadPoolExecutor(8) as ex:
-            futs = {ex.submit(fetch_module, m, v, h, out): (m, v) for m, v, h in sorted(go_modules(gm))}
+            futs = {ex.submit(fetch_module, m, v, h, out): (m, v) for m, v, h in sorted(go_want)}
             for fu in concurrent.futures.as_completed(futs):
                 try:
                     mods.append(fu.result())
@@ -296,7 +314,10 @@ def main(argv):
         f.write("- `sekimore-gw/%s`: sekimore-gw at %s, built into a package in the gw VM.\n" % (gw_name, p["commit"]))
         f.write("- `sekimore-vm.tar.gz`: sekimore-vm at the commit the images were made from: the image scripts, the guest agent, sekivm-cable, and `image/zone/layer.sh`, which is what was done to the programs of the app layer (a new loader and library path, written by patchelf).\n")
         f.write("- Docker Compose and buildx (Apache-2.0): the tags named in licences.tsv, at github.com/docker/compose and github.com/docker/buildx.\n")
-        f.write("- `go-modules/`: the Go modules those two programs are built from (`go version -m`), as proxy.golang.org serves them, each checked against the h1 sum in the program (for one built from vendor/, the sum Go checked against sum.golang.org); `go-licences/<module>@<version>/`: each module's licence files.\n\n")
+        f.write("- `go-modules/`: the Go modules those two programs are built from (`go version -m`), as proxy.golang.org serves them; `go-licences/<module>@<version>/`: each module's licence files.\n")
+        for n in go_note(go_origin):
+            f.write("  - %s.\n" % n)
+        f.write("\n")
         f.write("| Source | Version | File | sha256 | From |\n|---|---|---|---|---|\n")
         for src, ver, rows in sorted(done):
             for name, sha, url in rows:

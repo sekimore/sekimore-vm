@@ -10,11 +10,13 @@
                                   version, h1 sum (the module actually used where one is replaced;
                                   "-" where the program carries none, as one built from vendor/)
   files.py gosums <go> <cache> < rows   those rows with each "-" filled by `go mod download -json`,
-                                  checked against sum.golang.org; <cache> a new, empty folder
+                                  checked against sum.golang.org; <cache> a new, empty folder. A
+                                  fifth column says where the sum is from: program or sum.golang.org
 """
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -110,6 +112,10 @@ def gomods(program):
         print("\t".join([program] + r))
 
 
+# what `go mod download` is given: a module path of letters, digits and ._~+- in segments (no
+# segment empty or of dots only, the first with a dot and no upper case) and a version v...
+MODULE = re.compile(r"[a-z0-9][a-z0-9-]*(\.[a-z0-9-]+)+(/[A-Za-z0-9_~+-][A-Za-z0-9._~+-]*)*")
+VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?")
 # Go settings that would let `go mod download` skip sum.golang.org, or take a module from elsewhere
 UNSAFE_GO_ENV = ["GOFLAGS", "GONOSUMDB", "GOPRIVATE", "GOINSECURE"]
 
@@ -144,18 +150,22 @@ def gosums(go, cache):
         r = line.rstrip("\n").split("\t")
         if len(r) != 4:
             sys.exit("files.py: not a row of gomods: %r" % line)
-        if r[3] == NOSUM:
-            mv = "%s@%s" % (r[1], r[2])
-            p = subprocess.run([go, "mod", "download", "-json", mv], env=env, cwd=cache, capture_output=True, text=True)
-            try:
-                d = json.loads(p.stdout)
-            except ValueError:
-                d = {}
-            if p.returncode != 0 or d.get("Error") or d.get("Path") != r[1] or d.get("Version") != r[2] \
-                    or not str(d.get("Sum", "")).startswith("h1:"):
-                sys.exit("files.py: go mod download %s: %s" % (mv, d.get("Error") or p.stderr.strip() or p.stdout.strip()))
-            r[3] = d["Sum"]
-        print("\t".join(r))
+        if r[3] != NOSUM:
+            print("\t".join(r + ["program"]))
+            continue
+        if not MODULE.fullmatch(r[1]) or any(s.strip(".") == "" for s in r[1].split("/")) or not VERSION.fullmatch(r[2]):
+            sys.exit("files.py: %r %r: not a module path and version" % (r[1], r[2]))
+        mv = "%s@%s" % (r[1], r[2])
+        p = subprocess.run([go, "mod", "download", "-json", "--", mv], env=env, cwd=cache, capture_output=True, text=True)
+        try:
+            d = json.loads(p.stdout)
+        except ValueError:
+            d = {}
+        if p.returncode != 0 or d.get("Error") or d.get("Path") != r[1] or d.get("Version") != r[2] \
+                or not str(d.get("Sum", "")).startswith("h1:"):
+            sys.exit("files.py: go mod download %s: %s" % (mv, d.get("Error") or p.stderr.strip() or p.stdout.strip()))
+        r[3] = d["Sum"]
+        print("\t".join(r + ["sum.golang.org"]))
 
 
 def main(argv):
