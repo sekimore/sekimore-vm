@@ -3156,7 +3156,8 @@ fn approve_json_gives_a_change_and_the_approved_version_that_is_not_in_force() {
     let h = Host::new("json-change");
     let id = h.approve();
     std::fs::write(h.file(), format!("{CONFIG}# wider\n")).unwrap();
-    h.world.lock().unwrap().check["changes"] = json!({"opens": false, "removed": [], "added": []});
+    h.world.lock().unwrap().check["changes"] = json!({"opens": true, "removed": [], "added": [
+        {"key": "allow_domains", "entry": "wider.example", "effect": "opens"}]});
     let f = h.file();
     let v = h.look_json(&["approve", "shop", "--file", &f]);
     assert_eq!(v["now"], format!("sandbox shop {id}, trusted shop {id}"));
@@ -3281,4 +3282,57 @@ fn approve_id_json_tells_an_approval_that_is_not_in_force_or_without_its_secrets
     ]);
     assert_eq!((code, out.as_str()), (1, ""));
     assert!(err.contains("not the one given"), "{err}");
+}
+
+#[test]
+fn approve_json_gives_forge_rules_and_their_warnings_as_the_terminal() {
+    let h = Host::new("json-forge");
+    h.world.lock().unwrap().check["changes"]["forges"] = json!({"names": ["o/a", "o/b"], "lines": [
+        {"host": "github.com", "subject": "repository", "of": [0, 1], "text": "pr:merge", "what": "pr:merge",
+         "added": true, "effect": "opens", "weight": "harm"},
+        {"host": "github.com", "subject": "repository", "of": [0, 1], "text": "pr:read", "what": "pr:read",
+         "added": true, "effect": "opens", "weight": "ordinary"}]});
+    let f = h.file();
+    let v = h.look_json(&["approve", "shop", "--file", &f]);
+    assert_eq!(v["together"], true);
+    let harm: Vec<&Value> = v["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["kind"] == "forge_harm")
+        .collect();
+    assert_eq!(harm.len(), 1, "{v:#}");
+    assert!(!harm[0]["lines"].as_array().unwrap().is_empty(), "{v:#}");
+    let v = h.look_json(&["approve", "shop", "--file", &f, "--all"]);
+    assert_eq!(v["together"], false);
+}
+
+#[test]
+fn approve_json_gives_a_ceiling_that_went_away_first() {
+    let h = Host::new("json-ceiling");
+    h.settings("[ceiling]\ndeny_domains = [\"gist.example\"]\n");
+    h.approve();
+    h.settings("[ceiling]\n");
+    let v = h.look_json(&["approve", "shop"]);
+    let kinds: Vec<&str> = v["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"limits_gone"), "{v:#}");
+}
+
+#[test]
+fn approve_json_at_a_terminal_asks_nothing_and_changes_nothing() {
+    let h = Host::new("json-tty");
+    let f = h.file();
+    let (code, screen) = h.at_terminal(&["approve", "shop", "--file", &f, "--json"], "y\n", "y\n");
+    assert_eq!(code, 0, "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    // the terminal echoes what was typed early; the object is the last line
+    let v: Value = serde_json::from_str(screen.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(v["version"], sha256(CONFIG));
+    assert_eq!(h.applied(), 0);
+    assert!(!h.dir.join("approvals/current.json").exists());
 }
