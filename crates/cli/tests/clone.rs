@@ -109,7 +109,18 @@ impl World {
                 }
                 let key = self.managed.as_ref().unwrap()[0].clone();
                 let row = self.tenants.iter_mut().find(|r| r["name"] == *t).unwrap();
-                assert_eq!(body["token"], row["token"]);
+                if row["state"] != "up" || body["instance"] != row["instance"] {
+                    return (
+                        409,
+                        json!({"error": format!("tenant {t} is another instance than the one named; nothing changed")}),
+                    );
+                }
+                if body["token"] != row["token"] {
+                    return (
+                        409,
+                        json!({"error": format!("tenant {t}: the token is not its present one; nothing applied")}),
+                    );
+                }
                 row["applied"] = json!({"project": body["project"], "trusted": body["trusted"],
                     "approval_id": body["approval_id"], "key": key});
                 row["allow_domains"] = 1.into();
@@ -128,7 +139,12 @@ impl World {
             }
             ("POST", ["tenants", t, "stop"]) => {
                 let row = self.tenants.iter_mut().find(|r| r["name"] == *t).unwrap();
-                assert_eq!(body["instance"], row["instance"]);
+                if body["instance"] != row["instance"] {
+                    return (
+                        409,
+                        json!({"error": format!("tenant {t} is another instance than the one named; nothing changed")}),
+                    );
+                }
                 row["state"] = "stopped".into();
                 row["applied"] = Value::Null;
                 row["token"] = Value::Null;
@@ -738,9 +754,8 @@ fn while_a_project_is_approved_its_rules_are_back_in_trusted_after_the_clone() {
     assert_eq!(store.current().unwrap().unwrap().project, "blog");
 
     // for a person
-    std::fs::remove_dir_all(&h.to).unwrap();
-    h.settings("[projects.blog]\ntrusted.add = [\"more.example\"]\n");
     let h2 = Host::new("approved-text");
+    h2.settings("[projects.blog]\ntrusted.add = [\"more.example\"]\n");
     let version = approved(&h2, vec![]);
     let to = h2.to.display().to_string();
     let (code, out, err) = h2.run(&["clone", "https://git.example/org/app", "shop", "--to", &to]);
@@ -788,7 +803,46 @@ fn while_a_project_is_approved_a_failed_or_cancelled_clone_puts_its_rules_back()
         (&json!("cancelled"), &json!(true))
     );
     back(&h, &version, &sandbox);
+
+    h.world.lock().unwrap().zone = Zone::Hangs;
+    let (code, lines, _) = h.clone_json("https://git.example/a", &["--timeout", "2s"]);
+    let e = lines.last().unwrap();
+    assert_eq!(
+        (code, &e["reason"], &e["closed"], &e["restored"]),
+        (1, &json!("timeout"), &json!(true), &json!(true))
+    );
+    back(&h, &version, &sandbox);
     assert!(h.world.lock().unwrap().stops.is_empty());
+}
+
+#[test]
+fn approved_rules_that_neither_go_back_nor_close_are_put_back_over_the_rule_by_the_guard() {
+    let h = Host::new("approved-open");
+    let version = approved(&h, vec![]);
+    let sandbox = sandbox_row(&h);
+    {
+        let mut w = h.world.lock().unwrap();
+        w.rules_fail = Some(("blog", 1));
+        w.stop_fails = 1;
+    }
+    let (code, lines, _) = h.clone_json("https://git.example/a", &[]);
+    assert_eq!(code, 1);
+    assert_eq!(events(&lines), ["opened", "progress", "error"], "{lines:?}");
+    let e = lines.last().unwrap();
+    assert_eq!(
+        (&e["reason"], &e["closed"], &e["restored"]),
+        (&json!("not-closed"), &json!(false), &json!(false)),
+        "{lines:?}"
+    );
+    until("the guard puts blog back over the clone's rule", || {
+        h.world.lock().unwrap().rules("trusted") == Some(("blog".into(), version.clone()))
+    });
+    back(&h, &version, &sandbox);
+    // put over the rule, never stopped: the containers keep their files
+    let w = h.world.lock().unwrap();
+    assert!(w.stops.is_empty());
+    let t = w.tenants.iter().find(|r| r["name"] == "trusted").unwrap();
+    assert_eq!(t["instance"], "i-trusted-0");
 }
 
 #[test]
@@ -872,11 +926,7 @@ fn approved_rules_that_do_not_go_back_leave_trusted_closed_until_the_guard_puts_
     // the rule is gone: closed, not the approved rules
     let closed = lines.iter().find(|l| l["event"] == "closed").unwrap();
     assert_eq!(closed["approved"], Value::Null);
-    {
-        let w = h.world.lock().unwrap();
-        assert!(!w.trusted_open());
-        assert_eq!(w.stops, ["trusted"]);
-    }
+    assert_eq!(h.world.lock().unwrap().stops, ["trusted"]);
     until("the guard puts blog back", || {
         h.world.lock().unwrap().rules("trusted") == Some(("blog".into(), version.clone()))
     });

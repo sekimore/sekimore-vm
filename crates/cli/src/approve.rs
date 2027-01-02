@@ -1719,12 +1719,14 @@ fn limits_kept(a: &Approval, s: &Settings) -> Result<(), String> {
 
 impl Back {
     /// Puts it in force in trusted, over whatever is there, with a new signature and the person's
-    /// settings of now; the sandbox is not touched. When trusted's tenant is then another instance
-    /// than `files_of` (it was stopped, or that is not known), the containers get its files too.
-    pub fn put(&self, paths: &Paths, files_of: Option<&str>) -> Result<(), String> {
+    /// settings of now, after the upstream proxy of the settings (which a gateway that started
+    /// again has forgotten; when it cannot be set, trusted is closed). The sandbox's rules are not
+    /// touched.
+    pub fn put(&self, paths: &Paths) -> Result<(), String> {
         let settings = host_settings(paths)?;
         limits_kept(&self.approval, &settings)?;
         let (gw, tz) = (Rest(paths), [trusted_zone()]);
+        way_out(&gw, &tz, &self.key, settings.proxy)?;
         apply(
             &gw,
             &tz,
@@ -1732,11 +1734,7 @@ impl Back {
             &self.approval,
             &self.config,
             &settings.document,
-        )?;
-        if instance(&gw, &tz[0]).as_deref() != files_of {
-            bring(paths, true)?;
-        }
-        Ok(())
+        )
     }
 
     /// Whether the gateway has it in force in trusted now.
@@ -1755,6 +1753,17 @@ pub fn trusted_zone() -> Zone {
         .into_iter()
         .find(|z| z.trusted)
         .expect("a trusted wire")
+}
+
+/// When trusted's tenant is another instance than `files_of` now, whose files the containers have,
+/// the containers get the gateway's files again (those of the sandbox too, the same as they are:
+/// the daemon brings them to every zone). The instance they have then.
+pub fn trusted_files(paths: &Paths, files_of: Option<&str>) -> Result<Option<String>, String> {
+    let now = instance(&Rest(paths), &trusted_zone());
+    if now.as_deref() != files_of {
+        bring(paths, true)?;
+    }
+    Ok(now)
 }
 
 /// The instance of a zone's tenant that runs, as the gateway says.

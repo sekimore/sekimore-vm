@@ -13,7 +13,8 @@
 //! force in trusted, signed again as `up` does; the sandbox keeps its rules throughout. What cannot
 //! be put back (the copy, the key, a limit of the host config that is gone) is refused before
 //! anything opens. When putting it back fails, trusted is closed, and the guard tries to put it
-//! back until its time is over.
+//! back until its time is over. When the upstream proxy of the settings cannot be set before the
+//! rule, both zones are closed, as `up` does: nothing may go around it.
 //!
 //! `--json`, for a client without a terminal: one JSON object on a line for each step, on stdout,
 //! and nothing else. The end of stdin cancels, as for `login --json`.
@@ -27,10 +28,11 @@
 //!   `config` the host's path of `.sekimore/config.yml`, or null when the repository has none;
 //!   or `{"event":"error","reason","error","closed","https","restored"}` (exit 1): `closed` is
 //!   whether the gateway said the rule is gone (null: it was not opened), `https` for `reason`
-//!   `ssh` only, `restored` only while a project is approved: whether its rules are in force in
-//!   trusted again.
+//!   `ssh` only, `restored` when the rule was opened while a project is approved and the error
+//!   came with its end: whether that project's rules are in force in trusted again.
 //!
-//! Reasons: `url`, `ssh`, `project`, `folder`, `folder-taken`, `approved`, `not-running`, `ceiling`,
+//! Reasons: `url`, `ssh`, `project`, `folder`, `folder-taken`, `approved` (what is approved could
+//! not be put back in trusted afterwards: nothing was opened), `not-running`, `ceiling`,
 //! `gateway`, `exists`, `git`, `timeout`, `cancelled`, `not-closed`, `not-restored`, `sync`,
 //! `failed`.
 
@@ -54,7 +56,9 @@ use sekimore_vm_service::folders::valid_name;
 use sekimore_vm_service::sock::Stream;
 use serde::Serialize;
 
-use crate::approve::{approved_back, host_settings, open_store, trusted_zone, zones, Back, Rest};
+use crate::approve::{
+    approved_back, host_settings, open_store, trusted_files, trusted_zone, zones, Back, Rest,
+};
 
 pub const USAGE: &str =
     "       sekimore-vm clone <https URL> <project> --to <folder> [--timeout <n>s|m|h] [--json]";
@@ -645,7 +649,8 @@ fn opened(
     let key = Key::load_or_create(&store.key_file())
         .map_err(|e| fail("failed", format!("{}: {e}", store.key_file().display())))?;
     let id = rule.version();
-    let mut guard = Guard::start(&id).map_err(|e| fail("failed", e))?;
+    let files_of = back.and_then(|b| b.files_of.as_deref());
+    let mut guard = Guard::start(&id, files_of).map_err(|e| fail("failed", e))?;
     if let Some(f) = stopped() {
         guard.done();
         return Err(f);
@@ -679,9 +684,11 @@ fn opened(
     };
     // also when the apply failed: part of it may be in force
     let ended = end(paths, back);
-    if ended.is_ok() {
+    // the files a trusted that was stopped meanwhile wants are still owed: the guard brings them
+    if matches!(ended, Ok(true)) {
         guard.done();
     }
+    let ended = ended.map(|_| ());
     // otherwise the guard is not told: when it is dropped, its stdin ends and it closes trusted (puts
     // the approved rules back) again until its time is over
     let approved = back.map(|b| b.approval.project.as_str());
@@ -729,15 +736,16 @@ fn opened(
 }
 
 /// Ends the rule in trusted: puts the approved rules back in force there, or closes it when nothing
-/// is approved. When they cannot be put back, trusted is closed. `Err`: whether the rule is gone
-/// all the same, and why it did not end well.
-fn end(paths: &Paths, back: Option<&Back>) -> Result<(), (bool, String)> {
+/// is approved. When they cannot be put back, trusted is closed. `Ok`: whether the containers have
+/// the gateway's files of now too. `Err`: whether the rule is gone all the same, and why it did
+/// not end well.
+fn end(paths: &Paths, back: Option<&Back>) -> Result<bool, (bool, String)> {
     let (gw, tz) = (Rest(paths), [trusted_zone()]);
     let Some(b) = back else {
-        return close(&gw, &tz).map_err(|e| (false, e));
+        return close(&gw, &tz).map(|()| true).map_err(|e| (false, e));
     };
-    let Err(e) = b.put(paths, b.files_of.as_deref()) else {
-        return Ok(());
+    let Err(e) = b.put(paths) else {
+        return Ok(trusted_files(paths, b.files_of.as_deref()).is_ok());
     };
     match close(&gw, &tz) {
         Ok(()) => Err((true, e)),
@@ -893,11 +901,14 @@ struct Guard {
 }
 
 impl Guard {
-    fn start(id: &str) -> Result<Guard, String> {
+    /// `files_of`: the instance of trusted whose files its containers have, while a project is
+    /// approved.
+    fn start(id: &str, files_of: Option<&str>) -> Result<Guard, String> {
         let exe = std::env::current_exe().map_err(|e| format!("the guard: {e}"))?;
         let mut c = std::process::Command::new(exe);
         c.arg(GUARD)
             .arg(id)
+            .args(files_of)
             .stdin(Stdio::piped())
             // nothing of ours stays open in it: a client reads our stdout to its end
             .stdout(Stdio::null())
@@ -941,38 +952,58 @@ impl Drop for Guard {
 /// with this id is what is in force there; whatever came after it (an approval) stays. While a
 /// project is approved, it puts its rules back in trusted instead, whenever they are not in force
 /// there, until its time is over: the rule may still be on its way, and the approved rules are
-/// what was there before it, too.
+/// what was there before it, too. Then trusted's containers get the gateway's files, when its
+/// tenant is another instance than the one whose files they have (the second argument).
+///
+/// Every clone of one host has the same id: an older guard does not take a newer clone's rule for
+/// its own, as the client holds the approval lock from before its rule until after its end.
 pub fn guard(paths: Option<Paths>, args: &[String]) -> ExitCode {
     let mut told = Vec::new();
     let _ = std::io::stdin().take(64).read_to_end(&mut told);
     if told == DONE {
         return ExitCode::SUCCESS;
     }
-    let (Some(paths), [id]) = (paths, args) else {
+    let (Some(paths), Some((id, files_of))) = (paths, args.split_first()) else {
         return ExitCode::from(2);
+    };
+    let mut files_of = match files_of {
+        [] => None,
+        [i] => Some(i.clone()),
+        _ => return ExitCode::from(2),
     };
     let store = Store::new(paths.approvals.clone());
     let gw = Rest(&paths);
     let tz = [trusted_zone()];
     // the client may have been killed while the rule was on its way to the gateway: until it is
-    // there, or something else is (an approval), or the daemon's time for it is over
+    // there, or something else is (an approval), or the daemon's time for it is over, and once
+    // more after that
     let end = Instant::now() + GUARD_WAITS;
-    // a lock or a close that fails is tried again until then
+    // a lock, a close or a put that fails is tried again until then
     let mut failed = false;
     loop {
+        let last = Instant::now() >= end;
         if let Ok(lock) = store.lock() {
             let now = in_force(&gw, &tz, "");
             let ours = matches!(now.as_deref().map(<[InForce]>::first),
                 Ok(Some(InForce::Approved { version, .. })) if version == id);
             match approved_back(&paths, &store) {
                 Ok(Some(b)) => {
-                    // which files trusted's containers have is not known here: they get them
-                    failed =
-                        !matches!(b.in_force(&paths), Ok(true)) && b.put(&paths, None).is_err();
+                    let put = match b.in_force(&paths) {
+                        Ok(true) => Ok(()),
+                        _ => b.put(&paths),
+                    };
                     // what cannot be put back does not leave the clone's host open
-                    if failed && ours {
+                    if put.is_err() && ours {
                         let _ = close(&gw, &tz);
                     }
+                    let files = put.and_then(|()| trusted_files(&paths, files_of.as_deref()));
+                    failed = match files {
+                        Ok(i) => {
+                            files_of = i;
+                            false
+                        }
+                        Err(_) => true,
+                    };
                 }
                 // cannot be put back: nothing of the clone stays, at least
                 Err(_) => {
@@ -1000,7 +1031,7 @@ pub fn guard(paths: Option<Paths>, args: &[String]) -> ExitCode {
         } else {
             failed = true;
         }
-        if Instant::now() >= end {
+        if last {
             return if failed {
                 ExitCode::FAILURE
             } else {
