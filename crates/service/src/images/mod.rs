@@ -550,12 +550,20 @@ fn lock(paths: &Paths) -> Result<fs::File, String> {
         .write(true)
         .open(&p)
         .map_err(at(&p))?;
-    match f.try_lock() {
-        Ok(()) => Ok(f),
-        Err(fs::TryLockError::WouldBlock) => {
-            Err("another sekimore-vm fetches the images now".into())
+    // `fetch --check` holds the lock for a moment to see whether it is free: a client that asks
+    // often must not make a fetch fail, so a lock held that briefly is waited for
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err("another sekimore-vm fetches the images now".into())
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", p.display())),
         }
-        Err(fs::TryLockError::Error(e)) => Err(format!("{}: {e}", p.display())),
     }
 }
 
