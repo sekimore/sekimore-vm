@@ -27,6 +27,7 @@ Work in progress.
 
 ```
 sekimore-vm up        # start the daemon if needed, boot the gw VM and the zone VM, link wires a and b
+sekimore-vm up --daemon    # start the daemon alone, no VM (--json); for a program that talks to it first
 sekimore-vm status    # one line per VM and per wire (-v for details, --json)
 sekimore-vm down      # power off, stop the relays, remove the sockets; disks stay
 sekimore-vm restart gw    # boot the gw VM again; the zone VM and the wires stay up
@@ -466,6 +467,22 @@ sekimore-vm config 'forges."github.com".scopes' '["repo", "project", "security_e
 - GitHub keeps 10 tokens for one user, app and set of scopes. One more ends a token that was never used,
   or else the one not used for the longest time. So signing in on many machines, or with `gh` and the
   same scopes, can end the token of a machine you seldom use. An app of your own has a count of its own.
+
+For a program that talks to sekimore-vm before anything is started, `up --daemon` starts the daemon
+alone: no image is fetched and no VM boots. A daemon that runs already is left as it is; `down` ends it.
+
+```
+{"started":true,"daemon":{"pid":4242,"version":"0.1.0","openvmm_commit":"...","vmm":"openvmm ...","signing":{"on":false}}}
+```
+
+- `started` is false when a daemon ran already, also one that another call started at the same moment.
+  `daemon` has the shape of `daemon` in `status --json`.
+- Exit codes: 0 when a daemon runs; 1 when it cannot be started (`sekimore-vm: up: ...` on stderr,
+  nothing on stdout); 2 for a usage error (any other argument: `--fresh`, `-v`, a name).
+- With the daemon alone, `config`, `credentials ls` and `credentials set` work. `credentials set` takes
+  only the names the daemon was told are approved, by `approve` or `up` since it started.
+- `approve` does not: the gateway in the gw VM reads the rules, for the look (`--json`) and for `--id`.
+  It fails with `the gw VM does not run: run up`, exit 1, and keeps nothing.
 
 For a program without a terminal, `login <name> --json` and `logout <name> --json` write one JSON object
 on a line for each step to stdout, and nothing else. An error is a line too. The app and the scopes come
