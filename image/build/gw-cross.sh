@@ -12,10 +12,12 @@
 #   uses, with packaging/deb/build.sh's own flags; the package made by build.sh itself (BIN=,
 #   ZONE_BIN=, ARCH=arm64), its glibc floor read with the aarch64 objdump.
 #
-# <out>: sekimore-gw.deb; gw-cross.txt (the toolchain, the programs' and the package's sha256, the
-# package's control); inventory-gw-build.tsv: inventory.sh's rows of the toolchain packages whose code
-# is in the programs (Rust's library, the C library and GCC's runtime, static in the zone client)
-# and the compilers, with their Built-Using, for licences.tsv and sources.py.
+# <out>: sekimore-gw.deb; gw-cross.txt (the sekimore-gw commit, the toolchain and rustc's Debian
+# version, the programs' and the package's sha256, the package's control); inventory-gw-build.tsv:
+# inventory.sh's rows of the toolchain packages whose code is in the programs (Rust's library, the C
+# library and GCC's runtime, static in the zone client) and the compilers, with their Built-Using,
+# for licences.tsv and sources.py; SHA256SUMS of those three. Prints the sha256 of SHA256SUMS last:
+# what qemu.sh --gw-sums-sha256 takes, over a channel apart from the files.
 set -euo pipefail
 usage="usage: gw-cross.sh <amd64 genericcloud disk.raw> <snapshot id> <out> [<work>]"
 BASE=${1:?$usage} SNAPSHOT=${2:?$usage} OUT=${3:?$usage} WORK=${4:-}
@@ -68,7 +70,7 @@ tar -xzf "$m$b/src.tar.gz" -C "$m$b"
 # --- in the build root ---------------------------------------------------------------------------------
 cat > "$m/root/gw-cross-in.sh" <<'IN'
 set -euo pipefail
-b=$1 src=$2
+b=$1 src=$2 commit=$3
 T=aarch64-unknown-linux-gnu
 export DEBIAN_FRONTEND=noninteractive
 dpkg --add-architecture arm64
@@ -99,6 +101,8 @@ dpkg-deb -f "$deb" Depends | grep -q "libc6 (>= $glibc)" || { echo "gw-cross: th
 cp "$deb" /root/sekimore-gw.deb
 {
   echo "sekimore-gw $(dpkg-deb -f "$deb" Version) arm64, cross-built on amd64"
+  echo "commit: $commit"
+  echo "rustc package: $(dpkg-query -W -f '${Version}' rustc)"
   rustc -vV | sed 's/^/rustc: /'
   echo "cargo: $(cargo -V)"
   echo "gcc: $(aarch64-linux-gnu-gcc --version | head -n 1)"
@@ -121,6 +125,7 @@ for p in libc6-dev-arm64-cross libstd-rust-dev:arm64; do
   grep -q $'\t'"$p"$'\t' /root/inventory-gw-build.tsv || { echo "gw-cross: no row of $p"; exit 1; }
 done
 IN
-chroot "$m" /bin/bash /root/gw-cross-in.sh "$b" "$src" > "$WORK/build.log" 2>&1 || die "the build: $(tail -n 5 "$WORK/build.log")"
+chroot "$m" /bin/bash /root/gw-cross-in.sh "$b" "$src" "$COMMIT" > "$WORK/build.log" 2>&1 || die "the build: $(tail -n 5 "$WORK/build.log")"
 cp "$m/root/sekimore-gw.deb" "$m/root/gw-cross.txt" "$m/root/inventory-gw-build.tsv" "$OUT/"
-sha256sum "$OUT/sekimore-gw.deb" | cut -d' ' -f1
+(cd "$OUT" && sha256sum sekimore-gw.deb gw-cross.txt inventory-gw-build.tsv > SHA256SUMS)
+sha256sum "$OUT/SHA256SUMS" | cut -d' ' -f1

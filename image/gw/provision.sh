@@ -13,29 +13,32 @@
 #      its requests to the API
 #   5. removes the toolchain and the build. No Docker in this VM.
 # Inputs in /opt/sekivm/image/: pin.env (COMMIT, TARBALL_URL, TARBALL_SHA256), gateway.yml, agent.sh.
-# With DEB_SHA256 (and DEB_FROM, what made it) in pin.env, step 1 installs sekimore-gw.deb next to it
-# instead, checked against that sha256: the package image/build/gw-cross.sh cross-built from the
-# same pin, for an arm64 image built under emulation (Issue #257).
+# With DEB_SHA256 in pin.env, step 1 installs sekimore-gw.deb next to it instead: the package
+# image/build/gw-cross.sh cross-built from the same pin, for an arm64 image built under emulation
+# (Issue #257). It is checked against that sha256, DEB_COMMIT against COMMIT, and DEB_RUSTC (the
+# Debian version of the rustc that built it) against this image's; DEB_FROM names it.
+# SEKIVM_TEST_ROOT: a folder in place of / for the paths above, for image/build/test_build.py.
 # The wires: /etc/sekivm/wire-<name>.env (PORT, MAC, MTU) from the guest provisioning.
 # Writes "ok <detail>" or "FAIL <why>" to /var/lib/sekivm/gw-image; the log is
 # /var/log/sekivm-gw-image.log.
 set -u
-here=/opt/sekivm/image
-out=/var/lib/sekivm/gw-image
-mkdir -p /var/lib/sekivm
+TR=${SEKIVM_TEST_ROOT:-}
+here=$TR/opt/sekivm/image
+out=$TR/var/lib/sekivm/gw-image
+mkdir -p "$TR/var/lib/sekivm"
 rm -f "$out"
 # whatever ends the script (set -u, the OOM killer), the host gets an answer
 trap '[ -s "$out" ] || echo "FAIL exited early (line $LINENO)" > "$out"' EXIT
-exec >> /var/log/sekivm-gw-image.log 2>&1
+exec >> "$TR/var/log/sekivm-gw-image.log" 2>&1
 log() { echo "gw-image: $*"; }
 # shellcheck source=/dev/null
-. /usr/local/lib/sekivm/again.sh
-export AGAIN_LOG=/var/log/sekivm-gw-image.log
+. "$TR/usr/local/lib/sekivm/again.sh"
+export AGAIN_LOG=$TR/var/log/sekivm-gw-image.log
 fail() { set -- "$*$(no_network)"; log "FAIL $*"; echo "FAIL $*" > "$out"; exit 1; }
 t0=$(date +%s)
 pin() { sed -n "s/^$1=//p" "$here/pin.env"; }
 COMMIT=$(pin COMMIT); TARBALL_URL=$(pin TARBALL_URL); TARBALL_SHA256=$(pin TARBALL_SHA256)
-DEB_SHA256=$(pin DEB_SHA256); DEB_FROM=$(pin DEB_FROM)
+DEB_SHA256=$(pin DEB_SHA256); DEB_FROM=$(pin DEB_FROM); DEB_RUSTC=$(pin DEB_RUSTC); DEB_COMMIT=$(pin DEB_COMMIT)
 [ -f "$here/gateway.yml" ] || fail "no $here/gateway.yml"
 case $COMMIT in *[!0-9a-f]*|'') fail "bad COMMIT in pin.env" ;; esac
 case $TARBALL_SHA256 in *[!0-9a-f]*|'') fail "bad TARBALL_SHA256 in pin.env" ;; esac
@@ -49,7 +52,7 @@ packages() { apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q inst
 again 5 packages || fail "apt-get install $build_pkgs"
 t_apt=$(date +%s)
 # what of that was the downloads: "<lists>, <packages>", as apt says it
-fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' /var/log/sekivm-gw-image.log | paste -sd, - | sed 's/,/, /g')
+fetched=$(sed -n 's/^Fetched \(.*\) (.*/\1/p' "$TR/var/log/sekivm-gw-image.log" | paste -sd, - | sed 's/,/, /g')
 if [ -n "$DEB_SHA256" ]; then
   # the cross-built package: checked, then apt installs it with its dependencies
   case $DEB_SHA256 in *[!0-9a-f]*) fail "bad DEB_SHA256 in pin.env" ;; esac
@@ -58,8 +61,10 @@ if [ -n "$DEB_SHA256" ]; then
   echo "$DEB_SHA256  $deb" | sha256sum -c --quiet || fail "sekimore-gw.deb is not the given one (sha256 $(sha256sum "$deb" | cut -d' ' -f1))"
   [ "$(dpkg-deb -f "$deb" Package)" = sekimore-gw ] || fail "sekimore-gw.deb is not sekimore-gw"
   [ "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)" ] || fail "sekimore-gw.deb is for $(dpkg-deb -f "$deb" Architecture)"
-  # made with the rustc this image's snapshot has (the same version as would have built it here)
-  case "$(rustc --version) " in "${DEB_FROM% on amd64} "*) ;; *) fail "sekimore-gw.deb was made with ${DEB_FROM:-?}, not this image's $(rustc --version)" ;; esac
+  # from this pin, with the rustc of this image's snapshot (what would have built it here)
+  [ "$DEB_COMMIT" = "$COMMIT" ] || fail "sekimore-gw.deb was made from ${DEB_COMMIT:-?}, not $COMMIT"
+  rustc_here=$(dpkg-query -W -f '${Version}' rustc 2>/dev/null)
+  [ -n "$DEB_RUSTC" ] && [ "$DEB_RUSTC" = "$rustc_here" ] || fail "sekimore-gw.deb was made with rustc ${DEB_RUSTC:-?}, not this image's ${rustc_here:-?}"
   DEBIAN_FRONTEND=noninteractive again 3 apt-get -q install -y "$deb" || fail "apt-get install sekimore-gw.deb"
   made="cross-built ($DEB_FROM), sha256 $DEB_SHA256"
 else

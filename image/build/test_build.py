@@ -160,6 +160,154 @@ class GoModulesTsv(unittest.TestCase):
                 sources.go_modules(p)
 
 
+COMMIT = "8bdf9180b254c3e3603078a2d712dfdee46fd837"
+# Stand-ins for the gw VM's commands, as far as image/gw/provision.sh's step 1 goes with a given package.
+# apt-get and install write what they were asked to $TR/calls; sekimore-gw's config check fails, which
+# is where a package that passed the checks stops here.
+GW_STUBS = {
+    "apt-get": 'echo "apt-get $*" >> "$SEKIVM_TEST_ROOT/calls"',
+    "install": 'echo "install $*" >> "$SEKIVM_TEST_ROOT/calls"',
+    "systemctl": "exit 0",
+    "dpkg-deb": 'case "$3" in Package) echo sekimore-gw ;; Architecture) echo "${FAKE_DEB_ARCH:-arm64}" ;; esac',
+    "dpkg": "echo arm64",
+    "dpkg-query": 'echo "$FAKE_RUSTC"',
+    "rustc": 'echo "rustc 1.85.1 (4eb161250 2025-03-15)"',
+    "sekimore-gw": 'echo "stand-in"; exit 1',
+}
+
+
+class GwGivenPackage(unittest.TestCase):
+    """image/gw/provision.sh with DEB_SHA256: the cross-built package's checks (Issue #257)."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.bin = tempfile.mkdtemp()
+        for name, body in GW_STUBS.items():
+            with open(os.path.join(self.bin, name), "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(self.bin, name), 0o755)
+        img = os.path.join(self.root, "opt/sekivm/image")
+        os.makedirs(img)
+        os.makedirs(os.path.join(self.root, "usr/local/lib/sekivm"))
+        os.makedirs(os.path.join(self.root, "var/log"))
+        with open(os.path.join(self.root, "usr/local/lib/sekivm/again.sh"), "w") as f:
+            f.write('again() { shift; "$@"; }\nno_network() { :; }\n')
+        with open(os.path.join(img, "gateway.yml"), "w") as f:
+            f.write("tenants: []\n")
+        self.deb = os.path.join(img, "sekimore-gw.deb")
+        with open(self.deb, "wb") as f:
+            f.write(b"a package")
+        import hashlib
+        self.sha = hashlib.sha256(b"a package").hexdigest()
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+        shutil.rmtree(self.bin)
+
+    def run_(self, rustc_here="1.85.1+dfsg1-1+deb13u1", **pin):
+        p = {"COMMIT": COMMIT, "TARBALL_URL": "https://github.com/sekimore/sekimore-gw/archive/%s.tar.gz" % COMMIT,
+             "TARBALL_SHA256": "0" * 64, "DEB_SHA256": self.sha, "DEB_FROM": "rustc 1.85.1 on amd64",
+             "DEB_RUSTC": "1.85.1+dfsg1-1+deb13u1", "DEB_COMMIT": COMMIT}
+        p.update(pin)
+        with open(os.path.join(self.root, "opt/sekivm/image/pin.env"), "w") as f:
+            f.write("".join("%s=%s\n" % kv for kv in p.items()))
+        env = dict(os.environ, SEKIVM_TEST_ROOT=self.root, PATH=self.bin + ":/usr/bin:/bin", FAKE_RUSTC=rustc_here)
+        subprocess.run(["bash", os.path.join(HERE, "..", "gw", "provision.sh")], env=env, capture_output=True, timeout=60)
+        with open(os.path.join(self.root, "var/lib/sekivm/gw-image")) as f:
+            res = f.read()
+        calls = ""
+        if os.path.exists(os.path.join(self.root, "calls")):
+            with open(os.path.join(self.root, "calls")) as f:
+                calls = f.read()
+        return res, calls
+
+    def test_a_package_that_passes_is_installed(self):
+        res, calls = self.run_()
+        self.assertIn("FAIL config check: stand-in", res)
+        self.assertIn("apt-get -q install -y %s" % self.deb, calls)
+
+    def test_another_package_stops(self):
+        res, calls = self.run_(DEB_SHA256="1" * 64)
+        self.assertIn("sekimore-gw.deb is not the given one", res)
+        self.assertNotIn(self.deb, calls)
+
+    def test_a_package_of_another_commit_stops(self):
+        for c in ["0" * 40, ""]:
+            res, calls = self.run_(DEB_COMMIT=c)
+            self.assertIn("was made from", res, c)
+            self.assertNotIn(self.deb, calls)
+
+    def test_a_package_of_another_rustc_stops(self):
+        for made, here in [("1.85.1+dfsg1-1+deb13u1", "1.85.1+dfsg1-1+deb13u2"), ("", "1.85.1+dfsg1-1+deb13u1"), ("1.85.1+dfsg1-1", "")]:
+            res, calls = self.run_(rustc_here=here, DEB_RUSTC=made)
+            self.assertIn("was made with rustc", res, (made, here))
+            self.assertNotIn(self.deb, calls)
+
+    def test_a_package_of_another_architecture_stops(self):
+        os.environ["FAKE_DEB_ARCH"] = "amd64"
+        try:
+            res, calls = self.run_()
+        finally:
+            del os.environ["FAKE_DEB_ARCH"]
+        self.assertIn("sekimore-gw.deb is for amd64", res)
+        self.assertNotIn(self.deb, calls)
+
+    def test_a_bad_sha256_stops(self):
+        res, _ = self.run_(DEB_SHA256="x" * 64)
+        self.assertIn("bad DEB_SHA256", res)
+
+
+class QemuGivenPackage(unittest.TestCase):
+    """qemu.sh --gw-deb: every file of gw-cross.sh's checked before anything is built (Issue #257)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.gw = os.path.join(self.d, "gw-cross")
+        os.makedirs(self.gw)
+        for n in ["sekimore-gw.deb", "gw-cross.txt", "inventory-gw-build.tsv"]:
+            with open(os.path.join(self.gw, n), "w") as f:
+                f.write(n)
+        self.sums()
+        self.base = os.path.join(self.d, "disk.raw")
+        open(self.base, "w").close()
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def sums(self, names=("sekimore-gw.deb", "gw-cross.txt", "inventory-gw-build.tsv")):
+        subprocess.run("sha256sum %s > SHA256SUMS" % " ".join(names), shell=True, cwd=self.gw, check=True)
+        return subprocess.run(["sha256sum", "SHA256SUMS"], cwd=self.gw, capture_output=True, text=True).stdout.split()[0]
+
+    def run_(self, sums):
+        return subprocess.run(["bash", os.path.join(HERE, "qemu.sh"), "--arch", "arm64", "--base", self.base, "--go", "/bin/true",
+                               "--out", os.path.join(self.d, "out"), "--gw-deb", self.gw, "--gw-sums-sha256", sums],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_sums_other_than_the_given_ones_stop(self):
+        r = self.run_("0" * 64)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("SHA256SUMS is not", r.stderr)
+
+    def test_a_file_changed_after_the_sums_stops(self):
+        s = self.sums()
+        with open(os.path.join(self.gw, "inventory-gw-build.tsv"), "a") as f:
+            f.write("gw-build\tmore\n")
+        r = self.run_(s)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a file is not the one SHA256SUMS names", r.stderr)
+
+    def test_sums_without_a_file_stop(self):
+        r = self.run_(self.sums(("sekimore-gw.deb", "gw-cross.txt")))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("does not name exactly", r.stderr)
+
+    def test_no_sums_stops(self):
+        r = subprocess.run(["bash", os.path.join(HERE, "qemu.sh"), "--arch", "arm64", "--base", self.base, "--go", "/bin/true",
+                            "--out", os.path.join(self.d, "out"), "--gw-deb", self.gw], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("needs --gw-sums-sha256", r.stderr)
+
+
 class ModulePath(unittest.TestCase):
     def test_paths_of_real_modules(self):
         for m in ["golang.org/x/text", "github.com/BurntSushi/toml", "gopkg.in/yaml.v3", "go.opencensus.io", "github.com/moby/sys/user"]:
