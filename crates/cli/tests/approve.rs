@@ -3004,3 +3004,335 @@ fn without_the_approved_dockerfile_trusted_is_the_images_own() {
     assert_eq!(code, 0);
     assert_eq!(builds(&h).len(), n);
 }
+
+// `approve --json`, for a client without a terminal (Issue #247)
+
+/// What the terminal prints before its question, as `approve` lays it out, from the JSON look.
+fn terminal_of(v: &Value) -> String {
+    let s = |k: &str| v[k].as_str().unwrap().to_string();
+    let strs = |x: &Value| -> Vec<String> {
+        x.as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().to_string())
+            .collect()
+    };
+    let mut t = format!(
+        "project {}  {}\nzones   {}\nversion {}\nnow     {}\n",
+        s("project"),
+        s("file"),
+        strs(&v["zones"]).join(", "),
+        &s("version")[..12],
+        s("now")
+    );
+    if let Some(p) = v["others_go"].as_str() {
+        t += &format!("        the rules of {p} go\n");
+    }
+    if let Some(e) = v["damaged"].as_str() {
+        t += &format!("        all of the file counts as new: {e}\n");
+    }
+    t += &format!("{}\n\n", s("settings"));
+    for l in strs(&v["lines"]) {
+        t += &format!("{l}\n");
+    }
+    if v["together"] == true {
+        t += "each rule for a forge by itself: --all\n";
+    }
+    t += "\n";
+    if !v["dockerfile"].is_null() {
+        for l in strs(&v["dockerfile"]["lines"]) {
+            t += &format!("{l}\n");
+        }
+        t += "\n";
+    }
+    let kind = |k: &str| -> String {
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["kind"] == k)
+            .map(|w| format!("{}\n", w["text"].as_str().unwrap()))
+            .collect()
+    };
+    t += &kind("limits_gone");
+    if let Some(a) = v["again"].as_str() {
+        t += &format!("{a}\n");
+    }
+    t += &format!("{}\n", s("count"));
+    t += &kind("proxy_wildcard");
+    t += &kind("trusted_image");
+    t
+}
+
+impl Host {
+    /// The look without a terminal and `--json`'s, of the same file: the JSON, whose every part
+    /// is what the terminal printed, and which changed nothing.
+    fn look_json(&self, args: &[&str]) -> Value {
+        let (applied, current) = (self.applied(), self.current_bytes());
+        let (code, term, err) = self.run(args);
+        assert_eq!(code, 1, "{term}{err}");
+        let mut with = args.to_vec();
+        with.push("--json");
+        let (code, out, err2) = self.run(&with);
+        assert_eq!((code, err2.as_str()), (0, ""), "{out}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        println!("{} --json:\n{out}", args.join(" "));
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(terminal_of(&v), term, "{v:#}");
+        assert!(
+            err.trim_end().ends_with(&format!(
+                "To approve this version: {}",
+                v["command"].as_str().unwrap()
+            )),
+            "{err}\n{v:#}"
+        );
+        assert_eq!(v["version"].as_str().unwrap().len(), 64, "{v}");
+        assert_eq!((self.applied(), self.current_bytes()), (applied, current));
+        v
+    }
+
+    fn current_bytes(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.dir.join("approvals/current.json")).ok()
+    }
+}
+
+#[test]
+fn approve_json_gives_what_the_terminal_shows_of_a_first_approval() {
+    let h = Host::new("json-first");
+    let f = h.file();
+    let v = h.look_json(&["approve", "shop", "--file", &f]);
+    assert_eq!(v["project"], "shop");
+    assert_eq!(v["file"], f);
+    assert_eq!(v["zones"], json!(["sandbox", "trusted"]));
+    assert_eq!(v["version"], sha256(CONFIG));
+    assert_eq!(v["trusted_id"], Value::Null);
+    assert_eq!(v["now"], "sandbox closed, trusted closed");
+    assert_eq!(v["others_go"], Value::Null);
+    assert_eq!(v["dockerfile"], Value::Null);
+    assert!(
+        v["lines"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("  both zones  allow_domains  pypi.org  (line 3)")),
+        "{v:#}"
+    );
+    assert_eq!(
+        v["command"],
+        format!(
+            "sekimore-vm approve shop --file {f} --id {}",
+            sha256(CONFIG)
+        )
+    );
+    // a --trusted-id alone is refused as without --json
+    let (code, out, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--json",
+        "--trusted-id",
+        &sha256(CONFIG),
+    ]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("--trusted-id goes with --id"), "{err}");
+
+    // then the id it gave approves, and stdout is the result alone
+    let id = v["version"].as_str().unwrap();
+    let (code, out, err) = h.run(&["approve", "shop", "--file", &f, "--id", id, "--json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    println!("approve --id --json:\n{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let r: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(r, json!({"approved": id, "in_force": true, "error": null}));
+    assert!(
+        err.contains("withdraw it: sekimore-vm approve shop --withdraw"),
+        "{err}"
+    );
+    assert_eq!(h.applied(), 2);
+}
+
+#[test]
+fn approve_json_gives_a_change_and_the_approved_version_that_is_not_in_force() {
+    let h = Host::new("json-change");
+    let id = h.approve();
+    std::fs::write(h.file(), format!("{CONFIG}# wider\n")).unwrap();
+    h.world.lock().unwrap().check["changes"] = json!({"opens": true, "removed": [], "added": [
+        {"key": "allow_domains", "entry": "wider.example", "effect": "opens"}]});
+    let f = h.file();
+    let v = h.look_json(&["approve", "shop", "--file", &f]);
+    assert_eq!(v["now"], format!("sandbox shop {id}, trusted shop {id}"));
+    assert_eq!(v["again"], Value::Null);
+    // as the terminal: without --file, the approved file, and the command without it
+    let v = h.look_json(&["approve", "shop"]);
+    assert!(
+        v["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("sekimore-vm approve shop --id "),
+        "{v}"
+    );
+    // one zone lost its rules: all of the file, and the line that says so
+    h.world.lock().unwrap().tenants.pop();
+    let v = h.look_json(&["approve", "shop"]);
+    assert!(
+        v["again"].as_str().unwrap().starts_with(&format!(
+            "not the version you approved ({id}, not in force now)"
+        )),
+        "{v:#}"
+    );
+    assert!(v["now"].as_str().unwrap().contains("not in force"), "{v}");
+}
+
+#[test]
+fn approve_json_gives_the_trusted_dockerfile_and_both_ids() {
+    let h = Host::new("json-df");
+    let df = format!("{PINNED}RUN true\n");
+    h.dockerfile(&df);
+    let f = h.file();
+    let v = h.look_json(&["approve", "shop", "--file", &f]);
+    let (id, tid) = (sha256(CONFIG), sha256(&df));
+    assert_eq!(v["trusted_id"], tid);
+    let path = h.dir.join("trusted.Dockerfile").display().to_string();
+    assert_eq!(v["dockerfile"]["path"], path);
+    assert_eq!(
+        v["dockerfile"]["lines"],
+        json!([
+            format!("trusted  {path} {}, new:", &tid[..12]),
+            format!("       1 {}", PINNED.trim_end()),
+            "       2 RUN true"
+        ])
+    );
+    assert!(
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "trusted_image"),
+        "{v:#}"
+    );
+    assert_eq!(
+        v["command"],
+        format!("sekimore-vm approve shop --file {f} --id {id} --trusted-id {tid}")
+    );
+    let (code, out, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &id,
+        "--trusted-id",
+        &tid,
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{out}{err}");
+    let r: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(r, json!({"approved": id, "in_force": true, "error": null}));
+    // the Dockerfile approved: it is shown as such
+    let v = h.look_json(&["approve", "shop", "--file", &f]);
+    assert_eq!(
+        v["dockerfile"]["lines"],
+        json!([format!("trusted  {path} {}, the approved one", &tid[..12])])
+    );
+}
+
+#[test]
+fn approve_id_json_tells_an_approval_that_is_not_in_force_or_without_its_secrets() {
+    let h = Host::new("json-fail");
+    let f = h.file();
+    let id = sha256(CONFIG);
+    let args = ["approve", "shop", "--file", &f, "--id", &id, "--json"];
+    h.world.lock().unwrap().broken = Some("/rules");
+    let (code, out, err) = h.run(&args);
+    assert_eq!(code, 1, "{out}{err}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let r: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (&r["approved"], &r["in_force"]),
+        (&json!(id), &json!(false))
+    );
+    let e = r["error"].as_str().unwrap();
+    assert!(e.contains(", but not in force (up tries again): "), "{e}");
+    assert!(err.contains(e), "{err}");
+
+    {
+        let mut w = h.world.lock().unwrap();
+        (w.broken, w.old_daemon) = (None, true);
+    }
+    let (code, out, err) = h.run(&args);
+    assert_eq!(code, 1, "{out}{err}");
+    let r: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(r["in_force"], true, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap()
+            .contains(" and in force, but without its secrets: "),
+        "{r}"
+    );
+    // a wrong id: nothing kept, nothing on stdout
+    let (code, out, err) = h.run(&[
+        "approve",
+        "shop",
+        "--file",
+        &f,
+        "--id",
+        &"0".repeat(64),
+        "--json",
+    ]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("not the one given"), "{err}");
+}
+
+#[test]
+fn approve_json_gives_forge_rules_and_their_warnings_as_the_terminal() {
+    let h = Host::new("json-forge");
+    h.world.lock().unwrap().check["changes"]["forges"] = json!({"names": ["o/a", "o/b"], "lines": [
+        {"host": "github.com", "subject": "repository", "of": [0, 1], "text": "pr:merge", "what": "pr:merge",
+         "added": true, "effect": "opens", "weight": "harm"},
+        {"host": "github.com", "subject": "repository", "of": [0, 1], "text": "pr:read", "what": "pr:read",
+         "added": true, "effect": "opens", "weight": "ordinary"}]});
+    let f = h.file();
+    let v = h.look_json(&["approve", "shop", "--file", &f]);
+    assert_eq!(v["together"], true);
+    let harm: Vec<&Value> = v["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["kind"] == "forge_harm")
+        .collect();
+    assert_eq!(harm.len(), 1, "{v:#}");
+    assert!(!harm[0]["lines"].as_array().unwrap().is_empty(), "{v:#}");
+    let v = h.look_json(&["approve", "shop", "--file", &f, "--all"]);
+    assert_eq!(v["together"], false);
+}
+
+#[test]
+fn approve_json_gives_a_ceiling_that_went_away_first() {
+    let h = Host::new("json-ceiling");
+    h.settings("[ceiling]\ndeny_domains = [\"gist.example\"]\n");
+    h.approve();
+    h.settings("[ceiling]\n");
+    let v = h.look_json(&["approve", "shop"]);
+    let kinds: Vec<&str> = v["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"limits_gone"), "{v:#}");
+}
+
+#[test]
+fn approve_json_at_a_terminal_asks_nothing_and_changes_nothing() {
+    let h = Host::new("json-tty");
+    let f = h.file();
+    let (code, screen) = h.at_terminal(&["approve", "shop", "--file", &f, "--json"], "y\n", "y\n");
+    assert_eq!(code, 0, "{screen}");
+    assert!(!screen.contains("[y/N]"), "{screen}");
+    // the terminal echoes what was typed early; the object is the last line
+    let v: Value = serde_json::from_str(screen.trim().lines().last().unwrap()).unwrap();
+    assert_eq!(v["version"], sha256(CONFIG));
+    assert_eq!(h.applied(), 0);
+    assert!(!h.dir.join("approvals/current.json").exists());
+}
