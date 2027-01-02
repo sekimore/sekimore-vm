@@ -40,6 +40,8 @@ struct World {
     folder_state: Option<&'static str>,
     /// The repository has a config.yml.
     has_config: bool,
+    /// So many stops of a tenant fail first.
+    stop_fails: u32,
 }
 
 impl World {
@@ -87,6 +89,10 @@ impl World {
                 row["allow_domains"] = 1.into();
                 self.applied.push((t.to_string(), body.clone()));
                 (200, json!({"name": t, "token": token}))
+            }
+            ("POST", ["tenants", _, "stop"]) if self.stop_fails > 0 => {
+                self.stop_fails -= 1;
+                (500, json!({"error": "incus: the instance is busy"}))
             }
             ("POST", ["tenants", t, "stop"]) => {
                 let row = self.tenants.iter_mut().find(|r| r["name"] == *t).unwrap();
@@ -184,7 +190,7 @@ impl Host {
             applied: vec![],
             execs: vec![],
             zone: Zone::Ends(
-                "Cloning into '/work/.sekimore-clone-x/r'...\rReceiving objects:  50% (1/2)\rReceiving objects: 100% (2/2), done.\n",
+                "Cloning into '/home/dev/.sekimore-clone-x/r'...\rReceiving objects:  50% (1/2)\rReceiving objects: 100% (2/2), done.\n",
                 "commit=0123456789abcdef0123456789abcdef01234567\nconfig=yes\n",
                 0,
             ),
@@ -193,6 +199,7 @@ impl Host {
             syncing_for: 0,
             folder_state: None,
             has_config: true,
+            stop_fails: 0,
         }));
         let l = UnixListener::bind(dir.join("api/api.sock")).unwrap();
         let (w, home) = (world.clone(), dir.clone());
@@ -444,7 +451,7 @@ fn a_repository_without_rules_is_said_to_have_none() {
 fn a_failed_clone_closes_the_rule_and_leaves_the_host_alone() {
     let h = Host::new("gitfail");
     h.world.lock().unwrap().zone = Zone::Ends(
-        "Cloning into '/work/.sekimore-clone-x/r'...\nremote: Repository not found.\nfatal: repository 'https://git.example/org/none/' not found\n",
+        "Cloning into '/home/dev/.sekimore-clone-x/r'...\nremote: Repository not found.\nfatal: repository 'https://git.example/org/none/' not found\n",
         "",
         128,
     );
@@ -614,6 +621,25 @@ fn last_line(mut c: Child) -> (i32, Value) {
     let code = c.wait().unwrap().code().unwrap_or(-1);
     drop(stdin);
     (code, serde_json::from_str(lines.last().unwrap()).unwrap())
+}
+
+#[test]
+fn a_rule_that_does_not_close_is_closed_again_by_the_guard() {
+    let h = Host::new("notclosed");
+    // the client's close and the guard's first try fail
+    h.world.lock().unwrap().stop_fails = 2;
+    let (code, lines, _) = h.clone_json("https://git.example/a", &[]);
+    assert_eq!(code, 1);
+    assert_eq!(events(&lines), ["opened", "progress", "error"], "{lines:?}");
+    let e = lines.last().unwrap();
+    assert_eq!(
+        (&e["reason"], &e["closed"], &e["kept"]),
+        (&json!("not-closed"), &json!(false), &json!("/work/shop"))
+    );
+    until("the guard closes trusted", || {
+        !h.world.lock().unwrap().trusted_open()
+    });
+    assert_eq!(h.world.lock().unwrap().stop_fails, 0);
 }
 
 #[test]

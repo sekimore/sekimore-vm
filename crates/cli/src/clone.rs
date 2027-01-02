@@ -65,35 +65,45 @@ const WORK: &str = "/work";
 /// What runs in trusted, as `dev`: `sh -c SCRIPT sekimore-clone <url> <project>`. The URL is an
 /// argument, never a part of the script. Git runs in the background, so that the hang-up of a
 /// cancelled session, which reaches `sh`, ends it at once (`sh` runs a trap only between commands).
-/// Git writes into a hidden folder beside the target, which
-/// is renamed into place only when complete and removed otherwise (or by the next clone, when the
-/// zone VM stopped in between). Exit 90: the target is there; 91: no git; 92: no room for the
-/// temporary folder, or the rename failed; otherwise git's. Last on stdout: `commit=` and `config=`.
+/// Git writes into a hidden folder in trusted's own home: `/work` is the sandbox's too, and a
+/// `.git/config` it changed there while git runs (a filter, fsmonitor) would run its commands in
+/// trusted. Only the finished tree is copied into a hidden folder beside the target and renamed
+/// into place; no git runs on it after. Both are removed when something fails (or by the next
+/// clone, when the zone VM stopped in between). Exit 90: the target is there; 91: no git; 92: no
+/// room for the temporary folders, or the copy or the rename failed; otherwise git's. Last on
+/// stdout: `commit=` and `config=`.
 const SCRIPT: &str = r#"set -u
 url=$1 p=$2
 dest=/work/$p
-for d in /work/.sekimore-clone-*; do [ -d "$d" ] && rm -rf -- "${d:?}"; done
+for d in "${HOME:?}"/.sekimore-clone-* /work/.sekimore-clone-*; do [ -d "$d" ] && rm -rf -- "${d:?}"; done
 if [ -e "$dest" ] || [ -L "$dest" ]; then echo "$dest is there already" >&2; exit 90; fi
 command -v git >/dev/null 2>&1 || { echo "no git in this container" >&2; exit 91; }
-tmp=$(mktemp -d /work/.sekimore-clone-XXXXXXXX) || exit 92
-kid=
-trap 'rm -rf -- "${tmp:?}"' EXIT
+tmp= stage= kid=
+trap '[ -z "$tmp" ] || rm -rf -- "${tmp:?}"; [ -z "$stage" ] || rm -rf -- "${stage:?}"' EXIT
 trap '[ -z "$kid" ] || { kill $kid; wait $kid; }; exit 129' HUP
 trap '[ -z "$kid" ] || { kill $kid; wait $kid; }; exit 130' INT
 trap '[ -z "$kid" ] || { kill $kid; wait $kid; }; exit 143' TERM
-env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
-  GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false GIT_LFS_SKIP_SMUDGE=1 GIT_ALLOW_PROTOCOL=https \
-  git -c protocol.allow=never -c protocol.https.allow=always -c credential.helper= \
-  -c core.hooksPath=/dev/null -c submodule.recurse=false \
-  clone --progress --no-recurse-submodules -- "$url" "$tmp/r" &
+tmp=$(mktemp -d "${HOME:?}/.sekimore-clone-XXXXXXXX") || exit 92
+chmod 700 "$tmp" || exit 92
+# git with the options every call takes. It replaces its shell: call it only in a subshell
+g() {
+  exec env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+    GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false GIT_LFS_SKIP_SMUDGE=1 GIT_ALLOW_PROTOCOL=https \
+    git -c protocol.allow=never -c protocol.https.allow=always -c credential.helper= \
+    -c core.hooksPath=/dev/null -c submodule.recurse=false -c core.fsmonitor=false \
+    -c http.followRedirects=false "$@"
+}
+(g clone --progress --no-recurse-submodules -- "$url" "$tmp/r") &
 kid=$!
 wait $kid || exit $?
 kid=
-head=$(git -C "$tmp/r" rev-parse --verify -q HEAD 2>/dev/null || true)
-if [ -e "$dest" ] || [ -L "$dest" ]; then echo "$dest is there already" >&2; exit 90; fi
-mv -T -- "$tmp/r" "$dest" || exit 92
+head=$(g -C "$tmp/r" rev-parse --verify -q HEAD 2>/dev/null || true)
 cfg=no
-if [ -f "$dest/.sekimore/config.yml" ] && [ ! -L "$dest/.sekimore/config.yml" ] && [ ! -L "$dest/.sekimore" ]; then cfg=yes; fi
+if [ -f "$tmp/r/.sekimore/config.yml" ] && [ ! -L "$tmp/r/.sekimore/config.yml" ] && [ ! -L "$tmp/r/.sekimore" ]; then cfg=yes; fi
+if [ -e "$dest" ] || [ -L "$dest" ]; then echo "$dest is there already" >&2; exit 90; fi
+stage=$(mktemp -d /work/.sekimore-clone-XXXXXXXX) || exit 92
+cp -a -- "$tmp/r" "$stage/r" || exit 92
+mv -T -- "$stage/r" "$dest" || exit 92
 printf 'commit=%s\nconfig=%s\n' "$head" "$cfg"
 "#;
 
@@ -650,7 +660,11 @@ fn opened(
     };
     // also when the apply failed: part of it may be in force
     let closed = close(&gw, &tz);
-    guard.done();
+    if closed.is_ok() {
+        guard.done();
+    }
+    // otherwise the guard is not told: when it is dropped, its stdin ends and it closes trusted
+    // again until its time is over
     match (cloned, closed) {
         (Ok(c), Ok(())) => {
             out.line(&Event::Closed { host: &url.host });
@@ -891,23 +905,33 @@ pub fn guard(paths: Option<Paths>, args: &[String]) -> ExitCode {
     // the client may have been killed while the rule was on its way to the gateway: until it is
     // there, or something else is (an approval), or the daemon's time for it is over
     let end = Instant::now() + GUARD_WAITS;
+    // a lock or a close that fails is tried again until then
+    let mut failed = false;
     loop {
-        let Ok(lock) = store.lock() else {
-            return ExitCode::FAILURE;
-        };
-        let now = in_force(&gw, &tz, "");
-        match now.as_deref().map(<[InForce]>::first) {
-            Ok(Some(InForce::Approved { version, .. })) if version == id => {
-                return match close(&gw, &tz) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(_) => ExitCode::FAILURE,
-                };
+        if let Ok(lock) = store.lock() {
+            let now = in_force(&gw, &tz, "");
+            match now.as_deref().map(<[InForce]>::first) {
+                Ok(Some(InForce::Approved { version, .. })) if version == id => {
+                    if close(&gw, &tz).is_ok() {
+                        return ExitCode::SUCCESS;
+                    }
+                    failed = true;
+                }
+                Ok(Some(InForce::Approved { .. })) => return ExitCode::SUCCESS,
+                // not there (yet), or the gateway did not answer
+                _ => {}
             }
-            Ok(Some(InForce::Approved { .. })) => return ExitCode::SUCCESS,
-            _ if Instant::now() >= end => return ExitCode::SUCCESS,
-            _ => {}
+            drop(lock);
+        } else {
+            failed = true;
         }
-        drop(lock);
+        if Instant::now() >= end {
+            return if failed {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
         std::thread::sleep(Duration::from_secs(2));
     }
 }
@@ -963,6 +987,13 @@ mod tests {
         assert!(SCRIPT.contains(r#"-- "$url" "$tmp/r""#));
         assert!(SCRIPT.contains("--no-recurse-submodules"));
         assert!(SCRIPT.contains("protocol.allow=never"));
+        // every git call takes them, rev-parse too
+        assert!(SCRIPT.contains("-c core.fsmonitor=false"));
+        assert!(SCRIPT.contains("-c http.followRedirects=false"));
+        assert!(SCRIPT.contains(r#"(g clone "#) && SCRIPT.contains(r#"$(g -C "$tmp/r" rev-parse"#));
+        assert_eq!(SCRIPT.matches("git -c").count(), 1);
+        // git writes only in trusted's home, never in /work that the sandbox sees
+        assert!(SCRIPT.contains(r#"tmp=$(mktemp -d "${HOME:?}/.sekimore-clone-"#));
         assert!(SCRIPT.len() < sekimore_vm_proto::enter::START_MAX / 4);
     }
 }

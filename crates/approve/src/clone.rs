@@ -42,7 +42,18 @@ fn url_err(error: impl Into<String>) -> Refused {
 /// A DNS name with a dot, as the gateway reads it; no address, no single label (a host of the
 /// person's own network needs `allow_private`, which a clone does not open).
 fn name(host: &str) -> Option<String> {
-    normalize_host(host).filter(|h| h.contains('.') && !host.ends_with('.'))
+    normalize_host(host).filter(|h| h.contains('.') && !host.ends_with('.') && !ends_in_number(h))
+}
+
+/// A last label that is a number, in decimal or `0x` hex: an address as a URL reader (and git's
+/// resolver) takes it, `0x7f.0x1` or `127.1`. No top-level domain is one.
+fn ends_in_number(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or(host);
+    let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+    match hex {
+        Some(h) => h.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()),
+    }
 }
 
 /// The path of a URL: from its `/`, at least one name, no `..`, `\`, `?` or `#`.
@@ -199,6 +210,8 @@ mod tests {
         assert_eq!(h.host, "git.example.com");
         assert_eq!(h.url, "https://git.example.com/group/sub/app");
         assert_eq!(ok("https://git.example/a/").url, "https://git.example/a/");
+        // numbers are names below a top-level domain
+        assert_eq!(ok("https://123.0x1.example/a").host, "123.0x1.example");
     }
 
     #[test]
@@ -237,6 +250,11 @@ mod tests {
             "https://git.example/a\\b",
             "https://-x.example/a",
             "https://1.2.3/a",
+            "https://0x7f.0x1/a",
+            "https://0X7F.0X1/a",
+            "https://127.1/a",
+            "https://git.example.0x/a",
+            "https://a.b.017/a",
         ] {
             let e = parse(u).expect_err(u);
             assert_eq!(e.reason, "url", "{u}: {e:?}");
